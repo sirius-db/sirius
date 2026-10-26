@@ -50,8 +50,7 @@ struct parquet_delete_read_options {
   // Stats() supplies the identity checked on every subsequent open.
   std::optional<duckdb::FileMetadata>* retry_identity = nullptr;
   std::optional<uint64_t> expected_size;
-  // Only a bound footer size triggers an explicit trailer read. The opened handle's
-  // identity is always rechecked after ParquetReader construction.
+  // Validate the physical trailer whenever a footer size is bound.
   std::optional<uint64_t> expected_footer_size;
   // Called on scan workers and before queued I/O. Throw to cancel the read.
   std::function<void()> check_stop;
@@ -64,6 +63,7 @@ struct parquet_delete_read_options {
   std::function<void(duckdb::CachingFileHandle&)> verify_remote;
   // Test rendezvous after decoding a nonempty batch, before reserving its rows.
   std::function<void()> after_decode_for_testing;
+  bool verify_unbound_trailer = false;
 };
 
 // Called before decoding: validate format-specific schema, reserve output budget,
@@ -72,7 +72,11 @@ using parquet_delete_bind =
   std::function<std::vector<uint64_t>(std::vector<parquet_delete_column> const&, uint64_t)>;
 
 // @p row_group is the index, in the file, of the row group the batch was decoded from.
-using parquet_delete_consumer = std::function<void(duckdb::DataChunk&, uint64_t row_group)>;
+// Each batch carries its absolute first row in the delete file. Workers own disjoint ranges.
+using parquet_delete_consumer =
+  std::function<void(uint64_t offset, duckdb::DataChunk&, uint64_t row_group)>;
+// True when one consumer will receive the entire file in physical order.
+using parquet_delete_consumer_factory = std::function<parquet_delete_consumer(bool in_file_order)>;
 
 // The factory runs on the caller's thread once per worker. Each consumer receives
 // batches from its worker only. Consumers may overlap. A callback admitted
@@ -89,7 +93,7 @@ void read_parquet_delete_batches(duckdb::ClientContext& context,
                                  duckdb::OpenFileInfo file,
                                  parquet_delete_read_options const& options,
                                  parquet_delete_bind const& bind,
-                                 std::function<parquet_delete_consumer()> const& make_consumer);
+                                 parquet_delete_consumer_factory const& make_consumer);
 
 /// A TaskExecutor task that runs one callable. A cancelled task drops it without running it.
 class delete_scan_task : public duckdb::BaseExecutorTask {

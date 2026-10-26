@@ -748,10 +748,12 @@ struct preparation_options : block_base<preparation_options> {
       .describe("cap on in-flight metadata preparation jobs")
       .build();
   /// 0 = unlimited.
-  config_option<std::size_t> max_inflight_dv_jobs =
-    option<std::size_t>("max_inflight_dv_jobs")
-      .describe("cap on in-flight DV preparation jobs")
-      .build();
+  config_option<std::size_t> max_permits = option<std::size_t>("max_permits")
+                                             .describe("cap on statement-wide preparation permits")
+                                             .build();
+  config_option<std::size_t> max_inflight_dv_jobs = option<std::size_t>("max_inflight_dv_jobs")
+                                                      .describe("deprecated alias for max_permits")
+                                                      .build();
   config_option<std::size_t> lookahead_batches =
     option<std::size_t>("lookahead_batches")
       .validate(positive<std::size_t>{})
@@ -793,6 +795,7 @@ struct preparation_options : block_base<preparation_options> {
   auto fields()
   {
     return field_list(max_inflight_metadata_jobs,
+                      max_permits,
                       max_inflight_dv_jobs,
                       lookahead_batches,
                       max_control_work,
@@ -806,6 +809,11 @@ struct preparation_options : block_base<preparation_options> {
 
   void validate(std::string_view path) const
   {
+    if (max_permits.has_value() && max_inflight_dv_jobs.has_value() &&
+        max_permits.get() != max_inflight_dv_jobs.get()) {
+      throw config_error("'" + join_path(path, max_inflight_dv_jobs.key()) +
+                         "': conflicts with max_permits");
+    }
     // Unset counts take the defaults scan_manager::preparation_config resolves them to.
     scan_manager::preparation_config resolved;
     if (auto const* workers = native_reader_workers.get_if()) {
