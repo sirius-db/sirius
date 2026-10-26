@@ -583,8 +583,10 @@ class parquet_batch_coalescer : public batch_coalescer {
     bool const schema_changed =
       !file->row_groups.empty() && !_slices.empty() &&
       (_run_original_schema != file->original_schema || _run_arrow_schema != file->arrow_schema);
+    auto const* mapped_file =
+      dynamic_cast<mapped_parquet_visibility const*>(file->dependencies().front().visibility.get());
     bool const mapping_changed =
-      !_slices.empty() &&
+      !_slices.empty() && !(mapped_file && _run_mapping == file->field_mapping) &&
       ((_run_mapping && file->field_mapping) ? !_run_mapping->compatible_with(*file->field_mapping)
                                              : _run_mapping != file->field_mapping);
     // Plain virtual scans may choose the same replacement carrier independently
@@ -595,6 +597,14 @@ class parquet_batch_coalescer : public batch_coalescer {
       !_run_mapping && !file->field_mapping && _run_reader_options && file->reader_options &&
       _run_reader_options->get_column_names() == file->reader_options->get_column_names() &&
       _run_reader_options->get_column_indices() == file->reader_options->get_column_indices();
+    bool const same_mapped_projection =
+      !_slices.empty() && _run_reader_options != file->reader_options && mapped_file &&
+      mapped_file->mapping == file->field_mapping &&
+      dynamic_cast<mapped_parquet_visibility const*>(_dependencies.back().visibility.get()) &&
+      _run_mapping && file->field_mapping && !mapping_changed && _run_reader_options &&
+      file->reader_options &&
+      _run_reader_options->get_column_names() == file->reader_options->get_column_names() &&
+      _run_reader_options->get_column_indices() == file->reader_options->get_column_indices();
     if (!_slices.empty() &&
         (schema_changed || _partition_values != file->partition_values ||
          _disable_pushdown != file->disable_filter_pushdown ||
@@ -603,7 +613,8 @@ class parquet_batch_coalescer : public batch_coalescer {
          // The reader takes a file that stores row lineage alone. A control quantum continues
          // the same file, so only a new input cuts here.
          (cursor == 0 && (_run_stores_row_lineage || file->stores_row_lineage)) ||
-         (_run_reader_options != file->reader_options && !same_virtual_projection) ||
+         (_run_reader_options != file->reader_options && !same_virtual_projection &&
+          !same_mapped_projection) ||
          mapping_changed)) {
       auto batch = emit_current();
       if (schema_changed && _counters)
@@ -797,7 +808,11 @@ class parquet_batch_coalescer : public batch_coalescer {
     auto split            = std::make_unique<parquet_split_info>(std::move(hints));
     split->rg_slices      = std::move(_slices);
     split->reader_options = std::move(reader_options);
-    split->field_mapping  = _run_mapping;
+    // A compatible successor can trigger the byte cap before contributing a row group.
+    // Bind the emitted mapping to a file actually present in this batch.
+    auto const* witness =
+      dynamic_cast<mapped_parquet_visibility const*>(_dependencies.front().visibility.get());
+    split->field_mapping = witness ? witness->mapping : _run_mapping;
     split->set_column_chunk_byte_ranges(std::move(per_slice_ranges));
     split->plan                       = _plan;
     split->source_kind                = _source_kind;
@@ -1037,7 +1052,7 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
     _requires_file_visibility(source_kind == parquet_source_kind::ICEBERG)
 {
   _catalogue = std::make_shared<static_predicate_catalogue const>(
-    execution_contract(), 1, std::vector<table_filter_conjunct>{});
+    execution_contract(), _info->materialization_generation, std::vector<table_filter_conjunct>{});
   auto const& bind = static_cast<parquet_ingestible_table_info const&>(table_info());
 
   // Any non-trivial scan shape — reader-side projection (incl. a pruned/reordered
@@ -1229,8 +1244,11 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
       // batch has to rebuild a filter expression: each conjunct is lowered to
       // Sirius AST once, and a conjunct whose column can arrive as the answer
       // records where to read it instead.
-      _catalogue = std::make_shared<static_predicate_catalogue const>(
-        execution_contract(), 1, std::move(catalogue), answerable_positions);
+      _catalogue =
+        std::make_shared<static_predicate_catalogue const>(execution_contract(),
+                                                           _info->materialization_generation,
+                                                           std::move(catalogue),
+                                                           answerable_positions);
     }
   }
 
@@ -1530,7 +1548,7 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
                                      bool /*clear_missing*/) {
     materialization_program program;
     program.contract   = _info->contract_id;
-    program.generation = 1;
+    program.generation = _info->materialization_generation;
     program.input_types.emplace();
     for (auto const& column : _plan->data_columns) {
       auto const& field = requirements.at(column.primary_idx);
@@ -1571,7 +1589,7 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   if (_info->physical_schema) {
     materialization_program schema_program;
     schema_program.contract   = execution_contract();
-    schema_program.generation = 1;
+    schema_program.generation = _info->materialization_generation;
     mapping_request schema_request{rule_set_id::iceberg_field_id_v1,
                                    resolved_metadata,
                                    file_path,
@@ -1693,7 +1711,7 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
 
   materialization_program name_program;
   name_program.contract   = execution_contract();
-  name_program.generation = 1;
+  name_program.generation = _info->materialization_generation;
   mapping_request name_request{
     rule_set_id::parquet_name_v1, resolved_metadata, file_path, *_plan, std::move(name_program)};
   name_request.bound_types        = _info->bound_types;
@@ -2752,15 +2770,26 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   auto const& physical = dynamic_cast<parquet_split_info const&>(info);
   if (physical.field_mapping) {
     auto const& mapping = *physical.field_mapping;
-    if (mapping.program().contract != _info->contract_id)
+    if (mapping.program().contract != _info->contract_id ||
+        mapping.program().generation != _info->materialization_generation)
       throw transparent::classified_execution_error(transparent::late_failure_cause::certificate,
                                                     "mapped split belongs to another scan");
-    for (auto const& slice : physical.rg_slices)
-      if (slice.file_metadata != mapping.metadata()->file_metadata() || !slice.datasource ||
-          slice.datasource->get_io_object().identity_cache_key() != mapping.identity())
+    auto const dependencies = info.dependencies();
+    for (size_t i = 0; i < physical.rg_slices.size(); ++i) {
+      auto const& slice = physical.rg_slices[i];
+      auto const* witness =
+        i < dependencies.size()
+          ? dynamic_cast<mapped_parquet_visibility const*>(dependencies[i].visibility.get())
+          : nullptr;
+      auto const& file_mapping = witness ? witness->mapping : physical.field_mapping;
+      if (!file_mapping ||
+          (file_mapping != physical.field_mapping && !mapping.compatible_with(*file_mapping)) ||
+          slice.file_metadata != file_mapping->metadata()->file_metadata() || !slice.datasource ||
+          slice.datasource->get_io_object().identity_cache_key() != file_mapping->identity())
         throw transparent::classified_execution_error(
           transparent::late_failure_cause::certificate,
           "mapped split does not match its approved file");
+    }
   }
   // Preserve mapped-split diagnostics before the generic certificate check.
   // Both checks consume retained evidence before either decoder is dispatched.
@@ -2774,7 +2803,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   std::call_once(_materializer_once, [&] {
     auto program                    = std::make_shared<materialization_program>();
     program->contract               = execution_contract();
-    program->generation             = 1;
+    program->generation             = _info->materialization_generation;
     program->catalogue              = _catalogue;
     program->predicates             = _catalogue->size();
     program->input_layout           = execution_layout(false);
@@ -3174,7 +3203,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     auto progress = decoded_execution(ast_expression.has_value(), false);
     materialization_program program;
     program.contract               = execution_contract();
-    program.generation             = 1;
+    program.generation             = _info->materialization_generation;
     program.catalogue              = _catalogue;
     program.predicates             = _catalogue->size();
     program.validate_output_schema = false;
@@ -3247,7 +3276,7 @@ void parquet_scan_core::record_resident_execution(filtered_table& batch) const
                             {batch.state, batch.predicate_columns, batch.predicates_enforced},
                             _catalogue->residual(),
                             execution_contract(),
-                            1);
+                            _info->materialization_generation);
   auto& record    = translated.facts;
   record.producer = execution_record_producer::resident;
   // Invalid legacy answers retain their established fallback. Qualified resident
@@ -3296,7 +3325,7 @@ scan_execution_record parquet_scan_core::decoded_execution(bool static_filter_ap
 {
   scan_execution_record record;
   record.contract                = execution_contract();
-  record.generation              = 1;
+  record.generation              = _info->materialization_generation;
   record.producer                = execution_record_producer::parquet;
   record.authoritative           = true;
   record.logical_schema_complete = true;
@@ -3332,7 +3361,7 @@ scan_execution_record parquet_scan_core::execution_progress(filtered_table const
                             {input.state, input.predicate_columns, input.predicates_enforced},
                             _catalogue->residual(),
                             execution_contract(),
-                            1,
+                            _info->materialization_generation,
                             &required);
   if (selected.used_producer &&
       (!selected.facts.layout_width || *selected.facts.layout_width != input.table.n_columns()))
@@ -3410,7 +3439,7 @@ std::unique_ptr<cudf::table> parquet_scan_core::post_filter_and_project(
   auto const progress = execution_progress(input);
   materialization_program program;
   program.contract               = execution_contract();
-  program.generation             = 1;
+  program.generation             = _info->materialization_generation;
   program.validate_output_schema = false;
   program.predicates             = _catalogue->size();
   program.catalogue              = _catalogue;

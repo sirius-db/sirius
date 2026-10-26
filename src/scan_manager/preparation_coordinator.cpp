@@ -18,6 +18,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "exec/thread_util.hpp"
+#include "op/scan/ready_input_coalescer.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -1380,10 +1381,29 @@ bool preparation_coordinator::state::advance_result(lock_type& lock)
     source.active_result = index;
     if (source.asynchronous)
       return submit_coalescing(lock, slot.source_id, coalescing_operation::kind::advance, index);
+    auto* coalescer = source.hooks.coalescer.get();
+    auto* sharing   = dynamic_cast<op::scan::ready_input_coalescer*>(coalescer);
     lock.unlock();
-    auto step = slot.input
-                  ? source.hooks.coalescer->advance(*slot.input, slot.cursor, options.drain_quantum)
-                  : op::scan::batch_coalescer::cursor_step{nullptr, true};
+    op::scan::batch_coalescer::cursor_step step{nullptr, true};
+    if (slot.input) {
+      step = sharing ? sharing->advance_input(*slot.input, slot.cursor, options.drain_quantum)
+                     : coalescer->advance(*slot.input, slot.cursor, options.drain_quantum);
+      if (sharing && step.finished && sharing->can_share(*slot.input)) {
+        bool successor_ready = false;
+        lock.lock();
+        if (!gate->closed) {
+          for (auto candidate : ready_results) {
+            auto const& next = slots[candidate];
+            if (next.source_id == slot.source_id && next.input && !next.unit) {
+              successor_ready = sharing->can_share(*next.input);
+              break;
+            }
+          }
+        }
+        lock.unlock();
+        sharing->finish_input(step, successor_ready);
+      }
+    }
     lock.lock();
     bool const emitted = static_cast<bool>(step.batch);
     queue_batch(lock, slot.source_id, std::move(step.batch));

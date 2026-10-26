@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <memory_resource>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -20,7 +21,8 @@ namespace sirius::op::scan {
 using arrow_metadata_lengths = std::unordered_map<char const*, std::size_t>;
 
 // Owns the C Data tree and capacity through readiness and the final async read.
-// Release callbacks must be thread-neutral. See scan.md#arrow-input-contract.
+// Keep the tree and backing immutable and make release callbacks thread-neutral.
+// Validation caches payload checks only for the trusted-host path.
 class owned_arrow_batch {
  public:
   owned_arrow_batch(ArrowSchema& schema,
@@ -48,6 +50,9 @@ class owned_arrow_batch {
                                               materialization_program const&,
                                               exec::retire_lane&,
                                               rmm::device_async_resource_ref);
+  std::vector<cudf::data_type> const& validated_types() const;
+  mutable std::once_flag validation_once;
+  mutable std::vector<cudf::data_type> types;
   ArrowSchema schema{};
   ArrowArray array{};
   // Destroyed last, after root callbacks, leases, staging and backing owners.
@@ -70,6 +75,10 @@ void validate_arrow_binding(arrow_bound_schema const&, materialization_program c
 
 std::vector<cudf::data_type> validate_arrow_host_flat(
   ArrowSchema const&, ArrowArray const&, arrow_metadata_lengths const& metadata_lengths = {});
+// Compare a validated flat schema with a bound program, including decimal precision.
+void validate_arrow_bound_schema(ArrowSchema const&,
+                                 std::span<cudf::data_type const>,
+                                 materialization_program const&);
 // Conservative PMR storage for a validated flat input, including allocation alignment.
 std::size_t arrow_import_staging_bytes(ArrowArray const&, std::span<cudf::data_type const>);
 // The caller keeps the lane, stream and output MR/backing alive through output

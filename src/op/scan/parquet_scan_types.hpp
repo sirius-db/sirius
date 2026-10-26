@@ -68,6 +68,12 @@ class dynamic_filter_snapshot;
 
 namespace sirius::op::scan {
 
+// A mapped adapter can share a decoder across files only while each slice still
+// owns the field mapping compiled against its own footer and object version.
+struct mapped_parquet_visibility : prepared_visibility {
+  std::shared_ptr<field_id_mapping const> mapping;
+};
+
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
@@ -94,6 +100,7 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   // iceberg_flat_v1 rules exported from trusted DuckDB binding, in P-space.
   std::optional<std::vector<field_requirement>> field_mapping_requirements;
   field_mapping_preparer prepare_field_mapping;
+  uint64_t materialization_generation = 1;
   std::unordered_set<std::string> files_without_partition_values;
   bound_table_scan physical_contract;
   leaf_set semantic_columns;

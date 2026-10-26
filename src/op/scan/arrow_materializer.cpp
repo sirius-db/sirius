@@ -98,7 +98,7 @@ namespace {
 {
   throw std::invalid_argument("unsupported or invalid arrow_host_flat_v1 input");
 }
-cudf::data_type type_for(std::string_view f)
+cudf::data_type type_for(std::string_view f, bool allow_narrow_decimal = false)
 {
   using T = cudf::type_id;
   if (f == "b") return cudf::data_type{T::BOOL8};
@@ -122,14 +122,22 @@ cudf::data_type type_for(std::string_view f)
     int32_t precision = 0, scale = 0;
     auto p = std::from_chars(f.data() + 2, f.data() + f.size(), precision);
     if (p.ec != std::errc{} || p.ptr == f.data() + f.size() || *p.ptr != ',') invalid();
-    auto s = std::from_chars(p.ptr + 1, f.data() + f.size(), scale);
-    if (s.ec != std::errc{} ||
-        (s.ptr != f.data() + f.size() &&
-         std::string_view(s.ptr, f.data() + f.size() - s.ptr) != ",128") ||
-        precision < 1 || precision > 38 || scale == std::numeric_limits<int32_t>::min())
+    auto s             = std::from_chars(p.ptr + 1, f.data() + f.size(), scale);
+    auto suffix        = std::string_view(s.ptr, f.data() + f.size() - s.ptr);
+    auto bits          = suffix.empty() || suffix == ",128" ? 128
+                         : suffix == ",64"                  ? 64
+                         : suffix == ",32"                  ? 32
+                                                            : 0;
+    auto max_precision = bits == 32 ? 9 : bits == 64 ? 18 : 38;
+    if (s.ec != std::errc{} || !bits || precision < 1 || precision > max_precision ||
+        scale == std::numeric_limits<int32_t>::min() ||
+        (bits != 128 && (!allow_narrow_decimal || scale < 0 || scale > precision)))
       invalid();
     // Preserve the unscaled integer; cuDF stores the negated Arrow scale.
-    return cudf::data_type{T::DECIMAL128, -scale};
+    return cudf::data_type{bits == 32   ? T::DECIMAL32
+                           : bits == 64 ? T::DECIMAL64
+                                        : T::DECIMAL128,
+                           -scale};
   }
   invalid();
 }
@@ -356,7 +364,8 @@ std::vector<cudf::data_type> validate_flat(ArrowSchema const& schema,
         (a.length > std::numeric_limits<cudf::size_type>::max() ||
          a.offset > std::numeric_limits<cudf::size_type>::max() - array.offset - array.length))
       invalid();
-    auto type    = type_for(s.format);
+    // Narrow decimal payloads are supported by the trusted-host importer.
+    auto type    = type_for(s.format, payload && !proven_extents);
     bool strings = type.id() == cudf::type_id::STRING;
     if (payload && strings && array.length >= std::numeric_limits<cudf::size_type>::max())
       invalid();
@@ -375,7 +384,7 @@ std::vector<cudf::data_type> validate_flat(ArrowSchema const& schema,
     if (strings && array.length) {
       detail::arrow_string_offsets offsets(s.format, a.buffers[1]);
       auto first = offsets[begin];
-      if (array.length == std::numeric_limits<cudf::size_type>::max() || first < 0) invalid();
+      if (first < 0) invalid();
       auto previous = first;
       offsets.for_each(begin, end, [&](int64_t, int64_t value) {
         if (value < previous) invalid();
@@ -383,17 +392,30 @@ std::vector<cudf::data_type> validate_flat(ArrowSchema const& schema,
       });
       auto bytes = detail::arrow_string_window_size(first, previous);
       if (bytes && !a.buffers[2]) invalid();
-    } else if (type.id() == cudf::type_id::DECIMAL128) {
+    } else if (type.id() == cudf::type_id::DECIMAL32 || type.id() == cudf::type_id::DECIMAL64 ||
+               type.id() == cudf::type_id::DECIMAL128) {
       int precision = 0;
       std::string_view format(s.format);
       (void)std::from_chars(format.data() + 2, format.data() + format.size(), precision);
       __uint128_t limit = 1;
       for (int digit = 0; digit < precision; ++digit)
         limit *= 10;
+      auto bytes = cudf::size_of(type);
       for (auto row = begin; row < end; ++row) {
         if (validity && !(validity[row / 8] & (1U << (row % 8)))) continue;
+        auto* source = static_cast<uint8_t const*>(a.buffers[1]) + row * bytes;
         __int128_t value;
-        std::memcpy(&value, static_cast<uint8_t const*>(a.buffers[1]) + row * 16, 16);
+        if (bytes == 4) {
+          int32_t v;
+          std::memcpy(&v, source, sizeof(v));
+          value = v;
+        } else if (bytes == 8) {
+          int64_t v;
+          std::memcpy(&v, source, sizeof(v));
+          value = v;
+        } else {
+          std::memcpy(&value, source, sizeof(value));
+        }
         auto magnitude = static_cast<__uint128_t>(value);
         if (value < 0) magnitude = __uint128_t{0} - magnitude;
         if (magnitude >= limit) invalid();
@@ -618,10 +640,17 @@ std::size_t arrow_import_staging_bytes(ArrowArray const& array,
   return total;
 }
 
+std::vector<cudf::data_type> const& owned_arrow_batch::validated_types() const
+{
+  std::call_once(validation_once,
+                 [&] { types = validate_arrow_host_flat(schema, array, metadata_lengths); });
+  return types;
+}
 std::vector<cudf::data_type> owned_arrow_batch::input_types() const
 {
-  return validate_flat(schema, array, metadata_lengths, !source);
+  return source ? validate_flat(schema, array, metadata_lengths, false) : validated_types();
 }
+
 arrow_input_estimate owned_arrow_batch::estimate() const
 {
   if (!source) throw std::logic_error("Arrow estimate requires an allocation profile");
@@ -640,7 +669,7 @@ arrow_input_estimate owned_arrow_batch::estimate() const
 std::size_t owned_arrow_batch::estimated_device_bytes() const
 {
   if (source) return estimate().destination;
-  auto types        = input_types();
+  auto const& types = validated_types();
   std::size_t total = 0;
   auto add          = [&](uint64_t count, uint64_t width) {
     if (count > (std::numeric_limits<std::size_t>::max() - total) / width)
@@ -674,18 +703,39 @@ void owned_arrow_batch::validate_for(materialization_program const& program) con
 {
   if (!capacity || !schema.release || !array.release || !program.contract || !program.generation)
     throw std::invalid_argument("Arrow import requires admitted input and program");
-  if (program.arrow_schema) {
-    if (!source) throw std::invalid_argument("arrow_layout_unsupported: source profile missing");
-    validate_arrow_binding(*program.arrow_schema, program);
-    (void)validate_arrow_source(schema, array, *source, *program.arrow_schema, metadata_lengths);
-  } else if (source) {
-    throw transparent::arrow_schema_drift_error("qualified input has no bound storage schema");
+  if (!source) {
+    if (program.arrow_schema)
+      throw std::invalid_argument("arrow_layout_unsupported: source profile missing");
+    validate_arrow_bound_schema(schema, validated_types(), program);
+    return;
   }
+  if (!program.arrow_schema)
+    throw transparent::arrow_schema_drift_error("qualified input has no bound storage schema");
+  validate_arrow_binding(*program.arrow_schema, program);
+  (void)validate_arrow_source(schema, array, *source, *program.arrow_schema, metadata_lengths);
   auto types = input_types();
-  if (!program.input_types || types != *program.input_types)
+  validate_arrow_bound_schema(schema, types, program);
+  if (array.length > std::numeric_limits<cudf::size_type>::max() ||
+      (array.length == std::numeric_limits<cudf::size_type>::max() &&
+       std::any_of(
+         types.begin(), types.end(), [](auto type) { return type.id() == cudf::type_id::STRING; })))
+    throw transparent::classified_execution_error(
+      transparent::late_failure_cause::resource,
+      "arrow_batch_too_large: Arrow rows exceed the destination row or string-offset limit");
+}
+
+void validate_arrow_bound_schema(ArrowSchema const& schema,
+                                 std::span<cudf::data_type const> types,
+                                 materialization_program const& program)
+{
+  if (!program.input_types ||
+      !std::equal(
+        types.begin(), types.end(), program.input_types->begin(), program.input_types->end()))
     throw transparent::arrow_schema_drift_error("Arrow schema does not match its bound program");
   for (std::size_t i = 0; i < types.size(); ++i) {
-    if (types[i].id() != cudf::type_id::DECIMAL128) continue;
+    if (types[i].id() != cudf::type_id::DECIMAL32 && types[i].id() != cudf::type_id::DECIMAL64 &&
+        types[i].id() != cudf::type_id::DECIMAL128)
+      continue;
     int precision = 0;
     std::string_view format(schema.children[i]->format);
     (void)std::from_chars(format.data() + 2, format.data() + format.size(), precision);
@@ -694,14 +744,6 @@ void owned_arrow_batch::validate_for(materialization_program const& program) con
       throw transparent::arrow_schema_drift_error(
         "Arrow decimal precision does not match its bound program");
   }
-  if (source && (array.length > std::numeric_limits<cudf::size_type>::max() ||
-                 (array.length == std::numeric_limits<cudf::size_type>::max() &&
-                  std::any_of(types.begin(), types.end(), [](auto type) {
-                    return type.id() == cudf::type_id::STRING;
-                  }))))
-    throw transparent::classified_execution_error(
-      transparent::late_failure_cause::resource,
-      "arrow_batch_too_large: Arrow rows exceed the destination row or string-offset limit");
 }
 
 materialized_batch import_arrow_host(std::shared_ptr<owned_arrow_batch> input,
