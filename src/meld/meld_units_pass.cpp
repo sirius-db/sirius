@@ -94,13 +94,17 @@ std::unique_ptr<meld_unit> unit_for(op::sirius_physical_ungrouped_aggregate cons
     }
     input_types = &step->types;
   }
+  std::vector<ast::aggregate const*> aggregates;
   for (auto const& expression : aggregate.aggregates) {
     if (!expression->holds<ast::aggregate>()) {
       why = "it computes something other than aggregates";
       return nullptr;
     }
-    links.aggregates.push_back(&expression->get<ast::aggregate>());
+    aggregates.push_back(&expression->get<ast::aggregate>());
   }
+  auto partials = partials_of(aggregates, why);
+  if (!partials) { return nullptr; }
+  links.partials = std::move(*partials);
 
   auto plan = write_meld_plan(links, why);
   if (!plan) { return nullptr; }
