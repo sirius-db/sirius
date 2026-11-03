@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-// Ungrouped aggregates handed to Meld (SET meld_units = true), against DuckDB on the CPU, over a
-// lineitem of doubles. Every value is dyadic and small, so every sum is exact whatever order the
-// batches are added in, and the answers compare exactly.
+// Aggregates, grouped and not, handed to Meld (SET meld_units = true), against DuckDB on the CPU,
+// over a lineitem of doubles and a few integer and date keys. Every value is dyadic and small, so
+// every sum is exact whatever order the batches are added in, and the answers compare exactly.
 
 #include "meld/meld_unit.hpp"
 
@@ -36,7 +36,10 @@ class MeldUnitsFixture : public sirius::test::GpuExecutionFixture {
       "CREATE TABLE lineitem AS SELECT "
       "(i % 50)::DOUBLE AS l_quantity, "
       "((i % 97) * 0.25)::DOUBLE AS l_extendedprice, "
-      "((i % 11) * 0.0078125)::DOUBLE AS l_discount "
+      "((i % 11) * 0.0078125)::DOUBLE AS l_discount, "
+      "(i % 7 + 1)::INTEGER AS l_linenumber, "
+      "CASE WHEN i % 5 = 0 THEN NULL ELSE i % 1009 END::BIGINT AS l_suppkey, "
+      "DATE '1994-01-01' + (i % 30)::INTEGER AS l_shipdate "
       "FROM range(200000) t(i);");
     run_ok("CHECKPOINT;");
     run_ok("SET meld_units = true;");
@@ -191,6 +194,50 @@ TEST_CASE_METHOD(MeldSpecialValuesFixture,
   compare_in_meld(
     "SELECT count(*), count(p), sum(p), avg(q), min(p), max(q) FROM special "
     "WHERE q > 2 AND q < 3");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs a grouped COUNT(*), SUM, AVG, MIN and MAX",
+                 "[meld_units][integration]")
+{
+  compare_in_meld(
+    "SELECT l_linenumber, count(*), sum(l_extendedprice), avg(l_discount), min(l_quantity), "
+    "max(l_extendedprice * l_discount) FROM lineitem WHERE l_quantity >= 10 "
+    "GROUP BY l_linenumber");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld groups the NULL keys together",
+                 "[meld_units][integration]")
+{
+  compare_in_meld(
+    "SELECT l_suppkey, count(*), count(l_suppkey), sum(l_quantity) FROM lineitem "
+    "WHERE l_discount > 0.03 GROUP BY l_suppkey");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs a Q6 grouped by two keys, one a date",
+                 "[meld_units][integration]")
+{
+  compare_in_meld(
+    "SELECT l_linenumber, l_shipdate, sum(l_extendedprice * l_discount) AS revenue "
+    "FROM lineitem WHERE l_quantity < 24 AND l_discount BETWEEN 0.0390625 AND 0.0625 "
+    "GROUP BY l_linenumber, l_shipdate");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld does not support a floating point key",
+                 "[meld_units][integration]")
+{
+  compare_without_meld("SELECT l_quantity, count(*) FROM lineitem GROUP BY l_quantity");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld does not support a COUNT(DISTINCT)",
+                 "[meld_units][integration]")
+{
+  compare_without_meld(
+    "SELECT l_linenumber, count(DISTINCT l_suppkey) FROM lineitem GROUP BY l_linenumber");
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,

@@ -54,7 +54,8 @@ class meld_unit {
                                           std::vector<std::string> column_names,
                                           std::string& why);
 
-  /// The types of the answer's columns, one row of them per batch for an ungrouped aggregate.
+  /// The types of the answer's columns: per batch, a row per group, or one for an ungrouped
+  /// aggregate.
   [[nodiscard]] std::vector<cudf::data_type> const& answer_types() const { return _answer_types; }
 
   [[nodiscard]] std::string const& plan() const { return _plan; }
