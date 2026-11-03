@@ -300,7 +300,7 @@ class plan_builder {
 
   /// A comparison of floats as DuckDB orders them, where a NaN equals a NaN and is greater than
   /// every other value; Meld compares them as IEEE 754 does, where a NaN is unordered.
-  value float_comparison(sirius::comparison_type op, value left, value right)
+  value float_comparison(sirius::comparison_type op, value const& left, value const& right)
   {
     using sirius::comparison_type;
     switch (op) {
