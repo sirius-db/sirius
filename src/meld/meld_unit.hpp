@@ -27,10 +27,20 @@
 #include <cuda/stream>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
+
+namespace cucascade {
+class idata_representation;
+}  // namespace cucascade
+
+namespace simpatico {
+class compressed_table;
+}  // namespace simpatico
 
 namespace sirius::meld {
 
@@ -80,6 +90,24 @@ class meld_unit {
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref const& mr) const;
 
+  /**
+   * @brief Runs the plan over a compressed batch on the GPU, whose column `i` is column
+   * `columns[i]` of @p batch.
+   *
+   * Meld reads a column as Simpatico stored it where Meld decodes its plan, decoding each value
+   * where the plan reads it. Simpatico decodes the other columns first, and a column stored
+   * narrower than the plan reads it is widened. @p batch has to outlive the call.
+   */
+  [[nodiscard]] std::unique_ptr<cudf::table> run(simpatico::compressed_table const& batch,
+                                                 std::span<std::size_t const> columns,
+                                                 ::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref const& mr) const;
+
+  /// Runs the plan over a batch's data: a table on the GPU, or a compressed one there.
+  [[nodiscard]] std::unique_ptr<cudf::table> run(cucascade::idata_representation const& batch,
+                                                 ::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref const& mr) const;
+
   /// How many batches every unit in this process has run over.
   static std::uint64_t batches_run();
 
@@ -89,6 +117,9 @@ class meld_unit {
 
   /// How many rows every unit in this process has answered with, over every batch.
   static std::uint64_t rows_answered();
+
+  /// How many columns every unit in this process has read as they were compressed.
+  static std::uint64_t columns_read_encoded();
 
  private:
   meld_unit(std::string plan,

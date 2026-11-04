@@ -33,7 +33,11 @@
 
 #include <cuda_runtime_api.h>
 
+#include <api/simpatico_codegen.hpp>
+
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -358,6 +362,42 @@ TEST_CASE("meld_unit reads a sliced batch from its offset", "[meld_unit]")
     unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   CHECK(scalar_at<double>(answer->view().column(0)) == 3.75 * 0.5);
   CHECK(scalar_at<std::int64_t>(answer->view().column(1)) == 1);
+}
+
+TEST_CASE("meld_unit decodes the columns of a compressed batch as it runs", "[meld_unit]")
+{
+  auto unit = checked(filtered_sum_plan);
+  std::vector<double> xs;
+  std::vector<bool> valid;
+  std::vector<double> ys;
+  double total            = 0.0;
+  std::int64_t rows_taken = 0;
+  for (int row = 0; row < 5000; ++row) {
+    xs.push_back(0.25 * (row % 29));
+    valid.push_back(row % 7 != 2);
+    ys.push_back(0.5 * (row % 13));
+    if (valid.back() && xs.back() < 4.0) {
+      total += xs.back() * ys.back();
+      ++rows_taken;
+    }
+  }
+  auto x = doubles(xs, valid);
+  auto y = doubles(ys);
+  // A layout Meld reads where it lies, and one it does not, so the batch binds both ways.
+  auto compressed =
+    simpatico::compress_with_plan(cudf::table_view({y->view(), x->view()}),
+                                  "input -> identity\n---\n"
+                                  "input -> for -> deltas, references\nfor.deltas -> bitpack\n",
+                                  cudf::get_default_stream(),
+                                  cudf::get_current_device_resource_ref());
+  std::array<std::size_t, 2> const columns{1, 0};
+
+  auto const encoded_before = sirius::meld::meld_unit::columns_read_encoded();
+  auto answer               = unit->run(
+    compressed, columns, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  CHECK(sirius::meld::meld_unit::columns_read_encoded() == encoded_before + 1);
+  CHECK(scalar_at<double>(answer->view().column(0)) == total);
+  CHECK(scalar_at<std::int64_t>(answer->view().column(1)) == rows_taken);
 }
 
 TEST_CASE("meld_unit refuses a plan that reads a column the batches do not have", "[meld_unit]")
