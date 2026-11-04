@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "codegen/bridge/fused_tree_build.hpp"
+#include "codegen/bridge/meld_backend.hpp"
 #include "codegen/codegen_bridge.hpp"
 #include "codegen/decode/masked_launch.hpp"
 #include "codegen/plan/bitjoin_layout.hpp"
@@ -469,13 +470,42 @@ struct bound_fused_region {
   codegen::jit::LabeledBuffers labeled;
 };
 
+// The RawFused rep a Raw passthrough leaf's buffers live in, parked on its parent's channels, or
+// nullptr.
+compressed_representation const* raw_passthrough_rep(FusedNodeOrigin const& origin,
+                                                     PlanTree const& tree)
+{
+  if (origin.parent_node >= tree.nodes.size()) return nullptr;
+  auto const& parent = tree.nodes[origin.parent_node];
+  for (auto const& [path, crep] : parent.channels) {
+    if (crep && port_for_output_path(parent, path) == origin.parent_channel) return crep.get();
+  }
+  return nullptr;
+}
+
+// The rep that gives a fused region's decoded type and num_rows. Some intermediate fuse nodes
+// store nothing and own no rep; their children own the reps. In that case, the first non-null rep
+// in the fused preorder provides them, else a Raw passthrough's rep parked in its parent's
+// channels (ZigZag over a Raw leaf owns no other).
+compressed_representation const& region_rep(PlanTree const& tree,
+                                            NodeId root_nid,
+                                            BuiltFusedTree const& built)
+{
+  if (auto const* rep = node_rep(root_nid, tree)) return *rep;
+  for (auto const& origin : built.preorder) {
+    if (origin.is_raw_passthrough || origin.plan_node >= tree.nodes.size()) continue;
+    if (auto const* rep = node_rep(origin.plan_node, tree)) return *rep;
+  }
+  for (auto const& origin : built.preorder) {
+    if (!origin.is_raw_passthrough) continue;
+    if (auto const* rep = raw_passthrough_rep(origin, tree)) return *rep;
+  }
+  throw std::runtime_error("codegen decompress: no rep at root node " + std::to_string(root_nid));
+}
+
 // Build one codegen-fused subtree, resolve its metadata, and bind its device buffers (keyed by
 // DFS-preorder node_id) directly from the node-owned reps. Entropy-tail-routed channels are
 // materialized into the caller's shared memo, which keeps them until the walk ends.
-//
-// Some intermediate fuse nodes store nothing and own no rep; their children
-// own the reps. In that case, the first non-null rep in the fused preorder
-// provides the decoded type and num_rows.
 bound_fused_region bind_fused_region(PlanTree const& tree,
                                      NodeId root_nid,
                                      DecodeWalk& walk,
@@ -487,33 +517,7 @@ bound_fused_region bind_fused_region(PlanTree const& tree,
                              std::to_string(root_nid));
   }
 
-  compressed_representation const* root_repr = node_rep(root_nid, tree);
-  if (root_repr == nullptr) {
-    // A ZigZag root stores no rep; find the first non-null rep in the
-    // already-built preorder for metadata, else a Raw passthrough's rep parked
-    // in its parent's channels (ZigZag over a Raw leaf owns no other).
-    for (auto const& origin : built->preorder) {
-      if (!origin.is_raw_passthrough && origin.plan_node < tree.nodes.size()) {
-        root_repr = node_rep(origin.plan_node, tree);
-        if (root_repr) break;
-      }
-    }
-    for (auto const& origin : built->preorder) {
-      if (root_repr != nullptr) break;
-      if (!origin.is_raw_passthrough || origin.parent_node >= tree.nodes.size()) continue;
-      auto const& parent = tree.nodes[origin.parent_node];
-      for (auto const& [path, crep] : parent.channels) {
-        if (crep && port_for_output_path(parent, path) == origin.parent_channel) {
-          root_repr = crep.get();
-          break;
-        }
-      }
-    }
-    if (root_repr == nullptr) {
-      throw std::runtime_error("codegen decompress: no rep at root node " +
-                               std::to_string(root_nid));
-    }
-  }
+  compressed_representation const* root_repr = &region_rep(tree, root_nid, *built);
 
   bound_fused_region region;
   region.root_type = root_repr->decoded_type();
@@ -1517,6 +1521,86 @@ std::size_t dictionary_keys_bytes(cudf::column const& dictionary)
 {
   if (dictionary.num_children() <= cudf::dictionary_column_view::keys_column_index) { return 0; }
   return dictionary.child(cudf::dictionary_column_view::keys_column_index).alloc_size();
+}
+
+std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
+                                                       ::cuda::stream_ref stream,
+                                                       rmm::device_async_resource_ref mr)
+{
+  if (tree.validity.kind == validity_kind::all_null) return std::nullopt;
+  auto const root = root_value_producer(tree);
+  if (root >= tree.nodes.size() || !is_codegen_compressor(tree.nodes[root].op)) {
+    return std::nullopt;
+  }
+  auto const built = build_fused_tree(tree, root);
+  if (!built) return std::nullopt;
+  auto const& rep       = region_rep(tree, root, *built);
+  auto const type       = rep.decoded_type();
+  char const* cxx_dtype = nullptr;
+  switch (type.id()) {
+    case cudf::type_id::INT8: cxx_dtype = "int8_t"; break;
+    case cudf::type_id::INT16: cxx_dtype = "int16_t"; break;
+    case cudf::type_id::INT32:
+    case cudf::type_id::FLOAT32: cxx_dtype = "int32_t"; break;
+    case cudf::type_id::INT64:
+    case cudf::type_id::FLOAT64: cxx_dtype = "int64_t"; break;
+    default: return std::nullopt;
+  }
+  auto scheme = meld::decode_scheme(*built->tree, cxx_dtype);
+  if (!scheme) return std::nullopt;
+  auto const layout = meld::scheme_channels(*scheme);
+  if (!layout) return std::nullopt;
+
+  // A channel of one fused node as the plan stores it, unless the plan encodes it further.
+  auto stored = [&](FusedNodeOrigin const& origin,
+                    std::string const& field) -> std::optional<cudf::column_view> {
+    compressed_representation const* owner = nullptr;
+    if (origin.is_raw_passthrough) {
+      owner = raw_passthrough_rep(origin, tree);
+    } else {
+      owner = node_rep(origin.plan_node, tree);
+      for (auto const& edge : tree.nodes[origin.plan_node].children) {
+        if (edge.channel == field && node_rep(edge.child, tree) != nullptr) return std::nullopt;
+      }
+    }
+    if (owner == nullptr) return std::nullopt;
+    for (auto const& channel : owner->named_channels(stream)) {
+      if (channel.name == field) return channel.view;
+    }
+    return std::nullopt;
+  };
+
+  fused_column_encoding encoding;
+  encoding.scheme   = std::move(*scheme);
+  encoding.type     = type;
+  encoding.num_rows = rep.num_rows;
+  auto synthesized  = std::make_shared<std::vector<rmm::device_buffer>>();
+  for (auto const& channel : *layout) {
+    if (channel.node < 0 || static_cast<std::size_t>(channel.node) >= built->preorder.size()) {
+      return std::nullopt;
+    }
+    auto const& origin = built->preorder[channel.node];
+    if (channel.field == "bp_offsets") {
+      auto const counts = stored(origin, "chunk_count");
+      auto const bits   = stored(origin, "chunk_bits");
+      if (!counts || !bits || bits->size() < counts->size()) return std::nullopt;
+      auto const& offsets = synthesized->emplace_back(
+        bitpack_word_offsets(counts->head<void>(), bits->head<void>(), counts->size(), stream, mr));
+      encoding.channels.push_back({offsets.data(), offsets.size()});
+      continue;
+    }
+    auto const view = stored(origin, channel.field);
+    if (!view) return std::nullopt;
+    encoding.channels.push_back({view->head<void>(),
+                                 static_cast<std::size_t>(view->size()) *
+                                   static_cast<std::size_t>(cudf::size_of(view->type()))});
+  }
+  if (tree.validity.kind == validity_kind::mask) {
+    encoding.validity   = {tree.validity.mask.data(), tree.validity.mask.size()};
+    encoding.null_count = tree.validity.null_count;
+  }
+  encoding.owner = std::move(synthesized);
+  return encoding;
 }
 
 mask_source_status decode_request(mask_decode_request const& request, decode_frame& frame)

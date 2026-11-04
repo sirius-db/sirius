@@ -8,6 +8,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda/stream>
@@ -71,5 +72,13 @@ void launch_decode_fused_tree(codegen::jit::FusedTree const& tree,
                               std::int64_t num_rows,
                               void* out,
                               decode_frame& frame);
+
+/// A bitpack node's `bp_offsets`, which decoders read its packed words through: `num_chunks + 1`
+/// int32 word offsets of its chunks, from its `chunk_count` and `chunk_bits`, written on `stream`.
+rmm::device_buffer bitpack_word_offsets(void const* chunk_count,
+                                        void const* chunk_bits,
+                                        std::int32_t num_chunks,
+                                        ::cuda::stream_ref stream,
+                                        rmm::device_async_resource_ref mr);
 
 }  // namespace simpatico

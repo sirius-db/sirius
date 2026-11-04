@@ -339,6 +339,23 @@ std::optional<std::string> decode_scheme(jit::FusedTree const& tree, char const*
 #endif
 }
 
+std::optional<std::vector<Parameter>> scheme_channels(std::string const& scheme)
+{
+#ifdef SIMPATICO_WITH_MELD
+  auto const description = ::meld::codec::describeDecoder(scheme, {}, nullptr);
+  if (!description) return std::nullopt;
+  std::vector<Parameter> channels;
+  for (auto const& parameter : description->params) {
+    if (parameter.kind != ::meld::codec::KernelParameter::Kind::Channel) continue;
+    channels.push_back({Parameter::Kind::channel, parameter.node, parameter.field});
+  }
+  return channels;
+#else
+  (void)scheme;
+  return std::nullopt;
+#endif
+}
+
 std::optional<DecodeKernel> plain_decode_kernel(jit::FusedTree const& tree, char const* cxx_dtype)
 {
 #ifdef SIMPATICO_WITH_MELD

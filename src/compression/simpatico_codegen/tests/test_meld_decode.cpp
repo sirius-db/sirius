@@ -1,11 +1,19 @@
 // Meld's decoders against NVRTC's, bit for bit, over every closed-form tree of up to two
-// transforms in every element width.
+// transforms in every element width. Also the encoding a Meld unit reads a column in.
 
+#include "api/simpatico_codegen.hpp"
 #include "codegen/bridge/meld_backend.hpp"
 #include "codegen/jit/fused_tree.hpp"
 #include "codegen/jit/kernel_cache.hpp"
 #include "gpu_encode.hpp"
 #include "jit_decode.hpp"
+
+#include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/utilities/default_stream.hpp>
+
+#include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -300,6 +308,194 @@ void test_first_mismatch()
   }
 }
 
+// `values` compressed by the one-column `plan`, NULL at every row `valid` holds false for.
+template <typename T>
+simpatico::compressed_table compress_values(std::vector<T> const& values,
+                                            cudf::type_id type,
+                                            std::string const& plan,
+                                            std::vector<bool> const& valid = {})
+{
+  auto const stream = cudf::get_default_stream();
+  auto column       = cudf::make_numeric_column(
+    cudf::data_type{type},
+    static_cast<cudf::size_type>(values.size()),
+    valid.empty() ? cudf::mask_state::UNALLOCATED : cudf::mask_state::ALL_VALID,
+    stream);
+  codegen_test::rt_check(cudaMemcpy(column->mutable_view().head<void>(),
+                                    values.data(),
+                                    values.size() * sizeof(T),
+                                    cudaMemcpyHostToDevice),
+                         "memcpy values H2D");
+  cudf::size_type nulls = 0;
+  for (std::size_t row = 0; row < valid.size(); ++row) {
+    if (valid[row]) continue;
+    auto const at = static_cast<cudf::size_type>(row);
+    cudf::set_null_mask(column->mutable_view().null_mask(), at, at + 1, false, stream);
+    ++nulls;
+  }
+  if (!valid.empty()) column->set_null_count(nulls);
+  cudf::table_view const table({column->view()});
+  return simpatico::compress_with_plan(
+    table, plan, stream, rmm::mr::get_current_device_resource_ref());
+}
+
+// Meld's decoder of `encoding`'s scheme, which is `tree`'s, over its channels in their order.
+template <typename T>
+std::vector<T> meld_decode_encoding(simpatico::fused_column_encoding const& encoding,
+                                    jit::FusedTree const& tree,
+                                    char const* cxx)
+{
+  expect(simpatico::meld::decode_scheme(tree, cxx) == encoding.scheme,
+         "unexpected scheme:\n" + encoding.scheme);
+  auto const decoder = simpatico::meld::plain_decode_kernel(tree, cxx);
+  expect(decoder.has_value(), "Meld declined the encoding's tree");
+  auto const n = encoding.num_rows;
+  void* out    = nullptr;
+  codegen_test::rt_check(cudaMalloc(&out, static_cast<std::size_t>(n) * sizeof(T)), "cudaMalloc");
+  std::unique_ptr<void, decltype(&cudaFree)> free_out(out, &cudaFree);
+  auto output       = reinterpret_cast<CUdeviceptr>(out);
+  std::int64_t rows = n;
+  std::vector<CUdeviceptr> pointers;
+  pointers.reserve(decoder->parameters.size());
+  std::vector<void*> args;
+  std::size_t next = 0;
+  for (auto const& parameter : decoder->parameters) {
+    switch (parameter.kind) {
+      case simpatico::meld::Parameter::Kind::channel:
+        expect(next < encoding.channels.size(), "the encoding has too few channels");
+        pointers.push_back(reinterpret_cast<CUdeviceptr>(encoding.channels[next++].data));
+        args.push_back(&pointers.back());
+        break;
+      case simpatico::meld::Parameter::Kind::output: args.push_back(&output); break;
+      case simpatico::meld::Parameter::Kind::row_count: args.push_back(&rows); break;
+    }
+  }
+  expect(next == encoding.channels.size(), "the encoding has too many channels");
+  auto const chunks = cc::num_chunks_for(n);
+  unsigned const grid =
+    static_cast<unsigned>((chunks + decoder->chunks_per_block - 1) / decoder->chunks_per_block);
+  codegen_test::rt_check(cudaDeviceSynchronize(), "synchronize the encoding");
+  codegen_test::cu_check(cuLaunchKernel(decoder->kernel->func_for_current_device(),
+                                        grid,
+                                        1,
+                                        1,
+                                        static_cast<unsigned>(decoder->block_threads),
+                                        1,
+                                        1,
+                                        static_cast<unsigned>(decoder->shared_bytes),
+                                        nullptr,
+                                        args.data(),
+                                        nullptr),
+                         "cuLaunchKernel(meld)");
+  codegen_test::cu_check(cuCtxSynchronize(), "cuCtxSynchronize(meld)");
+  std::vector<T> decoded(static_cast<std::size_t>(n));
+  codegen_test::rt_check(
+    cudaMemcpy(decoded.data(), out, decoded.size() * sizeof(T), cudaMemcpyDeviceToHost),
+    "memcpy meld D2H");
+  return decoded;
+}
+
+template <typename T>
+void check_encoding(char const* what,
+                    std::vector<T> const& values,
+                    cudf::type_id type,
+                    std::string const& plan,
+                    Tree const& tree,
+                    char const* cxx,
+                    std::vector<bool> const& valid = {})
+{
+  auto const table    = compress_values(values, type, plan, valid);
+  auto const encoding = simpatico::fused_encoding_of(*table.columns[0].plan_tree,
+                                                     cudf::get_default_stream(),
+                                                     rmm::mr::get_current_device_resource_ref());
+  expect(encoding.has_value(), std::string(what) + ": no encoding");
+  expect(encoding->type.id() == type, std::string(what) + ": decodes to another type");
+  expect(encoding->num_rows == static_cast<std::int64_t>(values.size()),
+         std::string(what) + ": wrong row count");
+  auto const decoded = meld_decode_encoding<T>(*encoding, *tree, cxx);
+  for (std::size_t row = 0; row < values.size(); ++row) {
+    if (!valid.empty() && !valid[row]) continue;
+    expect(std::memcmp(&decoded[row], &values[row], sizeof(T)) == 0,
+           std::string(what) + ": row " + std::to_string(row) + " decodes to something else");
+  }
+  if (valid.empty()) {
+    expect(encoding->validity.data == nullptr, std::string(what) + ": validity without NULLs");
+    return;
+  }
+  std::int64_t nulls = 0;
+  for (bool const row : valid)
+    nulls += row ? 0 : 1;
+  expect(encoding->validity.data != nullptr && encoding->null_count == nulls,
+         std::string(what) + ": validity does not say which rows are NULL");
+  std::vector<std::uint8_t> bits(encoding->validity.bytes);
+  codegen_test::rt_check(
+    cudaMemcpy(bits.data(), encoding->validity.data, bits.size(), cudaMemcpyDeviceToHost),
+    "memcpy validity D2H");
+  for (std::size_t row = 0; row < valid.size(); ++row) {
+    expect(((bits[row / 8] >> (row % 8)) & 1) == (valid[row] ? 1 : 0),
+           std::string(what) + ": validity of row " + std::to_string(row));
+  }
+}
+
+void test_fused_encoding()
+{
+  constexpr std::size_t n = 3000;
+  std::vector<std::int32_t> ints(n);
+  std::vector<std::int64_t> longs(n);
+  std::vector<std::int16_t> shorts(n);
+  std::vector<double> doubles(n);
+  std::vector<bool> valid(n);
+  for (std::size_t row = 0; row < n; ++row) {
+    ints[row]    = static_cast<std::int32_t>(row % 977) - 300;
+    longs[row]   = (std::int64_t{1} << 40) + static_cast<std::int64_t>(row * 7);
+    shorts[row]  = static_cast<std::int16_t>((row % 64) - 32);
+    doubles[row] = 0.25 * static_cast<double>(row % 513);
+    valid[row]   = row % 5 != 3;
+  }
+  auto const bp   = [] { return jit::FusedTree::make(OpKind::Bitpack); };
+  auto const raw  = [] { return jit::FusedTree::make(OpKind::Raw); };
+  auto const for_ = [](Tree child) {
+    return jit::FusedTree::make(OpKind::For, {{"deltas", child}});
+  };
+  auto const zz = [](Tree child) {
+    return jit::FusedTree::make(OpKind::Zigzag, {{"zigzag", child}});
+  };
+  std::string const for_bitpack = "input -> for -> deltas, references\nfor.deltas -> bitpack\n";
+
+  check_encoding("bitpack", ints, cudf::type_id::INT32, "input -> bitpack\n", bp(), "int32_t");
+  check_encoding("for/bitpack", longs, cudf::type_id::INT64, for_bitpack, for_(bp()), "int64_t");
+  check_encoding("zigzag/bitpack",
+                 shorts,
+                 cudf::type_id::INT16,
+                 "input -> zigzag -> zigzag\nzigzag.zigzag -> bitpack\n",
+                 zz(bp()),
+                 "int16_t");
+  check_encoding("for/raw",
+                 ints,
+                 cudf::type_id::INT32,
+                 "input -> for -> deltas, references\n",
+                 for_(raw()),
+                 "int32_t");
+  check_encoding(
+    "double for/bitpack", doubles, cudf::type_id::FLOAT64, for_bitpack, for_(bp()), "int64_t");
+  check_encoding(
+    "nullable for/bitpack", ints, cudf::type_id::INT32, for_bitpack, for_(bp()), "int32_t", valid);
+
+  auto const declines = [&](char const* what, std::string const& plan) {
+    auto const table = compress_values(ints, cudf::type_id::INT32, plan);
+    expect(!simpatico::fused_encoding_of(*table.columns[0].plan_tree,
+                                         cudf::get_default_stream(),
+                                         rmm::mr::get_current_device_resource_ref()),
+           std::string(what) + " has an encoding");
+  };
+  declines("delta", "input -> delta -> differences\ndelta.differences -> bitpack\n");
+  declines("an entropy-coded packed channel",
+           "input -> for -> deltas, references\n"
+           "for.deltas -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n"
+           "for.deltas.packed -> ans\n");
+  std::printf("  [encoding] OK\n");
+}
+
 }  // namespace
 
 int main()
@@ -312,6 +508,7 @@ int main()
       return 1;
     }
     test_first_mismatch();
+    test_fused_encoding();
     if (std::getenv("SIMPATICO_JIT_CACHE_CLEAR")) jit::clear_jit_disk_cache();
     int const arch   = jit::arch_cc_for_current_device();
     auto const trees = closed_form_trees(/*transforms=*/2);
