@@ -23,6 +23,7 @@
 #include "meld/meld_plan_writer.hpp"
 #include "meld/meld_ungrouped_aggregate.hpp"
 #include "meld/meld_unit.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_projection.hpp"
@@ -222,6 +223,9 @@ bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot, cha
   if (!chain.empty()) {
     auto scan                  = std::move(chain.front()->children.front());
     aggregate.children.front() = std::move(scan);
+  }
+  if (below->type == SiriusPhysicalOperatorType::GPU_SCAN) {
+    static_cast<op::scan::sirius_gpu_scan_operator&>(*below).pass_compressed_batches();
   }
   slot = duckdb::make_uniq<Meld_aggregate>(std::move(aggregate), std::move(unit));
   return true;

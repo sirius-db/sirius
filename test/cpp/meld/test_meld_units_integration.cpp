@@ -25,8 +25,11 @@
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/pinned_entry_census.hpp>
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -58,6 +61,44 @@ class MeldUnitsFixture : public sirius::test::GpuExecutionFixture {
     auto const before = sirius::meld::meld_unit::batches_run();
     compare_gpu_vs_cpu(query);
     CHECK(sirius::meld::meld_unit::batches_run() > before);
+  }
+
+  /// Runs @p query as compare_in_meld does, and checks Meld read columns of it still encoded.
+  void compare_in_meld_encoded(std::string const& query)
+  {
+    auto const before = sirius::meld::meld_unit::columns_read_encoded();
+    compare_in_meld(query);
+    CHECK(sirius::meld::meld_unit::columns_read_encoded() > before);
+  }
+
+  /// Pins c_lineitem, a Parquet copy of lineitem without l_suppkey, compressed on the GPU: its
+  /// doubles in a layout Meld reads where it lies, l_linenumber in one it does not.
+  void pin_compressed_lineitem()
+  {
+    auto const parquet = dir.file("c_lineitem.parquet");
+    run_ok(
+      "COPY (SELECT l_quantity, l_extendedprice, l_discount, l_linenumber, l_shipdate "
+      "FROM lineitem) TO '" +
+      parquet + "' (FORMAT PARQUET);");
+    run_ok("CREATE VIEW c_lineitem AS SELECT * FROM read_parquet('" + parquet + "');");
+    // pin_table takes any file of the pinned name's stem in the plan directory for its plan.
+    auto const plans = dir.path() / "plans";
+    std::filesystem::create_directories(plans);
+    std::string const for_bitpack = "input -> for -> deltas, references\nfor.deltas -> bitpack\n";
+    std::ofstream(plans / "c_lineitem.txt") << for_bitpack << "---\n"
+                                            << for_bitpack << "---\n"
+                                            << for_bitpack << "---\n"
+                                            << "input -> identity\n---\n"
+                                            << "input -> bitpack\n";
+    run_ok("SET pin_table_compression = true;");
+    run_ok("SET pin_table_compression_min_batch_size_bytes = 0;");
+    run_ok("SET pin_table_compression_max_compressed_fraction = 1000;");
+    run_ok("SET pin_table_input_compression_plan_dir = '" + plans.string() + "';");
+    run_ok("CALL pin_table('" + parquet + "', tier='gpu', name='c_lineitem');");
+    run_ok("SET pin_table_compression = false;");
+    auto const census = sirius::test::census_entry(*con, "c_lineitem");
+    REQUIRE(census.chunks > 0);
+    REQUIRE(census.compressed_chunks == census.chunks);
   }
 
   /// The same, for a query Meld does not support.
@@ -217,6 +258,25 @@ TEST_CASE_METHOD(MeldSpecialValuesFixture,
   compare_in_meld(
     "SELECT count(*), count(p), sum(p), avg(q), min(p), max(q) FROM special "
     "WHERE q > 2 AND q < 3");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld reads a table pinned compressed on the GPU without decoding it first",
+                 "[meld_units][integration]")
+{
+  pin_compressed_lineitem();
+  SECTION("an aggregate of every row, l_linenumber decoded beside the encoded columns")
+  {
+    compare_in_meld_encoded(
+      "SELECT count(*), sum(l_extendedprice), avg(l_discount), min(l_quantity), "
+      "max(l_linenumber) FROM c_lineitem");
+  }
+  SECTION("the filter DuckDB leaves above the scan")
+  {
+    sirius::test::disabled_optimizers_guard no_pushdown(*con, "filter_pushdown");
+    compare_in_meld_encoded(over(q6, "c_lineitem"));
+  }
+  run_ok("CALL unpin_table('c_lineitem');");
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,

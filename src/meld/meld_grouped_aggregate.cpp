@@ -77,9 +77,11 @@ std::unique_ptr<op::operator_data> meld_grouped_aggregate::execute(
   for (auto const& batch : input_batches) {
     auto* space = batch.get_memory_space();
     if (!space) { continue; }
-    auto view = batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
-    outputs.push_back(make_data_batch(
-      _unit->run(view, stream, space->get_default_allocator()), *space, stream, batch_telemetry()));
+    outputs.push_back(
+      make_data_batch(_unit->run(*batch.get_data(), stream, space->get_default_allocator()),
+                      *space,
+                      stream,
+                      batch_telemetry()));
   }
   return std::make_unique<op::pipelineable_operator_data>(outputs);
 }
