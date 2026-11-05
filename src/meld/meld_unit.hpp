@@ -70,9 +70,10 @@ class meld_unit {
    * @brief Runs the plan over @p batch, which Meld reads where it is, on the current device.
    *
    * Synchronizes @p stream first, since Meld runs on a stream of its own. The device memory Meld
-   * takes for the run comes from @p mr, and is given back by the time the call returns. The answer
-   * comes back from Meld on the host and is copied to a table allocated from @p mr too. Throws
-   * sirius::internal_exception when Meld fails.
+   * takes for the run comes from @p mr, and is given back by the time the call returns. Meld
+   * leaves a grouped answer on the GPU, its groups packed there, and copies over the one row an
+   * ungrouped aggregate folds to on the host; either is copied into a table allocated from @p mr.
+   * Throws sirius::internal_exception when Meld fails.
    */
   [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
                                                  ::cuda::stream_ref stream,
@@ -80,6 +81,13 @@ class meld_unit {
 
   /// How many batches every unit in this process has run over.
   static std::uint64_t batches_run();
+
+  /// How many batches' answers Meld left on the GPU, rather than working them out on the host
+  /// and copying them there, for every unit in this process.
+  static std::uint64_t answers_left_on_device();
+
+  /// How many rows every unit in this process has answered with, over every batch.
+  static std::uint64_t rows_answered();
 
  private:
   meld_unit(std::string plan,

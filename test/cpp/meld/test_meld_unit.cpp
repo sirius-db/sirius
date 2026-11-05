@@ -36,9 +36,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -83,6 +85,50 @@ meld.plan version "0.99.0" {
   }
 }
 )";
+
+constexpr char const* grouped_sum_plan = R"(
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic
+      "https://github.com/substrait-io/substrait/blob/main/extensions/functions_arithmetic.yaml"
+  meld.extension_urn @aggregate
+      "https://github.com/substrait-io/substrait/blob/main/extensions/functions_aggregate_generic.yaml"
+  meld.function @sum in @arithmetic "sum:fp64"
+  meld.function @count in @aggregate "count:"
+
+  meld.root names ["x", "total", "rows"] {
+    %t = meld.named_table ["t"] columns ["x", "y"] : !meld.relation<i64, f64>
+    %answer = meld.aggregate %t keys {
+    ^bb0(%x: i64, %y: f64):
+      meld.yield %x : i64
+    } measures {
+    ^bb0(%x: i64, %y: f64):
+      %total = meld.measure all @sum(%y) : (f64) -> !meld.nullable<f64>
+      %rows = meld.measure all @count() : () -> i64
+      meld.yield %total, %rows : !meld.nullable<f64>, i64
+    } : !meld.relation<i64, !meld.nullable<f64>, i64>
+    meld.yield %answer : !meld.relation<i64, !meld.nullable<f64>, i64>
+  }
+}
+)";
+
+std::unique_ptr<cudf::column> longs(std::vector<std::int64_t> const& values)
+{
+  auto column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                          static_cast<cudf::size_type>(values.size()));
+  cudaMemcpy(column->mutable_view().data<std::int64_t>(),
+             values.data(),
+             values.size() * sizeof(std::int64_t),
+             cudaMemcpyHostToDevice);
+  return column;
+}
+
+template <typename T>
+std::vector<T> host_values(cudf::column_view const& column)
+{
+  std::vector<T> values(column.size());
+  cudaMemcpy(values.data(), column.data<T>(), values.size() * sizeof(T), cudaMemcpyDeviceToHost);
+  return values;
+}
 
 std::unique_ptr<cudf::column> doubles(std::vector<double> const& values,
                                       std::vector<bool> const& valid = {})
@@ -161,6 +207,48 @@ TEST_CASE("meld_unit runs a plan over a batch on the GPU", "[meld_unit]")
   // Rows 0, 1 and 3 pass; row 4 is NULL and does not.
   CHECK(scalar_at<double>(answer->view().column(0)) == 0.5 * 2.0 + 1.25 * 4.0 + 3.75 * 0.5);
   CHECK(scalar_at<std::int64_t>(answer->view().column(1)) == 3);
+}
+
+TEST_CASE("meld_unit takes a grouped answer Meld leaves on the GPU", "[meld_unit]")
+{
+  auto unit = checked(grouped_sum_plan);
+  auto x    = longs({7, 3, 7, 9, 3, 7});
+  auto y    = doubles({1.0, 2.0, 4.0, 8.0, 16.0, 32.0});
+  cudf::table_view batch({x->view(), y->view()});
+
+  auto const left = sirius::meld::meld_unit::answers_left_on_device();
+  auto const rows = sirius::meld::meld_unit::rows_answered();
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  CHECK(sirius::meld::meld_unit::answers_left_on_device() == left + 1);
+  CHECK(sirius::meld::meld_unit::rows_answered() == rows + 3);
+
+  // In the order of the slots the groups took, which is no order of the keys.
+  REQUIRE(answer->num_rows() == 3);
+  auto keys   = host_values<std::int64_t>(answer->view().column(0));
+  auto totals = host_values<double>(answer->view().column(1));
+  auto counts = host_values<std::int64_t>(answer->view().column(2));
+  std::map<std::int64_t, std::pair<double, std::int64_t>> groups;
+  for (std::size_t row = 0; row < keys.size(); ++row) {
+    groups[keys[row]] = {totals[row], counts[row]};
+  }
+  CHECK(groups == std::map<std::int64_t, std::pair<double, std::int64_t>>{
+                    {3, {18.0, 2}}, {7, {37.0, 3}}, {9, {8.0, 1}}});
+  CHECK(answer->view().column(1).null_count() == 0);
+}
+
+TEST_CASE("meld_unit copies over the one row an ungrouped aggregate is folded to", "[meld_unit]")
+{
+  auto unit = checked(filtered_sum_plan);
+  auto x    = doubles({0.5, 8.0});
+  auto y    = doubles({2.0, 1.0});
+  cudf::table_view batch({x->view(), y->view()});
+
+  auto const left = sirius::meld::meld_unit::answers_left_on_device();
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  CHECK(sirius::meld::meld_unit::answers_left_on_device() == left);
+  CHECK(scalar_at<double>(answer->view().column(0)) == 1.0);
 }
 
 TEST_CASE("meld_unit takes the device memory of a run from the resource it is given", "[meld_unit]")

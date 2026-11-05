@@ -19,7 +19,8 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
-#include <cudf/interop.hpp>
+#include <cudf/column/column.hpp>
+#include <cudf/column/column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -29,8 +30,6 @@
 #include <rmm/error.hpp>
 
 #include <arrow/api.h>
-#include <arrow/c/abi.h>
-#include <arrow/c/bridge.h>
 #include <meld-builtin/Builtin.h>
 #include <meld/Execution/BoundTable.h>
 #include <meld/Execution/DeviceMemory.h>
@@ -54,6 +53,8 @@ namespace sirius::meld {
 namespace {
 
 std::atomic<std::uint64_t> batches_run_so_far{0};
+std::atomic<std::uint64_t> answers_left_on_device_so_far{0};
+std::atomic<std::uint64_t> rows_answered_so_far{0};
 
 void register_once()
 {
@@ -227,33 +228,35 @@ mlir::meld::BoundTable bind_batch(cudf::table_view const& batch,
   return bound;
 }
 
-std::unique_ptr<cudf::table> to_cudf(arrow::Table const& answer,
+/// Meld's answer, which it left on the GPU, copied there into columns allocated from @p mr.
+std::unique_ptr<cudf::table> to_cudf(mlir::meld::BoundTable const& answer,
                                      ::cuda::stream_ref stream,
                                      rmm::device_async_resource_ref const& mr)
 {
   nvtx_scoped_range nvtx_range{"meld_unit::to_cudf"};
-  auto batch = answer.CombineChunksToBatch();
-  if (!batch.ok()) {
-    throw internal_exception("Meld's answer is not one batch: {}", batch.status().ToString());
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  for (auto const& column : answer.columns) {
+    auto type = cudf_type_of(*column.field->type());
+    if (!type || column.chunks.size() != 1) {
+      throw internal_exception("Meld answers '{}' as {}, not one column Sirius takes",
+                               column.field->name(),
+                               column.field->type()->ToString());
+    }
+    auto const& chunk     = column.chunks.front();
+    auto const rows       = static_cast<cudf::size_type>(chunk.rows);
+    auto const offset     = static_cast<cudf::size_type>(chunk.offset);
+    auto const* mask      = chunk.validity.present()
+                              ? static_cast<cudf::bitmask_type const*>(chunk.validity.data)
+                              : nullptr;
+    cudf::size_type nulls = 0;
+    if (mask != nullptr) {
+      nulls = chunk.nullCount >= 0 ? static_cast<cudf::size_type>(chunk.nullCount)
+                                   : cudf::null_count(mask, offset, offset + rows, stream);
+    }
+    cudf::column_view view(*type, rows, chunk.values.data, mask, nulls, offset);
+    columns.push_back(std::make_unique<cudf::column>(view, stream, mr));
   }
-  ArrowSchema schema;
-  ArrowDeviceArray array{};
-  if (auto status = arrow::ExportRecordBatch(**batch, &array.array, &schema); !status.ok()) {
-    throw internal_exception("Meld's answer cannot be exported: {}", status.ToString());
-  }
-  array.device_id   = -1;
-  array.device_type = ARROW_DEVICE_CPU;
-  std::unique_ptr<cudf::table> table;
-  try {
-    table = cudf::from_arrow_host(&schema, &array, stream, mr);
-  } catch (...) {
-    schema.release(&schema);
-    array.array.release(&array.array);
-    throw;
-  }
-  schema.release(&schema);
-  array.array.release(&array.array);
-  return table;
+  return std::make_unique<cudf::table>(std::move(columns));
 }
 
 }  // namespace
@@ -334,22 +337,41 @@ std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
   stream.sync();
   auto answers = [&] {
     nvtx_scoped_range run_plan_range{"meld_unit::run_plan"};
-    return mlir::meld::runPlan(*parsed->module,
-                               parsed->inputs,
-                               tables,
-                               mlir::meld::DictionaryMap(),
-                               gpu_options(rmm::get_current_cuda_device().value(), memory));
+    return mlir::meld::runPlanForDeviceResult(
+      *parsed->module,
+      parsed->inputs,
+      tables,
+      mlir::meld::DictionaryMap(),
+      gpu_options(rmm::get_current_cuda_device().value(), memory));
   }();
   if (mlir::failed(answers)) {
     throw internal_exception(session.why("Meld could not run the plan"));
   }
+  auto const& answer = answers->front();
+  auto table         = to_cudf(answer.table, stream, mr);
+  // Meld gives its memory back on a stream of its own, which the copies have to be done with
+  // first.
+  stream.sync();
   batches_run_so_far.fetch_add(1, std::memory_order_relaxed);
-  return to_cudf(*answers->front(), stream, mr);
+  rows_answered_so_far.fetch_add(static_cast<std::uint64_t>(answer.table.rows),
+                                 std::memory_order_relaxed);
+  if (!answer.copiedOver) { answers_left_on_device_so_far.fetch_add(1, std::memory_order_relaxed); }
+  return table;
 }
 
 std::uint64_t meld_unit::batches_run()
 {
   return batches_run_so_far.load(std::memory_order_relaxed);
+}
+
+std::uint64_t meld_unit::answers_left_on_device()
+{
+  return answers_left_on_device_so_far.load(std::memory_order_relaxed);
+}
+
+std::uint64_t meld_unit::rows_answered()
+{
+  return rows_answered_so_far.load(std::memory_order_relaxed);
 }
 
 }  // namespace sirius::meld

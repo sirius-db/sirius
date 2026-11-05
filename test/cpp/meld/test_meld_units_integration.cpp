@@ -21,10 +21,12 @@
 #include "meld/meld_unit.hpp"
 
 #include <catch.hpp>
+#include <duckdb.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
+#include <cstdint>
 #include <string>
 
 namespace {
@@ -40,7 +42,8 @@ class MeldUnitsFixture : public sirius::test::GpuExecutionFixture {
       "((i % 11) * 0.0078125)::DOUBLE AS l_discount, "
       "(i % 7 + 1)::INTEGER AS l_linenumber, "
       "CASE WHEN i % 5 = 0 THEN NULL ELSE i % 1009 END::BIGINT AS l_suppkey, "
-      "DATE '1994-01-01' + (i % 30)::INTEGER AS l_shipdate "
+      "DATE '1994-01-01' + (i % 30)::INTEGER AS l_shipdate, "
+      "(i % 50000)::BIGINT AS l_orderkey "
       "FROM range(200000) t(i);");
     run_ok("CHECKPOINT;");
     run_ok("SET meld_units = true;");
@@ -222,6 +225,34 @@ TEST_CASE_METHOD(MeldUnitsFixture,
     "SELECT l_linenumber, l_shipdate, sum(l_extendedprice * l_discount) AS revenue "
     "FROM lineitem WHERE l_quantity < 24 AND l_discount BETWEEN 0.0390625 AND 0.0625 "
     "GROUP BY l_linenumber, l_shipdate");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Sirius merges the groups Meld leaves on the GPU batch by batch",
+                 "[meld_units][integration]")
+{
+  // Small batches, so that every key's rows are spread over several and the partial answers
+  // Meld leaves for each batch are only merged into the groups by Sirius.
+  auto const previous = con->Query("SELECT current_setting('scan_task_batch_size')::UBIGINT");
+  REQUIRE_FALSE(previous->HasError());
+  struct restore_batch_size {
+    duckdb::Connection& con;
+    std::uint64_t value;
+    ~restore_batch_size() { con.Query("SET scan_task_batch_size = " + std::to_string(value)); }
+  } restore{*con, previous->Collection().GetValue(0, 0).GetValue<std::uint64_t>()};
+  run_ok("SET scan_task_batch_size = 1048576");
+
+  auto const batches = sirius::meld::meld_unit::batches_run();
+  auto const left    = sirius::meld::meld_unit::answers_left_on_device();
+  auto const rows    = sirius::meld::meld_unit::rows_answered();
+  compare_in_meld(
+    "SELECT l_orderkey, count(*), sum(l_extendedprice), min(l_quantity), max(l_discount) "
+    "FROM lineitem GROUP BY l_orderkey");
+  auto const ran = sirius::meld::meld_unit::batches_run() - batches;
+  CHECK(ran > 1);
+  CHECK(sirius::meld::meld_unit::answers_left_on_device() - left == ran);
+  // More rows than the 50000 groups there are: what Sirius merged.
+  CHECK(sirius::meld::meld_unit::rows_answered() - rows > 50000);
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
