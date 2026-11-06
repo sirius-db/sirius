@@ -570,8 +570,8 @@ class sirius_scan_manager {
 
   /// Atomically install and retain this caller's resolved access scope. The returned
   /// context remains valid when another connection replaces the same URI's config.
-  std::shared_ptr<cucascade::io::ioctx> capture_s3_context(std::string_view path,
-                                                        cucascade::io::object_store_config config);
+  std::shared_ptr<cucascade::io::ioctx> capture_s3_context(
+    std::string_view path, cucascade::io::object_store_config config);
 
   /// \brief Prepare per-scan state for the given query.
   ///
