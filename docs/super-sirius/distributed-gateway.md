@@ -228,7 +228,7 @@ the gateway set it up as its only worker), and `sirius_worker_exit()`
 | `sirius_gateway_exchange_mnnvl` | `auto` | `sirius_exchange_mnnvl` for every worker: `auto`, `require` or `off` put the rings in fabric memory, for NVLink between nodes |
 | `sirius_gateway_exchange_frame_bytes` | 16777216 | `sirius_exchange_frame_bytes` for every worker |
 | `sirius_gateway_exchange_send_frames` | 32 | `sirius_exchange_send_frames` for every worker |
-| `sirius_gateway_exchange_recv_frames_per_peer` | 8 | `sirius_exchange_recv_frames_per_peer` for every worker |
+| `sirius_gateway_exchange_recv_frames_per_peer` | 16 | `sirius_exchange_recv_frames_per_peer` for every worker |
 | `sirius_gateway_log_dir` | temporary | Worker init files and logs. One gateway per directory: the default is per process, so a program that opens two gateway databases must set it for each |
 | `sirius_gateway_allow_join` | false | Lets clients call `sirius_gateway_add_worker` and `sirius_gateway_drop_worker`, for nodes to register their workers |
 | `sirius_gateway_min_workers` | 1 | Registered workers the first statement waits for before it starts them |
