@@ -16,7 +16,7 @@ using namespace duckdb;
 namespace {
 
 /// Set on each worker by the gateway; a client changing one would desynchronize the workers.
-constexpr std::array<char const*, 10> worker_settings{"sirius_distributed_query_id",
+constexpr std::array<char const*, 11> worker_settings{"sirius_distributed_query_id",
                                                       "sirius_exchange_peers",
                                                       "sirius_exchange_worker",
                                                       "sirius_exchange_host_staging",
@@ -24,6 +24,7 @@ constexpr std::array<char const*, 10> worker_settings{"sirius_distributed_query_
                                                       "sirius_exchange_frame_bytes",
                                                       "sirius_exchange_send_frames",
                                                       "sirius_exchange_recv_frames_per_peer",
+                                                      "sirius_exchange_tcp_lanes",
                                                       "enable_duckdb_fallback",
                                                       "gpu_execution"};
 
