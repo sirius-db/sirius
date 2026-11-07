@@ -778,18 +778,13 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     if (give_up) { throw duckdb::InterruptException(); }
 
     // Each session's setup. With Sirius, SET sirius_exchange_worker connects NIXL and waits for
-    // every peer, so the workers run it in parallel. Shared-memory staging reaches only processes
-    // on one host, and 'auto' can take a GPU on another host for one here, so workers on several
-    // hosts never stage.
-    auto const several_hosts = std::any_of(workers_.begin(), workers_.end(), [&](worker const& r) {
-      return r.host != workers_[0].host;
-    });
+    // every peer, so the workers run it in parallel. Host staging stays 'auto': workers tell other
+    // hosts apart by boot id and reach them over TCP lanes.
     std::vector<std::vector<std::string>> setup(workers_.size());
     for (auto& r : workers_) {
       auto& sql = setup[r.index];
       if (!options_.sirius_extension.empty()) {
         sql.push_back("SET enable_duckdb_fallback = false");
-        if (several_hosts) { sql.push_back("SET sirius_exchange_host_staging = 'never'"); }
         sql.push_back("SET sirius_exchange_mnnvl = " + KeywordHelper::WriteQuoted(options_.mnnvl));
         sql.push_back("SET sirius_exchange_frame_bytes = " + std::to_string(options_.frame_bytes));
         sql.push_back("SET sirius_exchange_send_frames = " + std::to_string(options_.send_frames));
