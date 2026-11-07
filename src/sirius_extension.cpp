@@ -2905,6 +2905,17 @@ static void SetExchangeSendFrames(ClientContext& context, SetScope scope, Value&
     ring_frames("sirius_exchange_send_frames", parameter);
 }
 
+static void SetExchangeTcpLanes(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const lanes = UBigIntValue::Get(parameter);
+  if (lanes > sirius::exchange::max_tcp_lanes) {
+    throw InvalidInputException("sirius_exchange_tcp_lanes must be 0 (automatic) to %u, not %llu",
+                                sirius::exchange::max_tcp_lanes,
+                                lanes);
+  }
+  get_operator_params(context, scope)->exchange_tcp_lanes = static_cast<uint32_t>(lanes);
+}
+
 static void SetExchangeRecvFramesPerPeer(ClientContext& context, SetScope scope, Value& parameter)
 {
   get_operator_params(context, scope)->exchange_recv_frames_per_peer =
@@ -4093,9 +4104,11 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     SetExchangeWorker);
   config.AddExtensionOption(
     "sirius_exchange_host_staging",
-    "Distributed execution: auto, always or never send the exchange's writes to a peer through "
-    "its pinned host mirror instead of NIXL; auto does so where GPUs lack peer access. Set "
-    "before sirius_exchange_worker, which connects",
+    "Distributed execution: how the exchange's writes reach a peer. auto: over TCP lanes to "
+    "workers on other hosts, and through a pinned shared-memory mirror to same-host GPUs without "
+    "peer access; always: the mirror for every same-host peer; never: NIXL to every peer; "
+    "remote: TCP lanes to every peer. Same on every worker; set before sirius_exchange_worker, "
+    "which connects",
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeHostStaging);
@@ -4111,7 +4124,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   config.AddExtensionOption(
     "sirius_exchange_frame_bytes",
     "Distributed execution: the exchange's frame size in bytes; one write covers up to half a "
-    "peer's receive frames. Same on every worker; set before sirius_exchange_worker",
+    "peer's receive frames (one frame over TCP lanes). Same on every worker; set before "
+    "sirius_exchange_worker",
     LogicalType::UBIGINT,
     Value::UBIGINT(16ull << 20),
     SetExchangeFrameBytes);
@@ -4123,9 +4137,18 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     Value::UBIGINT(32),
     SetExchangeSendFrames);
   config.AddExtensionOption(
+    "sirius_exchange_tcp_lanes",
+    "Distributed execution: TCP lanes (connections, each with its own thread) per worker to "
+    "workers "
+    "on other hosts; 0 shares 16 among the workers on this host. Set before sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(0),
+    SetExchangeTcpLanes);
+  config.AddExtensionOption(
     "sirius_exchange_recv_frames_per_peer",
     "Distributed execution: receive frames (credits) each peer may fill; GPU memory grows with "
-    "it times the peers. Same on every worker; set before sirius_exchange_worker",
+    "it times the peers, and a TCP lane carries one. Same on every worker; set before "
+    "sirius_exchange_worker",
     LogicalType::UBIGINT,
     Value::UBIGINT(16),
     SetExchangeRecvFramesPerPeer);
