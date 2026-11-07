@@ -38,6 +38,11 @@ struct start_options {
   std::string sirius_extension;
   /// SQL every worker's session runs after the exchange settings.
   std::string worker_init;
+  /// The exchange settings every worker takes before it connects (`sirius_gateway_exchange_*`).
+  std::string mnnvl    = "auto";
+  uint64_t frame_bytes = 16ull << 20;
+  uint32_t send_frames = 32;
+  uint32_t recv_frames = 8;
   std::string log_dir;
   /// How a registered worker names its process, whether that process already joined a set of
   /// workers, and how it is asked to exit for its launcher to restart it
