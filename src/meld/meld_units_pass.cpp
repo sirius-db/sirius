@@ -20,6 +20,7 @@
 #include "duckdb/main/config.hpp"
 #include "log/logging.hpp"
 #include "meld/meld_grouped_aggregate.hpp"
+#include "meld/meld_operator.hpp"
 #include "meld/meld_plan_writer.hpp"
 #include "meld/meld_ungrouped_aggregate.hpp"
 #include "meld/meld_unit.hpp"
@@ -32,8 +33,10 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -189,10 +192,19 @@ std::unique_ptr<meld_unit> unit_for(op::sirius_physical_operator const& aggregat
   return unit;
 }
 
+/// What the pass learned while placing units: the operators it took out of the plan for Meld and
+/// why it left others with Sirius.
+struct pass_state {
+  std::vector<placement> absorbed;
+  std::unordered_map<op::sirius_physical_operator const*, std::string> refused;
+};
+
 /// Hands the aggregate in @p slot and the filters and projections between it and its scan to Meld,
 /// where Meld takes them, putting a @p Meld_aggregate in its place, and answers whether it did.
 template <typename Meld_aggregate, typename Aggregate>
-bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot, char const* what)
+bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
+                     char const* what,
+                     pass_state& state)
 {
   auto& aggregate = static_cast<Aggregate&>(*slot);
   std::vector<op::sirius_physical_operator*> chain;
@@ -205,6 +217,7 @@ bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot, cha
   }
   if (below->type != SiriusPhysicalOperatorType::TABLE_SCAN &&
       below->type != SiriusPhysicalOperatorType::GPU_SCAN) {
+    state.refused[&aggregate] = "its input is not filters and projections over a table scan";
     return false;
   }
   // Bottom up, the order Meld runs them in.
@@ -217,9 +230,16 @@ bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot, cha
   }
   if (!unit) {
     SIRIUS_LOG_DEBUG("[meld] {} stays with Sirius: {}", what, why);
+    state.refused[&aggregate] = why;
+    for (auto const* step : chain) {
+      state.refused[step] = "the aggregate above it stays with Sirius";
+    }
     return false;
   }
   SIRIUS_LOG_INFO("[meld] {} and the {} operator(s) below it run in Meld", what, chain.size());
+  for (auto const* step : chain) {
+    state.absorbed.push_back({step->type, {}});
+  }
   if (!chain.empty()) {
     auto scan                  = std::move(chain.front()->children.front());
     aggregate.children.front() = std::move(scan);
@@ -231,23 +251,68 @@ bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot, cha
   return true;
 }
 
-void place(op::sirius_physical_operator& op, std::size_t& placed)
+void place(op::sirius_physical_operator& op, pass_state& state)
 {
   if (op.type == SiriusPhysicalOperatorType::RESULT_COLLECTOR) {
-    place(static_cast<op::sirius_physical_result_collector&>(op).plan, placed);
+    place(static_cast<op::sirius_physical_result_collector&>(op).plan, state);
   }
   for (auto& child : op.children) {
-    place(*child.get(), placed);
+    place(*child.get(), state);
     if (child->children.size() != 1) { continue; }
     if (child->type == SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE) {
-      placed += place_aggregate<meld_ungrouped_aggregate, op::sirius_physical_ungrouped_aggregate>(
-        child, "an ungrouped aggregate");
+      place_aggregate<meld_ungrouped_aggregate, op::sirius_physical_ungrouped_aggregate>(
+        child, "an ungrouped aggregate", state);
     } else if (child->type == SiriusPhysicalOperatorType::HASH_GROUP_BY) {
-      placed += place_aggregate<meld_grouped_aggregate, op::sirius_physical_grouped_aggregate>(
-        child, "a grouped aggregate");
+      place_aggregate<meld_grouped_aggregate, op::sirius_physical_grouped_aggregate>(
+        child, "a grouped aggregate", state);
     }
   }
 }
+
+bool is_meld_kind(SiriusPhysicalOperatorType type)
+{
+  switch (type) {
+    case SiriusPhysicalOperatorType::FILTER:
+    case SiriusPhysicalOperatorType::PROJECTION:
+    case SiriusPhysicalOperatorType::HASH_JOIN:
+    case SiriusPhysicalOperatorType::NESTED_LOOP_JOIN:
+    case SiriusPhysicalOperatorType::CROSS_PRODUCT:
+    case SiriusPhysicalOperatorType::DENSE_COUNT_JOIN:
+    case SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE:
+    case SiriusPhysicalOperatorType::HASH_GROUP_BY:
+    case SiriusPhysicalOperatorType::PERFECT_HASH_GROUP_BY: return true;
+    default: return false;
+  }
+}
+
+bool runs_in_meld(op::sirius_physical_operator const& op)
+{
+  return dynamic_cast<meld_operator const*>(&op) != nullptr;
+}
+
+/// Adds what became of @p op and of the operators below it to @p placements.
+void survey(op::sirius_physical_operator const& op,
+            pass_state const& state,
+            std::vector<placement>& placements)
+{
+  if (is_meld_kind(op.type)) {
+    std::string why;
+    if (!runs_in_meld(op)) {
+      auto found = state.refused.find(&op);
+      why        = found != state.refused.end() ? found->second : "Meld is not offered it";
+    }
+    placements.push_back({op.type, std::move(why)});
+  }
+  if (op.type == SiriusPhysicalOperatorType::RESULT_COLLECTOR) {
+    survey(static_cast<op::sirius_physical_result_collector const&>(op).plan, state, placements);
+  }
+  for (auto const& child : op.children) {
+    survey(*child, state, placements);
+  }
+}
+
+std::mutex latest_mutex;
+std::vector<placement> latest;
 
 }  // namespace
 
@@ -262,11 +327,21 @@ void add_meld_units_option(duckdb::DBConfig& config)
     duckdb::Value::BOOLEAN(false));
 }
 
-std::size_t place_meld_units(op::sirius_physical_operator& plan)
+std::vector<placement> place_meld_units(op::sirius_physical_operator& plan)
 {
-  std::size_t placed = 0;
-  place(plan, placed);
-  return placed;
+  pass_state state;
+  place(plan, state);
+  auto placements = std::move(state.absorbed);
+  survey(plan, state, placements);
+  std::lock_guard lock(latest_mutex);
+  latest = placements;
+  return placements;
+}
+
+std::vector<placement> latest_placements()
+{
+  std::lock_guard lock(latest_mutex);
+  return latest;
 }
 
 }  // namespace sirius::meld
