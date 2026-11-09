@@ -127,7 +127,8 @@ if(SIRIUS_ENABLE_MELD_UNITS)
     sirius_unittest
     PRIVATE test/cpp/meld/test_meld_plan_writer.cpp
             test/cpp/meld/test_meld_unit.cpp
-            test/cpp/meld/test_meld_units_integration.cpp)
+            test/cpp/meld/test_meld_units_integration.cpp
+            test/cpp/meld/test_meld_units_tpch.cpp)
 endif()
 
 target_link_libraries(
