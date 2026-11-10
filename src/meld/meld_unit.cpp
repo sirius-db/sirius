@@ -25,6 +25,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -202,6 +203,7 @@ std::optional<cudf::data_type> cudf_type_of(arrow::DataType const& type)
     case arrow::Type::FLOAT: return cudf::data_type{cudf::type_id::FLOAT32};
     case arrow::Type::DOUBLE: return cudf::data_type{cudf::type_id::FLOAT64};
     case arrow::Type::DATE32: return cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
+    case arrow::Type::STRING: return cudf::data_type{cudf::type_id::STRING};
     // cuDF's scale is the power of ten the unscaled value is multiplied by, Arrow's the count of
     // digits after the point.
     case arrow::Type::DECIMAL32:
@@ -238,9 +240,11 @@ cudf::data_type read_type(arrow::Field const& field)
   return *type;
 }
 
-/// @p column as Meld reads it, where cuDF holds it, uncopied.
+/// @p column as Meld reads it, where cuDF holds it, uncopied. A strings column is its offsets,
+/// read as the values, and its chars, read as the one channel the offsets reach into.
 mlir::meld::BoundColumn plain_column(std::shared_ptr<arrow::Field> const& field,
-                                     cudf::column_view const& column)
+                                     cudf::column_view const& column,
+                                     ::cuda::stream_ref stream)
 {
   if (read_type(*field) != column.type()) {
     throw internal_exception(
@@ -249,8 +253,33 @@ mlir::meld::BoundColumn plain_column(std::shared_ptr<arrow::Field> const& field,
   mlir::meld::ColumnChunk chunk;
   chunk.rows   = column.size();
   chunk.offset = column.offset();
-  chunk.values = mlir::meld::DataBuffer::device(
-    column.head(), (column.offset() + column.size()) * cudf::size_of(column.type()), nullptr);
+  if (column.type().id() == cudf::type_id::STRING && column.is_empty()) {
+    // cuDF's empty strings column may have no offsets at all, and no row reads them.
+    chunk.channels.push_back({});
+  } else if (column.type().id() == cudf::type_id::STRING) {
+    cudf::strings_column_view strings(column);
+    auto const offsets = strings.offsets();
+    // cuDF holds the batch's strings through 64-bit offsets once they run past 2 GB of characters,
+    // which Meld has no reader for.
+    if (offsets.type().id() != cudf::type_id::INT32) {
+      throw internal_exception(
+        "Meld reads strings through 32-bit offsets only, and the batch holds the {} bytes of "
+        "characters of '{}' through 64-bit ones",
+        strings.chars_size(stream),
+        field->name());
+    }
+    chunk.values = mlir::meld::DataBuffer::device(
+      offsets.data<std::int32_t>(),
+      (column.offset() + column.size() + 1) * static_cast<std::int64_t>(sizeof(std::int32_t)),
+      nullptr);
+    chunk.channels.push_back({mlir::meld::DataBuffer::device(
+                                strings.chars_begin(stream), strings.chars_size(stream), nullptr),
+                              0,
+                              0});
+  } else {
+    chunk.values = mlir::meld::DataBuffer::device(
+      column.head(), (column.offset() + column.size()) * cudf::size_of(column.type()), nullptr);
+  }
   chunk.nullCount = column.null_count();
   if (chunk.nullCount > 0) {
     chunk.validity = mlir::meld::DataBuffer::device(
@@ -267,12 +296,14 @@ mlir::meld::BoundColumn plain_column(std::shared_ptr<arrow::Field> const& field,
 /// The batch's columns as Meld reads them: each one where cuDF holds it, uncopied.
 mlir::meld::BoundTable bind_batch(cudf::table_view const& batch,
                                   mlir::meld::TableInput const& table,
-                                  std::vector<std::string> const& column_names)
+                                  std::vector<std::string> const& column_names,
+                                  ::cuda::stream_ref stream)
 {
   mlir::meld::BoundTable bound;
   bound.rows = batch.num_rows();
   for (auto const& field : table.schema->fields()) {
-    bound.columns.push_back(plain_column(field, batch.column(column_of(*field, column_names))));
+    bound.columns.push_back(
+      plain_column(field, batch.column(column_of(*field, column_names)), stream));
   }
   return bound;
 }
@@ -356,7 +387,7 @@ mlir::meld::BoundTable bind_compressed_batch(session& session,
       }
       plain = cast_through_rep(plain->view(), type, stream, mr);
     }
-    bound.columns.push_back(plain_column(field, plain->view()));
+    bound.columns.push_back(plain_column(field, plain->view(), stream));
     decoded.push_back(std::move(plain));
   }
   return bound;
@@ -510,7 +541,8 @@ std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
   session session;
   auto parsed = parse(session, _plan);
   if (!parsed) { throw internal_exception(session.why("Meld cannot read a plan it checked")); }
-  return run_bound(session, *parsed, bind_batch(batch, parsed->table, _column_names), stream, mr);
+  return run_bound(
+    session, *parsed, bind_batch(batch, parsed->table, _column_names, stream), stream, mr);
 }
 
 std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& batch,
