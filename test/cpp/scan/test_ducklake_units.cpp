@@ -1317,7 +1317,7 @@ TEST_CASE("DuckLake remote delete admission checks selected dependencies before 
                     "DuckLake remote dependencies require deferred preparation");
   backend.reset();
   CHECK_THROWS(validate_unit_io(unit, true, lookup));
-  backend = io_context_type::kvikio;
+  backend = io_context_type::cufile;
   CHECK_THROWS(validate_unit_io(unit, true, lookup));
   backend      = io_context_type::restful;
   unit.deletes = delete_format::parquet;
