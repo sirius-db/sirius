@@ -163,7 +163,7 @@ class accumulated_bloom_builder final {
    *
    * The published filter's domain is classified from `type`, and each contribution's column must be
    * one of its carriers (`membership_probe_compatible`). `blocks` is `bloom_blocks_for` the rows
-   * the array is sized for; the shared-geometry `try_create` ignores it.
+   * the array is sized for.
    */
   struct key {
     cudf::size_type ordinal;  ///< The key's column in every contributed table
@@ -172,54 +172,23 @@ class accumulated_bloom_builder final {
   };
 
   /**
-   * @brief Whether `dynamic_filter_publication_session` admits keys of type `type` for
-   * accumulation today: INT32 and INT64 only.
-   *
-   * The builder itself accepts every `membership_key_supported` type; this narrower rule is the
-   * session's and the planner's until they construct every key type from the build PARTITION.
-   *
-   * @param type The storage type of a build key column
-   * @return True if `type` is INT32 or INT64
-   */
-  [[nodiscard]] static constexpr bool supports(cudf::data_type type) noexcept
-  {
-    return type.id() == cudf::type_id::INT32 || type.id() == cudf::type_id::INT64;
-  }
-
-  /**
-   * @brief Allocates zeroed arrays on every GPU of `targets` without waiting on the host.
+   * @brief Allocates zeroed arrays on every GPU of @p targets without waiting on the host. Each
+   * key's array has its own `key::blocks` and its own transfer chunk
+   * (`accumulated_bloom_chunk_bytes`).
    *
    * Each GPU's arrays are allocated under their own lease, attached to a new exclusive stream of
    * that GPU and sized to the exact allocation charge. The calling thread must hold no allocation
    * tracker for those GPUs; a tracked caller is refused like missing capacity. The GPUs are grouped
    * into islands of mutual pool access (`sirius::memory::peer_islands`) once, here; `finish` copies
    * device to device inside an island. The host OR helper threads of the GPUs'
-   * `sirius_memory_reservation_manager`, if it created any, are borrowed for `finish`.
-   *
-   * @throw cucascade::cuda_error if a pool access query fails
-   * @throw accumulation_invariant_error if @p islands does not hold one id per distinct GPU or
-   * joins GPUs without mutual pool access
-   * @param keys The active keys, in publication order
-   * @param geometry The shared array geometry
-   * @param targets The replica GPUs; each distinct GPU receives one partial
-   * @param islands One island id per distinct GPU of @p targets, in their order, that divides the
-   * islands of mutual pool access further; empty keeps those islands. Tests pass single-GPU islands
-   * to publish as a machine without peer access does
-   * @return The builder, or nullopt iff a lease was refused, after releasing everything built so
-   * far
-   */
-  [[nodiscard]] static std::optional<accumulated_bloom_builder> try_create(
-    std::vector<key> keys,
-    accumulated_bloom_geometry geometry,
-    std::span<dynamic_filter_replica_space const> targets,
-    std::span<std::uint8_t const> islands = {});
-
-  /**
-   * @brief Like the shared-geometry form, but each key's array has its own `key::blocks` and its
-   * own transfer chunk (`accumulated_bloom_chunk_bytes`).
+   * `sirius_memory_reservation_manager`, if it created any, are borrowed for `finish`. @p islands,
+   * unless empty, holds one island id per distinct GPU of @p targets, in their order, and divides
+   * the islands of mutual pool access further; tests pass single-GPU islands to publish as a
+   * machine without peer access does.
    *
    * @throw accumulation_invariant_error if a key has no blocks, an unsupported type, or sizes that
-   * overflow, or for islands that the shared-geometry form refuses
+   * overflow, or if @p islands does not hold one id per distinct GPU or joins GPUs without mutual
+   * pool access
    * @throw cucascade::cuda_error if a pool access query fails
    * @return The builder, or nullopt iff a lease was refused, after releasing everything built so
    * far
