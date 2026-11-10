@@ -202,6 +202,17 @@ std::optional<cudf::data_type> cudf_type_of(arrow::DataType const& type)
     case arrow::Type::FLOAT: return cudf::data_type{cudf::type_id::FLOAT32};
     case arrow::Type::DOUBLE: return cudf::data_type{cudf::type_id::FLOAT64};
     case arrow::Type::DATE32: return cudf::data_type{cudf::type_id::TIMESTAMP_DAYS};
+    // cuDF's scale is the power of ten the unscaled value is multiplied by, Arrow's the count of
+    // digits after the point.
+    case arrow::Type::DECIMAL32:
+    case arrow::Type::DECIMAL64:
+    case arrow::Type::DECIMAL128: {
+      auto const scale = -static_cast<arrow::DecimalType const&>(type).scale();
+      auto const id    = type.id() == arrow::Type::DECIMAL32   ? cudf::type_id::DECIMAL32
+                         : type.id() == arrow::Type::DECIMAL64 ? cudf::type_id::DECIMAL64
+                                                               : cudf::type_id::DECIMAL128;
+      return cudf::data_type{id, scale};
+    }
     default: return std::nullopt;
   }
 }
