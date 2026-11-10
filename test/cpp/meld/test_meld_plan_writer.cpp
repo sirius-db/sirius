@@ -210,6 +210,18 @@ std::unique_ptr<cudf::column> doubles(std::vector<double> const& values)
   return column;
 }
 
+/// A DECIMAL(15,2) column of @p unscaled values, as cuDF holds one: 64 bits at scale -2.
+std::unique_ptr<cudf::column> decimals(std::vector<std::int64_t> const& unscaled)
+{
+  auto column = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -2},
+                                              static_cast<cudf::size_type>(unscaled.size()));
+  cudaMemcpy(column->mutable_view().data<std::int64_t>(),
+             unscaled.data(),
+             unscaled.size() * sizeof(std::int64_t),
+             cudaMemcpyHostToDevice);
+  return column;
+}
+
 template <typename T>
 T scalar_at(cudf::column_view const& column)
 {
@@ -289,14 +301,74 @@ TEST_CASE("write_meld_plan writes a Q6 of doubles that Meld runs", "[meld_plan_w
   CHECK(scalar_at<std::int64_t>(answer->view().column(3)) == 3);
 }
 
-TEST_CASE("write_meld_plan does not hand Meld decimals", "[meld_plan_writer]")
+TEST_CASE("write_meld_plan writes a Q6 of decimals that Meld runs", "[meld_plan_writer]")
 {
-  filtered_aggregates query;
-  auto chain           = query.chain();
-  chain.input_types[0] = logical_type::make_decimal(15, 2);
+  // WHERE quantity < 24 AND discount BETWEEN 0.05 AND 0.07, then sum(price * discount), over
+  // (quantity, price, discount) of DECIMAL(15,2), as DuckDB binds TPC-H's Q6.
+  auto const money   = logical_type::make_decimal(15, 2);
+  auto const product = logical_type::make_decimal(30, 4);
+  auto decimal       = [&](std::int64_t unscaled) {
+    return std::make_unique<ast::node>(
+      ast::constant(sirius::value{sirius::decimal64{unscaled, 2}}, money));
+  };
+  ast::between range;
+  range.input = ref(2, money);
+  range.lower = decimal(5);
+  range.upper = decimal(7);
+  ast::conjunction both;
+  both.op = ast::conjunction::kind::op_and;
+  both.children.push_back(less_than(ref(0, money), decimal(2400)));
+  both.children.push_back(std::make_unique<ast::node>(std::move(range)));
+  ast::node filter(std::move(both));
+  std::vector<std::unique_ptr<ast::node>> factors;
+  factors.push_back(ref(1, money));
+  factors.push_back(ref(2, money));
+  ast::node revenue(ast::function_call(sirius::function_id::mul, std::move(factors), product));
+
+  sirius::meld::meld_chain chain;
+  chain.input_types = {money, money, money};
+  chain.steps.emplace_back(sirius::meld::meld_chain::filter{&filter});
+  chain.steps.emplace_back(sirius::meld::meld_chain::projection{{&revenue}});
+  chain.partials = {{kind::sum, 0}};
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+  // The sum of DECIMAL(30,4) is a DECIMAL(38,4), which cuDF holds in 128 bits at scale -4.
+  CHECK(unit->answer_types() ==
+        std::vector<cudf::data_type>{cudf::data_type{cudf::type_id::DECIMAL128, -4}});
+
+  auto quantity = decimals({1700, 3600, 800, 2800, 200});
+  auto price    = decimals({1795455, 4598316, 1021096, 3962034, 261842});
+  auto discount = decimals({6, 9, 5, 7, 5});
+  cudf::table_view batch({quantity->view(), price->view(), discount->view()});
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  // Rows 0, 2 and 4 pass; rows 1 and 3 have too many. The total is exact.
+  CHECK(scalar_at<__int128_t>(answer->view().column(0)) ==
+        __int128_t{1795455} * 6 + __int128_t{1021096} * 5 + __int128_t{261842} * 5);
+}
+
+TEST_CASE("write_meld_plan says why it refuses a decimal literal of another scale than its type",
+          "[meld_plan_writer]")
+{
+  auto const money  = logical_type::make_decimal(15, 2);
+  auto const filter = less_than(
+    ref(0, money),
+    std::make_unique<ast::node>(ast::constant(sirius::value{sirius::decimal64{24, 1}}, money)));
+  sirius::meld::meld_chain chain;
+  chain.input_types = {money};
+  chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
+  chain.partials = {{kind::sum, 0}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
-  CHECK(why.find("DECIMAL") != std::string::npos);
+  CHECK(why.find("decimal literal of scale 1") != std::string::npos);
 }
 
 TEST_CASE("write_meld_plan does not hand Meld an integer sum", "[meld_plan_writer]")

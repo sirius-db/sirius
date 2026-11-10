@@ -16,6 +16,9 @@
 
 #include "meld/meld_plan_writer.hpp"
 
+#include "sirius/exception.hpp"
+
+#include <llvm/ADT/APInt.h>
 #include <llvm/Support/raw_ostream.h>
 #include <meld/Dialect/Meld/IR/MeldOps.h>
 #include <mlir/IR/Builders.h>
@@ -70,9 +73,12 @@ std::string key_type_of(sirius::logical_type const& type)
     case type_id::FLOAT: return "fp32";
     case type_id::DOUBLE: return "fp64";
     case type_id::DATE: return "date";
+    case type_id::DECIMAL: return "dec";
     default: refuse("Meld does not support {}", type.to_string());
   }
 }
+
+bool is_decimal(sirius::logical_type const& type) { return type.id() == type_id::DECIMAL; }
 
 bool is_float(sirius::logical_type const& type)
 {
@@ -191,9 +197,25 @@ class plan_builder {
       case type_id::FLOAT: scalar = _builder.getF32Type(); break;
       case type_id::DOUBLE: scalar = _builder.getF64Type(); break;
       case type_id::DATE: scalar = mlir::meld::DateType::get(&_context); break;
+      case type_id::DECIMAL:
+        scalar =
+          mlir::meld::DecimalType::get(&_context, type.decimal_precision(), type.decimal_scale());
+        break;
       default: refuse("Meld does not support {}", type.to_string());
     }
     return nullable ? mlir::meld::NullableType::get(&_context, scalar) : scalar;
+  }
+
+  /// A decimal literal of @p precision digits, @p scale of them after the point.
+  mlir::meld::DecimalAttr decimal_literal(__int128_t unscaled,
+                                          std::uint8_t scale,
+                                          std::uint8_t precision)
+  {
+    auto type = mlir::meld::DecimalType::get(&_context, precision, scale);
+    auto bits = static_cast<__uint128_t>(unscaled);
+    llvm::APInt const full(
+      128, {static_cast<std::uint64_t>(bits), static_cast<std::uint64_t>(bits >> 64)});
+    return mlir::meld::DecimalAttr::get(&_context, type, full.sextOrTrunc(type.getStorageWidth()));
   }
 
   mlir::meld::RelationType relation_type(std::vector<value> const& fields)
@@ -398,6 +420,18 @@ class plan_builder {
         } else if constexpr (std::is_same_v<T, std::int8_t> || std::is_same_v<T, std::int16_t> ||
                              std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t>) {
           return _builder.getIntegerAttr(meld_type(type, false), payload);
+        } else if constexpr (std::is_same_v<T, sirius::decimal32> ||
+                             std::is_same_v<T, sirius::decimal64> ||
+                             std::is_same_v<T, sirius::decimal128>) {
+          if (!is_decimal(type)) {
+            refuse("Meld does not support a literal of type {}", type.to_string());
+          }
+          if (payload.scale != type.decimal_scale()) {
+            refuse("Meld does not support a decimal literal of scale {} typed {}",
+                   payload.scale,
+                   type.to_string());
+          }
+          return decimal_literal(payload.value, type.decimal_scale(), type.decimal_precision());
         } else {
           refuse("Meld does not support a literal of type {}", type.to_string());
         }
@@ -457,15 +491,19 @@ class plan_builder {
 
   value emit(sirius::ast::function_call const& fn)
   {
-    // Floating point only: integer arithmetic overflows differently in Meld than in DuckDB, and
-    // DuckDB divides by zero to NULL.
+    // Floating point and decimals only: integer arithmetic overflows differently in Meld than in
+    // DuckDB, and DuckDB divides by zero to NULL. A decimal result is typed wide enough for its
+    // operands, so it does not overflow, unless DuckDB had to cap it at 38 digits; it then checks.
     static std::map<sirius::function_id, char const*> const names = {
       {sirius::function_id::add, "add"},
       {sirius::function_id::sub, "subtract"},
       {sirius::function_id::mul, "multiply"},
     };
     auto found = names.find(fn.function());
-    if (found == names.end() || fn.arguments().size() != 2 || !is_float(fn.return_type())) {
+    if (found == names.end() || fn.arguments().size() != 2 ||
+        !(is_float(fn.return_type()) ||
+          (is_decimal(fn.return_type()) &&
+           fn.return_type().decimal_precision() < logical_type::decimal_max_precision_int128))) {
       refuse("Meld does not support the function {}",
              sirius::to_duckdb_function_name(fn.function()));
     }
@@ -587,9 +625,15 @@ class plan_builder {
       case kind::count: measure(aggregate_urn, "count", args, count_type, false, measures); return;
       case kind::sum:
         // An integer sum is accumulated wider than its type in Sirius, to keep it from
-        // overflowing.
+        // overflowing. A decimal's is too, into 38 digits of its scale, which Meld does as well.
+        if (is_decimal(args[0].type)) {
+          auto const total = logical_type::make_decimal(logical_type::decimal_max_precision_int128,
+                                                        args[0].type.decimal_scale());
+          measure(arithmetic_urn, "sum", args, total, true, measures);
+          return;
+        }
         if (!is_float(args[0].type)) {
-          refuse("Meld does not support SUM or AVG other than of floating point");
+          refuse("Meld does not support SUM or AVG other than of floating point or a decimal");
         }
         measure(arithmetic_urn, "sum", args, args[0].type, true, measures);
         return;

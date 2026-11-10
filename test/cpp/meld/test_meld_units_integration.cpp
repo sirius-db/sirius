@@ -71,14 +71,15 @@ class MeldUnitsFixture : public sirius::test::GpuExecutionFixture {
     CHECK(sirius::meld::meld_unit::columns_read_encoded() > before);
   }
 
-  /// Pins c_lineitem, a Parquet copy of lineitem without l_suppkey, compressed on the GPU: its
-  /// doubles in a layout Meld reads where it lies, l_linenumber in one it does not.
+  /// Pins c_lineitem, a Parquet copy of lineitem without l_suppkey and with l_price, the price as
+  /// a decimal, compressed on the GPU: its doubles and l_price in a layout Meld reads where it
+  /// lies, l_linenumber in one it does not.
   void pin_compressed_lineitem()
   {
     auto const parquet = dir.file("c_lineitem.parquet");
     run_ok(
-      "COPY (SELECT l_quantity, l_extendedprice, l_discount, l_linenumber, l_shipdate "
-      "FROM lineitem) TO '" +
+      "COPY (SELECT l_quantity, l_extendedprice, l_discount, l_linenumber, l_shipdate, "
+      "l_extendedprice::DECIMAL(15, 2) AS l_price FROM lineitem) TO '" +
       parquet + "' (FORMAT PARQUET);");
     run_ok("CREATE VIEW c_lineitem AS SELECT * FROM read_parquet('" + parquet + "');");
     // pin_table takes any file of the pinned name's stem in the plan directory for its plan.
@@ -89,7 +90,8 @@ class MeldUnitsFixture : public sirius::test::GpuExecutionFixture {
                                             << for_bitpack << "---\n"
                                             << for_bitpack << "---\n"
                                             << "input -> identity\n---\n"
-                                            << "input -> bitpack\n";
+                                            << "input -> bitpack\n---\n"
+                                            << for_bitpack;
     run_ok("SET pin_table_compression = true;");
     run_ok("SET pin_table_compression_min_batch_size_bytes = 0;");
     run_ok("SET pin_table_compression_max_compressed_fraction = 1000;");
@@ -275,6 +277,10 @@ TEST_CASE_METHOD(MeldUnitsFixture,
   {
     sirius::test::disabled_optimizers_guard no_pushdown(*con, "filter_pushdown");
     compare_in_meld_encoded(over(q6, "c_lineitem"));
+  }
+  SECTION("a decimal column")
+  {
+    compare_in_meld_encoded("SELECT sum(l_price), min(l_price), max(l_price) FROM c_lineitem");
   }
   run_ok("CALL unpin_table('c_lineitem');");
 }

@@ -12,6 +12,7 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <rmm/mr/per_device_resource.hpp>
 
@@ -316,11 +317,11 @@ simpatico::compressed_table compress_values(std::vector<T> const& values,
                                             std::vector<bool> const& valid = {})
 {
   auto const stream = cudf::get_default_stream();
-  auto column       = cudf::make_numeric_column(
-    cudf::data_type{type},
-    static_cast<cudf::size_type>(values.size()),
-    valid.empty() ? cudf::mask_state::UNALLOCATED : cudf::mask_state::ALL_VALID,
-    stream);
+  auto const rows   = static_cast<cudf::size_type>(values.size());
+  auto const mask   = valid.empty() ? cudf::mask_state::UNALLOCATED : cudf::mask_state::ALL_VALID;
+  auto column       = cudf::is_fixed_point(cudf::data_type{type})
+                        ? cudf::make_fixed_point_column(cudf::data_type{type, -2}, rows, mask, stream)
+                        : cudf::make_numeric_column(cudf::data_type{type}, rows, mask, stream);
   codegen_test::rt_check(cudaMemcpy(column->mutable_view().head<void>(),
                                     values.data(),
                                     values.size() * sizeof(T),
@@ -409,7 +410,11 @@ void check_encoding(char const* what,
                                                      cudf::get_default_stream(),
                                                      rmm::mr::get_current_device_resource_ref());
   expect(encoding.has_value(), std::string(what) + ": no encoding");
-  expect(encoding->type.id() == type, std::string(what) + ": decodes to another type");
+  // Compression stores a 32- or 64-bit decimal as its integer storage type.
+  auto const stored = type == cudf::type_id::DECIMAL32   ? cudf::type_id::INT32
+                      : type == cudf::type_id::DECIMAL64 ? cudf::type_id::INT64
+                                                         : type;
+  expect(encoding->type.id() == stored, std::string(what) + ": decodes to another type");
   expect(encoding->num_rows == static_cast<std::int64_t>(values.size()),
          std::string(what) + ": wrong row count");
   auto const decoded = meld_decode_encoding<T>(*encoding, *tree, cxx);
@@ -480,6 +485,10 @@ void test_fused_encoding()
     "double for/bitpack", doubles, cudf::type_id::FLOAT64, for_bitpack, for_(bp()), "int64_t");
   check_encoding(
     "nullable for/bitpack", ints, cudf::type_id::INT32, for_bitpack, for_(bp()), "int32_t", valid);
+  check_encoding(
+    "decimal32 bitpack", ints, cudf::type_id::DECIMAL32, "input -> bitpack\n", bp(), "int32_t");
+  check_encoding(
+    "decimal64 for/bitpack", longs, cudf::type_id::DECIMAL64, for_bitpack, for_(bp()), "int64_t");
 
   auto const declines = [&](char const* what, std::string const& plan) {
     auto const table = compress_values(ints, cudf::type_id::INT32, plan);
