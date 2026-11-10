@@ -230,6 +230,14 @@ class accumulated_bloom_builder final {
     std::span<dynamic_filter_replica_space const> targets,
     std::span<std::uint8_t const> islands = {});
 
+  /**
+   * @brief An upper bound on the task scratch `finish` takes for @p keys (with their blocks set)
+   * replicated on @p replicas GPUs: the merge's chunk slots when every other GPU is a source in the
+   * root's group.
+   */
+  [[nodiscard]] static std::size_t publication_scratch_bytes(std::span<key const> keys,
+                                                             std::size_t replicas) noexcept;
+
   ~accumulated_bloom_builder();
   accumulated_bloom_builder(accumulated_bloom_builder const&)            = delete;
   accumulated_bloom_builder& operator=(accumulated_bloom_builder const&) = delete;
