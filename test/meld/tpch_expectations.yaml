@@ -12,7 +12,7 @@ queries:
   Q01:
     in_meld: []
     with_sirius:
-      - [HASH_GROUP_BY, "Meld does not support VARCHAR"]
+      - [HASH_GROUP_BY, "Meld does not support a VARCHAR key"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "the aggregate above it stays with Sirius"]
       - [PROJECTION, "the aggregate above it stays with Sirius"]
@@ -262,11 +262,10 @@ queries:
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q22:
-    in_meld: []
+    in_meld: [FILTER, PROJECTION, UNGROUPED_AGGREGATE]
     with_sirius:
       - [FILTER, "Meld is not offered it"]
       - [FILTER, "Meld is not offered it"]
-      - [FILTER, "the aggregate above it stays with Sirius"]
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_JOIN, "Meld is not offered it"]
@@ -276,5 +275,3 @@ queries:
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
-      - [PROJECTION, "the aggregate above it stays with Sirius"]
-      - [UNGROUPED_AGGREGATE, "Meld does not support VARCHAR"]

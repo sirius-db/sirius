@@ -419,3 +419,56 @@ TEST_CASE_METHOD(MeldUnitsFixture,
   run_ok("SET meld_units = false;");
   compare_without_meld(over(q6, "lineitem"));
 }
+
+namespace {
+
+/// Creates `edge`: decimals, dates and strings at the edges of what DuckDB computes on them, multi-
+/// byte characters and infinite dates among them.
+void create_edge_table(sirius::test::GpuExecutionFixture& fixture)
+{
+  fixture.run_ok(
+    "CREATE TABLE edge AS SELECT v.* FROM (VALUES "
+    "(1::INTEGER, 'a'::VARCHAR, 2.50::DECIMAL(15, 2), DATE '1994-01-01', 2.675::DOUBLE), "
+    "(2, 'é', -2.50, 'infinity'::DATE, -2.5), "
+    "(3, 'aé', 2.49, '-infinity'::DATE, 0.1), "
+    "(4, '日本', 12.00, DATE '2000-02-29', 1.005), "
+    "(5, 'x日z', -0.05, NULL, -0.125), "
+    "(6, ' 12 ', NULL, DATE '1969-12-31', 12.5), "
+    "(7, '2.675', 0.55, DATE '1994-03-01', 3.5), "
+    "(8, '1994-03-01', 999.99, DATE '2024-12-31', -0.5), "
+    "(-9, 'abc', -999.99, DATE '0001-01-01', 0.0), "
+    "(10, NULL, 1.05, DATE '1994-06-15', NULL), "
+    "(11, '', -1.05, DATE '1995-01-01', 7.0)) v(i, s, d, dt, x), range(50) r;");
+  fixture.run_ok("CHECKPOINT;");
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld casts to and from decimals as DuckDB does",
+                 "[meld_units][integration]")
+{
+  create_edge_table(*this);
+  compare_in_meld("SELECT CAST(d AS DECIMAL(18, 4)) k, count(*) FROM edge GROUP BY k");
+  compare_in_meld("SELECT CAST(i AS DECIMAL(5, 1)) k, count(*) FROM edge GROUP BY k");
+  compare_in_meld("SELECT sum(CAST(i AS DECIMAL(5, 1))) FROM edge");
+  auto const before = sirius::meld::meld_unit::batches_run();
+  compare_gpu_vs_cpu_approx("SELECT sum(CAST(d AS DOUBLE)) FROM edge", {0});
+  CHECK(sirius::meld::meld_unit::batches_run() > before);
+  // Meld refuses a cast to VARCHAR when it checks the plan.
+  compare_without_meld("SELECT CAST(i AS VARCHAR) k, count(*) FROM edge GROUP BY k");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld takes a substring from a start of zero or below, and of a negative length, "
+                 "as DuckDB does",
+                 "[meld_units][integration]")
+{
+  create_edge_table(*this);
+  compare_in_meld("SELECT substring(s, 0, 2) k, count(*) FROM edge GROUP BY k");
+  compare_in_meld("SELECT substring(s, -2, 2) k, count(*) FROM edge GROUP BY k");
+  compare_in_meld("SELECT substring(s, -1, -2) k, count(*) FROM edge GROUP BY k");
+  compare_in_meld("SELECT substring(s, 1, 0) k, count(*) FROM edge GROUP BY k");
+  compare_in_meld("SELECT substring(s, 3, 2) k, count(*) FROM edge GROUP BY k");
+  compare_in_meld("SELECT count(*) FROM edge WHERE substring(s, 0, 2) = 'a'");
+}

@@ -50,6 +50,10 @@ constexpr char const* arithmetic_urn =
   "https://github.com/substrait-io/substrait/blob/main/extensions/functions_arithmetic.yaml";
 constexpr char const* aggregate_urn =
   "https://github.com/substrait-io/substrait/blob/main/extensions/functions_aggregate_generic.yaml";
+constexpr char const* string_urn =
+  "https://github.com/substrait-io/substrait/blob/main/extensions/functions_string.yaml";
+constexpr char const* datetime_urn =
+  "https://github.com/substrait-io/substrait/blob/main/extensions/functions_datetime.yaml";
 
 struct refusal {
   std::string why;
@@ -73,6 +77,7 @@ std::string key_type_of(sirius::logical_type const& type)
     case type_id::FLOAT: return "fp32";
     case type_id::DOUBLE: return "fp64";
     case type_id::DATE: return "date";
+    case type_id::VARCHAR: return "str";
     case type_id::DECIMAL: return "dec";
     default: refuse("Meld does not support {}", type.to_string());
   }
@@ -85,7 +90,8 @@ bool is_float(sirius::logical_type const& type)
   return type.id() == type_id::FLOAT || type.id() == type_id::DOUBLE;
 }
 
-/// A value in a region, and the Sirius type of it.
+/// A value in a region, and the Sirius type of it. A string literal is of no column's type until
+/// Meld compares it against one.
 struct value {
   mlir::Value ir;
   sirius::logical_type type;
@@ -93,6 +99,11 @@ struct value {
   bool never_nan = false;
 
   [[nodiscard]] bool nullable() const { return mlir::isa<mlir::meld::NullableType>(ir.getType()); }
+
+  [[nodiscard]] bool string_literal() const
+  {
+    return mlir::isa<mlir::meld::StringType>(ir.getType());
+  }
 };
 
 /// A relation, and the Sirius type of each of its fields.
@@ -197,6 +208,7 @@ class plan_builder {
       case type_id::FLOAT: scalar = _builder.getF32Type(); break;
       case type_id::DOUBLE: scalar = _builder.getF64Type(); break;
       case type_id::DATE: scalar = mlir::meld::DateType::get(&_context); break;
+      case type_id::VARCHAR: scalar = mlir::meld::VarcharType::get(&_context); break;
       case type_id::DECIMAL:
         scalar =
           mlir::meld::DecimalType::get(&_context, type.decimal_precision(), type.decimal_scale());
@@ -261,23 +273,32 @@ class plan_builder {
     return key;
   }
 
+  /// A call of the function @p key names, strict in @p args. @p enum_argument, where there is
+  /// one, is the choice the function takes before them.
   value call(char const* urn,
              std::string const& key,
              std::vector<value> const& args,
-             sirius::logical_type result_type)
+             sirius::logical_type result_type,
+             char const* enum_argument = nullptr)
   {
     auto callee   = declare(urn, key);
     bool nullable = false;
     for (auto const& arg : args) {
       nullable |= arg.nullable();
     }
+    mlir::DenseI32ArrayAttr enum_positions;
+    mlir::ArrayAttr enum_values;
+    if (enum_argument) {
+      enum_positions = _builder.getDenseI32ArrayAttr({0});
+      enum_values    = _builder.getArrayAttr({_builder.getStringAttr(enum_argument)});
+    }
     auto result = mlir::meld::CallOp::create(_builder,
                                              _loc,
                                              meld_type(result_type, nullable),
                                              callee,
                                              mlir_values_of(args),
-                                             nullptr,
-                                             nullptr,
+                                             enum_positions,
+                                             enum_values,
                                              nullptr);
     return {result, std::move(result_type)};
   }
@@ -293,6 +314,12 @@ class plan_builder {
                      logical_type::make(type_id::BOOLEAN));
     }
     return running;
+  }
+
+  value negated(value condition)
+  {
+    return call(
+      boolean_urn, "not:bool", {std::move(condition)}, logical_type::make(type_id::BOOLEAN));
   }
 
   value comparison(sirius::comparison_type op, value left, value right)
@@ -420,6 +447,11 @@ class plan_builder {
         } else if constexpr (std::is_same_v<T, std::int8_t> || std::is_same_v<T, std::int16_t> ||
                              std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::int64_t>) {
           return _builder.getIntegerAttr(meld_type(type, false), payload);
+        } else if constexpr (std::is_same_v<T, std::string>) {
+          if (!type.is_varchar()) {
+            refuse("Meld does not support a literal of type {}", type.to_string());
+          }
+          return mlir::meld::StringConstantAttr::get(&_context, payload);
         } else if constexpr (std::is_same_v<T, sirius::decimal32> ||
                              std::is_same_v<T, sirius::decimal64> ||
                              std::is_same_v<T, sirius::decimal128>) {
@@ -489,8 +521,138 @@ class plan_builder {
     return logical("and", {above, below});
   }
 
+  /// An IN-list as the equalities it stands for, which is how SQL defines it, NULLs included.
+  value emit(sirius::ast::in_list const& list)
+  {
+    if (list.values.empty()) { refuse("Meld does not support an empty IN-list"); }
+    auto probe = emit(*list.probe);
+    std::vector<value> equalities;
+    for (auto const& listed : list.values) {
+      equalities.push_back(comparison(sirius::comparison_type::equal, probe, emit(*listed)));
+    }
+    auto any = logical("or", equalities);
+    return list.negated ? negated(std::move(any)) : any;
+  }
+
+  /// A block of a CASE's conditional, a WHEN's condition or a branch, and the value it yields.
+  struct case_block {
+    mlir::Block* block;
+    value result;
+  };
+
+  /// @p branch, a THEN or the ELSE, emitted into a block of @p region, and NULL where there is
+  /// none.
+  case_block emit_branch(mlir::Region& region,
+                         sirius::ast::node const* branch,
+                         sirius::logical_type const& type)
+  {
+    mlir::OpBuilder::InsertionGuard guard(_builder);
+    auto* block = _builder.createBlock(&region);
+    if (!branch) {
+      return {block, {mlir::meld::NullOp::create(_builder, _loc, meld_type(type, true)), type}};
+    }
+    auto result = emit(*branch);
+    if (result.string_literal() || meld_type(result.type, false) != meld_type(type, false)) {
+      refuse("Meld does not support a CASE branch of {} where the CASE is of {}",
+             result.type.to_string(),
+             type.to_string());
+    }
+    return {block, result};
+  }
+
+  /// Ends @p block, yielding its result, NULL-able where @p nullable says.
+  void yield_result(case_block const& block, bool nullable)
+  {
+    mlir::OpBuilder::InsertionGuard guard(_builder);
+    _builder.setInsertionPointToEnd(block.block);
+    mlir::Value yielded = block.result.ir;
+    if (nullable && !block.result.nullable()) {
+      yielded = mlir::meld::CastOp::create(_builder,
+                                           _loc,
+                                           meld_type(block.result.type, true),
+                                           yielded,
+                                           mlir::meld::CastFailureBehavior::Error);
+    }
+    mlir::meld::YieldOp::create(_builder, _loc, yielded);
+  }
+
+  /// A CASE as nested conditionals, which evaluate a branch only where it is taken. It may be NULL
+  /// where any branch may.
+  value emit(sirius::ast::case_expr const& expr)
+  {
+    if (expr.cases.empty()) { refuse("Meld does not support a CASE with no WHEN"); }
+    auto const& type = expr.return_type();
+    // A condition and a value for each WHEN, and the ELSE.
+    auto conditional = mlir::meld::IfThenOp::create(
+      _builder, _loc, meld_type(type, true), static_cast<unsigned>(2 * expr.cases.size() + 1));
+    std::vector<case_block> conditions;
+    std::vector<case_block> branches;
+    for (std::size_t i = 0; i < expr.cases.size(); ++i) {
+      auto const& clause = expr.cases[i];
+      {
+        mlir::OpBuilder::InsertionGuard guard(_builder);
+        auto* block = _builder.createBlock(&conditional.getCondition(i));
+        auto when   = emit(*clause.when_);
+        if (when.type.id() != type_id::BOOLEAN) {
+          refuse("Meld does not support a WHEN on {}", when.type.to_string());
+        }
+        conditions.push_back({block, when});
+      }
+      branches.push_back(emit_branch(conditional.getValue(i), clause.then_.get(), type));
+    }
+    branches.push_back(emit_branch(conditional.getOtherwise(), expr.else_.get(), type));
+
+    bool nullable = false;
+    for (auto const& branch : branches) {
+      nullable |= branch.result.nullable();
+    }
+    for (auto const& condition : conditions) {
+      yield_result(condition, false);
+    }
+    for (auto const& branch : branches) {
+      yield_result(branch, nullable);
+    }
+    conditional.getResult().setType(meld_type(type, nullable));
+    return {conditional, type};
+  }
+
+  value string_call(char const* name,
+                    std::vector<value> const& args,
+                    sirius::logical_type result_type = logical_type::make(type_id::BOOLEAN))
+  {
+    return call(string_urn, key_of(name, args), args, std::move(result_type));
+  }
+
   value emit(sirius::ast::function_call const& fn)
   {
+    // What TPC-H asks of strings and dates, which Meld computes as DuckDB does: LIKE and its
+    // prefixes, suffixes and substrings, which DuckDB rewrites the plainer patterns into; the
+    // characters a substring takes; and the year of a date.
+    auto const id = fn.function();
+    if (id == sirius::function_id::like || id == sirius::function_id::not_like ||
+        id == sirius::function_id::contains || id == sirius::function_id::prefix ||
+        id == sirius::function_id::suffix || id == sirius::function_id::substring ||
+        id == sirius::function_id::year) {
+      std::vector<value> args;
+      for (auto const& argument : fn.arguments()) {
+        args.push_back(emit(*argument));
+      }
+      switch (id) {
+        case sirius::function_id::like: return string_call("like", args);
+        case sirius::function_id::not_like: return negated(string_call("like", args));
+        case sirius::function_id::contains: return string_call("contains", args);
+        case sirius::function_id::prefix: return string_call("starts_with", args);
+        case sirius::function_id::suffix: return string_call("ends_with", args);
+        case sirius::function_id::substring:
+          return string_call("substring", args, fn.return_type());
+        default:
+          if (args.size() != 1 || args[0].type.id() != type_id::DATE) {
+            refuse("Meld takes the year of a date only");
+          }
+          return call(datetime_urn, "extract:req_date", args, fn.return_type(), "YEAR");
+      }
+    }
+
     // Floating point and decimals only: integer arithmetic overflows differently in Meld than in
     // DuckDB, and DuckDB divides by zero to NULL. A decimal result is typed wide enough for its
     // operands, so it does not overflow, unless DuckDB had to cap it at 38 digits; it then checks.
@@ -578,6 +740,7 @@ class plan_builder {
     for (auto column : keys) {
       if (column >= _scope.size()) { refuse("no column {} to group by", column); }
       if (is_float(_scope[column].type)) { refuse("Meld does not support a floating point key"); }
+      if (_scope[column].type.is_varchar()) { refuse("Meld does not support a VARCHAR key"); }
       outputs.push_back(_scope[column]);
     }
     mlir::meld::YieldOp::create(_builder, _loc, mlir_values_of(outputs));
@@ -639,6 +802,7 @@ class plan_builder {
         return;
       case kind::min:
       case kind::max:
+        if (args[0].type.is_varchar()) { refuse("Meld does not support a MIN or MAX of VARCHAR"); }
         measure(arithmetic_urn,
                 partial.what == kind::min ? "min" : "max",
                 args,
