@@ -7,8 +7,8 @@
 
 #include "io/s3/duckdb_secret_config.hpp"
 
-#include "sirius_context.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
+#include "sirius_context.hpp"
 
 #include <duckdb/catalog/catalog_transaction.hpp>
 #include <duckdb/common/exception.hpp>
@@ -262,15 +262,6 @@ object_store_config resolve_duckdb_s3_secret(duckdb::ClientContext& context,
     defaults.s3_signing_mode = object_store_config::signing_mode::header;
   }
   return defaults;
-}
-
-void install_duckdb_s3_config(duckdb::ClientContext& context,
-                              scan_manager::sirius_scan_manager& manager,
-                              std::string_view path,
-                              object_store_config const& defaults)
-{
-  if (is_s3_path(path))
-    manager.install_s3_config(path, resolve_duckdb_s3_secret(context, path, defaults));
 }
 
 std::shared_ptr<cucascade::io::ioctx> capture_duckdb_s3_context(
