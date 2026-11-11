@@ -48,7 +48,9 @@ class MeldUnitsFixture : public sirius::test::GpuExecutionFixture {
       "CASE WHEN i % 5 = 0 THEN NULL ELSE i % 1009 END::BIGINT AS l_suppkey, "
       "DATE '1994-01-01' + (i % 30)::INTEGER AS l_shipdate, "
       "(i % 50000)::BIGINT AS l_orderkey, "
-      "CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 13) * 0.5 END::DOUBLE AS l_tax "
+      "CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 13) * 0.5 END::DOUBLE AS l_tax, "
+      "CASE WHEN i % 13 = 0 THEN NULL ELSE ['A', 'N', 'returned'][i % 3 + 1] END "
+      "AS l_returnflag "
       "FROM range(200000) t(i);");
     run_ok("CHECKPOINT;");
     run_ok("SET meld_units = true;");
@@ -412,6 +414,38 @@ TEST_CASE_METHOD(MeldUnitsFixture, "Meld does not support FIRST", "[meld_units][
   // l_quantity is l_orderkey % 50, so any of a group's values is its value.
   compare_without_meld(
     "SELECT l_orderkey, first(l_quantity), count(*) FROM lineitem GROUP BY l_orderkey");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld answers the rows of filters and projections over a scan",
+                 "[meld_units][integration]")
+{
+  // DuckDB keeps a filter on an expression above the scan.
+  std::string const rows =
+    "SELECT l_orderkey, l_returnflag, l_extendedprice * l_discount AS revenue FROM lineitem "
+    "WHERE l_extendedprice * l_discount > 0.5";
+  SECTION("into the result") { compare_in_meld(rows); }
+  SECTION("into an ORDER BY")
+  {
+    auto const before = sirius::meld::meld_unit::batches_run();
+    compare_gpu_vs_cpu_ordered(rows + " ORDER BY revenue, l_orderkey, l_returnflag");
+    CHECK(sirius::meld::meld_unit::batches_run() > before);
+  }
+  SECTION("into a TOP_N")
+  {
+    auto const before = sirius::meld::meld_unit::batches_run();
+    compare_gpu_vs_cpu_ordered(rows + " ORDER BY revenue DESC, l_orderkey, l_returnflag LIMIT 20");
+    CHECK(sirius::meld::meld_unit::batches_run() > before);
+  }
+  SECTION("into a join")
+  {
+    run_ok("CREATE TABLE lines AS SELECT i::INTEGER AS k FROM range(1, 5) t(i);");
+    run_ok("CHECKPOINT;");
+    compare_in_meld(
+      "SELECT l_linenumber, count(*), sum(l_extendedprice) FROM lineitem "
+      "JOIN lines ON l_linenumber = lines.k "
+      "WHERE l_extendedprice * l_discount > 0.5 GROUP BY l_linenumber");
+  }
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,

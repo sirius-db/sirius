@@ -47,6 +47,14 @@ namespace sirius {
 struct compressed_device_blob;
 }  // namespace sirius
 
+namespace sirius::op {
+class operator_data;
+}  // namespace sirius::op
+
+namespace sirius::telemetry {
+struct batch_telemetry_info;
+}  // namespace sirius::telemetry
+
 namespace sirius::meld {
 
 /**
@@ -113,6 +121,15 @@ class meld_unit {
   [[nodiscard]] std::unique_ptr<cudf::table> run(cucascade::idata_representation const& batch,
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref const& mr) const;
+
+  /**
+   * @brief Runs the plan over each of @p input's batches, for the Meld operator standing in for
+   * what it computes, answering a batch for each in the memory space it came from.
+   */
+  [[nodiscard]] std::unique_ptr<op::operator_data> execute(
+    op::operator_data const& input,
+    ::cuda::stream_ref stream,
+    telemetry::batch_telemetry_info const& telemetry) const;
 
   /// How many batches every unit in this process has run over.
   static std::uint64_t batches_run();
