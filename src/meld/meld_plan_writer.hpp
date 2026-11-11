@@ -29,7 +29,7 @@ namespace sirius::meld {
 
 /**
  * @brief A run of Sirius operators to hand to Meld: filters and projections over a batch, bottom
- * up, and the aggregate they feed, grouped or not.
+ * up, and the aggregate they feed, grouped or not, if they feed one.
  */
 struct meld_chain {
   /// Keeps its input's columns, of the rows @p condition holds for.
@@ -49,12 +49,17 @@ struct meld_chain {
     std::uint32_t column = 0;
   };
 
+  struct aggregation {
+    /// The columns the aggregate groups by, as positions in what the last step yields. None for
+    /// an ungrouped aggregate.
+    std::vector<std::uint32_t> keys;
+    std::vector<partial> partials;
+  };
+
   std::vector<sirius::logical_type> input_types;
   std::vector<step> steps;
-  /// The columns the aggregate groups by, as positions in what the last step yields. None for an
-  /// ungrouped aggregate.
-  std::vector<std::uint32_t> keys;
-  std::vector<partial> partials;
+  /// None for a chain that answers the rows its last step yields.
+  std::optional<aggregation> aggregate;
 };
 
 /**
@@ -76,7 +81,8 @@ struct meld_plan {
 
 /**
  * @brief The Meld plan computing @p chain's per-batch partial: the keys, then a column per partial,
- * one row per group, or one row in all when there are no keys.
+ * one row per group, or one row in all when there are no keys. A chain without an aggregate
+ * answers the rows its last step keeps.
  *
  * Returns std::nullopt and says why in @p why for what Meld does not support in this version:
  * decimals, integer sums, floating point keys, physical carriers, and the expressions it has no

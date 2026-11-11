@@ -36,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -101,7 +102,7 @@ struct filtered_aggregates {
     chain.input_types = {f64, f64};
     chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
     chain.steps.emplace_back(sirius::meld::meld_chain::projection{{first.get(), second.get()}});
-    chain.partials = {{kind::sum, 1}, {kind::count_star}, {kind::min, 1}, {kind::max, 0}};
+    chain.aggregate = {{}, {{kind::sum, 1}, {kind::count_star}, {kind::min, 1}, {kind::max, 0}}};
     return chain;
   }
 };
@@ -144,7 +145,7 @@ struct q6 {
     auto partials = sirius::meld::partials_of({&sum, &count, &avg}, why);
     INFO(why);
     REQUIRE(partials);
-    chain.partials = std::move(*partials);
+    chain.aggregate = {{}, std::move(*partials)};
     return chain;
   }
 };
@@ -438,7 +439,7 @@ TEST_CASE("write_meld_plan writes a Q6 of decimals that Meld runs", "[meld_plan_
   chain.input_types = {money, money, money};
   chain.steps.emplace_back(sirius::meld::meld_chain::filter{&filter});
   chain.steps.emplace_back(sirius::meld::meld_chain::projection{{&revenue}});
-  chain.partials = {{kind::sum, 0}};
+  chain.aggregate = {{}, {{kind::sum, 0}}};
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);
   INFO(why);
@@ -474,7 +475,7 @@ TEST_CASE("write_meld_plan says why it refuses a decimal literal of another scal
   sirius::meld::meld_chain chain;
   chain.input_types = {money};
   chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
-  chain.partials = {{kind::sum, 0}};
+  chain.aggregate = {{}, {{kind::sum, 0}}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("decimal literal of scale 1") != std::string::npos);
@@ -484,7 +485,7 @@ TEST_CASE("write_meld_plan does not hand Meld an integer sum", "[meld_plan_write
 {
   sirius::meld::meld_chain chain;
   chain.input_types = {logical_type::make(type_id::INTEGER)};
-  chain.partials    = {{kind::sum, 0}};
+  chain.aggregate   = {{}, {{kind::sum, 0}}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("floating point") != std::string::npos);
@@ -500,7 +501,7 @@ TEST_CASE("write_meld_plan does not hand Meld a physical carrier", "[meld_plan_w
   sirius::meld::meld_chain chain;
   chain.input_types = {logical_type::make(type_id::SMALLINT)};
   chain.steps.emplace_back(sirius::meld::meld_chain::projection{{&restored}});
-  chain.partials = {{kind::count_star}};
+  chain.aggregate = {{}, {{kind::count_star}}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("carrier") != std::string::npos);
@@ -513,8 +514,7 @@ TEST_CASE("write_meld_plan writes a grouped aggregate that Meld runs", "[meld_pl
   sirius::meld::meld_chain chain;
   chain.input_types = {f64, logical_type::make(type_id::BIGINT)};
   chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
-  chain.keys     = {1};
-  chain.partials = {{kind::sum, 0}, {kind::count_star}, {kind::max, 0}};
+  chain.aggregate = {{1}, {{kind::sum, 0}, {kind::count_star}, {kind::max, 0}}};
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);
   INFO(why);
@@ -561,8 +561,7 @@ TEST_CASE("write_meld_plan does not hand Meld a floating point key", "[meld_plan
 {
   sirius::meld::meld_chain chain;
   chain.input_types = {f64};
-  chain.keys        = {0};
-  chain.partials    = {{kind::count_star}};
+  chain.aggregate   = {{0}, {{kind::count_star}}};
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("floating point key") != std::string::npos);
@@ -574,8 +573,7 @@ TEST_CASE("write_meld_plan writes a grouping by strings that Meld runs", "[meld_
   auto const varchar = logical_type::make(type_id::VARCHAR);
   sirius::meld::meld_chain chain;
   chain.input_types = {f64, varchar, varchar};
-  chain.keys        = {1, 2};
-  chain.partials    = {{kind::sum, 0}};
+  chain.aggregate   = {{1, 2}, {{kind::sum, 0}}};
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);
   INFO(why);
@@ -614,8 +612,7 @@ TEST_CASE("meld_unit reads strings cuDF holds through 64-bit offsets", "[meld_pl
   auto const varchar = logical_type::make(type_id::VARCHAR);
   sirius::meld::meld_chain chain;
   chain.input_types = {f64, varchar};
-  chain.keys        = {1};
-  chain.partials    = {{kind::sum, 0}};
+  chain.aggregate   = {{1}, {{kind::sum, 0}}};
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);
   INFO(why);
@@ -664,6 +661,54 @@ TEST_CASE("meld_unit reads strings cuDF holds through 64-bit offsets", "[meld_pl
     groups[flags[row]] = *sums[row];
   }
   CHECK(groups == std::map<std::optional<std::string>, double>{{"A", 1.0}, {"NO", 2.0}});
+}
+
+TEST_CASE("write_meld_plan writes rows of strings that Meld answers", "[meld_plan_writer]")
+{
+  // SELECT flag, x * x WHERE x < 20, over (x, flag).
+  auto const varchar = logical_type::make(type_id::VARCHAR);
+  auto filter        = less_than(ref(0), literal(20.0));
+  auto flag_of       = ref(1, varchar);
+  std::vector<std::unique_ptr<ast::node>> factors;
+  factors.push_back(ref(0));
+  factors.push_back(ref(0));
+  auto square = std::make_unique<ast::node>(
+    ast::function_call(sirius::function_id::mul, std::move(factors), f64));
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64, varchar};
+  chain.steps.emplace_back(sirius::meld::meld_chain::filter{filter.get()});
+  chain.steps.emplace_back(sirius::meld::meld_chain::projection{{flag_of.get(), square.get()}});
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+  CHECK(plan->text.find("meld.aggregate") == std::string::npos);
+
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+  CHECK(unit->answer_types() ==
+        std::vector<cudf::data_type>{cudf::data_type{cudf::type_id::STRING},
+                                     cudf::data_type{cudf::type_id::FLOAT64}});
+
+  auto x    = doubles({1.0, 2.0, 4.0, 8.0, 16.0, 32.0});
+  auto flag = strings({"A", "N", "longer than eight", std::nullopt, "N", "F"});
+  cudf::table_view batch({x->view(), flag->view()});
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  using row    = std::pair<std::optional<std::string>, std::optional<double>>;
+  auto flags   = host_strings(answer->view().column(0));
+  auto squares = host_values<double>(answer->view().column(1));
+  REQUIRE(flags.size() == squares.size());
+  std::multiset<row> rows;
+  for (std::size_t at = 0; at < flags.size(); ++at) {
+    rows.insert({flags[at], squares[at]});
+  }
+  CHECK(rows ==
+        std::multiset<row>{
+          {"A", 1.0}, {"N", 4.0}, {"longer than eight", 16.0}, {std::nullopt, 64.0}, {"N", 256.0}});
 }
 
 TEST_CASE("write_meld_plan writes the string and date predicates of TPC-H that Meld runs",
@@ -746,8 +791,9 @@ TEST_CASE("write_meld_plan writes the string and date predicates of TPC-H that M
     projected.expressions.push_back(projection.get());
   }
   chain.steps.emplace_back(std::move(projected));
+  chain.aggregate.emplace();
   for (std::uint32_t column = 0; column < projections.size(); ++column) {
-    chain.partials.push_back({kind::sum, column});
+    chain.aggregate->partials.push_back({kind::sum, column});
   }
   std::string why;
   auto plan = sirius::meld::write_meld_plan(chain, why);

@@ -136,7 +136,9 @@ class plan_builder {
 
   meld_plan build(meld_chain const& chain)
   {
-    if (chain.partials.empty()) { refuse("Meld does not support an aggregate of no measures"); }
+    if (chain.aggregate && chain.aggregate->partials.empty()) {
+      refuse("Meld does not support an aggregate of no measures");
+    }
     meld_plan result;
     mlir::OwningOpRef<mlir::meld::PlanOp> plan = mlir::meld::PlanOp::create(
       _builder, _loc, substrait_major_version, substrait_minor_version, substrait_patch_version);
@@ -167,7 +169,9 @@ class plan_builder {
         table = build_project(std::get<meld_chain::projection>(step).expressions, table);
       }
     }
-    table = build_aggregate(chain.keys, chain.partials, table);
+    if (chain.aggregate) {
+      table = build_aggregate(chain.aggregate->keys, chain.aggregate->partials, table);
+    }
     mlir::meld::YieldOp::create(_builder, _loc, table.ir);
 
     std::vector<std::string> root_names;
