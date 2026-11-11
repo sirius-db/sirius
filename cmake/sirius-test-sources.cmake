@@ -278,6 +278,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_cross_join_slicing.cpp
     test/cpp/operator/test_join_gather_map.cpp
     test/cpp/operator/window/test_cumulative.cpp
+    test/cpp/operator/window/test_framed.cpp
     test/cpp/operator/window/test_ranking.cpp
     test/cpp/operator/window/test_whole_partition.cpp
     test/cpp/operator/aggregate/test_average_as_double.cpp
