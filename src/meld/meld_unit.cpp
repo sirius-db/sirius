@@ -18,8 +18,10 @@
 
 #include "compression/compressed_representation.hpp"
 #include "compression/device_compressed_blob.hpp"
+#include "data/data_batch_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "log/logging.hpp"
+#include "op/sirius_physical_operator.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -700,6 +702,22 @@ std::unique_ptr<cudf::table> meld_unit::run(cucascade::idata_representation cons
     return run(compressed->table(), compressed->blob(), selected ? *selected : all, stream, mr);
   }
   return run(batch.cast<cucascade::gpu_table_representation>().get_table_view(), stream, mr);
+}
+
+std::unique_ptr<op::operator_data> meld_unit::execute(
+  op::operator_data const& input,
+  ::cuda::stream_ref stream,
+  telemetry::batch_telemetry_info const& telemetry) const
+{
+  auto const& batches = dynamic_cast<op::pipelineable_operator_data const&>(input);
+  std::vector<std::shared_ptr<cucascade::data_batch>> answers;
+  for (auto const& batch : batches.get_read_only_batches()) {
+    auto* space = batch.get_memory_space();
+    if (!space) { continue; }
+    answers.push_back(make_data_batch(
+      run(*batch.get_data(), stream, space->get_default_allocator()), *space, stream, telemetry));
+  }
+  return std::make_unique<op::pipelineable_operator_data>(answers);
 }
 
 std::uint64_t meld_unit::batches_run()
