@@ -740,7 +740,6 @@ class plan_builder {
     for (auto column : keys) {
       if (column >= _scope.size()) { refuse("no column {} to group by", column); }
       if (is_float(_scope[column].type)) { refuse("Meld does not support a floating point key"); }
-      if (_scope[column].type.is_varchar()) { refuse("Meld does not support a VARCHAR key"); }
       outputs.push_back(_scope[column]);
     }
     mlir::meld::YieldOp::create(_builder, _loc, mlir_values_of(outputs));

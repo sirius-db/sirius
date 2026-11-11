@@ -10,12 +10,9 @@
 
 queries:
   Q01:
-    in_meld: []
+    in_meld: [HASH_GROUP_BY, PROJECTION, PROJECTION]
     with_sirius:
-      - [HASH_GROUP_BY, "Meld does not support a VARCHAR key"]
       - [PROJECTION, "Meld is not offered it"]
-      - [PROJECTION, "the aggregate above it stays with Sirius"]
-      - [PROJECTION, "the aggregate above it stays with Sirius"]
   Q02:
     in_meld: []
     with_sirius:

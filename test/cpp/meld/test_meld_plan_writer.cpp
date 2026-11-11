@@ -23,6 +23,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -34,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -267,6 +269,34 @@ std::unique_ptr<cudf::column> strings(std::vector<std::optional<std::string>> co
                                    std::move(chars_buffer),
                                    nulls,
                                    std::move(mask));
+}
+
+std::vector<std::optional<std::string>> host_strings(cudf::column_view const& column)
+{
+  auto stream = cudf::get_default_stream();
+  cudf::strings_column_view strings(column);
+  auto offsets = host_values<std::int32_t>(strings.offsets());
+  std::string chars(static_cast<std::size_t>(strings.chars_size(stream)), '\0');
+  cudaMemcpy(chars.data(), strings.chars_begin(stream), chars.size(), cudaMemcpyDeviceToHost);
+  std::vector<cudf::bitmask_type> mask(
+    cudf::bitmask_allocation_size_bytes(column.size() + column.offset()) /
+    sizeof(cudf::bitmask_type));
+  if (column.nullable()) {
+    cudaMemcpy(mask.data(),
+               column.null_mask(),
+               mask.size() * sizeof(cudf::bitmask_type),
+               cudaMemcpyDeviceToHost);
+  }
+  std::vector<std::optional<std::string>> values;
+  for (cudf::size_type row = 0; row < column.size(); ++row) {
+    auto const bit = row + column.offset();
+    bool const valid =
+      !column.nullable() || (mask[bit / 32] >> (bit % 32) & cudf::bitmask_type{1}) != 0;
+    auto const first = static_cast<std::size_t>(*offsets[bit]);
+    auto const last  = static_cast<std::size_t>(*offsets[bit + 1]);
+    values.push_back(valid ? std::optional(chars.substr(first, last - first)) : std::nullopt);
+  }
+  return values;
 }
 
 /// A DATE column of days from 1970-01-01, as cuDF holds one, NULL where @p days is.
@@ -524,6 +554,82 @@ TEST_CASE("write_meld_plan does not hand Meld a floating point key", "[meld_plan
   std::string why;
   CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
   CHECK(why.find("floating point key") != std::string::npos);
+}
+
+TEST_CASE("write_meld_plan writes a grouping by strings that Meld runs", "[meld_plan_writer]")
+{
+  // SELECT flag, status, sum(x) GROUP BY flag, status, over (x, flag, status).
+  auto const varchar = logical_type::make(type_id::VARCHAR);
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64, varchar, varchar};
+  chain.keys        = {1, 2};
+  chain.partials    = {{kind::sum, 0}};
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+
+  auto x      = doubles({1.0, 2.0, 4.0, 8.0, 16.0, 32.0});
+  auto flag   = strings({"A", "N", "A", std::nullopt, "N", "longer than eight"});
+  auto status = strings({"F", "O", "F", "O", "F", "F"});
+  cudf::table_view batch({x->view(), flag->view(), status->view()});
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  using key  = std::pair<std::optional<std::string>, std::optional<std::string>>;
+  auto flags = host_strings(answer->view().column(0));
+  auto stats = host_strings(answer->view().column(1));
+  auto sums  = host_values<double>(answer->view().column(2));
+  std::map<key, double> groups;
+  for (std::size_t row = 0; row < flags.size(); ++row) {
+    REQUIRE(sums[row]);
+    groups[{flags[row], stats[row]}] = *sums[row];
+  }
+  CHECK(groups == std::map<key, double>{{{"A", "F"}, 5.0},
+                                        {{"N", "O"}, 2.0},
+                                        {{"N", "F"}, 16.0},
+                                        {{std::nullopt, "O"}, 8.0},
+                                        {{"longer than eight", "F"}, 32.0}});
+}
+
+TEST_CASE("meld_unit says why it cannot read strings cuDF holds through 64-bit offsets",
+          "[meld_plan_writer]")
+{
+  auto const varchar = logical_type::make(type_id::VARCHAR);
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64, varchar};
+  chain.keys        = {1};
+  chain.partials    = {{kind::sum, 0}};
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+  auto unit = sirius::meld::meld_unit::check(plan->text, plan->column_names, why);
+  INFO(why);
+  REQUIRE(unit);
+
+  auto stream                       = cudf::get_default_stream();
+  std::vector<std::int64_t> offsets = {0, 1, 3};
+  auto offsets_column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                                  static_cast<cudf::size_type>(offsets.size()));
+  cudaMemcpy(offsets_column->mutable_view().data<std::int64_t>(),
+             offsets.data(),
+             offsets.size() * sizeof(std::int64_t),
+             cudaMemcpyHostToDevice);
+  std::string const chars = "ANO";
+  rmm::device_buffer chars_buffer(chars.data(), chars.size(), stream);
+  stream.sync();
+  auto flag =
+    cudf::make_strings_column(2, std::move(offsets_column), std::move(chars_buffer), 0, {});
+  auto x = doubles({1.0, 2.0});
+  cudf::table_view batch({x->view(), flag->view()});
+  CHECK_THROWS_WITH(unit->run(batch, stream, cudf::get_current_device_resource_ref()),
+                    Catch::Matchers::ContainsSubstring("through 64-bit ones"));
 }
 
 TEST_CASE("write_meld_plan writes the string and date predicates of TPC-H that Meld runs",
