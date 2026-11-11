@@ -390,6 +390,12 @@ struct rewriter {
           expect(*partition.children[0], T::SORT_SAMPLE).Cast<op::sirius_physical_sort_sample>();
         auto& key_sample = expect(*sample.children[0], T::SORT_KEY_SAMPLE);
         auto& order      = expect(*key_sample.children[0], T::ORDER_BY);
+        // The range exchange routes on every sort key, so rows tied on a shorter boundary prefix
+        // could reach different workers.
+        if (sample.boundary_key_count() != sample.orders.size()) {
+          throw sirius::not_implemented_exception(
+            "distributed execution: sort ranges cut on a key prefix");
+        }
         if (visit(order.children[0]) == placement::worker0) { return done(placement::worker0); }
         exchange_spec spec;
         spec.routing = exchange_spec::mode::range;
