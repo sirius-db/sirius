@@ -32,6 +32,7 @@
 #include <cudf/merge.hpp>
 #include <cudf/reduction/unique_count.hpp>
 #include <cudf/search.hpp>
+#include <cudf/stream_compaction.hpp>
 
 #include <rmm/error.hpp>
 
@@ -41,6 +42,8 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 
 namespace sirius {
 namespace op {
@@ -62,6 +65,55 @@ std::optional<std::size_t> count_repeated_boundaries(cudf::table const* boundari
   } catch (thrust::system_error const& error) {
     if (!is_retryable_launch_error(static_cast<cudaError_t>(error.code().value()))) { throw; }
     return std::nullopt;
+  }
+}
+
+//! Keeps the leading @p key_count columns of the boundaries.
+//!
+//! The boundaries are sorted on every sort key, so they are also sorted on a leading prefix of
+//! them, and SORT_PARTITION compares only the columns the boundaries hold.
+void keep_boundary_keys(sort_boundaries& made, std::size_t key_count)
+{
+  if (!made.table || static_cast<std::size_t>(made.table->num_columns()) <= key_count) { return; }
+  auto columns = made.table->release();
+  columns.resize(key_count);
+  made.table = std::make_unique<cudf::table>(std::move(columns));
+}
+
+//! Drops repeated boundary rows.
+//!
+//! SORT_PARTITION never splits rows that are equal on the boundary keys, so several quantiles
+//! that fall inside one run of equal keys give repeated boundaries, and every range between two
+//! repeats would be empty. The boundaries are sorted, so dropping adjacent duplicates leaves
+//! distinct boundaries, and no range between two boundaries is empty by construction. The first
+//! range can still be empty: rows equal to a boundary fall after it, so when the first boundary is
+//! the smallest key nothing sorts before it.
+//!
+//! Repeats only make empty ranges, so an error the task would retry on keeps them: retrying a
+//! cross-worker boundary computation would fail the query (see count_repeated_boundaries()).
+//!
+//! Boundaries that carry equal-key fractions are left alone. There, repeated keys with different
+//! fractions are different cuts inside one run of equal keys, and the fractions must stay aligned
+//! with the boundary rows.
+void drop_repeated_boundaries(sort_boundaries& made,
+                              ::cuda::stream_ref stream,
+                              rmm::device_async_resource_ref mr)
+{
+  if (!made.table || made.table->num_rows() == 0) { return; }
+  if (!made.equal_key_fractions.empty()) { return; }
+  std::vector<cudf::size_type> all_columns(made.table->num_columns());
+  std::iota(all_columns.begin(), all_columns.end(), 0);
+  try {
+    made.table          = cudf::unique(made.table->view(),
+                              all_columns,
+                              cudf::duplicate_keep_option::KEEP_FIRST,
+                              cudf::null_equality::EQUAL,
+                              stream,
+                              mr);
+    made.num_partitions = static_cast<std::size_t>(made.table->num_rows()) + 1;
+  } catch (rmm::out_of_memory const&) {
+  } catch (thrust::system_error const& error) {
+    if (!is_retryable_launch_error(static_cast<cudaError_t>(error.code().value()))) { throw; }
   }
 }
 
@@ -209,6 +261,15 @@ bool sirius_physical_sort_sample::all_ports_empty()
 {
   if (_cross_worker_boundaries && boundary_state() == BoundaryState::NOT_DONE) { return false; }
   return sirius_physical_operator::all_ports_empty();
+}
+
+void sirius_physical_sort_sample::set_boundary_key_count(std::size_t count)
+{
+  if (count == 0 || count > orders.size()) {
+    throw std::invalid_argument("Sort sample boundary key count must be in [1, " +
+                                std::to_string(orders.size()) + "], got " + std::to_string(count));
+  }
+  _boundary_key_count = count;
 }
 
 std::optional<task_creation_hint> sirius_physical_sort_sample::get_next_task_hint()
@@ -384,6 +445,9 @@ void sirius_physical_sort_sample::set_boundaries_without_sample(range_sample_sta
     _cross_worker_boundaries
       ? _cross_worker_boundaries->make({{}, 0, _sort_sample_bytes, 1, batch_telemetry()}, stream)
       : sort_boundaries{};
+  // Without a sample there is no memory space to drop repeated boundaries in; they only make
+  // empty ranges.
+  keep_boundary_keys(made, boundary_key_count());
   _num_partitions           = made.num_partitions;
   _partition_boundaries     = std::move(made.table);
   _equal_key_fractions      = std::move(made.equal_key_fractions);
@@ -433,12 +497,15 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
           {sort_keys_view, summary.bytes, _sort_sample_bytes, sizing.num_parts, batch_telemetry()},
           stream)
       : local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
+  keep_boundary_keys(made, boundary_key_count());
+  // Counted before they are dropped.
+  stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
+  drop_repeated_boundaries(made, stream, space.get_default_allocator());
   _num_partitions           = made.num_partitions;
   _partition_boundaries     = std::move(made.table);
   _equal_key_fractions      = std::move(made.equal_key_fractions);
   stats.sample_key_rows     = sample_key_rows;
   stats.num_ranges          = _num_partitions;
-  stats.repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
   stats.split_equal_keys    = equal_key_fractions_enabled();
   stats.split_boundaries    = static_cast<std::size_t>(
     std::count_if(_equal_key_fractions.begin(), _equal_key_fractions.end(), [](double fraction) {

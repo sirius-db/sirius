@@ -106,6 +106,21 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     return _max_partition_memory_fraction;
   }
 
+  /// Set the number of leading sort keys that range boundaries are sampled and compared on.
+  ///
+  /// By default all keys are used. A boundary row holds only these keys, and SORT_PARTITION
+  /// compares only these keys when it cuts a batch. The count does not change how ties are
+  /// treated: see get_partition_boundaries().
+  ///
+  /// @throws std::invalid_argument if @p count is zero or larger than the number of sort keys.
+  void set_boundary_key_count(std::size_t count);
+
+  /// Number of leading sort keys the range boundaries are computed and compared on.
+  [[nodiscard]] std::size_t boundary_key_count() const
+  {
+    return _boundary_key_count.value_or(orders.size());
+  }
+
  public:
   bool is_source() const override { return true; }
   // SORT_SAMPLE is not a pipeline sink — it runs as an intermediate operator in the
@@ -161,8 +176,18 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     input_stats const& stats) const override;
 
-  //! Get the computed partition boundaries (P-1 rows, all sort keys). When splitting equal keys,
-  //! get_equal_key_fractions() gives the fraction of matching rows preceding each boundary.
+  //! Get the computed partition boundaries: P-1 rows, each holding the first
+  //! boundary_key_count() sort key columns.
+  //!
+  //! Without equal-key splitting, SORT_PARTITION cuts a batch before the first row not less than
+  //! each boundary, so rows that are equal on the boundary keys always land in the same range. A
+  //! repeated boundary could then only yield an empty range, so repeats are removed and P counts
+  //! distinct boundaries (unless removing them hits an error the task would retry on, or there
+  //! was no local sample: then the repeats stay). The first range can still be empty, when the
+  //! first boundary is the smallest key in the input.
+  //!
+  //! When splitting equal keys, get_equal_key_fractions() gives the fraction of matching rows
+  //! preceding each boundary. Repeated boundaries are then different cuts and all of them stay.
   const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
   [[nodiscard]] std::vector<double> const& get_equal_key_fractions() const noexcept
   {
@@ -314,6 +339,9 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   size_t _num_partitions = 1;
   range_sample_stats _range_stats;
   std::atomic<std::uint64_t> _input_batches{0};
+
+  //! Number of leading sort keys used for range boundaries; unset means all keys.
+  std::optional<std::size_t> _boundary_key_count;
 
   //! Boundary computation lifecycle: NOT_DONE → SCHEDULED (input claimed) → DONE.
   //! get_next_task_input_data() transitions to SCHEDULED under the task-creation lock;
