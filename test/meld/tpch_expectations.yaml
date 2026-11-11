@@ -10,9 +10,8 @@
 
 queries:
   Q01:
-    in_meld: [HASH_GROUP_BY, PROJECTION, PROJECTION]
-    with_sirius:
-      - [PROJECTION, "Meld is not offered it"]
+    in_meld: [HASH_GROUP_BY, PROJECTION, PROJECTION, PROJECTION]
+    with_sirius: []
   Q02:
     in_meld: []
     with_sirius:
@@ -42,12 +41,11 @@ queries:
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q03:
-    in_meld: [FILTER]
+    in_meld: [FILTER, PROJECTION]
     with_sirius:
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q04:
     in_meld: [FILTER]
@@ -79,7 +77,7 @@ queries:
       - [HASH_JOIN, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q08:
-    in_meld: []
+    in_meld: [PROJECTION]
     with_sirius:
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_JOIN, "Meld is not offered it"]
@@ -89,7 +87,6 @@ queries:
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q09:
@@ -103,34 +100,31 @@ queries:
       - [HASH_JOIN, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q10:
-    in_meld: []
+    in_meld: [PROJECTION]
     with_sirius:
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q10_parquet:
-    in_meld: []
+    in_meld: [PROJECTION]
     with_sirius:
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q11:
-    in_meld: []
+    in_meld: [PROJECTION]
     with_sirius:
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [NESTED_LOOP_JOIN, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
+      - [PROJECTION, "Meld does not support the function *"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
@@ -151,7 +145,7 @@ queries:
     in_meld: []
     with_sirius:
       - [HASH_JOIN, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
+      - [PROJECTION, "Meld does not support the function *"]
       - [PROJECTION, "Meld is not offered it"]
       - [UNGROUPED_AGGREGATE, "its input is not filters and projections over a table scan"]
   Q15:
@@ -178,7 +172,7 @@ queries:
       - [HASH_JOIN, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q17:
-    in_meld: []
+    in_meld: [PROJECTION, PROJECTION]
     with_sirius:
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_JOIN, "Meld is not offered it"]
@@ -187,13 +181,10 @@ queries:
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
       - [UNGROUPED_AGGREGATE, "its input is not filters and projections over a table scan"]
   Q18:
-    in_meld: [HASH_GROUP_BY]
+    in_meld: [FILTER, HASH_GROUP_BY]
     with_sirius:
-      - [FILTER, "Meld is not offered it"]
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
@@ -215,7 +206,7 @@ queries:
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
+      - [PROJECTION, "Meld does not support the function *"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
@@ -245,7 +236,7 @@ queries:
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
   Q22:
-    in_meld: [FILTER, FILTER, PROJECTION, PROJECTION, UNGROUPED_AGGREGATE]
+    in_meld: [FILTER, FILTER, PROJECTION, PROJECTION, PROJECTION, UNGROUPED_AGGREGATE]
     with_sirius:
       - [FILTER, "Meld is not offered it"]
       - [HASH_GROUP_BY, "its input is not filters and projections over a table scan"]
@@ -253,6 +244,5 @@ queries:
       - [HASH_JOIN, "Meld is not offered it"]
       - [HASH_JOIN, "Meld is not offered it"]
       - [NESTED_LOOP_JOIN, "Meld is not offered it"]
-      - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]
       - [PROJECTION, "Meld is not offered it"]

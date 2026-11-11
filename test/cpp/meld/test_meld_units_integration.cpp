@@ -449,6 +449,20 @@ TEST_CASE_METHOD(MeldUnitsFixture,
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld answers the rows of a projection over the groups Sirius merged",
+                 "[meld_units][integration]")
+{
+  // Meld does not support the floating point key, so what it runs is the projection. A quantity of
+  // 1 divides by zero.
+  auto const before = sirius::meld::meld_unit::batches_run();
+  compare_gpu_vs_cpu_ordered(
+    "SELECT l_quantity, sum(l_extendedprice) / (l_quantity - 1) AS share, "
+    "sum(l_extendedprice) / count(*) AS price FROM lineitem GROUP BY l_quantity "
+    "ORDER BY l_quantity");
+  CHECK(sirius::meld::meld_unit::batches_run() > before);
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
                  "Meld does not support a floating point key",
                  "[meld_units][integration]")
 {
