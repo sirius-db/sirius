@@ -28,10 +28,12 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 
 #include <api/simpatico_codegen.hpp>
@@ -421,14 +423,24 @@ std::unique_ptr<cudf::table> to_cudf(mlir::meld::BoundTable const& answer,
                                column.field->name(),
                                column.field->type()->ToString());
     }
-    auto const& chunk     = column.chunks.front();
-    auto const rows       = static_cast<cudf::size_type>(chunk.rows);
-    auto const offset     = static_cast<cudf::size_type>(chunk.offset);
-    auto const* mask      = chunk.validity.present()
-                              ? static_cast<cudf::bitmask_type const*>(chunk.validity.data)
-                              : nullptr;
-    cudf::size_type nulls = 0;
-    if (mask != nullptr) {
+    auto const& chunk = column.chunks.front();
+    auto const rows   = static_cast<cudf::size_type>(chunk.rows);
+    auto const offset = static_cast<cudf::size_type>(chunk.offset);
+    // cuDF reads a null mask in whole padded words, past the bytes Meld allocates for it.
+    rmm::device_buffer padded;
+    cudf::bitmask_type const* mask = nullptr;
+    cudf::size_type nulls          = 0;
+    if (chunk.validity.present()) {
+      auto const bits = static_cast<std::size_t>(offset) + static_cast<std::size_t>(rows);
+      auto const held = (bits + 7) / 8;
+      if (static_cast<std::size_t>(chunk.validity.bytes) < held) {
+        throw internal_exception("Meld answers '{}' with too few validity bits",
+                                 column.field->name());
+      }
+      padded = rmm::device_buffer(cudf::bitmask_allocation_size_bytes(bits), stream, mr);
+      CUDF_CUDA_TRY(
+        cudaMemcpyAsync(padded.data(), chunk.validity.data, held, cudaMemcpyDefault, stream.get()));
+      mask  = static_cast<cudf::bitmask_type const*>(padded.data());
       nulls = chunk.nullCount >= 0 ? static_cast<cudf::size_type>(chunk.nullCount)
                                    : cudf::null_count(mask, offset, offset + rows, stream);
     }

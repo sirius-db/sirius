@@ -55,8 +55,7 @@ bool plain(op::sirius_physical_operator const& op)
 
 /// What a Sirius aggregate computes per batch: the columns it groups by and its partials.
 struct partial_aggregate {
-  std::vector<std::uint32_t> keys;
-  std::vector<meld_chain::partial> partials;
+  meld_chain::aggregation aggregation;
   /// The partial's types, the keys' first.
   duckdb::vector<sirius::logical_type> types;
 };
@@ -74,7 +73,7 @@ std::optional<partial_aggregate> partial_of(
   }
   auto partials = partials_of(aggregates, why);
   if (!partials) { return std::nullopt; }
-  return partial_aggregate{{}, std::move(*partials), aggregate.get_local_output_types()};
+  return partial_aggregate{{{}, std::move(*partials)}, aggregate.get_local_output_types()};
 }
 
 std::optional<partial_aggregate> partial_of(op::sirius_physical_grouped_aggregate const& aggregate,
@@ -94,20 +93,26 @@ std::optional<partial_aggregate> partial_of(op::sirius_physical_grouped_aggregat
   }
   partial_aggregate partial;
   for (auto key : aggregate.group_idx) {
-    partial.keys.push_back(static_cast<std::uint32_t>(key));
+    partial.aggregation.keys.push_back(static_cast<std::uint32_t>(key));
   }
   for (std::size_t i = 0; i < aggregate.cudf_aggregates.size(); ++i) {
     auto const column = static_cast<std::uint32_t>(aggregate.cudf_aggregate_idx[i]);
     switch (aggregate.cudf_aggregates[i]) {
       case cudf::aggregation::Kind::COUNT_ALL:
-        partial.partials.push_back({kind::count_star});
+        partial.aggregation.partials.push_back({kind::count_star});
         break;
       case cudf::aggregation::Kind::COUNT_VALID:
-        partial.partials.push_back({kind::count, column});
+        partial.aggregation.partials.push_back({kind::count, column});
         break;
-      case cudf::aggregation::Kind::SUM: partial.partials.push_back({kind::sum, column}); break;
-      case cudf::aggregation::Kind::MIN: partial.partials.push_back({kind::min, column}); break;
-      case cudf::aggregation::Kind::MAX: partial.partials.push_back({kind::max, column}); break;
+      case cudf::aggregation::Kind::SUM:
+        partial.aggregation.partials.push_back({kind::sum, column});
+        break;
+      case cudf::aggregation::Kind::MIN:
+        partial.aggregation.partials.push_back({kind::min, column});
+        break;
+      case cudf::aggregation::Kind::MAX:
+        partial.aggregation.partials.push_back({kind::max, column});
+        break;
       default: why = "Meld does not support one of its cuDF aggregations"; return std::nullopt;
     }
   }
@@ -115,10 +120,10 @@ std::optional<partial_aggregate> partial_of(op::sirius_physical_grouped_aggregat
   return partial;
 }
 
-/// The Meld unit computing @p aggregate's per-batch @p partial from @p scan's batches through
-/// @p chain, which runs from the operator above the scan up to the one below the aggregate.
-std::unique_ptr<meld_unit> unit_for(op::sirius_physical_operator const& aggregate,
-                                    partial_aggregate const& partial,
+/// The Meld unit running @p chain, bottom up from the operator above @p scan, over each of the
+/// scan's batches, and then @p aggregate if there is one. It answers at @p answer_types.
+std::unique_ptr<meld_unit> unit_for(std::optional<meld_chain::aggregation> aggregate,
+                                    duckdb::vector<sirius::logical_type> const& answer_types,
                                     std::vector<op::sirius_physical_operator*> const& chain,
                                     op::sirius_physical_operator const& scan,
                                     std::string& why)
@@ -152,17 +157,11 @@ std::unique_ptr<meld_unit> unit_for(op::sirius_physical_operator const& aggregat
     }
     input_types = &step->types;
   }
-  links.keys     = partial.keys;
-  links.partials = partial.partials;
+  links.aggregate = std::move(aggregate);
 
   auto plan = write_meld_plan(links, why);
   if (!plan) { return nullptr; }
-  // After the plan is written, so that what Meld does not support is the reason given: an
-  // integer sum, for one, makes its aggregate's partials come in two carriers.
-  if (!plain(aggregate)) {
-    why = "it holds its columns in other carriers";
-    return nullptr;
-  }
+  // After the plan is written, so that what Meld does not support is the reason given.
   for (auto const* step : chain) {
     if (!plain(*step)) {
       why = "an operator below it holds its columns in other carriers";
@@ -176,17 +175,17 @@ std::unique_ptr<meld_unit> unit_for(op::sirius_physical_operator const& aggregat
   auto unit = meld_unit::check(plan->text, plan->column_names, why);
   if (!unit) { return nullptr; }
 
-  std::vector<cudf::data_type> partial_types;
-  for (auto const& type : partial.types) {
+  std::vector<cudf::data_type> wanted_types;
+  for (auto const& type : answer_types) {
     auto cudf_type = get_cudf_type(type);
     if (!cudf_type) {
-      why = "Sirius has no cuDF type for its partial " + type.to_string();
+      why = "Sirius has no cuDF type for its column " + type.to_string();
       return nullptr;
     }
-    partial_types.push_back(*cudf_type);
+    wanted_types.push_back(*cudf_type);
   }
-  if (unit->answer_types() != partial_types) {
-    why = "Meld answers at other types than Sirius's partials";
+  if (unit->answer_types() != wanted_types) {
+    why = "Meld answers at other types than Sirius's";
     return nullptr;
   }
   return unit;
@@ -226,7 +225,13 @@ bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
   std::string why;
   std::unique_ptr<meld_unit> unit;
   if (auto partial = partial_of(aggregate, why)) {
-    unit = unit_for(aggregate, *partial, chain, *below, why);
+    if (!plain(aggregate)) {
+      // After partial_of, so that what Meld does not support is the reason given: an integer
+      // sum, for one, makes the aggregate's partials come in two carriers.
+      why = "it holds its columns in other carriers";
+    } else {
+      unit = unit_for(std::move(partial->aggregation), partial->types, chain, *below, why);
+    }
   }
   if (!unit) {
     SIRIUS_LOG_DEBUG("[meld] {} stays with Sirius: {}", what, why);
