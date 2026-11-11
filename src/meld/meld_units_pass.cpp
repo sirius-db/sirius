@@ -123,19 +123,19 @@ std::optional<partial_aggregate> partial_of(op::sirius_physical_grouped_aggregat
   return partial;
 }
 
-/// The Meld unit running @p chain, bottom up from the operator above @p scan, over each of the
-/// scan's batches, and then @p aggregate if there is one. It answers at @p answer_types.
+/// The Meld unit running @p chain, bottom up from the operator above @p source, over each of the
+/// source's batches, and then @p aggregate if there is one. It answers at @p answer_types.
 std::unique_ptr<meld_unit> unit_for(std::optional<meld_chain::aggregation> aggregate,
                                     duckdb::vector<sirius::logical_type> const& answer_types,
                                     std::vector<op::sirius_physical_operator*> const& chain,
-                                    op::sirius_physical_operator const& scan,
+                                    op::sirius_physical_operator const& source,
                                     std::string& why)
 {
   meld_chain links;
-  links.input_types.assign(scan.types.begin(), scan.types.end());
+  links.input_types.assign(source.types.begin(), source.types.end());
   // The columns a filter keeps, which Meld is told as a projection of them.
   std::vector<std::vector<std::unique_ptr<ast::node>>> kept_columns;
-  auto const* input_types = &scan.types;
+  auto const* input_types = &source.types;
   for (auto const* step : chain) {
     if (step->type == SiriusPhysicalOperatorType::FILTER) {
       auto const& filter = static_cast<op::sirius_physical_filter const&>(*step);
@@ -171,8 +171,8 @@ std::unique_ptr<meld_unit> unit_for(std::optional<meld_chain::aggregation> aggre
       return nullptr;
     }
   }
-  if (!plain(scan)) {
-    why = "its scan holds its columns in other carriers, or defers some";
+  if (!plain(source)) {
+    why = "what it reads holds its columns in other carriers, or defers some";
     return nullptr;
   }
   auto unit = meld_unit::check(plan->text, plan->column_names, why);
@@ -216,38 +216,45 @@ bool is_scan(op::sirius_physical_operator const& op)
          op.type == SiriusPhysicalOperatorType::GPU_SCAN;
 }
 
-/// Filters and projections over a table scan, bottom up, the order Meld runs them in.
-struct scan_chain {
+/// Filters and projections over what a unit reads, bottom up, the order Meld runs them in.
+struct chain {
   std::vector<op::sirius_physical_operator*> steps;
-  /// What the unit reads the batches of: the scan, or the dynamic filter a join applies to it.
-  op::sirius_physical_operator* scan = nullptr;
+  /// What the unit reads the batches of: a table scan, the dynamic filter a join applies to one,
+  /// or, for a unit answering rows, the merge of an aggregate's partials.
+  op::sirius_physical_operator* source = nullptr;
 };
 
-/// The filters and projections from @p top down to the table scan below them, or nothing where
-/// they end in something else. @p top may be the scan itself.
-std::optional<scan_chain> chain_from(op::sirius_physical_operator& top)
+bool is_merge(op::sirius_physical_operator const& op)
 {
-  scan_chain chain;
-  auto* below = &top;
-  while (is_filter_or_projection(*below)) {
-    chain.steps.push_back(below);
-    below = below->children.front().get();
-  }
-  bool const over_scan =
-    is_scan(*below) ||
-    (below->type == SiriusPhysicalOperatorType::DYNAMIC_FILTER && below->children.size() == 1 &&
-     is_scan(*below->children.front()) && plain(*below->children.front()));
-  if (!over_scan) { return std::nullopt; }
-  std::reverse(chain.steps.begin(), chain.steps.end());
-  chain.scan = below;
-  return chain;
+  return op.type == SiriusPhysicalOperatorType::MERGE_GROUP_BY ||
+         op.type == SiriusPhysicalOperatorType::MERGE_AGGREGATE;
 }
 
-/// Takes @p absorbed, the operators between @p host and @p scan, out of the plan, so that @p host
-/// reads the batches of @p scan.
+/// The filters and projections from @p top down to what a unit can read below them, or nothing
+/// where they end in something else. @p top may be what is read itself.
+std::optional<chain> chain_from(op::sirius_physical_operator& top, bool from_merges)
+{
+  chain found;
+  auto* below = &top;
+  while (is_filter_or_projection(*below)) {
+    found.steps.push_back(below);
+    below = below->children.front().get();
+  }
+  bool const readable =
+    is_scan(*below) || (from_merges && is_merge(*below)) ||
+    (below->type == SiriusPhysicalOperatorType::DYNAMIC_FILTER && below->children.size() == 1 &&
+     is_scan(*below->children.front()) && plain(*below->children.front()));
+  if (!readable) { return std::nullopt; }
+  std::reverse(found.steps.begin(), found.steps.end());
+  found.source = below;
+  return found;
+}
+
+/// Takes @p absorbed, the operators between @p host and @p source, out of the plan, so that
+/// @p host reads the batches of @p source.
 void absorb(op::sirius_physical_operator& host,
             std::vector<op::sirius_physical_operator*> const& absorbed,
-            op::sirius_physical_operator& scan,
+            op::sirius_physical_operator& source,
             pass_state& state)
 {
   for (auto const* step : absorbed) {
@@ -257,8 +264,8 @@ void absorb(op::sirius_physical_operator& host,
     auto taken            = std::move(absorbed.front()->children.front());
     host.children.front() = std::move(taken);
   }
-  if (scan.type == SiriusPhysicalOperatorType::GPU_SCAN) {
-    static_cast<op::scan::sirius_gpu_scan_operator&>(scan).pass_compressed_batches();
+  if (source.type == SiriusPhysicalOperatorType::GPU_SCAN) {
+    static_cast<op::scan::sirius_gpu_scan_operator&>(source).pass_compressed_batches();
   }
 }
 
@@ -280,7 +287,7 @@ void place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
                      pass_state& state)
 {
   auto& aggregate = static_cast<Aggregate&>(*slot);
-  auto chain      = chain_from(*aggregate.children.front());
+  auto chain      = chain_from(*aggregate.children.front(), /*from_merges=*/false);
   if (!chain) {
     state.refused[&aggregate] = "its input is not filters and projections over a table scan";
     return;
@@ -293,8 +300,8 @@ void place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
       // sum, for one, makes the aggregate's partials come in two carriers.
       why = "it holds its columns in other carriers";
     } else {
-      unit =
-        unit_for(std::move(partial->aggregation), partial->types, chain->steps, *chain->scan, why);
+      unit = unit_for(
+        std::move(partial->aggregation), partial->types, chain->steps, *chain->source, why);
     }
   }
   if (!unit) {
@@ -307,19 +314,19 @@ void place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
   }
   SIRIUS_LOG_INFO(
     "[meld] {} and the {} operator(s) below it run in Meld", what, chain->steps.size());
-  absorb(aggregate, chain->steps, *chain->scan, state);
+  absorb(aggregate, chain->steps, *chain->source, state);
   replace<Meld_aggregate, Aggregate>(slot, std::move(unit), state);
 }
 
 /// The Meld unit answering the rows @p top, a filter or projection, keeps, having taken the
-/// filters and projections between it and its scan out of the plan, or null where Meld does not
-/// take them.
+/// filters and projections between it and what it reads out of the plan, or null where Meld does
+/// not take them.
 std::unique_ptr<meld_unit> rows_unit(op::sirius_physical_operator& top, pass_state& state)
 {
-  auto chain = chain_from(top);
+  auto chain = chain_from(top, /*from_merges=*/true);
   if (!chain) { return nullptr; }
   std::string why;
-  auto unit = unit_for(std::nullopt, top.types, chain->steps, *chain->scan, why);
+  auto unit = unit_for(std::nullopt, top.types, chain->steps, *chain->source, why);
   if (!unit) {
     SIRIUS_LOG_DEBUG("[meld] the rows of a {} stay with Sirius: {}",
                      op::SiriusPhysicalOperatorToString(top.type),
@@ -332,12 +339,12 @@ std::unique_ptr<meld_unit> rows_unit(op::sirius_physical_operator& top, pass_sta
   }
   SIRIUS_LOG_INFO("[meld] the rows of {} operator(s) are answered in Meld", chain->steps.size());
   std::vector<op::sirius_physical_operator*> absorbed(chain->steps.begin(), chain->steps.end() - 1);
-  absorb(top, absorbed, *chain->scan, state);
+  absorb(top, absorbed, *chain->source, state);
   return unit;
 }
 
-/// Hands the filter or projection in @p slot and those between it and its scan to Meld, where Meld
-/// takes them, putting a Meld filter or projection answering its rows in its place.
+/// Hands the filter or projection in @p slot and those between it and what it reads to Meld, where
+/// Meld takes them, putting a Meld filter or projection answering its rows in its place.
 void place_rows(duckdb::unique_ptr<op::sirius_physical_operator>& slot, pass_state& state)
 {
   auto unit = rows_unit(*slot, state);
@@ -350,13 +357,16 @@ void place_rows(duckdb::unique_ptr<op::sirius_physical_operator>& slot, pass_sta
 }
 
 /// Hands @p root, the operator the result collector reads, and the filters and projections
-/// between it and its scan to Meld, where Meld takes them. The collector holds @p root itself, so
-/// a projection stays, passing on the columns of the Meld projection that takes its place below it.
+/// between it and what it reads to Meld, where Meld takes them. The collector holds @p root itself,
+/// so a projection stays, passing on the columns of the Meld projection that takes its place below
+/// it.
 void place_root_rows(op::sirius_physical_operator& root, pass_state& state)
 {
   if (!is_filter_or_projection(root)) { return; }
   if (root.type != SiriusPhysicalOperatorType::PROJECTION) {
-    if (chain_from(root)) { state.refused[&root] = "Meld does not support a filter at the root"; }
+    if (chain_from(root, /*from_merges=*/true)) {
+      state.refused[&root] = "Meld does not support a filter at the root";
+    }
     return;
   }
   auto unit = rows_unit(root, state);
@@ -403,7 +413,7 @@ void place_input(op::sirius_physical_operator const& consumer,
   if (takes_rows(consumer.type)) {
     place_rows(slot, state);
   } else if (!is_filter_or_projection(consumer) && !is_aggregate(consumer.type) &&
-             chain_from(*slot)) {
+             chain_from(*slot, /*from_merges=*/true)) {
     state.refused[slot.get()] =
       "Meld does not support feeding a " + op::SiriusPhysicalOperatorToString(consumer.type);
   }
@@ -462,6 +472,8 @@ void survey(op::sirius_physical_operator const& op,
     if (!runs_in_meld(op)) {
       auto found = state.refused.find(&op);
       why        = found != state.refused.end() ? found->second : "Meld is not offered it";
+      // Meld's notes below the first line name its IR, which the debug log has.
+      why = why.substr(0, why.find('\n'));
     }
     placements.push_back({op.type, std::move(why)});
   }
