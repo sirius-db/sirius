@@ -107,13 +107,15 @@ TEST_CASE("telemetry and compression options", "[config][config_user]")
     "'sirius.compression.max_compressed_fraction': value out of range: '.inf' (must be finite "
     "and not negative)"
     "; largest compressed/original size ratio kept when pinning");
-  REQUIRE(read_error("sirius:\n  compression:\n    spill_encode_reserve_fraction: 1.5\n") ==
-          "'sirius.compression.spill_encode_reserve_fraction': value out of range: '1.5' (must be "
-          "between 0.0 and 1.0)"
+  REQUIRE(read_error("sirius:\n  compression:\n    spill_encode_reserve_fraction: -0.1\n") ==
+          "'sirius.compression.spill_encode_reserve_fraction': value out of range: '-0.1' (must "
+          "be finite and not negative)"
           "; GPU headroom, as a share of the batch, needed to encode a spill");
   auto const config = read_user_config(
-    "sirius:\n  compression:\n    max_compressed_fraction: 1.5\n    min_batch_size_bytes: 0\n");
-  REQUIRE(config.compression.max_compressed_fraction.get() == 1.5);  // above 1 may expand
+    "sirius:\n  compression:\n    max_compressed_fraction: 1.5\n    min_batch_size_bytes: 0\n"
+    "    spill_encode_reserve_fraction: 1.5\n");
+  REQUIRE(config.compression.max_compressed_fraction.get() == 1.5);        // above 1 may expand
+  REQUIRE(config.compression.spill_encode_reserve_fraction.get() == 1.5);  // encodes peak above 1x
   REQUIRE(config.compression.min_batch_size_bytes.get() == 0_B);
 }
 
