@@ -81,6 +81,16 @@ struct compression_options : block_base<compression_options> {
       .fallback(defaults().spill_encode_reserve_fraction)
       .describe("GPU headroom, as a share of the batch, needed to encode a spill")
       .build();
+  config_option<bool> spill_onpair_strings =
+    option<bool>("spill_onpair_strings")
+      .fallback(defaults().spill_onpair_strings)
+      .describe("encode spilled strings with OnPair dictionaries trained per column")
+      .build();
+  config_option<bool> spill_release_columns_early =
+    option<bool>("spill_release_columns_early")
+      .fallback(defaults().spill_release_columns_early)
+      .describe("free each column of a spilled batch as soon as it is encoded")
+      .build();
 
   auto fields()
   {
@@ -92,7 +102,9 @@ struct compression_options : block_base<compression_options> {
                       enable_spill_compression,
                       spill_min_batch_bytes,
                       spill_max_compressed_fraction,
-                      spill_encode_reserve_fraction);
+                      spill_encode_reserve_fraction,
+                      spill_onpair_strings,
+                      spill_release_columns_early);
   }
 };
 
