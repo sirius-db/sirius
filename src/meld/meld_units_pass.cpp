@@ -468,8 +468,6 @@ bool place_join(op::sirius_physical_hash_join& join,
   }
   SIRIUS_LOG_INFO("[meld] a hash join and the {} operator(s) above it run in Meld", steps.size());
   join.meld = std::move(unit);
-  // BUILD_PROBE would build cuDF's hash table and keep it for the probes, which Meld does not read.
-  join.max_build_probe_resident_bytes = 0;
   if (!steps.empty()) {
     for (auto const* step : steps) {
       state.absorbed.push_back({step->type, {}});

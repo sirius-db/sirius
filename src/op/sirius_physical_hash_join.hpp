@@ -61,6 +61,7 @@ namespace sirius {
 
 namespace meld {
 class meld_unit;
+struct meld_join_table;
 }  // namespace meld
 
 namespace pipeline {
@@ -268,7 +269,8 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   duckdb::vector<sirius::logical_type> delim_types;
 
   /// When set, answers the rows in place of this join and the filters and projections it absorbed
-  /// above it, from each pair of probe and build batches (see meld::place_meld_units).
+  /// above it, from each pair of probe and build batches (see meld::place_meld_units). Run
+  /// BUILD_PROBE, it builds its table once per partition.
   std::shared_ptr<meld::meld_unit const> meld;
 
   mutable bool unique_build_keys = false;
@@ -572,6 +574,8 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
       correlated_mark;  // per-group NULL facts of a correlated MARK's build
     std::optional<::cucascade::read_only_data_batch>
       build_table;  // owned build table, to materialize build-side results at probe time
+    std::shared_ptr<meld::meld_join_table const>
+      meld_table;  // used instead of the tables above when `meld` answers the join
     std::vector<std::unique_ptr<cudf::column>>
       built_table_cast_columns;  // scope holder for columns cast for the build table's lifetime
     int device_id = -1;          // GPU this slot's table was built on; guards teardown frees
