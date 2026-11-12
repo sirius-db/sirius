@@ -481,6 +481,23 @@ TEST_CASE_METHOD(MeldUnitsFixture,
       "JOIN orders ON l_orderkey = o_orderkey GROUP BY l_linenumber");
     CHECK(joins_in_meld() == 1);
   }
+  SECTION("with the table built once for the probe batches")
+  {
+    // Lines in many batches against orders in few, which runs the join BUILD_PROBE.
+    sirius::test::scoped_setting small_batches(*con, "scan_task_batch_size", 256 * 1024);
+    sirius::test::scoped_setting small_concat(*con, "concat_batch_bytes", 256 * 1024);
+    auto const tables  = sirius::meld::meld_unit::tables_built();
+    auto const batches = sirius::meld::meld_unit::batches_run();
+    compare_in_meld(
+      "SELECT l_linenumber, count(*), sum(l_extendedprice) FROM lineitem "
+      "JOIN orders ON l_orderkey = o_orderkey GROUP BY l_linenumber");
+    CHECK(joins_in_meld() == 1);
+    auto const built = sirius::meld::meld_unit::tables_built() - tables;
+    INFO("tables built " << built << ", batches run "
+                         << sirius::meld::meld_unit::batches_run() - batches);
+    CHECK(built > 0);
+    CHECK(sirius::meld::meld_unit::batches_run() - batches > 2 * built);
+  }
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
