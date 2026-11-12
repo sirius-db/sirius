@@ -38,6 +38,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -709,6 +710,69 @@ TEST_CASE("write_meld_plan writes rows of strings that Meld answers", "[meld_pla
   CHECK(rows ==
         std::multiset<row>{
           {"A", 1.0}, {"N", 4.0}, {"longer than eight", 16.0}, {std::nullopt, 64.0}, {"N", 256.0}});
+}
+
+TEST_CASE("write_meld_plan writes an inner join that Meld runs", "[meld_plan_writer]")
+{
+  // SELECT x, y, x + y FROM batch JOIN build ON batch.k = build.k AND x < y, over (k, x) and
+  // (k, y).
+  auto const i64 = logical_type::make(type_id::BIGINT);
+  sirius::join_condition same_key{ref(0, i64), ref(0, i64), sirius::comparison_type::equal};
+  sirius::join_condition below{ref(1), ref(1), sirius::comparison_type::lt};
+  std::vector<std::unique_ptr<ast::node>> terms;
+  terms.push_back(ref(0));
+  terms.push_back(ref(1));
+  auto x_of  = ref(0);
+  auto y_of  = ref(1);
+  auto total = std::make_unique<ast::node>(
+    ast::function_call(sirius::function_id::add, std::move(terms), f64));
+  sirius::meld::meld_chain chain;
+  chain.input_types = {i64, f64};
+  chain.join        = {{i64, f64}, {&same_key, &below}, {1}, {1}};
+  chain.steps.emplace_back(
+    sirius::meld::meld_chain::projection{{x_of.get(), y_of.get(), total.get()}});
+  std::string why;
+  auto plan = sirius::meld::write_meld_plan(chain, why);
+  INFO(why);
+  REQUIRE(plan);
+
+  auto unit =
+    sirius::meld::meld_unit::check(plan->text, plan->column_names, plan->build_column_names, why);
+  INFO(plan->text);
+  INFO(why);
+  REQUIRE(unit);
+
+  auto probe_keys = longs({1, 2, 2, 3, std::nullopt, 5});
+  auto x          = doubles({10.0, 20.0, 30.0, 40.0, 50.0, 60.0});
+  auto build_keys = longs({2, 3, 3, std::nullopt, 7});
+  auto y          = doubles({25.0, 45.0, 35.0, 99.0, 1.0});
+  cudf::table_view batch({probe_keys->view(), x->view()});
+  cudf::table_view build({build_keys->view(), y->view()});
+  auto answer =
+    unit->run(batch, build, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+
+  using row = std::tuple<std::optional<double>, std::optional<double>, std::optional<double>>;
+  auto xs   = host_values<double>(answer->view().column(0));
+  auto ys   = host_values<double>(answer->view().column(1));
+  auto sums = host_values<double>(answer->view().column(2));
+  REQUIRE(xs.size() == ys.size());
+  REQUIRE(xs.size() == sums.size());
+  std::multiset<row> rows;
+  for (std::size_t at = 0; at < xs.size(); ++at) {
+    rows.insert({xs[at], ys[at], sums[at]});
+  }
+  CHECK(rows == std::multiset<row>{{20.0, 25.0, 45.0}, {40.0, 45.0, 85.0}});
+}
+
+TEST_CASE("write_meld_plan does not hand Meld a join it would not hash", "[meld_plan_writer]")
+{
+  sirius::join_condition same{ref(0), ref(0), sirius::comparison_type::equal};
+  sirius::meld::meld_chain chain;
+  chain.input_types = {f64};
+  chain.join        = {{f64}, {&same}, {0}, {0}};
+  std::string why;
+  CHECK_FALSE(sirius::meld::write_meld_plan(chain, why));
+  CHECK(why == "Meld hashes a join on integer and date keys only");
 }
 
 TEST_CASE("write_meld_plan writes the string and date predicates of TPC-H that Meld runs",
