@@ -59,7 +59,8 @@ namespace sirius::meld {
 
 /**
  * @brief A Meld plan that stands in for a run of Sirius operators: one root reading one table,
- * run on the GPU over each batch of it.
+ * run on the GPU over each batch of it, and joining it to a build batch if the run starts with a
+ * join.
  *
  * The plan names the batch's columns, and a batch is bound to them in the order @p column_names
  * gives at check(). Meld compiles a plan once and keeps the code for every run of it after.
@@ -75,6 +76,13 @@ class meld_unit {
    */
   static std::unique_ptr<meld_unit> check(std::string plan,
                                           std::vector<std::string> column_names,
+                                          std::string& why);
+
+  /// The same, for a plan that joins the batches to a build batch whose columns
+  /// @p build_column_names names.
+  static std::unique_ptr<meld_unit> check(std::string plan,
+                                          std::vector<std::string> column_names,
+                                          std::vector<std::string> build_column_names,
                                           std::string& why);
 
   /// The types of the answer's columns: per batch, a row per group, or one for an ungrouped
@@ -100,6 +108,12 @@ class meld_unit {
    * sirius::internal_exception otherwise.
    */
   [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
+                                                 ::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref const& mr) const;
+
+  /// Runs a plan that joins over @p batch and the build batch @p build, as run() does.
+  [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
+                                                 cudf::table_view const& build,
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref const& mr) const;
 
@@ -153,6 +167,7 @@ class meld_unit {
  private:
   meld_unit(std::string plan,
             std::vector<std::string> column_names,
+            std::vector<std::string> build_column_names,
             std::vector<cudf::data_type> answer_types,
             std::chrono::nanoseconds check_time);
 
@@ -168,6 +183,7 @@ class meld_unit {
 
   std::string _plan;
   std::vector<std::string> _column_names;
+  std::vector<std::string> _build_column_names;
   std::vector<cudf::data_type> _answer_types;
   std::chrono::nanoseconds _check_time;
 

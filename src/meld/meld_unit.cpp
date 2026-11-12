@@ -129,6 +129,8 @@ struct parsed_plan {
   mlir::OwningOpRef<mlir::ModuleOp> module;
   mlir::meld::PlanInputs inputs;
   mlir::meld::TableInput table;
+  /// The table a join's build batch is bound to, which only a plan that joins reads.
+  std::optional<mlir::meld::TableInput> build;
 };
 
 std::optional<parsed_plan> parse(session& session, std::string const& plan)
@@ -143,14 +145,15 @@ std::optional<parsed_plan> parse(session& session, std::string const& plan)
   if (mlir::failed(inputs)) { return std::nullopt; }
   auto tables = mlir::meld::tablesToBind(*inputs, parsed.module->getLoc());
   if (mlir::failed(tables)) { return std::nullopt; }
-  if (inputs->size() != 1 || tables->size() != 1) {
-    parsed.module->emitError() << "a unit has one root reading one table; this plan has "
-                               << inputs->size() << " roots reading " << tables->size()
-                               << " tables";
+  if (inputs->size() != 1 || tables->empty() || tables->size() > 2) {
+    parsed.module->emitError()
+      << "a unit has one root reading a batch, and a build batch if it joins; this plan has "
+      << inputs->size() << " roots reading " << tables->size() << " tables";
     return std::nullopt;
   }
   parsed.inputs = std::move(*inputs);
   parsed.table  = std::move(tables->front());
+  if (tables->size() == 2) { parsed.build = std::move(tables->back()); }
   return parsed;
 }
 
@@ -494,7 +497,7 @@ class meld_unit::plan_lease {
     }
     _copy->context.clear();
     auto& kept = _copy->parsed;
-    _run       = {kept.text, kept.module->clone(), kept.inputs, kept.table};
+    _run       = {kept.text, kept.module->clone(), kept.inputs, kept.table, kept.build};
   }
 
   plan_lease(plan_lease const&)            = delete;
@@ -522,10 +525,12 @@ class meld_unit::plan_lease {
 
 meld_unit::meld_unit(std::string plan,
                      std::vector<std::string> column_names,
+                     std::vector<std::string> build_column_names,
                      std::vector<cudf::data_type> answer_types,
                      std::chrono::nanoseconds check_time)
   : _plan(std::move(plan)),
     _column_names(std::move(column_names)),
+    _build_column_names(std::move(build_column_names)),
     _answer_types(std::move(answer_types)),
     _check_time(check_time)
 {
@@ -535,6 +540,14 @@ meld_unit::~meld_unit() = default;
 
 std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
                                             std::vector<std::string> column_names,
+                                            std::string& why)
+{
+  return check(std::move(plan), std::move(column_names), {}, why);
+}
+
+std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
+                                            std::vector<std::string> column_names,
+                                            std::vector<std::string> build_column_names,
                                             std::string& why)
 {
   nvtx_scoped_range nvtx_range{"meld_unit::check"};
@@ -548,23 +561,37 @@ std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
     why = session.why("Meld cannot read the plan");
     return nullptr;
   }
-  for (auto const& field : parsed->table.schema->fields()) {
-    if (std::find(column_names.begin(), column_names.end(), field->name()) == column_names.end()) {
-      why = "the plan reads a column '" + field->name() + "' the batches do not have";
-      return nullptr;
-    }
-  }
-
-  auto empty = arrow::Table::MakeEmpty(parsed->table.schema);
-  if (!empty.ok()) {
-    why = "Meld cannot make an empty table: " + empty.status().ToString();
+  if (parsed->build.has_value() == build_column_names.empty()) {
+    why = parsed->build ? "the plan joins, and there is no build batch to join"
+                        : "there is a build batch, and the plan does not join";
     return nullptr;
   }
-  resource_allocator memory(cudf::get_current_device_resource_ref());
+
   llvm::StringMap<std::shared_ptr<arrow::Table>> tables;
-  tables[parsed->table.tableName] = *empty;
-  auto options                    = gpu_options(rmm::get_current_cuda_device().value(), memory);
-  options.planKey                 = parsed->text;
+  auto read_empty = [&](mlir::meld::TableInput const& table,
+                        std::vector<std::string> const& names) {
+    for (auto const& field : table.schema->fields()) {
+      if (std::find(names.begin(), names.end(), field->name()) == names.end()) {
+        why = "the plan reads a column '" + field->name() + "' the batches do not have";
+        return false;
+      }
+    }
+    auto empty = arrow::Table::MakeEmpty(table.schema);
+    if (!empty.ok()) {
+      why = "Meld cannot make an empty table: " + empty.status().ToString();
+      return false;
+    }
+    tables[table.tableName] = *empty;
+    return true;
+  };
+  if (!read_empty(parsed->table, column_names) ||
+      (parsed->build && !read_empty(*parsed->build, build_column_names))) {
+    return nullptr;
+  }
+
+  resource_allocator memory(cudf::get_current_device_resource_ref());
+  auto options    = gpu_options(rmm::get_current_cuda_device().value(), memory);
+  options.planKey = parsed->text;
   // The run consumes the module it is given, and the parsed one is kept.
   mlir::OwningOpRef<mlir::ModuleOp> checked = parsed->module->clone();
   auto answers =
@@ -585,6 +612,7 @@ std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
   }
   auto unit         = std::unique_ptr<meld_unit>(new meld_unit(std::move(plan),
                                                        std::move(column_names),
+                                                       std::move(build_column_names),
                                                        std::move(answer_types),
                                                        std::chrono::steady_clock::now() - started));
   copy->parsed      = std::move(*parsed);
@@ -609,14 +637,19 @@ namespace {
 std::unique_ptr<cudf::table> run_bound(session& session,
                                        parsed_plan& parsed,
                                        mlir::meld::BoundTable bound,
+                                       std::optional<mlir::meld::BoundTable> build,
                                        ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref const& mr)
 {
   resource_allocator memory(mr);
   llvm::StringMap<mlir::meld::BoundTable> tables;
   tables[parsed.table.tableName] = std::move(bound);
-  auto options                   = gpu_options(rmm::get_current_cuda_device().value(), memory);
-  options.planKey                = parsed.text;
+  if (parsed.build.has_value() != build.has_value()) {
+    throw internal_exception("a unit that joins runs over a build batch, and only such a unit");
+  }
+  if (build) { tables[parsed.build->tableName] = std::move(*build); }
+  auto options    = gpu_options(rmm::get_current_cuda_device().value(), memory);
+  options.planKey = parsed.text;
   stream.sync();
   auto answers = [&] {
     nvtx_scoped_range run_plan_range{"meld_unit::run_plan"};
@@ -658,6 +691,24 @@ std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
   return run_bound(lease.run_session(),
                    parsed,
                    bind_batch(batch, parsed.table, _column_names, stream),
+                   std::nullopt,
+                   stream,
+                   mr);
+}
+
+std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
+                                            cudf::table_view const& build,
+                                            ::cuda::stream_ref stream,
+                                            rmm::device_async_resource_ref const& mr) const
+{
+  nvtx_scoped_range nvtx_range{"meld_unit::run"};
+  plan_lease lease(*this);
+  auto& parsed = lease.plan();
+  if (!parsed.build) { throw internal_exception("a unit that does not join is run over a build"); }
+  return run_bound(lease.run_session(),
+                   parsed,
+                   bind_batch(batch, parsed.table, _column_names, stream),
+                   bind_batch(build, *parsed.build, _build_column_names, stream),
                    stream,
                    mr);
 }
@@ -683,7 +734,7 @@ std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& b
   std::vector<std::unique_ptr<cudf::column>> decoded;
   auto bound = bind_compressed_batch(
     session, batch, blob, columns, parsed.table, _column_names, decoded, stream, mr);
-  return run_bound(session, parsed, std::move(bound), stream, mr);
+  return run_bound(session, parsed, std::move(bound), std::nullopt, stream, mr);
 }
 
 std::unique_ptr<cudf::table> meld_unit::run(cucascade::idata_representation const& batch,
