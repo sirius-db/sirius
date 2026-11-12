@@ -75,6 +75,7 @@ std::atomic<std::uint64_t> answers_left_on_device_so_far{0};
 std::atomic<std::uint64_t> rows_answered_so_far{0};
 std::atomic<std::uint64_t> columns_read_encoded_so_far{0};
 std::atomic<std::uint64_t> plans_parsed_so_far{0};
+std::atomic<std::uint64_t> tables_built_so_far{0};
 
 void register_once()
 {
@@ -210,6 +211,11 @@ mlir::meld::RunOptions gpu_options(int device, mlir::meld::DeviceAllocator& memo
   options.hostFragmentCacheBytes   = 0;
   options.deviceFragmentCacheBytes = 0;
   return options;
+}
+
+cudf::table_view gpu_view_of(cucascade::read_only_data_batch const& batch)
+{
+  return batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
 }
 
 std::optional<cudf::data_type> cudf_type_of(arrow::DataType const& type)
@@ -634,6 +640,12 @@ quent::DynamicAttributes meld_unit::telemetry_attributes() const
   return attributes;
 }
 
+struct meld_join_table {
+  /// What the tables' device memory came from, which outlasts them.
+  std::unique_ptr<mlir::meld::DeviceAllocator> memory;
+  std::shared_ptr<mlir::meld::BuiltJoinTables const> tables;
+};
+
 namespace {
 
 std::unique_ptr<cudf::table> run_bound(session& session,
@@ -641,7 +653,8 @@ std::unique_ptr<cudf::table> run_bound(session& session,
                                        mlir::meld::BoundTable bound,
                                        std::optional<mlir::meld::BoundTable> build,
                                        ::cuda::stream_ref stream,
-                                       ::cuda::mr::device_resource_ref const& mr)
+                                       ::cuda::mr::device_resource_ref const& mr,
+                                       meld_join_table const* join_table = nullptr)
 {
   resource_allocator memory(mr);
   llvm::StringMap<mlir::meld::BoundTable> tables;
@@ -650,7 +663,8 @@ std::unique_ptr<cudf::table> run_bound(session& session,
     throw internal_exception("a unit that joins runs over a build batch, and only such a unit");
   }
   if (build) { tables[parsed.build->tableName] = std::move(*build); }
-  auto options    = gpu_options(rmm::get_current_cuda_device().value(), memory);
+  auto options = gpu_options(rmm::get_current_cuda_device().value(), memory);
+  if (join_table) { options.joinTables = join_table->tables; }
   options.planKey = parsed.text;
   stream.sync();
   auto answers = [&] {
@@ -715,6 +729,52 @@ std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
                    mr);
 }
 
+std::shared_ptr<meld_join_table const> meld_unit::build(
+  cudf::table_view const& build,
+  ::cuda::stream_ref stream,
+  ::cuda::mr::device_resource_ref const& mr) const
+{
+  nvtx_scoped_range nvtx_range{"meld_unit::build"};
+  plan_lease lease(*this);
+  auto& parsed = lease.plan();
+  if (!parsed.build) { throw internal_exception("a unit that does not join is built a table"); }
+
+  auto table    = std::make_shared<meld_join_table>();
+  table->memory = std::make_unique<resource_allocator>(mr);
+  llvm::StringMap<mlir::meld::BoundTable> tables;
+  tables[parsed.build->tableName] = bind_batch(build, *parsed.build, _build_column_names, stream);
+  auto options    = gpu_options(rmm::get_current_cuda_device().value(), *table->memory);
+  options.planKey = parsed.text;
+  stream.sync();
+  auto built = mlir::meld::buildJoinTables(
+    *parsed.module, parsed.inputs, tables, mlir::meld::DictionaryMap(), options);
+  if (mlir::failed(built)) {
+    throw internal_exception(lease.run_session().why("Meld could not build a join's table"));
+  }
+  table->tables = std::move(*built);
+  tables_built_so_far.fetch_add(1, std::memory_order_relaxed);
+  return table;
+}
+
+std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
+                                            cudf::table_view const& build,
+                                            meld_join_table const& table,
+                                            ::cuda::stream_ref stream,
+                                            ::cuda::mr::device_resource_ref const& mr) const
+{
+  nvtx_scoped_range nvtx_range{"meld_unit::run"};
+  plan_lease lease(*this);
+  auto& parsed = lease.plan();
+  if (!parsed.build) { throw internal_exception("a unit that does not join is run over a build"); }
+  return run_bound(lease.run_session(),
+                   parsed,
+                   bind_batch(batch, parsed.table, _column_names, stream),
+                   bind_batch(build, *parsed.build, _build_column_names, stream),
+                   stream,
+                   mr,
+                   &table);
+}
+
 std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& batch,
                                             std::span<std::size_t const> columns,
                                             ::cuda::stream_ref stream,
@@ -768,12 +828,9 @@ std::unique_ptr<op::operator_data> meld_unit::execute(
       throw internal_exception("a unit that joins runs over a probe and a build batch, not {}",
                                pair.size());
     }
-    auto* space   = pair[0].get_memory_space();
-    auto table_of = [](cucascade::read_only_data_batch const& batch) {
-      return batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
-    };
+    auto* space = pair[0].get_memory_space();
     answers.push_back(make_data_batch(
-      run(table_of(pair[0]), table_of(pair[1]), stream, space->get_default_allocator()),
+      run(gpu_view_of(pair[0]), gpu_view_of(pair[1]), stream, space->get_default_allocator()),
       *space,
       stream,
       telemetry));
@@ -785,6 +842,29 @@ std::unique_ptr<op::operator_data> meld_unit::execute(
     answers.push_back(make_data_batch(
       run(*batch.get_data(), stream, space->get_default_allocator()), *space, stream, telemetry));
   }
+  return std::make_unique<op::pipelineable_operator_data>(answers);
+}
+
+std::shared_ptr<meld_join_table const> meld_unit::build(
+  cucascade::read_only_data_batch const& build, ::cuda::stream_ref stream) const
+{
+  return this->build(gpu_view_of(build), stream, build.get_memory_space()->get_default_allocator());
+}
+
+std::unique_ptr<op::operator_data> meld_unit::probe(
+  cucascade::read_only_data_batch const& probe,
+  cucascade::read_only_data_batch const& build,
+  meld_join_table const& table,
+  ::cuda::stream_ref stream,
+  telemetry::batch_telemetry_info const& telemetry) const
+{
+  auto* space = probe.get_memory_space();
+  std::vector<std::shared_ptr<cucascade::data_batch>> answers;
+  answers.push_back(make_data_batch(
+    run(gpu_view_of(probe), gpu_view_of(build), table, stream, space->get_default_allocator()),
+    *space,
+    stream,
+    telemetry));
   return std::make_unique<op::pipelineable_operator_data>(answers);
 }
 
@@ -811,6 +891,11 @@ std::uint64_t meld_unit::columns_read_encoded()
 std::uint64_t meld_unit::plans_parsed()
 {
   return plans_parsed_so_far.load(std::memory_order_relaxed);
+}
+
+std::uint64_t meld_unit::tables_built()
+{
+  return tables_built_so_far.load(std::memory_order_relaxed);
 }
 
 }  // namespace sirius::meld
