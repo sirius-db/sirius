@@ -662,6 +662,7 @@ Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE â†
 - For a local `ORDER BY`, each boundary also records the fraction of sampled rows equal to its full sort key that precede it. The switch is off by default; the `ORDER BY` planner enables it. Repeated boundary keys are retained because their fractions can identify different cuts within the same key. Distributed boundary hooks carry no fractions.
 - Once `DONE`, the operator falls back to default scheduling and passes through remaining batches unchanged.
 - Counting repeated boundaries is best-effort: a GPU allocation failure or a retryable CUDA launch error records `repeated_boundaries=unavailable` and keeps the completed boundaries. The task is not retried for it, because the distributed hook rejects a second run and the query would fail. Any other error propagates.
+- The boundary rows are then copied to the host, and the stream is synchronized, before `DONE` is set (see `SORT_PARTITION`). If that copy fails with an error the task retries on, the distributed hook's answer is kept and the retried task reads it instead of asking the hook again.
 
 ### `sirius_physical_sort_partition` â€” `SORT_PARTITION`
 **File:** `src/op/sirius_physical_sort_partition.hpp`
@@ -671,6 +672,12 @@ With a positive equal-key fraction, it cuts within matching rows in each sorted 
 hash of the batch ID supplies a reproducible rounding offset, spreading small batches across
 ranges. With no positive fractions, it uses the existing lower-bound cut. Splitting requires
 boundaries containing every sort key; it preserves key order but may change the order among ties.
+
+The boundary rows are computed once, on the GPU of the boundary task, but each SORT_PARTITION task
+searches its batch on the GPU that holds the batch. `per_gpu_sort_boundaries`
+(`src/op/per_gpu_sort_boundaries.hpp`) keeps the rows on the host and uploads one copy per GPU on
+the first request from that GPU, so a task never reads another GPU's memory pool. Each copy is
+complete before any task can see it, so tasks on other streams need no further ordering.
 
 Each range slice is published to its original repository partition, retaining indices even when
 intermediate ranges are empty. A FULL barrier separates SORT_PARTITION from MERGE_SORT.

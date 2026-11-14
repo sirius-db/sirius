@@ -101,6 +101,7 @@ target_sources(
           sirius_physical_sort_key_sample.cpp
           sirius_physical_sort_partition.cpp
           sirius_physical_sort_sample.cpp
+          per_gpu_sort_boundaries.cpp
           sort_key_sample.cpp
           distributed/sample_all_gather_boundaries.cpp
           distributed/bloom_all_gather_merge.cpp
