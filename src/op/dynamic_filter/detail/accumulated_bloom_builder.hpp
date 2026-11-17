@@ -172,22 +172,21 @@ class accumulated_bloom_builder final {
   };
 
   /**
-   * @brief Allocates zeroed arrays on every GPU of @p targets without waiting on the host. Each
-   * key's array has its own `key::blocks` and its own transfer chunk
-   * (`accumulated_bloom_chunk_bytes`).
+   * @brief Allocates zeroed arrays on every GPU of `targets` without waiting on the host.
    *
-   * Each GPU's arrays are allocated under their own lease, attached to a new exclusive stream of
-   * that GPU and sized to the exact allocation charge. The calling thread must hold no allocation
-   * tracker for those GPUs; a tracked caller is refused like missing capacity. The GPUs are grouped
-   * into islands of mutual pool access (`sirius::memory::peer_islands`) once, here; `finish` copies
-   * device to device inside an island. The host OR helper threads of the GPUs'
-   * `sirius_memory_reservation_manager`, if it created any, are borrowed for `finish`. @p islands,
-   * unless empty, holds one island id per distinct GPU of @p targets, in their order, and divides
-   * the islands of mutual pool access further; tests pass single-GPU islands to publish as a
-   * machine without peer access does.
+   * Each key's array has its own `key::blocks` and its own transfer chunk
+   * (`accumulated_bloom_chunk_bytes`). Each GPU's arrays are allocated under their own lease,
+   * attached to a new exclusive stream of that GPU and sized to the exact allocation charge. The
+   * calling thread must hold no allocation tracker for those GPUs; a tracked caller is refused like
+   * missing capacity. The GPUs are grouped into islands of mutual pool access
+   * (`sirius::memory::peer_islands`) once, here; `finish` copies device to device inside an island.
+   * The host OR helper threads of the GPUs' `sirius_memory_reservation_manager`, if it created any,
+   * are borrowed for `finish`. `islands`, unless empty, holds one island id per distinct GPU of
+   * `targets`, in their order, and divides the islands of mutual pool access further; tests pass
+   * single-GPU islands to publish as a machine without peer access does.
    *
    * @throw accumulation_invariant_error if a key has no blocks, an unsupported type, or sizes that
-   * overflow, or if @p islands does not hold one id per distinct GPU or joins GPUs without mutual
+   * overflow, or if `islands` does not hold one id per distinct GPU or joins GPUs without mutual
    * pool access
    * @throw cucascade::cuda_error if a pool access query fails
    * @return The builder, or nullopt iff a lease was refused, after releasing everything built so
