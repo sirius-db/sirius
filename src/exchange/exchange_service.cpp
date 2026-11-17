@@ -210,7 +210,8 @@ void exchange_service::attach(stream_id stream, std::shared_ptr<inbound> receive
 void exchange_service::send(stream_id stream,
                             worker_t to,
                             std::shared_ptr<cucascade::data_batch> batch,
-                            bool wait_for_room)
+                            bool wait_for_room,
+                            std::optional<std::uint64_t> number)
 {
   auto const bytes = to != _worker && batch ? bytes_of(*batch) : 0;
   std::shared_ptr<transport> running;
@@ -224,7 +225,7 @@ void exchange_service::send(stream_id stream,
     }
     running = _transport;
   }
-  running->send(stream, to, std::move(batch), wait_for_room);
+  running->send(stream, to, std::move(batch), wait_for_room, number);
   // An abort that arrived meanwhile may have woken this sender without queueing its batch: it
   // fails like one that started after the abort.
   std::lock_guard lock{_mutex};

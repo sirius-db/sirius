@@ -51,6 +51,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -135,9 +136,13 @@ std::vector<std::int64_t> keys_of(cucascade::data_batch& batch)
   return utils::copy_column_to_host<std::int64_t>(sirius::get_cudf_table_view(ro).column(0));
 }
 
-void sink_batch(sirius_physical_exchange_sink& sink, std::shared_ptr<cucascade::data_batch> batch)
+/// Sinks @p batch as one task's output, at @p position when given.
+void sink_batch(sirius_physical_exchange_sink& sink,
+                std::shared_ptr<cucascade::data_batch> batch,
+                std::optional<std::size_t> position = std::nullopt)
 {
-  pipelineable_operator_data data{std::vector<std::shared_ptr<cucascade::data_batch>>{batch}};
+  pipelineable_operator_data data{std::vector<std::shared_ptr<cucascade::data_batch>>{batch},
+                                  position};
   auto const routed = sink.execute(data, utils::default_stream());
   sink.sink(*routed, utils::default_stream());
 }
@@ -361,6 +366,121 @@ TEST_CASE("an ordered gather hands worker 0 everything at once, by worker then b
   // The other workers expect no sender: their streams are over from the start.
   CHECK(drain(*sources[1]).empty());
   CHECK(drain(*sources[2]).empty());
+}
+
+TEST_CASE("an ordered gather releases each worker's batches by position, not by send order",
+          "[exchange][operators]")
+{
+  // MERGE_SORT's tasks finish in any order: partitions merge concurrently. Each worker holds
+  // `partitions` partitions, with keys rising by partition, and sinks them in another order.
+  // The positions have gaps, as MERGE_SORT's do when it skips an empty range.
+  auto const world = GENERATE(worker_t{2}, worker_t{4});
+  workers c(world);
+  int const partitions = 12;
+  exchange_spec spec;
+  spec.routing           = mode::gather;
+  spec.target            = 0;
+  spec.ordered           = true;
+  stream_id const stream = sirius::exchange::make_stream_id(20, 1);
+  std::set<worker_t> senders;
+  for (worker_t r = 0; r < world; ++r) {
+    senders.insert(r);
+  }
+  sirius_physical_exchange_source source(
+    key_value_types(), 0, c.all[0].service, stream, senders, /*ordered=*/true);
+  std::vector<std::unique_ptr<sirius_physical_exchange_sink>> sinks;
+  for (worker_t r = 0; r < world; ++r) {
+    sinks.push_back(std::make_unique<sirius_physical_exchange_sink>(
+      key_value_types(), 0, c.all[r].service, stream, spec));
+  }
+  // Workers take turns, highest first, each walking its batches in a stride that visits every
+  // one: neither workers nor positions arrive in order.
+  for (int step = 0; step < partitions; ++step) {
+    for (worker_t r = world; r-- > 0;) {
+      int const i = (step * 5 + 7 + static_cast<int>(r)) % partitions;
+      sink_batch(*sinks[r], key_value_batch(r, i), static_cast<std::size_t>(3 * i + 1));
+    }
+  }
+  for (auto& sink : sinks) {
+    sink->finalize_operator();
+  }
+  auto tasks = drain(source);
+  REQUIRE(tasks.size() == 1);
+  CHECK(tasks[0] == all_keys(world, partitions));
+}
+
+TEST_CASE("an ordered gather refuses positions it cannot order by", "[exchange][operators]")
+{
+  workers c(2);
+  exchange_spec spec;
+  spec.routing = mode::gather;
+  spec.target  = 0;
+  spec.ordered = true;
+
+  SECTION("two batches at one position")
+  {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[1].service, 22, spec);
+    pipelineable_operator_data data{std::vector<std::shared_ptr<cucascade::data_batch>>{
+                                      key_value_batch(1, 0), key_value_batch(1, 1)},
+                                    std::size_t{0}};
+    CHECK_THROWS_WITH(sink.execute(data, utils::default_stream()),
+                      Catch::Matchers::ContainsSubstring("2 batches at position 0"));
+  }
+  SECTION("batches with and without a position")
+  {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[1].service, 23, spec);
+    sink_batch(sink, key_value_batch(1, 0), std::size_t{0});
+    CHECK_THROWS_WITH(sink_batch(sink, key_value_batch(1, 1)),
+                      Catch::Matchers::ContainsSubstring("with and without a position"));
+    sink.finalize_operator();
+  }
+  SECTION("one position twice fails the source's next task")
+  {
+    // Worker 0 to itself: handed over on the sending thread, so the failure is there at once.
+    sirius_physical_exchange_source source(
+      key_value_types(), 0, c.all[0].service, 24, std::set<worker_t>{0}, true);
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[0].service, 24, spec);
+    sink_batch(sink, key_value_batch(0, 0), std::size_t{5});
+    sink_batch(sink, key_value_batch(0, 1), std::size_t{5});
+    sink.finalize_operator();
+    CHECK_THROWS_WITH(source.get_next_task_input_data(),
+                      Catch::Matchers::ContainsSubstring("two batches numbered 5"));
+  }
+}
+
+TEST_CASE("an ordered gather of batches without positions keeps each worker's send order",
+          "[exchange][operators]")
+{
+  workers c(3);
+  exchange_spec spec;
+  spec.routing = mode::gather;
+  spec.target  = 0;
+  spec.ordered = true;
+  auto sources = exchange_all(c, 25, spec, 3, /*ordered=*/true, false);
+  auto tasks   = drain(*sources[0]);
+  REQUIRE(tasks.size() == 1);
+  CHECK(tasks[0] == all_keys(3, 3));
+}
+
+TEST_CASE("an unordered gather sends positioned batches like any other", "[exchange][operators]")
+{
+  // Positions matter to an ordered gather alone: elsewhere two batches may share one.
+  workers c(2);
+  exchange_spec spec;
+  spec.routing = mode::gather;
+  spec.target  = 0;
+  sirius_physical_exchange_source source(
+    key_value_types(), 0, c.all[0].service, 26, std::set<worker_t>{0, 1}, false);
+  for (worker_t r = 0; r < 2; ++r) {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, 26, spec);
+    for (int i = 0; i < 3; ++i) {
+      sink_batch(sink, key_value_batch(r, i), std::size_t{0});
+    }
+    sink.finalize_operator();
+  }
+  auto got = flat(drain(source));
+  std::sort(got.begin(), got.end());
+  CHECK(got == all_keys(2, 3));
 }
 
 TEST_CASE("an unordered gather delivers every row to its target", "[exchange][operators]")
@@ -1113,6 +1233,8 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
           .null_precedence           = {cudf::null_order::BEFORE}});
   reject({.routing = mode::broadcast, .null_keys_to_every_worker = true});
   reject({.routing = mode::gather, .target = 2});
+  reject({.routing = mode::broadcast, .ordered = true});
+  reject({.routing = mode::hash, .key_columns = {0}, .ordered = true});
 
   exchange_spec range{.routing         = mode::range,
                       .key_columns     = {0},
