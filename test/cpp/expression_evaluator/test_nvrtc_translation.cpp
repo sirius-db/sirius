@@ -27,6 +27,7 @@
 #include <catch.hpp>
 #include <expression/ast/node.hpp>
 #include <expression/function_id.hpp>
+#include <expression_evaluator/nvrtc/device_runtime.hpp>
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
 #include <expression_evaluator/nvrtc/overflow_site.hpp>
@@ -819,5 +820,162 @@ TEST_CASE("nvrtc_codegen - an overflow message names the operations that can ove
     CHECK(overflow_message_of(*of(sirius::function_id::mod, 2, dbl_t)) == generic);
     CHECK(overflow_message_of(*make_unary(sirius::ast::unary_op::kind::op_try,
                                           of(sirius::function_id::mod, 0, int_t))) == generic);
+  }
+}
+
+TEST_CASE(
+  "nvrtc_codegen - the SQL types of a cast select its helper, its optional fragment and "
+  "its overflow site",
+  "[expression_evaluator][nvrtc_codegen][cast]")
+{
+  // Column 0: DOUBLE, 1: DECIMAL64 with scale 2, 2: DECIMAL128 with scale 0, 3: TIMESTAMP_US,
+  // 4: TIMESTAMP_NS, 5: BIGINT.
+  std::vector<cudf::column_view> const columns{
+    fake_column(cudf::data_type{cudf::type_id::FLOAT64}, false),
+    fake_column(cudf::data_type{cudf::type_id::DECIMAL64, -2}, false),
+    fake_column(cudf::data_type{cudf::type_id::DECIMAL128, 0}, false),
+    fake_column(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, false),
+    fake_column(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, false),
+    fake_column(cudf::data_type{cudf::type_id::INT64}, false),
+  };
+  cudf::table_view const view{columns};
+  using sirius::nvrtc::optional_fragment;
+  struct translation {
+    std::string body;
+    sirius::nvrtc::register_value result;
+    std::string overflow_message;
+    std::vector<optional_fragment> fragments;
+  };
+  auto const translate = [&](std::unique_ptr<ast_node> expr) {
+    sirius::nvrtc::translation_context ctx(view);
+    auto const result    = ctx.produce(*expr);
+    auto const fragments = ctx.optional_fragments();
+    return translation{ctx.body_code(),
+                       result,
+                       sirius::nvrtc::overflow_message(ctx.overflow_sites()),
+                       {fragments.begin(), fragments.end()}};
+  };
+  std::string const generic = "[expression_evaluator]: Overflow in NVRTC evaluation";
+  auto const hugeint_t      = logical_type::make(type_id::HUGEINT);
+  auto const flt_t          = logical_type::make(type_id::FLOAT);
+  auto const dec38_0        = logical_type::make_decimal(38, 0);
+  std::vector<optional_fragment> const no_fragment;
+  std::vector<optional_fragment> const decimal_to_float{optional_fragment::decimal_to_float};
+  std::vector<optional_fragment> const float_rounding{optional_fragment::float_rounding};
+
+  SECTION("DECIMAL to DOUBLE passes the declared precision and the scale, and no power of ten")
+  {
+    auto const declared =
+      translate(make_cast(make_ref_typed(1, logical_type::make_decimal(15, 2)), dbl_t, false));
+    CHECK(count_occurrences(declared.body, "eval_cast_dec_to_float<double, 15, 2>(v_") == 1);
+    CHECK_FALSE(declared.result.can_overflow);
+    // 15 digits and 10^2 are exact in a DOUBLE: one division, and nothing but the device runtime.
+    CHECK(declared.fragments == no_fragment);
+    // A FLOAT holds 7 digits, and a reference without a declared SQL type can hold whatever its
+    // carrier holds: neither is always exact, so the kernel needs the fragment that rounds them.
+    auto const to_float =
+      translate(make_cast(make_ref_typed(1, logical_type::make_decimal(15, 2)), flt_t, false));
+    CHECK(count_occurrences(to_float.body, "eval_cast_dec_to_float<float, 15, 2>(v_") == 1);
+    CHECK(to_float.fragments == decimal_to_float);
+    auto const untyped = translate(make_cast(make_ref(1), dbl_t, false));
+    CHECK(count_occurrences(untyped.body, "eval_cast_dec_to_float<double, 18, 2>(v_") == 1);
+    CHECK(untyped.fragments == decimal_to_float);
+    // A scale of 0 converts the integer directly.
+    auto const scale_0 = translate(make_cast(make_ref_typed(2, dec38_0), flt_t, false));
+    CHECK(count_occurrences(scale_0.body, "eval_cast_dec_to_float<float, 38, 0>(v_") == 1);
+    CHECK(scale_0.fragments == no_fragment);
+  }
+
+  SECTION("DOUBLE to DECIMAL multiplies and compares with literal powers of ten")
+  {
+    auto const dec18 = translate(make_cast(make_ref_typed(0, dbl_t), dec64_2, false));
+    CHECK(count_occurrences(dec18.body, "eval_cast_float_to_dec<int64_t>(v_") == 1);
+    CHECK(count_occurrences(dec18.body, ", 1e2, 1e18)") == 1);
+    CHECK(dec18.result.can_overflow);
+    CHECK(dec18.fragments == float_rounding);
+    auto const dec38 =
+      translate(make_cast(make_ref_typed(0, dbl_t), logical_type::make_decimal(38, 25), false));
+    CHECK(count_occurrences(dec38.body, "eval_cast_float_to_dec<__int128_t>(v_") == 1);
+    CHECK(count_occurrences(dec38.body, ", 1e25, 1e38)") == 1);
+  }
+
+  SECTION("HUGEINT is an integer although its carrier is a DECIMAL128")
+  {
+    auto const from_double = translate(make_cast(make_ref_typed(0, dbl_t), hugeint_t, false));
+    CHECK(count_occurrences(from_double.body, "eval_cast_float_to_hugeint(v_") == 1);
+    CHECK(count_occurrences(from_double.body, "eval_cast_float_to_dec") == 0);
+    CHECK(from_double.result.can_overflow);
+    CHECK(from_double.fragments == float_rounding);
+
+    auto const from_decimal = translate(make_cast(make_ref_typed(1, dec64_2), hugeint_t, false));
+    CHECK(count_occurrences(from_decimal.body, "eval_cast_dec_to_int<__int128_t>(v_") == 1);
+    auto const from_bigint = translate(make_cast(make_ref_typed(5, bigint_t), hugeint_t, false));
+    CHECK(count_occurrences(from_bigint.body, "eval_cast_int_to_int<__int128_t>(v_") == 1);
+
+    auto const to_bigint = translate(make_cast(make_ref_typed(2, hugeint_t), bigint_t, false));
+    CHECK(count_occurrences(to_bigint.body, "eval_cast_int_to_int<int64_t>(v_") == 1);
+    auto const to_decimal = translate(make_cast(make_ref_typed(2, hugeint_t), dec64_2, false));
+    CHECK(count_occurrences(to_decimal.body, "eval_cast_int_to_dec<int64_t>(v_") == 1);
+    auto const to_double = translate(make_cast(make_ref_typed(2, hugeint_t), dbl_t, false));
+    CHECK(count_occurrences(to_double.body, "eval_cast_") == 0);
+    CHECK(count_occurrences(to_double.body, "static_cast<double>(v_") == 1);
+    CHECK(to_double.fragments == no_fragment);
+
+    // The same column declared as a DECIMAL(38,0) is a DECIMAL.
+    auto const decimal_to_bigint =
+      translate(make_cast(make_ref_typed(2, dec38_0), bigint_t, false));
+    CHECK(count_occurrences(decimal_to_bigint.body, "eval_cast_dec_to_int<int64_t>(v_") == 1);
+    auto const double_to_decimal = translate(make_cast(make_ref_typed(0, dbl_t), dec38_0, false));
+    CHECK(count_occurrences(double_to_decimal.body, "eval_cast_float_to_dec<__int128_t>(v_") == 1);
+  }
+
+  SECTION("a kernel is compiled behind each optional fragment its casts need, once")
+  {
+    std::vector<std::unique_ptr<ast_node>> children;
+    children.push_back(make_cast(make_ref_typed(0, dbl_t), dec64_2, false));
+    children.push_back(make_cast(make_ref(1), dbl_t, false));
+    children.push_back(make_cast(make_ref_typed(0, dbl_t), hugeint_t, false));
+    children.push_back(make_cast(make_ref(1), flt_t, false));
+    sirius::nvrtc::translation_context ctx(view);
+    for (auto const& child : children) {
+      (void)ctx.produce(*child);
+    }
+    auto const fragments = ctx.optional_fragments();
+    CHECK(std::vector<optional_fragment>(fragments.begin(), fragments.end()) ==
+          std::vector<optional_fragment>{optional_fragment::float_rounding,
+                                         optional_fragment::decimal_to_float});
+    // Each fragment defines what the statements call, and the device runtime does not.
+    auto const runtime = sirius::nvrtc::nvrtc_device_runtime_source();
+    auto const defines = [](std::string_view source, std::string_view definition) {
+      return source.find(definition) != std::string_view::npos;
+    };
+    CHECK(defines(sirius::nvrtc::nvrtc_optional_fragment_source(optional_fragment::float_rounding),
+                  "eval_cast_float_to_hugeint(reg_val<SrcFloat> in)\n{"));
+    CHECK(
+      defines(sirius::nvrtc::nvrtc_optional_fragment_source(optional_fragment::decimal_to_float),
+              "DstFloat nearest_decimal_quotient(SrcRep n)\n{"));
+    CHECK_FALSE(defines(runtime, "eval_cast_float_to_hugeint(reg_val<SrcFloat> in)"));
+    CHECK_FALSE(defines(runtime, "DstFloat nearest_decimal_quotient(SrcRep n)\n{"));
+    CHECK(defines(runtime, "DstFloat nearest_decimal_quotient(SrcRep n);"));
+  }
+
+  SECTION("a timestamp cast to a coarser precision can overflow only below microseconds")
+  {
+    auto const ts_cast = [&](std::uint32_t column, type_id source, type_id target) {
+      return translate(make_cast(
+        make_ref_typed(column, logical_type::make(source)), logical_type::make(target), false));
+    };
+    auto const us_to_s = ts_cast(3, type_id::TIMESTAMP, type_id::TIMESTAMP_SEC);
+    CHECK(count_occurrences(us_to_s.body, "eval_cast_ts_round_down<1000000LL, 1LL>(v_") == 1);
+    CHECK(us_to_s.result.can_overflow);
+    CHECK(us_to_s.overflow_message == generic + " of CAST(TIMESTAMP AS TIMESTAMP_S)");
+    auto const us_to_ms = ts_cast(3, type_id::TIMESTAMP, type_id::TIMESTAMP_MS);
+    CHECK(count_occurrences(us_to_ms.body, "eval_cast_ts_round_down<1000000LL, 1000LL>(v_") == 1);
+    CHECK(us_to_ms.result.can_overflow);
+    auto const ns_to_us = ts_cast(4, type_id::TIMESTAMP_NS, type_id::TIMESTAMP);
+    CHECK(count_occurrences(ns_to_us.body, "eval_cast_ts_round_down<1000000000LL, 1000000LL>(v_") ==
+          1);
+    CHECK_FALSE(ns_to_us.result.can_overflow);
+    CHECK(ns_to_us.overflow_message == generic);
   }
 }

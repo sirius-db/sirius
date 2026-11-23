@@ -50,14 +50,46 @@ cudf::data_type const bool8_type{cudf::type_id::BOOL8};
   return -type.scale();
 }
 
+/** @brief The kinds of value a cast converts between; a pair of them selects the cast helper. */
+enum class cast_class { boolean, integer, decimal, floating, temporal };
+
 /**
- * @brief Decimal digits a cast to @p type is checked for: its SQL precision, or the 38 digits of
- * the DECIMAL128 carrier for HUGEINT, which has no SQL precision of its own.
+ * @brief The cast class of a value of @p sql_type that @p carrier carries.
+ *
+ * The carrier shows the class except for fixed point, which carries two SQL types: DECIMAL, and
+ * HUGEINT as DECIMAL128 with scale 0. HUGEINT is an integer, and DuckDB converts to and from it
+ * with its integer casts. A fixed-point reference without a declared SQL type is a DECIMAL.
  */
-[[nodiscard]] int target_decimal_precision(sirius::logical_type const& type)
+[[nodiscard]] cast_class cast_class_of(sirius::logical_type const& sql_type,
+                                       cudf::data_type carrier)
 {
-  if (type.id() == sirius::type_id::HUGEINT) { return 38; }
-  return static_cast<int>(type.decimal_precision());
+  if (carrier.id() == cudf::type_id::BOOL8) { return cast_class::boolean; }
+  if (cudf::is_timestamp(carrier)) { return cast_class::temporal; }
+  if (cudf::is_floating_point(carrier)) { return cast_class::floating; }
+  if (cudf::is_integral(carrier)) { return cast_class::integer; }
+  if (cudf::is_fixed_point(carrier)) {
+    return sql_type.id() == sirius::type_id::HUGEINT ? cast_class::integer : cast_class::decimal;
+  }
+  throw not_implemented_exception("[nvrtc] Unsupported cast operand type {}",
+                                  cudf::type_to_name(carrier));
+}
+
+/**
+ * @brief The most decimal digits a DECIMAL value of @p sql_type in @p carrier has: the declared
+ * precision where @p sql_type is a DECIMAL of the carrier's scale, otherwise what the carrier
+ * holds.
+ */
+[[nodiscard]] int source_decimal_precision(sirius::logical_type const& sql_type,
+                                           cudf::data_type carrier)
+{
+  if (sql_type.is_decimal() && sql_type.decimal_scale() == sql_decimal_scale(carrier)) {
+    return static_cast<int>(sql_type.decimal_precision());
+  }
+  switch (carrier.id()) {
+    case cudf::type_id::DECIMAL32: return sirius::logical_type::decimal_max_precision_int32;
+    case cudf::type_id::DECIMAL64: return sirius::logical_type::decimal_max_precision_int64;
+    default: return sirius::logical_type::decimal_max_precision_int128;
+  }
 }
 
 /** @brief @p val as an __int128_t literal built from the two 64-bit halves of its bits. */
@@ -106,15 +138,14 @@ cudf::data_type const bool8_type{cudf::type_id::BOOL8};
   return format("{}, {}", format_int128(lowest), format_int128(highest));
 }
 
-/** @brief 10^exp as a double literal, for casts that multiply or divide in floating point. */
-[[nodiscard]] std::string format_double_pow10(int exp)
-{
-  double val = 1.0;
-  for (int i = 0; i < exp; ++i) {
-    val *= 10.0;
-  }
-  return format("{:.17e}", val);
-}
+/**
+ * @brief 10^exp as the double literal `1e<exp>`, which the device compiler rounds as DuckDB's
+ * compiler rounded the same literal in `NumericHelper::DOUBLE_POWERS_OF_TEN`.
+ *
+ * The host prints the text and computes nothing: no double it could build by arithmetic is the
+ * nearest one to every power of ten.
+ */
+[[nodiscard]] std::string format_pow10_literal(int exp) { return format("1e{}", exp); }
 
 /**
  * @brief An expression whose value has exactly the bits of @p value, an infinity included, and
@@ -330,6 +361,13 @@ bool translation_context::record_overflow_site(overflow_site site,
 void translation_context::drop_overflow_sites_since(std::size_t mark) noexcept
 {
   _overflow_sites.resize(mark);
+}
+
+void translation_context::require_fragment(optional_fragment fragment)
+{
+  if (std::ranges::find(_optional_fragments, fragment) == _optional_fragments.end()) {
+    _optional_fragments.push_back(fragment);
+  }
 }
 
 std::size_t translation_context::get_or_bind_input_column(std::uint32_t column_index)
@@ -921,7 +959,16 @@ register_value translation_context::produce_cast(sirius::ast::cast const& expr)
     emit_reg_val_assign(dst_str, var_name, fn_and_args);
   };
 
-  if (cudf::is_timestamp(src_type) && cudf::is_timestamp(dst_type)) {
+  using enum cast_class;
+  auto const src_class   = cast_class_of(expr.child->return_type(), src_type);
+  auto const dst_class   = cast_class_of(expr.target_type, dst_type);
+  auto const unsupported = [&] {
+    return not_implemented_exception("[nvrtc] Unsupported cast from {} to {}",
+                                     cudf::type_to_name(src_type),
+                                     cudf::type_to_name(dst_type));
+  };
+
+  if (src_class == temporal && dst_class == temporal) {
     if (src_type.id() == dst_type.id()) {
       emit_reg_val_assign(dst_str, var_name, c);
     } else if (src_type.id() == cudf::type_id::TIMESTAMP_DAYS) {
@@ -941,14 +988,17 @@ register_value translation_context::produce_cast(sirius::ast::cast const& expr)
         call(format("eval_cast_ts_scale_up<{}LL>({})", dst_tps / src_tps, c));
         op_can_ovf = true;
       } else {
-        call(format("eval_cast_ts_round_down<{}LL>({})", src_tps / dst_tps, c));
+        call(format("eval_cast_ts_round_down<{}LL, {}LL>({})", src_tps, dst_tps, c));
+        op_can_ovf = abi::timestamp_coarsening_can_overflow(dst_tps);
       }
     }
-  } else if (dst_type.id() == cudf::type_id::BOOL8) {
+  } else if (src_class == temporal || dst_class == temporal) {
+    throw unsupported();
+  } else if (dst_class == boolean) {
     call(format("eval_cast_to_bool({})", c));
-  } else if (src_type.id() == cudf::type_id::BOOL8) {
-    if (cudf::is_fixed_point(dst_type)) {
-      int const prec       = target_decimal_precision(expr.target_type);
+  } else if (src_class == boolean) {
+    if (dst_class == decimal) {
+      int const prec       = expr.target_type.decimal_precision();
       int const scale      = sql_decimal_scale(dst_type);
       bool const can_fit_1 = (prec > scale);
       call(format("eval_cast_bool_to_dec<{0}, {1}>({2}, static_cast<{0}>({3}))",
@@ -964,10 +1014,10 @@ register_value translation_context::produce_cast(sirius::ast::cast const& expr)
                    c + ".valid",
                    c + ".overflow");
     }
-  } else if (cudf::is_fixed_point(src_type) && cudf::is_fixed_point(dst_type)) {
+  } else if (src_class == decimal && dst_class == decimal) {
     int const s_in       = sql_decimal_scale(src_type);
     int const s_out      = sql_decimal_scale(dst_type);
-    int const p_out      = target_decimal_precision(expr.target_type);
+    int const p_out      = expr.target_type.decimal_precision();
     auto const limit_str = format_int128_pow10(p_out);
     if (s_out >= s_in) {
       call(format("eval_cast_dec_scale_up<{}>({}, {}, {})",
@@ -983,19 +1033,22 @@ register_value translation_context::produce_cast(sirius::ast::cast const& expr)
                   limit_str));
     }
     op_can_ovf = true;
-  } else if (cudf::is_fixed_point(src_type) && cudf::is_integral(dst_type)) {
+  } else if (src_class == decimal && dst_class == integer) {
     call(format("eval_cast_dec_to_int<{}>({}, {})",
                 dst_str,
                 c,
                 format_int128_pow10(sql_decimal_scale(src_type))));
     op_can_ovf = true;
-  } else if (cudf::is_fixed_point(src_type) && cudf::is_floating_point(dst_type)) {
-    call(format("eval_cast_dec_to_float<{}>({}, {})",
-                dst_str,
-                c,
-                format_double_pow10(sql_decimal_scale(src_type))));
-  } else if (cudf::is_integral(src_type) && cudf::is_fixed_point(dst_type)) {
-    int const p_out = target_decimal_precision(expr.target_type);
+  } else if (src_class == decimal && dst_class == floating) {
+    int const precision = source_decimal_precision(expr.child->return_type(), src_type);
+    int const scale     = sql_decimal_scale(src_type);
+    if (abi::decimal_to_float_needs_nearest_quotient(
+          abi::significand_bits(cudf::size_of(dst_type)), precision, scale)) {
+      require_fragment(optional_fragment::decimal_to_float);
+    }
+    call(format("eval_cast_dec_to_float<{}, {}, {}>({})", dst_str, precision, scale, c));
+  } else if (src_class == integer && dst_class == decimal) {
+    int const p_out = expr.target_type.decimal_precision();
     int const s_out = sql_decimal_scale(dst_type);
     call(format("eval_cast_int_to_dec<{}>({}, {}, {})",
                 dst_str,
@@ -1003,37 +1056,38 @@ register_value translation_context::produce_cast(sirius::ast::cast const& expr)
                 format_int128_pow10(p_out - s_out),
                 format_int128_pow10(s_out)));
     op_can_ovf = true;
-  } else if (cudf::is_floating_point(src_type) && cudf::is_fixed_point(dst_type)) {
-    int const p_out = target_decimal_precision(expr.target_type);
-    int const s_out = sql_decimal_scale(dst_type);
-    call(format("eval_cast_float_to_dec<{}>({}, {}, {}, {})",
+  } else if (src_class == floating && dst_class == decimal) {
+    require_fragment(optional_fragment::float_rounding);
+    call(format("eval_cast_float_to_dec<{}>({}, {}, {})",
                 dst_str,
                 c,
-                format_double_pow10(s_out),
-                format_double_pow10(p_out),
-                format_int128_pow10(p_out)));
+                format_pow10_literal(sql_decimal_scale(dst_type)),
+                format_pow10_literal(expr.target_type.decimal_precision())));
     op_can_ovf = true;
-  } else if (cudf::is_floating_point(src_type) && cudf::is_integral(dst_type)) {
-    call(format("eval_cast_float_to_int<{}>({})", dst_str, c));
+  } else if (src_class == floating && dst_class == integer) {
+    if (expr.target_type.id() == sirius::type_id::HUGEINT) {
+      require_fragment(optional_fragment::float_rounding);
+      call(format("eval_cast_float_to_hugeint({})", c));
+    } else {
+      call(format("eval_cast_float_to_int<{}>({})", dst_str, c));
+    }
     op_can_ovf = true;
-  } else if (cudf::is_integral(src_type) && cudf::is_floating_point(dst_type)) {
+  } else if (src_class == integer && dst_class == floating) {
     emit_reg_val(dst_str,
                  var_name,
                  format("static_cast<{}>({}.val)", dst_str, c),
                  c + ".valid",
                  c + ".overflow");
-  } else if (cudf::is_floating_point(src_type) && cudf::is_floating_point(dst_type)) {
+  } else if (src_class == floating && dst_class == floating) {
     call(format("eval_cast_float_to_float<{}>({})", dst_str, c));
     if (src_type.id() == cudf::type_id::FLOAT64 && dst_type.id() == cudf::type_id::FLOAT32) {
       op_can_ovf = true;
     }
-  } else if (cudf::is_integral(src_type) && cudf::is_integral(dst_type)) {
+  } else if (src_class == integer && dst_class == integer) {
     call(format("eval_cast_int_to_int<{}>({})", dst_str, c));
     op_can_ovf = true;
   } else {
-    throw not_implemented_exception("[nvrtc] Unsupported cast from {} to {}",
-                                    cudf::type_to_name(src_type),
-                                    cudf::type_to_name(dst_type));
+    throw unsupported();
   }
 
   if (expr.try_cast && op_can_ovf) {

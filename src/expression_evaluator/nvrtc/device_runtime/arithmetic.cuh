@@ -298,8 +298,9 @@ inline constexpr double div_by_pow10_max = 1e38;
  * processor", 1990). Both fused multiply-adds are explicit `fma` calls, so the result is the same
  * whether or not the kernel is compiled with `CompileOptions::fuse_multiply_add`.
  *
- * @pre @p divisor is in [1, `div_by_pow10_max`] and its significand is not all ones. The doubles
- *         `translation_context` prints for 10^s, 0 <= s <= 38, qualify.
+ * @pre @p divisor is in [1, `div_by_pow10_max`] and its significand is not all ones. ROUND's
+ *         modifier, which `translation_context` prints for a precision of 0 to 38, and the exact
+ *         powers of ten up to 10^22 that `exact_operands_quotient` divides by qualify.
  * @pre @p x is +0, or it is finite with a magnitude of at least 1. A dividend of -0 would return
  *         +0.
  */
@@ -384,6 +385,7 @@ __device__ __forceinline__ reg_val<DstFloat> eval_cast_float_to_float(reg_val<Sr
 template <typename DstInt, typename SrcFloat>
 __device__ __forceinline__ reg_val<DstInt> eval_cast_float_to_int(reg_val<SrcFloat> in)
 {
+  static_assert(sizeof(DstInt) <= 8, "HUGEINT has other limits: eval_cast_float_to_hugeint");
   double const rounded          = ::rint(static_cast<double>(in.val));
   constexpr double one_past_max = static_cast<double>(limits<DstInt>::max()) + 1.0;
   constexpr double lo           = static_cast<double>(limits<DstInt>::lowest());

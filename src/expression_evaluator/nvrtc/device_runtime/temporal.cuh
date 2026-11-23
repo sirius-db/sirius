@@ -24,7 +24,8 @@
  *   - coarse -> fine precision (@c eval_cast_ts_scale_up, @c eval_cast_date_to_timestamp): exact
  *     multiply, overflow is poisoned;
  *   - fine -> coarse precision (@c eval_cast_ts_round_down): round to the nearest coarse tick with
- *     ties away from the epoch, for every pair (ns -> us, us -> ms, us -> s, ...);
+ *     ties away from the epoch, for every pair (ns -> us, us -> ms, us -> s, ...). A result in
+ *     seconds or milliseconds that does not convert back to a microsecond timestamp is poisoned;
  *   - TIMESTAMP -> DATE (@c eval_cast_timestamp_to_date): floor, so 1969-12-31 23:00 is 1969-12-31;
  *   - @c date_trunc result reconciliation (@c eval_cast_ts_scale_down): floor division. It is only
  *     applied to values already truncated to a whole unit of the coarser type, so no rounding
@@ -64,9 +65,10 @@ __device__ __forceinline__ reg_val<int64_t> eval_cast_ts_scale_up(reg_val<int64_
   return reg_val<int64_t>{t * Scale, true, false};
 }
 
-template <int64_t Scale>
+template <int64_t SrcTicksPerSecond, int64_t DstTicksPerSecond>
 __device__ __forceinline__ reg_val<int64_t> eval_cast_ts_round_down(reg_val<int64_t> in)
 {
+  constexpr int64_t Scale = SrcTicksPerSecond / DstTicksPerSecond;
   static_assert(Scale >= 10 && Scale % 2 == 0, "precision ratios are even powers of ten");
   if (!in.valid || in.overflow) { return reg_val<int64_t>{0, in.valid, in.overflow}; }
   constexpr int64_t ts_inf = limits<int64_t>::max();
@@ -75,7 +77,17 @@ __device__ __forceinline__ reg_val<int64_t> eval_cast_ts_round_down(reg_val<int6
   // Dividing by half the scale first keeps the +1/-1 tie adjustment inside int64.
   int64_t const half    = t / (Scale / 2);
   int64_t const rounded = half + (half < 0 ? -1LL : 1LL);
-  return reg_val<int64_t>{rounded / 2LL, true, false};
+  int64_t const ticks   = rounded / 2LL;
+  if constexpr (sirius::nvrtc::abi::timestamp_coarsening_can_overflow(DstTicksPerSecond)) {
+    // Rounding can pass the last microsecond timestamp: the result must convert back to one.
+    constexpr int64_t micros_per_tick =
+      sirius::nvrtc::abi::microsecond_ticks_per_second() / DstTicksPerSecond;
+    static_assert(ts_inf % micros_per_tick != 0, "no tick count converts to an infinity");
+    if (ticks < limits<int64_t>::lowest() / micros_per_tick || ticks > ts_inf / micros_per_tick) {
+      return reg_val<int64_t>{0, true, true};
+    }
+  }
+  return reg_val<int64_t>{ticks, true, false};
 }
 
 template <int64_t Scale>

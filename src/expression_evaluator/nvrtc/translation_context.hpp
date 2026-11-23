@@ -24,6 +24,7 @@
 #include <expression/value.hpp>
 #include <expression_evaluator/like_multiliteral.hpp>
 #include <expression_evaluator/nvrtc/boundary_column_map.hpp>
+#include <expression_evaluator/nvrtc/device_runtime.hpp>
 #include <expression_evaluator/nvrtc/overflow_site.hpp>
 #include <expression_evaluator/nvrtc/register_value.hpp>
 #include <helper/logical_type.hpp>
@@ -122,6 +123,8 @@ inline constexpr std::size_t max_like_pattern_parameters = 8;
  *     @c register_value::var_name; its `.val`, `.valid` and `.overflow` are what a sink reads.
  *   - Input loads and constant initializations go to a prelude that runs before any branch, so a
  *     later `if` arm never introduces a load; node statements follow in the body.
+ *   - The statements call into the device runtime and into the @c optional_fragments(), which a
+ *     sink therefore pastes in front of its kernel.
  *
  * `produce_condition` follows DuckDB's `Select` for filter predicates and CASE WHEN
  * conditions. Through an AND/OR chain, it evaluates a later AND operand only if
@@ -193,6 +196,14 @@ class translation_context {
   [[nodiscard]] std::span<overflow_site const> overflow_sites() const noexcept
   {
     return _overflow_sites;
+  }
+  /**
+   * @brief Returns the optional device runtime fragments the statements of @c body_code() call
+   *        into, in the order the produced expressions first needed them.
+   */
+  [[nodiscard]] std::span<optional_fragment const> optional_fragments() const noexcept
+  {
+    return _optional_fragments;
   }
   [[nodiscard]] std::string body_code() const { return _prelude + _body; }
 
@@ -308,6 +319,9 @@ class translation_context {
    */
   void drop_overflow_sites_since(std::size_t mark) noexcept;
 
+  /** @brief Records that the emitted statements call into @p fragment. */
+  void require_fragment(optional_fragment fragment);
+
   /**
    * @brief Returns the narrowed physical carrier type when @p column_operand is a reference whose
    *        physical storage is a strict narrowing of its declared logical type and all @p
@@ -385,6 +399,7 @@ class translation_context {
   std::vector<scalar_constant_binding> _constants;
   std::vector<like_pattern_binding> _like_patterns;
   std::vector<overflow_site> _overflow_sites;
+  std::vector<optional_fragment> _optional_fragments;
   std::size_t _narrow_domain_comparison_count{0};
   std::size_t _subquery_error_checks{0};
   std::size_t _computed_values{0};  ///< Nodes produced that compute a value or yield a string.

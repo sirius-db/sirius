@@ -64,10 +64,18 @@
 
 #include <cuda_runtime_api.h>
 
+// duckdb: the scalar cast operators the NVRTC cast tests use as their oracle
+#include <duckdb/common/hugeint.hpp>
+#include <duckdb/common/operator/cast_operators.hpp>
+#include <duckdb/common/operator/decimal_cast_operators.hpp>
+#include <duckdb/common/types/timestamp.hpp>
+#include <duckdb/function/cast/default_casts.hpp>
+
 // standard library
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -80,6 +88,8 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace cucascade;
@@ -10685,6 +10695,814 @@ TEST_CASE(
         std::vector<std::int64_t>{-1500, 500, 500, -500, 0, ts_inf, -ts_inf, 0, 0, 0, 0});
 }
 
+//===----------NVRTC numeric and temporal casts against DuckDB's own cast operators----------===//
+namespace {
+
+// DuckDB's scalar cast operators, called on the host: the oracle of the NVRTC cast tests below.
+namespace duckdb_oracle {
+
+[[nodiscard]] duckdb::hugeint_t to_hugeint(__int128_t v)
+{
+  return duckdb::hugeint_t{static_cast<std::int64_t>(v >> 64), static_cast<std::uint64_t>(v)};
+}
+
+[[nodiscard]] __int128_t from_hugeint(duckdb::hugeint_t v)
+{
+  return static_cast<__int128_t>(
+    (static_cast<unsigned __int128>(static_cast<std::uint64_t>(v.upper)) << 64) | v.lower);
+}
+
+// CAST(DECIMAL(precision, scale) AS FLOAT or DOUBLE) of the DECIMAL's integer.
+template <typename Float, typename Rep>
+[[nodiscard]] Float decimal_to_float(Rep unscaled, int precision, int scale)
+{
+  duckdb::CastParameters parameters;
+  Float result{};
+  auto const width  = static_cast<std::uint8_t>(precision);
+  auto const digits = static_cast<std::uint8_t>(scale);
+  bool ok           = false;
+  if constexpr (sizeof(Rep) == 16) {
+    ok = duckdb::TryCastFromDecimal::Operation(
+      to_hugeint(unscaled), result, parameters, width, digits);
+  } else {
+    ok = duckdb::TryCastFromDecimal::Operation(unscaled, result, parameters, width, digits);
+  }
+  if (!ok) { FAIL("DuckDB failed to cast a DECIMAL to a floating-point type"); }
+  return result;
+}
+
+// TRY_CAST(value AS DECIMAL(precision, scale)): the DECIMAL's integer, or nothing where DuckDB
+// fails.
+template <typename Float>
+[[nodiscard]] std::optional<__int128_t> float_to_decimal(Float value, int precision, int scale)
+{
+  std::string error;
+  duckdb::CastParameters parameters{false, &error};
+  auto const width  = static_cast<std::uint8_t>(precision);
+  auto const digits = static_cast<std::uint8_t>(scale);
+  auto const cast   = [&]<typename Rep>(Rep result) -> std::optional<__int128_t> {
+    if (!duckdb::TryCastToDecimal::Operation(value, result, parameters, width, digits)) {
+      return std::nullopt;
+    }
+    if constexpr (std::is_same_v<Rep, duckdb::hugeint_t>) {
+      return from_hugeint(result);
+    } else {
+      return static_cast<__int128_t>(result);
+    }
+  };
+  if (precision <= 9) { return cast(std::int32_t{}); }
+  if (precision <= 18) { return cast(std::int64_t{}); }
+  return cast(duckdb::hugeint_t{});
+}
+
+// TRY_CAST(value AS HUGEINT).
+template <typename Float>
+[[nodiscard]] std::optional<__int128_t> float_to_hugeint(Float value)
+{
+  duckdb::hugeint_t result{};
+  if (!duckdb::TryCast::Operation(value, result, false)) { return std::nullopt; }
+  return from_hugeint(result);
+}
+
+// TRY_CAST of a timestamp of type Src, given in its own ticks, to the precision of Dst.
+template <typename Src, typename Dst>
+[[nodiscard]] std::optional<std::int64_t> timestamp(std::int64_t ticks)
+{
+  Dst result{};
+  if (!duckdb::TryCast::Operation(Src{ticks}, result, false)) { return std::nullopt; }
+  return result.value;
+}
+
+}  // namespace duckdb_oracle
+
+// 10^exponent for 0 <= exponent <= 38.
+[[nodiscard]] __int128_t int128_pow10(int exponent)
+{
+  __int128_t value = 1;
+  for (int i = 0; i < exponent; ++i) {
+    value *= 10;
+  }
+  return value;
+}
+
+// unscaled / 10^scale as decimal text, which std::from_chars converts with correct rounding.
+[[nodiscard]] std::string decimal_text(__int128_t unscaled, int scale)
+{
+  auto magnitude = unscaled < 0 ? -static_cast<unsigned __int128>(unscaled)
+                                : static_cast<unsigned __int128>(unscaled);
+  std::string digits;
+  do {
+    digits.push_back(static_cast<char>('0' + static_cast<int>(magnitude % 10)));
+    magnitude /= 10;
+  } while (magnitude != 0);
+  if (unscaled < 0) { digits.push_back('-'); }
+  std::reverse(digits.begin(), digits.end());
+  return digits + "e-" + std::to_string(scale);
+}
+
+template <typename Float>
+[[nodiscard]] Float nearest_float(std::string const& text)
+{
+  Float value{};
+  auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc{} || end != text.data() + text.size()) {
+    FAIL("std::from_chars rejected " << text);
+  }
+  return value;
+}
+
+// floor(a * b * 2^e) for the e that gives the product target_bits bits (at most 127).
+[[nodiscard]] __int128_t product_of_bit_length(std::uint64_t a,
+                                               unsigned __int128 b,
+                                               int target_bits)
+{
+  auto const low = static_cast<unsigned __int128>(a) * static_cast<std::uint64_t>(b);
+  auto const high =
+    static_cast<unsigned __int128>(a) * static_cast<std::uint64_t>(b >> 64) + (low >> 64);
+  // The product is high * 2^64 + the low 64 bits of `low`.
+  auto const low_limb    = static_cast<std::uint64_t>(low);
+  auto const high_top    = static_cast<std::uint64_t>(high >> 64);
+  int const high_length  = high_top != 0 ? 64 + std::bit_width(high_top)
+                                         : std::bit_width(static_cast<std::uint64_t>(high));
+  int const length       = high != 0 ? 64 + high_length : std::bit_width(low_limb);
+  int const right_shift  = length - target_bits;
+  unsigned __int128 bits = 0;
+  if (right_shift <= 0) {
+    bits = ((high << 64) | low_limb) << -right_shift;
+  } else if (right_shift >= 64) {
+    bits = high >> (right_shift - 64);
+  } else {
+    bits = (high << (64 - right_shift)) | (low_limb >> right_shift);
+  }
+  return static_cast<__int128_t>(bits);
+}
+
+template <typename Float>
+[[nodiscard]] auto float_bits(Float value)
+{
+  using bits = std::conditional_t<sizeof(Float) == 4, std::uint32_t, std::uint64_t>;
+  return std::bit_cast<bits>(value);
+}
+
+}  // namespace
+
+TEST_CASE("nvrtc_jit - CAST(DECIMAL AS DOUBLE or FLOAT) is the value nearest to the exact decimal",
+          "[expression_evaluator][nvrtc_jit][decimal][cast]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const nvrtc = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
+  auto const dbl_t = logical_type::make(type_id::DOUBLE);
+  auto const flt_t = logical_type::make(type_id::FLOAT);
+  std::mt19937_64 rng{20261123};
+
+  // Evaluates CAST(column AS DOUBLE) and CAST(column AS FLOAT) in one kernel.
+  auto const evaluate =
+    [&]<typename Rep>(
+      std::vector<Rep> const& values, cudf::type_id carrier, int precision, int scale) {
+      auto col = make_bulk_column<Rep>(cudf::data_type{carrier, -scale}, values, {}, stream, mr);
+      cudf::table_view const tv{{col->view()}};
+      auto const source = logical_type::make_decimal(precision, scale);
+      duckdb::vector<std::unique_ptr<ast_node>> exprs;
+      exprs.push_back(make_cast(make_ref_typed(0, source), dbl_t, false));
+      exprs.push_back(make_cast(make_ref_typed(0, source), flt_t, false));
+      std::array<sirius::ast::node const*, 2> const in = {exprs[0].get(), exprs[1].get()};
+      auto const plan                                  = sirius::nvrtc::plan_project_sink(in, tv);
+      REQUIRE(plan.has_value());
+      REQUIRE(plan->is_direct());
+      exp_executor exec(exprs, mr, stream, nvrtc);
+      auto const out = exec.evaluate(tv);
+      return std::pair{copy_column_to_host<double>(out->view().column(0)),
+                       copy_column_to_host<float>(out->view().column(1))};
+    };
+
+  SECTION("every scale of every carrier, at the declared precisions that select each code path")
+  {
+    // The payloads hold every bit length of the carrier, the bounds of the integers a FLOAT and a
+    // DOUBLE hold exactly, multiples of 10^scale and their neighbors, and, for a random odd
+    // integer m of 25 and of 54 bits, the integers at and next to m * 2^k * 10^scale: their
+    // quotients lie at and next to the middle of two neighboring FLOATs or DOUBLEs, where a
+    // conversion that rounds twice goes wrong.
+    auto const payloads = [&]<typename Rep>(int scale, __int128_t bound, bool with_lowest) {
+      int const bits         = static_cast<int>(sizeof(Rep)) * 8;
+      __int128_t const pow10 = int128_pow10(scale);
+      std::vector<__int128_t> magnitudes{0,
+                                         1,
+                                         5,
+                                         pow10 - 1,
+                                         pow10,
+                                         pow10 + 1,
+                                         (__int128_t{1} << 24) - 1,
+                                         __int128_t{1} << 24,
+                                         (__int128_t{1} << 24) + 1,
+                                         (__int128_t{1} << 53) - 1,
+                                         __int128_t{1} << 53,
+                                         (__int128_t{1} << 53) + 1,
+                                         47959521,
+                                         455579121,
+                                         bound};
+      unsigned __int128 pow5 = 1;
+      for (int i = 0; i < scale; ++i) {
+        pow5 *= 5;
+      }
+      for (int i = 0; i < 256; ++i) {
+        auto const wide = (static_cast<unsigned __int128>(rng()) << 64) | rng();
+        magnitudes.push_back(static_cast<__int128_t>(wide >> (128 - 1 - (i % (bits - 1)))));
+        for (int const significand_bits : {24, 53}) {
+          std::uint64_t const odd =
+            ((rng() >> (64 - significand_bits)) | (std::uint64_t{1} << (significand_bits - 1))) *
+              2 +
+            1;
+          __int128_t const middle =
+            product_of_bit_length(odd, pow5, 1 + static_cast<int>(rng() % (bits - 1)));
+          magnitudes.insert(magnitudes.end(), {middle - 1, middle, middle + 1});
+        }
+      }
+      std::vector<Rep> values;
+      for (__int128_t const magnitude : magnitudes) {
+        if (magnitude < 0 || magnitude > bound) { continue; }
+        values.push_back(static_cast<Rep>(magnitude));
+        if (magnitude != 0) { values.push_back(static_cast<Rep>(-magnitude)); }
+      }
+      if (with_lowest) { values.push_back(std::numeric_limits<Rep>::min()); }
+      return values;
+    };
+    // `within_precision` keeps the payloads inside the declared precision, which the cast trusts
+    // where that precision alone makes the integer exact in the destination type.
+    auto const check = [&]<typename Rep>(
+                         cudf::type_id carrier, int precision, bool within_precision) {
+      for (int scale = 0; scale <= precision; ++scale) {
+        CAPTURE(precision, scale);
+        __int128_t const bound = within_precision
+                                   ? int128_pow10(precision) - 1
+                                   : static_cast<__int128_t>(std::numeric_limits<Rep>::max());
+        auto const values      = payloads.template operator()<Rep>(scale, bound, !within_precision);
+        auto const [doubles, floats] =
+          evaluate.template operator()<Rep>(values, carrier, precision, scale);
+        std::size_t wrong = 0;
+        for (std::size_t row = 0; row < values.size(); ++row) {
+          Rep const v                 = values[row];
+          auto const text             = decimal_text(v, scale);
+          double const nearest_double = nearest_float<double>(text);
+          float const nearest_single  = nearest_float<float>(text);
+          // A scale of 0 converts the integer directly: DuckDB rounds a 128-bit integer twice
+          // there, which the kernel does not reproduce. DuckDB cannot negate the lowest 128-bit
+          // value either, which no DECIMAL holds, so the nearest value is expected for it.
+          double expected_double = nearest_double;
+          float expected_float   = nearest_single;
+          if (scale == 0) {
+            expected_double = static_cast<double>(v);
+            expected_float  = static_cast<float>(v);
+          } else if (sizeof(Rep) != 16 || v != std::numeric_limits<Rep>::min()) {
+            expected_double = duckdb_oracle::decimal_to_float<double>(v, precision, scale);
+            expected_float  = duckdb_oracle::decimal_to_float<float>(v, precision, scale);
+          }
+          // Every expected value, DuckDB's included, is the correctly rounded one.
+          if (float_bits(expected_double) != float_bits(nearest_double) ||
+              float_bits(expected_float) != float_bits(nearest_single)) {
+            FAIL("the expected cast of " << text << " is not the nearest value");
+          }
+          if (float_bits(doubles[row]) != float_bits(expected_double) ||
+              float_bits(floats[row]) != float_bits(expected_float)) {
+            if (++wrong <= 5) {
+              UNSCOPED_INFO(text << ": DOUBLE " << doubles[row] << " expected " << expected_double
+                                 << ", FLOAT " << floats[row] << " expected " << expected_float);
+            }
+          }
+        }
+        CHECK(wrong == 0);
+      }
+    };
+    // The precision of the carrier: nothing about the integer is known in advance.
+    check.template operator()<std::int32_t>(cudf::type_id::DECIMAL32, 9, false);
+    check.template operator()<std::int64_t>(cudf::type_id::DECIMAL64, 18, false);
+    check.template operator()<__int128_t>(cudf::type_id::DECIMAL128, 38, false);
+    // 7 and 15 digits are exact in a FLOAT and in a DOUBLE.
+    check.template operator()<std::int32_t>(cudf::type_id::DECIMAL32, 7, true);
+    check.template operator()<std::int64_t>(cudf::type_id::DECIMAL64, 15, true);
+  }
+
+  SECTION("values that a conversion followed by a division gets wrong")
+  {
+    {
+      // 479595.21 and -4555791.21 as DECIMAL(9,2): the integers are not exact in a FLOAT.
+      auto const [doubles, floats] = evaluate.template operator()<std::int32_t>(
+        {47959521, -455579121}, cudf::type_id::DECIMAL32, 9, 2);
+      CHECK(floats == std::vector<float>{479595.21875F, -4555791.0F});
+      CHECK(doubles == std::vector<double>{479595.21, -4555791.21});
+    }
+    {
+      // 10^-38 is a subnormal FLOAT.
+      auto const [doubles, floats] =
+        evaluate.template operator()<__int128_t>({1, -1}, cudf::type_id::DECIMAL128, 38, 38);
+      CHECK(floats == std::vector<float>{1e-38F, -1e-38F});
+      CHECK(doubles == std::vector<double>{1e-38, -1e-38});
+    }
+    {
+      // 2 as DECIMAL(38,30): 10^30 is not exact in a DOUBLE.
+      auto const [doubles, floats] = evaluate.template operator()<__int128_t>(
+        {2 * int128_pow10(30), 7 * int128_pow10(30)}, cudf::type_id::DECIMAL128, 38, 30);
+      CHECK(doubles == std::vector<double>{2.0, 7.0});
+      CHECK(floats == std::vector<float>{2.0F, 7.0F});
+    }
+  }
+}
+
+TEST_CASE(
+  "nvrtc_jit - CAST(FLOAT or DOUBLE AS DECIMAL) rounds half away from zero and checks the "
+  "rounded value like DuckDB",
+  "[expression_evaluator][nvrtc_jit][decimal][cast][sql_errors]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const nvrtc = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
+  struct decimal_type {
+    int precision;
+    int scale;
+  };
+  auto const download = [](cudf::column_view const& column) {
+    auto const as = [&]<typename T>() {
+      auto const host = copy_column_to_host<T>(column);
+      return std::vector<__int128_t>(host.begin(), host.end());
+    };
+    switch (cudf::size_of(column.type())) {
+      case 4: return as.template operator()<std::int32_t>();
+      case 8: return as.template operator()<std::int64_t>();
+      default: return as.template operator()<__int128_t>();
+    }
+  };
+  // Evaluates TRY_CAST(column AS target) for every target in one kernel and requires DuckDB's
+  // value or NULL in every row.
+  auto const check = [&]<typename Float>(std::vector<Float> const& values,
+                                         std::vector<decimal_type> const& targets) {
+    auto const source_id = sizeof(Float) == 4 ? cudf::type_id::FLOAT32 : cudf::type_id::FLOAT64;
+    auto const source = logical_type::make(sizeof(Float) == 4 ? type_id::FLOAT : type_id::DOUBLE);
+    auto col          = make_bulk_column<Float>(cudf::data_type{source_id}, values, {}, stream, mr);
+    cudf::table_view const tv{{col->view()}};
+    duckdb::vector<std::unique_ptr<ast_node>> exprs;
+    for (auto const& target : targets) {
+      exprs.push_back(make_cast(make_ref_typed(0, source),
+                                logical_type::make_decimal(target.precision, target.scale),
+                                /*try_cast=*/true));
+    }
+    exp_executor exec(exprs, mr, stream, nvrtc);
+    auto const out = exec.evaluate(tv);
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+      auto const [precision, scale] = targets[index];
+      CAPTURE(precision, scale);
+      auto const column = out->view().column(static_cast<cudf::size_type>(index));
+      auto const valids = copy_valids_to_host(column);
+      auto const result = download(column);
+      std::size_t wrong = 0;
+      for (std::size_t row = 0; row < values.size(); ++row) {
+        auto const expected = duckdb_oracle::float_to_decimal(values[row], precision, scale);
+        if (valids[row] != expected.has_value() || (expected && result[row] != *expected)) {
+          if (++wrong <= 5) {
+            UNSCOPED_INFO("row " << row << " (" << values[row] << "): valid " << valids[row]
+                                 << ", DuckDB valid " << expected.has_value());
+          }
+        }
+      }
+      CHECK(wrong == 0);
+    }
+  };
+
+  SECTION("ties and fractions")
+  {
+    std::vector<double> const values{
+      0.5, 1.5, 2.5, 2.7, -1.5, -2.7, 3.5, -0.5, 0.49999999999999994};
+    check(values, {{9, 0}});
+    // DuckDB: SELECT CAST(x AS DECIMAL(9,0)) -> 1, 2, 3, 3, -2, -3, 4, -1, 0
+    auto col =
+      make_bulk_column<double>(cudf::data_type{cudf::type_id::FLOAT64}, values, {}, stream, mr);
+    cudf::table_view const tv{{col->view()}};
+    auto const expr = make_cast(make_ref_typed(0, logical_type::make(type_id::DOUBLE)),
+                                logical_type::make_decimal(9, 0),
+                                false);
+    exp_executor exec(*expr, mr, stream, nvrtc);
+    auto const out = exec.evaluate(tv);
+    CHECK(copy_column_to_host<std::int32_t>(out->view().column(0)) ==
+          std::vector<std::int32_t>{1, 2, 3, 3, -2, -3, 4, -1, 0});
+
+    // 99.995 as a FLOAT is 99.99500274658203, which rounds up at scale 2.
+    check(std::vector<float>{99.995F, -99.995F, 0.5F, 1.5F, 2.5F, 16777216.0F}, {{9, 2}, {18, 0}});
+  }
+
+  SECTION("random values, at scales on both sides of the last exact power of ten")
+  {
+    std::mt19937_64 rng{20261124};
+    std::vector<double> doubles{-1003.0090270812437, 0.0, -0.0};
+    std::vector<float> floats{0.0F, -0.0F};
+    for (int i = 0; i < 4096; ++i) {
+      // A few decimals around a magnitude up to 10^12, and a neighbor of a rounding tie.
+      double const value =
+        static_cast<double>(static_cast<std::int64_t>(rng()) >> (12 + i % 40)) / 1000.0;
+      doubles.push_back(value);
+      doubles.push_back(
+        std::nextafter(std::round(value) + 0.5, (i & 1) != 0 ? HUGE_VAL : -HUGE_VAL));
+      floats.push_back(static_cast<float>(value));
+    }
+    check(doubles, {{18, 2}, {38, 2}, {38, 22}, {38, 23}, {38, 24}, {38, 25}, {38, 30}});
+    check(floats, {{18, 2}, {38, 22}, {38, 25}, {38, 30}});
+  }
+
+  SECTION("the multiplier of every scale is the double DuckDB multiplies by")
+  {
+    // 1.0 at scale s converts to the integer value of the double 10^s, which only the double
+    // nearest to 10^s gives; a multiplier one ulp off shows in the last digits.
+    std::vector<decimal_type> targets;
+    for (int scale = 0; scale <= 37; ++scale) {
+      targets.push_back({38, scale});
+    }
+    check(std::vector<double>{1.0, -1.0, 3.0, 0.1}, targets);
+    check(std::vector<double>{0.5, -0.5, 0.25, 0.1}, {{38, 38}});
+    // The same fingerprint against the literal itself.
+    auto col = make_bulk_column<double>(
+      cudf::data_type{cudf::type_id::FLOAT64}, std::vector<double>{1.0}, {}, stream, mr);
+    cudf::table_view const tv{{col->view()}};
+    for (int const scale : {23, 25, 26, 27, 30, 31, 32, 36, 37}) {
+      CAPTURE(scale);
+      auto const expr = make_cast(make_ref_typed(0, logical_type::make(type_id::DOUBLE)),
+                                  logical_type::make_decimal(38, scale),
+                                  false);
+      exp_executor exec(*expr, mr, stream, nvrtc);
+      auto const out = exec.evaluate(tv);
+      CHECK(copy_column_to_host<__int128_t>(out->view().column(0))[0] ==
+            static_cast<__int128_t>(nearest_float<double>("1e" + std::to_string(scale))));
+    }
+  }
+
+  SECTION("the limit of every precision is the double DuckDB compares with")
+  {
+    // For each precision p, 10^p fails and the largest double below it converts. Where a double
+    // of that size still has a fraction, 10^p - 0.5 rounds up to 10^p and fails too, and the
+    // double below it converts.
+    std::vector<double> values{std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity(),
+                               999999999.5,
+                               999999999.4999999,
+                               -999999999.5,
+                               9.99999999999999789e37};
+    std::vector<decimal_type> targets;
+    for (int precision = 5; precision <= 38; ++precision) {
+      targets.push_back({precision, 0});
+      double const limit = nearest_float<double>("1e" + std::to_string(precision));
+      for (double const v : {limit, std::nextafter(limit, 0.0), std::nextafter(limit, HUGE_VAL)}) {
+        values.push_back(v);
+        values.push_back(-v);
+      }
+      if (precision <= 15) {
+        values.push_back(limit - 0.5);
+        values.push_back(std::nextafter(limit - 0.5, 0.0));
+        values.push_back(0.5 - limit);
+      }
+    }
+    check(values, targets);
+
+    // TRY_CAST(999999999.5 AS DECIMAL(9,0)) is NULL in DuckDB: the rounded value has ten digits.
+    CHECK_FALSE(duckdb_oracle::float_to_decimal(999999999.5, 9, 0).has_value());
+    auto col = make_bulk_column<double>(cudf::data_type{cudf::type_id::FLOAT64},
+                                        std::vector<double>{1.0, 999999999.5},
+                                        {},
+                                        stream,
+                                        mr);
+    cudf::table_view const tv{{col->view()}};
+    auto const strict = make_cast(make_ref_typed(0, logical_type::make(type_id::DOUBLE)),
+                                  logical_type::make_decimal(9, 0),
+                                  false);
+    exp_executor exec(*strict, mr, stream, nvrtc);
+    REQUIRE_THROWS_AS(exec.evaluate(tv), sirius::invalid_input_exception);
+  }
+}
+
+TEST_CASE("nvrtc_jit - HUGEINT casts are integer casts like DuckDB's",
+          "[expression_evaluator][nvrtc_jit][hugeint][cast][sql_errors]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const nvrtc     = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
+  auto const hugeint_t = logical_type::make(type_id::HUGEINT);
+  cudf::data_type const hugeint_column{cudf::type_id::DECIMAL128, 0};
+  __int128_t const two_pow_126 = __int128_t{1} << 126;
+  __int128_t const hugeint_max = (two_pow_126 - 1) * 2 + 1;
+  // Evaluates @p expr on the GPU as one kernel.
+  auto const evaluate = [&](ast_node const& expr, cudf::table_view const& tv) {
+    std::array<sirius::ast::node const*, 1> const in = {&expr};
+    auto const plan                                  = sirius::nvrtc::plan_project_sink(in, tv);
+    REQUIRE(plan.has_value());
+    REQUIRE(plan->is_direct());
+    exp_executor exec(expr, mr, stream, nvrtc);
+    return exec.evaluate(tv);
+  };
+
+  SECTION("FLOAT and DOUBLE round to nearest even and fit strictly inside +/- 2^127")
+  {
+    double const two_pow_127 = std::ldexp(1.0, 127);
+    std::vector<double> const doubles{0.5,
+                                      1.5,
+                                      2.5,
+                                      2.7,
+                                      3.5,
+                                      -1.5,
+                                      -2.7,
+                                      1e38,
+                                      1.0000000000000002e38,
+                                      1.5e38,
+                                      -1.5e38,
+                                      1.7e38,
+                                      -1.7e38,
+                                      std::nextafter(two_pow_127, 0.0),
+                                      -std::nextafter(two_pow_127, 0.0),
+                                      two_pow_127,
+                                      -two_pow_127,
+                                      1.8e38,
+                                      -1.8e38,
+                                      std::numeric_limits<double>::quiet_NaN(),
+                                      std::numeric_limits<double>::infinity(),
+                                      -std::numeric_limits<double>::infinity()};
+    auto const check = [&]<typename Float>(std::vector<Float> const& values) {
+      auto const source_id = sizeof(Float) == 4 ? cudf::type_id::FLOAT32 : cudf::type_id::FLOAT64;
+      auto const source = logical_type::make(sizeof(Float) == 4 ? type_id::FLOAT : type_id::DOUBLE);
+      auto col = make_bulk_column<Float>(cudf::data_type{source_id}, values, {}, stream, mr);
+      cudf::table_view const tv{{col->view()}};
+      auto const out =
+        evaluate(*make_cast(make_ref_typed(0, source), hugeint_t, /*try_cast=*/true), tv);
+      REQUIRE(out->view().column(0).type() == hugeint_column);
+      auto const valids = copy_valids_to_host(out->view().column(0));
+      auto const result = copy_column_to_host<__int128_t>(out->view().column(0));
+      for (std::size_t row = 0; row < values.size(); ++row) {
+        CAPTURE(row, values[row]);
+        auto const expected = duckdb_oracle::float_to_hugeint(values[row]);
+        CHECK(valids[row] == expected.has_value());
+        if (valids[row] && expected) { CHECK(result[row] == *expected); }
+      }
+      return std::pair{valids, result};
+    };
+    auto const [valids, result] = check(doubles);
+    // DuckDB: 0, 2, 2, 3, 4, -2, -3, then values of 39 digits, then NULL from +/- 2^127 on.
+    CHECK(std::vector<__int128_t>(result.begin(), result.begin() + 7) ==
+          std::vector<__int128_t>{0, 2, 2, 3, 4, -2, -3});
+    CHECK(std::vector<bool>(valids.begin() + 7, valids.end()) == std::vector<bool>{true,
+                                                                                   true,
+                                                                                   true,
+                                                                                   true,
+                                                                                   true,
+                                                                                   true,
+                                                                                   true,
+                                                                                   true,
+                                                                                   false,
+                                                                                   false,
+                                                                                   false,
+                                                                                   false,
+                                                                                   false,
+                                                                                   false,
+                                                                                   false});
+    CHECK(result[9] == static_cast<__int128_t>(1.5e38));
+
+    std::vector<float> floats;
+    for (double const v : doubles) {
+      floats.push_back(static_cast<float>(v));
+    }
+    floats.push_back(std::nextafter(std::ldexp(1.0F, 127), 0.0F));
+    check(floats);
+
+    // A strict cast raises for a value outside the range and for nothing else.
+    auto const strict_cast = [&](std::vector<double> const& values) {
+      auto col =
+        make_bulk_column<double>(cudf::data_type{cudf::type_id::FLOAT64}, values, {}, stream, mr);
+      cudf::table_view const tv{{col->view()}};
+      return evaluate(
+        *make_cast(make_ref_typed(0, logical_type::make(type_id::DOUBLE)), hugeint_t, false), tv);
+    };
+    CHECK(
+      copy_column_to_host<__int128_t>(strict_cast({1.7e38, -1.7e38})->view().column(0)) ==
+      std::vector<__int128_t>{static_cast<__int128_t>(1.7e38), static_cast<__int128_t>(-1.7e38)});
+    REQUIRE_THROWS_AS(strict_cast({1.0, 1.8e38}), sirius::invalid_input_exception);
+  }
+
+  SECTION("every other cast to and from HUGEINT")
+  {
+    auto const decimal_column = [](int precision, int scale) {
+      auto const id = precision <= 9    ? cudf::type_id::DECIMAL32
+                      : precision <= 18 ? cudf::type_id::DECIMAL64
+                                        : cudf::type_id::DECIMAL128;
+      return cudf::data_type{id, -scale};
+    };
+    // TRY_CAST of a HUGEINT column to @p target.
+    auto const from_hugeint = [&](std::vector<__int128_t> const& values,
+                                  logical_type const& target) {
+      auto col = make_bulk_column<__int128_t>(hugeint_column, values, {}, stream, mr);
+      cudf::table_view const tv{{col->view()}};
+      return evaluate(*make_cast(make_ref_typed(0, hugeint_t), target, /*try_cast=*/true), tv);
+    };
+    // TRY_CAST of @p values, a column of @p source, to HUGEINT.
+    auto const to_hugeint = [&]<typename T>(std::vector<T> const& values,
+                                            logical_type const& source,
+                                            cudf::data_type column) {
+      auto col = make_bulk_column<T>(column, values, {}, stream, mr);
+      cudf::table_view const tv{{col->view()}};
+      auto const out =
+        evaluate(*make_cast(make_ref_typed(0, source), hugeint_t, /*try_cast=*/true), tv);
+      REQUIRE(out->view().column(0).type() == hugeint_column);
+      CHECK(out->view().column(0).null_count() == 0);
+      return copy_column_to_host<__int128_t>(out->view().column(0));
+    };
+
+    // A DECIMAL rounds half away from zero; a DECIMAL(38,0) keeps all of its 38 digits.
+    CHECK(to_hugeint(std::vector<std::int64_t>{150, -150, 149, -149, 0},
+                     logical_type::make_decimal(18, 2),
+                     decimal_column(18, 2)) == std::vector<__int128_t>{2, -2, 1, -1, 0});
+    CHECK(to_hugeint(std::vector<__int128_t>{int128_pow10(38) - 1, 1 - int128_pow10(38)},
+                     logical_type::make_decimal(38, 0),
+                     decimal_column(38, 0)) ==
+          std::vector<__int128_t>{int128_pow10(38) - 1, 1 - int128_pow10(38)});
+    // An integer and a BOOLEAN widen.
+    CHECK(to_hugeint(std::vector<std::int64_t>{std::numeric_limits<std::int64_t>::min(), -1, 7},
+                     logical_type::make(type_id::BIGINT),
+                     cudf::data_type{cudf::type_id::INT64}) ==
+          std::vector<__int128_t>{std::numeric_limits<std::int64_t>::min(), -1, 7});
+    CHECK(to_hugeint(std::vector<std::uint64_t>{std::numeric_limits<std::uint64_t>::max()},
+                     logical_type::make(type_id::UBIGINT),
+                     cudf::data_type{cudf::type_id::UINT64}) ==
+          std::vector<__int128_t>{std::numeric_limits<std::uint64_t>::max()});
+    CHECK(to_hugeint(std::vector<std::uint8_t>{1, 0},
+                     logical_type::make(type_id::BOOLEAN),
+                     cudf::data_type{cudf::type_id::BOOL8}) == std::vector<__int128_t>{1, 0});
+
+    // HUGEINT -> BIGINT fails outside 64 bits.
+    __int128_t const two_pow_63 = __int128_t{1} << 63;
+    {
+      auto const out =
+        from_hugeint({two_pow_63 - 1, two_pow_63, -two_pow_63, -two_pow_63 - 1, hugeint_max},
+                     logical_type::make(type_id::BIGINT));
+      CHECK(copy_valids_to_host(out->view().column(0)) ==
+            std::vector<bool>{true, false, true, false, false});
+      auto const values = copy_column_to_host<std::int64_t>(out->view().column(0));
+      CHECK(values[0] == std::numeric_limits<std::int64_t>::max());
+      CHECK(values[2] == std::numeric_limits<std::int64_t>::min());
+    }
+    // HUGEINT -> DECIMAL fails from 10^(precision - scale) on.
+    {
+      auto const out = from_hugeint(
+        {int128_pow10(38) - 1, int128_pow10(38), -int128_pow10(38), 1 - int128_pow10(38)},
+        logical_type::make_decimal(38, 0));
+      CHECK(copy_valids_to_host(out->view().column(0)) ==
+            std::vector<bool>{true, false, false, true});
+      auto const values = copy_column_to_host<__int128_t>(out->view().column(0));
+      CHECK(values[0] == int128_pow10(38) - 1);
+      CHECK(values[3] == 1 - int128_pow10(38));
+    }
+    {
+      auto const out = from_hugeint({int128_pow10(16) - 1, int128_pow10(16), -7},
+                                    logical_type::make_decimal(18, 2));
+      CHECK(copy_valids_to_host(out->view().column(0)) == std::vector<bool>{true, false, true});
+      auto const values = copy_column_to_host<std::int64_t>(out->view().column(0));
+      CHECK(values[0] == 999'999'999'999'999'900);
+      CHECK(values[2] == -700);
+    }
+    // HUGEINT -> DOUBLE, FLOAT and BOOLEAN cannot fail.
+    {
+      std::vector<__int128_t> const values{
+        0, 5, -two_pow_126, hugeint_max, (__int128_t{1} << 100) + 1};
+      auto const doubles = from_hugeint(values, logical_type::make(type_id::DOUBLE));
+      auto const floats  = from_hugeint(values, logical_type::make(type_id::FLOAT));
+      auto const bools   = from_hugeint(values, logical_type::make(type_id::BOOLEAN));
+      CHECK(copy_column_to_host<double>(doubles->view().column(0)) ==
+            std::vector<double>{
+              0.0, 5.0, -std::ldexp(1.0, 126), std::ldexp(1.0, 127), std::ldexp(1.0, 100)});
+      CHECK(copy_column_to_host<float>(floats->view().column(0)) ==
+            std::vector<float>{
+              0.0F, 5.0F, -std::ldexp(1.0F, 126), std::ldexp(1.0F, 127), std::ldexp(1.0F, 100)});
+      CHECK(copy_column_to_host<std::uint8_t>(bools->view().column(0)) ==
+            std::vector<std::uint8_t>{0, 1, 1, 1, 1});
+    }
+  }
+}
+
+TEST_CASE("nvrtc_jit - a timestamp cast to seconds or milliseconds fails where DuckDB's does",
+          "[expression_evaluator][nvrtc_jit][cast][timestamp_bounds][sql_errors]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const nvrtc  = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
+  auto const ts_max = std::numeric_limits<std::int64_t>::max();
+  auto const ts_min = std::numeric_limits<std::int64_t>::min();
+  // The last microseconds of DuckDB's timestamp range (294247-01-10 04:00:54.775806 is the last
+  // one), the first ones, both infinities, and ordinary ties on both sides of the epoch.
+  std::vector<std::int64_t> const ticks{ts_max - 1,
+                                        ts_max - 1 - 307,
+                                        ts_max - 1 - 306,
+                                        9223372036854500000,
+                                        9223372036854499999,
+                                        ts_min,
+                                        ts_min + 1,
+                                        ts_min + 2,
+                                        ts_min + 808,
+                                        ts_min + 809,
+                                        -9223372036854500000,
+                                        -9223372036854500001,
+                                        ts_max,
+                                        -ts_max,
+                                        1500,
+                                        -1500,
+                                        500,
+                                        -500,
+                                        499,
+                                        -499,
+                                        1'500'000,
+                                        -1'500'000,
+                                        499'999,
+                                        0};
+  struct conversion {
+    cudf::type_id source_column;
+    type_id source;
+    type_id target;
+    std::optional<std::int64_t> (*duckdb)(std::int64_t);
+    bool can_fail;
+  };
+  using duckdb::timestamp_ms_t;
+  using duckdb::timestamp_ns_t;
+  using duckdb::timestamp_sec_t;
+  using duckdb::timestamp_t;
+  std::vector<conversion> const conversions{
+    {cudf::type_id::TIMESTAMP_MICROSECONDS,
+     type_id::TIMESTAMP,
+     type_id::TIMESTAMP_SEC,
+     &duckdb_oracle::timestamp<timestamp_t, timestamp_sec_t>,
+     true},
+    {cudf::type_id::TIMESTAMP_MICROSECONDS,
+     type_id::TIMESTAMP,
+     type_id::TIMESTAMP_MS,
+     &duckdb_oracle::timestamp<timestamp_t, timestamp_ms_t>,
+     true},
+    {cudf::type_id::TIMESTAMP_MILLISECONDS,
+     type_id::TIMESTAMP_MS,
+     type_id::TIMESTAMP_SEC,
+     &duckdb_oracle::timestamp<timestamp_ms_t, timestamp_sec_t>,
+     true},
+    {cudf::type_id::TIMESTAMP_NANOSECONDS,
+     type_id::TIMESTAMP_NS,
+     type_id::TIMESTAMP_MS,
+     &duckdb_oracle::timestamp<timestamp_ns_t, timestamp_ms_t>,
+     false},
+    {cudf::type_id::TIMESTAMP_NANOSECONDS,
+     type_id::TIMESTAMP_NS,
+     type_id::TIMESTAMP,
+     &duckdb_oracle::timestamp<timestamp_ns_t, timestamp_t>,
+     false}};
+
+  for (std::size_t index = 0; index < conversions.size(); ++index) {
+    auto const& [source_column, source, target, duckdb_cast, can_fail] = conversions[index];
+    CAPTURE(index);
+    auto col =
+      make_bulk_column<std::int64_t>(cudf::data_type{source_column}, ticks, {}, stream, mr);
+    cudf::table_view const tv{{col->view()}};
+    auto const cast = [&](bool try_cast) {
+      return make_cast(
+        make_ref_typed(0, logical_type::make(source)), logical_type::make(target), try_cast);
+    };
+
+    // TRY_CAST is NULL exactly where DuckDB's cast fails.
+    auto const try_expr = cast(true);
+    exp_executor try_exec(*try_expr, mr, stream, nvrtc);
+    auto const out    = try_exec.evaluate(tv);
+    auto const valids = copy_valids_to_host(out->view().column(0));
+    auto const values = copy_column_to_host<std::int64_t>(out->view().column(0));
+    bool any_failure  = false;
+    for (std::size_t row = 0; row < ticks.size(); ++row) {
+      CAPTURE(row, ticks[row]);
+      auto const expected = duckdb_cast(ticks[row]);
+      any_failure         = any_failure || !expected.has_value();
+      CHECK(valids[row] == expected.has_value());
+      if (valids[row] && expected) { CHECK(values[row] == *expected); }
+    }
+    CHECK(any_failure == can_fail);
+
+    // CAST raises where a row fails.
+    auto const strict_expr = cast(false);
+    exp_executor strict_exec(*strict_expr, mr, stream, nvrtc);
+    if (any_failure) {
+      REQUIRE_THROWS_AS(strict_exec.evaluate(tv), sirius::invalid_input_exception);
+    } else {
+      auto const strict_out = strict_exec.evaluate(tv);
+      CHECK(copy_column_to_host<std::int64_t>(strict_out->view().column(0)) == values);
+    }
+  }
+}
+
 TEST_CASE("nvrtc_jit - dividing by a literal power of ten equals the hardware division bit for bit",
           "[expression_evaluator][nvrtc_jit][decimal][round]")
 {
@@ -10704,62 +11522,6 @@ TEST_CASE("nvrtc_jit - dividing by a literal power of ten equals the hardware di
     return bits;
   };
   std::mt19937_64 rng{20261117};
-
-  SECTION("CAST(DECIMAL AS DOUBLE) at every scale of every carrier")
-  {
-    // The payloads sit at both ends of the carrier, are spread over its magnitudes, and include
-    // the two representable neighbors of exact multiples of the divisor.
-    auto const payloads = [&]<typename Rep>(double divisor) {
-      std::vector<Rep> values{
-        0, 1, -1, 5, -5, std::numeric_limits<Rep>::max(), std::numeric_limits<Rep>::min()};
-      int const bits = static_cast<int>(sizeof(Rep)) * 8;
-      for (int i = 0; i < 4096; ++i) {
-        auto wide = (static_cast<unsigned __int128>(rng()) << 64) | rng();
-        values.push_back(
-          static_cast<Rep>(static_cast<__int128_t>(wide) >> (128 - bits + (i % bits))));
-        double const multiple =
-          std::ldexp(static_cast<double>(rng() >> 11), (i % 60) - 52) * divisor;
-        double const neighbor = std::nextafter(multiple, (i & 1) != 0 ? HUGE_VAL : -HUGE_VAL);
-        if (std::fabs(neighbor) < std::ldexp(1.0, bits - 1)) {
-          values.push_back(static_cast<Rep>(neighbor));
-        }
-      }
-      return values;
-    };
-    auto const check = [&]<typename Rep>(cudf::type_id carrier, int precision) {
-      for (int scale = 0; scale <= precision; ++scale) {
-        CAPTURE(precision, scale);
-        // 10^scale as `translation_context` computes the divisor it prints.
-        double divisor = 1.0;
-        for (int i = 0; i < scale; ++i) {
-          divisor *= 10.0;
-        }
-        auto const values = payloads.template operator()<Rep>(divisor);
-        auto col = make_bulk_column<Rep>(cudf::data_type{carrier, -scale}, values, {}, stream, mr);
-        cudf::table_view const tv{{col->view()}};
-        auto const expr =
-          make_cast(make_ref_typed(0, logical_type::make_decimal(precision, scale)), dbl_t, false);
-        std::array<sirius::ast::node const*, 1> const in = {expr.get()};
-        auto const plan                                  = sirius::nvrtc::plan_project_sink(in, tv);
-        REQUIRE(plan.has_value());
-        REQUIRE(plan->is_direct());
-        exp_executor exec(*expr, mr, stream, nvrtc);
-        auto const out = exec.evaluate(tv);
-        // The kernel's formula, not DuckDB's result: DuckDB returns the DOUBLE nearest to the exact
-        // decimal, which this quotient of two rounded values is only up to a magnitude of 2^53 of
-        // the integer and a scale of 22.
-        std::vector<double> expected;
-        expected.reserve(values.size());
-        for (Rep const v : values) {
-          expected.push_back(static_cast<double>(v) / divisor);
-        }
-        CHECK(bits_of(copy_column_to_host<double>(out->view().column(0))) == bits_of(expected));
-      }
-    };
-    check.template operator()<std::int32_t>(cudf::type_id::DECIMAL32, 9);
-    check.template operator()<std::int64_t>(cudf::type_id::DECIMAL64, 18);
-    check.template operator()<__int128_t>(cudf::type_id::DECIMAL128, 38);
-  }
 
   SECTION("round(x, n) for every kind of precision")
   {

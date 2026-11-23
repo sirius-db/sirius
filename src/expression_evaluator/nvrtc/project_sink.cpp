@@ -114,7 +114,7 @@ constexpr char const* project_entry = "sirius_nvrtc_project_kernel";
                                               bool any_can_overflow)
 {
   std::string src;
-  emit_kernel_head(src, project_entry, abi);
+  emit_kernel_head(src, project_entry, abi, ctx.optional_fragments());
   src += std::format(
     "  int32_t const tile_row0 = static_cast<int32_t>(blockIdx.x) * {};\n"
     "  int32_t const lane = static_cast<int32_t>(threadIdx.x) & 31;\n"

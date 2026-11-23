@@ -272,39 +272,78 @@ __device__ __forceinline__ reg_val<DstRep> eval_cast_dec_scale_down(reg_val<SrcR
     out.value, in.valid, in.overflow, q <= -limit || q >= limit || out.overflow);
 }
 
+//===----------DECIMAL TO FLOAT OR DOUBLE----------===//
 /**
- * @brief The DECIMAL's integer converted to the destination type and then divided by 10^scale, so
- *        the result is rounded twice.
+ * @brief 10^Exponent as a double that holds it exactly.
  *
- * @note DuckDB returns the DOUBLE or FLOAT nearest to the exact decimal value. The two agree where
- *       the integer and 10^scale are exact in the destination type: up to a magnitude of 2^53 and a
- *       scale of 22 for DOUBLE, 2^24 and 10 for FLOAT. Beyond that the last bit can differ.
+ * No other power of ten is built by multiplication: from 10^23 on the product is rounded, and
+ * repeated rounding ends below the double nearest to the power.
  */
-template <typename DstFloat, typename SrcRep>
-__device__ __forceinline__ reg_val<DstFloat> eval_cast_dec_to_float(reg_val<SrcRep> in,
-                                                                    double scale_pow10)
+template <int Exponent>
+constexpr double exact_pow10()
 {
+  static_assert(Exponent >= 0 && Exponent <= sirius::nvrtc::abi::max_exact_pow10(53),
+                "a double holds 10^n exactly only up to n = 22");
+  double value = 1.0;
+  for (int i = 0; i < Exponent; ++i) {
+    value *= 10.0;
+  }
+  return value;
+}
+
+/**
+ * @brief @p n / 10^Scale for operands the destination type holds exactly.
+ *
+ * The one division of exact operands is correctly rounded.
+ */
+template <typename DstFloat, int Scale, typename Int>
+__device__ __forceinline__ DstFloat exact_operands_quotient(Int n)
+{
+  constexpr double divisor = exact_pow10<Scale>();
   if constexpr (sizeof(DstFloat) == 4) {
-    return reg_val<float>{
-      static_cast<float>(in.val) / static_cast<float>(scale_pow10), in.valid, in.overflow};
+    return static_cast<float>(n) / static_cast<float>(divisor);
   } else {
-    return reg_val<double>{
-      div_by_pow10(static_cast<double>(in.val), scale_pow10), in.valid, in.overflow};
+    return div_by_pow10(static_cast<double>(n), divisor);
   }
 }
 
-template <typename DstRep, typename SrcFloat>
-__device__ __forceinline__ reg_val<DstRep> eval_cast_float_to_dec(reg_val<SrcFloat> in,
-                                                                  double scale_pow10,
-                                                                  double limit_pow10,
-                                                                  __int128_t limit_128)
+/**
+ * @brief The FLOAT or DOUBLE nearest to @p n / 10^Scale where one division does not give it.
+ *
+ * Defined in the optional fragment `optional/decimal_to_float.cuh`.
+ */
+template <typename DstFloat, int Scale, typename SrcRep>
+__device__ __forceinline__ DstFloat nearest_decimal_quotient(SrcRep n);
+
+/**
+ * @brief The FLOAT or DOUBLE nearest to @p in / 10^Scale, ties to the even significand.
+ *
+ * This is the result of DuckDB's `TryCastDecimalToFloatingPoint`. A DECIMAL whose integer and
+ * 10^Scale are always exact in the destination type takes one division, and any other takes
+ * `nearest_decimal_quotient` (`abi::decimal_to_float_needs_nearest_quotient` decides).
+ *
+ * @note A scale of 0 converts the integer directly. For a 128-bit integer DuckDB rounds twice there
+ * (`CastBigintToFloating`), so its last bit can differ.
+ * @note The precision is trusted: a value with more digits than it (nothing holds a column to its
+ * declared precision) can take the single division with an integer the destination type rounds, and
+ * then its last bit can differ from DuckDB's.
+ *
+ * @tparam Precision The most decimal digits a value has: the precision of the source's SQL type, or
+ * what its carrier holds where the type is not known.
+ * @tparam Scale The source's SQL scale.
+ */
+template <typename DstFloat, int Precision, int Scale, typename SrcRep>
+__device__ __forceinline__ reg_val<DstFloat> eval_cast_dec_to_float(reg_val<SrcRep> in)
 {
-  double const scaled = static_cast<double>(in.val) * scale_pow10;
-  bool const outside  = !(scaled > -limit_pow10 && scaled < limit_pow10);
-  __int128_t const iv = static_cast<__int128_t>(outside ? 0.0 : scaled);
-  auto const out      = checked_narrow<DstRep>(iv);
-  return operation_result<DstRep>(out.value,
-                                  in.valid,
-                                  in.overflow,
-                                  outside || iv <= -limit_128 || iv >= limit_128 || out.overflow);
+  static_assert(Scale >= 0, "a SQL scale is not negative");
+  if constexpr (sirius::nvrtc::abi::decimal_to_float_needs_nearest_quotient(
+                  sirius::nvrtc::abi::significand_bits(sizeof(DstFloat)), Precision, Scale)) {
+    return reg_val<DstFloat>{
+      nearest_decimal_quotient<DstFloat, Scale>(in.val), in.valid, in.overflow};
+  } else if constexpr (Scale == 0) {
+    return reg_val<DstFloat>{static_cast<DstFloat>(in.val), in.valid, in.overflow};
+  } else {
+    return reg_val<DstFloat>{
+      exact_operands_quotient<DstFloat, Scale>(in.val), in.valid, in.overflow};
+  }
 }

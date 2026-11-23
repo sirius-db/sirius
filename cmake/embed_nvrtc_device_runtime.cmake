@@ -4,7 +4,9 @@
 # header tree on disk. Invoked via `cmake -P` from an add_custom_command.
 #
 # Inputs, passed with -D: FRAGMENTS is the ordered ;-list of fragment paths (the
-# order is the dependency order) and OUT is the path of the .cpp to generate.
+# order is the dependency order), OPTIONAL_FRAGMENTS the ;-list of the optional
+# fragments, each returned by itself under the `optional_fragment` enumerator
+# named like its file, and OUT is the path of the .cpp to generate.
 #
 # Each fragment's leading license comment and `#pragma once` lines are dropped:
 # the fragments are pasted into one translation unit, and NVRTC warns about
@@ -15,8 +17,8 @@ if(NOT FRAGMENTS OR NOT OUT)
     FATAL_ERROR "embed_nvrtc_device_runtime.cmake needs -DFRAGMENTS and -DOUT")
 endif()
 
-set(runtime "")
-foreach(fragment IN LISTS FRAGMENTS)
+# Sets ${out} to the text of ${fragment} as it is pasted into a kernel source.
+function(read_fragment fragment out)
   file(READ "${fragment}" contents)
   string(REPLACE "\r\n" "\n" contents "${contents}")
   # Drop the license block that opens every fragment.
@@ -28,11 +30,28 @@ foreach(fragment IN LISTS FRAGMENTS)
   string(REGEX REPLACE "(^|\n)#pragma once[^\n]*" "\\1" contents "${contents}")
   string(STRIP "${contents}" contents)
   get_filename_component(name "${fragment}" NAME)
-  string(APPEND runtime "// ---- ${name} ----\n${contents}\n\n")
+  set(${out}
+      "// ---- ${name} ----\n${contents}\n\n"
+      PARENT_SCOPE)
+endfunction()
+
+set(runtime "")
+foreach(fragment IN LISTS FRAGMENTS)
+  read_fragment("${fragment}" text)
+  string(APPEND runtime "${text}")
 endforeach()
 
 # Raw-string delimiter chosen so it cannot appear in the embedded CUDA source.
 set(D "SIRIUS_NVRTC_RT")
+
+set(optional_cases "")
+foreach(fragment IN LISTS OPTIONAL_FRAGMENTS)
+  read_fragment("${fragment}" text)
+  get_filename_component(enumerator "${fragment}" NAME_WE)
+  string(APPEND optional_cases "    case optional_fragment::${enumerator}: {\n"
+         "      static constexpr char const text[] = R\"${D}(${text})${D}\";\n"
+         "      return std::string_view{text, sizeof(text) - 1};\n" "    }\n")
+endforeach()
 
 file(
   WRITE "${OUT}"
@@ -44,5 +63,12 @@ file(
   "{\n"
   "  static constexpr char const text[] = R\"${D}(${runtime})${D}\";\n"
   "  return std::string_view{text, sizeof(text) - 1};\n"
+  "}\n\n"
+  "std::string_view nvrtc_optional_fragment_source(optional_fragment fragment) noexcept\n"
+  "{\n"
+  "  switch (fragment) {\n"
+  "${optional_cases}"
+  "  }\n"
+  "  return {};\n"
   "}\n\n"
   "}  // namespace sirius::nvrtc\n")

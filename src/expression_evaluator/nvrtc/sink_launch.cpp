@@ -210,8 +210,14 @@ kernel_retire_list& retire_list()
 
 }  // namespace
 
-void emit_kernel_head(std::string& out, std::string_view entry, kernel_abi const& abi)
+void emit_kernel_head(std::string& out,
+                      std::string_view entry,
+                      kernel_abi const& abi,
+                      std::span<optional_fragment const> fragments)
 {
+  for (auto const fragment : fragments) {
+    out += nvrtc_optional_fragment_source(fragment);
+  }
   out += std::format("extern \"C\" __global__ void {}", entry);
   abi.emit_parameter_list(out);
   out += "{\n";

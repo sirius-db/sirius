@@ -263,7 +263,7 @@ void emit_item_loop_open(std::string& out, tile_fill fill)
                                              kernel_abi const& abi)
 {
   std::string src;
-  emit_kernel_head(src, filter_entry, abi);
+  emit_kernel_head(src, filter_entry, abi, ctx.optional_fragments());
   src += std::format(
     "  int32_t const tile = static_cast<int32_t>(blockIdx.x);\n"
     "  bool const single_tile = (gridDim.x == 1u);\n"

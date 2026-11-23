@@ -21,6 +21,7 @@
 #include <cuda.h>
 #include <cuda/stream>
 
+#include <expression_evaluator/nvrtc/device_runtime.hpp>
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
 #include <expression_evaluator/nvrtc/overflow_site.hpp>
 
@@ -59,9 +60,16 @@ struct tile_config {
 
 /**
  * @brief Appends the kernel head `extern "C" __global__ void <entry>(<parameters>)` and the opening
- *        brace with the ABI's per-thread prelude to @p out.
+ *        brace with the ABI's per-thread prelude to @p out, after the source of the
+ *        @p fragments the kernel's statements call into.
+ *
+ * The fragments are part of the kernel body, so two kernels that differ only in them are
+ * different kernels to every cache.
  */
-void emit_kernel_head(std::string& out, std::string_view entry, kernel_abi const& abi);
+void emit_kernel_head(std::string& out,
+                      std::string_view entry,
+                      kernel_abi const& abi,
+                      std::span<optional_fragment const> fragments);
 
 /**
  * @brief Appends the end-of-kernel reduction of a per-thread flag: one warp ballot of @p flag_var,

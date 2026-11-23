@@ -41,4 +41,11 @@
 #include "decimal.cuh"
 #include "string.cuh"
 #include "temporal.cuh"
+
+// The optional fragments. A generated kernel is compiled behind one of these only when
+// `translation_context` asks for it (`optional_fragment` in `device_runtime.hpp`), so what few
+// kernels use costs the others no compile time. Each may use every fragment above and no other
+// optional fragment.
+#include "optional/decimal_to_float.cuh"
+#include "optional/float_rounding.cuh"
 // clang-format on

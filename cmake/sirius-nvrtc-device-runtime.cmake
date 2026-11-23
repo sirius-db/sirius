@@ -4,7 +4,8 @@
 # root CMakeLists.txt because a target can only consume a custom command's
 # output from the directory scope that defines it. The fragment order is the
 # dependency order, read from the #include lines of device_runtime.cuh so the
-# umbrella header (what nvcc checks) and the embedded string cannot diverge.
+# umbrella header (what nvcc checks) and the embedded string cannot diverge. Its
+# `optional/` includes are the optional fragments, embedded one string each.
 set(_nvrtc_device_runtime_dir
     "${PROJECT_SOURCE_DIR}/src/expression_evaluator/nvrtc/device_runtime")
 set(_nvrtc_device_runtime_umbrella
@@ -16,6 +17,16 @@ foreach(_line IN LISTS _nvrtc_device_runtime_includes)
   string(REGEX REPLACE "^#include \"([A-Za-z0-9_]+\\.cuh)\".*" "\\1" _fragment
                        "${_line}")
   list(APPEND _nvrtc_device_runtime_fragments
+       "${_nvrtc_device_runtime_dir}/${_fragment}")
+endforeach()
+file(STRINGS "${_nvrtc_device_runtime_umbrella}"
+     _nvrtc_device_runtime_optional_includes
+     REGEX "^#include \"optional/[A-Za-z0-9_]+\\.cuh\"")
+set(_nvrtc_device_runtime_optional_fragments)
+foreach(_line IN LISTS _nvrtc_device_runtime_optional_includes)
+  string(REGEX REPLACE "^#include \"(optional/[A-Za-z0-9_]+\\.cuh)\".*" "\\1"
+                       _fragment "${_line}")
+  list(APPEND _nvrtc_device_runtime_optional_fragments
        "${_nvrtc_device_runtime_dir}/${_fragment}")
 endforeach()
 if(NOT _nvrtc_device_runtime_fragments)
@@ -34,9 +45,12 @@ add_custom_command(
   OUTPUT "${_nvrtc_device_runtime_out}"
   COMMAND
     ${CMAKE_COMMAND} "-DFRAGMENTS=${_nvrtc_device_runtime_fragments}"
+    "-DOPTIONAL_FRAGMENTS=${_nvrtc_device_runtime_optional_fragments}"
     "-DOUT=${_nvrtc_device_runtime_out}" -P
     "${PROJECT_SOURCE_DIR}/cmake/embed_nvrtc_device_runtime.cmake"
-  DEPENDS ${_nvrtc_device_runtime_fragments} "${_nvrtc_device_runtime_umbrella}"
+  DEPENDS ${_nvrtc_device_runtime_fragments}
+          ${_nvrtc_device_runtime_optional_fragments}
+          "${_nvrtc_device_runtime_umbrella}"
           "${PROJECT_SOURCE_DIR}/cmake/embed_nvrtc_device_runtime.cmake"
   COMMENT "Embedding the NVRTC device runtime into ${_nvrtc_device_runtime_out}"
   VERBATIM)

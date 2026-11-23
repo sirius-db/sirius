@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 
 namespace sirius::nvrtc {
@@ -25,5 +26,24 @@ namespace sirius::nvrtc {
  *        behind (`device_runtime/device_runtime.cuh` and its fragments, embedded at build time).
  */
 [[nodiscard]] std::string_view nvrtc_device_runtime_source() noexcept;
+
+/**
+ * @brief The device runtime fragments under `device_runtime/optional/`, which only the kernels that
+ * use them are compiled behind.
+ *
+ * Every line of the device runtime costs every kernel compile time, used or not. Code that few
+ * kernels need therefore lives in an optional fragment: `translation_context` records the fragments
+ * the statements it emits call into, and the `ProjectSink` and `FilterSink` paste those between the
+ * device runtime and the kernel. Each enumerator is named like its file.
+ */
+enum class optional_fragment : std::uint8_t {
+  /** @brief The FLOAT or DOUBLE nearest to a DECIMAL that one division cannot convert. */
+  decimal_to_float,
+  /** @brief FLOAT and DOUBLE casts to DECIMAL and to HUGEINT. */
+  float_rounding,
+};
+
+/** @brief Returns the CUDA source of @p fragment, embedded at build time. */
+[[nodiscard]] std::string_view nvrtc_optional_fragment_source(optional_fragment fragment) noexcept;
 
 }  // namespace sirius::nvrtc
