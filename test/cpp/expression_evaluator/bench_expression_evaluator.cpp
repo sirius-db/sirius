@@ -1295,6 +1295,28 @@ void add_basic_cases(case_list& cases)
   project("P19_nullable_add_abs", [] {
     return list(bin(fid::add, ref_int32_nullable(), fn1(fid::abs, ref_int32(), t_int), t_int));
   });
+  // Numeric and timestamp casts. A DECIMAL of at most 15 digits converts to DOUBLE with one
+  // division (P20); a wider one first tests whether the row's integer is exact in a DOUBLE (P21 in
+  // 64 bits, P22 in 128); a scale past 22 divides bit by bit on every row (P23). NVRTC_JIT rounds
+  // P24 and P25 as DuckDB does, so their checksums differ from the cuDF strategies', which
+  // truncate. Only a timestamp cast to a precision coarser than microseconds is range-checked (P26,
+  // not P27).
+  project("P20_dec152_to_double", [] { return list(to_double(ref_price())); });
+  project("P21_dec184_to_double", [] { return list(to_double(volume())); });
+  project("P22_dec382_to_double", [] { return list(to_double(cast_to(ref_price(), t_dec382))); });
+  project("P23_dec3825_to_double",
+          [] { return list(to_double(cast_to(ref_price(), dec(38, 25)))); });
+  project("P24_double_to_dec182", [] { return list(cast_to(ref_double(), dec(18, 2))); });
+  project("P25_double_to_hugeint",
+          [] { return list(cast_to(ref_double(), logical_type::make(type_id::HUGEINT))); });
+  project("P26_ts_us_to_ms", [] {
+    return list(cast_to(cast_to(ref_date(), logical_type::make(type_id::TIMESTAMP)),
+                        logical_type::make(type_id::TIMESTAMP_MS)));
+  });
+  project("P27_ts_ns_to_us", [] {
+    return list(cast_to(cast_to(ref_date(), logical_type::make(type_id::TIMESTAMP_NS)),
+                        logical_type::make(type_id::TIMESTAMP)));
+  });
 
   auto q6_pred = [] {
     return conj_and(
