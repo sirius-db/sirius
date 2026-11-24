@@ -4147,7 +4147,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     "peer's receive frames (one frame over TCP lanes). Same on every worker; set before "
     "sirius_exchange_worker",
     LogicalType::UBIGINT,
-    Value::UBIGINT(16ull << 20),
+    Value::UBIGINT(8ull << 20),
     SetExchangeFrameBytes);
   add_sirius_option(
     config,
@@ -4156,7 +4156,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     "Distributed execution: send frames, shared by all peers; they bound the bytes in flight. "
     "Same on every worker; set before sirius_exchange_worker",
     LogicalType::UBIGINT,
-    Value::UBIGINT(32),
+    Value::UBIGINT(16),
     SetExchangeSendFrames);
   add_sirius_option(
     config,
@@ -4176,7 +4176,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     "it times the peers, and a TCP lane carries one. Same on every worker; set before "
     "sirius_exchange_worker",
     LogicalType::UBIGINT,
-    Value::UBIGINT(16),
+    Value::UBIGINT(8),
     SetExchangeRecvFramesPerPeer);
   add_sirius_option(config,
                     option_visibility::distributed,
