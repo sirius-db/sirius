@@ -200,3 +200,6 @@ sirius:
     avg_variable_column_bytes: 48
     enable_runtime_size_estimation: true
     use_hw_decompression: true
+    agg_table_enabled: true
+    agg_table_memory_fraction: 0.5
+    agg_table_budget_bytes: 64MiB

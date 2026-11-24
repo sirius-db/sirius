@@ -322,6 +322,24 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().use_hw_decompression)
       .describe("hardware decompression for compressed Parquet scans")
       .build();
+  config_option<bool> agg_table_enabled =
+    option<bool>("agg_table_enabled")
+      .fallback(defaults().agg_table_enabled)
+      .describe(
+        "fold a one-key grouped aggregation into a hash table per GPU that lives across batches")
+      .build();
+  config_option<double> agg_table_memory_fraction =
+    option<double>("agg_table_memory_fraction")
+      .validate(positive_fraction{})
+      .fallback(defaults().agg_table_memory_fraction)
+      .describe("share of one GPU's memory a table of agg_table_enabled may hold")
+      .build();
+  /// 0 = no cap below agg_table_memory_fraction.
+  config_option<ubytes> agg_table_budget_bytes =
+    option<ubytes>("agg_table_budget_bytes")
+      .fallback(ubytes(defaults().agg_table_budget_bytes))
+      .describe("cap on one table of agg_table_enabled; 0 = no cap")
+      .build();
 
   auto fields()
   {
@@ -385,7 +403,10 @@ struct operator_options : block_base<operator_options> {
       admission_bytes_per_gpu,
       avg_variable_column_bytes,
       enable_runtime_size_estimation,
-      use_hw_decompression);
+      use_hw_decompression,
+      agg_table_enabled,
+      agg_table_memory_fraction,
+      agg_table_budget_bytes);
   }
 };
 

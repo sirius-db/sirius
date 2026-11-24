@@ -264,6 +264,9 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.avg_variable_column_bytes, true);
   check(op.enable_runtime_size_estimation, true);
   check(op.use_hw_decompression, true);
+  check(op.agg_table_enabled, true);
+  check(op.agg_table_memory_fraction, true);
+  check(op.agg_table_budget_bytes, true);
 }
 
 TEST_CASE("operator validator boundaries", "[config][config_operator]")

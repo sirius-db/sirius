@@ -717,6 +717,9 @@ try {
   ops.avg_variable_column_bytes      = op.avg_variable_column_bytes.get().count();
   ops.enable_runtime_size_estimation = op.enable_runtime_size_estimation.get();
   ops.use_hw_decompression           = op.use_hw_decompression.get();
+  ops.agg_table_enabled              = op.agg_table_enabled.get();
+  ops.agg_table_memory_fraction      = op.agg_table_memory_fraction.get();
+  ops.agg_table_budget_bytes         = op.agg_table_budget_bytes.get().count();
   // Unset batch sizes are derived from GPU memory when the configuration is resolved.
   for (auto const& setting : batch_settings) {
     if (auto const* value = batch_option(op, setting).get_if()) {

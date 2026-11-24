@@ -270,7 +270,9 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.footer_local", o.parquet_footer_statistics_max_local_reads)(
     "op.dense_bytes", o.dense_count_join_max_bytes)("op.dense_fraction",
                                                     o.dense_count_join_memory_fraction)(
-    "op.admission", o.admission_bytes_per_gpu)("op.var_bytes", o.avg_variable_column_bytes);
+    "op.admission", o.admission_bytes_per_gpu)("op.var_bytes", o.avg_variable_column_bytes)(
+    "op.agg_table", o.agg_table_enabled)("op.agg_table_fraction", o.agg_table_memory_fraction)(
+    "op.agg_table_budget", o.agg_table_budget_bytes);
 
   auto const& tel = c.get_telemetry_config();
   d("tel.quent", tel.enable_quent)("tel.nvtx", tel.enable_nvtx)("tel.dir", tel.output_directory)(
@@ -642,6 +644,9 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.enable_runtime_size_estimation);
   CHECK(o.use_hw_decompression);
 }
+CHECK(o.agg_table_enabled);
+CHECK(o.agg_table_memory_fraction == 0.5);
+CHECK(o.agg_table_budget_bytes == 64 * MiB);
 
 TEST_CASE("explicit REST values gate what is derived from the NIC and kernel TLS",
           "[config][config_create]")
