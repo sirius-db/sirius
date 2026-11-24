@@ -238,7 +238,7 @@ the gateway set it up as its only worker), and `sirius_worker_exit()`
 |---|---|---|
 | `sirius_gateway_duckdb_binary` | | DuckDB that runs each spawned worker |
 | `sirius_gateway_sirius_extension` | | Sirius extension the workers load; empty runs CPU workers, for tests |
-| `sirius_gateway_worker_init` | | SQL each worker's session runs after the exchange settings, so it cannot change them |
+| `sirius_gateway_worker_init` | | SQL each worker's session runs after the exchange settings. It must not change them: a worker whose exchange settings differ from the ones it connected with fails every distributed query |
 | `sirius_gateway_exchange_host_staging` | `auto` | `sirius_exchange_host_staging` for every worker: `auto` (TCP lanes to workers on other hosts), `always`, `never` or `remote` |
 | `sirius_gateway_exchange_tcp_lanes` | 0 | `sirius_exchange_tcp_lanes` for every worker, at most 64; 0 shares 16 lanes among the workers of a host |
 | `sirius_gateway_exchange_mnnvl` | `auto` | `sirius_exchange_mnnvl` for every worker: `auto`, `require` or `off` put the rings in fabric memory, for NVLink between nodes |
