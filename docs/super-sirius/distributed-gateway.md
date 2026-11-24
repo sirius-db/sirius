@@ -176,6 +176,19 @@ runs alone.
 `sirius_worker_exit` replies, shuts the exchange down (freeing its port and shared-memory mirrors)
 and exits with code 0; a watchdog ends it with code 1 if that hangs.
 
+**CPUs.** `sirius_worker.sh` runs each worker on CPUs of its own (`node.cpus`, default `auto`):
+the worker's GPU's share of the cores next to that GPU, divided among the GPUs there. A worker
+started with fewer CPUs than the host has keeps those instead, and workers started together inside
+one such set share it. The worker's DuckDB gets that many threads and does not bind them to single
+CPUs (`pin_threads`). Workers that share CPUs while DuckDB binds its threads stall: with 143 bound
+threads per worker on the 144 CPUs of a GB200 node, a thread of one worker waited behind a busy
+thread of another on the same CPU, and 8 of 13 TPC-H runs at scale factor 3000 on 8 workers had a
+query take 1 to 13 minutes instead of seconds. With `auto`, 0 of 14 runs did. `all` leaves the
+host's CPUs shared and only stops the binding: 0 of 14 runs stalled, and the warm run took
+85.5 s against 68.6 s. Spawned workers, and those of `scripts/distributed_run_sql.sh`, get neither
+their own CPUs nor unbound threads: on a host with 64 CPUs or more, start several workers with the
+node script.
+
 Joins run in parallel. The first join that fails ends the others' retries, and its error is the
 one reported.
 
@@ -353,6 +366,7 @@ The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are uni
 | `scripts/sirius_client.sh` | A DuckDB shell attached to the gateway (`pixi run sirius-client`), through `~/.sirius/gateways/<cluster>/client.init.sql` (mode 600, with the token) |
 | `scripts/sirius_slurm.sbatch` | A gateway and one worker per task in a Slurm job |
 | `scripts/sirius_distributed_config.py` | Reads `sirius.distributed` from `sirius.yaml` for the scripts |
+| `scripts/sirius_worker_cpus.py` | Picks the CPUs a worker runs on, for `sirius_worker.sh` |
 | `scripts/sirius_worker.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
 | `scripts/sirius_worker.conf.example` | A config file for one worker; `sirius_node.sh` writes these |
 | `scripts/sirius_net.sh` | Picks this host's address and interface in `priority_networks` |
