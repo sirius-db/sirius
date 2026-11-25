@@ -701,7 +701,13 @@ Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE �
 
 `set_boundary_key_count(n)` restricts the boundaries to the first `n` sort keys; by default all keys are used. A prefix shorter than the sort key requires `split_equal_keys::no` and is rejected otherwise. With a prefix, the boundary table holds only those columns.
 
-With splitting disabled (prefix or not) the boundaries carry no fractions: rows equal on the boundary keys always land in the same range, and duplicate boundary rows are removed, so `get_num_partitions()` is the number of distinct boundaries plus one (the duplicates stay if removing them hits an error the task would retry on, or if there was no local sample). The first range can be empty, when the first boundary is the smallest boundary key value. With splitting enabled neither holds: equal keys may be split and repeated boundaries stay. `repeated_boundaries` is counted before any removal in both cases. A framed `WINDOW` disables splitting and cuts ranges on its partition keys.
+With splitting disabled (prefix or not) the boundaries carry no fractions: rows equal on the boundary keys always land in the same range, and duplicate boundary rows are removed, so `get_num_partitions()` is the number of distinct boundaries plus one (the duplicates stay if removing them hits an error the task would retry on). The first range can be empty, when the first boundary is the smallest boundary key value. With splitting enabled neither holds: equal keys may be split and repeated boundaries stay. `repeated_boundaries` is counted before any removal in both cases. A framed `WINDOW` disables splitting and cuts ranges on its partition keys.
+
+With a cross-worker hook (a distributed sort) the boundary work is two tasks, so that no GPU worker thread waits for another worker: `NOT_DONE → SHARING → SHARED → SCHEDULED → DONE`.
+- The first task (`SHARING`) merges the kept key rows and gives the hook this worker's sample (`share()`). It ends in `SHARED` without waiting for the other workers.
+- In `SHARED` no task exists. `all_ports_empty()` stays false, so the pipeline stays open, and `get_next_task_hint()` signals READY once the hook is `ready()`. The hook's wake-up schedules the pipeline when the last worker's sample arrives.
+- The second task (`SCHEDULED`) takes the boundaries the hook makes from every worker's sample (`make()`) and moves to `DONE`.
+- Neither task takes a batch: their input is an `input_free_operator_data`. The sorted batches stay in the port, where they can be spilled, and pass through once the state is `DONE`. A worker with no input runs both tasks too, since the other workers wait for its part.
 
 ### `sirius_physical_sort_partition` — `SORT_PARTITION`
 **File:** `src/op/sirius_physical_sort_partition.hpp`

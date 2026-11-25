@@ -966,9 +966,6 @@ class sirius_physical_operator {
   //! Check if all ports are empty
   [[nodiscard]] virtual bool all_ports_empty();
 
-  //! Whether the task creator may hand this operator a task with no input batches. A distributed
-  //! collective needs one on a worker whose input is empty, since the other workers wait for it.
-  [[nodiscard]] virtual bool runs_without_input() const { return false; }
   //! Check if the pipeline is finished
   bool check_pipeline_finished();
 

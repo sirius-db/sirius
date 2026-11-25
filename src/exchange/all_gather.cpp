@@ -28,19 +28,27 @@
 #include <condition_variable>
 #include <mutex>
 #include <set>
+#include <utility>
 
 namespace sirius::exchange {
-namespace {
 
 /// Collects one table and an end from every worker.
-struct collector : inbound {
+struct pending_all_gather::collector : inbound {
   std::mutex mutex;
   std::condition_variable changed;
   std::vector<std::shared_ptr<cucascade::data_batch>> tables;
   std::set<worker_t> ended;
   std::exception_ptr error;
+  /// Not under mutex: it may come back into the pending_all_gather.
+  std::function<void()> const on_complete;
 
-  explicit collector(worker_t world) : tables(world) {}
+  collector(worker_t world, std::function<void()> notify)
+    : tables(world), on_complete(std::move(notify))
+  {
+  }
+
+  /// Under mutex.
+  [[nodiscard]] bool complete() const { return error || ended.size() == tables.size(); }
 
   void on_batch(worker_t from,
                 std::uint64_t /*batch*/,
@@ -51,58 +59,83 @@ struct collector : inbound {
   }
   void on_end(worker_t from) override
   {
-    std::lock_guard lock{mutex};
-    ended.insert(from);
-    changed.notify_all();
+    bool done = false;
+    {
+      std::lock_guard lock{mutex};
+      ended.insert(from);
+      done = complete();
+      changed.notify_all();
+    }
+    if (done && on_complete) { on_complete(); }
   }
   void on_error(std::exception_ptr e) override
   {
-    std::lock_guard lock{mutex};
-    error = std::move(e);
-    changed.notify_all();
+    {
+      std::lock_guard lock{mutex};
+      error = std::move(e);
+      changed.notify_all();
+    }
+    if (on_complete) { on_complete(); }
   }
 };
 
-}  // namespace
-
-std::vector<std::shared_ptr<cucascade::data_batch>> all_gather(
-  exchange_service& service,
-  stream_id stream,
-  std::shared_ptr<cucascade::data_batch> mine,
-  cucascade::memory::memory_space& gpu,
-  ::cuda::stream_ref cuda_stream,
-  std::chrono::milliseconds timeout)
+pending_all_gather::pending_all_gather(exchange_service& service,
+                                       stream_id stream,
+                                       std::shared_ptr<cucascade::data_batch> mine,
+                                       std::function<void()> on_complete)
+  : _service(&service),
+    _stream(stream),
+    _collector(std::make_shared<collector>(service.world_size(), std::move(on_complete)))
 {
-  auto const world = service.world_size();
-  auto c           = std::make_shared<collector>(world);
-  service.attach(stream, c);
-  struct detach_on_exit {
-    exchange_service& s;
-    stream_id id;
-    ~detach_on_exit() { s.detach(id); }
-  } const detach{service, stream};
-
-  bool const contributes = mine && get_cudf_table_view(*mine).num_rows() > 0;
-  // Not waiting for room in the send queue: the exchange sinks' smaller batches take the room as
-  // it appears, and a join's filter can wait there until the scan it is for has sent everything.
-  for (worker_t r = 0; r < world; ++r) {
-    if (contributes) { service.send(stream, r, mine, /*wait_for_room=*/false); }
-    service.close(stream, r);
+  service.attach(stream, _collector);
+  try {
+    bool const contributes = mine && get_cudf_table_view(*mine).num_rows() > 0;
+    // Not waiting for room in the send queue: the exchange sinks' smaller batches take the room as
+    // it appears, and a join's filter can wait there until the scan it is for has sent everything.
+    for (worker_t r = 0; r < service.world_size(); ++r) {
+      if (contributes) { service.send(stream, r, mine, /*wait_for_room=*/false); }
+      service.close(stream, r);
+    }
+  } catch (...) {
+    service.detach(stream);
+    throw;
   }
+}
 
+pending_all_gather::~pending_all_gather() { _service->detach(_stream); }
+
+bool pending_all_gather::complete() const
+{
+  std::lock_guard lock{_collector->mutex};
+  return _collector->complete();
+}
+
+bool pending_all_gather::wait(std::chrono::milliseconds timeout) const
+{
+  std::unique_lock lock{_collector->mutex};
+  return _collector->changed.wait_for(lock, timeout, [&] { return _collector->complete(); });
+}
+
+std::size_t pending_all_gather::arrived() const
+{
+  std::lock_guard lock{_collector->mutex};
+  return _collector->ended.size();
+}
+
+std::vector<std::shared_ptr<cucascade::data_batch>> pending_all_gather::tables(
+  cucascade::memory::memory_space& gpu, ::cuda::stream_ref cuda_stream) const
+{
   std::vector<std::shared_ptr<cucascade::data_batch>> tables;
   {
-    std::unique_lock lock{c->mutex};
-    if (!c->changed.wait_for(lock, timeout, [&] { return c->error || c->ended.size() == world; })) {
-      throw sirius::internal_exception(
-        "exchange all-gather on stream {}: {} of {} workers in {} ms",
-        stream,
-        c->ended.size(),
-        world,
-        timeout.count());
+    std::lock_guard lock{_collector->mutex};
+    if (_collector->error) { std::rethrow_exception(_collector->error); }
+    if (!_collector->complete()) {
+      throw sirius::internal_exception("exchange all-gather on stream {}: {} of {} workers so far",
+                                       _stream,
+                                       _collector->ended.size(),
+                                       _collector->tables.size());
     }
-    if (c->error) { std::rethrow_exception(c->error); }
-    tables = std::move(c->tables);
+    tables = _collector->tables;
   }
 
   // A table that landed on host is copied back to the GPU.
@@ -116,6 +149,25 @@ std::vector<std::shared_ptr<cucascade::data_batch>> all_gather(
     table = std::move(copy);
   }
   return tables;
+}
+
+std::vector<std::shared_ptr<cucascade::data_batch>> all_gather(
+  exchange_service& service,
+  stream_id stream,
+  std::shared_ptr<cucascade::data_batch> mine,
+  cucascade::memory::memory_space& gpu,
+  ::cuda::stream_ref cuda_stream,
+  std::chrono::milliseconds timeout)
+{
+  pending_all_gather const pending(service, stream, std::move(mine));
+  if (!pending.wait(timeout)) {
+    throw sirius::internal_exception("exchange all-gather on stream {}: {} of {} workers in {} ms",
+                                     stream,
+                                     pending.arrived(),
+                                     service.world_size(),
+                                     timeout.count());
+  }
+  return pending.tables(gpu, cuda_stream);
 }
 
 void leave_all_gather(exchange_service& service, stream_id stream)
