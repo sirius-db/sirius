@@ -539,7 +539,8 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   CHECK(spec.null_precedence.at(0) == cudf::null_order::AFTER);
   auto* sample = find(*plans[0], T::SORT_SAMPLE);
   REQUIRE(sample);
-  CHECK(sample->runs_without_input());
+  // Its boundary tasks are owed even with no input: the other workers wait for this one's sample.
+  CHECK_FALSE(sample->all_ports_empty());
   // The planned sample stays, now taking its boundaries from every worker's sample: SORT_PARTITION
   // still reads them from it, and its settings are those of the local plan.
   auto const* distributed = &sample->Cast<sirius::op::sirius_physical_sort_sample>();
