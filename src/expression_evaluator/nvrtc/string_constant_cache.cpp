@@ -178,33 +178,31 @@ struct string_constant_cache::device_copies {
                                                                  ::cuda::stream_ref stream)
   {
     while (true) {
+      // Declared outside the locked block: its destructor takes `mutex`.
+      std::optional<upload_claim> claim;
       std::shared_ptr<pool_copy> pending;
       cudaEvent_t last_use = nullptr;
-      std::optional<decltype(copies)::iterator> to_upload;
       {
         std::lock_guard const lock(mutex);
-        last_use   = find_last_use(stream);
-        auto found = copies.find(pool);
-        if (found == copies.end()) {
-          found     = copies.emplace(std::string(pool), std::make_shared<pool_copy>()).first;
-          to_upload = found;
+        last_use = find_last_use(stream);
+        if (auto const found = copies.find(pool); found == copies.end()) {
+          claim.emplace(*this, pool);
         } else if (last_use != nullptr && found->second->status.load(std::memory_order_acquire) ==
                                             pool_copy::state::ready) {
           // A ready copy is never erased, so it outlives the lock without a reference count.
           return {found->second.get(), last_use};
+        } else {
+          pending = found->second;
         }
-        pending = found->second;
       }
       if (last_use == nullptr) { last_use = add_last_use(stream); }
-      if (to_upload) {
-        upload(*to_upload);
-      } else {
-        pending->status.wait(pool_copy::state::uploading, std::memory_order_acquire);
-        // A failed upload was erased; the next attempt uploads the pool afresh.
-        if (pending->status.load(std::memory_order_acquire) == pool_copy::state::failed) {
-          continue;
-        }
+      if (claim) {
+        upload(*claim);
+        return {&claim->copy(), last_use};
       }
+      pending->status.wait(pool_copy::state::uploading, std::memory_order_acquire);
+      // A failed upload was erased; the next attempt uploads the pool afresh.
+      if (pending->status.load(std::memory_order_acquire) == pool_copy::state::failed) { continue; }
       return {pending.get(), last_use};
     }
   }
@@ -225,6 +223,70 @@ struct string_constant_cache::device_copies {
   std::atomic<bool> use_unrecorded{false};
 
  private:
+  /**
+   * @brief The one owner of a pool's entry while that entry is `uploading`.
+   *
+   * An entry is `uploading` exactly while its claim is alive and has not published it. A claim ends
+   * that state exactly once: `publish` makes the entry `ready`, and otherwise the destructor erases
+   * the entry and makes it `failed`. Either way every acquisition waiting on the entry is woken, so
+   * none waits on an upload that no acquisition is running, whatever fails while the claim is
+   * alive.
+   */
+  class upload_claim {
+   public:
+    /**
+     * @brief Inserts the `uploading` entry of @p pool; call under `owner.mutex` when @p pool has
+     *        no entry.
+     *
+     * Throws only what the insertion throws, and then @p pool still has no entry.
+     */
+    upload_claim(device_copies& owner, std::string_view pool)
+      : _owner(owner),
+        _entry(owner.copies.emplace(std::string(pool), std::make_shared<pool_copy>()).first)
+    {
+    }
+
+    upload_claim(upload_claim const&)            = delete;
+    upload_claim& operator=(upload_claim const&) = delete;
+
+    /** @brief Fails the upload unless it was published; takes `owner.mutex`. */
+    ~upload_claim()
+    {
+      if (_published) { return; }
+#if CUDART_VERSION < 12080
+      // The copy may still read the key from pageable memory.
+      (void)cudaStreamSynchronize(_owner.stream.value());
+#endif
+      std::shared_ptr<pool_copy> failed;
+      {
+        std::lock_guard const lock(_owner.mutex);
+        failed = std::move(_entry->second);
+        _owner.copies.erase(_entry);
+      }
+      // The copy's memory is freed on `stream`, after anything the failed upload queued there.
+      failed->status.store(pool_copy::state::failed, std::memory_order_release);
+      failed->status.notify_all();
+    }
+
+    /** @brief Returns the pool's bytes, which the entry owns. */
+    [[nodiscard]] std::string const& pool() const noexcept { return _entry->first; }
+
+    [[nodiscard]] pool_copy& copy() const noexcept { return *_entry->second; }
+
+    /** @brief Makes the entry `ready`, after which it lives as long as the cache. */
+    void publish() noexcept
+    {
+      _published = true;
+      copy().status.store(pool_copy::state::ready, std::memory_order_release);
+      copy().status.notify_all();
+    }
+
+   private:
+    device_copies& _owner;
+    decltype(copies)::iterator _entry;
+    bool _published{false};
+  };
+
   /** @brief Returns the last-use event of @p stream, or null if it has none; call under `mutex`. */
   [[nodiscard]] cudaEvent_t find_last_use(::cuda::stream_ref stream) const noexcept
   {
@@ -242,43 +304,25 @@ struct string_constant_cache::device_copies {
     return last_uses.emplace_back(stream.get(), std::move(event)).second.get();
   }
 
-  /** @brief Uploads the pool @p entry names and publishes the outcome to concurrent waiters. */
-  void upload(decltype(copies)::iterator entry)
+  /** @brief Uploads the pool @p claim owns and publishes it. */
+  void upload(upload_claim& claim)
   {
-    auto const& pool = entry->first;
-    auto& copy       = *entry->second;
-    try {
-      if (charged != nullptr) {
-        copy.charge = charged->reserve(rmm::align_up(pool.size(), rmm::CUDA_ALLOCATION_ALIGNMENT));
-        if (!copy.charge) {
-          throw rmm::out_of_memory(
-            "string constant cache: the GPU memory space cannot hold a string-constant copy");
-        }
+    auto const& pool = claim.pool();
+    auto& copy       = claim.copy();
+    if (charged != nullptr) {
+      copy.charge = charged->reserve(rmm::align_up(pool.size(), rmm::CUDA_ALLOCATION_ALIGNMENT));
+      if (!copy.charge) {
+        throw rmm::out_of_memory(
+          "string constant cache: the GPU memory space cannot hold a string-constant copy");
       }
-      copy.bytes =
-        std::make_unique<rmm::device_buffer>(pool.size(), ::cuda::stream_ref{stream}, resource);
-      copy.uploaded = make_event();
-      copy_to_device(copy.bytes->data(), pool, stream.value());
-      simpatico::throw_if_cuda_error(cudaEventRecord(copy.uploaded.get(), stream.value()),
-                                     "string constant cache: upload event record");
-    } catch (...) {
-#if CUDART_VERSION < 12080
-      // The copy may still read the key from pageable memory.
-      (void)cudaStreamSynchronize(stream.value());
-#endif
-      std::shared_ptr<pool_copy> failed;
-      {
-        std::lock_guard const lock(mutex);
-        failed = std::move(entry->second);
-        copies.erase(entry);
-      }
-      // The copy's memory is freed on `stream`, after anything the failed upload queued there.
-      failed->status.store(pool_copy::state::failed, std::memory_order_release);
-      failed->status.notify_all();
-      throw;
     }
-    copy.status.store(pool_copy::state::ready, std::memory_order_release);
-    copy.status.notify_all();
+    copy.bytes =
+      std::make_unique<rmm::device_buffer>(pool.size(), ::cuda::stream_ref{stream}, resource);
+    copy.uploaded = make_event();
+    copy_to_device(copy.bytes->data(), pool, stream.value());
+    simpatico::throw_if_cuda_error(cudaEventRecord(copy.uploaded.get(), stream.value()),
+                                   "string constant cache: upload event record");
+    claim.publish();
   }
 };
 

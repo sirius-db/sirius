@@ -236,7 +236,9 @@ the optional fragments that only the kernels using them are compiled behind in
   that upload on the device, so a batch neither allocates device memory for its constants nor
   copies them or blocks the host on them. Each copy is charged to its device's GPU memory space,
   not to the reservation of the task that first needed it, and is freed when the query ends, on
-  the cache's stream once every launch that read it has finished, without a host wait.
+  the cache's stream once every launch that read it has finished, without a host wait. An upload
+  that fails raises in the acquisition that ran it and leaves no entry behind; the acquisitions
+  waiting for that copy upload the pool again, so none waits on an upload nobody is running.
 - **Filters.** A filter warp votes once per item with `__ballot_sync`, and lane `i` keeps the
   ballot word of item `i` in a register, so the item loop writes no memory and a warp's 16 words
   cover consecutive rows. A one-tile batch writes its survivors from those registers in a single

@@ -79,6 +79,11 @@ class string_constant_cache {
    *
    * @p pool is read before the call returns.
    *
+   * A call that throws leaves the cache as if it had not been made, except that @p stream may have
+   * gained its last-use event. A call never waits for an upload that no call is running: when the
+   * call that uploads a pool fails, only that call throws, and the calls waiting for its copy
+   * upload the pool again.
+   *
    * @throws internal_exception if @p pool is empty
    * @throws rmm::out_of_memory if the device's GPU memory space cannot hold the copy
    * @throws std::runtime_error carrying the CUDA error string if the stream, the allocation, the

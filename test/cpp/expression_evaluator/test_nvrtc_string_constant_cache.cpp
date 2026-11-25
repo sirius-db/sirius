@@ -26,7 +26,11 @@
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
+#include <rmm/error.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 
+#include <cuda/memory_resource>
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <catch.hpp>
@@ -38,33 +42,57 @@
 #include <expression_evaluator/query_caches.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
 #include <sirius/exception.hpp>
+#include <utils/stream_gate.hpp>
 
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <format>
+#include <functional>
 #include <latch>
 #include <optional>
+#include <semaphore>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using sirius::nvrtc::string_constant_cache;
+using sirius::test::stream_gate;
 using namespace sirius::expr_test;
 
 namespace {
 
+/**
+ * Copies @p size device bytes at @p device_bytes to the host in the order of @p stream, or returns
+ * nothing if CUDA fails. For threads other than the test's own, which must not assert.
+ */
+std::optional<std::string> try_read_back(char const* device_bytes,
+                                         std::size_t size,
+                                         rmm::cuda_stream const& stream)
+{
+  std::string host(size, '\0');
+  bool const copied =
+    cudaMemcpyAsync(host.data(), device_bytes, size, cudaMemcpyDeviceToHost, stream.value()) ==
+    cudaSuccess;
+  // The wait also covers a copy that failed part way.
+  if (cudaStreamSynchronize(stream.value()) != cudaSuccess || !copied) { return std::nullopt; }
+  return host;
+}
+
 /** Copies @p size device bytes at @p device_bytes to the host in the order of @p stream. */
 std::string read_back(char const* device_bytes, std::size_t size, rmm::cuda_stream const& stream)
 {
-  std::string host(size, '\0');
-  REQUIRE(
-    cudaMemcpyAsync(host.data(), device_bytes, size, cudaMemcpyDeviceToHost, stream.value()) ==
-    cudaSuccess);
-  stream.synchronize();
-  return host;
+  auto host = try_read_back(device_bytes, size, stream);
+  REQUIRE(host);
+  return std::move(*host);
 }
 
 /** A pool with an embedded NUL, a UTF-8 sequence and a payload longer than a few words. */
@@ -88,29 +116,102 @@ std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> make_engine_l
   return std::make_unique<sirius::memory::sirius_memory_reservation_manager>(builder.build());
 }
 
-/** Host work that holds a stream until @c open is called or ten seconds pass. */
-class stream_gate {
+/**
+ * Runs a hook ahead of every allocation from the current device resource, for as long as the object
+ * lives. Declare it before the cache under test: a cache without memory spaces keeps a reference to
+ * the resource that is current at its first acquisition on the device.
+ */
+class allocation_hook {
  public:
-  explicit stream_gate(rmm::cuda_stream const& stream)
+  /** What @p before_allocate throws fails the allocation that called it. */
+  explicit allocation_hook(std::function<void()> before_allocate)
+    : _before_allocate(std::move(before_allocate)),
+      _upstream(rmm::mr::set_current_device_resource(device_resource{hooked_resource{this}}))
   {
-    REQUIRE(cudaLaunchHostFunc(stream.value(), &stream_gate::wait, this) == cudaSuccess);
   }
-  void open() { _open.store(true); }
-  [[nodiscard]] bool passed() const { return _passed.load(); }
+  ~allocation_hook() { (void)rmm::mr::set_current_device_resource(std::move(_upstream)); }
+  allocation_hook(allocation_hook const&)            = delete;
+  allocation_hook& operator=(allocation_hook const&) = delete;
 
  private:
-  static void wait(void* self)
-  {
-    auto* const gate      = static_cast<stream_gate*>(self);
-    auto const give_up_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!gate->_open.load() && std::chrono::steady_clock::now() < give_up_at) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  using device_resource = ::cuda::mr::any_resource<::cuda::mr::device_accessible>;
+
+  /** The resource that was current before, behind the hook. */
+  struct hooked_resource {
+    void* allocate(::cuda::stream_ref stream,
+                   std::size_t bytes,
+                   std::size_t alignment = alignof(std::max_align_t))
+    {
+      owner->_before_allocate();
+      return owner->_upstream.allocate(stream, bytes, alignment);
     }
-    gate->_passed.store(true);
+    void deallocate(::cuda::stream_ref stream,
+                    void* pointer,
+                    std::size_t bytes,
+                    std::size_t alignment = alignof(std::max_align_t)) noexcept
+    {
+      owner->_upstream.deallocate(stream, pointer, bytes, alignment);
+    }
+    void* allocate_sync(std::size_t bytes, std::size_t alignment = alignof(std::max_align_t))
+    {
+      owner->_before_allocate();
+      return owner->_upstream.allocate_sync(bytes, alignment);
+    }
+    void deallocate_sync(void* pointer,
+                         std::size_t bytes,
+                         std::size_t alignment = alignof(std::max_align_t)) noexcept
+    {
+      owner->_upstream.deallocate_sync(pointer, bytes, alignment);
+    }
+    bool operator==(hooked_resource const&) const noexcept = default;
+    friend void get_property(hooked_resource const&, ::cuda::mr::device_accessible) noexcept {}
+
+    allocation_hook* owner;
+  };
+
+  std::function<void()> _before_allocate;
+  device_resource _upstream;
+};
+
+/**
+ * Threads whose work must end. A thread parked in the cache can never be joined, and a test run
+ * that stalls reports nothing, so `join` ends the process when a thread is still running after its
+ * time limit.
+ */
+class watched_threads {
+ public:
+  watched_threads() = default;
+  ~watched_threads() { join(); }
+  watched_threads(watched_threads const&)            = delete;
+  watched_threads& operator=(watched_threads const&) = delete;
+
+  /** Runs @p work, which must not throw and must not assert, on a new thread. */
+  void start(std::function<void()> work)
+  {
+    _threads.emplace_back([this, work = std::move(work)] {
+      work();
+      _finished.release();
+    });
   }
 
-  std::atomic<bool> _open{false};
-  std::atomic<bool> _passed{false};
+  void join(std::chrono::seconds limit = std::chrono::seconds(10))
+  {
+    auto const deadline = std::chrono::steady_clock::now() + limit;
+    for (std::size_t waited = 0; waited < _threads.size(); ++waited) {
+      if (!_finished.try_acquire_until(deadline)) {
+        std::fputs("string_constant_cache test: a thread did not finish in time\n", stderr);
+        std::abort();
+      }
+    }
+    for (auto& thread : _threads) {
+      thread.join();
+    }
+    _threads.clear();
+  }
+
+ private:
+  std::counting_semaphore<> _finished{0};
+  std::vector<std::thread> _threads;
 };
 
 /** Builds a STRING column with INT32 offsets from @p rows, all valid. */
@@ -337,6 +438,129 @@ TEST_CASE(
 
   charged->reset_stream_reservation(stream);
   stream.synchronize();
+}
+
+TEST_CASE("string_constant_cache - an acquisition that fails leaves no upload behind",
+          "[nvrtc_jit][string_constant_cache]")
+{
+  bool fail = true;
+  allocation_hook const hook{[&] {
+    if (std::exchange(fail, false)) { throw rmm::out_of_memory("injected allocation failure"); }
+  }};
+  rmm::cuda_stream stream;
+  string_constant_cache const cache;
+
+  CHECK_THROWS_AS(cache.acquire(mixed_pool, stream), rmm::out_of_memory);
+  CHECK(cache.upload_count_for_testing() == 0);
+
+  auto const copy = cache.acquire(mixed_pool, stream);
+  CHECK(cache.upload_count_for_testing() == 1);
+  CHECK(read_back(copy.data(), mixed_pool.size(), stream) == mixed_pool);
+}
+
+TEST_CASE(
+  "string_constant_cache - an upload that fails releases the acquisitions waiting for it, and one "
+  "of them uploads the pool",
+  "[nvrtc_jit][string_constant_cache]")
+{
+  // The first allocation, which is the first upload's, waits for the test and then fails.
+  std::atomic<int> allocations{0};
+  std::binary_semaphore upload_started{0};
+  std::binary_semaphore fail_upload{0};
+  allocation_hook const hook{[&] {
+    if (allocations.fetch_add(1) != 0) { return; }
+    upload_started.release();
+    fail_upload.acquire();
+    throw rmm::out_of_memory("injected allocation failure");
+  }};
+  string_constant_cache const cache;
+  std::array<rmm::cuda_stream, 3> streams;
+  std::array<std::optional<string_constant_cache::lease>, 3> leases;
+  std::array<std::atomic<bool>, 3> out_of_memory{};
+  watched_threads threads;
+  auto const acquire_on_thread = [&](std::size_t who) {
+    threads.start([&, who] {
+      try {
+        leases[who].emplace(cache.acquire(mixed_pool, streams[who]));
+      } catch (rmm::out_of_memory const&) {
+        out_of_memory[who] = true;
+      }
+    });
+  };
+
+  acquire_on_thread(0);
+  REQUIRE(upload_started.try_acquire_for(std::chrono::seconds(10)));
+  acquire_on_thread(1);
+  acquire_on_thread(2);
+  // Long enough for both to wait on the upload in most runs; the outcome is the same if one of them
+  // only arrives after the upload has failed.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  fail_upload.release();
+  threads.join();
+
+  CHECK(out_of_memory[0]);
+  CHECK_FALSE(leases[0]);
+  for (auto const waiter : {std::size_t{1}, std::size_t{2}}) {
+    CAPTURE(waiter);
+    CHECK_FALSE(out_of_memory[waiter]);
+    REQUIRE(leases[waiter]);
+    CHECK(read_back(leases[waiter]->data(), mixed_pool.size(), streams[waiter]) == mixed_pool);
+  }
+  CHECK(leases[1]->data() == leases[2]->data());
+  CHECK(cache.upload_count_for_testing() == 1);
+}
+
+TEST_CASE(
+  "string_constant_cache - every acquisition returns or throws while uploads keep failing under "
+  "concurrent acquisitions",
+  "[nvrtc_jit][string_constant_cache]")
+{
+  constexpr int thread_count = 8;
+  constexpr int round_count  = 200;
+  std::array<std::string, 4> const pools{
+    std::string(64, 'a'), std::string(700, 'b'), mixed_pool, std::string(5000, 'd')};
+  std::atomic<std::size_t> allocations{0};
+  allocation_hook const hook{[&] {
+    if (allocations.fetch_add(1) % 3 == 2) {
+      throw rmm::out_of_memory("injected allocation failure");
+    }
+  }};
+  // Every round starts on a new cache, once the threads hold no lease of the previous one.
+  std::optional<string_constant_cache> cache;
+  std::barrier round_start{thread_count, [&]() noexcept { cache.emplace(); }};
+  std::atomic<int> acquired{0};
+  std::atomic<int> out_of_memory{0};
+  std::atomic<int> wrong{0};
+  watched_threads threads;
+  for (int t = 0; t < thread_count; ++t) {
+    threads.start([&, t] {
+      try {
+        rmm::cuda_stream stream;
+        for (int round = 0; round < round_count; ++round) {
+          round_start.arrive_and_wait();
+          for (std::size_t k = 0; k < pools.size(); ++k) {
+            auto const& pool = pools[(static_cast<std::size_t>(t) + k) % pools.size()];
+            try {
+              auto const copy = cache->acquire(pool, stream);
+              ++acquired;
+              if (try_read_back(copy.data(), pool.size(), stream) != pool) { ++wrong; }
+            } catch (rmm::out_of_memory const&) {
+              ++out_of_memory;
+            }
+          }
+        }
+      } catch (std::exception const&) {
+        // Leaves the other threads at the barrier, so the time limit ends the test.
+        ++wrong;
+      }
+    });
+  }
+  threads.join(std::chrono::seconds(60));
+
+  CHECK(acquired + out_of_memory == thread_count * round_count * static_cast<int>(pools.size()));
+  CHECK(acquired > 0);
+  CHECK(out_of_memory > 0);
+  CHECK(wrong == 0);
 }
 
 TEST_CASE("string_constant_cache - an empty pool is rejected", "[nvrtc_jit][string_constant_cache]")

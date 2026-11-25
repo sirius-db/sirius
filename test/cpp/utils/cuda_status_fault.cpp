@@ -185,6 +185,17 @@ extern "C" cudaError_t __wrap_cudaMemPoolGetAccess(cudaMemAccessFlags* flags,
   return __real_cudaMemPoolGetAccess(flags, pool, location);
 }
 
+extern "C" cudaError_t __real_cudaEventCreateWithFlags(cudaEvent_t*, unsigned int);
+
+extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int flags)
+{
+  if (auto const status = take_status(sirius::test::scoped_cuda_status_fault::create_event);
+      status != cudaSuccess) {
+    return status;
+  }
+  return __real_cudaEventCreateWithFlags(event, flags);
+}
+
 extern "C" cudaError_t __real_cudaMemcpyAsync(
   void*, void const*, std::size_t, cudaMemcpyKind, cudaStream_t);
 extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
