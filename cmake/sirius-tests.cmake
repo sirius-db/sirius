@@ -143,6 +143,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "LINKER:--wrap=cudaMemcpyBatchAsync"
     "LINKER:--wrap=cudaStreamSynchronize"
     "LINKER:--wrap=cudaEventCreateWithFlags"
+    "LINKER:--wrap=cuLaunchKernel"
     "LINKER:--wrap=_ZN9cucascade6memory21exclusive_stream_pool14acquire_streamENS1_21stream_acquire_policyE"
   )
   set_target_properties(

@@ -34,6 +34,7 @@ class scoped_cuda_status_fault {
  public:
   // acquire_stream targets the next pool acquisition on any thread, allowing
   // a prefetch worker to observe a typed failure without poisoning the device.
+  // launch_kernel fails cuLaunchKernel with the driver result of the same value as the status.
   enum operation {
     wait_event          = 1,
     synchronize_device  = 2,
@@ -42,7 +43,8 @@ class scoped_cuda_status_fault {
     copy_host_to_device = 5,
     synchronize_stream  = 6,
     copy_batch          = 7,
-    create_event        = 8
+    create_event        = 8,
+    launch_kernel       = 9
   };
   scoped_cuda_status_fault(operation op,
                            cudaError_t status,

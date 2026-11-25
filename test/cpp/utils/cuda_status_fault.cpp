@@ -19,6 +19,8 @@
 
 #include <rmm/detail/error.hpp>
 
+#include <cuda.h>
+
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/stream_pool.hpp>
 
@@ -194,6 +196,48 @@ extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsig
     return status;
   }
   return __real_cudaEventCreateWithFlags(event, flags);
+}
+
+extern "C" CUresult __real_cuLaunchKernel(CUfunction,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          unsigned int,
+                                          CUstream,
+                                          void**,
+                                          void**);
+
+extern "C" CUresult __wrap_cuLaunchKernel(CUfunction function,
+                                          unsigned int grid_x,
+                                          unsigned int grid_y,
+                                          unsigned int grid_z,
+                                          unsigned int block_x,
+                                          unsigned int block_y,
+                                          unsigned int block_z,
+                                          unsigned int shared_bytes,
+                                          CUstream stream,
+                                          void** parameters,
+                                          void** extra)
+{
+  if (auto const status = take_status(sirius::test::scoped_cuda_status_fault::launch_kernel,
+                                      reinterpret_cast<cudaStream_t>(stream));
+      status != cudaSuccess) {
+    return static_cast<CUresult>(status);
+  }
+  return __real_cuLaunchKernel(function,
+                               grid_x,
+                               grid_y,
+                               grid_z,
+                               block_x,
+                               block_y,
+                               block_z,
+                               shared_bytes,
+                               stream,
+                               parameters,
+                               extra);
 }
 
 extern "C" cudaError_t __real_cudaMemcpyAsync(

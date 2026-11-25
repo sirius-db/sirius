@@ -251,11 +251,10 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
   abi.add_sink_parameter("int32_t", "num_rows");
   abi.add_sink_parameter("uint32_t* __restrict__", "status_and_null_counts");
 
-  auto const compiled = compile_sink_kernel(
+  auto compiled = compile_sink_kernel(
     project_entry,
     project_kernel_body(ctx, out_regs, abi, any_nullable_output, any_can_overflow),
     options.fuse_multiply_add);
-  CUfunction const fn = compiled->func_for_current_device();
 
   struct output_column_staging {
     rmm::device_buffer null_mask;
@@ -300,20 +299,18 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
 
   auto const grid_dim_x = utils::ceil_div(static_cast<std::uint32_t>(num_rows),
                                           static_cast<std::uint32_t>(project_tile.tile_rows()));
-  launch_sink_kernel(fn,
-                     grid_dim_x,
-                     static_cast<unsigned>(project_tile.block_threads),
-                     stream,
-                     args.data(),
-                     "cuLaunchKernel(sirius_nvrtc_project_kernel)");
-
-  std::vector<std::uint32_t> h_status;
+  std::vector<std::uint32_t> h_status(need_status_buffer ? status_words : 0);
+  kernel_launches launches{stream};
+  launches.launch(std::move(compiled),
+                  grid_dim_x,
+                  static_cast<unsigned>(project_tile.block_threads),
+                  args.data(),
+                  "cuLaunchKernel(sirius_nvrtc_project_kernel)");
   if (need_status_buffer) {
     // The readback waits for the kernel, so the handle outlives the launch.
-    h_status.resize(status_words);
-    read_status_words(h_status, status_ptr, stream, ctx.overflow_sites());
+    launches.read_status_words(h_status, status_ptr, ctx.overflow_sites());
   } else {
-    retain_until_stream_completes(compiled, stream);
+    launches.retire_after_completion();
   }
 
   std::vector<std::unique_ptr<cudf::column>> final_columns;

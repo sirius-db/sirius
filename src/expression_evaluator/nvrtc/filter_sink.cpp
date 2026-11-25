@@ -391,14 +391,13 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
                                           static_cast<std::uint32_t>(filter_tile.tile_rows()));
   bool const single_tile = std::cmp_equal(grid_dim_x, 1);
 
-  // Both kernels are compiled before the first launch and their handles live until this function
-  // returns, after the status readback has waited for every launch.
-  auto const compiled = compile_sink_kernel(
+  // Both kernels are compiled before the first launch, so a compile failure leaves nothing queued.
+  // Their handles are moved into `launches`, which keeps the kernels loaded.
+  auto compiled = compile_sink_kernel(
     filter_entry, filter_kernel_body(ctx, pred_reg, abi), options.fuse_multiply_add);
-  auto const scatter =
-    single_tile
-      ? nullptr
-      : compile_sink_kernel(scatter_entry, filter_scatter_source(), options.fuse_multiply_add);
+  auto scatter = single_tile ? nullptr
+                             : compile_sink_kernel(
+                                 scatter_entry, filter_scatter_source(), options.fuse_multiply_add);
 
   // Workspace: the status words, then (multi-tile only) one total per group of tiles, one count per
   //            tile and one ballot word per 32 rows. The predicate kernel accumulates into the
@@ -430,12 +429,12 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
   args.add_sink_argument(&tile_counts_ptr);
   args.add_sink_argument(&ballots_ptr);
   args.add_sink_argument(&survivors_scratch);
-  launch_sink_kernel(compiled->func_for_current_device(),
-                     grid_dim_x,
-                     static_cast<unsigned>(filter_tile.block_threads),
-                     stream,
-                     args.data(),
-                     "cuLaunchKernel(sirius_nvrtc_filter_kernel)");
+  kernel_launches launches{stream};
+  launches.launch(std::move(compiled),
+                  grid_dim_x,
+                  static_cast<unsigned>(filter_tile.block_threads),
+                  args.data(),
+                  "cuLaunchKernel(sirius_nvrtc_filter_kernel)");
 
   if (!single_tile) {
     std::array<void*, 6> scatter_args{&ballots_ptr,
@@ -444,16 +443,15 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
                                       &num_rows_arg,
                                       &survivors_scratch,
                                       &status_ptr};
-    launch_sink_kernel(scatter->func_for_current_device(),
-                       grid_dim_x,
-                       static_cast<unsigned>(filter_tile.block_threads),
-                       stream,
-                       scatter_args.data(),
-                       "cuLaunchKernel(sirius_nvrtc_filter_scatter_kernel)");
+    launches.launch(std::move(scatter),
+                    grid_dim_x,
+                    static_cast<unsigned>(filter_tile.block_threads),
+                    scatter_args.data(),
+                    "cuLaunchKernel(sirius_nvrtc_filter_scatter_kernel)");
   }
 
   std::array<std::uint32_t, status_words> h_status{};
-  read_status_words(h_status, status_ptr, stream, ctx.overflow_sites());
+  launches.read_status_words(h_status, status_ptr, ctx.overflow_sites());
   auto const survivor_count = static_cast<cudf::size_type>(h_status[1]);
   auto const narrow_count   = ctx.narrow_domain_comparison_count();
   if (survivor_count == 0) {

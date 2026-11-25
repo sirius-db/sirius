@@ -154,7 +154,8 @@ The evaluator supports four strategies, selected via `policy.strategy` in the `e
 **Files:** `src/expression_evaluator/nvrtc/`. `supportability.cpp` plans what compiles;
 `translation_context.cpp` emits per-row CUDA statements over `(value, valid, overflow)` Register
 Values; `kernel_abi.cpp` derives both the kernel signature and the `cuLaunchKernel` argument
-array from one parameter table; `sink_launch.cpp` compiles, launches and reads status back;
+array from one parameter table; `sink_launch.cpp` compiles, launches through `kernel_launches`
+and reads status back;
 `project_sink.cpp` and `filter_sink.cpp` wrap the statements in the `ProjectSink` and
 `FilterSink` kernels. The device runtime the kernels are compiled behind lives in
 `device_runtime/*.cuh` (embedded at build time and also compiled by nvcc as a syntax check), and
@@ -224,11 +225,11 @@ the optional fragments that only the kernels using them are compiled behind in
 - **Constants** travel as kernel parameters so one compiled kernel serves every literal value;
   only a constant's NULL-ness and the precision of a ROUND are baked into the source. Overflow
   and the null counts are read back once per evaluation through a pinned staging slab
-  (`read_status_words`), which is the one host synchronization of an evaluation; a projection
-  whose outputs are statically non-null and cannot overflow does not synchronize at all. Binding
-  a string column reads nothing from the device: the end of its characters is derived in-kernel
-  from `offsets[num_rows]`.
-- **Overflow messages.** The status words say only that Overflow Poison reached the NVRTC Sink. `translation_context` records each Overflow Site it emits outside TRY, other than a TRY_CAST's own conversion, and `read_status_words` names it in the error (`Overflow in NVRTC evaluation of abs(INTEGER) -> INTEGER`), or lists up to four candidates when the kernel holds several distinct sites. The error reads `Overflow or division by zero` when one of them is a division or modulo. The record stays on the host: the kernel source, its registers and its cache key do not change.
+  (`kernel_launches::read_status_words`), which is the one host synchronization of an
+  evaluation; a projection whose outputs are statically non-null and cannot overflow does not
+  synchronize at all. Binding a string column reads nothing from the device: the end of its
+  characters is derived in-kernel from `offsets[num_rows]`.
+- **Overflow messages.** The status words say only that Overflow Poison reached the NVRTC Sink. `translation_context` records each Overflow Site it emits outside TRY, other than a TRY_CAST's own conversion, and `kernel_launches::read_status_words` names it in the error (`Overflow in NVRTC evaluation of abs(INTEGER) -> INTEGER`), or lists up to four candidates when the kernel holds several distinct sites. The error reads `Overflow or division by zero` when one of them is a division or modulo. The record stays on the host: the kernel source, its registers and its cache key do not change.
 - **String constants** are passed as a device pointer and a length (`c_N_ptr`, `c_N_len`). A
   kernel's string constants are concatenated into one pool, which the query's
   `nvrtc::string_constant_cache` (in the `expression_query_caches` shared through the pipeline
@@ -239,6 +240,15 @@ the optional fragments that only the kernels using them are compiled behind in
   the cache's stream once every launch that read it has finished, without a host wait. An upload
   that fails raises in the acquisition that ran it and leaves no entry behind; the acquisitions
   waiting for that copy upload the pool again, so none waits on an upload nobody is running.
+- **Kernel lifetime.** A sink launches its kernels only through `nvrtc::kernel_launches`, which
+  takes each kernel's handle with the launch and gives it up only once the stream has passed that
+  launch: after a wait for the stream (the status readback, or its destructor when an exception
+  leaves the sink first), or through the process-wide retire list for a projection that returns
+  without waiting. Dropping a kernel from the caches (`KernelCache::clear()`, or an eviction)
+  therefore never unloads code that is queued or running. Whoever gives up a kernel's last handle
+  unloads its library, a call the CUDA driver holds back until the work queued on the device's
+  other streams has completed (measured on driver 595.91: 301 ms behind a stream held for
+  300 ms), so the retire list releases handles outside its lock.
 - **Filters.** A filter warp votes once per item with `__ballot_sync`, and lane `i` keeps the
   ballot word of item `i` in a register, so the item loop writes no memory and a warp's 16 words
   cover consecutive rows. A one-tile batch writes its survivors from those registers in a single

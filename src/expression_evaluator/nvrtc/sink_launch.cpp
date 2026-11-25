@@ -16,6 +16,7 @@
 
 #include "codegen/jit/kernel_cache.hpp"
 #include "codegen/util/cuda_check.hpp"
+#include "log/logging.hpp"
 #include "util/host_observation.hpp"
 
 #include <cuda_runtime_api.h>
@@ -26,11 +27,16 @@
 #include <sirius/exception.hpp>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sirius::nvrtc {
@@ -143,63 +149,72 @@ compiled_sink_table& sink_table()
   return table;
 }
 
+using kernel_handle = std::shared_ptr<codegen::jit::CompiledKernel const>;
+
 /**
  * @brief Keeps kernel handles alive while their launches are in flight.
  *
- * `retain` releases handles whose completion events have fired, then records a new event on the
- * supplied stream. Events are reused only on the device where they were created.
+ * `retain` releases handles whose completion events have fired, then records an event on the
+ * supplied stream and holds the caller's handles until it fires. Events are reused only on the
+ * device where they were created.
  */
 class kernel_retire_list {
  public:
   ~kernel_retire_list()
   {
-    for (auto& e : _pending) {
-      (void)cudaEventDestroy(e.event);
-    }
-    for (auto& [device, events] : _free_events) {
-      for (auto ev : events) {
-        (void)cudaEventDestroy(ev);
-      }
+    for (auto& held : _slots) {
+      (void)cudaEventDestroy(held.completed);
     }
   }
 
-  void retain(std::shared_ptr<codegen::jit::CompiledKernel const> kernel, ::cuda::stream_ref stream)
+  /**
+   * @brief Holds @p kernels until the work queued on @p stream so far has completed.
+   *
+   * Takes the handles out of @p kernels, leaving it empty. Every step that can fail comes before
+   * that: on an exception @p kernels is untouched.
+   */
+  void retain(std::vector<kernel_handle>& kernels, ::cuda::stream_ref stream)
   {
-    // An event may only be recorded on streams of the device it was created on, so the free
-    // lists of events are per device; the calling thread's device is the stream's device.
+    // An event may only be recorded on streams of the device it was created on, so a slot is
+    // reused only on its device; the calling thread's device is the stream's device.
     int device = 0;
     simpatico::throw_if_cuda_error(cudaGetDevice(&device), "cudaGetDevice(kernel retire)");
+    // Released after the lock: giving up the last handle of a kernel unloads its library, a call
+    // the driver holds back until the work queued on the device's other streams has completed.
+    std::vector<kernel_handle> completed;
     std::lock_guard<std::mutex> const lock(_mutex);
-    std::erase_if(_pending, [&](entry& e) {
-      if (cudaEventQuery(e.event) != cudaSuccess) { return false; }
-      _free_events[e.device].push_back(e.event);
-      return true;
-    });
-    auto& free_events = _free_events[device];
-    cudaEvent_t event = nullptr;
-    if (!free_events.empty()) {
-      event = free_events.back();
-      free_events.pop_back();
-    } else {
-      simpatico::throw_if_cuda_error(cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
-                                     "cudaEventCreate(kernel retire)");
+    slot* reusable = nullptr;
+    for (auto& held : _slots) {
+      if (!held.kernels.empty() && cudaEventQuery(held.completed) == cudaSuccess) {
+        completed.insert(completed.end(),
+                         std::make_move_iterator(held.kernels.begin()),
+                         std::make_move_iterator(held.kernels.end()));
+        held.kernels.clear();
+      }
+      if (held.kernels.empty() && held.device == device) { reusable = &held; }
     }
-    if (auto const rc = cudaEventRecord(event, stream.get()); rc != cudaSuccess) {
-      free_events.push_back(event);
-      simpatico::throw_if_cuda_error(rc, "cudaEventRecord(kernel retire)");
+    if (reusable == nullptr) {
+      reusable = &_slots.emplace_back(slot{nullptr, device, {}});
+      if (auto const rc = cudaEventCreateWithFlags(&reusable->completed, cudaEventDisableTiming);
+          rc != cudaSuccess) {
+        _slots.pop_back();
+        simpatico::throw_if_cuda_error(rc, "cudaEventCreate(kernel retire)");
+      }
     }
-    _pending.push_back(entry{event, device, std::move(kernel)});
+    simpatico::throw_if_cuda_error(cudaEventRecord(reusable->completed, stream.get()),
+                                   "cudaEventRecord(kernel retire)");
+    reusable->kernels.swap(kernels);
   }
 
  private:
-  struct entry {
-    cudaEvent_t event;
+  /** @brief An event and the handles held until it fires; free for reuse while it holds none. */
+  struct slot {
+    cudaEvent_t completed;
     int device;
-    std::shared_ptr<codegen::jit::CompiledKernel const> kernel;
+    std::vector<kernel_handle> kernels;
   };
   std::mutex _mutex;
-  std::vector<entry> _pending;
-  std::unordered_map<int, std::vector<cudaEvent_t>> _free_events;
+  std::vector<slot> _slots;
 };
 
 kernel_retire_list& retire_list()
@@ -262,13 +277,31 @@ std::shared_ptr<codegen::jit::CompiledKernel const> compile_sink_kernel(
   }
 }
 
-void launch_sink_kernel(CUfunction fn,
-                        unsigned grid_dim_x,
-                        unsigned block_dim_x,
-                        ::cuda::stream_ref stream,
-                        void** args,
-                        char const* what)
+kernel_launches::~kernel_launches()
 {
+  if (!_pending || cudaStreamSynchronize(_stream.get()) == cudaSuccess) { return; }
+  sirius::log::log_noexcept([&] {
+    SIRIUS_LOG_ERROR(
+      "[nvrtc] keeping {} kernels loaded for good: the stream they were launched on could not be "
+      "waited for",
+      _kernels.size());
+  });
+  for (auto& kernel : _kernels) {
+    // Moved into storage that is never destroyed, so the handle is never released.
+    alignas(kernel_handle) std::byte never_destroyed[sizeof(kernel_handle)];
+    ::new (static_cast<void*>(never_destroyed)) kernel_handle(std::move(kernel));
+  }
+}
+
+void kernel_launches::launch(
+  kernel_handle kernel, unsigned grid_dim_x, unsigned block_dim_x, void** args, char const* what)
+{
+  // Owned before the launch is attempted, so no path has a queued kernel without its handle.
+  CUfunction const fn = _kernels.emplace_back(std::move(kernel))->func_for_current_device();
+  if (fn == nullptr) {
+    throw std::runtime_error(
+      std::format("{}: the kernel has no function for the current CUDA context", what));
+  }
   simpatico::throw_if_cu_error(cuLaunchKernel(fn,
                                               grid_dim_x,
                                               1,
@@ -277,24 +310,19 @@ void launch_sink_kernel(CUfunction fn,
                                               1,
                                               1,
                                               0,
-                                              reinterpret_cast<CUstream>(stream.get()),
+                                              reinterpret_cast<CUstream>(_stream.get()),
                                               args,
                                               nullptr),
                                what);
+  _pending = true;
 }
 
-void retain_until_stream_completes(std::shared_ptr<codegen::jit::CompiledKernel const> kernel,
-                                   ::cuda::stream_ref stream)
+void kernel_launches::read_status_words(std::span<std::uint32_t> host,
+                                        std::uint32_t const* device,
+                                        std::span<overflow_site const> overflow_sites)
 {
-  retire_list().retain(std::move(kernel), stream);
-}
-
-void read_status_words(std::span<std::uint32_t> host,
-                       std::uint32_t const* device,
-                       ::cuda::stream_ref stream,
-                       std::span<overflow_site const> overflow_sites)
-{
-  simpatico::read_device_bytes_completed(host.data(), device, host.size_bytes(), stream);
+  simpatico::read_device_bytes_completed(host.data(), device, host.size_bytes(), _stream);
+  _pending = false;
   if ((host[0] & abi::status_subquery_error_bit) != 0U) {
     throw invalid_input_exception(
       "[expression_evaluator:case]: More than one row returned by a subquery used as an "
@@ -304,6 +332,13 @@ void read_status_words(std::span<std::uint32_t> host,
     // Overflow Poison reached the NVRTC Sink. CPU Replay decides whether DuckDB raises.
     throw invalid_input_exception(overflow_message(overflow_sites));
   }
+}
+
+void kernel_launches::retire_after_completion()
+{
+  if (!_pending) { return; }
+  retire_list().retain(_kernels, _stream);
+  _pending = false;
 }
 
 }  // namespace sirius::nvrtc

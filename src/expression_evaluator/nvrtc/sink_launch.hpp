@@ -30,13 +30,14 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /**
  * @file
  * @brief What every `NVRTC_JIT` sink shares around its generated kernel: the tile shape, the
  *        emitters for the kernel head and the status flags, compiling or fetching the kernel behind
- *        the device runtime preamble, launching it, keeping its handle alive, and reading the
- *        status words back.
+ *        the device runtime preamble, and `kernel_launches`, which launches it, keeps it loaded
+ *        until the launch has completed, and reads the status words back.
  *
  * All functions here are stream-ordered on the stream they are given and throw `sirius` exceptions
  * on failure.
@@ -103,35 +104,79 @@ void emit_status_flag_or(std::string& out,
   std::string_view entry, std::string const& kernel_body, bool fuse_multiply_add);
 
 /**
- * @brief Launches @p fn with a 1-D grid and block on @p stream; @p what names the kernel in
- *        error messages.
- */
-void launch_sink_kernel(CUfunction fn,
-                        unsigned grid_dim_x,
-                        unsigned block_dim_x,
-                        ::cuda::stream_ref stream,
-                        void** args,
-                        char const* what);
-
-/**
- * @brief Keeps @p kernel loaded until the work queued on @p stream so far has completed, for a
- *        launch the caller does not wait for before dropping its handle (@c KernelCache::clear()
- *        would otherwise be free to unload a running kernel's library).
- */
-void retain_until_stream_completes(std::shared_ptr<codegen::jit::CompiledKernel const> kernel,
-                                   ::cuda::stream_ref stream);
-
-/**
- * @brief Copies the status words at @p device into @p host, waiting for @p stream, and raises the
- *        error the status bits of word 0 report.
+ * @brief The kernels one evaluation launches on one stream, kept loaded until they have completed.
  *
- * @throws invalid_input_exception when a value carrying Overflow Poison reached the NVRTC Sink (@c
- * status_overflow_bit), with the @c overflow_message of @p overflow_sites, or when a scalar
- * subquery produced more than one row (@c status_subquery_error_bit).
+ * A sink launches its kernels only through this class, which takes each kernel's handle with the
+ * launch and gives it up only once the stream has passed that launch, on every path out of the
+ * evaluation: after a wait for the stream (`read_status_words`, or the destructor when an exception
+ * leaves the evaluation first), or through the process-wide list that `retire_after_completion`
+ * hands the handles to. Dropping the other owners of a kernel, as `KernelCache::clear()` does,
+ * therefore never unloads code that is queued or running.
+ *
+ * Declare the object after the device buffers and the `kernel_arguments` its kernels use, so that
+ * the destructor's wait comes before they are destroyed. The stream's device must be current for
+ * every member, the destructor included.
  */
-void read_status_words(std::span<std::uint32_t> host,
-                       std::uint32_t const* device,
-                       ::cuda::stream_ref stream,
-                       std::span<overflow_site const> overflow_sites);
+class kernel_launches {
+ public:
+  explicit kernel_launches(::cuda::stream_ref stream) noexcept : _stream(stream) {}
+
+  /**
+   * @brief Waits for the stream if a launch may still be running.
+   *
+   * If that wait fails, nothing shows that the launches have completed, so the kernels are never
+   * unloaded.
+   */
+  ~kernel_launches();
+
+  kernel_launches(kernel_launches const&)            = delete;
+  kernel_launches& operator=(kernel_launches const&) = delete;
+
+  /**
+   * @brief Queues @p kernel with a 1-D grid and block; @p what names the kernel in error messages.
+   *
+   * @param kernel The kernel to launch, never null.
+   * @param args The argument array `cuLaunchKernel` takes; see `kernel_arguments::data`.
+   * @throws std::runtime_error if @p kernel has no function for the current CUDA context or the
+   * driver rejects the launch. This call then queued nothing.
+   */
+  void launch(std::shared_ptr<codegen::jit::CompiledKernel const> kernel,
+              unsigned grid_dim_x,
+              unsigned block_dim_x,
+              void** args,
+              char const* what);
+
+  /**
+   * @brief Reads the status words back and raises the error the status bits of word 0 report.
+   *
+   * Copies the words at @p device into @p host and waits for the stream, and with it for every
+   * launch so far.
+   *
+   * @throws invalid_input_exception when a value carrying Overflow Poison reached the NVRTC Sink
+   * (@c status_overflow_bit), with the @c overflow_message of @p overflow_sites, or when a scalar
+   * subquery produced more than one row (@c status_subquery_error_bit).
+   * @throws std::runtime_error carrying the CUDA error string if the copy or the wait fails.
+   */
+  void read_status_words(std::span<std::uint32_t> host,
+                         std::uint32_t const* device,
+                         std::span<overflow_site const> overflow_sites);
+
+  /**
+   * @brief Lets the evaluation return without waiting for its launches.
+   *
+   * Hands the kernels launched so far to a process-wide list that keeps them loaded until the work
+   * queued on the stream so far has completed. On an exception this object still holds every
+   * kernel, so its destructor waits instead.
+   *
+   * @throws std::runtime_error carrying the CUDA error string if the completion of that work cannot
+   * be recorded.
+   */
+  void retire_after_completion();
+
+ private:
+  ::cuda::stream_ref _stream;
+  std::vector<std::shared_ptr<codegen::jit::CompiledKernel const>> _kernels;
+  bool _pending{false};  ///< Whether a launch was queued that no wait or hand-off has covered yet.
+};
 
 }  // namespace sirius::nvrtc

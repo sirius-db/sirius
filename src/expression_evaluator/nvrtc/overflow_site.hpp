@@ -29,8 +29,9 @@
  *
  * The generated kernel reports only that some row carried Overflow Poison to the NVRTC Sink, never
  * which operation raised it. Instead, `translation_context` records an `overflow_site` for each
- * operation it emits that can raise Overflow Poison by itself, and `read_status_words` passes those
- * operator sites to `overflow_message` once the status words report an overflow.
+ * operation it emits that can raise Overflow Poison by itself, and
+ * `kernel_launches::read_status_words` passes those operator sites to `overflow_message` once the
+ * status words report an overflow.
  */
 
 namespace sirius::nvrtc {
