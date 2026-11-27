@@ -24,7 +24,8 @@
 //   P, F, B, S   single projections, filters, Materialization Boundaries, string constants
 //   L            complexity ladders: one expression shape at increasing size
 //                (LA/LN/LD/LF chain depth, LW output count, LC/LO conjunct count, LK CASE arms,
-//                LX filter selectivity, LG operand cost behind a selective AND operand)
+//                LX filter selectivity, LG operand cost behind a selective AND operand,
+//                LI IN list length)
 //   H            TPC-H projection lists and predicates, named H<query>_...
 //   DS           TPC-DS projection lists and predicates over nullable columns, named DS<query>_...
 //
@@ -1543,6 +1544,63 @@ void add_ladder_cases(case_list& cases)
       std::string("LX_wide_sel_") + sel.label,
       [sel] { return cmp(ct::lt, ref(col::key(0)), make_int_const(sel.bound)); },
       /*all_cols=*/true);
+  }
+
+  // IN lists of N constants. The lengths of each type include the longest list NVRTC_JIT compares
+  // value by value and the shortest it passes as a Constant List (24 and 25 values, 8 and 9 for
+  // DECIMAL128 and strings, 4 and 5 for DOUBLE). The values are spread so that few rows match,
+  // whatever N is. The cuDF AST strategies compare every value for every row, and AST_JIT takes
+  // minutes to refuse a list of 2000 values: select NVRTC_JIT and MATERIALIZE for the long lists.
+  auto const in_list_of = [](node_ptr probe, int length, auto make_value) {
+    std::vector<node_ptr> values;
+    for (int k = 0; k < length; ++k) {
+      values.push_back(make_value(k));
+    }
+    return make_in(std::move(probe), std::move(values), /*negated=*/false);
+  };
+  auto const int_list = [=](int length) {
+    return in_list_of(ref_int32(), length, [](int k) { return make_int_const(k * 499); });
+  };
+  for (int length : {8, 24, 25, 64, 256, 2000}) {
+    cases.filter("LI_int32_" + std::to_string(length), [=] { return int_list(length); });
+  }
+  for (int length : {24, 25, 64, 256}) {
+    cases.filter("LI_int64_" + std::to_string(length), [=] {
+      return in_list_of(ref(col::la), length, [](int k) {
+        return make_bigint_const(k < 8 ? k * 100 : 1000 + k * 7);
+      });
+    });
+  }
+  for (int length : {4, 5, 24, 64, 256}) {
+    cases.filter("LI_double_" + std::to_string(length), [=] {
+      return in_list_of(ref_double(), length, [](int k) { return make_double_const(1.5 + k); });
+    });
+  }
+  for (int length : {8, 9, 24, 64, 256}) {
+    cases.filter("LI_dec128_" + std::to_string(length), [=] {
+      return in_list_of(ref(col::sum_sales), length, [](int k) {
+        return dec_const_of(col::sum_sales, 1 + k * 4999);
+      });
+    });
+  }
+  for (int length : {2, 8, 9, 20, 400}) {
+    cases.filter("LI_str_" + std::to_string(length), [=] {
+      auto zip5 = make_func(
+        fid::substring, list(ref(col::ca_zip), make_bigint_const(1), make_bigint_const(5)), t_str);
+      return in_list_of(std::move(zip5), length, [](int k) {
+        return make_str_const(std::to_string(zip_prefix(k * 7)));
+      });
+    });
+  }
+  // A Constant List behind an AND operand that leaves 1% and 50% of the rows undecided.
+  for (int length : {64, 2000}) {
+    for (auto const sel : {selectivity{"01", 10}, selectivity{"50", 500}}) {
+      cases.filter(
+        std::string("LI_and_sel_") + sel.label + "_int32_" + std::to_string(length), [=] {
+          return conj_and(
+            list(cmp(ct::lt, ref(col::key(0)), make_int_const(sel.bound)), int_list(length)));
+        });
+    }
   }
 }
 
