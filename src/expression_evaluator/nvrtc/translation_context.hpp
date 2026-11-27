@@ -73,6 +73,17 @@ struct scalar_constant_binding {
 };
 
 /**
+ * @brief Descriptor for a Constant List: the constants of one IN list that the kernel reads from a
+ *        device array, passed as its address and count (`l_{id}_ptr`, `l_{id}_len`).
+ */
+struct constant_list_binding {
+  std::size_t binding_id{0};       ///< Ordinal index among bound Constant Lists.
+  cudf::data_type element_type{};  ///< cuDF type of every value, which is the probe's.
+  std::vector<sirius::ast::constant const*> values;  ///< The non-NULL constants, borrowed from the
+                                                     ///< expression tree, in list order.
+};
+
+/**
  * @brief Descriptor for a %lit1%...%litN% LIKE (or CONTAINS) pattern matched by the
  *        word-at-a-time multi-literal matcher; passed by value as a kernel parameter (`lp_{id}`).
  */
@@ -113,8 +124,8 @@ inline constexpr std::size_t max_like_pattern_parameters = 8;
  * @c evaluate_filter_sink) consume. The contract between them is the generated text:
  *   - @c body_code() is a sequence of statements that evaluate the produced expressions for one
  *     row. It expects the row number `row` in scope and the kernel parameters that @c kernel_abi
- *     emits for this context (`in_N_*`, `c_N_*`, `lp_N`, and `in_N_chars_end` from the kernel
- *     prelude), plus `bool row_subquery_error` when @c has_subquery_error() is true. The
+ *     emits for this context (`in_N_*`, `c_N_*`, `lp_N`, `l_N_*`, and `in_N_chars_end` from the
+ *     kernel prelude), plus `bool row_subquery_error` when @c has_subquery_error() is true. The
  *     statements depend on nothing else a kernel has in scope (its thread, lane or item index)
  *     and store to no memory, so evaluating the same `row` again, in any thread, gives the same
  *     Register Values. @c evaluate_project_sink() relies on this to evaluate the last row in place
@@ -139,6 +150,8 @@ inline constexpr std::size_t max_like_pattern_parameters = 8;
  * `overflow_sites()` borrows nodes from the input expression trees. The trees
  * must outlive the context, and the sites must stay out of the compiled kernel
  * cache.
+ *
+ * `constant_lists()` borrows the constants of the input expression trees in the same way.
  */
 class translation_context {
  public:
@@ -182,6 +195,10 @@ class translation_context {
   [[nodiscard]] std::vector<like_pattern_binding> const& like_patterns() const noexcept
   {
     return _like_patterns;
+  }
+  [[nodiscard]] std::vector<constant_list_binding> const& constant_lists() const noexcept
+  {
+    return _constant_lists;
   }
   [[nodiscard]] std::size_t narrow_domain_comparison_count() const noexcept
   {
@@ -287,8 +304,8 @@ class translation_context {
    *
    * In @p position `condition` an operand that can raise must be skipped for the other rows, and
    * as a value it must run on every row. An operand that cannot raise is skipped for them when it
-   * computes a value or reads a string, and runs on every row when it only tests fixed-width
-   * inputs.
+   * computes a value, reads a string or searches a Constant List, and runs on every row when it
+   * only tests fixed-width inputs.
    */
   [[nodiscard]] bool skips_decided_rows(operand_mark mark,
                                         register_value const& operand,
@@ -398,11 +415,13 @@ class translation_context {
   std::vector<loaded_reference_entry> _loaded_references;
   std::vector<scalar_constant_binding> _constants;
   std::vector<like_pattern_binding> _like_patterns;
+  std::vector<constant_list_binding> _constant_lists;
   std::vector<overflow_site> _overflow_sites;
   std::vector<optional_fragment> _optional_fragments;
   std::size_t _narrow_domain_comparison_count{0};
   std::size_t _subquery_error_checks{0};
-  std::size_t _computed_values{0};  ///< Nodes produced that compute a value or yield a string.
+  std::size_t _computed_values{0};  ///< Nodes produced that compute a value or yield a string, and
+                                    ///< Constant Lists searched.
   std::string _prelude;
   std::string _body;
   std::size_t _next_var_id{0};

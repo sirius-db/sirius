@@ -88,6 +88,8 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
     test/cpp/expression_evaluator/test_like_multiliteral.cpp
     test/cpp/expression_evaluator/test_nvrtc_compile_failure.cpp
+    test/cpp/expression_evaluator/test_nvrtc_constant_list.cpp
+    test/cpp/expression_evaluator/test_nvrtc_in_list.cpp
     test/cpp/expression_evaluator/test_nvrtc_kernel_launches.cpp
     test/cpp/expression_evaluator/test_nvrtc_string_constant_cache.cpp
     test/cpp/expression_evaluator/test_nvrtc_translation.cpp
@@ -142,6 +144,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
     test/cpp/integration/test_gpu_execution_negate.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_in_list.cpp
     test/cpp/integration/test_gpu_execution_sql_errors.cpp
     test/cpp/integration/test_gpu_execution_round.cpp
     test/cpp/integration/test_gpu_execution_substring.cpp

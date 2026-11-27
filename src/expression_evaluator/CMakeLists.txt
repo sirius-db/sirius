@@ -8,9 +8,11 @@ target_sources(
           ast_op_counter.cpp
           expression_evaluator.cpp
           gpu_expression_translator.cpp
+          nvrtc/constant_list.cpp
           nvrtc/device_runtime/device_runtime_check.cu
           nvrtc/filter_sink.cpp
           nvrtc/kernel_abi.cpp
+          nvrtc/kernel_scalar.cpp
           nvrtc/overflow_site.cpp
           nvrtc/project_sink.cpp
           nvrtc/sink_launch.cpp

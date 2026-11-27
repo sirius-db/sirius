@@ -47,6 +47,20 @@ inline constexpr unsigned status_overflow_bit = 1U;
  */
 inline constexpr unsigned status_subquery_error_bit = 2U;
 
+/**
+ * @brief One string of a STRING Constant List: where its bytes start, counted from the first byte
+ *        of the list's block, and how many there are.
+ *
+ * The host's `encode_constant_list` writes the entries and the device runtime's
+ * `constant_list_contains` searches them, so both take the layout from here.
+ */
+struct str_list_entry {
+  int offset;
+  int len;
+};
+static_assert(sizeof(str_list_entry) == 8 && alignof(str_list_entry) == 4,
+              "a STRING Constant List block holds two 32-bit integers per entry");
+
 //===----------FACTS THE HOST AND THE KERNELS BOTH DECIDE BY----------===//
 // These are functions: unlike a function, a namespace-scope variable becomes an object in the
 // module of every kernel, used or not.

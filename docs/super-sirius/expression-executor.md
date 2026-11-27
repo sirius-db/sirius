@@ -154,11 +154,13 @@ The evaluator supports four strategies, selected via `policy.strategy` in the `e
 **Files:** `src/expression_evaluator/nvrtc/`. `supportability.cpp` plans what compiles;
 `translation_context.cpp` emits per-row CUDA statements over `(value, valid, overflow)` Register
 Values; `kernel_abi.cpp` derives both the kernel signature and the `cuLaunchKernel` argument
-array from one parameter table; `sink_launch.cpp` compiles, launches through `kernel_launches`
+array from one parameter table; `constant_list.cpp` decides which values of an IN list travel as a
+Constant List and encodes them; `sink_launch.cpp` compiles, launches through `kernel_launches`
 and reads status back;
 `project_sink.cpp` and `filter_sink.cpp` wrap the statements in the `ProjectSink` and
 `FilterSink` kernels. The device runtime the kernels are compiled behind lives in
-`device_runtime/*.cuh` (embedded at build time and also compiled by nvcc as a syntax check), and
+`device_runtime/*.cuh` (embedded at build time and also compiled by nvcc, which checks its syntax
+and the `static_assert`s of `device_runtime_check.cu`), and
 the optional fragments that only the kernels using them are compiled behind in
 `device_runtime/optional/*.cuh`.
 
@@ -182,15 +184,16 @@ the optional fragments that only the kernels using them are compiled behind in
   only the validity words tell such an item apart. A filter kernel holds two copies of the row
   body: full tiles run an unguarded one and only a tile cut short by the end of the batch checks
   `row < num_rows`. Neither kernel forces a row body to be unrolled: the item loops over full
-  tiles carry no unroll pragma, so unrolling is the compiler's choice and a large body (a LIKE, a
-  long IN list or OR chain of string comparisons) is not forced through it once per item. The
+  tiles carry no unroll pragma, so unrolling is the compiler's choice and a large body (a LIKE or a
+  long OR chain of string comparisons) is not forced through it once per item. The
   filter's partial-tile loop runs in at most one block per batch and is marked never to be
   unrolled. The speed of a light body rests on that choice, which was measured on NVRTC 13.4: it
   unrolls a comparison or two, and the same body kept rolled ran about twice as long, so
   re-measure the kernel time of the `LC_conj1` and `F03_rare_1pct` benchmark cases when the CUDA
   toolkit changes. It keeps a body of one to three string equalities rolled, and such a filter's
   kernels take 14 to 50 % longer than under a forced unroll. Forcing the unroll is no remedy: a
-  LIKE or a long string IN list then takes several times longer to compile and to run.
+  LIKE or a long chain of string comparisons then takes several times longer to compile and to
+  run.
 - **Null masks.** Input validity bits are loaded independently of the payload (a null row's slot
   still exists). A nullable output stores its payload for every row, valid or not. Its validity
   words come from one `__ballot_sync` per warp and row group, in which an item past the end of
@@ -221,9 +224,16 @@ the optional fragments that only the kernels using them are compiled behind in
   decided rows: `LG_rare_and_costly`, whose first operand leaves 1 % of the rows undecided, takes
   202 us with the branches and 681 us without. The branch is a loss where few warps are fully
   decided: `H16_q16_filter_part` takes 245 us with its string operands skipped and 218 us with
-  every operand run on every row.
+  every operand run on every row. The search of a Constant List (see below) is skipped for the
+  decided rows as well. Behind an operand that leaves 1 % of the rows undecided, a filter by a
+  list of 2000 integers takes 211 us with the branch and 294 us without, and one by 64 integers
+  107 us and 128 us (`LI_and_sel_01_int32_*`). Behind one that leaves half of the rows undecided
+  the long list still gains (277 us and 301 us) and the short one loses (159 us and 135 us,
+  `LI_and_sel_50_int32_*`).
 - **Constants** travel as kernel parameters so one compiled kernel serves every literal value;
-  only a constant's NULL-ness and the precision of a ROUND are baked into the source. Overflow
+  only a constant's NULL-ness, the precision of a ROUND and the number of values an IN list
+  compares one by one (at most the inline limit of **Constant Lists** below) are baked into the
+  source. Overflow
   and the null counts are read back once per evaluation through a pinned staging slab
   (`kernel_launches::read_status_words`), which is the one host synchronization of an
   evaluation; a projection whose outputs are statically non-null and cannot overflow does not
@@ -240,6 +250,14 @@ the optional fragments that only the kernels using them are compiled behind in
   the cache's stream once every launch that read it has finished, without a host wait. An upload
   that fails raises in the acquisition that ran it and leaves no entry behind; the acquisitions
   waiting for that copy upload the pool again, so none waits on an upload nobody is running.
+  The pool also holds the kernel's Constant Lists, after the string constants, each behind the
+  zero bytes that bring it to the alignment of its elements (16 bytes for DECIMAL128); the device
+  copy starts at a multiple of 256 bytes. The pool of a kernel without Constant Lists is its string
+  constants alone.
+- **Constant Lists.** DuckDB compares the probe of an IN list with every value by equality and joins the results with a Kleene OR (Sirius disables DuckDB's `IN_CLAUSE` rewrite, so every list arrives whole). A kernel that does the same in one statement per value grows with the list: 2000 INTEGER values are 1.4 MB of source that takes 15 s to compile and 4.3 ms to run over 16M rows, 400 strings take 8 s to compile and 348 ms to run, and every list length is a kernel of its own. `partition_in_list` (`constant_list.hpp`) therefore splits a list. The non-NULL constants that have exactly the cuDF type of the probe's Register Value form a Constant List when there are more of them than `constant_list_inline_limit`: `kernel_arguments` encodes them (`encode_constant_list`) into the kernel's constant pool, and the kernel takes their address and count (`l_N_ptr`, `l_N_len`) and searches them with one call of `eval_in_constant_list`. Every other value (a NULL, an expression, a constant of another type, and the constants of a list at or below the limit) is compared in a statement of its own, and the search is one more operand of the same Kleene OR, so NULLs, NOT IN, Overflow Poison and the rule that every value that can raise runs on every row need nothing new. Of several NULL constants only the first is compared. Neither the values of a Constant List nor their number are in the kernel source, so all long lists over one probe share a kernel: as a Constant List the 2000 values take 99 ms to compile, 165 KB of source and 0.29 ms to run, and the 400 strings 0.16 s and 0.58 ms.
+  - *Layout.* A fixed-width list is the array of its distinct values in ascending order, which a branch-free binary search reads (`constant_list_contains` in `device_runtime/arithmetic.cuh`): every row takes the same steps, and a NULL or poisoned probe, whose payload is unspecified, is a valid search key. FLOAT and DOUBLE use DuckDB's order and equality, in which NaN is above every other value, all NaNs are equal and `-0.0` equals `0.0`, so the array holds at most one NaN and one zero. A STRING list is one `abi::str_list_entry{offset, len}` per distinct string followed by the characters, ordered by length and then by bytes as unsigned values (`device_runtime/string.cuh`); a NULL or poisoned probe is not searched. A block holds no address, so equal lists are one pool entry however the SQL text orders or repeats the values.
+  - *Inline limits.* A list is compared value by value up to 24 constants, 8 for DECIMAL128 and for STRING, and 4 for DOUBLE. A fixed-width limit is the longest list whose comparisons took no longer than the search of a list one value longer, in a filter over 16M rows on a GB300 with NVRTC 13.4 (comparisons and search in us): INTEGER 97 and 108 at 16 values, 120 and 120 at 24, 135 and 121 at 32; BIGINT 122 and 134 at 16, 145 and 136 at 24; FLOAT 234 and 233 at 24; DECIMAL128 104 and 115 at 6, 118 and 116 at 8, 139 and 128 at 12; DOUBLE, whose equality is three double-precision comparisons, 182 and 241 at 2, 320 and 311 at 4, 472 and 373 at 6. For strings the faster form depends on the data, because a comparison ends at the first difference, which is often the length: with every list value as long as the probe (`LI_str_*`) the search is ahead from 4 values (269 and 254 us) and takes 307 us instead of 434 us at 9, while a prototype in which no list value had the probe's length measured the search 9 to 13 % behind for 2 to 7 values. The limit of 8 keeps the string lists of TPC-H compared value by value. The kernel of a list at or below its limit has no Constant List parameter and no search. The `LI_*` benchmark cases hold both sides of every limit; re-measure them when the CUDA toolkit or the GPU changes.
+  - *Host cost.* Each launch partitions the list, sorts and encodes its constants and looks the pool up by its bytes, which is O(n log n) and about 0.1 ms for 2000 integers (an evaluation over 1M rows takes 157 us, against 69 us for 64 values). Each value compared in the kernel costs the host about 2 us per evaluation to translate, which is what a list just above a limit saves.
 - **Kernel lifetime.** A sink launches its kernels only through `nvrtc::kernel_launches`, which
   takes each kernel's handle with the launch and gives it up only once the stream has passed that
   launch: after a wait for the stream (the status readback, or its destructor when an exception

@@ -50,6 +50,8 @@ namespace sirius::nvrtc {
 [[nodiscard]] std::string constant_param_name(std::size_t binding_id, std::string_view field);
 /** @brief `lp_{id}`: the by-value SWAR descriptor of bound LIKE pattern @p binding_id. */
 [[nodiscard]] std::string like_pattern_param_name(std::size_t binding_id);
+/** @brief `l_{id}_{field}`: a field of bound Constant List @p binding_id. */
+[[nodiscard]] std::string constant_list_param_name(std::size_t binding_id, std::string_view field);
 
 /** @brief One kernel parameter: its CUDA type spelling and identifier. */
 struct kernel_parameter {
@@ -67,6 +69,8 @@ struct kernel_parameter {
  *   - per bound LIKE pattern: `like_pattern_desc lp_N` by value;
  *   - per non-NULL constant: a string is `c_N_ptr` and `c_N_len`, anything else `c_N_val`. NULL
  *     constants have no parameter because their invalidity is written into the prelude.
+ *   - per Constant List: `l_N_ptr`, a pointer to the list's element type or, for a STRING list, to
+ *     `str_list_entry`, and `l_N_len`, the number of values.
  * A sink then appends its own parameters with @c add_sink_parameter and supplies their values in
  * the same order through @c kernel_arguments::add_sink_argument.
  */
@@ -108,6 +112,8 @@ class kernel_abi {
     CONSTANT_VALUE,
     CONSTANT_STRING_PTR,
     CONSTANT_STRING_LEN,
+    CONSTANT_LIST_PTR,
+    CONSTANT_LIST_LEN,
     SINK,
   };
 
@@ -135,13 +141,17 @@ class kernel_abi {
  * comes from a @c string_constant_cache; the object holds a lease on that copy, so it must be
  * destroyed only after the launch is queued. The object, the @c translation_context, and the input
  * table must outlive the launch.
+ *
+ * The pool also holds the Constant Lists, each as the block `encode_constant_list` gives, after the
+ * string constants and in table order, behind the zero bytes that bring it to its alignment.
  */
 class kernel_arguments {
  public:
   /**
    * @param string_constants The cache that serves the device copy of the string-constant pool; may
-   * be null only when the context has no non-empty string constant.
-   * @throws internal_exception if the context has a non-empty string constant but no cache
+   * be null only when the context has no non-empty string constant and no Constant List.
+   * @throws internal_exception if the context has a non-empty string constant or a Constant List
+   * but no cache
    */
   kernel_arguments(kernel_abi const& abi,
                    translation_context const& ctx,
@@ -179,10 +189,17 @@ class kernel_arguments {
     std::int32_t len{0};
   };
 
+  /** @brief Constant List storage. */
+  struct constant_list_storage {
+    void const* ptr{nullptr};
+    std::int32_t len{0};
+  };
+
   kernel_abi const& _abi;                                  ///< The kernel ABI.
   std::vector<input_storage> _inputs;                      ///< The input storage.
   std::vector<constant_storage> _constants;                ///< The constant storage.
   std::vector<string_constant_storage> _string_constants;  ///< The string constant storage.
+  std::vector<constant_list_storage> _constant_lists;      ///< The Constant List storage.
   std::optional<string_constant_cache::lease> _pool;       ///< The string-constant pool's copy.
   std::vector<void*> _pointers;                            ///< The pointers.
   std::size_t _sink_arguments_added{0};                    ///< The number of sink arguments added.

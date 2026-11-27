@@ -12,6 +12,8 @@ This document contains definitions of key terms and concepts used throughout the
 
 ## C
 
+**Constant List** - The distinct non-NULL constants of one IN list that have the type of the probe, passed to a fused NVRTC kernel as a device array and a count and searched there, so that neither the values nor their number are part of the kernel. Only lists longer than a measured limit are passed this way; shorter ones are compared value by value in the kernel.
+
 **CPU Replay** - Re-running a query on DuckDB's CPU engine after its GPU execution failed at runtime. DuckDB's outcome, including any SQL error, is final. Avoid: "fallback" (ambiguous with Plan-time Fallback and Downgrade).
 
 ## D

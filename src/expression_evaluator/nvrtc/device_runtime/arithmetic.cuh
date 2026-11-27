@@ -18,8 +18,9 @@
 
 /**
  * @file
- * @brief Kleene AND/OR, checked integer and floating-point arithmetic, abs, the division by a
- *        literal power of ten, round, and the numeric casts that do not involve decimals.
+ * @brief Kleene AND/OR, the search of a fixed-width Constant List, checked integer and
+ * floating-point arithmetic, abs, the division by a literal power of ten, round, and the numeric
+ * casts that do not involve decimals.
  *
  * Fragment 3 of the NVRTC expression evaluator device runtime.
  */
@@ -91,19 +92,19 @@ __device__ __forceinline__ reg_val<bool> eval_kleene_or(reg_val<bool> acc, reg_v
 //===----------FLOATING-POINT COMPARISON----------===//
 // DuckDB orders NaN above every other value, +inf included, and treats all NaNs as equal.
 template <typename T>
-__device__ __forceinline__ bool fp_is_nan(T v)
+__device__ __forceinline__ constexpr bool fp_is_nan(T v)
 {
   return v != v;
 }
 
 template <typename T>
-__device__ __forceinline__ bool eval_fp_eq(T a, T b)
+__device__ __forceinline__ constexpr bool eval_fp_eq(T a, T b)
 {
   return (fp_is_nan(a) && fp_is_nan(b)) || a == b;
 }
 
 template <typename T>
-__device__ __forceinline__ bool eval_fp_lt(T a, T b)
+__device__ __forceinline__ constexpr bool eval_fp_lt(T a, T b)
 {
   return !fp_is_nan(a) && (fp_is_nan(b) || a < b);
 }
@@ -112,6 +113,52 @@ template <typename T>
 __device__ __forceinline__ bool eval_fp_le(T a, T b)
 {
   return fp_is_nan(b) || (!fp_is_nan(a) && a <= b);
+}
+
+//===----------CONSTANT LIST----------===//
+/**
+ * @brief Whether @p value is one of the @p n values at @p list, the fixed-width Constant List of
+ *        an IN list.
+ *
+ * The search halves the candidates @p n times over whatever @p value is, so the rows of a warp
+ * take the same steps, and it is defined for every bit pattern of @p value.
+ *
+ * @pre @p n is at least 1, and the values ascend and are distinct under DuckDB's order and
+ *      equality of T: for FLOAT and DOUBLE, NaN is above every other value, all NaNs are equal and
+ *      `-0.0` equals `0.0`.
+ */
+template <typename T>
+__device__ __forceinline__ constexpr bool constant_list_contains(T value, T const* list, int32_t n)
+{
+  // The match, if there is one, is among the `candidates` values at `first`.
+  T const* first     = list;
+  int32_t candidates = n;
+  while (candidates > 1) {
+    int32_t const half = candidates >> 1;
+    if constexpr (is_floating_point_v<T>) {
+      first = eval_fp_lt(first[half - 1], value) ? first + half : first;
+    } else {
+      first = first[half - 1] < value ? first + half : first;
+    }
+    candidates -= half;
+  }
+  if constexpr (is_floating_point_v<T>) {
+    return eval_fp_eq(*first, value);
+  } else {
+    return *first == value;
+  }
+}
+
+/**
+ * @brief The operand of an IN list that tests @p probe against the list's Constant List: TRUE or
+ *        FALSE for a probe that is not NULL, and NULL for a NULL probe.
+ */
+template <typename T>
+__device__ __forceinline__ reg_val<bool> eval_in_constant_list(reg_val<T> probe,
+                                                               T const* __restrict__ list,
+                                                               int32_t n)
+{
+  return reg_val<bool>{constant_list_contains(probe.val, list, n), probe.valid, probe.overflow};
 }
 
 //===----------CHECKED ARITHMETIC----------===//

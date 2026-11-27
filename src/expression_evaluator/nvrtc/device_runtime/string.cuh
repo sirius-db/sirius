@@ -18,9 +18,10 @@
 
 /**
  * @file
- * @brief The @c str_view register and the string functions: comparison, lengths, prefix/suffix,
- *        contains, the generic backtracking LIKE matcher, the SWAR multi-literal LIKE matcher, and
- *        substring. The byte, UTF-8 and word-at-a-time primitives they share come first.
+ * @brief The @c str_view register and the string functions: comparison, the search of a STRING
+ * Constant List, lengths, prefix/suffix, contains, the generic backtracking LIKE matcher, the SWAR
+ * multi-literal LIKE matcher, and substring. The byte, UTF-8 and word-at-a-time primitives they
+ * share come first.
  *
  * Fragment 5 of the NVRTC expression evaluator device runtime.
  */
@@ -181,6 +182,7 @@ __device__ __forceinline__ int32_t find_byte_swar(char const* s,
 //===-------------------------------------------------------------------------===//
 // STRING FUNCTIONS:
 //  - COMPARISON
+//  - CONSTANT LIST
 //  - LENGTH
 //  - PREFIX / SUFFIX
 //  - CONTAINS
@@ -218,6 +220,54 @@ __device__ __forceinline__ bool operator>(str_view a, str_view b) { return str_v
 __device__ __forceinline__ bool operator>=(str_view a, str_view b)
 {
   return str_view_cmp(a, b) >= 0;
+}
+
+//===----------CONSTANT LIST----------===//
+using str_list_entry = sirius::nvrtc::abi::str_list_entry;
+
+/**
+ * @brief Whether @p value is one of the @p n strings of a STRING Constant List.
+ *
+ * @param entries The strings, ascending by length and then by their bytes as unsigned values, and
+ * distinct.
+ * @param block The first byte of the list's block, which the offsets of @p entries count from.
+ */
+__device__ __forceinline__ constexpr bool constant_list_contains(str_view value,
+                                                                 str_list_entry const* entries,
+                                                                 char const* block,
+                                                                 int32_t n)
+{
+  int32_t lo = 0;
+  int32_t hi = n;
+  while (lo < hi) {
+    int32_t const mid          = lo + ((hi - lo) >> 1);
+    str_list_entry const entry = entries[mid];
+    // Negative where the entry orders before `value`, zero where they are equal.
+    int order = entry.len - value.len;
+    for (int32_t i = 0; order == 0 && i < value.len; ++i) {
+      order = static_cast<int>(static_cast<uint8_t>(block[entry.offset + i])) -
+              static_cast<int>(static_cast<uint8_t>(value.ptr[i]));
+    }
+    if (order == 0) { return true; }
+    if (order < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return false;
+}
+
+/**
+ * @brief The operand of an IN list that tests @p probe against the list's Constant List at
+ *        @p list, whose block starts with its @p n entries.
+ */
+__device__ __forceinline__ reg_val<bool> eval_in_constant_list(
+  reg_val<str_view> probe, str_list_entry const* __restrict__ list, int32_t n)
+{
+  if (!probe.valid || probe.overflow) { return reg_val<bool>{false, probe.valid, probe.overflow}; }
+  return reg_val<bool>{
+    constant_list_contains(probe.val, list, reinterpret_cast<char const*>(list), n), true, false};
 }
 
 //===----------STRING LENGTH----------===//

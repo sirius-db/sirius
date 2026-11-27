@@ -59,7 +59,7 @@ struct sink_options {
   like_classifier classify_like{};  ///< The evaluator's memoized pattern classification.
   string_constant_cache const* string_constants{
     nullptr};  ///< The query's string-constant copies; required when a kernel has a non-empty
-               ///< string constant.
+               ///< string constant or a Constant List.
   bool fuse_multiply_add{false};  ///< Whether the kernels are compiled with fused multiply-add
                                   ///< (the `nvrtc_jit_fuse_multiply_add` setting).
 };

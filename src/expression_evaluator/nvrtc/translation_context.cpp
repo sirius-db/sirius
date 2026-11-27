@@ -21,6 +21,7 @@
 #include <expression/ast/constant_range.hpp>
 #include <expression/date_trunc_unit.hpp>
 #include <expression/substring_slice.hpp>
+#include <expression_evaluator/nvrtc/constant_list.hpp>
 #include <expression_evaluator/nvrtc/device_runtime/abi_constants.cuh>
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
 #include <expression_evaluator/nvrtc/supportability.hpp>
@@ -35,6 +36,7 @@
 #include <iterator>
 #include <limits>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 namespace sirius::nvrtc {
@@ -886,15 +888,33 @@ register_value translation_context::produce_coalesce(sirius::ast::coalesce const
 register_value translation_context::produce_in_list(sirius::ast::in_list const& expr)
 {
   auto const probe_reg = produce(*expr.probe);
+  auto operands        = partition_in_list(expr, probe_reg.device_type);
   auto const var_name  = next_var_name();
-  emit_reg_val("bool", var_name, "false", "false", "false");
+
+  // Whether `var_name` already holds the result of an operand for the next one to be ORed into.
+  bool has_operand = !operands.listed.empty();
+  if (has_operand) {
+    auto const binding_id = _constant_lists.size();
+    emit_reg_val_assign("bool",
+                        var_name,
+                        format("eval_in_constant_list({}, {}, {})",
+                               probe_reg.var_name,
+                               constant_list_param_name(binding_id, "ptr"),
+                               constant_list_param_name(binding_id, "len")));
+    _constant_lists.push_back(
+      constant_list_binding{binding_id, probe_reg.device_type, std::move(operands.listed)});
+    // The search is work on Register Values that an enclosing AND or OR skips for decided rows.
+    ++_computed_values;
+  } else {
+    emit_reg_val("bool", var_name, "false", "false", "false");
+  }
 
   bool can_ovf      = probe_reg.can_overflow;
   bool all_non_null = probe_reg.is_statically_non_null;
   auto const guard  = format("kleene_or_may_change({})", var_name);
-  for (std::size_t i = 0; i < expr.values.size(); ++i) {
+  for (auto const* value : operands.compared) {
     auto const mark    = mark_operand();
-    auto const val_reg = produce(*expr.values[i]);
+    auto const val_reg = produce(*value);
     can_ovf            = can_ovf || val_reg.can_overflow;
     all_non_null       = all_non_null && val_reg.is_statically_non_null;
 
@@ -914,7 +934,7 @@ register_value translation_context::produce_in_list(sirius::ast::in_list const& 
                      eq_var,
                      comparison_text(sirius::comparison_type::equal, probe_val, rhs_val, cmp_type),
                      overflow_expression({&probe_reg, &val_reg})));
-    if (i == 0) {
+    if (!std::exchange(has_operand, true)) {
       emit_line(format("{} = {};", var_name, eq_var));
     } else {
       emit_line(format("{0} = eval_kleene_or({0}, {1});", var_name, eq_var));

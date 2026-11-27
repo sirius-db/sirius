@@ -16,11 +16,19 @@
 
 #include <cudf/strings/strings_column_view.hpp>
 
+#include <rmm/aligned.hpp>
+
+#include <expression_evaluator/nvrtc/constant_list.hpp>
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
+#include <expression_evaluator/nvrtc/kernel_scalar.hpp>
 #include <sirius/exception.hpp>
 
+#include <algorithm>
+#include <concepts>
+#include <cstdint>
 #include <cstring>
 #include <format>
+#include <string_view>
 #include <variant>
 
 namespace sirius::nvrtc {
@@ -55,55 +63,25 @@ namespace {
   }
 }
 
-template <typename T>
-void store_bytes(std::uint8_t* dst, T const& v)
-{
-  std::memcpy(dst, &v, sizeof(v));
-}
-
+/** @brief Stores the kernel argument of the non-NULL, non-string constant @p binding at @p bytes.
+ */
 void store_constant_payload(scalar_constant_binding const& binding, std::uint8_t* bytes)
 {
-  switch (binding.device_type.id()) {
-    case cudf::type_id::INT8: store_bytes(bytes, std::get<std::int8_t>(binding.payload)); break;
-    case cudf::type_id::INT16: store_bytes(bytes, std::get<std::int16_t>(binding.payload)); break;
-    case cudf::type_id::INT32: store_bytes(bytes, std::get<std::int32_t>(binding.payload)); break;
-    case cudf::type_id::INT64: store_bytes(bytes, std::get<std::int64_t>(binding.payload)); break;
-    case cudf::type_id::UINT8: store_bytes(bytes, std::get<std::uint8_t>(binding.payload)); break;
-    case cudf::type_id::UINT16: store_bytes(bytes, std::get<std::uint16_t>(binding.payload)); break;
-    case cudf::type_id::UINT32: store_bytes(bytes, std::get<std::uint32_t>(binding.payload)); break;
-    case cudf::type_id::UINT64: store_bytes(bytes, std::get<std::uint64_t>(binding.payload)); break;
-    case cudf::type_id::FLOAT32: store_bytes(bytes, std::get<float>(binding.payload)); break;
-    case cudf::type_id::FLOAT64: store_bytes(bytes, std::get<double>(binding.payload)); break;
-    case cudf::type_id::BOOL8: store_bytes(bytes, std::get<bool>(binding.payload)); break;
-    case cudf::type_id::TIMESTAMP_DAYS:
-      store_bytes(bytes, std::get<sirius::date_value>(binding.payload).days);
-      break;
-    case cudf::type_id::TIMESTAMP_SECONDS:
-      store_bytes(bytes, std::get<sirius::timestamp_sec_value>(binding.payload).value);
-      break;
-    case cudf::type_id::TIMESTAMP_MILLISECONDS:
-      store_bytes(bytes, std::get<sirius::timestamp_ms_value>(binding.payload).value);
-      break;
-    case cudf::type_id::TIMESTAMP_MICROSECONDS:
-      store_bytes(bytes, std::get<sirius::timestamp_us_value>(binding.payload).value);
-      break;
-    case cudf::type_id::TIMESTAMP_NANOSECONDS:
-      store_bytes(bytes, std::get<sirius::timestamp_ns_value>(binding.payload).value);
-      break;
-    case cudf::type_id::DECIMAL32:
-      store_bytes(bytes, std::get<sirius::decimal32>(binding.payload).value);
-      break;
-    case cudf::type_id::DECIMAL64:
-      store_bytes(bytes, std::get<sirius::decimal64>(binding.payload).value);
-      break;
-    case cudf::type_id::DECIMAL128:
-      store_bytes(bytes, std::get<sirius::decimal128>(binding.payload).value);
-      break;
-    default:
-      throw not_implemented_exception("[nvrtc] Unsupported constant parameter type: {}",
-                                      cudf::type_to_name(binding.device_type));
-  }
+  std::visit(
+    [&]<typename T>(T const& value) {
+      if constexpr (std::same_as<T, std::string_view>) {
+        throw internal_exception("[nvrtc] a string constant has no by-value kernel argument");
+      } else {
+        std::memcpy(bytes, &value, sizeof(value));
+      }
+    },
+    to_kernel_scalar(binding.device_type, binding.payload));
 }
+
+// A Constant List block of 128-bit values is placed in the pool at a multiple of their alignment,
+// so the device copy of the pool has to start at one as well.
+static_assert(rmm::CUDA_ALLOCATION_ALIGNMENT % alignof(__int128_t) == 0,
+              "RMM aligns a string_constant_cache copy for every Constant List element type");
 
 }  // namespace
 
@@ -120,6 +98,11 @@ std::string constant_param_name(std::size_t binding_id, std::string_view field)
 std::string like_pattern_param_name(std::size_t binding_id)
 {
   return std::format("lp_{}", binding_id);
+}
+
+std::string constant_list_param_name(std::size_t binding_id, std::string_view field)
+{
+  return std::format("l_{}_{}", binding_id, field);
 }
 
 //===----------------------------------------------------------------------===//
@@ -166,6 +149,16 @@ kernel_abi::kernel_abi(translation_context const& ctx)
           cuda_type_name(cst.device_type),
           constant_param_name(id, "val"));
     }
+  }
+  for (auto const& list : ctx.constant_lists()) {
+    auto const id = list.binding_id;
+    add(source::CONSTANT_LIST_PTR,
+        id,
+        (list.element_type.id() == cudf::type_id::STRING ? std::string{"str_list_entry"}
+                                                         : cuda_type_name(list.element_type)) +
+          " const* __restrict__",
+        constant_list_param_name(id, "ptr"));
+    add(source::CONSTANT_LIST_LEN, id, "int32_t", constant_list_param_name(id, "len"));
   }
 }
 
@@ -215,7 +208,8 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
   : _abi(abi),
     _inputs(ctx.input_columns().size()),
     _constants(ctx.constants().size()),
-    _string_constants(ctx.constants().size())
+    _string_constants(ctx.constants().size()),
+    _constant_lists(ctx.constant_lists().size())
 {
   for (std::size_t i = 0; i < ctx.input_columns().size(); ++i) {
     auto const& binding = ctx.input_columns()[i];
@@ -249,12 +243,31 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
       pool.append(std::get<std::string>(cst.payload));
     }
   }
+  std::vector<std::size_t> list_offsets(ctx.constant_lists().size(), 0);
+  std::size_t pool_alignment = 1;
+  for (std::size_t i = 0; i < ctx.constant_lists().size(); ++i) {
+    auto const& list   = ctx.constant_lists()[i];
+    auto const encoded = encode_constant_list(list.element_type, list.values);
+    pool.resize(rmm::align_up(pool.size(), encoded.alignment), '\0');
+    list_offsets[i] = pool.size();
+    pool.append(encoded.bytes);
+    _constant_lists[i].len = encoded.count;
+    pool_alignment         = std::max(pool_alignment, encoded.alignment);
+  }
   char const* pool_data = nullptr;
   if (!pool.empty()) {
     if (string_constants == nullptr) {
-      throw internal_exception("[nvrtc] string constants need a string_constant_cache");
+      throw internal_exception(
+        "[nvrtc] string constants and Constant Lists need a string_constant_cache");
     }
     pool_data = _pool.emplace(string_constants->acquire(pool, stream)).data();
+    if (reinterpret_cast<std::uintptr_t>(pool_data) % pool_alignment != 0) {
+      throw internal_exception("[nvrtc] the constant pool's device copy is not aligned to {} bytes",
+                               pool_alignment);
+    }
+  }
+  for (std::size_t i = 0; i < list_offsets.size(); ++i) {
+    _constant_lists[i].ptr = pool_data + list_offsets[i];
   }
   for (std::size_t i = 0; i < ctx.constants().size(); ++i) {
     auto const& cst = ctx.constants()[i];
@@ -297,6 +310,12 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
         break;
       case kernel_abi::source::CONSTANT_STRING_LEN:
         _pointers.push_back(&_string_constants[s.index].len);
+        break;
+      case kernel_abi::source::CONSTANT_LIST_PTR:
+        _pointers.push_back(&_constant_lists[s.index].ptr);
+        break;
+      case kernel_abi::source::CONSTANT_LIST_LEN:
+        _pointers.push_back(&_constant_lists[s.index].len);
         break;
       case kernel_abi::source::SINK: break;  // supplied by add_sink_argument
     }
