@@ -199,7 +199,9 @@ It is used three ways:
   stay in the operator's port, where they can be spilled, until the boundaries are made.
   `distribute_plan()` sets a `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE`
   (`set_cross_rank_boundaries()`), which the operator asks instead of cutting its own sample:
-  `share()` in task 1, `ready()` when the task creator asks for a task, `make()` in task 2. It
+  `share()` in task 1, `ready()` when the task creator asks for a task, `make()` in task 2.
+  `share()` synchronizes its CUDA stream before it returns, since task 2 reads the rank's own
+  summary on another stream. It
   cannot be set again once the first task is claimed. Like an `EXCHANGE_SOURCE` it has no
   timeout of its own: a query that fails on any rank fails the gather on every rank. It keeps
   what it gathered for a retry of task 2, and frees it once the boundaries are made.

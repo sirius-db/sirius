@@ -108,6 +108,9 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
       stream,
       request.telemetry);
   }
+  // The task that makes the boundaries reads this summary on another stream, and the caller
+  // frees the key rows it was taken from: it is written before either.
+  CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
 
   {
     std::lock_guard lock{_mutex};
