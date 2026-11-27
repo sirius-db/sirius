@@ -158,6 +158,7 @@ struct CompileStats {
   std::uint64_t get_cubin_us{0};        ///< Microseconds fetching the cubin and freeing the program
   std::uint64_t loads{0};               ///< Cubins loaded, whether just compiled or read from disk
   std::uint64_t load_us{0};             ///< Microseconds in cuLibraryLoadData
+  std::uint64_t failed_compiles{0};     ///< Compilations NVRTC rejected or that gave an empty cubin
 };
 
 /** @brief Returns a snapshot of the process-wide `CompileStats`. Thread-safe. */

@@ -25,8 +25,10 @@
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
 #include <expression_evaluator/nvrtc/overflow_site.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -81,6 +83,30 @@ void emit_status_flag_or(std::string& out,
                          std::string_view status_array,
                          std::string_view status_bit);
 
+/** @brief The most bytes of NVRTC's diagnostics that `compile_failure_message` quotes. */
+inline constexpr std::size_t max_compile_diagnostic_bytes = 2048;
+
+/**
+ * @brief Returns the message of the exception that `compile_sink_kernel` throws when NVRTC rejects
+ *        a kernel.
+ *
+ * The message names the kernel and the failure, quotes the first lines of the diagnostics, and
+ * says where the kernel source is. It never holds the source itself, which is tens of kilobytes
+ * that every log line and client error quoting the exception would repeat.
+ *
+ * @param entry The kernel's entry symbol.
+ * @param error What the compile pipeline reports, for example the failing NVRTC call and its
+ * result.
+ * @param diagnostics NVRTC's log. More than `max_compile_diagnostic_bytes` of it is cut after the
+ * last whole line that fits, and the message states how many bytes it left out.
+ * @param dump_path The file that holds the kernel source, or nullopt when the source went to the
+ * debug log instead.
+ */
+[[nodiscard]] std::string compile_failure_message(std::string_view entry,
+                                                  std::string_view error,
+                                                  std::string_view diagnostics,
+                                                  std::optional<std::string_view> dump_path);
+
 /**
  * @brief Returns the compiled kernel @p entry whose source is the device runtime preamble followed
  *        by @p kernel_body, compiling it with NVRTC when neither this process nor the disk cache
@@ -98,7 +124,9 @@ void emit_status_flag_or(std::string& out,
  * result is that of the separately rounded operations DuckDB and the cuDF strategies run, whatever
  * multiply-add chain the expression holds.
  *
- * @throws internal_exception with the NVRTC log and the source when compilation fails.
+ * @throws internal_exception with the `compile_failure_message` when NVRTC rejects the source. The
+ * source is then in the file `SIRIUS_NVRTC_DUMP_DIR` received or, without one, logged once at debug
+ * level. Nothing here retries another way: the caller's query fails or takes CPU Replay.
  */
 [[nodiscard]] std::shared_ptr<codegen::jit::CompiledKernel const> compile_sink_kernel(
   std::string_view entry, std::string const& kernel_body, bool fuse_multiply_add);

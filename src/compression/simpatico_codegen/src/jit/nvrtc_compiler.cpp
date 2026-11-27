@@ -70,6 +70,7 @@ struct StageCounters {
   std::atomic<std::uint64_t> get_cubin_us{0};
   std::atomic<std::uint64_t> loads{0};
   std::atomic<std::uint64_t> load_us{0};
+  std::atomic<std::uint64_t> failed_compiles{0};
 };
 
 StageCounters g_stage_counters;
@@ -106,7 +107,8 @@ CompileStats compile_stats() noexcept
           read(g_stage_counters.compile_program_us),
           read(g_stage_counters.get_cubin_us),
           read(g_stage_counters.loads),
-          read(g_stage_counters.load_us)};
+          read(g_stage_counters.load_us),
+          read(g_stage_counters.failed_compiles)};
 }
 
 const detail::Digest& detail::cache_environment()
@@ -265,6 +267,7 @@ std::shared_ptr<const CompiledModule> detail::compile_request(const CompilationR
     std::string what =
       std::string("nvrtcCompileProgram failed: ") + nvrtcGetErrorString(compile_result);
     nvrtcDestroyProgram(&prog);
+    g_stage_counters.failed_compiles.fetch_add(1, std::memory_order_relaxed);
     throw CompileError(std::move(what), std::move(log), source);
   }
 
@@ -276,6 +279,7 @@ std::shared_ptr<const CompiledModule> detail::compile_request(const CompilationR
     NVRTC_OR_THROW(nvrtcGetCUBINSize(prog, &cubin_size));
     if (cubin_size == 0) {
       nvrtcDestroyProgram(&prog);
+      g_stage_counters.failed_compiles.fetch_add(1, std::memory_order_relaxed);
       throw CompileError("nvrtc produced empty cubin", std::move(log), source);
     }
     cubin.resize(cubin_size);

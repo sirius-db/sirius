@@ -34,7 +34,10 @@
 #include <iterator>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -63,18 +66,24 @@ int cached_arch_cc_for_current_device()
  *        with @c nvcc --resource-usage).
  *
  * @note Resolved once per process; unset disables the dump.
+ *
+ * @return The path of the file written, or nullopt when the dump is disabled or the write failed.
  */
-void maybe_dump_kernel_source(std::string_view entry, std::string const& source)
+std::optional<std::string> maybe_dump_kernel_source(std::string_view entry,
+                                                    std::string const& source)
 {
   static std::string const dir = []() -> std::string {
     char const* env = std::getenv("SIRIUS_NVRTC_DUMP_DIR");
     return (env != nullptr && *env != '\0') ? std::string(env) : std::string{};
   }();
-  if (dir.empty()) { return; }
+  if (dir.empty()) { return std::nullopt; }
   static std::atomic<unsigned> seq{0};
-  auto const path = std::format("{}/{}_{}.cu", dir, seq.fetch_add(1), entry);
+  auto path = std::format("{}/{}_{}.cu", dir, seq.fetch_add(1), entry);
   std::ofstream out(path, std::ios::binary);
   out << source;
+  out.close();
+  if (!out) { return std::nullopt; }
+  return path;
 }
 
 /**
@@ -253,6 +262,34 @@ void emit_status_flag_or(std::string& out,
     status_bit);
 }
 
+std::string compile_failure_message(std::string_view entry,
+                                    std::string_view error,
+                                    std::string_view diagnostics,
+                                    std::optional<std::string_view> dump_path)
+{
+  auto quoted = diagnostics;
+  if (quoted.size() > max_compile_diagnostic_bytes) {
+    quoted = quoted.substr(0, max_compile_diagnostic_bytes);
+    // Keep whole lines; a first line longer than the bound is cut where the bound falls.
+    if (auto const line_end = quoted.rfind('\n'); line_end != std::string_view::npos) {
+      quoted = quoted.substr(0, line_end + 1);
+    }
+  }
+  auto message = std::format("[nvrtc] kernel '{}' failed to compile: {}\n{}", entry, error, quoted);
+  if (!message.ends_with('\n')) { message.push_back('\n'); }
+  if (quoted.size() < diagnostics.size()) {
+    message +=
+      std::format("... ({} more bytes of diagnostics)\n", diagnostics.size() - quoted.size());
+  }
+  message += "Kernel source: ";
+  if (dump_path) {
+    message += *dump_path;
+  } else {
+    message += "logged at debug level; set SIRIUS_NVRTC_DUMP_DIR to write it to a file";
+  }
+  return message;
+}
+
 std::shared_ptr<codegen::jit::CompiledKernel const> compile_sink_kernel(
   std::string_view entry, std::string const& kernel_body, bool fuse_multiply_add)
 {
@@ -266,14 +303,18 @@ std::shared_ptr<codegen::jit::CompiledKernel const> compile_sink_kernel(
   std::string source;
   source.reserve(runtime.size() + kernel_body.size());
   source.append(runtime).append(kernel_body);
-  maybe_dump_kernel_source(entry, source);
+  auto const dump_path = maybe_dump_kernel_source(entry, source);
   try {
     auto kernel =
       codegen::jit::KernelCache::instance().get_or_compile_plain(source, std::string(entry), opts);
     sink_table().insert(entry, kernel_body, opts, generation, kernel);
     return kernel;
   } catch (codegen::jit::CompileError const& err) {
-    throw internal_exception("[nvrtc] {}\nLog:\n{}\nSource:\n{}", err.what(), err.log, err.source);
+    if (!dump_path) {
+      SIRIUS_LOG_DEBUG(
+        "[nvrtc] source of kernel '{}', which failed to compile:\n{}", entry, source);
+    }
+    throw internal_exception(compile_failure_message(entry, err.what(), err.log, dump_path));
   }
 }
 

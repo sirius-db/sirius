@@ -277,6 +277,17 @@ the optional fragments that only the kernels using them are compiled behind in
   cached in memory and on disk (`SIMPATICO_JIT_CACHE_DIR`), one module per source: pipeline
   threads that need the same kernel at once wait for a single compilation.
   `SIRIUS_NVRTC_DUMP_DIR` writes every generated source for inspection.
+  A kernel that NVRTC rejects is a bug in the code generator. `compile_sink_kernel` raises
+  `sirius::internal_exception` with the kernel's entry name, the pipeline's error, at most 2 KB of
+  NVRTC's diagnostics cut at a line end, and where the source is (`compile_failure_message`): the
+  dump file when `SIRIUS_NVRTC_DUMP_DIR` is set, otherwise the debug log, to which the source is
+  written once. The message never holds the source, which is tens of kilobytes that every log line
+  and client error quoting the exception would repeat. The evaluator does not retry such a kernel
+  on the materialize path, whose overflow and zero-divisor results differ (see
+  [SQL errors](#sql-errors)). `codegen::jit::CompileStats::failed_compiles` counts the rejected
+  compilations, and `sirius_unittest` fails when one happens in a test case that is not tagged
+  `[compile_failure]`, because a SQL test that expects CPU Replay passes whether its kernel
+  overflowed or failed to compile.
   Every line of the preamble costs every kernel about 0.1 ms per kilobyte of code, used or not,
   and a namespace-scope variable or a static data member becomes an object in every kernel's
   module, which is why the runtime's constants are functions. Code that few kernels need is
@@ -335,7 +346,7 @@ pass an explicit policy.
 
 ## SQL errors
 
-The evaluator raises `sirius::invalid_input_exception` for a SQL error it detects: an overflow, a conversion out of range, or an Overflow Poison that reaches the NVRTC Sink. Such an error is a hint. Transparent execution answers every GPU error other than a user interrupt with CPU Replay where replay is available, and DuckDB's result or error is final, because a GPU-detected error cannot in general prove that DuckDB would raise (see rules 1 and 3 below). No exception class selects that policy, so a new check throws `sirius::invalid_input_exception` and adds no handler of its own.
+The evaluator raises `sirius::invalid_input_exception` for a SQL error it detects: an overflow, a conversion out of range, or an Overflow Poison that reaches the NVRTC Sink. Such an error is a hint. Transparent execution answers every GPU error other than a user interrupt with CPU Replay where replay is available, and DuckDB's result or error is final, because a GPU-detected error cannot in general prove that DuckDB would raise (see rules 1 and 3 below). No exception class selects that policy, so a new check throws `sirius::invalid_input_exception` and adds no handler of its own. An NVRTC kernel that fails to compile raises `sirius::internal_exception` and takes the same path: CPU Replay is its only recovery, and without replay the query fails with the bounded message described under "Compile time" above.
 
 The evaluator's contract relative to DuckDB, which new operators and tests use as their oracle:
 
