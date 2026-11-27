@@ -742,6 +742,9 @@ TEST_CASE("sharing a sample does not wait, and the last sample in wakes every wo
 
 TEST_CASE("a shared sample is written when share() returns", "[exchange][collectives]")
 {
+  // The sharing task's stream. Declared first: the summary is allocated on it, and the hook and
+  // the workers free it. Non-blocking, so nothing on the legacy default stream waits behind it.
+  rmm::cuda_stream busy{rmm::cuda_stream::flags::non_blocking};
   worker_t const world = 2;
   workers c(world);
   sirius::op::sample_all_gather_boundaries hook(
@@ -755,9 +758,7 @@ TEST_CASE("a shared sample is written when share() returns", "[exchange][collect
   sirius::op::cross_worker_sort_boundaries::request const mine{keys->view(), 1 << 20, 1 << 20, 4, {}};
   REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
 
-  // Work queued on the sharing task's stream ahead of the summary, as the merge of the key rows
-  // is. Non-blocking, so nothing on the legacy default stream waits behind it.
-  rmm::cuda_stream busy{rmm::cuda_stream::flags::non_blocking};
+  // Work queued on that stream ahead of the summary, as the merge of the key rows is.
   auto const sleep_a_while = [](void*) {
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
   };
