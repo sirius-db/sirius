@@ -20,7 +20,7 @@
 
 #include <cuda/stream>
 
-#include <expression_evaluator/nvrtc/string_constant_cache.hpp>
+#include <expression_evaluator/nvrtc/constant_pool_cache.hpp>
 #include <expression_evaluator/nvrtc/translation_context.hpp>
 
 #include <array>
@@ -138,7 +138,7 @@ class kernel_abi {
  *
  * The translation-owned values are bound on construction from the input table and the context's
  * constants. The string constants are concatenated, in table order, into one pool whose device copy
- * comes from a @c string_constant_cache; the object holds a lease on that copy, so it must be
+ * comes from a @c constant_pool_cache; the object holds a lease on that copy, so it must be
  * destroyed only after the launch is queued. The object, the @c translation_context, and the input
  * table must outlive the launch.
  *
@@ -148,7 +148,7 @@ class kernel_abi {
 class kernel_arguments {
  public:
   /**
-   * @param string_constants The cache that serves the device copy of the string-constant pool; may
+   * @param constant_pools The cache that serves the device copy of the constant pool; may
    * be null only when the context has no non-empty string constant and no Constant List.
    * @throws internal_exception if the context has a non-empty string constant or a Constant List
    * but no cache
@@ -156,7 +156,7 @@ class kernel_arguments {
   kernel_arguments(kernel_abi const& abi,
                    translation_context const& ctx,
                    cudf::table_view const& input,
-                   string_constant_cache const* string_constants,
+                   constant_pool_cache const* constant_pools,
                    ::cuda::stream_ref stream);
 
   /** @brief Supplies the next sink-owned parameter value; @p host_value must outlive the launch. */
@@ -200,7 +200,7 @@ class kernel_arguments {
   std::vector<constant_storage> _constants;                ///< The constant storage.
   std::vector<string_constant_storage> _string_constants;  ///< The string constant storage.
   std::vector<constant_list_storage> _constant_lists;      ///< The Constant List storage.
-  std::optional<string_constant_cache::lease> _pool;       ///< The string-constant pool's copy.
+  std::optional<constant_pool_cache::lease> _pool;         ///< The constant pool's copy.
   std::vector<void*> _pointers;                            ///< The pointers.
   std::size_t _sink_arguments_added{0};                    ///< The number of sink arguments added.
 };

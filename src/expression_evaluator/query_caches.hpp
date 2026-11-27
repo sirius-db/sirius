@@ -17,7 +17,7 @@
 #pragma once
 
 #include "expression_evaluator/like_multiliteral.hpp"
-#include "expression_evaluator/nvrtc/string_constant_cache.hpp"
+#include "expression_evaluator/nvrtc/constant_pool_cache.hpp"
 
 #include <memory>
 #include <utility>
@@ -35,26 +35,26 @@ namespace sirius {
  * lives exactly as long as the query.
  */
 struct expression_query_caches {
-  /** @brief Caches for code without Sirius memory spaces; see `nvrtc::string_constant_cache`. */
+  /** @brief Caches for code without Sirius memory spaces; see `nvrtc::constant_pool_cache`. */
   expression_query_caches() = default;
 
   /** @brief Caches whose device copies are charged to @p gpu_spaces, which must outlive them. */
   explicit expression_query_caches(std::vector<cucascade::memory::memory_space const*> gpu_spaces)
-    : string_constants(std::move(gpu_spaces))
+    : constant_pools(std::move(gpu_spaces))
   {
   }
 
   /** @brief Classified multi-literal LIKE patterns. */
   like_multiliteral_cache like_patterns;
-  /** @brief Device copies of the string constants of `NVRTC_JIT` kernels. */
-  nvrtc::string_constant_cache string_constants;
+  /** @brief Device copies of the string constants and Constant Lists of `NVRTC_JIT` kernels. */
+  nvrtc::constant_pool_cache constant_pools;
 };
 
 /**
  * @brief Returns @p caches, or new caches private to the caller when @p caches is null.
  *
  * Only code outside a query, such as a unit test, passes null: private caches cost nothing until
- * a kernel acquires a string constant, and then upload it once per owner instead of once per query.
+ * a kernel acquires a constant pool, and then upload it once per owner instead of once per query.
  */
 [[nodiscard]] inline std::shared_ptr<expression_query_caches const> query_caches_or_private(
   std::shared_ptr<expression_query_caches const> caches)

@@ -46,8 +46,8 @@
 
 #include <catch.hpp>
 #include <expression_evaluator/nvrtc/constant_list.hpp>
+#include <expression_evaluator/nvrtc/constant_pool_cache.hpp>
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
-#include <expression_evaluator/nvrtc/string_constant_cache.hpp>
 #include <helper/logical_type.hpp>
 #include <sirius/exception.hpp>
 
@@ -74,11 +74,11 @@ struct device_fixture {
   // Stream-ordered, so that freeing a sink's buffers never waits on the host for the stream.
   rmm::mr::cuda_async_memory_resource mr;
   rmm::cuda_stream stream;
-  sirius::nvrtc::string_constant_cache constants;
+  sirius::nvrtc::constant_pool_cache constants;
 
   [[nodiscard]] sirius::nvrtc::sink_options options() const
   {
-    return sirius::nvrtc::sink_options{.string_constants = &constants};
+    return sirius::nvrtc::sink_options{.constant_pools = &constants};
   }
 };
 

@@ -59,11 +59,11 @@ void create_string_table(StringConstantsFixture& fx, sirius::test::scratch_dir c
 
 TEST_CASE_METHOD(StringConstantsFixture,
                  "gpu_execution string constants match the CPU across many batches",
-                 "[integration][gpu_execution][string_constant_cache]")
+                 "[integration][gpu_execution][constant_pool_cache]")
 {
   auto const strategy = GENERATE(sirius::test::each_expression_evaluator_strategy());
   CAPTURE(strategy);
-  sirius::test::scratch_dir const dir{"string_constants"};
+  sirius::test::scratch_dir const dir{"constant_pools"};
   create_string_table(*this, dir);
   sirius::test::scoped_setting const scan_batch{*con, "scan_task_batch_size", 16384};
   sirius::test::scoped_expression_evaluator_strategy const strategy_guard{*con, strategy};
@@ -82,7 +82,7 @@ TEST_CASE_METHOD(StringConstantsFixture,
 
 TEST_CASE_METHOD(StringConstantsFixture,
                  "gpu_execution nvrtc_jit reuses one kernel for different string literals",
-                 "[integration][gpu_execution][string_constant_cache][nvrtc_jit]")
+                 "[integration][gpu_execution][constant_pool_cache][nvrtc_jit]")
 {
   sirius::test::scratch_dir const dir{"string_constant_literals"};
   create_string_table(*this, dir);
@@ -100,7 +100,7 @@ TEST_CASE_METHOD(StringConstantsFixture,
 TEST_CASE_METHOD(StringConstantsFixture,
                  "gpu_execution nvrtc_jit runs the next query after a two-kernel string filter "
                  "raises DuckDB's error",
-                 "[integration][gpu_execution][string_constant_cache][nvrtc_jit]")
+                 "[integration][gpu_execution][constant_pool_cache][nvrtc_jit]")
 {
   sirius::test::scratch_dir const dir{"string_constant_errors"};
   // Row groups of two filter tiles, so with a 16 KiB scan target every batch takes a predicate and

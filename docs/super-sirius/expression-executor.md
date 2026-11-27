@@ -242,7 +242,7 @@ the optional fragments that only the kernels using them are compiled behind in
 - **Overflow messages.** The status words say only that Overflow Poison reached the NVRTC Sink. `translation_context` records each Overflow Site it emits outside TRY, other than a TRY_CAST's own conversion, and `kernel_launches::read_status_words` names it in the error (`Overflow in NVRTC evaluation of abs(INTEGER) -> INTEGER`), or lists up to four candidates when the kernel holds several distinct sites. The error reads `Overflow or division by zero` when one of them is a division or modulo. The record stays on the host: the kernel source, its registers and its cache key do not change.
 - **String constants** are passed as a device pointer and a length (`c_N_ptr`, `c_N_len`). A
   kernel's string constants are concatenated into one pool, which the query's
-  `nvrtc::string_constant_cache` (in the `expression_query_caches` shared through the pipeline
+  `nvrtc::constant_pool_cache` (in the `expression_query_caches` shared through the pipeline
   build context) uploads once per device, on a stream of its own; each launch's stream waits for
   that upload on the device, so a batch neither allocates device memory for its constants nor
   copies them or blocks the host on them. Each copy is charged to its device's GPU memory space,

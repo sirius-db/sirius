@@ -38,7 +38,7 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
-#include <expression_evaluator/nvrtc/string_constant_cache.hpp>
+#include <expression_evaluator/nvrtc/constant_pool_cache.hpp>
 #include <expression_evaluator/query_caches.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
 #include <sirius/exception.hpp>
@@ -64,7 +64,7 @@
 #include <utility>
 #include <vector>
 
-using sirius::nvrtc::string_constant_cache;
+using sirius::nvrtc::constant_pool_cache;
 using sirius::test::stream_gate;
 using namespace sirius::expr_test;
 
@@ -199,7 +199,7 @@ class watched_threads {
     auto const deadline = std::chrono::steady_clock::now() + limit;
     for (std::size_t waited = 0; waited < _threads.size(); ++waited) {
       if (!_finished.try_acquire_until(deadline)) {
-        std::fputs("string_constant_cache test: a thread did not finish in time\n", stderr);
+        std::fputs("constant_pool_cache test: a thread did not finish in time\n", stderr);
         std::abort();
       }
     }
@@ -274,12 +274,12 @@ sirius::expression_evaluator nvrtc_evaluator(
 
 }  // namespace
 
-TEST_CASE("string_constant_cache - one upload per pool serves every stream of a device",
-          "[nvrtc_jit][string_constant_cache]")
+TEST_CASE("constant_pool_cache - one upload per pool serves every stream of a device",
+          "[nvrtc_jit][constant_pool_cache]")
 {
   rmm::cuda_stream upload_stream;
   rmm::cuda_stream consumer_stream;
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
 
   auto const uploaded = cache.acquire(mixed_pool, upload_stream);
   auto const reused   = cache.acquire(mixed_pool, consumer_stream);
@@ -290,15 +290,15 @@ TEST_CASE("string_constant_cache - one upload per pool serves every stream of a 
   CHECK(read_back(reused.data(), mixed_pool.size(), consumer_stream) == mixed_pool);
 }
 
-TEST_CASE("string_constant_cache - the upload does not wait for work queued on the caller's stream",
-          "[nvrtc_jit][string_constant_cache]")
+TEST_CASE("constant_pool_cache - the upload does not wait for work queued on the caller's stream",
+          "[nvrtc_jit][constant_pool_cache]")
 {
   rmm::cuda_stream blocked_stream;
   rmm::cuda_stream other_stream;
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
   stream_gate gate(blocked_stream);
 
-  std::optional<string_constant_cache::lease> blocked;
+  std::optional<constant_pool_cache::lease> blocked;
   {
     auto const before = std::chrono::steady_clock::now();
     blocked.emplace(cache.acquire(mixed_pool, blocked_stream));
@@ -312,11 +312,11 @@ TEST_CASE("string_constant_cache - the upload does not wait for work queued on t
   CHECK(read_back(blocked->data(), mixed_pool.size(), blocked_stream) == mixed_pool);
 }
 
-TEST_CASE("string_constant_cache - the source bytes may change once acquire returns",
-          "[nvrtc_jit][string_constant_cache]")
+TEST_CASE("constant_pool_cache - the source bytes may change once acquire returns",
+          "[nvrtc_jit][constant_pool_cache]")
 {
   rmm::cuda_stream stream;
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
   std::string source = mixed_pool;
 
   auto const copy = cache.acquire(source, stream);
@@ -325,11 +325,11 @@ TEST_CASE("string_constant_cache - the source bytes may change once acquire retu
   CHECK(read_back(copy.data(), mixed_pool.size(), stream) == mixed_pool);
 }
 
-TEST_CASE("string_constant_cache - distinct pools are uploaded separately",
-          "[nvrtc_jit][string_constant_cache]")
+TEST_CASE("constant_pool_cache - distinct pools are uploaded separately",
+          "[nvrtc_jit][constant_pool_cache]")
 {
   rmm::cuda_stream stream;
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
 
   auto const first  = cache.acquire("alpha", stream);
   auto const second = cache.acquire("beta", stream);
@@ -342,9 +342,9 @@ TEST_CASE("string_constant_cache - distinct pools are uploaded separately",
 }
 
 TEST_CASE(
-  "string_constant_cache - destruction returns before the work queued under a lease completes, "
+  "constant_pool_cache - destruction returns before the work queued under a lease completes, "
   "and that work still reads the copy",
-  "[nvrtc_jit][string_constant_cache]")
+  "[nvrtc_jit][constant_pool_cache]")
 {
   rmm::cuda_stream stream;
   // Pinned, so that the read queues behind the gate instead of waiting for it on the host.
@@ -352,7 +352,7 @@ TEST_CASE(
   REQUIRE(cudaMallocHost(&pinned, mixed_pool.size()) == cudaSuccess);
   std::unique_ptr<char, decltype(&cudaFreeHost)> const host{pinned, &cudaFreeHost};
   auto const manager = make_engine_like_manager();
-  std::optional<string_constant_cache> cache{
+  std::optional<constant_pool_cache> cache{
     std::in_place,
     std::vector<cucascade::memory::memory_space const*>{
       manager->get_memory_space(cucascade::memory::Tier::GPU, 0)}};
@@ -375,11 +375,11 @@ TEST_CASE(
   CHECK(std::string(host.get(), mixed_pool.size()) == mixed_pool);
 }
 
-TEST_CASE("string_constant_cache - concurrent acquisitions of one pool share one upload",
-          "[nvrtc_jit][string_constant_cache]")
+TEST_CASE("constant_pool_cache - concurrent acquisitions of one pool share one upload",
+          "[nvrtc_jit][constant_pool_cache]")
 {
   constexpr int thread_count = 8;
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
   std::latch start{thread_count};
   std::vector<char const*> copies(thread_count);
   std::vector<std::string> read(thread_count);
@@ -406,9 +406,9 @@ TEST_CASE("string_constant_cache - concurrent acquisitions of one pool share one
 }
 
 TEST_CASE(
-  "string_constant_cache - a cache over a GPU memory space charges its copies to the space for "
+  "constant_pool_cache - a cache over a GPU memory space charges its copies to the space for "
   "its own lifetime, never to the calling thread's reservation",
-  "[nvrtc_jit][string_constant_cache]")
+  "[nvrtc_jit][constant_pool_cache]")
 {
   // Per-thread tracking charges every allocation a thread makes through the space's allocator to
   // the reservation attached to that thread.
@@ -423,7 +423,7 @@ TEST_CASE(
   REQUIRE(charged->attach_reservation_to_tracker(stream, std::move(task_reservation)));
   auto const unrelated = charged->get_total_allocated_bytes();
 
-  std::optional<string_constant_cache> cache{
+  std::optional<constant_pool_cache> cache{
     std::in_place, std::vector<cucascade::memory::memory_space const*>{space}};
   {
     auto const copy = cache->acquire(mixed_pool, stream);
@@ -440,15 +440,15 @@ TEST_CASE(
   stream.synchronize();
 }
 
-TEST_CASE("string_constant_cache - an acquisition that fails leaves no upload behind",
-          "[nvrtc_jit][string_constant_cache]")
+TEST_CASE("constant_pool_cache - an acquisition that fails leaves no upload behind",
+          "[nvrtc_jit][constant_pool_cache]")
 {
   bool fail = true;
   allocation_hook const hook{[&] {
     if (std::exchange(fail, false)) { throw rmm::out_of_memory("injected allocation failure"); }
   }};
   rmm::cuda_stream stream;
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
 
   CHECK_THROWS_AS(cache.acquire(mixed_pool, stream), rmm::out_of_memory);
   CHECK(cache.upload_count_for_testing() == 0);
@@ -459,9 +459,9 @@ TEST_CASE("string_constant_cache - an acquisition that fails leaves no upload be
 }
 
 TEST_CASE(
-  "string_constant_cache - an upload that fails releases the acquisitions waiting for it, and one "
+  "constant_pool_cache - an upload that fails releases the acquisitions waiting for it, and one "
   "of them uploads the pool",
-  "[nvrtc_jit][string_constant_cache]")
+  "[nvrtc_jit][constant_pool_cache]")
 {
   // The first allocation, which is the first upload's, waits for the test and then fails.
   std::atomic<int> allocations{0};
@@ -473,9 +473,9 @@ TEST_CASE(
     fail_upload.acquire();
     throw rmm::out_of_memory("injected allocation failure");
   }};
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
   std::array<rmm::cuda_stream, 3> streams;
-  std::array<std::optional<string_constant_cache::lease>, 3> leases;
+  std::array<std::optional<constant_pool_cache::lease>, 3> leases;
   std::array<std::atomic<bool>, 3> out_of_memory{};
   watched_threads threads;
   auto const acquire_on_thread = [&](std::size_t who) {
@@ -511,9 +511,9 @@ TEST_CASE(
 }
 
 TEST_CASE(
-  "string_constant_cache - every acquisition returns or throws while uploads keep failing under "
+  "constant_pool_cache - every acquisition returns or throws while uploads keep failing under "
   "concurrent acquisitions",
-  "[nvrtc_jit][string_constant_cache]")
+  "[nvrtc_jit][constant_pool_cache]")
 {
   constexpr int thread_count = 8;
   constexpr int round_count  = 200;
@@ -526,7 +526,7 @@ TEST_CASE(
     }
   }};
   // Every round starts on a new cache, once the threads hold no lease of the previous one.
-  std::optional<string_constant_cache> cache;
+  std::optional<constant_pool_cache> cache;
   std::barrier round_start{thread_count, [&]() noexcept { cache.emplace(); }};
   std::atomic<int> acquired{0};
   std::atomic<int> out_of_memory{0};
@@ -563,20 +563,20 @@ TEST_CASE(
   CHECK(wrong == 0);
 }
 
-TEST_CASE("string_constant_cache - an empty pool is rejected", "[nvrtc_jit][string_constant_cache]")
+TEST_CASE("constant_pool_cache - an empty pool is rejected", "[nvrtc_jit][constant_pool_cache]")
 {
   rmm::cuda_stream stream;
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
   CHECK_THROWS_AS(cache.acquire({}, stream), sirius::internal_exception);
   CHECK(cache.upload_count_for_testing() == 0);
 }
 
-TEST_CASE("string_constant_cache - every device gets its own copy",
-          "[nvrtc_jit][string_constant_cache][multi_gpu]")
+TEST_CASE("constant_pool_cache - every device gets its own copy",
+          "[nvrtc_jit][constant_pool_cache][multi_gpu]")
 {
   int device_count = 0;
   REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
-  string_constant_cache const cache;
+  constant_pool_cache const cache;
   std::set<char const*> copies;
   for (int device = 0; device < device_count; ++device) {
     rmm::cuda_set_device_raii const on_device{rmm::cuda_device_id{device}};
@@ -594,7 +594,7 @@ TEST_CASE("string_constant_cache - every device gets its own copy",
 
 TEST_CASE(
   "NVRTC_JIT - evaluators of one query upload a string-constant pool once over many batches",
-  "[nvrtc_jit][string_constant_cache]")
+  "[nvrtc_jit][constant_pool_cache]")
 {
   std::string const long_literal(300, 'L');
   std::string const with_nul("a\0b", 3);
@@ -640,11 +640,11 @@ TEST_CASE(
       }
     }
   }
-  CHECK(caches->string_constants.upload_count_for_testing() == 1);
+  CHECK(caches->constant_pools.upload_count_for_testing() == 1);
 }
 
 TEST_CASE("NVRTC_JIT - different string literals share one kernel",
-          "[nvrtc_jit][string_constant_cache]")
+          "[nvrtc_jit][constant_pool_cache]")
 {
   auto const column = make_strings({"alpha", "a much longer literal", "beta"});
   cudf::table_view const input{{column->view()}};
@@ -660,5 +660,5 @@ TEST_CASE("NVRTC_JIT - different string literals share one kernel",
   auto const kernels = codegen::jit::KernelCache::instance().size();
   CHECK(run("a much longer literal") == std::vector<std::uint8_t>{0, 1, 0});
   CHECK(codegen::jit::KernelCache::instance().size() == kernels);
-  CHECK(caches->string_constants.upload_count_for_testing() == 2);
+  CHECK(caches->constant_pools.upload_count_for_testing() == 2);
 }

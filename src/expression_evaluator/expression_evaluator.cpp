@@ -384,7 +384,7 @@ nvrtc::sink_options expression_evaluator::nvrtc_sink_options(
     .boundary_map       = boundary_map,
     .like_swar_fastpath = _like_swar_fastpath,
     .classify_like     = [this](std::string_view pattern) { return get_or_classify_like(pattern); },
-    .string_constants  = &_expression_caches->string_constants,
+    .constant_pools    = &_expression_caches->constant_pools,
     .fuse_multiply_add = _policy.nvrtc_jit_fuse_multiply_add};
 }
 

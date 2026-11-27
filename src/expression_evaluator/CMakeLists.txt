@@ -9,6 +9,7 @@ target_sources(
           expression_evaluator.cpp
           gpu_expression_translator.cpp
           nvrtc/constant_list.cpp
+          nvrtc/constant_pool_cache.cpp
           nvrtc/device_runtime/device_runtime_check.cu
           nvrtc/filter_sink.cpp
           nvrtc/kernel_abi.cpp
@@ -16,7 +17,6 @@ target_sources(
           nvrtc/overflow_site.cpp
           nvrtc/project_sink.cpp
           nvrtc/sink_launch.cpp
-          nvrtc/string_constant_cache.cpp
           nvrtc/supportability.cpp
           nvrtc/translation_context.cpp
           regex/regex_playground.cpp

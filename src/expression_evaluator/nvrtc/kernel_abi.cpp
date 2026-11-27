@@ -81,7 +81,7 @@ void store_constant_payload(scalar_constant_binding const& binding, std::uint8_t
 // A Constant List block of 128-bit values is placed in the pool at a multiple of their alignment,
 // so the device copy of the pool has to start at one as well.
 static_assert(rmm::CUDA_ALLOCATION_ALIGNMENT % alignof(__int128_t) == 0,
-              "RMM aligns a string_constant_cache copy for every Constant List element type");
+              "RMM aligns a constant_pool_cache copy for every Constant List element type");
 
 }  // namespace
 
@@ -203,7 +203,7 @@ void kernel_abi::emit_kernel_prelude(std::string& out) const
 kernel_arguments::kernel_arguments(kernel_abi const& abi,
                                    translation_context const& ctx,
                                    cudf::table_view const& input,
-                                   string_constant_cache const* string_constants,
+                                   constant_pool_cache const* constant_pools,
                                    ::cuda::stream_ref stream)
   : _abi(abi),
     _inputs(ctx.input_columns().size()),
@@ -256,11 +256,11 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
   }
   char const* pool_data = nullptr;
   if (!pool.empty()) {
-    if (string_constants == nullptr) {
+    if (constant_pools == nullptr) {
       throw internal_exception(
-        "[nvrtc] string constants and Constant Lists need a string_constant_cache");
+        "[nvrtc] string constants and Constant Lists need a constant_pool_cache");
     }
-    pool_data = _pool.emplace(string_constants->acquire(pool, stream)).data();
+    pool_data = _pool.emplace(constant_pools->acquire(pool, stream)).data();
     if (reinterpret_cast<std::uintptr_t>(pool_data) % pool_alignment != 0) {
       throw internal_exception("[nvrtc] the constant pool's device copy is not aligned to {} bytes",
                                pool_alignment);

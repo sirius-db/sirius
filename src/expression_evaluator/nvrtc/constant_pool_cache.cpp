@@ -30,7 +30,7 @@
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
-#include <expression_evaluator/nvrtc/string_constant_cache.hpp>
+#include <expression_evaluator/nvrtc/constant_pool_cache.hpp>
 #include <sirius/exception.hpp>
 
 #include <algorithm>
@@ -58,7 +58,7 @@ using unique_event = std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, event_d
 {
   cudaEvent_t event = nullptr;
   simpatico::throw_if_cuda_error(cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
-                                 "string constant cache: event create");
+                                 "constant pool cache: event create");
   return unique_event{event};
 }
 
@@ -85,7 +85,7 @@ void copy_to_device(void* destination, std::string_view source, cudaStream_t str
                                                       &attribute_index,
                                                       1,
                                                       stream),
-                                 "string constant cache: host-to-device copy");
+                                 "constant pool cache: host-to-device copy");
 #else
   std::array<void*, 1> sources{const_cast<char*>(source.data())};
   std::size_t failed_index = 0;
@@ -98,14 +98,14 @@ void copy_to_device(void* destination, std::string_view source, cudaStream_t str
                                                       1,
                                                       &failed_index,
                                                       stream),
-                                 "string constant cache: host-to-device copy");
+                                 "constant pool cache: host-to-device copy");
 #endif
 #else
   // Without batch copies, a copy from pageable memory may wait for `stream`, which carries only
   // this cache's uploads.
   simpatico::throw_if_cuda_error(
     cudaMemcpyAsync(destination, source.data(), source.size(), cudaMemcpyHostToDevice, stream),
-    "string constant cache: host-to-device copy");
+    "constant pool cache: host-to-device copy");
 #endif
 }
 
@@ -117,7 +117,7 @@ void copy_to_device(void* destination, std::string_view source, cudaStream_t str
  *
  * `stream` is declared first so that it outlives the copies, which free their memory on it.
  */
-struct string_constant_cache::device_copies {
+struct constant_pool_cache::device_copies {
   /** @brief One pool's copy, published once by the acquisition that uploads it. */
   struct pool_copy {
     enum class state : std::uint8_t { uploading, ready, failed };
@@ -160,7 +160,7 @@ struct string_constant_cache::device_copies {
     if (ordered) { return; }
     sirius::log::log_noexcept([&] {
       SIRIUS_LOG_ERROR(
-        "[string_constant_cache] leaking {} string-constant copies: a lease's last use could not "
+        "[constant_pool_cache] leaking {} constant pool copies: a lease's last use could not "
         "be ordered before their release",
         copies.size());
     });
@@ -313,7 +313,7 @@ struct string_constant_cache::device_copies {
       copy.charge = charged->reserve(rmm::align_up(pool.size(), rmm::CUDA_ALLOCATION_ALIGNMENT));
       if (!copy.charge) {
         throw rmm::out_of_memory(
-          "string constant cache: the GPU memory space cannot hold a string-constant copy");
+          "constant pool cache: the GPU memory space cannot hold a constant pool copy");
       }
     }
     copy.bytes =
@@ -321,20 +321,20 @@ struct string_constant_cache::device_copies {
     copy.uploaded = make_event();
     copy_to_device(copy.bytes->data(), pool, stream.value());
     simpatico::throw_if_cuda_error(cudaEventRecord(copy.uploaded.get(), stream.value()),
-                                   "string constant cache: upload event record");
+                                   "constant pool cache: upload event record");
     claim.publish();
   }
 };
 
-string_constant_cache::string_constant_cache() = default;
+constant_pool_cache::constant_pool_cache() = default;
 
-string_constant_cache::string_constant_cache(
+constant_pool_cache::constant_pool_cache(
   std::vector<cucascade::memory::memory_space const*> gpu_spaces)
   : _gpu_spaces(std::move(gpu_spaces))
 {
 }
 
-string_constant_cache::~string_constant_cache()
+constant_pool_cache::~constant_pool_cache()
 {
   for (auto& [device, copies] : _devices) {
     rmm::cuda_set_device_raii const on_device{rmm::cuda_device_id{device}};
@@ -342,20 +342,20 @@ string_constant_cache::~string_constant_cache()
   }
 }
 
-string_constant_cache::lease string_constant_cache::acquire(std::string_view pool,
-                                                            ::cuda::stream_ref stream) const
+constant_pool_cache::lease constant_pool_cache::acquire(std::string_view pool,
+                                                        ::cuda::stream_ref stream) const
 {
-  if (pool.empty()) { throw internal_exception("[nvrtc] empty string constant pool"); }
+  if (pool.empty()) { throw internal_exception("[nvrtc] empty constant pool"); }
   int device = 0;
-  simpatico::throw_if_cuda_error(cudaGetDevice(&device), "string constant cache: cudaGetDevice");
+  simpatico::throw_if_cuda_error(cudaGetDevice(&device), "constant pool cache: cudaGetDevice");
   auto& on_device             = copies_of(device);
   auto const [copy, last_use] = on_device.acquire(pool, stream);
   simpatico::throw_if_cuda_error(cudaStreamWaitEvent(stream.get(), copy->uploaded.get(), 0),
-                                 "string constant cache: upload event wait");
+                                 "constant pool cache: upload event wait");
   return lease{on_device, static_cast<char const*>(copy->bytes->data()), last_use, stream};
 }
 
-std::size_t string_constant_cache::upload_count_for_testing() const
+std::size_t constant_pool_cache::upload_count_for_testing() const
 {
   std::lock_guard const lock(_mutex);
   std::size_t count = 0;
@@ -366,7 +366,7 @@ std::size_t string_constant_cache::upload_count_for_testing() const
   return count;
 }
 
-string_constant_cache::device_copies& string_constant_cache::copies_of(int device) const
+constant_pool_cache::device_copies& constant_pool_cache::copies_of(int device) const
 {
   {
     std::lock_guard const lock(_mutex);
@@ -386,15 +386,15 @@ string_constant_cache::device_copies& string_constant_cache::copies_of(int devic
 //===----------------------------------------------------------------------===//
 // lease
 //===----------------------------------------------------------------------===//
-string_constant_cache::lease::lease(device_copies& copies,
-                                    char const* data,
-                                    cudaEvent_t last_use,
-                                    ::cuda::stream_ref stream)
+constant_pool_cache::lease::lease(device_copies& copies,
+                                  char const* data,
+                                  cudaEvent_t last_use,
+                                  ::cuda::stream_ref stream)
   : _copies(&copies), _data(data), _last_use(last_use), _stream(stream)
 {
 }
 
-string_constant_cache::lease::lease(lease&& other) noexcept
+constant_pool_cache::lease::lease(lease&& other) noexcept
   : _copies(std::exchange(other._copies, nullptr)),
     _data(other._data),
     _last_use(other._last_use),
@@ -402,7 +402,7 @@ string_constant_cache::lease::lease(lease&& other) noexcept
 {
 }
 
-string_constant_cache::lease& string_constant_cache::lease::operator=(lease&& other) noexcept
+constant_pool_cache::lease& constant_pool_cache::lease::operator=(lease&& other) noexcept
 {
   if (this != &other) {
     release();
@@ -414,9 +414,9 @@ string_constant_cache::lease& string_constant_cache::lease::operator=(lease&& ot
   return *this;
 }
 
-string_constant_cache::lease::~lease() { release(); }
+constant_pool_cache::lease::~lease() { release(); }
 
-void string_constant_cache::lease::release() noexcept
+void constant_pool_cache::lease::release() noexcept
 {
   // Re-recording the stream's one event moves it past every earlier release on that stream.
   if (auto* const copies = std::exchange(_copies, nullptr); copies != nullptr) {

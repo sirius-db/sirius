@@ -33,7 +33,10 @@ class memory_space;
 namespace sirius::nvrtc {
 
 /**
- * @brief Caches string constant pools by their bytes and CUDA device.
+ * @brief Caches constant pools by their bytes and CUDA device.
+ *
+ * A constant pool is the bytes of an `NVRTC_JIT` kernel's constants that the kernel reads from
+ * device memory: its string constants and its Constant Lists (see `kernel_arguments`).
  *
  * The cache uploads each pool on its own stream for that device. `acquire` makes the caller's
  * stream wait for the upload. The caller's current device must match the stream's device.
@@ -42,7 +45,7 @@ namespace sirius::nvrtc {
  * destroying the cache. The cache frees the pool only after the work queued on the lease's stream
  * at release has completed.
  */
-class string_constant_cache {
+class constant_pool_cache {
  public:
   class lease;
 
@@ -53,7 +56,7 @@ class string_constant_cache {
    * Destruction waits on the host only when that resource frees synchronously, as
    * `rmm::mr::cuda_memory_resource` does.
    */
-  string_constant_cache();
+  constant_pool_cache();
 
   /**
    * @brief A cache that charges its copies on the device of each of @p gpu_spaces to that GPU
@@ -65,13 +68,13 @@ class string_constant_cache {
    * thread or stream frees it. A device without a space in @p gpu_spaces uses its current memory
    * resource. The spaces must outlive the cache.
    */
-  explicit string_constant_cache(std::vector<cucascade::memory::memory_space const*> gpu_spaces);
+  explicit constant_pool_cache(std::vector<cucascade::memory::memory_space const*> gpu_spaces);
 
-  ~string_constant_cache();
-  string_constant_cache(string_constant_cache const&)            = delete;
-  string_constant_cache& operator=(string_constant_cache const&) = delete;
-  string_constant_cache(string_constant_cache&&)                 = delete;
-  string_constant_cache& operator=(string_constant_cache&&)      = delete;
+  ~constant_pool_cache();
+  constant_pool_cache(constant_pool_cache const&)            = delete;
+  constant_pool_cache& operator=(constant_pool_cache const&) = delete;
+  constant_pool_cache(constant_pool_cache&&)                 = delete;
+  constant_pool_cache& operator=(constant_pool_cache&&)      = delete;
 
   /**
    * @brief Returns a lease on the current device's copy of @p pool, ordered before any work queued
@@ -113,7 +116,7 @@ class string_constant_cache {
  * stream so far may read the copy, so the cache frees the copy only after that work completes. A
  * lease must be released on the device it was acquired on, while its stream still exists.
  */
-class string_constant_cache::lease {
+class constant_pool_cache::lease {
  public:
   lease(lease&& other) noexcept;
   lease& operator=(lease&& other) noexcept;
@@ -125,7 +128,7 @@ class string_constant_cache::lease {
   [[nodiscard]] char const* data() const noexcept { return _data; }
 
  private:
-  friend class string_constant_cache;
+  friend class constant_pool_cache;
 
   lease(device_copies& copies, char const* data, cudaEvent_t last_use, ::cuda::stream_ref stream);
 

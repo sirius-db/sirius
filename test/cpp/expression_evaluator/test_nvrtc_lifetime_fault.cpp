@@ -36,8 +36,8 @@
 #include <cuda_runtime_api.h>
 
 #include <catch.hpp>
+#include <expression_evaluator/nvrtc/constant_pool_cache.hpp>
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
-#include <expression_evaluator/nvrtc/string_constant_cache.hpp>
 #include <utils/stream_gate.hpp>
 
 #include <array>
@@ -54,13 +54,13 @@ using sirius::test::scoped_cuda_status_fault;
 using namespace sirius::expr_test;
 
 TEST_CASE(
-  "string_constant_cache - an acquisition that fails before its upload starts leaves no "
+  "constant_pool_cache - an acquisition that fails before its upload starts leaves no "
   "upload for later acquisitions to wait on",
-  "[nvrtc_jit][string_constant_cache][cuda_status_fault]")
+  "[nvrtc_jit][constant_pool_cache][cuda_status_fault]")
 {
   std::string const pool = "a pool of string constants";
   rmm::cuda_stream stream;
-  sirius::nvrtc::string_constant_cache const cache;
+  sirius::nvrtc::constant_pool_cache const cache;
   {
     // The stream's last-use event is created between claiming the pool and uploading it.
     scoped_cuda_status_fault fault{scoped_cuda_status_fault::create_event,
