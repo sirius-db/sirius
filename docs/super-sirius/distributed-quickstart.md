@@ -102,7 +102,7 @@ number or list, stops the scripts before they apply any of it. `gateway.min_work
 | `gateway.networks` | `SIRIUS_GATEWAY_PRIORITY_NETWORKS` | | Or this host's first address in these CIDRs (`;` or `,` between them). Without either, the address of the default route's interface; with workers spawned on this host, 127.0.0.1 |
 | `node.gpus` | `SIRIUS_NODE_GPUS` | `all` | The GPUs that get a worker: `all` (the entries of `CUDA_VISIBLE_DEVICES` when that is set), a list, or `slurm` (the GPU Slurm gave the task) |
 | `node.cpus` | `SIRIUS_NODE_CPUS` | `auto` | The CPUs of each worker. `auto`: its GPU's share of the cores next to that GPU (on a GB200 node, 36 of the 72 on the GPU's socket), or the CPUs the node script was started with when those are fewer than the host's, as under a Slurm that binds tasks to cores. `all`: every CPU the script was started with, shared by the host's workers |
-| `node.networks` | `SIRIUS_NODE_NETWORKS` | the gateway's subnet | Each worker listens on this node's first address in these CIDRs, and UCX uses that address's interface unless `ucx.net_devices` names others |
+| `node.networks` | `SIRIUS_NODE_NETWORKS` | the gateway's subnet | Each worker listens on this node's first address in these CIDRs, and UCX uses that address's interface unless `ucx.net_devices` names others or `ucx.rails` takes the rail NICs |
 | `node.quack_port` | `SIRIUS_NODE_QUACK_PORT` | 9500 | First worker's Quack port |
 | `node.exchange_port` | `SIRIUS_NODE_EXCHANGE_PORT` | 27000 | First worker's exchange port |
 | `exchange.host_staging` | `SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING` | `auto`; `never` with `ucx.rails: true` | `sirius_gateway_exchange_host_staging`, which the gateway sets as `sirius_exchange_host_staging` on every worker. `auto` reaches workers on other hosts over TCP lanes. With RDMA between hosts on other devices than the rails, set `never` |
@@ -145,7 +145,10 @@ pixi run sirius-node
 `node ready for gateway <cluster>`. `sirius-node` starts one worker per GPU, each under
 `scripts/sirius_worker.sh`, which starts the worker again whenever it exits and registers it
 with the gateway. Workers started before the gateway wait for its `gateway.conf`. Logs are in
-`/tmp/sirius_node_<user>_<cluster>/worker_<port>/worker.log` and `register.log`. Ctrl-C stops the
+`/tmp/sirius_node_<user>_<cluster>/worker_<port>/worker.log` and `register.log`. Sirius's own log
+of every worker goes to `log/` under the directory the node was started in; export
+`SIRIUS_WORKER_LOG_ROOT=<dir>` to give each worker `<dir>/<short hostname>-<quack port>/`, which
+nodes that share a file system need. Ctrl-C stops the
 node's workers. If one worker's script exits on an error it cannot retry, the node stops all its
 workers.
 
