@@ -740,6 +740,35 @@ TEST_CASE("sharing a sample does not wait, and the last sample in wakes every wo
   CHECK_THROWS_AS(hooks[0]->make(utils::default_stream()), sirius::internal_exception);
 }
 
+TEST_CASE("a shared sample is written when share() returns", "[exchange][collectives]")
+{
+  worker_t const world = 2;
+  workers c(world);
+  sirius::op::sample_all_gather_boundaries hook(
+    c.all[0].service,
+    24,
+    *env().gpu,
+    std::vector<cudf::order>{cudf::order::ASCENDING},
+    std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+    [](std::shared_ptr<cudf::table const>) {});
+  auto const keys = keys_table(0, 1, 1'000);
+  sirius::op::cross_worker_sort_boundaries::request const mine{keys->view(), 1 << 20, 1 << 20, 4, {}};
+  REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+  // Work queued on the sharing task's stream ahead of the summary, as the merge of the key rows
+  // is. Non-blocking, so nothing on the legacy default stream waits behind it.
+  rmm::cuda_stream busy{rmm::cuda_stream::flags::non_blocking};
+  auto const sleep_a_while = [](void*) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  };
+  REQUIRE(cudaLaunchHostFunc(busy.value(), sleep_a_while, nullptr) == cudaSuccess);
+  REQUIRE(cudaStreamQuery(busy.value()) == cudaErrorNotReady);
+
+  // The task that makes the boundaries reads the summary on another stream.
+  hook.share(mine, ::cuda::stream_ref{busy.value()});
+  CHECK(cudaStreamQuery(busy.value()) == cudaSuccess);
+}
+
 TEST_CASE("a pending all-gather sends without waiting and keeps the tables it is sent",
           "[exchange][collectives]")
 {
