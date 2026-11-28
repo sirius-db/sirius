@@ -682,6 +682,15 @@ gateway_state::worker_plan gateway_state::plan_workers(start_options const& opti
     throw InvalidInputException("the base ports of %d workers must stay within 1 to 65535",
                                 options.workers);
   }
+  // Sirius workers refuse this pair when they connect to a peer, after the running workers stopped.
+  if (!options.sirius_extension.empty() && options.workers + registered.size() > 1 &&
+      options.mnnvl == "require" &&
+      (options.host_staging == "always" || options.host_staging == "remote")) {
+    throw InvalidInputException(
+      "sirius_gateway_exchange_mnnvl is require, but sirius_gateway_exchange_host_staging = %s "
+      "stages every peer",
+      options.host_staging);
+  }
 
   // With no gpus argument, Sirius workers stay inside the gateway's own CUDA_VISIBLE_DEVICES.
   std::vector<std::string> visible;
