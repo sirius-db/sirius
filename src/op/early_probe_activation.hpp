@@ -16,7 +16,7 @@
 
 /**
  * @file early_probe_activation.hpp
- * @brief Early Probe Activation of a build-first hash join: the decision and its Memory Admission
+ * @brief Early Probe Activation of a build-first hash join: the decision, its inputs, and the latch
  *
  * A BUILD_PROBE `sirius_physical_hash_join` normally names its probe producer only once its build
  * data is deposited (Ordinary Probe Activation). Early Probe Activation names the probe producer
@@ -25,8 +25,9 @@
  * finished, and Memory Admission holds. Probe batches then wait in the ordinary repositories; hash
  * probing still waits for each partition's built hash table.
  *
- * This file holds the pure decisions: `decide_activation`, and `admits_build_progress` with
- * `build_partition_demand`, `charge_build_partition` and `deciding_gpu` for the Memory Admission.
+ * This file holds the pure decisions (`decide_activation`, `admits_build_progress`,
+ * `build_partition_demand`, `charge_build_partition`, `deciding_gpu`), the Started Consumers walk,
+ * and the latch a hash join owns.
  */
 
 #pragma once
@@ -35,17 +36,36 @@
 #include "op/early_probe_mode.hpp"
 #include "sirius_config.hpp"
 
+#include <cucascade/memory/config.hpp>
+
 #include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
 #include <string_view>
+#include <vector>
+
+namespace cucascade::memory {
+class memory_space;
+}  // namespace cucascade::memory
+
+namespace sirius::pipeline {
+class sirius_pipeline;
+}  // namespace sirius::pipeline
 
 namespace sirius::op {
+
+class dynamic_filter_publication_session;
+class partition_placement;
+class sirius_dynamic_filter_set;
+class sirius_physical_partition;
+class sirius_physical_operator;
+struct dynamic_filter_stats;
 
 /**
  * @brief Why a join was, or was not yet, activated early
@@ -236,5 +256,154 @@ constexpr void charge_build_partition(std::span<std::size_t> demand_bytes,
   }
   return decider;
 }
+
+/**
+ * @brief A Consumer that naming a join's probe producer can start before any lower build-first hash
+ * join activates its own probe side
+ */
+struct started_consumer {
+  /** @brief The Channel the Consumer reads */
+  std::shared_ptr<sirius_dynamic_filter_set const> channel;
+  /** @brief The pipeline the Consumer runs in; a finished pipeline needs no Channel */
+  std::shared_ptr<pipeline::sirius_pipeline const> pipeline;
+};
+
+/**
+ * @brief The Started Consumers below @p probe_head
+ *
+ * Walks from @p probe_head through each operator's input ports to the first operator of the port's
+ * source pipeline. Every pipeline reached contributes the Consumers of its scan and of its filter
+ * operators. A build-first hash join contributes only what lies behind its other ports: its probe
+ * side starts later, by the join's own activation, and so do the operators that follow it in its
+ * pipeline. Every other operator is followed through all its ports, which may list a Consumer that
+ * starts later; that can only delay an activation, never start a scan before its filters.
+ *
+ * @param probe_head The first operator of the pipeline that feeds a join's probe port
+ * @return One entry per distinct Channel, or nullopt when the plan is deeper than the walk supports
+ */
+[[nodiscard]] std::optional<std::vector<started_consumer>> started_consumers(
+  sirius_physical_operator const& probe_head);
+
+/**
+ * @brief The one-time Early Probe Activation of one hash join
+ *
+ * Owned by its `sirius_physical_hash_join`. `bind` runs before execution; every other member runs
+ * under the join's `op_state_mutex`. An unbound object never activates.
+ */
+class early_probe_activation final {
+ public:
+  /**
+   * @brief One GPU of the query, as Memory Admission reads it
+   */
+  struct memory_admission_space {
+    cucascade::memory::memory_space const* space = nullptr;  ///< The GPU's memory space
+    std::size_t capacity_bytes                   = 0;        ///< The space's configured capacity
+    std::size_t stop_threshold_bytes             = 0;  ///< The space's configured spill-stop usage
+  };
+
+  /**
+   * @brief Everything `claim` reads; fixed once bound
+   */
+  struct wiring {
+    /** @brief The join's operator ID, for the log line */
+    std::size_t join_id = 0;
+    /** @brief Whether the join's Publication Plan is enabled */
+    bool has_filter_plan = false;
+    /** @brief The build PARTITION's pipeline */
+    std::shared_ptr<pipeline::sirius_pipeline const> build_layout;
+    /** @brief The build PARTITION, whose `routing_record` is the source of the build's bytes */
+    sirius_physical_partition const* build_partition = nullptr;
+    /** @brief The join's own Publication Session */
+    dynamic_filter_publication_session const* session = nullptr;
+    /** @brief The join's Started Consumers */
+    std::vector<started_consumer> started;
+    /** @brief The query's GPUs */
+    std::vector<memory_admission_space> spaces;
+    /** @brief Receives the two early-probe counters; may be null */
+    dynamic_filter_stats* stats = nullptr;
+  };
+
+  /**
+   * @brief Arms the join for one Early Probe Activation
+   *
+   * Call once, before execution.
+   */
+  void bind(wiring value) noexcept;
+
+  /**
+   * @brief Activates the join early if every condition holds now
+   *
+   * Evaluates the conditions afresh on every call while the join is armed. While Build Layout
+   * Completion, the join's session or a Channel is pending, a false result changes nothing but the
+   * recorded verdict and the evaluation count. Memory Admission is read on the first call that
+   * finds every other condition true: a refusal is final and closes the object, so the join keeps
+   * Ordinary Probe Activation. Logs the `[early_probe]` line when it activates or closes. A failure
+   * while reading the conditions is logged, closes the object, and is reported as not activated.
+   *
+   * @param placement The join's partition placement, or null when none is installed (charged as
+   * unpinned)
+   * @return true exactly once: on the call that activates the join
+   */
+  [[nodiscard]] bool claim(partition_placement const* placement) noexcept;
+
+  /**
+   * @brief Ends the armed state without activating: Ordinary Probe Activation took over, or the
+   * join finalized
+   *
+   * Logs the `[early_probe]` line if the join was still armed; otherwise a no-op.
+   */
+  void close() noexcept;
+
+  /**
+   * @brief The verdict of the latest `claim`, or `build_layout_pending` before the first, or
+   * `ineligible` when unbound
+   */
+  [[nodiscard]] activation_verdict last_verdict() const noexcept { return _verdict; }
+
+  /**
+   * @brief The join's Started Consumers; empty when unbound
+   */
+  [[nodiscard]] std::span<started_consumer const> started() const noexcept
+  {
+    return _wiring.started;
+  }
+
+  /**
+   * @brief Whether a later `claim` can still activate the join
+   */
+  [[nodiscard]] bool armed() const noexcept { return _state == state::armed; }
+
+  /**
+   * @brief Whether `claim` has activated the join
+   */
+  [[nodiscard]] bool activated() const noexcept { return _state == state::activated; }
+
+ private:
+  enum class state : std::uint8_t { ineligible, armed, activated, closed };
+
+  /// The Memory Admission reading on the `deciding_gpu`.
+  struct deciding_reading {
+    int gpu_id               = -1;  ///< Device ID
+    std::size_t demand_bytes = 0;   ///< Its Build-Progress Demand
+    gpu_headroom headroom;          ///< Its usage and spill-stop threshold
+  };
+
+  /// What the evaluations measured, for the log line.
+  struct measurement {
+    std::size_t evaluations      = 0;         ///< Calls of `claim` while armed
+    std::size_t pending_channels = 0;         ///< As in `activation_inputs`
+    std::optional<deciding_reading> decider;  ///< Empty until read, and when there is no GPU
+  };
+
+  [[nodiscard]] activation_verdict evaluate(partition_placement const* placement);
+  [[nodiscard]] bool memory_admitted(partition_placement const* placement,
+                                     std::span<std::size_t const> partition_demand);
+  void leave_armed(state next) noexcept;
+
+  wiring _wiring;
+  measurement _measured;
+  state _state                = state::ineligible;
+  activation_verdict _verdict = activation_verdict::ineligible;
+};
 
 }  // namespace sirius::op

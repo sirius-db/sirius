@@ -134,6 +134,11 @@ namespace sirius::op {
  *   excluding its separately counted position selection.
  * - `cached_position_selections`: a placement that also kept its surviving rows' positions, which a
  *   deferred output needs.
+ *
+ * EARLY PROBE COUNTERS, set by `early_probe_activation` once for each join it was bound for:
+ * - `early_probe_activations`: a join whose probe producer was named by Early Probe Activation.
+ * - `early_probe_activations_closed`: a join that Ordinary Probe Activation, or its own
+ *   finalization, reached first.
  */
 template <typename Counter>
 struct dynamic_filter_counters {
@@ -187,6 +192,9 @@ struct dynamic_filter_counters {
   Counter cached_disabled{};
   Counter cached_payload_bytes{};
   Counter cached_position_selections{};
+
+  Counter early_probe_activations{};
+  Counter early_probe_activations_closed{};
 };
 
 /**
@@ -240,7 +248,9 @@ inline constexpr std::array dynamic_filter_counter_fields{
   &dynamic_filter_counters<Counter>::cached_bypassed_transfer,
   &dynamic_filter_counters<Counter>::cached_disabled,
   &dynamic_filter_counters<Counter>::cached_payload_bytes,
-  &dynamic_filter_counters<Counter>::cached_position_selections};
+  &dynamic_filter_counters<Counter>::cached_position_selections,
+  &dynamic_filter_counters<Counter>::early_probe_activations,
+  &dynamic_filter_counters<Counter>::early_probe_activations_closed};
 
 static_assert(sizeof(dynamic_filter_counters<std::uint64_t>) ==
                 dynamic_filter_counter_fields<std::uint64_t>.size() * sizeof(std::uint64_t),
