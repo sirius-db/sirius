@@ -2578,3 +2578,207 @@ TEST_CASE("a recoverable allocation failure while constructing leaves the merge 
   CHECK(merged.stats.accumulations_skipped_admission.load() == 1);
   CHECK(merged.channel->filter_count() == 0);
 }
+
+namespace {
+
+/**
+ * @brief A one-key session over `batch_count` certified batches of the fixture's columns, driven
+ * one construction-site step at a time and ended the way a construction site ends it.
+ */
+struct site_session {
+  std::shared_ptr<sirius::op::sirius_dynamic_filter_set> channel =
+    std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+  std::shared_ptr<recording_merge> merge;
+  ::cuda::stream_ref stream;
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  std::unique_ptr<sirius::op::dynamic_filter_publication_session> session;
+
+  site_session(publisher_fixture& fixture, std::size_t batch_count, bool merged = false)
+    : merge{merged ? std::make_shared<recording_merge>() : nullptr}, stream{fixture.stream}
+  {
+    auto plan   = one_key_plan(fixture, channel, merge);
+    auto& space = plan.replica_spaces().front().get_gpu_space();
+    for (std::size_t index = 0; index < batch_count; ++index) {
+      batches.push_back(sirius::make_data_batch(
+        cudf::table{fixture.build_view(), stream, space.get_default_allocator()},
+        space,
+        stream,
+        sirius::telemetry::batch_telemetry_info{}));
+    }
+    stream.sync();
+    session = std::make_unique<sirius::op::dynamic_filter_publication_session>(std::move(plan));
+  }
+
+  [[nodiscard]] bool begin()
+  {
+    sirius::op::build_arrival_ledger ledger;
+    for (auto const& batch : batches) {
+      ledger.record(*batch);
+    }
+    auto certified = ledger.certify({.repository_batches = batches.size()});
+    REQUIRE(std::holds_alternative<sirius::op::complete_build_inventory>(certified));
+    return session->begin(std::move(std::get<sirius::op::complete_build_inventory>(certified)));
+  }
+
+  /// One construction-site task: contribute batch `index`, then publish if it was the last.
+  void run_task(std::size_t index)
+  {
+    auto const& batch = *batches[index];
+    session->contribute(batch.get_batch_id(), batch.to_read_only(), stream);
+    stream.sync();
+    session->publish_if_final(
+      batch.get_batch_id(), session->plan().replica_spaces().front().get_gpu_space(), stream);
+    stream.sync();
+  }
+
+  /// What both construction sites do once their tasks have drained, and what follows from it.
+  void finalize_and_require_terminal()
+  {
+    session->finalize_input();
+    REQUIRE(session->terminal());
+    REQUIRE(channel->terminal());
+    REQUIRE(channel->snapshot().terminal());
+  }
+};
+
+}  // namespace
+
+// Scheduling relies on this in release builds: once a construction site has finalized, the join's
+// session and its channels are Terminal, whatever the layout and however the attempt ended.
+TEST_CASE("a finalized construction site leaves its session terminal for every layout and outcome",
+          "[dynamic_filter][publication_lifecycle]")
+{
+  publisher_fixture fixture;
+
+  SECTION("a single-batch build that publishes")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 1};
+    REQUIRE(site.begin());
+    REQUIRE_FALSE(site.session->terminal());
+    site.run_task(0);
+    CHECK(site.channel->filter_count() > 0);
+    site.finalize_and_require_terminal();
+  }
+
+  SECTION("a multi-batch build that publishes from its last task")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 3};
+    REQUIRE(site.begin());
+    site.run_task(1);
+    site.run_task(2);
+    REQUIRE_FALSE(site.session->terminal());
+    REQUIRE_FALSE(site.channel->terminal());
+    site.run_task(0);
+    CHECK(site.channel->filter_count() > 0);
+    site.finalize_and_require_terminal();
+  }
+
+  SECTION("an empty build, for which no task ran")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 1};
+    REQUIRE_FALSE(site.session->terminal());
+    site.finalize_and_require_terminal();
+    CHECK(site.channel->filter_count() == 0);
+  }
+
+  SECTION("a declined inventory")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 1};
+    site.session->decline(sirius::op::construction_decline::INPUT_SHAPE);
+    site.finalize_and_require_terminal();
+  }
+
+  SECTION("a begin that admits no construction")
+  {
+    // A FLOAT64 carrier cannot restore the INT64 key, so begin ends the attempt at once.
+    fixture.add_key_column_as(3, kFloat64);
+    site_session site{fixture, 1};
+    REQUIRE_FALSE(site.begin());
+    site.finalize_and_require_terminal();
+  }
+
+  SECTION("a task input declined while collecting")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 2};
+    REQUIRE(site.begin());
+    site.run_task(0);
+    site.session->decline_task_input();
+    site.finalize_and_require_terminal();
+    CHECK(site.channel->filter_count() == 0);
+  }
+
+  SECTION("an incomplete collection")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 2};
+    REQUIRE(site.begin());
+    site.run_task(0);
+    site.finalize_and_require_terminal();
+    CHECK(site.channel->filter_count() == 0);
+  }
+
+  SECTION("an owed publication that never ran")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 1};
+    REQUIRE(site.begin());
+    auto const& batch = *site.batches.front();
+    site.session->contribute(batch.get_batch_id(), batch.to_read_only(), site.stream);
+    site.stream.sync();
+    site.finalize_and_require_terminal();
+    CHECK(site.channel->filter_count() == 0);
+  }
+
+  SECTION("a failed publication")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 1, true};
+    site.merge->fail = true;
+    REQUIRE(site.begin());
+    CHECK_THROWS_AS(site.run_task(0), std::runtime_error);
+    site.finalize_and_require_terminal();
+    CHECK(site.channel->filter_count() == 0);
+  }
+
+  SECTION("a cancelled collection")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 2};
+    REQUIRE(site.begin());
+    site.run_task(0);
+    site.session->cancel();
+    site.finalize_and_require_terminal();
+  }
+
+  SECTION("a plan disabled by replica restriction")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 1};
+    site.session->restrict_replicas_to({kDeviceId + 1});
+    REQUIRE_FALSE(site.session->plan().enabled());
+    site.finalize_and_require_terminal();
+  }
+
+  SECTION("a cross-rank merge that this rank joins without a filter")
+  {
+    fixture.add_key_column(3);
+    site_session site{fixture, 1, true};
+    site.finalize_and_require_terminal();
+    CHECK(site.merge->leaves == 1);
+    CHECK(site.merge->merges == 0);
+  }
+
+  SECTION("a join without a Publication Plan")
+  {
+    sirius::op::dynamic_filter_publication_session session;
+    REQUIRE_FALSE(session.plan().enabled());
+    REQUIRE_FALSE(session.terminal());
+    session.finalize_input();
+    REQUIRE(session.terminal());
+  }
+}
