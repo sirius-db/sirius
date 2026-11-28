@@ -92,6 +92,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_nvrtc_in_list.cpp
     test/cpp/expression_evaluator/test_nvrtc_kernel_launches.cpp
     test/cpp/expression_evaluator/test_nvrtc_constant_pool_cache.cpp
+    test/cpp/expression_evaluator/test_nvrtc_poison_mask.cpp
     test/cpp/expression_evaluator/test_nvrtc_translation.cpp
     test/cpp/expression_evaluator/test_round_floating_point.cpp
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp

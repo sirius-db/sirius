@@ -16,13 +16,18 @@
 
 // GPU-free tests of the NVRTC_JIT code generator: the generated CUDA text and the supportability
 // predicate are checked against structural properties, over fake column views that are never
-// dereferenced. No kernel is compiled or launched.
+// dereferenced. No kernel is compiled or launched. The one use of the device is the bitmask of a
+// Poison Mask, which is allocated and never read.
 
 #include "ast_test_support.hpp"
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/cudf_utils.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+
+#include <rmm/device_buffer.hpp>
 
 #include <catch.hpp>
 #include <expression/ast/node.hpp>
@@ -32,10 +37,12 @@
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
 #include <expression_evaluator/nvrtc/overflow_site.hpp>
+#include <expression_evaluator/nvrtc/poison_mask.hpp>
 #include <expression_evaluator/nvrtc/supportability.hpp>
 #include <expression_evaluator/nvrtc/translation_context.hpp>
 #include <helper/logical_type.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -164,6 +171,28 @@ std::string body_code_of(ast_node const& expr)
   sirius::nvrtc::translation_context ctx(table.view);
   (void)ctx.produce(expr);
   return ctx.body_code();
+}
+
+/** The identifiers of the kernel parameters that @p ctx needs, in ABI order. */
+std::vector<std::string> parameter_names_of(sirius::nvrtc::translation_context const& ctx)
+{
+  sirius::nvrtc::kernel_abi const abi(ctx);
+  std::vector<std::string> names;
+  for (auto const& parameter : abi.parameters()) {
+    names.push_back(parameter.identifier);
+  }
+  return names;
+}
+
+/** A Poison Mask with poisoned rows, whose bitmask no test reads. */
+sirius::nvrtc::poison_mask make_unread_poison(std::vector<sirius::nvrtc::overflow_site> sites)
+{
+  return sirius::nvrtc::poison_mask{
+    rmm::device_buffer{cudf::bitmask_allocation_size_bytes(fake_rows),
+                       cudf::get_default_stream(),
+                       cudf::get_current_device_resource_ref()},
+    fake_rows,
+    std::move(sites)};
 }
 
 std::string overflow_message_of(ast_node const& expr)
@@ -1216,5 +1245,155 @@ TEST_CASE("nvrtc_codegen - a Constant List is one Kleene OR operand among the ot
     REQUIRE(guard != std::string::npos);
     REQUIRE(lookup != std::string::npos);
     CHECK(guard < lookup);
+  }
+}
+
+TEST_CASE(
+  "nvrtc_codegen - a Materialization Boundary's Poison Mask is the Overflow Poison of its "
+  "Register Value",
+  "[expression_evaluator][nvrtc_codegen][poison_mask]")
+{
+  fake_table table;
+  // The operations that poisoned the boundary's rows, in the kernel that computed its input.
+  auto const nested_sum = make_binary(
+    sirius::function_id::add, make_ref_typed(0, int_t), make_ref_typed(0, int_t), int_t);
+  auto const nested_cast = make_cast(make_ref_typed(1, bigint_t), int_t, false);
+  std::vector<sirius::nvrtc::overflow_site> const nested_sites{
+    &nested_sum->get<sirius::ast::function_call>(), &nested_cast->get<sirius::ast::cast>()};
+
+  // upper(c3), read as column 3: the nullable STRING column stands in for the evaluated boundary.
+  auto make_boundary = [] {
+    return make_unary_func(sirius::function_id::upper, make_ref_typed(3, varchar_t), varchar_t);
+  };
+  auto map_of = [&](ast_node const& boundary, bool poisoned) {
+    sirius::nvrtc::boundary_column_map map;
+    map.emplace(&boundary,
+                sirius::nvrtc::boundary_column{
+                  3, poisoned ? make_unread_poison(nested_sites) : sirius::nvrtc::poison_mask{}});
+    return map;
+  };
+  auto length_of = [](std::unique_ptr<ast_node> text) {
+    return make_unary_func(sirius::function_id::strlen, std::move(text), bigint_t);
+  };
+  auto c0_at_least_5 = [] {
+    return make_cmp(sirius::comparison_type::ge, make_ref_typed(0, int_t), make_int_const(5));
+  };
+  // (c0 >= 5) AND (upper(c3) = 'X'), and the boundary inside it.
+  auto make_and = [&](ast_node const*& boundary) {
+    auto upper = make_boundary();
+    boundary   = upper.get();
+    std::vector<std::unique_ptr<ast_node>> children;
+    children.push_back(c0_at_least_5());
+    children.push_back(
+      make_cmp(sirius::comparison_type::equal, std::move(upper), make_str_const("X")));
+    return make_conj(sirius::ast::conjunction::kind::op_and, std::move(children));
+  };
+
+  SECTION("a boundary without poisoned rows is loaded as the column it is")
+  {
+    auto const boundary = make_boundary();
+    auto const map      = map_of(*boundary, false);
+    sirius::nvrtc::translation_context as_boundary(table.view, &map);
+    auto const reg = as_boundary.produce(*boundary);
+    sirius::nvrtc::translation_context as_column(table.view);
+    (void)as_column.produce(*make_ref_typed(3, varchar_t));
+
+    CHECK_FALSE(reg.can_overflow);
+    CHECK(as_boundary.overflow_sites().empty());
+    CHECK(as_boundary.body_code() == as_column.body_code());
+    CHECK(parameter_names_of(as_boundary) == parameter_names_of(as_column));
+    CHECK(parameter_names_of(as_boundary) ==
+          std::vector<std::string>{"in_0_offsets", "in_0_chars", "in_0_mask", "in_0_bit_offset"});
+  }
+
+  SECTION("a poisoned boundary takes its mask as a parameter and reads the row's bit")
+  {
+    auto const boundary = make_boundary();
+    auto const map      = map_of(*boundary, true);
+    sirius::nvrtc::translation_context ctx(table.view, &map);
+    auto const reg  = ctx.produce(*boundary);
+    auto const body = ctx.body_code();
+
+    CHECK(reg.can_overflow);
+    CHECK(parameter_names_of(ctx) ==
+          std::vector<std::string>{
+            "in_0_offsets", "in_0_chars", "in_0_mask", "in_0_bit_offset", "in_0_poison"});
+    // The mask covers the evaluator's rows, so the bit index is the row with no offset.
+    CHECK(body.find("bool const v_0_poison = is_bit_set(in_0_poison, row);") != std::string::npos);
+    CHECK(body.find("v_0_valid, v_0_poison};") != std::string::npos);
+    CHECK(std::ranges::equal(ctx.overflow_sites(), nested_sites));
+    CHECK(sirius::nvrtc::overflow_message(ctx.overflow_sites()) ==
+          "[expression_evaluator]: Overflow in NVRTC evaluation of one of: INTEGER + INTEGER -> "
+          "INTEGER; CAST(BIGINT AS INTEGER)");
+  }
+
+  SECTION("a poisoned fixed-width boundary carries the bit too")
+  {
+    // CAST(c3 AS BIGINT) is a boundary; column 1 (INT64, no nulls) stands in for it.
+    auto const boundary = make_cast(make_ref_typed(3, varchar_t), bigint_t, false);
+    sirius::nvrtc::boundary_column_map map;
+    map.emplace(boundary.get(),
+                sirius::nvrtc::boundary_column{1, make_unread_poison(nested_sites)});
+    sirius::nvrtc::translation_context ctx(table.view, &map);
+    CHECK(ctx.produce(*boundary).can_overflow);
+    CHECK(ctx.body_code().find(
+            "reg_val<int64_t> v_0{static_cast<int64_t>(in_0_data[row]), true, v_0_poison};") !=
+          std::string::npos);
+    CHECK(parameter_names_of(ctx) ==
+          std::vector<std::string>{"in_0_data", "in_0_mask", "in_0_bit_offset", "in_0_poison"});
+  }
+
+  SECTION("TRY turns a poisoned boundary into NULL and forgets its sites")
+  {
+    auto upper      = make_boundary();
+    auto const map  = map_of(*upper, true);
+    auto const expr = make_unary(sirius::ast::unary_op::kind::op_try, length_of(std::move(upper)));
+    sirius::nvrtc::translation_context ctx(table.view, &map);
+    CHECK_FALSE(ctx.produce(*expr).can_overflow);
+    CHECK(ctx.overflow_sites().empty());
+  }
+
+  SECTION("a CASE reads a poisoned boundary only in the arm that holds it")
+  {
+    auto upper     = make_boundary();
+    auto const map = map_of(*upper, true);
+    std::vector<sirius::ast::case_expr::when_then> cases;
+    cases.push_back(
+      sirius::ast::case_expr::when_then{c0_at_least_5(), length_of(std::move(upper))});
+    auto const expr = std::make_unique<ast_node>(
+      sirius::ast::case_expr{std::move(cases), make_bigint_const(-1), bigint_t});
+    sirius::nvrtc::translation_context ctx(table.view, &map);
+    CHECK(ctx.produce(*expr).can_overflow);
+    auto const body     = ctx.body_code();
+    auto const arm      = body.find("} else if (");
+    auto const length   = body.find("eval_strlen");
+    auto const else_arm = body.find("} else {");
+    REQUIRE(arm != std::string::npos);
+    REQUIRE(length != std::string::npos);
+    REQUIRE(else_arm != std::string::npos);
+    CHECK(arm < length);
+    CHECK(length < else_arm);
+  }
+
+  SECTION("a condition's AND reads a poisoned boundary only on the rows still TRUE")
+  {
+    ast_node const* boundary = nullptr;
+    auto const pred          = make_and(boundary);
+    auto const map           = map_of(*boundary, true);
+    sirius::nvrtc::translation_context ctx(table.view, &map);
+    CHECK(ctx.produce_condition(*pred).can_overflow);
+    CHECK(count_occurrences(ctx.body_code(), "if (condition_and_continues(") == 1);
+  }
+
+  SECTION("an AND evaluated as a value reads a poisoned boundary on every row")
+  {
+    ast_node const* boundary = nullptr;
+    auto const pred          = make_and(boundary);
+    auto const map           = map_of(*boundary, true);
+    sirius::nvrtc::translation_context ctx(table.view, &map);
+    CHECK(ctx.produce(*pred).can_overflow);
+    auto const body = ctx.body_code();
+    CHECK(body.find("condition_and_continues(") == std::string::npos);
+    CHECK(body.find("kleene_and_may_change(") == std::string::npos);
   }
 }

@@ -61,7 +61,7 @@ namespace {
 
 using kernel_handle = std::shared_ptr<codegen::jit::CompiledKernel const>;
 
-/** A value without a status bit, so that `read_status_words` returns it. */
+/** A value without a status bit, so that `read_status_words` reads it back and reports nothing. */
 constexpr std::uint32_t marker = 0x600DCAF0U;
 
 /** More threads than a block may hold: the driver rejects the launch without queuing it. */
@@ -119,7 +119,7 @@ struct store_fixture {
     kernel_launches launches{stream};
     launch(launches, kernel);
     std::array<std::uint32_t, 1> host{};
-    launches.read_status_words(host, word_ptr, {});
+    (void)launches.read_status_words(host, word_ptr);
   }
 
   /** Queues @p handle through @p launches with @p block_threads threads to store `value`. */
@@ -256,7 +256,9 @@ TEST_CASE(
 TEST_CASE("kernel_launches - the status readback covers the launches, with or without a SQL error",
           "[nvrtc_jit][kernel_launches]")
 {
-  auto const status = GENERATE(std::uint32_t{0}, sirius::nvrtc::abi::status_overflow_bit);
+  auto const status = GENERATE(std::uint32_t{0},
+                               sirius::nvrtc::abi::status_overflow_bit,
+                               sirius::nvrtc::abi::status_subquery_error_bit);
   CAPTURE(status);
   store_fixture fx;
   fx.value = status;
@@ -265,12 +267,14 @@ TEST_CASE("kernel_launches - the status readback covers the launches, with or wi
     kernel_launches launches{fx.stream};
     fx.launch(launches, std::move(fx.kernel));
     std::array<std::uint32_t, 1> host{marker};
-    if (status == 0) {
-      launches.read_status_words(host, fx.word_ptr, {});
-      CHECK(host[0] == 0);
-    } else {
-      CHECK_THROWS_AS(launches.read_status_words(host, fx.word_ptr, {}),
+    if (status == sirius::nvrtc::abi::status_subquery_error_bit) {
+      CHECK_THROWS_AS(launches.read_status_words(host, fx.word_ptr),
                       sirius::invalid_input_exception);
+    } else {
+      // Overflow Poison is the caller's to raise or to hand on.
+      CHECK(launches.read_status_words(host, fx.word_ptr) ==
+            (status == sirius::nvrtc::abi::status_overflow_bit));
+      CHECK(host[0] == status);
     }
   }
   // Neither kept by the retire list nor leaked: the caches held the last other owners.
@@ -299,6 +303,6 @@ TEST_CASE("kernel_launches - a rejected launch queues nothing and leaves the obj
   CHECK_THROWS_AS(fx.launch(launches, fx.kernel, oversized_block), std::runtime_error);
   fx.launch(launches, fx.kernel);
   std::array<std::uint32_t, 1> host{};
-  launches.read_status_words(host, fx.word_ptr, {});
+  (void)launches.read_status_words(host, fx.word_ptr);
   CHECK(host[0] == marker);
 }

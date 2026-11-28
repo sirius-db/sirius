@@ -29,9 +29,10 @@
  *
  * The generated kernel reports only that some row carried Overflow Poison to the NVRTC Sink, never
  * which operation raised it. Instead, `translation_context` records an `overflow_site` for each
- * operation it emits that can raise Overflow Poison by itself, and
- * `kernel_launches::read_status_words` passes those operator sites to `overflow_message` once the
- * status words report an overflow.
+ * operation it emits that can raise Overflow Poison by itself. Once the status words report an
+ * overflow, the sink either raises it with `raise_overflow` or hands the poisoned rows on as a
+ * `poison_mask`, which carries the sites to whichever kernel or `expression_evaluator` step finally
+ * raises.
  */
 
 namespace sirius::nvrtc {
@@ -53,5 +54,15 @@ using overflow_site = std::variant<sirius::ast::function_call const*, sirius::as
  * @return The message, without operation names when @p sites is empty.
  */
 [[nodiscard]] std::string overflow_message(std::span<overflow_site const> sites);
+
+/**
+ * @brief Raises the SQL error of Overflow Poison on a row that DuckDB evaluates.
+ *
+ * The error is a hint: CPU Replay decides whether DuckDB raises.
+ *
+ * @param sites The overflow sites that can have raised the poison.
+ * @throws invalid_input_exception with the `overflow_message` of @p sites, always.
+ */
+[[noreturn]] void raise_overflow(std::span<overflow_site const> sites);
 
 }  // namespace sirius::nvrtc

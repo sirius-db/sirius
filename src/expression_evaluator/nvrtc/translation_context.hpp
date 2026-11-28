@@ -50,6 +50,7 @@ struct input_column_binding {
   cudf::data_type offset_type{};    ///< Offset column type (INT32 or INT64) for STRING columns.
   bool is_nullable{false};          ///< True if the input column has nulls in the current batch.
   std::size_t binding_id{0};        ///< Ordinal index among bound input columns (`in_{id}_...`).
+  std::uint32_t const* poison{};    ///< A boundary's Poison Mask bits by `row`; null if unpoisoned.
 };
 
 /**
@@ -117,6 +118,12 @@ struct like_policy {
 inline constexpr std::size_t max_like_pattern_parameters = 8;
 
 /**
+ * @brief Where DuckDB evaluates a node: in a condition through `Select`, or as a value through
+ * `Execute`.
+ */
+enum class operand_position : std::uint8_t { condition, value };
+
+/**
  * @brief Compile-time state passed through produce/consume, tracking input column bindings, loaded
  *        per-row Register Values, runtime scalar constant parameters, and emitted CUDA statements.
  *
@@ -146,6 +153,12 @@ inline constexpr std::size_t max_like_pattern_parameters = 8;
  * These rules determine which rows must evaluate operands that can raise a SQL
  * error. The generated code may skip other operands once the result is known.
  * Input columns are loaded before any branch.
+ *
+ * A Materialization Boundary whose `boundary_column` has a non-empty Poison Mask is loaded with
+ * that mask as the `overflow` bit of its Register Value, so the guards above decide for the poison
+ * of a value computed outside the kernel exactly as for poison raised inside it. Such a kernel
+ * takes one more parameter per poisoned boundary and is a different kernel from the one compiled
+ * for a batch without poison. The `boundary_column_map` must outlive the launch.
  *
  * `overflow_sites()` borrows nodes from the input expression trees. The trees
  * must outlive the context, and the sites must stay out of the compiled kernel
@@ -209,6 +222,9 @@ class translation_context {
    * @brief Returns the overflow sites of the produced expressions in the order their statements
    *        appear in @c body_code(), leaving out those under a TRY and the conversion of a
    *        TRY_CAST, which turn their overflow into NULL before it can reach an NVRTC Sink.
+   *
+   * The sites of a poisoned Materialization Boundary's Poison Mask stand where the boundary is
+   * read.
    */
   [[nodiscard]] std::span<overflow_site const> overflow_sites() const noexcept
   {
@@ -229,14 +245,17 @@ class translation_context {
   [[nodiscard]] bool is_boundary_column(sirius::ast::node const& expr) const;
   /** @brief Dispatches @p expr to the `produce_*` method of its node type. */
   [[nodiscard]] register_value produce_node(sirius::ast::node const& expr);
-  [[nodiscard]] register_value produce_reference(sirius::ast::reference const& expr);
+  /**
+   * @brief Emits the load of an input column and returns its @c register_value.
+   *
+   * @param expr The column to load.
+   * @param poison The Poison Mask bits of a Materialization Boundary's column, which become the
+   * `overflow` bit of the Register Value, or null for a column without poisoned rows.
+   */
+  [[nodiscard]] register_value produce_reference(sirius::ast::reference const& expr,
+                                                 cudf::bitmask_type const* poison = nullptr);
   [[nodiscard]] register_value produce_constant(sirius::ast::constant const& expr);
   [[nodiscard]] register_value produce_comparison(sirius::ast::comparison const& expr);
-  /**
-   * @brief Where DuckDB evaluates a node: in a condition through `Select`, or as a value through
-   * `Execute`.
-   */
-  enum class operand_position : std::uint8_t { condition, value };
 
   /** @brief The point in the body that @c mark_operand records before an operand is produced. */
   struct operand_mark {

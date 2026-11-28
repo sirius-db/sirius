@@ -16,6 +16,7 @@
 
 #include <expression/function_id.hpp>
 #include <expression_evaluator/nvrtc/overflow_site.hpp>
+#include <sirius/exception.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -109,6 +110,11 @@ std::string overflow_message(std::span<overflow_site const> sites)
     message += std::format("; and {} more", candidates.size() - listed);
   }
   return message;
+}
+
+void raise_overflow(std::span<overflow_site const> sites)
+{
+  throw invalid_input_exception(overflow_message(sites));
 }
 
 }  // namespace sirius::nvrtc

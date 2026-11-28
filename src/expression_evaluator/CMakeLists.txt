@@ -15,6 +15,7 @@ target_sources(
           nvrtc/kernel_abi.cpp
           nvrtc/kernel_scalar.cpp
           nvrtc/overflow_site.cpp
+          nvrtc/poison_mask.cpp
           nvrtc/project_sink.cpp
           nvrtc/sink_launch.cpp
           nvrtc/supportability.cpp

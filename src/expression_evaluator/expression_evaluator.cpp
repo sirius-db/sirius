@@ -21,6 +21,8 @@
 #include <expression/ast/node.hpp>       // sirius::ast::node alternatives
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
+#include <expression_evaluator/nvrtc/overflow_site.hpp>
+#include <expression_evaluator/nvrtc/poison_mask.hpp>
 #include <expression_evaluator/nvrtc/supportability.hpp>
 #include <helper/numeric_narrowing.hpp>
 #include <sirius/exception.hpp>
@@ -44,6 +46,7 @@
 #include <memory>
 #include <numeric>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 
 namespace {
@@ -333,16 +336,85 @@ expression_evaluator::evaluate_materialization_boundaries(
 
   state.boundary_map.reserve(boundaries.size());
   for (auto const* bnode : boundaries) {
-    auto b_res = evaluate(*bnode, evaluation_mode::MATERIALIZE);
-    auto b_col = materialize_result_column(*bnode, std::move(b_res));
+    // The kernel that reads the boundary holds the guards that decide which of its rows DuckDB
+    // evaluates, so the boundary's Overflow Poison goes to that kernel instead of being raised
+    // here.
+    auto boundary = evaluate_guarded(*bnode);
+    auto b_col    = materialize_result_column(*bnode, std::move(boundary.value));
     ++_materialization_boundary_count;
     if (!nvrtc::is_supported_boundary_column(b_col->view())) { return std::nullopt; }
     auto const syn_idx = static_cast<std::uint32_t>(state.combined_views.size());
     state.combined_views.push_back(b_col->view());
     state.boundary_cols.push_back(std::move(b_col));
-    state.boundary_map.emplace(bnode, syn_idx);
+    state.boundary_map.emplace(bnode, nvrtc::boundary_column{syn_idx, std::move(boundary.poison)});
   }
   return state;
+}
+
+expression_evaluator::guarded_result expression_evaluator::evaluate_guarded(
+  sirius::ast::node const& expr, nvrtc::operand_position position)
+{
+  nvrtc::poison_mask poison;
+  // Makes `poison` the current scope until the evaluation below has returned or thrown.
+  struct scope_swap {
+    nvrtc::poison_mask*& current;
+    nvrtc::poison_mask* enclosing;
+    scope_swap(nvrtc::poison_mask*& current_scope, nvrtc::poison_mask& scope) noexcept
+      : current(current_scope), enclosing(std::exchange(current_scope, &scope))
+    {
+    }
+    ~scope_swap() { current = enclosing; }
+    scope_swap(scope_swap const&)            = delete;
+    scope_swap& operator=(scope_swap const&) = delete;
+  };
+  auto value = [&] {
+    scope_swap const swapped{_poison_scope, poison};
+    return position == nvrtc::operand_position::condition
+             ? evaluate_condition(expr)
+             : evaluate(expr, evaluation_mode::MATERIALIZE);
+  }();
+  return guarded_result{std::move(value), std::move(poison)};
+}
+
+void expression_evaluator::deliver_poison(nvrtc::poison_mask poison)
+{
+  if (poison.empty()) { return; }
+  if (_poison_scope == nullptr) { nvrtc::raise_overflow(poison.sites()); }
+  _poison_scope->merge(std::move(poison), _stream, _mr);
+}
+
+nvrtc::poison_mask expression_evaluator::select_poison(evaluate_result const& selector,
+                                                       nvrtc::row_test test,
+                                                       nvrtc::poison_mask passing,
+                                                       nvrtc::poison_mask failing)
+{
+  if (passing.empty() && failing.empty()) { return {}; }
+  if (!selector.is_scalar()) {
+    return nvrtc::poison_mask::select(
+      selector.get_column_view(), test, std::move(passing), std::move(failing), _stream, _mr);
+  }
+  auto const rows =
+    cudf::make_column_from_scalar(selector.get_scalar(), _input_table.num_rows(), _stream, _mr);
+  return nvrtc::poison_mask::select(
+    rows->view(), test, std::move(passing), std::move(failing), _stream, _mr);
+}
+
+evaluate_result expression_evaluator::evaluate_condition(sirius::ast::node const& expr)
+{
+  // Only an AND or OR has a `Select` of its own in DuckDB; any other condition is computed as a
+  // value. The other strategies never report Overflow Poison, so for them every condition is one.
+  if (_policy.strategy != expression_evaluator_strategy::NVRTC_JIT ||
+      !expr.holds<sirius::ast::conjunction>()) {
+    return evaluate(expr, evaluation_mode::MATERIALIZE);
+  }
+  std::array<sirius::ast::node const*, 1> single_expr{&expr};
+  if (auto projected =
+        try_evaluate_nvrtc_with_boundaries(single_expr, nvrtc::operand_position::condition)) {
+    return evaluate_result(std::move(projected->table->release()[0]));
+  }
+  return evaluate(expr.get<sirius::ast::conjunction>(),
+                  evaluation_mode::MATERIALIZE,
+                  nvrtc::operand_position::condition);
 }
 
 template <typename Run>
@@ -357,7 +429,7 @@ expression_evaluator::run_compile_plan(nvrtc::compile_plan const& plan, Run&& ru
 
 std::optional<expression_evaluator::nvrtc_projection>
 expression_evaluator::try_evaluate_nvrtc_with_boundaries(
-  std::span<sirius::ast::node const* const> expressions)
+  std::span<sirius::ast::node const* const> expressions, nvrtc::operand_position position)
 {
   auto plan = nvrtc::plan_project_sink(expressions, _input_table);
   if (!plan) { return std::nullopt; }
@@ -368,9 +440,14 @@ expression_evaluator::try_evaluate_nvrtc_with_boundaries(
   }
   auto table = run_compile_plan(
     *plan, [&](cudf::table_view kernel_input, nvrtc::boundary_column_map const* boundary_map) {
+      // Inside a Poison Scope a guard outside this kernel may exclude the rows it poisons.
+      nvrtc::project_sink_mode const mode{
+        position,
+        _poison_scope != nullptr ? nvrtc::poison_delivery::report : nvrtc::poison_delivery::raise};
       auto result = nvrtc::evaluate_project_sink(
-        roots, kernel_input, _stream, _mr, nvrtc_sink_options(boundary_map));
+        roots, kernel_input, _stream, _mr, nvrtc_sink_options(boundary_map), mode);
       _narrow_domain_comparison_count += result.narrow_domain_comparison_count;
+      deliver_poison(std::move(result.poison));
       return std::move(result.table);
     });
   if (!table) { return std::nullopt; }
@@ -389,6 +466,12 @@ nvrtc::sink_options expression_evaluator::nvrtc_sink_options(
 }
 
 std::unique_ptr<cudf::table> expression_evaluator::evaluate(cudf::table_view input)
+{
+  return evaluate_roots(std::move(input), nvrtc::operand_position::value);
+}
+
+std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_view input,
+                                                                  nvrtc::operand_position position)
 {
   nvtx_scoped_range nvtx_range{"expression_evaluator::evaluate"};
   _output_columns.clear();
@@ -422,12 +505,18 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate(cudf::table_view inp
     }
   }
 
+  auto const evaluate_root = [&](sirius::ast::node const& root) {
+    return position == nvrtc::operand_position::condition
+             ? evaluate_condition(root)
+             : evaluate(root, evaluation_mode::MATERIALIZE);
+  };
+
   //===----------NVRTC_JIT mode----------===//
   // One fused kernel computes every root it can; a mixed projection list (e.g. top-level VARCHAR
   // or STRUCT expressions beside fixed-width ones) evaluates the remaining roots through the
   // materialized path.
   if (_policy.strategy == expression_evaluator_strategy::NVRTC_JIT) {
-    if (auto projected = try_evaluate_nvrtc_with_boundaries(_ast_expressions)) {
+    if (auto projected = try_evaluate_nvrtc_with_boundaries(_ast_expressions, position)) {
       _output_columns.resize(_ast_expressions.size());
       auto compiled_columns = projected->table->release();
       for (std::size_t k = 0; k < projected->roots.size(); ++k) {
@@ -435,7 +524,7 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate(cudf::table_view inp
       }
       for (std::size_t i = 0; i < _ast_expressions.size(); ++i) {
         if (_output_columns[i]) { continue; }
-        auto result        = evaluate(*_ast_expressions[i], evaluation_mode::MATERIALIZE);
+        auto result        = evaluate_root(*_ast_expressions[i]);
         _output_columns[i] = materialize_result_column(*_ast_expressions[i], std::move(result));
       }
       _temp_scalars.clear();
@@ -447,7 +536,7 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate(cudf::table_view inp
   // Iterate _ast_expressions and route through the std::visit dispatcher, then
   // post-process each result using the node's native kind + return type.
   for (auto const* ast_expr : _ast_expressions) {
-    auto result = evaluate(*ast_expr, evaluation_mode::MATERIALIZE);
+    auto result = evaluate_root(*ast_expr);
     _output_columns.push_back(materialize_result_column(*ast_expr, std::move(result)));
   }
 
@@ -501,7 +590,8 @@ std::unique_ptr<cudf::column> expression_evaluator::compute_mask(cudf::table_vie
   // A filter predicate must be BOOLEAN. Read the type natively from the Sirius AST.
   D_ASSERT(_ast_expressions[0]->return_type().id() == sirius::type_id::BOOLEAN);
 
-  return std::move(evaluate(input)->release()[0]);
+  // DuckDB evaluates a filter predicate with `Select`.
+  return std::move(evaluate_roots(input, nvrtc::operand_position::condition)->release()[0]);
 }
 
 std::unique_ptr<cudf::table> expression_evaluator::select(

@@ -26,6 +26,7 @@
 
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
+#include <expression_evaluator/nvrtc/overflow_site.hpp>
 #include <expression_evaluator/nvrtc/sink_launch.hpp>
 #include <expression_evaluator/nvrtc/translation_context.hpp>
 #include <sirius/exception.hpp>
@@ -451,7 +452,9 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
   }
 
   std::array<std::uint32_t, status_words> h_status{};
-  launches.read_status_words(h_status, status_ptr, ctx.overflow_sites());
+  // The kernel computes a whole filter predicate, so no guard outside it excludes a row whose
+  // poison reached the sink.
+  if (launches.read_status_words(h_status, status_ptr)) { raise_overflow(ctx.overflow_sites()); }
   auto const survivor_count = static_cast<cudf::size_type>(h_status[1]);
   auto const narrow_count   = ctx.narrow_domain_comparison_count();
   if (survivor_count == 0) {

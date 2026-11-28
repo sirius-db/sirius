@@ -358,9 +358,7 @@ void kernel_launches::launch(
   _pending = true;
 }
 
-void kernel_launches::read_status_words(std::span<std::uint32_t> host,
-                                        std::uint32_t const* device,
-                                        std::span<overflow_site const> overflow_sites)
+bool kernel_launches::read_status_words(std::span<std::uint32_t> host, std::uint32_t const* device)
 {
   simpatico::read_device_bytes_completed(host.data(), device, host.size_bytes(), _stream);
   _pending = false;
@@ -369,10 +367,7 @@ void kernel_launches::read_status_words(std::span<std::uint32_t> host,
       "[expression_evaluator:case]: More than one row returned by a subquery used as an "
       "expression.");
   }
-  if ((host[0] & abi::status_overflow_bit) != 0U) {
-    // Overflow Poison reached the NVRTC Sink. CPU Replay decides whether DuckDB raises.
-    throw invalid_input_exception(overflow_message(overflow_sites));
-  }
+  return (host[0] & abi::status_overflow_bit) != 0U;
 }
 
 void kernel_launches::retire_after_completion()

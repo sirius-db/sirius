@@ -23,7 +23,6 @@
 
 #include <expression_evaluator/nvrtc/device_runtime.hpp>
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
-#include <expression_evaluator/nvrtc/overflow_site.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -175,19 +174,20 @@ class kernel_launches {
               char const* what);
 
   /**
-   * @brief Reads the status words back and raises the error the status bits of word 0 report.
+   * @brief Reads the status words back, raises the error of a scalar subquery, and reports whether
+   * Overflow Poison reached the NVRTC Sink.
    *
    * Copies the words at @p device into @p host and waits for the stream, and with it for every
    * launch so far.
    *
-   * @throws invalid_input_exception when a value carrying Overflow Poison reached the NVRTC Sink
-   * (@c status_overflow_bit), with the @c overflow_message of @p overflow_sites, or when a scalar
-   * subquery produced more than one row (@c status_subquery_error_bit).
+   * @return Whether a value carrying Overflow Poison reached the NVRTC Sink (@c status_overflow_bit
+   * of word 0). The sink raises it with `raise_overflow`, or hands the poisoned rows on as a
+   * `poison_mask`.
+   * @throws invalid_input_exception when a scalar subquery produced more than one row (@c
+   * status_subquery_error_bit).
    * @throws std::runtime_error carrying the CUDA error string if the copy or the wait fails.
    */
-  void read_status_words(std::span<std::uint32_t> host,
-                         std::uint32_t const* device,
-                         std::span<overflow_site const> overflow_sites);
+  [[nodiscard]] bool read_status_words(std::span<std::uint32_t> host, std::uint32_t const* device);
 
   /**
    * @brief Lets the evaluation return without waiting for its launches.

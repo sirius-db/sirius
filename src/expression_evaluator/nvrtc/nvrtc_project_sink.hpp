@@ -28,6 +28,7 @@
 #include <expression_evaluator/like_multiliteral.hpp>
 #include <expression_evaluator/nvrtc/boundary_column_map.hpp>
 #include <expression_evaluator/nvrtc/constant_pool_cache.hpp>
+#include <expression_evaluator/nvrtc/poison_mask.hpp>
 #include <expression_evaluator/nvrtc/translation_context.hpp>
 
 #include <cstdint>
@@ -44,6 +45,11 @@
  * `expression_evaluator` first plans each kernel with `plan_project_sink` or `plan_filter_sink`
  * (`supportability.hpp`), evaluates the plan's Materialization Boundaries, and passes their columns
  * through the `boundary_column_map` in `sink_options`.
+ *
+ * Both sinks raise the Overflow Poison that reaches them. `expression_evaluator` also runs
+ * `evaluate_project_sink` for a Nested Kernel, whose rows a guard outside the kernel may exclude;
+ * with `poison_delivery::report` such a kernel returns its poisoned rows as a `poison_mask`
+ * (`poison_mask.hpp`) and leaves the decision to the evaluator.
  */
 
 namespace sirius::nvrtc {
@@ -64,10 +70,32 @@ struct sink_options {
                                   ///< (the `nvrtc_jit_fuse_multiply_add` setting).
 };
 
+/** @brief What a `ProjectSink` kernel does with the Overflow Poison that reaches it. */
+enum class poison_delivery : std::uint8_t {
+  raise,   ///< Raise the SQL error: DuckDB evaluates every row of the kernel's expressions.
+  report,  ///< Return the poisoned rows as a `poison_mask`: an outside guard may exclude them.
+};
+
+/**
+ * @brief How `expression_evaluator` uses one `ProjectSink` kernel; the default is a projection
+ * list.
+ */
+struct project_sink_mode {
+  /**
+   * @brief How DuckDB evaluates the expressions. `condition` translates each with
+   * `translation_context::produce_condition`, so only the truth of each output is meaningful.
+   */
+  operand_position roots{operand_position::value};
+  /** @brief Where the Overflow Poison of the outputs goes. */
+  poison_delivery poison{poison_delivery::raise};
+};
+
 /** @brief Result of @c evaluate_project_sink. */
 struct project_sink_result {
   std::unique_ptr<cudf::table> table;  ///< One column per expression, in projection order.
   std::size_t narrow_domain_comparison_count{0};  ///< Comparisons emitted at a narrowed carrier.
+  poison_mask poison;  ///< The rows on which an output carries Overflow Poison; non-empty only
+                       ///< under `poison_delivery::report`.
 };
 
 /** @brief Result of @c evaluate_filter_sink. */
@@ -86,14 +114,21 @@ struct filter_sink_result {
  * @param stream The CUDA stream on which to allocate outputs and launch the kernel.
  * @param mr The device memory resource used for output column allocations.
  * @param options Boundary map, LIKE policy, constant pool cache, and fused multiply-add choice.
- * @return The projected table and the translation statistics.
+ * @param mode Whether the expressions are conditions, and whether Overflow Poison is raised or
+ * reported. Reporting changes the kernel only when an output can carry Overflow Poison: it then
+ * writes one more bitmask, and is a different kernel from the raising one.
+ * @return The projected table, the translation statistics, and under `poison_delivery::report` the
+ * poisoned rows, at which the table's values are unspecified.
+ * @throws invalid_input_exception under `poison_delivery::raise` when an output carries Overflow
+ * Poison, and in either mode when a scalar subquery produced more than one row.
  */
 [[nodiscard]] project_sink_result evaluate_project_sink(
   std::span<sirius::ast::node const* const> expressions,
   cudf::table_view const& input,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
-  sink_options const& options = {});
+  sink_options const& options = {},
+  project_sink_mode mode      = {});
 
 /**
  * @brief Compiles (or fetches from `codegen::jit::KernelCache`) and executes a `FilterSink` CUDA

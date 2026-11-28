@@ -56,9 +56,10 @@ namespace sirius::test {
  * @brief The path of a query that returns a value although a branch excluded by a Row-exact Guard
  * raises a SQL error on some row.
  *
- * The fused `nvrtc_jit` kernel evaluates a branch only for the rows that select it, so the query
- * completes on the GPU. The other Expression Evaluator Strategies evaluate the branch over every
- * row, detect the error, and recover through CPU Replay.
+ * Under `nvrtc_jit` the query completes on the GPU: a fused kernel evaluates a branch only for the
+ * rows that select it, and a Nested Kernel reports the rows it poisons to the guard, which drops
+ * those the guard excludes. The other Expression Evaluator Strategies evaluate the branch over
+ * every row, detect the error, and recover through CPU Replay.
  */
 [[nodiscard]] inline execution_path guarded_error_path(expression_evaluator_strategy strategy)
 {

@@ -65,7 +65,8 @@ struct kernel_parameter {
  * Construction appends the parameters a @p translation_context needs, in this order:
  *   - per bound input column: a STRING column is `in_N_offsets` (the column's INT32 or INT64
  *     offset type), `in_N_chars`, `in_N_mask` and `in_N_bit_offset`; any other column is
- *     `in_N_data` at its physical type, `in_N_mask` and `in_N_bit_offset`;
+ *     `in_N_data` at its physical type, `in_N_mask` and `in_N_bit_offset`; the column of a
+ *     Materialization Boundary with poisoned rows adds `in_N_poison`, its Poison Mask bits;
  *   - per bound LIKE pattern: `like_pattern_desc lp_N` by value;
  *   - per non-NULL constant: a string is `c_N_ptr` and `c_N_len`, anything else `c_N_val`. NULL
  *     constants have no parameter because their invalidity is written into the prelude.
@@ -108,6 +109,7 @@ class kernel_abi {
     INPUT_CHARS,
     INPUT_MASK,
     INPUT_BIT_OFFSET,
+    INPUT_POISON,
     LIKE_PATTERN,
     CONSTANT_VALUE,
     CONSTANT_STRING_PTR,
@@ -181,6 +183,7 @@ class kernel_arguments {
     char const* chars_ptr{nullptr};
     std::uint32_t const* mask_ptr{nullptr};
     std::int32_t bit_offset{0};
+    std::uint32_t const* poison_ptr{nullptr};
   };
 
   /** @brief String constant storage. */

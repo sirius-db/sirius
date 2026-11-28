@@ -430,7 +430,8 @@ std::optional<std::size_t> translation_context::try_bind_like_pattern(
 //===-------------------------------------------------------------------------===//
 
 //===----------COLUMN REFERENCE----------===//
-register_value translation_context::produce_reference(sirius::ast::reference const& expr)
+register_value translation_context::produce_reference(sirius::ast::reference const& expr,
+                                                      cudf::bitmask_type const* poison)
 {
   auto const col_view           = _input.column(expr.column_index);
   auto const& logical           = expr.return_type();
@@ -463,6 +464,14 @@ register_value translation_context::produce_reference(sirius::ast::reference con
     valid_expr = var_name + "_valid";
   }
 
+  std::string overflow_expr = "false";
+  if (poison != nullptr) {
+    _input_columns[binding_id].poison = poison;
+    emit_prelude_line(
+      format("bool const {}_poison = is_bit_set({}, row);", var_name, param("poison")));
+    overflow_expr = var_name + "_poison";
+  }
+
   if (restored_type.id() == cudf::type_id::STRING) {
     auto const offsets = param("offsets");
     auto const chars   = param("chars");
@@ -476,27 +485,30 @@ register_value translation_context::produce_reference(sirius::ast::reference con
                                                : format("{} != nullptr", offsets);
     emit_prelude_line(
       format("reg_val<str_view> {}{{({}) ? {} : str_view{{nullptr, 0, nullptr}}, "
-             "{}, false}};",
+             "{}, {}}};",
              var_name,
              guard,
              view,
-             valid_expr));
+             valid_expr,
+             overflow_expr));
   } else if (!col_binding.is_nullable) {
-    emit_prelude_line(format("reg_val<{0}> {1}{{static_cast<{0}>({2}[row]), true, false}};",
+    emit_prelude_line(format("reg_val<{0}> {1}{{static_cast<{0}>({2}[row]), true, {3}}};",
                              dst_type_str,
                              var_name,
-                             param("data")));
+                             param("data"),
+                             overflow_expr));
   } else {
     // The payload is loaded independently of the validity bit (a null row's slot still exists) so
     // both loads are in flight together.
     emit_prelude_line(format(
       "{0} const {1}_raw = static_cast<{0}>({2}[row]);", dst_type_str, var_name, param("data")));
-    emit_prelude_line(format("reg_val<{0}> {1}{{{1}_valid ? {1}_raw : {0}{{}}, {1}_valid, false}};",
+    emit_prelude_line(format("reg_val<{0}> {1}{{{1}_valid ? {1}_raw : {0}{{}}, {1}_valid, {2}}};",
                              dst_type_str,
-                             var_name));
+                             var_name,
+                             overflow_expr));
   }
 
-  register_value reg{var_name, restored_type, !col_binding.is_nullable, /*can_overflow=*/false};
+  register_value reg{var_name, restored_type, !col_binding.is_nullable, poison != nullptr};
   _loaded_references.push_back(loaded_reference_entry{expr.column_index, restored_type, reg});
   return reg;
 }
@@ -1549,8 +1561,12 @@ register_value translation_context::produce_node(sirius::ast::node const& expr)
 {
   if (_boundary_map != nullptr) {
     if (auto const it = _boundary_map->find(&expr); it != _boundary_map->end()) {
-      sirius::ast::reference syn_ref{it->second, expr.return_type()};
-      return produce_reference(syn_ref);
+      auto const& boundary = it->second;
+      // Listed where the boundary is read, so that a TRY above it forgets them with its own sites.
+      auto const sites = boundary.poison.sites();
+      _overflow_sites.insert(_overflow_sites.end(), sites.begin(), sites.end());
+      sirius::ast::reference syn_ref{boundary.column_index, expr.return_type()};
+      return produce_reference(syn_ref, boundary.poison.bits());
     }
   }
   return std::visit(

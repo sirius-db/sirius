@@ -36,9 +36,10 @@
  * `expression_evaluator` plans each kernel with `plan_project_sink` or `plan_filter_sink`. A
  * `compile_plan` names the roots the kernel computes and either runs directly over the input table,
  * or names the Materialization Boundaries to evaluate first: the evaluator appends their columns to
- * the input in plan order, checks each with `is_supported_boundary_column`, and binds them through
- * a `boundary_column_map`. The planners never throw: any failure to decide is reported as "no
- * plan", which routes the expressions to the materialize path.
+ * the input in plan order, checks each with `is_supported_boundary_column`, and binds them, each
+ * with the Poison Mask of its evaluation, through a `boundary_column_map`. The planners never
+ * throw: any failure to decide is reported as "no plan", which routes the expressions to the
+ * materialize path.
  *
  * The planner and @c translation_context are two encodings of the same knowledge and must agree:
  * every node kind and type combination the planner accepts has a @c produce_* path, which the

@@ -62,7 +62,8 @@ cudf::binary_operator conjunction_op_to_binary(sirius::ast::conjunction::kind op
 }  // namespace
 
 evaluate_result expression_evaluator::evaluate(sirius::ast::conjunction const& alt,
-                                               evaluation_mode mode)
+                                               evaluation_mode mode,
+                                               nvrtc::operand_position position)
 {
   if (alt.children.empty()) {
     throw invalid_input_exception(
@@ -99,11 +100,31 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::conjunction const& a
   // Conjunction ops always return BOOLEAN.
   auto const output_type = cudf::data_type{cudf::type_id::BOOL8};
 
+  // As a value, DuckDB evaluates every operand on every row. In a condition, its `Select` runs a
+  // later AND operand only on the rows still TRUE and a later OR operand only on the rows not yet
+  // TRUE: the operand is evaluated here over all rows in a Poison Scope of its own, and keeps its
+  // Overflow Poison only on the rows DuckDB runs it for.
+  bool const in_condition           = position == nvrtc::operand_position::condition;
+  bool const is_and                 = alt.op == sirius::ast::conjunction::kind::op_and;
+  auto const evaluate_later_operand = [&](sirius::ast::node const& operand,
+                                          evaluate_result const& earlier) {
+    if (!in_condition) { return evaluate(operand, evaluation_mode::MATERIALIZE); }
+    auto guarded = evaluate_guarded(operand, nvrtc::operand_position::condition);
+    deliver_poison(
+      is_and
+        ? select_poison(
+            earlier, nvrtc::row_test::is_true, std::move(guarded.poison), nvrtc::poison_mask{})
+        : select_poison(
+            earlier, nvrtc::row_test::is_true, nvrtc::poison_mask{}, std::move(guarded.poison)));
+    return std::move(guarded.value);
+  };
+
   // Resolve the children incrementally into the output. Scalar children survive constant folding
   // when they can't decide the result, e.g. `x OR NULL`.
-  auto output = evaluate(*alt.children[0], evaluation_mode::MATERIALIZE);
+  auto output = in_condition ? evaluate_condition(*alt.children[0])
+                             : evaluate(*alt.children[0], evaluation_mode::MATERIALIZE);
   for (std::size_t i = 1; i < alt.children.size(); ++i) {
-    auto child = evaluate(*alt.children[i], evaluation_mode::MATERIALIZE);
+    auto child = evaluate_later_operand(*alt.children[i], output);
     if (output.is_scalar() && child.is_scalar()) {
       output = evaluate_result(
         cudf::make_column_from_scalar(output.get_scalar(), _input_table.num_rows(), _stream, _mr));

@@ -8654,6 +8654,909 @@ TEST_CASE(
   }
 }
 
+//===----------------------------------------------------------------------===//
+// Poison Scopes: Overflow Poison raised in one kernel and guarded in another
+//===----------------------------------------------------------------------===//
+namespace {
+
+constexpr auto int32_max = std::numeric_limits<std::int32_t>::max();
+constexpr auto int32_min = std::numeric_limits<std::int32_t>::min();
+
+/** One row of a `guard_table`: the guard `g` and the INTEGER operands `a` and `b`. */
+struct guard_row {
+  std::optional<std::int32_t> g;
+  std::int32_t a;
+  std::int32_t b;
+};
+
+/** A row on which no operation raises: `g` is 1 or 2, `a` is the row number, `b` is small. */
+[[nodiscard]] guard_row clean_row(std::size_t i)
+{
+  return guard_row{i % 3 == 2 ? 2 : 1, static_cast<std::int32_t>(i), 7};
+}
+
+/**
+ * A row that `g = 1` and `g <> 0` exclude, and on which `a + b` and `CAST(a AS SMALLINT)` overflow
+ * and `a % g` and `a // g` divide by zero.
+ */
+constexpr guard_row guarded_poison{0, int32_max, int32_max};
+
+/** A row whose NULL guard excludes it, and on which `a + b` and `CAST(a AS SMALLINT)` overflow. */
+constexpr guard_row null_guarded_poison{std::nullopt, int32_max, int32_max};
+
+/** A row that `g = 1` selects, and on which `a + b` and `CAST(a AS SMALLINT)` overflow. */
+constexpr guard_row exposed_poison{1, int32_max, int32_max};
+
+/**
+ * The input of the Poison Scope tests: column 0 is `g` (INTEGER, nullable when a row's guard is
+ * NULL), 1 is `a`, 2 is `b`, 3 is `s` (VARCHAR, 'ab' on every row) and 4 is `d` (DATE, 2000-01-01
+ * on every row).
+ */
+struct guard_table {
+  std::vector<guard_row> rows;
+  std::vector<std::unique_ptr<cudf::column>> columns;
+
+  [[nodiscard]] cudf::table_view view() const
+  {
+    std::vector<cudf::column_view> views;
+    for (auto const& column : columns) {
+      views.push_back(column->view());
+    }
+    return cudf::table_view{views};
+  }
+};
+
+constexpr std::int32_t guard_table_date = 10'957;  // 2000-01-01
+
+[[nodiscard]] guard_table make_guard_table(std::vector<guard_row> rows,
+                                           rmm::cuda_stream_view stream,
+                                           rmm::device_async_resource_ref mr)
+{
+  std::vector<std::int32_t> g;
+  std::vector<bool> g_valid;
+  std::vector<std::int32_t> a;
+  std::vector<std::int32_t> b;
+  for (auto const& row : rows) {
+    g.push_back(row.g.value_or(0));
+    g_valid.push_back(row.g.has_value());
+    a.push_back(row.a);
+    b.push_back(row.b);
+  }
+  if (std::ranges::all_of(g_valid, [](bool valid) { return valid; })) { g_valid.clear(); }
+  cudf::data_type const int32_type{cudf::type_id::INT32};
+  guard_table table;
+  table.columns.push_back(make_bulk_column<std::int32_t>(int32_type, g, g_valid, stream, mr));
+  table.columns.push_back(make_bulk_column<std::int32_t>(int32_type, a, {}, stream, mr));
+  table.columns.push_back(make_bulk_column<std::int32_t>(int32_type, b, {}, stream, mr));
+  table.columns.push_back(
+    make_bulk_strings(std::vector<std::string>(rows.size(), "ab"), {}, stream, mr));
+  table.columns.push_back(
+    make_bulk_column<std::int32_t>(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
+                                   std::vector<std::int32_t>(rows.size(), guard_table_date),
+                                   {},
+                                   stream,
+                                   mr));
+  table.rows = std::move(rows);
+  return table;
+}
+
+/** `count` clean rows in which the rows of @p positions that exist are replaced by @p poisoned. */
+[[nodiscard]] std::vector<guard_row> guard_rows_with(std::size_t count,
+                                                     std::initializer_list<std::size_t> positions,
+                                                     guard_row poisoned)
+{
+  std::vector<guard_row> rows;
+  for (std::size_t i = 0; i < count; ++i) {
+    rows.push_back(clean_row(i));
+  }
+  for (auto const position : positions) {
+    if (position < count) { rows[position] = poisoned; }
+  }
+  return rows;
+}
+
+// The types and operands of the Poison Scope expressions.
+auto const guard_int_t      = logical_type::make(type_id::INTEGER);
+auto const guard_smallint_t = logical_type::make(type_id::SMALLINT);
+auto const guard_bigint_t   = logical_type::make(type_id::BIGINT);
+auto const guard_varchar_t  = logical_type::make(type_id::VARCHAR);
+auto const guard_date_t     = logical_type::make(type_id::DATE);
+
+[[nodiscard]] std::unique_ptr<ast_node> ref_g() { return make_ref_typed(0, guard_int_t); }
+[[nodiscard]] std::unique_ptr<ast_node> ref_a() { return make_ref_typed(1, guard_int_t); }
+[[nodiscard]] std::unique_ptr<ast_node> ref_b() { return make_ref_typed(2, guard_int_t); }
+[[nodiscard]] std::unique_ptr<ast_node> ref_s() { return make_ref_typed(3, guard_varchar_t); }
+[[nodiscard]] std::unique_ptr<ast_node> ref_d() { return make_ref_typed(4, guard_date_t); }
+
+template <typename... Operands>
+[[nodiscard]] std::unique_ptr<ast_node> call_of(sirius::function_id function,
+                                                logical_type result,
+                                                Operands... operands)
+{
+  std::vector<std::unique_ptr<ast_node>> args;
+  (args.push_back(std::move(operands)), ...);
+  return make_func(function, std::move(args), std::move(result));
+}
+
+/** `CASE WHEN when THEN then ELSE otherwise END`. */
+[[nodiscard]] std::unique_ptr<ast_node> case_of(std::unique_ptr<ast_node> when,
+                                                std::unique_ptr<ast_node> then,
+                                                std::unique_ptr<ast_node> otherwise,
+                                                logical_type result)
+{
+  std::vector<sirius::ast::case_expr::when_then> cases;
+  cases.push_back(sirius::ast::case_expr::when_then{std::move(when), std::move(then)});
+  return std::make_unique<ast_node>(
+    sirius::ast::case_expr{std::move(cases), std::move(otherwise), std::move(result)});
+}
+
+template <typename... Operands>
+[[nodiscard]] std::unique_ptr<ast_node> conjunction_of(sirius::ast::conjunction::kind kind,
+                                                       Operands... operands)
+{
+  std::vector<std::unique_ptr<ast_node>> children;
+  (children.push_back(std::move(operands)), ...);
+  return make_conj(kind, std::move(children));
+}
+
+[[nodiscard]] std::unique_ptr<ast_node> g_compared(sirius::comparison_type op, std::int32_t value)
+{
+  return make_cmp(op, ref_g(), make_int_const(value));
+}
+[[nodiscard]] std::unique_ptr<ast_node> g_is_1()
+{
+  return g_compared(sirius::comparison_type::equal, 1);
+}
+[[nodiscard]] std::unique_ptr<ast_node> g_is_not_0()
+{
+  return g_compared(sirius::comparison_type::not_equal, 0);
+}
+[[nodiscard]] std::unique_ptr<ast_node> a_plus_b()
+{
+  return call_of(sirius::function_id::add, guard_int_t, ref_a(), ref_b());
+}
+[[nodiscard]] std::unique_ptr<ast_node> a_mod_g()
+{
+  return call_of(sirius::function_id::mod, guard_int_t, ref_a(), ref_g());
+}
+[[nodiscard]] std::unique_ptr<ast_node> a_mod_g_is_1()
+{
+  return make_cmp(sirius::comparison_type::equal, a_mod_g(), make_int_const(1));
+}
+[[nodiscard]] std::unique_ptr<ast_node> as_text(std::unique_ptr<ast_node> value)
+{
+  return make_cast(std::move(value), guard_varchar_t, false);
+}
+[[nodiscard]] std::unique_ptr<ast_node> upper_of(std::unique_ptr<ast_node> text)
+{
+  return call_of(sirius::function_id::upper, guard_varchar_t, std::move(text));
+}
+[[nodiscard]] std::unique_ptr<ast_node> length_of(std::unique_ptr<ast_node> text)
+{
+  return call_of(sirius::function_id::strlen, guard_bigint_t, std::move(text));
+}
+
+/** The text of DuckDB's value for a row; nullopt for NULL. */
+using guard_oracle = std::function<std::optional<std::string>(guard_row const&)>;
+
+/**
+ * An expression whose guard and guarded operation no single kernel holds: the operation is under a
+ * Materialization Boundary, or the guard is evaluated on the materialize path.
+ */
+struct split_guard_shape {
+  std::string name;
+  std::function<std::unique_ptr<ast_node>()> build;
+  guard_oracle expected;
+  /** What the error names for an `exposed_poison` row; empty when such a row does not raise. */
+  std::string exposed_site;
+};
+
+[[nodiscard]] std::string digits_of(std::int64_t value) { return std::to_string(value); }
+[[nodiscard]] std::int64_t sum_of(guard_row const& row)
+{
+  return std::int64_t{row.a} + std::int64_t{row.b};
+}
+[[nodiscard]] bool selects(guard_row const& row, std::int32_t value) { return row.g == value; }
+[[nodiscard]] bool has_divisor(guard_row const& row) { return row.g.has_value() && *row.g != 0; }
+
+[[nodiscard]] std::vector<split_guard_shape> split_guard_shapes()
+{
+  std::string const sum_site  = "INTEGER + INTEGER -> INTEGER";
+  std::string const cast_site = "CAST(INTEGER AS SMALLINT)";
+  using kind                  = sirius::ast::conjunction::kind;
+  std::vector<split_guard_shape> shapes;
+
+  // The guard is in the kernel that reads the boundary.
+  shapes.push_back(
+    {"CASE WHEN g = 1 THEN strlen(upper(CAST(a + b AS VARCHAR))) ELSE -1 END",
+     [] {
+       return case_of(
+         g_is_1(), length_of(upper_of(as_text(a_plus_b()))), make_bigint_const(-1), guard_bigint_t);
+     },
+     [](guard_row const& row) {
+       return selects(row, 1) ? digits_of(digits_of(sum_of(row)).size()) : "-1";
+     },
+     sum_site});
+  shapes.push_back(
+    {"CASE WHEN g = 1 THEN strlen(concat(s, CAST(a + b AS VARCHAR))) ELSE -1 END",
+     [] {
+       return case_of(
+         g_is_1(),
+         length_of(
+           call_of(sirius::function_id::concat, guard_varchar_t, ref_s(), as_text(a_plus_b()))),
+         make_bigint_const(-1),
+         guard_bigint_t);
+     },
+     [](guard_row const& row) {
+       return selects(row, 1) ? digits_of(2 + digits_of(sum_of(row)).size()) : "-1";
+     },
+     sum_site});
+  shapes.push_back(
+    {"CASE WHEN g = 1 THEN strlen(s || CAST(a + b AS VARCHAR)) ELSE -1 END",
+     [] {
+       return case_of(
+         g_is_1(),
+         length_of(call_of(
+           sirius::function_id::concat_operator, guard_varchar_t, ref_s(), as_text(a_plus_b()))),
+         make_bigint_const(-1),
+         guard_bigint_t);
+     },
+     [](guard_row const& row) {
+       return selects(row, 1) ? digits_of(2 + digits_of(sum_of(row)).size()) : "-1";
+     },
+     sum_site});
+  shapes.push_back(
+    {"CASE WHEN g = 1 THEN strlen(upper(CAST(CAST(a AS SMALLINT) AS VARCHAR))) ELSE -1 END",
+     [] {
+       return case_of(g_is_1(),
+                      length_of(upper_of(as_text(make_cast(ref_a(), guard_smallint_t, false)))),
+                      make_bigint_const(-1),
+                      guard_bigint_t);
+     },
+     [](guard_row const& row) {
+       return selects(row, 1) ? digits_of(digits_of(row.a).size()) : "-1";
+     },
+     cast_site});
+  shapes.push_back({"CASE WHEN g <> 0 THEN strlen(upper(CAST(a % g AS VARCHAR))) ELSE 0 END",
+                    [] {
+                      return case_of(g_is_not_0(),
+                                     length_of(upper_of(as_text(a_mod_g()))),
+                                     make_bigint_const(0),
+                                     guard_bigint_t);
+                    },
+                    [](guard_row const& row) {
+                      return has_divisor(row) ? digits_of(digits_of(row.a % *row.g).size()) : "0";
+                    },
+                    ""});
+
+  // The CASE has a VARCHAR result, so the materialize path evaluates it and its guard.
+  shapes.push_back(
+    {"CASE WHEN g = 1 THEN CAST(a + b AS VARCHAR) ELSE 'n' END",
+     [] { return case_of(g_is_1(), as_text(a_plus_b()), make_str_const("n"), guard_varchar_t); },
+     [](guard_row const& row) { return selects(row, 1) ? digits_of(sum_of(row)) : "n"; },
+     sum_site});
+  shapes.push_back(
+    {"CASE WHEN g = 1 THEN CASE WHEN a < 100 THEN CAST(a + b AS VARCHAR) ELSE 'big' END ELSE 'n' "
+     "END",
+     [] {
+       return case_of(g_is_1(),
+                      case_of(make_cmp(sirius::comparison_type::lt, ref_a(), make_int_const(100)),
+                              as_text(a_plus_b()),
+                              make_str_const("big"),
+                              guard_varchar_t),
+                      make_str_const("n"),
+                      guard_varchar_t);
+     },
+     [](guard_row const& row) -> std::optional<std::string> {
+       if (!selects(row, 1)) { return "n"; }
+       return row.a < 100 ? digits_of(sum_of(row)) : "big";
+     },
+     ""});
+  // The arm's kernel reads a boundary of its own, upper(...), whose input is a third kernel.
+  shapes.push_back(
+    {"CASE WHEN g = 1 THEN CAST(strlen(upper(CAST(a + b AS VARCHAR))) + CAST(a AS BIGINT) AS "
+     "VARCHAR) ELSE 'n' END",
+     [] {
+       return case_of(g_is_1(),
+                      as_text(call_of(sirius::function_id::add,
+                                      guard_bigint_t,
+                                      length_of(upper_of(as_text(a_plus_b()))),
+                                      make_cast(ref_a(), guard_bigint_t, false))),
+                      make_str_const("n"),
+                      guard_varchar_t);
+     },
+     [](guard_row const& row) -> std::optional<std::string> {
+       if (!selects(row, 1)) { return "n"; }
+       return digits_of(static_cast<std::int64_t>(digits_of(sum_of(row)).size()) + row.a);
+     },
+     sum_site});
+  // The WHEN is an AND or OR, which one kernel computes as a condition.
+  shapes.push_back(
+    {"CASE WHEN g <> 0 AND a % g = 1 THEN 'odd' ELSE 'other' END",
+     [] {
+       return case_of(conjunction_of(kind::op_and, g_is_not_0(), a_mod_g_is_1()),
+                      make_str_const("odd"),
+                      make_str_const("other"),
+                      guard_varchar_t);
+     },
+     [](guard_row const& row) { return has_divisor(row) && row.a % *row.g == 1 ? "odd" : "other"; },
+     ""});
+  shapes.push_back(
+    {"CASE WHEN g = 0 OR a % g = 1 THEN s ELSE 'other' END",
+     [] {
+       return case_of(
+         conjunction_of(kind::op_or, g_compared(sirius::comparison_type::equal, 0), a_mod_g_is_1()),
+         ref_s(),
+         make_str_const("other"),
+         guard_varchar_t);
+     },
+     [](guard_row const& row) {
+       return selects(row, 0) || (has_divisor(row) && row.a % *row.g == 1) ? "ab" : "other";
+     },
+     ""});
+  shapes.push_back({"COALESCE(CASE WHEN g = 0 THEN s END, CAST(a % g AS VARCHAR))",
+                    [] {
+                      std::vector<std::unique_ptr<ast_node>> children;
+                      children.push_back(case_of(g_compared(sirius::comparison_type::equal, 0),
+                                                 ref_s(),
+                                                 make_null_const(guard_varchar_t),
+                                                 guard_varchar_t));
+                      children.push_back(as_text(a_mod_g()));
+                      return make_coalesce(std::move(children), guard_varchar_t);
+                    },
+                    [](guard_row const& row) -> std::optional<std::string> {
+                      if (selects(row, 0)) { return "ab"; }
+                      if (!row.g.has_value()) { return std::nullopt; }
+                      return digits_of(row.a % *row.g);
+                    },
+                    ""});
+  // Guard and operation are both under the boundary.
+  shapes.push_back(
+    {"strlen(upper(CASE WHEN g <> 0 THEN CAST(a // g AS VARCHAR) ELSE 'none' END))",
+     [] {
+       return length_of(upper_of(
+         case_of(g_is_not_0(),
+                 as_text(call_of(sirius::function_id::int_div, guard_int_t, ref_a(), ref_g())),
+                 make_str_const("none"),
+                 guard_varchar_t)));
+     },
+     [](guard_row const& row) {
+       return has_divisor(row) ? digits_of(digits_of(row.a / *row.g).size()) : "4";
+     },
+     ""});
+  return shapes;
+}
+
+/** Requires that @p column holds, row by row, the values and NULLs of @p oracle. */
+void require_guard_values(cudf::column_view const& column,
+                          std::span<guard_row const> rows,
+                          guard_oracle const& oracle)
+{
+  REQUIRE(static_cast<std::size_t>(column.size()) == rows.size());
+  auto const valid = copy_valids_to_host(column);
+  std::vector<std::string> text;
+  if (column.type().id() == cudf::type_id::STRING) {
+    text = copy_string_column_to_host(column);
+  } else {
+    REQUIRE(column.type().id() == cudf::type_id::INT64);
+    for (auto const value : copy_column_to_host<std::int64_t>(column)) {
+      text.push_back(std::to_string(value));
+    }
+  }
+  std::size_t mismatches = 0;
+  for (std::size_t r = 0; r < rows.size(); ++r) {
+    auto const expected = oracle(rows[r]);
+    if (valid[r] != expected.has_value() || (expected && text[r] != *expected)) {
+      if (mismatches++ == 0) {
+        UNSCOPED_INFO("row " << r << ": got " << (valid[r] ? text[r] : "NULL") << ", expected "
+                             << expected.value_or("NULL"));
+      }
+    }
+  }
+  CHECK(mismatches == 0);
+}
+
+sirius::expression_query_policy const nvrtc_policy{exp_strategy_enum::NVRTC_JIT};
+
+}  // namespace
+
+TEST_CASE("nvrtc_jit - Overflow Poison that a guard outside its kernel excludes does not raise",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto rows = guard_rows_with(100, {0, 31, 32, 50, 99}, guarded_poison);
+  for (auto const position : {7, 64}) {
+    rows[position] = null_guarded_poison;
+  }
+  auto const table = make_guard_table(std::move(rows), stream, mr);
+  auto const tv    = table.view();
+
+  for (auto const& shape : split_guard_shapes()) {
+    CAPTURE(shape.name);
+    auto const expr = shape.build();
+    exp_executor exec(*expr, mr, stream, nvrtc_policy);
+    std::unique_ptr<cudf::table> out;
+    REQUIRE_NOTHROW(out = exec.evaluate(tv));
+    require_guard_values(out->view().column(0), table.rows, shape.expected);
+  }
+}
+
+TEST_CASE(
+  "nvrtc_jit - Overflow Poison raised outside the consuming kernel raises on a row DuckDB "
+  "evaluates",
+  "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const require_raises =
+    [&](ast_node const& expr, guard_table const& table, std::string const& site) {
+      exp_executor exec(expr, mr, stream, nvrtc_policy);
+      REQUIRE_THROWS_AS(exec.evaluate(table.view()), sirius::invalid_input_exception);
+      REQUIRE_THROWS_WITH(exec.evaluate(table.view()), Catch::Matchers::ContainsSubstring(site));
+    };
+
+  SECTION("a row its guard selects")
+  {
+    // Guarded poison surrounds the one row that must raise.
+    auto rows        = guard_rows_with(100, {0, 31, 32, 99}, guarded_poison);
+    rows[40]         = exposed_poison;
+    auto const table = make_guard_table(std::move(rows), stream, mr);
+    for (auto const& shape : split_guard_shapes()) {
+      CAPTURE(shape.name);
+      auto const expr = shape.build();
+      if (shape.exposed_site.empty()) {
+        exp_executor exec(*expr, mr, stream, nvrtc_policy);
+        std::unique_ptr<cudf::table> out;
+        REQUIRE_NOTHROW(out = exec.evaluate(table.view()));
+        require_guard_values(out->view().column(0), table.rows, shape.expected);
+      } else {
+        require_raises(*expr, table, shape.exposed_site);
+      }
+    }
+  }
+
+  SECTION("an operation without a guard")
+  {
+    auto const table = make_guard_table(guard_rows_with(100, {57}, guarded_poison), stream, mr);
+    require_raises(
+      *length_of(upper_of(as_text(a_plus_b()))), table, "INTEGER + INTEGER -> INTEGER");
+    require_raises(*as_text(a_plus_b()), table, "INTEGER + INTEGER -> INTEGER");
+    require_raises(*length_of(upper_of(as_text(a_mod_g()))),
+                   table,
+                   "Overflow or division by zero in NVRTC evaluation of INTEGER % INTEGER");
+  }
+
+  SECTION("a guard that selects the rows that raise")
+  {
+    auto const table  = make_guard_table(guard_rows_with(100, {57}, guarded_poison), stream, mr);
+    auto const g_is_0 = [] { return g_compared(sirius::comparison_type::equal, 0); };
+    require_raises(
+      *case_of(
+        g_is_0(), length_of(upper_of(as_text(a_plus_b()))), make_bigint_const(-1), guard_bigint_t),
+      table,
+      "INTEGER + INTEGER -> INTEGER");
+    require_raises(*case_of(g_is_0(), as_text(a_plus_b()), make_str_const("n"), guard_varchar_t),
+                   table,
+                   "INTEGER + INTEGER -> INTEGER");
+    // ELSE is evaluated on the rows no WHEN takes.
+    require_raises(*case_of(g_is_1(), make_str_const("n"), as_text(a_plus_b()), guard_varchar_t),
+                   table,
+                   "INTEGER + INTEGER -> INTEGER");
+    // A later COALESCE child is evaluated on the rows that are still NULL.
+    std::vector<std::unique_ptr<ast_node>> children;
+    children.push_back(
+      case_of(g_is_1(), ref_s(), make_null_const(guard_varchar_t), guard_varchar_t));
+    children.push_back(as_text(a_plus_b()));
+    require_raises(
+      *make_coalesce(std::move(children), guard_varchar_t), table, "INTEGER + INTEGER -> INTEGER");
+  }
+
+  SECTION("a WHEN on a row no earlier WHEN took")
+  {
+    auto const table     = make_guard_table(guard_rows_with(100, {57}, guarded_poison), stream, mr);
+    auto const two_whens = [](std::int32_t first_takes) {
+      std::vector<sirius::ast::case_expr::when_then> cases;
+      cases.push_back(sirius::ast::case_expr::when_then{
+        g_compared(sirius::comparison_type::equal, first_takes), make_str_const("first")});
+      cases.push_back(sirius::ast::case_expr::when_then{a_mod_g_is_1(), make_str_const("odd")});
+      return std::make_unique<ast_node>(
+        sirius::ast::case_expr{std::move(cases), make_str_const("other"), guard_varchar_t});
+    };
+
+    // `g = 0` takes the row whose `a % g` divides by zero, so DuckDB never evaluates the second
+    // WHEN there.
+    auto const guarded = two_whens(0);
+    exp_executor exec(*guarded, mr, stream, nvrtc_policy);
+    std::unique_ptr<cudf::table> out;
+    REQUIRE_NOTHROW(out = exec.evaluate(table.view()));
+    require_guard_values(
+      out->view().column(0), table.rows, [](guard_row const& row) -> std::optional<std::string> {
+        if (selects(row, 0)) { return "first"; }
+        return row.a % *row.g == 1 ? "odd" : "other";
+      });
+
+    require_raises(*two_whens(5), table, "INTEGER % INTEGER");
+  }
+
+  SECTION("an operation whose value is NULL")
+  {
+    // `g + abs(a)` is NULL on row 1, where abs(a) overflows: DuckDB raises all the same.
+    auto rows        = guard_rows_with(4, {}, guarded_poison);
+    rows[1]          = guard_row{std::nullopt, int32_min, 0};
+    auto const table = make_guard_table(std::move(rows), stream, mr);
+    require_raises(*length_of(upper_of(
+                     as_text(call_of(sirius::function_id::add,
+                                     guard_int_t,
+                                     ref_g(),
+                                     call_of(sirius::function_id::abs, guard_int_t, ref_a()))))),
+                   table,
+                   "abs(INTEGER) -> INTEGER");
+  }
+}
+
+TEST_CASE("nvrtc_jit - a constant WHEN keeps or drops the Overflow Poison of a whole branch",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const table  = make_guard_table(guard_rows_with(40, {0, 33}, guarded_poison), stream, mr);
+  auto const bool_t = logical_type::make(type_id::BOOLEAN);
+  auto const bool_const = [&](bool value) {
+    return std::make_unique<ast_node>(sirius::ast::constant{sirius::value{value}, bool_t});
+  };
+  auto const all_rows_are = [&](ast_node const& expr, std::string const& value) {
+    exp_executor exec(expr, mr, stream, nvrtc_policy);
+    std::unique_ptr<cudf::table> out;
+    REQUIRE_NOTHROW(out = exec.evaluate(table.view()));
+    require_guard_values(out->view().column(0), table.rows, [&](guard_row const&) {
+      return std::optional<std::string>{value};
+    });
+  };
+
+  // DuckDB folds a constant WHEN away; the planner can still hand one to the evaluator.
+  all_rows_are(
+    *case_of(bool_const(true), make_str_const("x"), as_text(a_plus_b()), guard_varchar_t), "x");
+  all_rows_are(
+    *case_of(bool_const(false), as_text(a_plus_b()), make_str_const("n"), guard_varchar_t), "n");
+  all_rows_are(
+    *case_of(make_null_const(bool_t), as_text(a_plus_b()), make_str_const("n"), guard_varchar_t),
+    "n");
+
+  auto const exposed =
+    case_of(bool_const(false), make_str_const("x"), as_text(a_plus_b()), guard_varchar_t);
+  exp_executor exec(*exposed, mr, stream, nvrtc_policy);
+  REQUIRE_THROWS_AS(exec.evaluate(table.view()), sirius::invalid_input_exception);
+}
+
+TEST_CASE("nvrtc_jit - a guarded abs of the lowest INTEGER under a boundary does not raise",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const expr =
+    case_of(g_is_1(),
+            length_of(upper_of(as_text(call_of(sirius::function_id::abs, guard_int_t, ref_a())))),
+            make_bigint_const(-1),
+            guard_bigint_t);
+  auto const oracle = [](guard_row const& row) {
+    return selects(row, 1) ? digits_of(digits_of(std::abs(std::int64_t{row.a})).size()) : "-1";
+  };
+
+  auto rows          = guard_rows_with(40, {}, guarded_poison);
+  rows[3]            = guard_row{0, int32_min, 0};
+  rows[4]            = guard_row{1, -12345, 0};
+  auto const guarded = make_guard_table(rows, stream, mr);
+  exp_executor exec(*expr, mr, stream, nvrtc_policy);
+  std::unique_ptr<cudf::table> out;
+  REQUIRE_NOTHROW(out = exec.evaluate(guarded.view()));
+  require_guard_values(out->view().column(0), guarded.rows, oracle);
+
+  rows[3]            = guard_row{1, int32_min, 0};
+  auto const exposed = make_guard_table(rows, stream, mr);
+  REQUIRE_THROWS_WITH(exec.evaluate(exposed.view()),
+                      Catch::Matchers::ContainsSubstring("abs(INTEGER) -> INTEGER"));
+}
+
+TEST_CASE("nvrtc_jit - TRY turns the Overflow Poison of a boundary into NULL",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const table = make_guard_table(guard_rows_with(70, {0, 32, 69}, guarded_poison), stream, mr);
+  auto const expr =
+    make_unary(sirius::ast::unary_op::kind::op_try, length_of(upper_of(as_text(a_plus_b()))));
+  exp_executor exec(*expr, mr, stream, nvrtc_policy);
+  std::unique_ptr<cudf::table> out;
+  REQUIRE_NOTHROW(out = exec.evaluate(table.view()));
+  require_guard_values(
+    out->view().column(0), table.rows, [](guard_row const& row) -> std::optional<std::string> {
+      if (sum_of(row) > int32_max) { return std::nullopt; }
+      return digits_of(digits_of(sum_of(row)).size());
+    });
+}
+
+TEST_CASE("nvrtc_jit - a projection list keeps guarded Overflow Poison apart per expression",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  // One fused root with a boundary, and one VARCHAR root that takes the materialize path.
+  auto const shapes = split_guard_shapes();
+  auto const& fused = shapes.at(0);
+  auto const& text  = shapes.at(5);
+  REQUIRE(fused.name == "CASE WHEN g = 1 THEN strlen(upper(CAST(a + b AS VARCHAR))) ELSE -1 END");
+  REQUIRE(text.name == "CASE WHEN g = 1 THEN CAST(a + b AS VARCHAR) ELSE 'n' END");
+  duckdb::vector<std::unique_ptr<ast_node>> exprs;
+  exprs.push_back(fused.build());
+  exprs.push_back(text.build());
+  exp_executor exec(exprs, mr, stream, nvrtc_policy);
+
+  auto rows          = guard_rows_with(100, {0, 31, 32, 99}, guarded_poison);
+  auto const guarded = make_guard_table(rows, stream, mr);
+  std::unique_ptr<cudf::table> out;
+  REQUIRE_NOTHROW(out = exec.evaluate(guarded.view()));
+  require_guard_values(out->view().column(0), guarded.rows, fused.expected);
+  require_guard_values(out->view().column(1), guarded.rows, text.expected);
+
+  rows[40]           = exposed_poison;
+  auto const exposed = make_guard_table(rows, stream, mr);
+  REQUIRE_THROWS_AS(exec.evaluate(exposed.view()), sirius::invalid_input_exception);
+}
+
+TEST_CASE("nvrtc_jit - a Poison Mask names the poisoned rows of any batch shape",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const count = GENERATE(std::size_t{1},
+                              std::size_t{31},
+                              std::size_t{32},
+                              std::size_t{33},
+                              std::size_t{1023},
+                              std::size_t{1024},
+                              std::size_t{1025},
+                              std::size_t{4097});
+  // Where the poisoned rows are: the first row, the last row (which the items past the end of the
+  // batch evaluate again), or the rows on either side of a bitmask word and of a kernel tile.
+  enum class placement { first, last, edges };
+  auto const where = GENERATE(placement::first, placement::last, placement::edges);
+  auto const lead  = GENERATE(std::size_t{0}, std::size_t{5});
+  CAPTURE(count, static_cast<int>(where), lead);
+
+  auto const rows_with = [&](guard_row poisoned) {
+    std::vector<guard_row> body;
+    switch (where) {
+      case placement::first: body = guard_rows_with(count, {0}, poisoned); break;
+      case placement::last: body = guard_rows_with(count, {count - 1}, poisoned); break;
+      case placement::edges:
+        body = guard_rows_with(count, {31, 32, 63, 64, 1023, 1024, 4095, 4096}, poisoned);
+        break;
+    }
+    // The rows before a sliced input raise if anything reads them.
+    std::vector<guard_row> rows(lead, exposed_poison);
+    rows.insert(rows.end(), body.begin(), body.end());
+    return rows;
+  };
+  auto const sliced = [&](guard_table const& table) {
+    return cudf::slice(
+             table.view(),
+             {static_cast<cudf::size_type>(lead), static_cast<cudf::size_type>(lead + count)},
+             stream)
+      .front();
+  };
+
+  auto const shapes = split_guard_shapes();
+  for (auto const index : {std::size_t{0}, std::size_t{5}}) {
+    auto const& shape = shapes.at(index);
+    CAPTURE(shape.name);
+    auto const expr = shape.build();
+    exp_executor exec(*expr, mr, stream, nvrtc_policy);
+
+    auto const guarded = make_guard_table(rows_with(guarded_poison), stream, mr);
+    std::unique_ptr<cudf::table> out;
+    REQUIRE_NOTHROW(out = exec.evaluate(sliced(guarded)));
+    require_guard_values(
+      out->view().column(0), std::span{guarded.rows}.subspan(lead), shape.expected);
+
+    if (where != placement::edges || count > 31) {
+      auto const exposed = make_guard_table(rows_with(exposed_poison), stream, mr);
+      REQUIRE_THROWS_AS(exec.evaluate(sliced(exposed)), sirius::invalid_input_exception);
+    }
+  }
+}
+
+TEST_CASE("nvrtc_jit - an empty batch raises nothing and reports nothing",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const table = make_guard_table({}, stream, mr);
+  for (auto const& shape : split_guard_shapes()) {
+    CAPTURE(shape.name);
+    auto const expr = shape.build();
+    exp_executor exec(*expr, mr, stream, nvrtc_policy);
+    std::unique_ptr<cudf::table> out;
+    REQUIRE_NOTHROW(out = exec.evaluate(table.view()));
+    CHECK(out->num_rows() == 0);
+  }
+}
+
+TEST_CASE("nvrtc_jit - a filter drops the Overflow Poison of the rows an earlier operand decides",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+  using kind  = sirius::ast::conjunction::kind;
+
+  auto rows = guard_rows_with(100, {0, 31, 32, 50, 99}, guarded_poison);
+  for (auto const position : {7, 64}) {
+    rows[position] = null_guarded_poison;
+  }
+  auto const table = make_guard_table(rows, stream, mr);
+  auto const tv    = table.view();
+
+  struct guarded_filter {
+    std::string name;
+    std::unique_ptr<ast_node> predicate;
+    bool fused;  ///< Whether a FilterSink kernel computes the predicate.
+    std::function<bool(guard_row const&)> passes;
+  };
+  std::vector<guarded_filter> filters;
+  filters.push_back({"g = 1 AND upper(CAST(a + b AS VARCHAR)) <> 'X'",
+                     conjunction_of(kind::op_and,
+                                    g_is_1(),
+                                    make_cmp(sirius::comparison_type::not_equal,
+                                             upper_of(as_text(a_plus_b())),
+                                             make_str_const("X"))),
+                     true,
+                     [](guard_row const& row) { return selects(row, 1); }});
+  filters.push_back(
+    {"g = 0 OR upper(CAST(a % g AS VARCHAR)) = '1'",
+     conjunction_of(
+       kind::op_or,
+       g_compared(sirius::comparison_type::equal, 0),
+       make_cmp(sirius::comparison_type::equal, upper_of(as_text(a_mod_g())), make_str_const("1"))),
+     true,
+     [](guard_row const& row) {
+       return selects(row, 0) || (has_divisor(row) && row.a % *row.g == 1);
+     }});
+  // DATE + INTEGER keeps the predicate out of every kernel, so the materialize path evaluates the
+  // AND and a kernel of its own computes `a % g`.
+  filters.push_back(
+    {"g <> 0 AND d + (a % g) > DATE '2000-01-01'",
+     conjunction_of(kind::op_and,
+                    g_is_not_0(),
+                    make_cmp(sirius::comparison_type::gt,
+                             call_of(sirius::function_id::add, guard_date_t, ref_d(), a_mod_g()),
+                             make_date_const(guard_table_date))),
+     false,
+     [](guard_row const& row) { return has_divisor(row) && row.a % *row.g > 0; }});
+  filters.push_back(
+    {"g = 0 OR d + (a % g) > DATE '2000-01-01'",
+     conjunction_of(kind::op_or,
+                    g_compared(sirius::comparison_type::equal, 0),
+                    make_cmp(sirius::comparison_type::gt,
+                             call_of(sirius::function_id::add, guard_date_t, ref_d(), a_mod_g()),
+                             make_date_const(guard_table_date))),
+     false,
+     [](guard_row const& row) {
+       return selects(row, 0) || (has_divisor(row) && row.a % *row.g > 0);
+     }});
+
+  for (auto const& filter : filters) {
+    CAPTURE(filter.name);
+    REQUIRE(sirius::nvrtc::plan_filter_sink(*filter.predicate, tv).has_value() == filter.fused);
+    std::vector<std::int32_t> expected;
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      if (filter.passes(rows[r])) { expected.push_back(static_cast<std::int32_t>(r)); }
+    }
+    // The values of `b`, the output column, at the surviving rows.
+    std::vector<std::int32_t> expected_b;
+    for (auto const r : expected) {
+      expected_b.push_back(rows[static_cast<std::size_t>(r)].b);
+    }
+    std::array<cudf::size_type, 1> const output{2};
+    exp_executor exec(*filter.predicate, mr, stream, nvrtc_policy);
+
+    std::unique_ptr<cudf::table> all_columns;
+    REQUIRE_NOTHROW(all_columns = exec.select(tv));
+    CHECK(all_columns->num_columns() == tv.num_columns());
+    CHECK(copy_column_to_host<std::int32_t>(all_columns->view().column(2)) == expected_b);
+
+    std::unique_ptr<cudf::table> projected;
+    REQUIRE_NOTHROW(projected = exec.select(tv, output));
+    CHECK(copy_column_to_host<std::int32_t>(projected->view().column(0)) == expected_b);
+
+    std::unique_ptr<cudf::column> survivors;
+    std::unique_ptr<cudf::table> with_survivors;
+    REQUIRE_NOTHROW(with_survivors = exec.select_with_survivors(tv, output, survivors));
+    CHECK(copy_column_to_host<std::int32_t>(with_survivors->view().column(0)) == expected_b);
+    REQUIRE(survivors != nullptr);
+    CHECK(copy_column_to_host<std::int32_t>(survivors->view()) == expected);
+  }
+
+  SECTION("a row the earlier operand leaves undecided raises")
+  {
+    auto exposed_rows  = rows;
+    exposed_rows[40]   = exposed_poison;
+    auto const exposed = make_guard_table(exposed_rows, stream, mr);
+    exp_executor fused(*filters[0].predicate, mr, stream, nvrtc_policy);
+    REQUIRE_THROWS_WITH(fused.select(exposed.view()),
+                        Catch::Matchers::ContainsSubstring("INTEGER + INTEGER -> INTEGER"));
+
+    // Without the guard every row evaluates `a % g`.
+    auto const unguarded =
+      make_cmp(sirius::comparison_type::gt,
+               call_of(sirius::function_id::add, guard_date_t, ref_d(), a_mod_g()),
+               make_date_const(guard_table_date));
+    exp_executor unfused(*unguarded, mr, stream, nvrtc_policy);
+    REQUIRE_THROWS_WITH(unfused.select(tv),
+                        Catch::Matchers::ContainsSubstring("INTEGER % INTEGER"));
+  }
+
+  SECTION("an AND evaluated as a value runs every operand on every row")
+  {
+    // The same AND in a projection list is a value, which DuckDB computes with `Execute`.
+    exp_executor exec(*filters[2].predicate, mr, stream, nvrtc_policy);
+    REQUIRE_THROWS_WITH(exec.evaluate(tv), Catch::Matchers::ContainsSubstring("INTEGER % INTEGER"));
+  }
+}
+
+TEST_CASE("nvrtc_jit - poison under a boundary compiles one more kernel, and only once it occurs",
+          "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const shape    = split_guard_shapes().at(0);
+  auto const expr     = shape.build();
+  auto const clean    = make_guard_table(guard_rows_with(100, {}, guarded_poison), stream, mr);
+  auto const poisoned = make_guard_table(guard_rows_with(100, {3, 64}, guarded_poison), stream, mr);
+  auto& cache         = codegen::jit::KernelCache::instance();
+  exp_executor exec(*expr, mr, stream, nvrtc_policy);
+
+  cache.clear();
+  REQUIRE(cache.size() == 0);
+  // The kernel of `a + b`, which reports, and the kernel of the CASE, which reads upper(...).
+  (void)exec.evaluate(clean.view());
+  CHECK(cache.size() == 2);
+  // Poison is part of the boundary column the CASE's kernel reads, as nullability is.
+  (void)exec.evaluate(poisoned.view());
+  CHECK(cache.size() == 3);
+  (void)exec.evaluate(clean.view());
+  (void)exec.evaluate(poisoned.view());
+  CHECK(cache.size() == 3);
+}
+
 TEST_CASE("nvrtc_jit - multi-tile FilterSink compaction (scatter kernel) matches MATERIALIZE",
           "[expression_evaluator][nvrtc_jit][filter_tiles]")
 {

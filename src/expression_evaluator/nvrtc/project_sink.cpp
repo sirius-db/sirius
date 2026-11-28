@@ -28,6 +28,8 @@
 
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
+#include <expression_evaluator/nvrtc/overflow_site.hpp>
+#include <expression_evaluator/nvrtc/poison_mask.hpp>
 #include <expression_evaluator/nvrtc/sink_launch.hpp>
 #include <expression_evaluator/nvrtc/supportability.hpp>
 #include <expression_evaluator/nvrtc/translation_context.hpp>
@@ -35,6 +37,7 @@
 
 #include <array>
 #include <format>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -106,12 +109,17 @@ constexpr char const* project_entry = "sirius_nvrtc_project_kernel";
  * `valid && live` per warp and item, so an item past the end of the batch is never counted as a
  * valid row. The kernel counts the valid rows per warp, and each block adds its rows that are not
  * valid to the output's null count, issuing no atomic when it has none.
+ *
+ * With @p reports_poison the kernel also writes the Poison Mask word of each warp and item to
+ * `out_poison`, from one ballot of the item's Overflow Poison in which an item past the end of the
+ * batch votes unpoisoned, as the validity words are written.
  */
 [[nodiscard]] std::string project_kernel_body(translation_context const& ctx,
                                               std::vector<register_value> const& out_regs,
                                               kernel_abi const& abi,
                                               bool any_nullable_output,
-                                              bool any_can_overflow)
+                                              bool any_can_overflow,
+                                              bool reports_poison)
 {
   std::string src;
   emit_kernel_head(src, project_entry, abi, ctx.optional_fragments());
@@ -139,14 +147,28 @@ constexpr char const* project_entry = "sirius_nvrtc_project_kernel";
     project_tile.items_per_thread,
     project_tile.block_threads);
   src += ctx.body_code();
+  std::string item_overflow;
   for (std::size_t k = 0; k < out_regs.size(); ++k) {
     auto const& reg = out_regs[k];
     src += std::format("    out_{}_data[row] = {}.val;\n", k, reg.var_name);
-    if (reg.can_overflow) {
-      // A NULL value's Overflow Poison counts too: see the invariant on `reg_val` in
-      // `device_runtime/reg_val.cuh`.
+    if (!reg.can_overflow) { continue; }
+    // A NULL value's Overflow Poison counts too: see the invariant on `reg_val` in
+    // `device_runtime/reg_val.cuh`.
+    if (reports_poison) {
+      item_overflow +=
+        std::format("{}{}.overflow", item_overflow.empty() ? "" : " || ", reg.var_name);
+    } else {
       src += std::format("    row_overflow = row_overflow || {}.overflow;\n", reg.var_name);
     }
+  }
+  if (reports_poison) {
+    // A warp's 32 rows of one item are one Poison Mask word, which lane 0 owns.
+    src += std::format(
+      "    bool const item_overflow = {};\n"
+      "    row_overflow = row_overflow || item_overflow;\n"
+      "    uint32_t const ballot_poison = __ballot_sync(0xFFFFFFFFu, item_overflow && live);\n"
+      "    if (lane == 0 && live) {{ out_poison[tile_row >> 5] = ballot_poison; }}\n",
+      item_overflow);
   }
   for (std::size_t k = 0; k < out_regs.size(); ++k) {
     if (out_regs[k].is_statically_non_null) { continue; }
@@ -215,7 +237,8 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
                                           cudf::table_view const& input,
                                           ::cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr,
-                                          sink_options const& options)
+                                          sink_options const& options,
+                                          project_sink_mode mode)
 {
   auto const num_rows = input.num_rows();
   if (num_rows == 0) {
@@ -225,7 +248,7 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
       empty_cols.push_back(make_unallocated_fixed_width_output_column(
         resolve_output_cudf_type(*expr, input), 0, stream, mr));
     }
-    return project_sink_result{std::make_unique<cudf::table>(std::move(empty_cols)), 0};
+    return project_sink_result{std::make_unique<cudf::table>(std::move(empty_cols)), 0, {}};
   }
 
   translation_context ctx(
@@ -233,7 +256,8 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
   std::vector<register_value> out_regs;
   out_regs.reserve(expressions.size());
   for (auto const* expr : expressions) {
-    out_regs.push_back(ctx.produce(*expr));
+    out_regs.push_back(mode.roots == operand_position::condition ? ctx.produce_condition(*expr)
+                                                                 : ctx.produce(*expr));
   }
   bool any_nullable_output = false;
   bool any_can_overflow    = false;
@@ -241,6 +265,9 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
     any_nullable_output = any_nullable_output || !reg.is_statically_non_null;
     any_can_overflow    = any_can_overflow || reg.can_overflow;
   }
+  // A kernel whose outputs cannot carry Overflow Poison has nothing to report, and is the kernel a
+  // raising evaluation compiles.
+  bool const reports_poison = mode.poison == poison_delivery::report && any_can_overflow;
 
   kernel_abi abi(ctx);
   for (std::size_t k = 0; k < out_regs.size(); ++k) {
@@ -250,10 +277,11 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
   }
   abi.add_sink_parameter("int32_t", "num_rows");
   abi.add_sink_parameter("uint32_t* __restrict__", "status_and_null_counts");
+  if (reports_poison) { abi.add_sink_parameter("uint32_t* __restrict__", "out_poison"); }
 
   auto compiled = compile_sink_kernel(
     project_entry,
-    project_kernel_body(ctx, out_regs, abi, any_nullable_output, any_can_overflow),
+    project_kernel_body(ctx, out_regs, abi, any_nullable_output, any_can_overflow, reports_poison),
     options.fuse_multiply_add);
 
   struct output_column_staging {
@@ -288,6 +316,15 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
       "cudaMemsetAsync(status_and_null_counts)");
   }
 
+  std::optional<rmm::device_buffer> poison_bits;
+  std::uint32_t* poison_ptr = nullptr;
+  if (reports_poison) {
+    // Uninitialized: the kernel writes every word that holds a row.
+    poison_bits.emplace(
+      cudf::create_null_mask(num_rows, cudf::mask_state::UNINITIALIZED, stream, mr));
+    poison_ptr = static_cast<std::uint32_t*>(poison_bits->data());
+  }
+
   kernel_arguments args(abi, ctx, input, options.constant_pools, stream);
   for (auto& out : outputs) {
     args.add_sink_argument(&out.data_ptr);
@@ -296,6 +333,7 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
   auto num_rows_arg = static_cast<std::int32_t>(num_rows);
   args.add_sink_argument(&num_rows_arg);
   args.add_sink_argument(&status_ptr);
+  if (reports_poison) { args.add_sink_argument(&poison_ptr); }
 
   auto const grid_dim_x = utils::ceil_div(static_cast<std::uint32_t>(num_rows),
                                           static_cast<std::uint32_t>(project_tile.tile_rows()));
@@ -306,9 +344,15 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
                   static_cast<unsigned>(project_tile.block_threads),
                   args.data(),
                   "cuLaunchKernel(sirius_nvrtc_project_kernel)");
+  poison_mask poison;
   if (need_status_buffer) {
     // The readback waits for the kernel, so the handle outlives the launch.
-    launches.read_status_words(h_status, status_ptr, ctx.overflow_sites());
+    if (launches.read_status_words(h_status, status_ptr)) {
+      if (!reports_poison) { raise_overflow(ctx.overflow_sites()); }
+      // The status bit is set by a row of the batch, whose own item set its bit of the mask.
+      auto const sites = ctx.overflow_sites();
+      poison = poison_mask{std::move(*poison_bits), num_rows, {sites.begin(), sites.end()}};
+    }
   } else {
     launches.retire_after_completion();
   }
@@ -324,7 +368,8 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
     final_columns.push_back(std::move(stg.col));
   }
   return project_sink_result{std::make_unique<cudf::table>(std::move(final_columns)),
-                             ctx.narrow_domain_comparison_count()};
+                             ctx.narrow_domain_comparison_count(),
+                             std::move(poison)};
 }
 
 }  // namespace sirius::nvrtc

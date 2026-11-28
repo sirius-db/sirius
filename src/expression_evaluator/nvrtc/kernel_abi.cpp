@@ -127,6 +127,9 @@ kernel_abi::kernel_abi(translation_context const& ctx)
     }
     add(source::INPUT_MASK, id, "uint32_t const* __restrict__", input_param_name(id, "mask"));
     add(source::INPUT_BIT_OFFSET, id, "int32_t", input_param_name(id, "bit_offset"));
+    if (in_col.poison != nullptr) {
+      add(source::INPUT_POISON, id, "uint32_t const* __restrict__", input_param_name(id, "poison"));
+    }
   }
   for (auto const& pat : ctx.like_patterns()) {
     add(source::LIKE_PATTERN,
@@ -232,6 +235,7 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
     }
     _inputs[i].mask_ptr   = binding.is_nullable ? col_view.null_mask() : nullptr;
     _inputs[i].bit_offset = static_cast<std::int32_t>(col_view.offset());
+    _inputs[i].poison_ptr = binding.poison;
   }
 
   std::string pool;
@@ -295,6 +299,9 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
       case kernel_abi::source::INPUT_MASK: _pointers.push_back(&_inputs[s.index].mask_ptr); break;
       case kernel_abi::source::INPUT_BIT_OFFSET:
         _pointers.push_back(&_inputs[s.index].bit_offset);
+        break;
+      case kernel_abi::source::INPUT_POISON:
+        _pointers.push_back(&_inputs[s.index].poison_ptr);
         break;
       case kernel_abi::source::LIKE_PATTERN:
         // cuLaunchKernel takes `void**` to argument values it only reads; the descriptor lives in

@@ -43,8 +43,15 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
   // parent's AST tree can reference.
   std::unique_ptr<cudf::column> output;
 
+  // DuckDB evaluates each WHEN on the rows no earlier WHEN took, each THEN on the rows its WHEN
+  // takes, and the ELSE on the rest. Every part is evaluated here over all rows, in a Poison Scope
+  // of its own, and `poison` keeps a part's Overflow Poison only on the rows DuckDB evaluates it
+  // for.
+
   // First, evaluate the ELSE
-  auto current_result = evaluate(*alt.else_, evaluation_mode::MATERIALIZE);
+  auto else_part      = evaluate_guarded(*alt.else_);
+  auto current_result = std::move(else_part.value);
+  auto poison         = std::move(else_part.poison);
 
   // Iterate in reverse so the THEN of the first true WHEN is copied to the
   // output column last (overwrites any later match). SQL CASE semantics:
@@ -53,7 +60,8 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
 
   for (auto const& case_check : std::views::reverse(alt.cases)) {
     // Execute the WHEN expression to get a boolean array intermediate.
-    auto current_mask = evaluate(*case_check.when_, evaluation_mode::MATERIALIZE);
+    auto when_part    = evaluate_guarded(*case_check.when_, nvrtc::operand_position::condition);
+    auto current_mask = std::move(when_part.value);
 
     // Check for the implicit error() function that DuckDB inserts as a CASE THEN.
     if (case_check.then_->holds<sirius::ast::function_call>() &&
@@ -78,6 +86,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
           "[expression_evaluator:case]: More than one row returned by a subquery used as an "
           "expression.");
       }
+      poison.merge(std::move(when_part.poison), _stream, _mr);
       continue;
     }
 
@@ -88,7 +97,13 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
     }
 
     // Otherwise, evaluate the THEN and selectively copy to the output.
-    auto current_then = evaluate(*case_check.then_, evaluation_mode::MATERIALIZE);
+    auto then_part    = evaluate_guarded(*case_check.then_);
+    auto current_then = std::move(then_part.value);
+    // The rows this WHEN takes evaluate its THEN and none of the later cases. The WHEN itself was
+    // evaluated on every row that reaches this case, so its own poison stays on all of them.
+    poison = select_poison(
+      current_mask, nvrtc::row_test::is_true, std::move(then_part.poison), std::move(poison));
+    poison.merge(std::move(when_part.poison), _stream, _mr);
     if (current_result.is_scalar()) {
       // This can only possibly happen when i = num_checks - 1
       if (current_then.is_scalar()) {
@@ -119,6 +134,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
     }
     current_result = evaluate_result(std::move(output));
   }
+  deliver_poison(std::move(poison));
   if (mode == evaluation_mode::AST) {
     // The caller wants an AST node.
     // Since at least one copy_if_else has been executed, current_result must have an owned column.

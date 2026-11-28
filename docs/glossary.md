@@ -64,7 +64,7 @@ This document contains definitions of key terms and concepts used throughout the
 
 ## M
 
-**Materialization Boundary** - A subexpression that a fused NVRTC kernel cannot compute itself; it is evaluated beforehand and supplied to the kernel as an input column.
+**Materialization Boundary** - A subexpression that a fused NVRTC kernel cannot compute itself; it is evaluated beforehand and supplied to the kernel as an input column, together with its Poison Mask.
 
 **Memory Reservation** - A lease on memory. It means you are expected to be consuming that amount of memory during your execution.
 
@@ -74,15 +74,17 @@ This document contains definitions of key terms and concepts used throughout the
 
 ## N
 
-**NVRTC Sink** - The final stage of a fused NVRTC expression kernel, which produces the projected columns or the filter selection and reports per-row errors. Avoid: "sink" alone (clashes with pipeline sink operators).
+**Nested Kernel** - An NVRTC kernel compiled for a subexpression while the materialize path evaluates a Materialization Boundary or an expression that no fused kernel computes. Inside a Poison Scope it reports Overflow Poison as a Poison Mask instead of raising.
+
+**NVRTC Sink** - The final stage of a fused NVRTC expression kernel, which produces the projected columns or the filter selection and either raises per-row errors or, in a Nested Kernel, reports them as a Poison Mask. Avoid: "sink" alone (clashes with pipeline sink operators).
 
 ## O
 
 **Operators** - Parts of the physical plan that are used to build a pipeline. Operators that can be pipelined are used to create a pipeline that then gets wrapped into a task and executed.
 
-**Overflow Poison** - The per-value mark that an Evaluated Operation, or one of its inputs, overflowed or divided by zero where DuckDB raises for it. It flows to every value computed from it, and reaching the NVRTC Sink makes it a SQL error. Avoid: "poison" alone (clashes with stream failure).
+**Overflow Poison** - The per-value mark that an Evaluated Operation, or one of its inputs, overflowed or divided by zero where DuckDB raises for it. It flows to every value computed from it, and is a SQL error when it reaches an NVRTC Sink, or the end of the materialize path, outside every Poison Scope. Avoid: "poison" alone (clashes with stream failure).
 
-**Overflow Site** - An operation in a fused NVRTC kernel that can raise Overflow Poison itself rather than only pass on its inputs' poison, such as an integer addition, a narrowing cast, or an integer division, which raises for a zero divisor too. Recorded on the host at translation so an overflow error can name its candidate operations.
+**Overflow Site** - An operation in a fused NVRTC kernel that can raise Overflow Poison itself rather than only pass on its inputs' poison, such as an integer addition, a narrowing cast, or an integer division, which raises for a zero divisor too. Recorded on the host at translation so an overflow error can name its candidate operations, and carried with a Poison Mask to the kernel or evaluator step that finally raises.
 
 ## P
 
@@ -97,6 +99,10 @@ This document contains definitions of key terms and concepts used throughout the
 **Pipeline Metadata Hash Map** - A global data structure (hash map) that stores the logical plan and DuckDB pipeline information.
 
 **Plan-time Fallback** - Sirius declines to build a GPU plan for a query, so DuckDB executes it on the CPU from the start. Avoid: "fallback" alone.
+
+**Poison Mask** - The per-row Overflow Poison of values computed outside the kernel that consumes them: one bit per input row, plus its Overflow Sites.
+
+**Poison Scope** - The Poison Mask collecting what Nested Kernels report while one guarded part of an expression is evaluated. With no scope current, Overflow Poison is a SQL error.
 
 ## Q
 

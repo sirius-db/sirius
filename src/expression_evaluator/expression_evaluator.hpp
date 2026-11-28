@@ -486,6 +486,12 @@ class expression_evaluator {
   // mask column (the sole column of evaluate()'s output). Shared by both select() overloads.
   std::unique_ptr<cudf::column> compute_mask(cudf::table_view input);
 
+  // Evaluates every expression over @p input, as evaluate(input) documents. @p position says how
+  // DuckDB evaluates the expressions: a projection list as values, a filter predicate as a
+  // condition, of which only the truth of each row is meaningful.
+  std::unique_ptr<cudf::table> evaluate_roots(cudf::table_view input,
+                                              nvrtc::operand_position position);
+
   // Materialize a single evaluate_result into an owned cudf::column matching @p expr's declared
   // return type.
   std::unique_ptr<cudf::column> materialize_result_column(sirius::ast::node const& expr,
@@ -496,7 +502,7 @@ class expression_evaluator {
   struct materialized_boundary_state {
     std::vector<std::unique_ptr<cudf::column>> boundary_cols;
     std::vector<cudf::column_view> combined_views;
-    std::unordered_map<sirius::ast::node const*, std::uint32_t> boundary_map;
+    nvrtc::boundary_column_map boundary_map;
 
     [[nodiscard]] cudf::table_view combined_table() const noexcept
     {
@@ -506,6 +512,8 @@ class expression_evaluator {
 
   // Evaluates the Materialization Boundaries of an nvrtc::compile_plan into columns appended to the
   // input in plan order, or returns std::nullopt when a kernel cannot read one of those columns.
+  // Each boundary is evaluated in a Poison Scope of its own, and its Poison Mask goes with its
+  // column.
   [[nodiscard]] std::optional<materialized_boundary_state> evaluate_materialization_boundaries(
     std::span<sirius::ast::node const* const> boundaries);
 
@@ -529,8 +537,54 @@ class expression_evaluator {
   // Attempt to evaluate, via a single fused NVRTC_JIT kernel, every expression of `expressions`
   // that such a kernel can compute, evaluating the Materialization Boundaries of its plan first.
   // Returns std::nullopt without any GPU work when no kernel can compute any of the expressions.
+  // The kernel translates the expressions for `position`, and its Overflow Poison goes where
+  // deliver_poison() sends it.
   std::optional<nvrtc_projection> try_evaluate_nvrtc_with_boundaries(
-    std::span<sirius::ast::node const* const> expressions);
+    std::span<sirius::ast::node const* const> expressions,
+    nvrtc::operand_position position = nvrtc::operand_position::value);
+
+  // Poison Scopes (see nvrtc/poison_mask.hpp). Under NVRTC_JIT, evaluate(node, MATERIALIZE) retries
+  // every subexpression as a kernel of its own, a Nested Kernel, which reports its Overflow Poison
+  // into the current scope instead of raising. The materialize-path guards (CASE, COALESCE, a
+  // condition's AND/OR) and the Materialization Boundaries evaluate each part DuckDB runs on only
+  // some rows in a scope of its own (evaluate_guarded), keep its poison on those rows
+  // (select_poison) and pass the rest on (deliver_poison). The other strategies never report
+  // poison: for them these steps only swap a pointer.
+
+  // The Poison Mask collecting what is reported while one guarded part of an expression is
+  // evaluated, or null where DuckDB evaluates every row.
+  nvrtc::poison_mask* _poison_scope{nullptr};
+
+  // The value of a guarded part of an expression and the rows on which it carries Overflow Poison.
+  // The value is unspecified on those rows.
+  struct guarded_result {
+    evaluate_result value;
+    nvrtc::poison_mask poison;
+  };
+
+  // Evaluates `expr` on the materialize path in a fresh Poison Scope, as a value or, for a WHEN or
+  // a later operand of a condition's AND/OR, as a condition (evaluate_condition). The enclosing
+  // scope is current again on every path out.
+  guarded_result evaluate_guarded(
+    sirius::ast::node const& expr,
+    nvrtc::operand_position position = nvrtc::operand_position::value);
+
+  // Hands on Overflow Poison that no guard dropped: merges it into the current Poison Scope, or
+  // raises invalid_input_exception when there is none. Does nothing for an empty mask.
+  void deliver_poison(nvrtc::poison_mask poison);
+
+  // nvrtc::poison_mask::select over an evaluation result: a scalar `selector` stands for every row.
+  [[nodiscard]] nvrtc::poison_mask select_poison(evaluate_result const& selector,
+                                                 nvrtc::row_test test,
+                                                 nvrtc::poison_mask passing,
+                                                 nvrtc::poison_mask failing);
+
+  // Evaluates on the materialize path an expression that DuckDB evaluates as a condition: a filter
+  // predicate, a CASE WHEN, or an AND/OR operand of one. Only the truth of each row of the result
+  // is meaningful. Under NVRTC_JIT an AND or OR runs a later operand that can raise only on the
+  // rows the earlier operands leave undecided, in one kernel when a kernel can compute it; anything
+  // else is evaluate(expr, MATERIALIZE).
+  evaluate_result evaluate_condition(sirius::ast::node const& expr);
 
   // Attempt to evaluate a single boolean filter predicate via the NVRTC_JIT FilterSink kernel
   // (using Sparse-to-Dense Compaction), evaluating the Materialization Boundaries of its plan
@@ -640,7 +694,10 @@ class expression_evaluator {
   evaluate_result evaluate(sirius::ast::case_expr const& expr, evaluation_mode mode);
   evaluate_result evaluate(sirius::ast::cast const& expr, evaluation_mode mode);
   evaluate_result evaluate(sirius::ast::comparison const& expr, evaluation_mode mode);
-  evaluate_result evaluate(sirius::ast::conjunction const& expr, evaluation_mode mode);
+  // `position` is `condition` only from evaluate_condition.
+  evaluate_result evaluate(sirius::ast::conjunction const& expr,
+                           evaluation_mode mode,
+                           nvrtc::operand_position position = nvrtc::operand_position::value);
   evaluate_result evaluate(sirius::ast::function_call const& expr, evaluation_mode mode);
   // Runs the function's libcudf kernel, whose result may be narrower than the declared type.
   evaluate_result evaluate_function_kernel(sirius::ast::function_call const& expr);
