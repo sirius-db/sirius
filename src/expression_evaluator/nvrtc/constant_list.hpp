@@ -31,13 +31,11 @@
  * @brief What the host knows about a Constant List: the constants of one IN list that an
  *        `NVRTC_JIT` kernel reads from a device array instead of comparing them one by one.
  *
- * A kernel that compares every value of an IN list in its own statement grows with the list, in
- * source, in compile time and in run time, and is a different kernel for every list length. A
- * Constant List keeps a long list out of the kernel: `translation_context::produce_in_list` asks
- * `partition_in_list` which values travel that way and emits one call of the device runtime's
- * `eval_in_constant_list` for them, and `kernel_arguments` encodes them with
- * `encode_constant_list` into the kernel's constant pool and passes the kernel their address and
- * count. Neither the values nor their number appear in the kernel source.
+ * `translation_context::produce_in_list` asks `partition_in_list` which values of a list travel
+ * that way and emits one call of the device runtime's `eval_in_constant_list` for them, and
+ * `kernel_arguments` encodes them with `encode_constant_list` into the kernel's constant pool and
+ * passes the kernel their address and count. Neither the values nor their number appear in the
+ * kernel source.
  *
  * Nothing here touches a device.
  */

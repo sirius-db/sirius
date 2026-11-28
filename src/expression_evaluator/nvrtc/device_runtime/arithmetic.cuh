@@ -92,19 +92,19 @@ __device__ __forceinline__ reg_val<bool> eval_kleene_or(reg_val<bool> acc, reg_v
 //===----------FLOATING-POINT COMPARISON----------===//
 // DuckDB orders NaN above every other value, +inf included, and treats all NaNs as equal.
 template <typename T>
-__device__ __forceinline__ constexpr bool fp_is_nan(T v)
+__device__ __forceinline__ bool fp_is_nan(T v)
 {
   return v != v;
 }
 
 template <typename T>
-__device__ __forceinline__ constexpr bool eval_fp_eq(T a, T b)
+__device__ __forceinline__ bool eval_fp_eq(T a, T b)
 {
   return (fp_is_nan(a) && fp_is_nan(b)) || a == b;
 }
 
 template <typename T>
-__device__ __forceinline__ constexpr bool eval_fp_lt(T a, T b)
+__device__ __forceinline__ bool eval_fp_lt(T a, T b)
 {
   return !fp_is_nan(a) && (fp_is_nan(b) || a < b);
 }
@@ -124,11 +124,10 @@ __device__ __forceinline__ bool eval_fp_le(T a, T b)
  * take the same steps, and it is defined for every bit pattern of @p value.
  *
  * @pre @p n is at least 1, and the values ascend and are distinct under DuckDB's order and
- *      equality of T: for FLOAT and DOUBLE, NaN is above every other value, all NaNs are equal and
- *      `-0.0` equals `0.0`.
+ *      equality of T, which for FLOAT and DOUBLE are `eval_fp_lt` and `eval_fp_eq`.
  */
 template <typename T>
-__device__ __forceinline__ constexpr bool constant_list_contains(T value, T const* list, int32_t n)
+__device__ __forceinline__ bool constant_list_contains(T value, T const* list, int32_t n)
 {
   // The match, if there is one, is among the `candidates` values at `first`.
   T const* first     = list;

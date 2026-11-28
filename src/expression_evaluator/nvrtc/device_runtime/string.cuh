@@ -232,10 +232,10 @@ using str_list_entry = sirius::nvrtc::abi::str_list_entry;
  * distinct.
  * @param block The first byte of the list's block, which the offsets of @p entries count from.
  */
-__device__ __forceinline__ constexpr bool constant_list_contains(str_view value,
-                                                                 str_list_entry const* entries,
-                                                                 char const* block,
-                                                                 int32_t n)
+__device__ __forceinline__ bool constant_list_contains(str_view value,
+                                                       str_list_entry const* entries,
+                                                       char const* block,
+                                                       int32_t n)
 {
   int32_t lo = 0;
   int32_t hi = n;

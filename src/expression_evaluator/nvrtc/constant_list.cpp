@@ -18,7 +18,7 @@
 
 #include <expression_evaluator/nvrtc/constant_list.hpp>
 #include <expression_evaluator/nvrtc/device_runtime/abi_constants.cuh>
-#include <expression_evaluator/nvrtc/kernel_scalar.hpp>
+#include <expression_evaluator/nvrtc/register_value.hpp>
 #include <sirius/exception.hpp>
 
 #include <algorithm>
@@ -139,11 +139,6 @@ template <fixed_width_element T>
 
 std::size_t constant_list_inline_limit(cudf::data_type element_type) noexcept
 {
-  // A fixed-width limit is the longest list whose comparisons took no longer than the search of a
-  // list one value longer, measured on a GB300 with NVRTC 13.4 over 16M rows; what an equality
-  // costs there differs by type. A string comparison ends at the first difference, so which form
-  // is faster for a short string list depends on the data, and 8 keeps the lists of TPC-H compared
-  // value by value. "Constant Lists" in docs/super-sirius/expression-executor.md has the numbers.
   switch (element_type.id()) {
     case cudf::type_id::STRING: return 8;
     case cudf::type_id::FLOAT64: return 4;

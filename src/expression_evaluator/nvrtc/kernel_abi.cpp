@@ -20,12 +20,9 @@
 
 #include <expression_evaluator/nvrtc/constant_list.hpp>
 #include <expression_evaluator/nvrtc/kernel_abi.hpp>
-#include <expression_evaluator/nvrtc/kernel_scalar.hpp>
 #include <sirius/exception.hpp>
 
-#include <algorithm>
 #include <concepts>
-#include <cstdint>
 #include <cstring>
 #include <format>
 #include <string_view>
@@ -248,7 +245,6 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
     }
   }
   std::vector<std::size_t> list_offsets(ctx.constant_lists().size(), 0);
-  std::size_t pool_alignment = 1;
   for (std::size_t i = 0; i < ctx.constant_lists().size(); ++i) {
     auto const& list   = ctx.constant_lists()[i];
     auto const encoded = encode_constant_list(list.element_type, list.values);
@@ -256,7 +252,6 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
     list_offsets[i] = pool.size();
     pool.append(encoded.bytes);
     _constant_lists[i].len = encoded.count;
-    pool_alignment         = std::max(pool_alignment, encoded.alignment);
   }
   char const* pool_data = nullptr;
   if (!pool.empty()) {
@@ -265,10 +260,6 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
         "[nvrtc] string constants and Constant Lists need a constant_pool_cache");
     }
     pool_data = _pool.emplace(constant_pools->acquire(pool, stream)).data();
-    if (reinterpret_cast<std::uintptr_t>(pool_data) % pool_alignment != 0) {
-      throw internal_exception("[nvrtc] the constant pool's device copy is not aligned to {} bytes",
-                               pool_alignment);
-    }
   }
   for (std::size_t i = 0; i < list_offsets.size(); ++i) {
     _constant_lists[i].ptr = pool_data + list_offsets[i];

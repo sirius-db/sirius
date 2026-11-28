@@ -18,10 +18,14 @@
 
 #include <cudf/types.hpp>
 
+#include <expression/value.hpp>
 #include <helper/logical_type.hpp>
 #include <sirius/exception.hpp>
 
+#include <cstdint>
 #include <string>
+#include <string_view>
+#include <variant>
 
 namespace sirius::nvrtc {
 
@@ -129,6 +133,69 @@ namespace sirius::nvrtc {
     default:
       throw not_implemented_exception("[nvrtc] Unsupported cuDF type for CUDA codegen: {}",
                                       cudf::type_to_name(type));
+  }
+}
+
+/**
+ * @brief The payload a kernel holds for a non-NULL constant: the C++ type that `cuda_type_name`
+ *        names for the constant's cuDF type, or the bytes of a string.
+ */
+using kernel_scalar = std::variant<bool,
+                                   std::int8_t,
+                                   std::int16_t,
+                                   std::int32_t,
+                                   std::int64_t,
+                                   std::uint8_t,
+                                   std::uint16_t,
+                                   std::uint32_t,
+                                   std::uint64_t,
+                                   float,
+                                   double,
+                                   __int128_t,
+                                   std::string_view>;
+
+/**
+ * @brief Returns the payload a kernel holds for the non-NULL constant @p payload of cuDF type
+ *        @p device_type.
+ *
+ * `kernel_arguments` stores the result as the constant's `c_N_val` argument and
+ * `encode_constant_list` as an element of a Constant List, so both read a constant the same way.
+ * A string result borrows @p payload.
+ *
+ * @throws not_implemented_exception if @p device_type is not a Register Value type
+ * @throws std::bad_variant_access if @p payload is not a value of @p device_type
+ */
+[[nodiscard]] inline kernel_scalar to_kernel_scalar(cudf::data_type device_type,
+                                                    sirius::value const& payload)
+{
+  switch (device_type.id()) {
+    case cudf::type_id::INT8: return std::get<std::int8_t>(payload);
+    case cudf::type_id::INT16: return std::get<std::int16_t>(payload);
+    case cudf::type_id::INT32: return std::get<std::int32_t>(payload);
+    case cudf::type_id::INT64: return std::get<std::int64_t>(payload);
+    case cudf::type_id::UINT8: return std::get<std::uint8_t>(payload);
+    case cudf::type_id::UINT16: return std::get<std::uint16_t>(payload);
+    case cudf::type_id::UINT32: return std::get<std::uint32_t>(payload);
+    case cudf::type_id::UINT64: return std::get<std::uint64_t>(payload);
+    case cudf::type_id::FLOAT32: return std::get<float>(payload);
+    case cudf::type_id::FLOAT64: return std::get<double>(payload);
+    case cudf::type_id::BOOL8: return std::get<bool>(payload);
+    case cudf::type_id::TIMESTAMP_DAYS: return std::get<sirius::date_value>(payload).days;
+    case cudf::type_id::TIMESTAMP_SECONDS:
+      return std::get<sirius::timestamp_sec_value>(payload).value;
+    case cudf::type_id::TIMESTAMP_MILLISECONDS:
+      return std::get<sirius::timestamp_ms_value>(payload).value;
+    case cudf::type_id::TIMESTAMP_MICROSECONDS:
+      return std::get<sirius::timestamp_us_value>(payload).value;
+    case cudf::type_id::TIMESTAMP_NANOSECONDS:
+      return std::get<sirius::timestamp_ns_value>(payload).value;
+    case cudf::type_id::DECIMAL32: return std::get<sirius::decimal32>(payload).value;
+    case cudf::type_id::DECIMAL64: return std::get<sirius::decimal64>(payload).value;
+    case cudf::type_id::DECIMAL128: return std::get<sirius::decimal128>(payload).value;
+    case cudf::type_id::STRING: return std::string_view{std::get<std::string>(payload)};
+    default:
+      throw not_implemented_exception("[nvrtc] Unsupported constant parameter type: {}",
+                                      cudf::type_to_name(device_type));
   }
 }
 

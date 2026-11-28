@@ -13,7 +13,6 @@ target_sources(
           nvrtc/device_runtime/device_runtime_check.cu
           nvrtc/filter_sink.cpp
           nvrtc/kernel_abi.cpp
-          nvrtc/kernel_scalar.cpp
           nvrtc/overflow_site.cpp
           nvrtc/poison_mask.cpp
           nvrtc/project_sink.cpp
