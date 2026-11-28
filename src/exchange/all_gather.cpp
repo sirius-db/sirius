@@ -25,8 +25,11 @@
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
+#include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -41,10 +44,28 @@ struct pending_all_gather::collector : inbound {
   std::exception_ptr error;
   /// Not under mutex: it may come back into the pending_all_gather.
   std::function<void()> const on_complete;
+  stream_id const stream;
+  std::chrono::milliseconds const timeout;
+  /// When the other workers are given up on; none with no_timeout.
+  std::optional<std::chrono::steady_clock::time_point> const deadline;
 
-  collector(worker_t world, std::function<void()> notify)
-    : tables(world), on_complete(std::move(notify))
+  collector(worker_t world,
+            stream_id id,
+            std::chrono::milliseconds limit,
+            std::function<void()> notify)
+    : tables(world),
+      on_complete(std::move(notify)),
+      stream(id),
+      timeout(limit),
+      deadline(deadline_after(limit))
   {
+  }
+
+  [[nodiscard]] static std::optional<std::chrono::steady_clock::time_point> deadline_after(
+    std::chrono::milliseconds limit)
+  {
+    if (limit == no_timeout) { return std::nullopt; }
+    return std::chrono::steady_clock::now() + limit;
   }
 
   /// Under mutex.
@@ -77,15 +98,32 @@ struct pending_all_gather::collector : inbound {
     }
     if (on_complete) { on_complete(); }
   }
+  void on_tick(std::chrono::steady_clock::time_point now) override
+  {
+    {
+      std::lock_guard lock{mutex};
+      if (!deadline || now < *deadline || complete()) { return; }
+      error = std::make_exception_ptr(
+        sirius::internal_exception("exchange all-gather on stream {}: {} of {} workers in {} ms",
+                                   stream,
+                                   ended.size(),
+                                   tables.size(),
+                                   timeout.count()));
+      changed.notify_all();
+    }
+    if (on_complete) { on_complete(); }
+  }
 };
 
 pending_all_gather::pending_all_gather(exchange_service& service,
                                        stream_id stream,
                                        std::shared_ptr<cucascade::data_batch> mine,
-                                       std::function<void()> on_complete)
+                                       std::function<void()> on_complete,
+                                       std::chrono::milliseconds timeout)
   : _service(&service),
     _stream(stream),
-    _collector(std::make_shared<collector>(service.world_size(), std::move(on_complete)))
+    _collector(
+      std::make_shared<collector>(service.world_size(), stream, timeout, std::move(on_complete)))
 {
   service.attach(stream, _collector);
   try {

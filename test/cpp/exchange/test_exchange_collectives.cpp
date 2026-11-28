@@ -791,6 +791,75 @@ TEST_CASE("an aborted query completes a pending all-gather with its error",
                     Catch::Matchers::ContainsSubstring("injected failure"));
 }
 
+TEST_CASE("a pending all-gather with a time limit fails once a worker has missed it",
+          "[exchange][collectives]")
+{
+  // Before the workers, whose engine threads call into it.
+  std::atomic<int> calls{0};
+  workers c(2);
+  auto const stream = sirius::exchange::make_stream_id(14, 1);
+  // Worker 1 never takes part, and no thread waits for it here.
+  sirius::exchange::pending_all_gather pending(
+    *c.all[0].service,
+    stream,
+    keys_batch(0, 1, 10),
+    [&calls] { ++calls; },
+    std::chrono::milliseconds{500});
+  CHECK_FALSE(pending.complete());
+  wait_until([&] { return calls.load() > 0; });
+  CHECK(pending.complete());
+  CHECK_THROWS_WITH(pending.tables(*env().gpu, utils::default_stream()),
+                    Catch::Matchers::ContainsSubstring("1 of 2 workers in 500 ms"));
+}
+
+TEST_CASE("a pending all-gather that every worker joined in time stays good past its limit",
+          "[exchange][collectives]")
+{
+  worker_t const world = 2;
+  workers c(world);
+  auto const stream = sirius::exchange::make_stream_id(15, 1);
+  auto const limit  = std::chrono::milliseconds{300};
+  sirius::exchange::pending_all_gather first(
+    *c.all[0].service, stream, keys_batch(0, 1, 10), {}, limit);
+  sirius::exchange::pending_all_gather second(
+    *c.all[1].service, stream, keys_batch(100, 1, 10), {}, limit);
+  REQUIRE(first.wait(std::chrono::seconds{30}));
+  REQUIRE(second.wait(std::chrono::seconds{30}));
+  std::this_thread::sleep_for(3 * limit);
+  auto const tables = first.tables(*env().gpu, utils::default_stream());
+  REQUIRE(tables.size() == world);
+  REQUIRE(tables[1]);
+  CHECK(keys_of(*tables[1]).front() == 100);
+}
+
+TEST_CASE("a worker that never shares its sample fails the others at the gather's limit",
+          "[exchange][collectives]")
+{
+  // Before the workers, whose engine threads call into it.
+  std::atomic<int> wakes{0};
+  workers c(2);
+  sirius::op::sample_all_gather_boundaries hook(
+    c.all[0].service,
+    25,
+    *env().gpu,
+    std::vector<cudf::order>{cudf::order::ASCENDING},
+    std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+    [](std::shared_ptr<cudf::table const>) {},
+    std::chrono::milliseconds{500});
+  hook.on_ready([&wakes] { ++wakes; });
+  auto const keys = keys_table(0, 1, 1'000);
+  sirius::op::cross_worker_sort_boundaries::request const mine{
+    keys->view(), 1 << 20, 1 << 20, 4, {}};
+
+  // Worker 1 never shares. Sharing returns at once; the limit ends the wait and wakes the pipeline.
+  hook.share(mine, utils::default_stream());
+  CHECK_FALSE(hook.ready());
+  wait_until([&] { return hook.ready(); });
+  wait_until([&] { return wakes.load() > 0; });
+  CHECK_THROWS_WITH(hook.make(utils::default_stream()),
+                    Catch::Matchers::ContainsSubstring("1 of 2 workers in 500 ms"));
+}
+
 TEST_CASE("an all-gather that times out leaves its stream free to attach again",
           "[exchange][collectives]")
 {
