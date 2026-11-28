@@ -158,6 +158,45 @@ The downgrade executor uses a request-based model with tiered candidate fetching
 
 **Pipeline integration:** When `gpu_pipeline_executor` gets a partial memory reservation (shortfall), it issues a single `request_downgrade(predicate)` where the predicate attempts `make_reservation_or_null(bytes_needed)`. The downgrade stops as soon as the reservation succeeds -- single request, no over-freeing.
 
+### Memory Admission of Early Probe Activation
+
+Early Probe Activation (see [Task Creator](task-creator.md#early-probe-activation)) lets probe-side output queue in repositories before a join's hash tables exist. That output is ordinary data: its tasks take reservations and its idle batches are the first spill candidates. What it must not do is occupy the memory the build still needs. So a join is activated early only if, with the build's needs set aside, every GPU of the query stays at or below the usage at which spilling stops:
+
+```
+used(g)   = capacity(g) - available(g)                      live reservations + resident data
+stop(g)   = downgrade_stop_fraction(g) * capacity(g)        from the space's configuration
+need(p)   = bytes(p) + max(bytes(p), rows(p) * 16)          for a build partition p
+demand(g) = sum of need(p) over the partitions placed on g  (an unpinned partition counts on every GPU)
+
+admitted  <=>  used(g) + demand(g) <= stop(g)  for every GPU g
+```
+
+`demand` is the Build-Progress Demand. The whole band between the stop and trigger thresholds (20% of capacity with the defaults 0.6 and 0.8) then remains for early probe output before ordinary downgrading even starts; beyond it the existing reservation and downgrade rules apply unchanged. The rule is the same for joins with and without a Publication Plan and uses no estimate of the probe side.
+
+**Where `need(p)` comes from.** It follows a build partition from its landing to its hash table:
+
+1. The partition's batches land on the GPU: `bytes(p)`.
+2. The build CONCAT writes them into one table of the same size and then releases them: `2 x bytes(p)` while it runs, `bytes(p)` afterwards.
+3. The join builds its hash table over that table. cuDF's join tables cost a fixed number of bytes per build row whatever the row width, `BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW` = 16 (`src/sirius_config.hpp`): `bytes(p) + rows(p) x 16`.
+
+`need(p)` is the larger of steps 2 and 3. A build of one 4-byte key per row needs five times its bytes, a build of 32 bytes per row one and a half times. This is the cost model that selects BUILD_PROBE (`compute_hash_join_partition_strategy`), with the same constant, applied to the bytes and rows really routed to each partition instead of to an average per GPU, so an uneven hash split is counted. The demand is never below that model. What the model leaves out is left out here too: the slots cuDF adds when it rounds a hash table's capacity (measured: up to 1 KiB on a table of a few rows), and a key column that the join restores from a compressed carrier and keeps beside its hash table.
+
+**Where the bytes and rows come from.** The build PARTITION keeps a routing record (`sirius_physical_partition::routing_record`): when a task deposits its output, it adds each batch's rows and bytes to the partition the batch is routed to, before the batch becomes visible downstream. After Build Layout Completion the record is final, so the demand is a fixed number per join: it does not depend on when the join is asked, on whether the build CONCAT has claimed a batch, on a batch having been moved to host memory, or on a lock held on a batch. Memory Admission reads no batch and no repository. A routed batch whose size could not be read is recorded as the largest size, which no GPU admits.
+
+The bytes are the batch's `landed_size_in_bytes()`: its decoded size (`get_uncompressed_data_size_in_bytes()`) with every STRING column counted with 64-bit offsets. cuCascade gives a STRING column 64-bit offsets when it brings a batch back from host memory or disk, so a batch that was spilled before its CONCAT comes back four bytes per row and STRING column larger than it left. The record counts that size from the start.
+
+**Residency is not read.** Every routed byte is charged its landing, whether or not it is on its GPU now. A build batch waiting for its CONCAT is idle repository data, the first thing the downgrade executor moves to host memory, so its residency at the moment of the reading says nothing about where it is when its CONCAT runs. Bytes that are on the GPU at the reading are also part of `used(g)`, so the rule counts them twice: for a build that never leaves the GPU it is too strict by the build bytes GPU g holds at that moment. No hash table is built while a join can still be activated early, so no byte has to be dropped from the sum.
+
+The other inputs are the join's partition placement and each GPU space's `get_available_memory()`; the capacity and the stop threshold come from Sirius's configuration of the space because cuCascade does not expose them (`get_max_memory()` is the reservation limit, not the capacity). If a query runs on a GPU that has no memory space or no configuration, no join of that query is activated early.
+
+Memory Admission is decided once per join, by one reading at the first request that finds every other condition true. A refusal is final: the join is closed with verdict `memory_refused` and starts its probe side by Ordinary Probe Activation. There is no timer and no memory-release notification; the demand no longer changes, so reading the rule again could only wait for other work to release memory. An activation is not revoked.
+
+**A failed query.** A pipeline also counts as finished when its query fails, for example after a build PARTITION task ran out of memory for good, and that task has deposited nothing. Build Layout Completion therefore requires that every input the build PARTITION's tasks claimed has been routed (`routing_record::input_routed()`). Otherwise the join stays at `build_layout_pending` and is never activated early, instead of being admitted for a build that looks empty.
+
+The `[early_probe]` log line (see [Task Creator](task-creator.md#early-probe-activation)) reports the reading on the GPU that decided it, the one with the least `stop(g) - used(g) - demand(g)`: its device ID, its `demand(g)`, and its `stop(g) - used(g)`, which is negative when that GPU is already above its stop threshold. The join was admitted exactly when the demand on that line does not exceed the room on it.
+
+The rule bounds the build only. It does not reserve anything: two joins evaluated at the same moment are each admitted against the same free memory, and the early probe output itself is limited by the ordinary reservation and downgrade rules alone.
+
 ### Spill Copy Granularity
 
 **Files:** `src/data/spill_chunked_converters.hpp`, `src/data/spill_chunked_converters.cpp`, `src/data/chunked_spill_copy.hpp`

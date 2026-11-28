@@ -318,7 +318,7 @@ work is exposed by task hints and completion-driven downstream scheduling — pl
 
 ### Dynamic-filter independence
 
-The scheduler is filter-agnostic: it does not inspect hash joins or reorder queued work to advance dynamic-filter publication. A join's filters are published inside the elected build PARTITION task (or BUILD_FILTER task for a right semi/anti join), before its deposit. Work requiring that deposit or build completion observes the publication outcome, so an immediate `BUILD_PROBE` probe, which follows the build CONCAT's `concat_all` push, normally sees it; already-runnable CONCAT/probe work may see an earlier snapshot. A scan reached transitively through an intervening join has no such edge and samples whatever complete filters are visible at its reader and post-decode checkpoints.
+The scheduler does not reorder queued work to advance dynamic-filter publication, and no Channel or Publication Session ever notifies it. A join's filters are published inside the elected build PARTITION task (or BUILD_FILTER task for a right semi/anti join), before its deposit. Work requiring that deposit or build completion observes the publication outcome, so an immediate `BUILD_PROBE` probe, which follows the build CONCAT's `concat_all` push, normally sees it; already-runnable CONCAT/probe work may see an earlier snapshot. A scan reached transitively through an intervening join has no such edge and samples whatever complete filters are visible at its reader and post-decode checkpoints. The one place where scheduling reads filter state is Early Probe Activation: a join names its probe producer early only when its own session and the Channel of every Started Consumer are Terminal, which it checks from its task hint (see [Task Creator](task-creator.md#early-probe-activation)).
 
 Issue [#1124](https://github.com/sirius-db/sirius/issues/1124) measured the former build-subtree
 preference. It provided no coverage benefit while costing wall time and run-to-run variance, so it
@@ -383,6 +383,12 @@ After a task completes:
 The completion check happens **before** scheduling downstream tasks to prevent scheduling tasks that reference already-destroyed operators.
 
 This epilogue is the usual signaller, but not the only one — see the completion contract below.
+
+### Closure Wake
+
+An operator can ask that another operator be requested once its own pipeline has finished: `sirius_physical_operator::request_on_pipeline_close(target)`, registered before the query starts. When `sirius_pipeline::update_pipeline_status` makes the transition to finished, it collects the targets of the pipeline's operators under the status lock and, after releasing it and before notifying downstream pipelines, posts one `task_creator::schedule(target)` per distinct target that has not finalized (`post_closure_wakes`). A Closure Wake stores no code and captures nothing: it is an ordinary creation request, so the submission gate drops it for a retiring query, `discard_pending_tasks` removes a queued one, and a processed one holds a work lease. A failure to post is reported to the query like a failed downstream scheduling. Both finish paths post it: a completing task (`original_pipeline = true`) and the task creator's re-evaluation.
+
+Early Probe Activation uses Closure Wakes to have a waiting hash join asked again (see [Task Creator](task-creator.md#early-probe-activation)). Finalize listeners (`add_finalize_listener`) remain for code that must run inside the finalization itself.
 
 ### Completion Contract
 

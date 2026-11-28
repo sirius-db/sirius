@@ -579,6 +579,7 @@ Complex join keys are materialized into columns before this description is const
 - **Projected sizing:** aggregate fanout can latch a projected input size under a `PARTIAL`
   ingress; measurements floor the projection. See
   [data management](data-management.md#runtime-data-size-estimation).
+- **Routing record:** `routing()` returns what the operator's tasks have claimed and routed so far: the rows and bytes deposited into each destination (added before the batches become visible downstream; bytes as `landed_size_in_bytes()` counts them, the size a batch has on a GPU after a move to host memory and back), the number of claimed inputs, and the number of inputs whose whole output has been deposited. The record does not change with what later happens to a routed batch. Early Probe Activation reads Build Layout Completion and the build's bytes and rows from it (see [memory management](memory-management.md#memory-admission-of-early-probe-activation)).
 - **Dynamic filters:** on a hash join's build input, `hash_join_partition_observer` records arrivals, certifies before claims, contributes before building the output on every layout (before scatter on the hash path), publishes after the output is built and before deposit, and always leaves the join's publication session Terminal on finalization. See [build filter construction](dynamic-filters.md#build-filter-construction).
 
 ### `sirius_physical_build_filter` — `BUILD_FILTER`

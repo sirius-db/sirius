@@ -327,6 +327,8 @@ The safety model has four invariants:
 
 Publication resolves inside the elected build PARTITION task, before its deposit. This orders work that requires that deposit or build completion; already-runnable CONCAT or probe work can observe earlier snapshots. Under demand-driven scheduling, a `BUILD_PROBE` join's build `CONCAT` combines its whole input (`concat_all`), so it runs only after the build PARTITION pipeline, including the elected task, has finished, and its `"build"`-port push precedes activation of the immediate probe. The immediate probe therefore normally sees the completed fan-out.
 
+Early Probe Activation (see [Task Creator](task-creator.md#early-probe-activation)) starts the immediate probe before that push, and keeps the same visibility by checking instead of ordering: the join names its probe producer early only when its own Publication Session is Terminal and the Channel of every Started Consumer is Terminal, so a scan targeted by several joins is not started through this path before all of them have published or ended without a filter. A Terminal session that published nothing still allows the activation; the scan then runs unfiltered, as it would have after the deposit.
+
 This ordering is specific to `BUILD_PROBE`. `STANDARD` and `MIXED_JOIN` builds also publish, but their probe work is not held behind the same edge. The explicit BUILD_FILTER stage provides the separate ordering described above for `RIGHT_SEMI` and `RIGHT_ANTI` joins.
 
 ### Transitive scan targets and publication timing
@@ -336,11 +338,12 @@ A scan reached through an intervening join, a non-`BUILD_PROBE` consumer, or wor
 | Target relationship | Visibility |
 |---|---|
 | Immediate demand-driven `BUILD_PROBE` probe | Publication normally completes before probe activation |
+| Scan started by Early Probe Activation | Its Channel is Terminal when the join names its probe producer |
 | Work requiring the elected PARTITION deposit or build completion | Publication resolves before that readiness condition; earlier runnable work may see earlier snapshots |
 | Right semi/anti probe reached through partition-sizing demand | BUILD_FILTER completes before the build partition follows probe-sizing readiness |
 | Transitive, cross-scheduled, or lookahead target | Opportunistic owning snapshots at each consumer checkpoint |
 
-Already-processed batches are not revisited. The channel never creates a scheduling dependency, and late filters improve only later work.
+Already-processed batches are not revisited. The channel never creates a scheduling dependency, and late filters improve only later work. Early Probe Activation adds no dependency either: a join whose conditions do not hold keeps Ordinary Probe Activation.
 
 On multiple GPUs, consumers select only a replica owned by their current device. Membership replicas use the shared `memory::enqueue_device_copy` helper: a successful source-pool grant selects the peer-copy API, otherwise managed pinned HOST blocks stage the entire transfer. Each leg is submitted as a batch where supported, with one completion wait per leg before return; peer copies complete in the existing replica drain. Zone-map bounds are cloned per device. A GPU with no ready local replica skips that filter rather than dereferencing remote storage.
 
