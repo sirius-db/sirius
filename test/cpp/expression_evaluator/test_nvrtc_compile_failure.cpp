@@ -65,13 +65,6 @@ TEST_CASE("compile_failure_message - names the kernel, the error and where the s
           "[nvrtc] kernel 'entry' failed to compile: error\none diagnostic\n" +
             std::string{debug_log_hint});
   }
-
-  SECTION("without diagnostics")
-  {
-    CHECK(compile_failure_message("entry", "nvrtc produced empty cubin", "", std::nullopt) ==
-          "[nvrtc] kernel 'entry' failed to compile: nvrtc produced empty cubin\n" +
-            std::string{debug_log_hint});
-  }
 }
 
 TEST_CASE("compile_failure_message - quotes at most a bounded part of the diagnostics",

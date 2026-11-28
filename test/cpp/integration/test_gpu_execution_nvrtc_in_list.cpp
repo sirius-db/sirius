@@ -19,9 +19,9 @@
  * @brief IN and NOT IN under `nvrtc_jit` return DuckDB's rows for lists of any length, and a long
  *        list costs no kernel of its own.
  *
- * A filter's probe is an expression (`x + 0`, `substring(s, 1, 6)`), because DuckDB pushes a bare
- * `column IN (...)` into the scan, where the evaluator never sees it. Bare columns are tested in
- * the select list.
+ * DuckDB keeps the FILTER operator of an IN filter over a bare column, so `WHERE x IN (...)`
+ * reaches the evaluator. It turns a NOT IN filter over a bare column into a scan filter the
+ * evaluator never sees, and folds `x + 0` to `x`, so the NOT IN filters probe `x + id % 2`.
  */
 
 #include "codegen/jit/kernel_cache.hpp"
@@ -112,7 +112,7 @@ TEST_CASE_METHOD(NvrtcInListFixture,
 {
   for (int length = 2; length <= 40; ++length) {
     expect_result_matches_cpu(
-      "SELECT count(*), sum(id) FROM t WHERE x + 0 IN (" + multiples_of_three(length) + ");",
+      "SELECT count(*), sum(id) FROM t WHERE x IN (" + multiples_of_three(length) + ");",
       execution_path::gpu);
   }
 }
@@ -122,7 +122,7 @@ TEST_CASE_METHOD(NvrtcInListFixture,
                  "[integration][gpu_execution][nvrtc_jit][in_list]")
 {
   auto const query = [](int length) {
-    return "SELECT count(*), sum(id) FROM t WHERE x + 0 IN (" + multiples_of_three(length) + ");";
+    return "SELECT count(*), sum(id) FROM t WHERE x IN (" + multiples_of_three(length) + ");";
   };
   // Twice, so that everything the query needs besides the predicate kernel is loaded as well.
   codegen::jit::KernelCache::instance().clear();
@@ -144,20 +144,16 @@ TEST_CASE_METHOD(NvrtcInListFixture,
                  "[integration][gpu_execution][nvrtc_jit][in_list]")
 {
   auto const values = multiples_of_three(300);
-  expect_result_matches_cpu("SELECT id, x + 0 IN (" + values + ") FROM t;", execution_path::gpu);
-  expect_result_matches_cpu("SELECT id, x + 0 NOT IN (" + values + ") FROM t;",
+  expect_result_matches_cpu("SELECT id, x IN (" + values + ") FROM t;", execution_path::gpu);
+  expect_result_matches_cpu("SELECT id, x NOT IN (" + values + ") FROM t;", execution_path::gpu);
+  expect_result_matches_cpu("SELECT id, x IN (NULL, " + values + ", NULL) FROM t;",
                             execution_path::gpu);
-  expect_result_matches_cpu("SELECT id, x + 0 IN (NULL, " + values + ", NULL) FROM t;",
+  expect_result_matches_cpu("SELECT id, x NOT IN (" + values + ", NULL) FROM t;",
                             execution_path::gpu);
-  expect_result_matches_cpu("SELECT id, x + 0 NOT IN (" + values + ", NULL) FROM t;",
+  expect_result_matches_cpu("SELECT count(*) FROM t WHERE x + id % 2 NOT IN (" + values + ");",
                             execution_path::gpu);
-  expect_result_matches_cpu("SELECT count(*) FROM t WHERE x + 0 NOT IN (" + values + ");",
-                            execution_path::gpu);
-  expect_result_matches_cpu("SELECT count(*) FROM t WHERE x + 0 NOT IN (" + values + ", NULL);",
-                            execution_path::gpu);
-  // A bare nullable column in the select list.
-  expect_result_matches_cpu("SELECT id, x IN (" + values + "), x NOT IN (" + values + ") FROM t;",
-                            execution_path::gpu);
+  expect_result_matches_cpu(
+    "SELECT count(*) FROM t WHERE x + id % 2 NOT IN (" + values + ", NULL);", execution_path::gpu);
 }
 
 TEST_CASE_METHOD(NvrtcInListFixture,
@@ -222,16 +218,15 @@ TEST_CASE_METHOD(NvrtcInListFixture,
                  "[integration][gpu_execution][nvrtc_jit][in_list]")
 {
   auto const values = multiples_of_three(200);
+  expect_result_matches_cpu("SELECT id, CASE WHEN x IN (" + values + ") THEN x ELSE -1 END FROM t;",
+                            execution_path::gpu);
   expect_result_matches_cpu(
-    "SELECT id, CASE WHEN x + 0 IN (" + values + ") THEN x ELSE -1 END FROM t;",
+    "SELECT count(*), sum(id) FROM t WHERE id % 3 = 1 AND x IN (" + values + ");",
     execution_path::gpu);
   expect_result_matches_cpu(
-    "SELECT count(*), sum(id) FROM t WHERE id % 3 = 1 AND x + 0 IN (" + values + ");",
-    execution_path::gpu);
-  expect_result_matches_cpu(
-    "SELECT count(*), sum(id) FROM t WHERE id % 97 = 1 OR x + 0 IN (" + values + ");",
+    "SELECT count(*), sum(id) FROM t WHERE id % 97 = 1 OR x IN (" + values + ");",
     execution_path::gpu);
   // A list with a column and an expression among its constants.
-  expect_result_matches_cpu("SELECT id, x + 0 IN (" + values + ", id, id % 50 + 1) FROM t;",
+  expect_result_matches_cpu("SELECT id, x IN (" + values + ", id, id % 50 + 1) FROM t;",
                             execution_path::gpu);
 }

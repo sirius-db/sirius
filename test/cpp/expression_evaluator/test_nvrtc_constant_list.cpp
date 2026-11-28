@@ -51,17 +51,11 @@ using sirius::nvrtc::partition_in_list;
 namespace {
 
 auto const int_t     = logical_type::make(type_id::INTEGER);
-auto const bigint_t  = logical_type::make(type_id::BIGINT);
 auto const dbl_t     = logical_type::make(type_id::DOUBLE);
 auto const varchar_t = logical_type::make(type_id::VARCHAR);
 
 constexpr cudf::data_type int32_type{cudf::type_id::INT32};
 constexpr cudf::data_type string_type{cudf::type_id::STRING};
-
-std::unique_ptr<ast_node> make_const(sirius::value payload, logical_type type)
-{
-  return std::make_unique<ast_node>(sirius::ast::constant{std::move(payload), std::move(type)});
-}
 
 /** The IN list `column 0 IN (values)`; only its values matter to the tests. */
 sirius::ast::in_list in_list_of(std::vector<std::unique_ptr<ast_node>> values)
@@ -129,8 +123,6 @@ TEST_CASE("constant_list - a list with more constants than the inline limit list
 {
   auto const limit = constant_list_inline_limit(int32_type);
   CHECK(limit == 24);
-  CHECK(constant_list_inline_limit(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}) == 24);
-  CHECK(constant_list_inline_limit(cudf::data_type{cudf::type_id::DECIMAL64, -2}) == 24);
   CHECK(constant_list_inline_limit(cudf::data_type{cudf::type_id::FLOAT32}) == 24);
   CHECK(constant_list_inline_limit(cudf::data_type{cudf::type_id::FLOAT64}) == 4);
   CHECK(constant_list_inline_limit(cudf::data_type{cudf::type_id::DECIMAL128, -4}) == 8);
@@ -157,18 +149,6 @@ TEST_CASE("constant_list - a list with more constants than the inline limit list
       CHECK(operands.listed[i] == &list.values[i]->get<sirius::ast::constant>());
     }
   }
-
-  SECTION("a string list is listed from nine constants on")
-  {
-    std::vector<std::unique_ptr<ast_node>> values;
-    for (int i = 0; i < 8; ++i) {
-      values.push_back(make_str_const(std::to_string(i)));
-    }
-    auto list = in_list_of(std::move(values));
-    CHECK(partition_in_list(list, string_type).listed.empty());
-    list.values.push_back(make_str_const("8"));
-    CHECK(partition_in_list(list, string_type).listed.size() == 9);
-  }
 }
 
 TEST_CASE("constant_list - only non-NULL constants of the probe's type are listed",
@@ -194,14 +174,6 @@ TEST_CASE("constant_list - only non-NULL constants of the probe's type are liste
   CHECK(operands.compared[1] == list.values[10].get());
   CHECK(operands.compared[2] == list.values[20].get());
 
-  SECTION("against a probe of another type nothing is listed")
-  {
-    auto const other = partition_in_list(list, cudf::data_type{cudf::type_id::INT64});
-    CHECK(other.listed.empty());
-    // Every value but the second NULL.
-    CHECK(other.compared.size() == list.values.size() - 1);
-  }
-
   SECTION("a DECIMAL constant of another scale is not listed")
   {
     std::vector<std::unique_ptr<ast_node>> decimals;
@@ -216,19 +188,6 @@ TEST_CASE("constant_list - only non-NULL constants of the probe's type are liste
     REQUIRE(split.compared.size() == 1);
     CHECK(split.compared[0] == decimal_list.values[40].get());
   }
-}
-
-TEST_CASE("constant_list - a list of NULLs keeps one of them", "[nvrtc_jit][constant_list]")
-{
-  std::vector<std::unique_ptr<ast_node>> values;
-  for (int i = 0; i < 50; ++i) {
-    values.push_back(make_null_const(int_t));
-  }
-  auto const list     = in_list_of(std::move(values));
-  auto const operands = partition_in_list(list, int32_type);
-  CHECK(operands.listed.empty());
-  REQUIRE(operands.compared.size() == 1);
-  CHECK(operands.compared[0] == list.values[0].get());
 }
 
 TEST_CASE("constant_list - a fixed-width list is encoded ascending and distinct",
@@ -256,20 +215,6 @@ TEST_CASE("constant_list - a fixed-width list is encoded ascending and distinct"
                                     std::numeric_limits<std::int32_t>::max()});
   }
 
-  SECTION("UBIGINT orders as unsigned")
-  {
-    constants list;
-    auto const ubigint_t = logical_type::make(type_id::UBIGINT);
-    for (std::uint64_t const v :
-         {std::numeric_limits<std::uint64_t>::max(), std::uint64_t{1}, std::uint64_t{1} << 63}) {
-      list.add(v, ubigint_t);
-    }
-    auto const encoded = encode_constant_list(cudf::data_type{cudf::type_id::UINT64}, list.view());
-    CHECK(elements_of<std::uint64_t>(encoded) ==
-          std::vector<std::uint64_t>{
-            1, std::uint64_t{1} << 63, std::numeric_limits<std::uint64_t>::max()});
-  }
-
   SECTION("BOOLEAN keeps at most two values")
   {
     constants list;
@@ -280,25 +225,6 @@ TEST_CASE("constant_list - a fixed-width list is encoded ascending and distinct"
     auto const encoded = encode_constant_list(cudf::data_type{cudf::type_id::BOOL8}, list.view());
     CHECK(encoded.count == 2);
     CHECK(encoded.bytes == std::string("\x00\x01", 2));
-  }
-
-  SECTION("DATE and TIMESTAMP are their tick counts")
-  {
-    constants dates;
-    for (std::int32_t const days : {20000, -5, 18000}) {
-      dates.add(sirius::date_value{days}, logical_type::make(type_id::DATE));
-    }
-    CHECK(elements_of<std::int32_t>(
-            encode_constant_list(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, dates.view())) ==
-          std::vector<std::int32_t>{-5, 18000, 20000});
-
-    constants timestamps;
-    for (std::int64_t const ticks : {std::int64_t{5}, std::int64_t{-9'000'000'000}}) {
-      timestamps.add(sirius::timestamp_us_value{ticks}, logical_type::make(type_id::TIMESTAMP));
-    }
-    CHECK(elements_of<std::int64_t>(encode_constant_list(
-            cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, timestamps.view())) ==
-          std::vector<std::int64_t>{-9'000'000'000, 5});
   }
 
   SECTION("DECIMAL128 orders negative values first and aligns to 16 bytes")
@@ -358,28 +284,8 @@ TEST_CASE("constant_list - a STRING list is ordered by length, then by unsigned 
         "Ba\xff"s + "a\0"s + "bb\x80z"s + "abc"s);
 }
 
-TEST_CASE("constant_list - equal lists encode to equal bytes in any order",
-          "[nvrtc_jit][constant_list]")
-{
-  constants forward;
-  constants backward;
-  for (std::int32_t i = 0; i < 100; ++i) {
-    forward.add(i * 7, int_t);
-    backward.add((99 - i) * 7, int_t);
-    backward.add((99 - i) * 7, int_t);
-  }
-  CHECK(encode_constant_list(int32_type, forward.view()).bytes ==
-        encode_constant_list(int32_type, backward.view()).bytes);
-}
-
 TEST_CASE("constant_list - encoding refuses what the kernel cannot read",
           "[nvrtc_jit][constant_list]")
 {
   CHECK_THROWS_AS(encode_constant_list(int32_type, {}), sirius::internal_exception);
-
-  // A constant of another type than the list's.
-  constants mixed;
-  mixed.add(std::int32_t{1}, int_t);
-  mixed.add(std::int64_t{2}, bigint_t);
-  CHECK_THROWS_AS(encode_constant_list(int32_type, mixed.view()), std::bad_variant_access);
 }

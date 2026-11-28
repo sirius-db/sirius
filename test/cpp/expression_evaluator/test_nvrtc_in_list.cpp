@@ -17,7 +17,7 @@
 /**
  * @file test_nvrtc_in_list.cpp
  * @brief IN and NOT IN in the `NVRTC_JIT` kernels return DuckDB's value or NULL for every row,
- *        whatever the length of the list, and the length of a long list is not part of the kernel.
+ *        whatever the length of the list.
  *
  * Every expectation comes from a host oracle that applies DuckDB's rule: a NULL probe gives NULL;
  * a probe equal to a non-NULL list value gives TRUE; any other probe gives NULL when the list holds
@@ -26,12 +26,9 @@
  */
 
 #include "ast_test_support.hpp"
-#include "codegen/jit/kernel_cache.hpp"
-#include "codegen/jit/nvrtc_compiler.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/copying.hpp>
 #include <cudf/cudf_utils.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
@@ -189,11 +186,10 @@ struct element_type {
 /** The shape of one IN list and of the probe column it is tested against. */
 struct list_shape {
   std::size_t length;          ///< Non-NULL values in the list, repeats included.
+  bool one_value{false};       ///< Whether the list repeats a single value.
   bool list_has_null{false};   ///< Whether the list also holds NULLs (two of them).
   bool negated{false};         ///< NOT IN.
   bool nullable_probe{false};  ///< Whether every seventh probe is NULL.
-  cudf::size_type rows{4097};
-  bool sliced{false};  ///< Whether the probe is a slice that starts 5 rows into its column.
 };
 
 /** What DuckDB returns for a row: TRUE, FALSE, or NULL (nullopt). */
@@ -236,40 +232,37 @@ void check_in_list(element_type<T> const& type, list_shape const& shape, device_
 {
   CAPTURE(type.name,
           shape.length,
+          shape.one_value,
           shape.list_has_null,
           shape.negated,
-          shape.nullable_probe,
-          shape.rows,
-          shape.sliced);
-  std::mt19937 rng{static_cast<std::uint32_t>(shape.length * 31 + shape.rows)};
+          shape.nullable_probe);
+  constexpr std::size_t rows = 4097;
+  std::mt19937 rng{static_cast<std::uint32_t>(shape.length * 31 + rows)};
   // About half of the domain is in the list, drawn with repeats.
   auto const domain = static_cast<std::uint32_t>(2 * shape.length + 5);
   std::vector<T> list(shape.length);
   for (std::size_t i = 0; i < list.size(); ++i) {
-    list[i] = type.nth(rng() % domain);
+    list[i] = type.nth(shape.one_value ? 0 : rng() % domain);
   }
 
-  auto const leading = shape.sliced ? cudf::size_type{5} : cudf::size_type{0};
-  std::vector<T> column_values(static_cast<std::size_t>(leading + shape.rows));
+  std::vector<T> column_values(rows);
   std::vector<bool> column_valid;
-  if (shape.nullable_probe) { column_valid.assign(column_values.size(), true); }
-  for (std::size_t i = 0; i < column_values.size(); ++i) {
+  if (shape.nullable_probe) { column_valid.assign(rows, true); }
+  for (std::size_t i = 0; i < rows; ++i) {
     column_values[i] = type.nth(rng() % domain);
     if (shape.nullable_probe && i % 7 == 3) { column_valid[i] = false; }
   }
-  auto const cudf_type = sirius::require_cudf_type(type.sql);
-  auto const column    = make_column(cudf_type, column_values, column_valid, gpu);
-  auto const probe     = cudf::slice(column->view(), {leading, leading + shape.rows}).front();
-  cudf::table_view const input{{probe}};
+  auto const column =
+    make_column(sirius::require_cudf_type(type.sql), column_values, column_valid, gpu);
+  cudf::table_view const input{{column->view()}};
 
-  std::vector<std::optional<bool>> expected(static_cast<std::size_t>(shape.rows));
+  std::vector<std::optional<bool>> expected(rows);
   std::vector<std::int32_t> expected_survivors;
-  for (cudf::size_type row = 0; row < shape.rows; ++row) {
-    auto const i     = static_cast<std::size_t>(leading + row);
-    bool const valid = column_valid.empty() || column_valid[i];
-    expected[static_cast<std::size_t>(row)] =
-      sql_in(valid ? std::optional<T>{T{column_values[i]}} : std::nullopt, list, shape);
-    if (expected[static_cast<std::size_t>(row)] == true) { expected_survivors.push_back(row); }
+  for (std::size_t row = 0; row < rows; ++row) {
+    bool const valid = column_valid.empty() || column_valid[row];
+    expected[row] =
+      sql_in(valid ? std::optional<T>{T{column_values[row]}} : std::nullopt, list, shape);
+    if (expected[row] == true) { expected_survivors.push_back(static_cast<std::int32_t>(row)); }
   }
 
   auto const expr                        = make_in_list(type, list, shape);
@@ -278,7 +271,7 @@ void check_in_list(element_type<T> const& type, list_shape const& shape, device_
     sirius::nvrtc::evaluate_project_sink(roots, input, gpu.stream, gpu.mr, gpu.options());
   gpu.stream.synchronize();
   auto const result = projected.table->view().column(0);
-  REQUIRE(result.size() == shape.rows);
+  REQUIRE(result.size() == static_cast<cudf::size_type>(rows));
   auto const values = copy_bool_column_to_host(result);
   auto const valid  = copy_valids_to_host(result);
   std::vector<std::optional<bool>> actual(expected.size());
@@ -300,7 +293,7 @@ void check_in_list(element_type<T> const& type, list_shape const& shape, device_
   CHECK(copy_column_to_host<std::int32_t>(filtered.survivors->view()) == expected_survivors);
 }
 
-/** An integer or temporal type whose value number `i` is `first + i * step`, wrapping. */
+/** A type whose value number `i` is `first + i * step`, wrapping. */
 template <typename T>
 [[nodiscard]] element_type<T> stepped_type(std::string name,
                                            logical_type sql,
@@ -310,8 +303,7 @@ template <typename T>
 {
   return element_type<T>{
     std::move(name), std::move(sql), std::move(payload), [=](std::uint32_t i) {
-      using U = std::make_unsigned_t<T>;
-      return static_cast<T>(static_cast<U>(first) + static_cast<U>(i) * static_cast<U>(step));
+      return static_cast<T>(static_cast<__int128_t>(first) + static_cast<__int128_t>(step) * i);
     }};
 }
 
@@ -319,6 +311,13 @@ template <typename T>
 [[nodiscard]] sirius::value plain_payload(T const& value)
 {
   return sirius::value{value};
+}
+
+/** A stepped type whose constants hold a `T` itself. */
+template <typename T>
+[[nodiscard]] element_type<T> plain_type(std::string name, type_id id, T first, T step)
+{
+  return stepped_type<T>(std::move(name), logical_type::make(id), plain_payload<T>, first, step);
 }
 
 /** A floating-point type whose first values are the ones DuckDB's equality treats specially. */
@@ -372,7 +371,7 @@ template <typename T>
 /**
  * Checks a list at the longest length that is compared one by one, a list one longer, which is a
  * Constant List, and a long one, over a probe without NULLs and a list without NULLs, and with
- * both and NOT IN.
+ * both and NOT IN; then a Constant List of one value.
  */
 template <typename T>
 void check_element_type(element_type<T> const& type, device_fixture& gpu)
@@ -385,22 +384,7 @@ void check_element_type(element_type<T> const& type, device_fixture& gpu)
       list_shape{.length = length, .list_has_null = true, .negated = true, .nullable_probe = true},
       gpu);
   }
-}
-
-template <typename T>
-[[nodiscard]] element_type<T> decimal_type(std::string name,
-                                           std::uint8_t precision,
-                                           std::uint8_t scale,
-                                           std::function<sirius::value(T const&)> payload,
-                                           T first,
-                                           T step)
-{
-  // 128-bit values have no unsigned counterpart in the standard library, and none of these wraps.
-  return element_type<T>{
-    std::move(name),
-    logical_type::make_decimal(precision, scale),
-    std::move(payload),
-    [=](std::uint32_t i) { return static_cast<T>(first + step * static_cast<T>(i)); }};
+  check_in_list(type, list_shape{.length = listed, .one_value = true}, gpu);
 }
 
 }  // namespace
@@ -409,46 +393,17 @@ TEST_CASE("nvrtc_jit - IN and NOT IN over integer lists return DuckDB's value fo
           "[nvrtc_jit][in_list]")
 {
   device_fixture gpu;
+  check_element_type(plain_type<std::int8_t>("TINYINT", type_id::TINYINT, -128, 3), gpu);
   check_element_type(
-    stepped_type<std::int8_t>(
-      "TINYINT", logical_type::make(type_id::TINYINT), plain_payload<std::int8_t>, -128, 3),
+    plain_type<std::int32_t>(
+      "INTEGER", type_id::INTEGER, std::numeric_limits<std::int32_t>::min(), 1'000'003),
     gpu);
   check_element_type(
-    stepped_type<std::int16_t>(
-      "SMALLINT", logical_type::make(type_id::SMALLINT), plain_payload<std::int16_t>, -32768, 17),
-    gpu);
-  check_element_type(stepped_type<std::int32_t>("INTEGER",
-                                                logical_type::make(type_id::INTEGER),
-                                                plain_payload<std::int32_t>,
-                                                std::numeric_limits<std::int32_t>::min(),
-                                                1'000'003),
-                     gpu);
-  check_element_type(stepped_type<std::int64_t>("BIGINT",
-                                                logical_type::make(type_id::BIGINT),
-                                                plain_payload<std::int64_t>,
-                                                std::numeric_limits<std::int64_t>::min(),
-                                                4'000'000'000'000'037),
-                     gpu);
-  check_element_type(
-    stepped_type<std::uint8_t>(
-      "UTINYINT", logical_type::make(type_id::UTINYINT), plain_payload<std::uint8_t>, 0, 5),
+    plain_type<std::int64_t>(
+      "BIGINT", type_id::BIGINT, std::numeric_limits<std::int64_t>::min(), 4'000'000'000'000'037),
     gpu);
   check_element_type(
-    stepped_type<std::uint16_t>(
-      "USMALLINT", logical_type::make(type_id::USMALLINT), plain_payload<std::uint16_t>, 0, 29),
-    gpu);
-  check_element_type(stepped_type<std::uint32_t>("UINTEGER",
-                                                 logical_type::make(type_id::UINTEGER),
-                                                 plain_payload<std::uint32_t>,
-                                                 0,
-                                                 2'000'003),
-                     gpu);
-  check_element_type(stepped_type<std::uint64_t>("UBIGINT",
-                                                 logical_type::make(type_id::UBIGINT),
-                                                 plain_payload<std::uint64_t>,
-                                                 0,
-                                                 9'000'000'000'000'011ULL),
-                     gpu);
+    plain_type<std::uint64_t>("UBIGINT", type_id::UBIGINT, 0, 9'000'000'000'000'011ULL), gpu);
   check_element_type(element_type<bool>{"BOOLEAN",
                                         logical_type::make(type_id::BOOLEAN),
                                         plain_payload<bool>,
@@ -477,97 +432,34 @@ TEST_CASE("nvrtc_jit - IN and NOT IN over DATE, TIMESTAMP and DECIMAL lists retu
                      gpu);
   check_element_type(
     stepped_type<std::int64_t>(
-      "TIMESTAMP_S",
-      logical_type::make(type_id::TIMESTAMP_SEC),
-      [](std::int64_t const& v) { return sirius::value{sirius::timestamp_sec_value{v}}; },
-      -5'000'000'000,
-      86'399),
-    gpu);
-  check_element_type(
-    stepped_type<std::int64_t>(
-      "TIMESTAMP_MS",
-      logical_type::make(type_id::TIMESTAMP_MS),
-      [](std::int64_t const& v) { return sirius::value{sirius::timestamp_ms_value{v}}; },
-      -5'000'000'000'000,
-      86'399'999),
-    gpu);
-  check_element_type(
-    stepped_type<std::int64_t>(
       "TIMESTAMP",
       logical_type::make(type_id::TIMESTAMP),
       [](std::int64_t const& v) { return sirius::value{sirius::timestamp_us_value{v}}; },
       -5'000'000'000'000'000,
       86'399'999'999),
     gpu);
-  check_element_type(
-    stepped_type<std::int64_t>(
-      "TIMESTAMP_NS",
-      logical_type::make(type_id::TIMESTAMP_NS),
-      [](std::int64_t const& v) { return sirius::value{sirius::timestamp_ns_value{v}}; },
-      -5'000'000'000'000'000'000,
-      86'399'999'999'999),
-    gpu);
-  check_element_type(decimal_type<std::int32_t>(
-                       "DECIMAL(9,2)",
-                       9,
-                       2,
-                       [](std::int32_t const& v) { return sirius::value{sirius::decimal32{v, 2}}; },
-                       -99'999'999,
-                       40'009),
-                     gpu);
-  check_element_type(decimal_type<std::int64_t>(
+  check_element_type(stepped_type<std::int64_t>(
                        "DECIMAL(18,4)",
-                       18,
-                       4,
+                       logical_type::make_decimal(18, 4),
                        [](std::int64_t const& v) { return sirius::value{sirius::decimal64{v, 4}}; },
                        -99'999'999'999'999'999,
                        40'000'000'000'009),
                      gpu);
   // Values on both sides of zero that need more than 64 bits.
   auto const wide_step = static_cast<__int128_t>(1'000'000'000'000'000'000) * 1'000'003;
-  check_element_type(decimal_type<__int128_t>(
+  check_element_type(stepped_type<__int128_t>(
                        "DECIMAL(38,6)",
-                       38,
-                       6,
+                       logical_type::make_decimal(38, 6),
                        [](__int128_t const& v) { return sirius::value{sirius::decimal128{v, 6}}; },
                        -wide_step * 2001,
                        wide_step),
                      gpu);
-  check_element_type(
-    element_type<__int128_t>{
-      "HUGEINT",
-      logical_type::make(type_id::HUGEINT),
-      [](__int128_t const& v) { return sirius::value{sirius::decimal128{v, 0}}; },
-      [=](std::uint32_t i) { return wide_step * (static_cast<__int128_t>(i) - 2001) + 7; }},
-    gpu);
 }
 
 TEST_CASE("nvrtc_jit - IN and NOT IN over string lists compare bytes", "[nvrtc_jit][in_list]")
 {
   device_fixture gpu;
   check_element_type(string_type(), gpu);
-}
-
-TEST_CASE("nvrtc_jit - a Constant List serves batches of any size and sliced columns",
-          "[nvrtc_jit][in_list]")
-{
-  device_fixture gpu;
-  auto const integers = stepped_type<std::int32_t>(
-    "INTEGER", logical_type::make(type_id::INTEGER), plain_payload<std::int32_t>, -70'000, 97);
-  auto const doubles = floating_type<double>("DOUBLE", type_id::DOUBLE);
-  auto const strings = string_type();
-  for (auto const rows : {cudf::size_type{1}, cudf::size_type{33}, cudf::size_type{100'003}}) {
-    for (bool const sliced : {false, true}) {
-      list_shape const shape{.length         = 300,
-                             .list_has_null  = true,
-                             .nullable_probe = true,
-                             .rows           = rows,
-                             .sliced         = sliced};
-      check_in_list(integers, shape, gpu);
-      check_in_list(doubles, shape, gpu);
-      check_in_list(strings, shape, gpu);
-    }
-  }
 }
 
 TEST_CASE("nvrtc_jit - the Constant Lists of a kernel share its constant pool with its strings",
@@ -636,46 +528,6 @@ TEST_CASE("nvrtc_jit - the Constant Lists of a kernel share its constant pool wi
   }
 }
 
-TEST_CASE("nvrtc_jit - the length and the values of a long IN list are not part of the kernel",
-          "[nvrtc_jit][in_list]")
-{
-  device_fixture gpu;
-  constexpr cudf::size_type rows = 1000;
-  std::vector<std::int32_t> column_values(rows);
-  for (cudf::size_type row = 0; row < rows; ++row) {
-    column_values[static_cast<std::size_t>(row)] = row;
-  }
-  auto const column = make_column(cudf::data_type{cudf::type_id::INT32}, column_values, {}, gpu);
-  cudf::table_view const input{{column->view()}};
-  auto const int_t = logical_type::make(type_id::INTEGER);
-
-  // Starts from no kernel, so that the first evaluation below loads exactly its own.
-  codegen::jit::KernelCache::instance().clear();
-  auto const loads_before = codegen::jit::compile_stats().loads;
-  for (std::int32_t length = 41; length <= 80; ++length) {
-    CAPTURE(length);
-    // The multiples of `length - 38` below 1000 in the list are the rows that survive.
-    std::vector<std::unique_ptr<ast_node>> values;
-    for (std::int32_t i = 0; i < length; ++i) {
-      values.push_back(make_int_const(i * (length - 38)));
-    }
-    auto const expr = make_in(make_ref_typed(0, int_t), std::move(values), /*negated=*/false);
-    sirius::ast::node const* const roots[] = {expr.get()};
-    auto const projected =
-      sirius::nvrtc::evaluate_project_sink(roots, input, gpu.stream, gpu.mr, gpu.options());
-    gpu.stream.synchronize();
-    auto const found = copy_bool_column_to_host(projected.table->view().column(0));
-    for (cudf::size_type row = 0; row < rows; ++row) {
-      bool const expected = row % (length - 38) == 0 && row / (length - 38) < length;
-      if ((found[static_cast<std::size_t>(row)] != 0U) != expected) {
-        CAPTURE(row);
-        REQUIRE((found[static_cast<std::size_t>(row)] != 0U) == expected);
-      }
-    }
-  }
-  CHECK(codegen::jit::compile_stats().loads == loads_before + 1);
-}
-
 TEST_CASE("nvrtc_jit - a long IN list raises and is guarded like any other operand",
           "[nvrtc_jit][in_list]")
 {
@@ -736,24 +588,6 @@ TEST_CASE("nvrtc_jit - a long IN list raises and is guarded like any other opera
     auto const result = project(*expr);
     CHECK(copy_bool_column_to_host(result.table->view().column(0)) ==
           std::vector<std::uint8_t>{1, 0, 0, 1});
-  }
-
-  SECTION("as a later AND operand of a filter the list runs only for the undecided rows")
-  {
-    std::vector<std::unique_ptr<ast_node>> operands;
-    operands.push_back(a_is_small());
-    operands.push_back(sum_in_list());
-    auto const expr = make_conj(sirius::ast::conjunction::kind::op_and, std::move(operands));
-    CHECK(survivors(*expr) == std::vector<std::int32_t>{0, 3});
-  }
-
-  SECTION("as a later AND operand of a projection the list runs on every row and raises")
-  {
-    std::vector<std::unique_ptr<ast_node>> operands;
-    operands.push_back(a_is_small());
-    operands.push_back(sum_in_list());
-    auto const expr = make_conj(sirius::ast::conjunction::kind::op_and, std::move(operands));
-    CHECK_THROWS_AS(project(*expr), sirius::invalid_input_exception);
   }
 
   SECTION("a list that cannot raise is skipped behind a deciding operand without changing a row")

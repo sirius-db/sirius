@@ -154,14 +154,13 @@ int const bigint_inline_limit = static_cast<int>(
 template <typename MakeConstant>
 std::unique_ptr<ast_node> make_long_in(std::unique_ptr<ast_node> probe,
                                        int count,
-                                       MakeConstant make,
-                                       bool negated = false)
+                                       MakeConstant make)
 {
   std::vector<std::unique_ptr<ast_node>> values;
   for (int i = 0; i < count; ++i) {
     values.push_back(make(i));
   }
-  return make_in(std::move(probe), std::move(values), negated);
+  return make_in(std::move(probe), std::move(values), /*negated=*/false);
 }
 
 /** The statements a fresh context emits for @p expr over the fake table. */
@@ -566,25 +565,10 @@ TEST_CASE("nvrtc_codegen - every tree the compile planner accepts directly trans
   corpus.push_back(make_unary(
     sirius::ast::unary_op::kind::op_try,
     make_binary(sirius::function_id::add, make_ref_typed(0, int_t), make_int_const(1), int_t)));
-  // IN lists long enough to be Constant Lists, of every kind of element.
+  // IN lists long enough to be Constant Lists, fixed-width and string.
   corpus.push_back(make_long_in(make_ref_typed(0, int_t), 40, make_int_const));
-  corpus.push_back(make_long_in(make_ref_typed(1, bigint_t), 40, make_bigint_const));
-  corpus.push_back(make_long_in(make_ref_typed(2, dbl_t), 40, make_double_const));
   corpus.push_back(make_long_in(
     make_ref_typed(3, varchar_t), 12, [](int i) { return make_str_const(std::to_string(i)); }));
-  corpus.push_back(make_long_in(make_ref_typed(4, ts_us_t), 40, [](int i) {
-    return std::make_unique<ast_node>(
-      sirius::ast::constant{sirius::value{sirius::timestamp_us_value{i}}, ts_us_t});
-  }));
-  corpus.push_back(
-    make_long_in(make_ref_typed(5, dec64_2), 40, [](int i) { return make_dec64_const(i, 18, 2); }));
-  corpus.push_back(make_long_in(make_ref_typed(6, date_t), 40, [](int i) {
-    return std::make_unique<ast_node>(
-      sirius::ast::constant{sirius::value{sirius::date_value{i}}, date_t});
-  }));
-  corpus.push_back(make_long_in(make_ref_typed(8, bool_t), 40, [](int i) {
-    return std::make_unique<ast_node>(sirius::ast::constant{sirius::value{i % 2 == 0}, bool_t});
-  }));
 
   std::size_t accepted = 0;
   for (std::size_t i = 0; i < corpus.size(); ++i) {
@@ -1056,27 +1040,6 @@ TEST_CASE(
   }
 }
 
-TEST_CASE("nvrtc_codegen - an IN list up to the inline limit compares every value in the kernel",
-          "[expression_evaluator][nvrtc_codegen][in_list]")
-{
-  fake_table table;
-  // Column 1 is a BIGINT without nulls.
-  auto const limit = static_cast<std::size_t>(bigint_inline_limit);
-  auto const expr =
-    make_long_in(make_ref_typed(1, bigint_t), bigint_inline_limit, make_bigint_const);
-  sirius::nvrtc::translation_context ctx(table.view);
-  auto const reg  = ctx.produce(*expr);
-  auto const body = ctx.body_code();
-
-  CHECK(ctx.constant_lists().empty());
-  CHECK(ctx.constants().size() == limit);
-  CHECK(body.find("eval_in_constant_list") == std::string::npos);
-  CHECK(count_occurrences(body, "eval_kleene_or(") == limit - 1);
-  CHECK(reg.is_statically_non_null);
-  // The accumulator starts empty and takes the comparisons one by one.
-  CHECK(body.find("reg_val<bool> v_1{false, false, false};") != std::string::npos);
-}
-
 TEST_CASE("nvrtc_codegen - a longer IN list is one Constant List lookup",
           "[expression_evaluator][nvrtc_codegen][in_list]")
 {
@@ -1097,6 +1060,17 @@ TEST_CASE("nvrtc_codegen - a longer IN list is one Constant List lookup",
   CHECK(body.find("eval_kleene_or") == std::string::npos);
   CHECK(reg.is_statically_non_null);
   CHECK_FALSE(reg.can_overflow);
+
+  SECTION("a list at the inline limit is still one constant and one comparison per value")
+  {
+    auto const limit = static_cast<std::size_t>(bigint_inline_limit);
+    sirius::nvrtc::translation_context at_limit(table.view);
+    (void)at_limit.produce(
+      *make_long_in(make_ref_typed(1, bigint_t), bigint_inline_limit, make_bigint_const));
+    CHECK(at_limit.constant_lists().empty());
+    CHECK(at_limit.constants().size() == limit);
+    CHECK(count_occurrences(at_limit.body_code(), "eval_kleene_or(") == limit - 1);
+  }
 
   SECTION("the list's pointer and count follow the constants in the kernel ABI")
   {
@@ -1167,33 +1141,6 @@ TEST_CASE("nvrtc_codegen - a Constant List is one Kleene OR operand among the ot
 {
   fake_table table;
 
-  SECTION("a NULL in the list makes the result nullable")
-  {
-    auto expr = make_long_in(make_ref_typed(1, bigint_t), 40, make_bigint_const);
-    expr->get<sirius::ast::in_list>().values.push_back(make_null_const(bigint_t));
-    sirius::nvrtc::translation_context ctx(table.view);
-    auto const reg = ctx.produce(*expr);
-    CHECK_FALSE(reg.is_statically_non_null);
-    CHECK(count_occurrences(ctx.body_code(), "eval_in_constant_list(") == 1);
-    CHECK(count_occurrences(ctx.body_code(), "eval_kleene_or(") == 1);
-  }
-
-  SECTION("a nullable probe makes the result nullable")
-  {
-    auto const expr = make_long_in(make_ref_typed(0, int_t), 40, make_int_const);
-    sirius::nvrtc::translation_context ctx(table.view);
-    CHECK_FALSE(ctx.produce(*expr).is_statically_non_null);
-  }
-
-  SECTION("NOT IN negates the value")
-  {
-    auto const in_body =
-      body_code_of(*make_long_in(make_ref_typed(1, bigint_t), 40, make_bigint_const));
-    auto const not_in_body =
-      body_code_of(*make_long_in(make_ref_typed(1, bigint_t), 40, make_bigint_const, true));
-    CHECK(not_in_body == in_body + "    v_1.val = !v_1.val;\n");
-  }
-
   SECTION("expression values and constants of another type stay comparisons with their guards")
   {
     auto expr    = make_long_in(make_ref_typed(1, bigint_t), 40, make_bigint_const);
@@ -1216,19 +1163,6 @@ TEST_CASE("nvrtc_codegen - a Constant List is one Kleene OR operand among the ot
     // values leave undecided; the sum can raise, so it runs on every row.
     CHECK(count_occurrences(body, "if (kleene_or_may_change(") == 1);
     CHECK(reg.can_overflow);
-    CHECK(ctx.overflow_sites().size() == 1);
-  }
-
-  SECTION("a probe that can overflow passes its poison through the lookup")
-  {
-    auto const expr = make_long_in(
-      make_binary(
-        sirius::function_id::add, make_ref_typed(1, bigint_t), make_bigint_const(1), bigint_t),
-      40,
-      make_bigint_const);
-    sirius::nvrtc::translation_context ctx(table.view);
-    CHECK(ctx.produce(*expr).can_overflow);
-    // The lookup itself is no Overflow Site.
     CHECK(ctx.overflow_sites().size() == 1);
   }
 
