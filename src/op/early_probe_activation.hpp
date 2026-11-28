@@ -1,0 +1,240 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file early_probe_activation.hpp
+ * @brief Early Probe Activation of a build-first hash join: the decision and its Memory Admission
+ *
+ * A BUILD_PROBE `sirius_physical_hash_join` normally names its probe producer only once its build
+ * data is deposited (Ordinary Probe Activation). Early Probe Activation names the probe producer
+ * once, earlier: after Build Layout Completion, when the join's own Publication Session is
+ * Terminal, the Channel of every Started Consumer is Terminal or that Consumer's pipeline has
+ * finished, and Memory Admission holds. Probe batches then wait in the ordinary repositories; hash
+ * probing still waits for each partition's built hash table.
+ *
+ * This file holds the pure decisions: `decide_activation`, and `admits_build_progress` with
+ * `build_partition_demand`, `charge_build_partition` and `deciding_gpu` for the Memory Admission.
+ */
+
+#pragma once
+
+#include "memory/size_arithmetic.hpp"
+#include "op/early_probe_mode.hpp"
+#include "sirius_config.hpp"
+
+#include <algorithm>
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <optional>
+#include <ranges>
+#include <span>
+#include <string_view>
+
+namespace sirius::op {
+
+/**
+ * @brief Why a join was, or was not yet, activated early
+ */
+enum class activation_verdict : std::uint8_t {
+  open,                  ///< Every condition holds
+  ineligible,            ///< The join can never be activated early
+  build_layout_pending,  ///< The build PARTITION has not routed every build row
+  session_pending,       ///< The join's own Publication Session is not Terminal
+  channels_pending,      ///< A Started Consumer's Channel is not Terminal
+  memory_refused         ///< Memory Admission could not be shown
+};
+
+/**
+ * @brief The spelling of @p verdict in the `[early_probe]` log line
+ */
+[[nodiscard]] constexpr std::string_view to_string(activation_verdict verdict) noexcept
+{
+  switch (verdict) {
+    case activation_verdict::open: return "open";
+    case activation_verdict::ineligible: return "ineligible";
+    case activation_verdict::build_layout_pending: return "build_layout_pending";
+    case activation_verdict::session_pending: return "session_pending";
+    case activation_verdict::channels_pending: return "channels_pending";
+    case activation_verdict::memory_refused: return "memory_refused";
+  }
+  return "invalid";
+}
+
+/**
+ * @brief The facts `decide_activation` judges
+ */
+struct activation_inputs {
+  /** @brief Decided when the join is bound */
+  bool eligible = false;
+  /** @brief The build PARTITION's pipeline has finished and every input it claimed is routed */
+  bool build_layout_complete = false;
+  /** @brief The join's own Publication Session is Terminal */
+  bool session_terminal = false;
+  /** @brief Started Consumers whose Channel is not Terminal and whose pipeline has not finished */
+  std::size_t pending_channels = 0;
+  /** @brief `admits_build_progress` holds for the join's build */
+  bool memory_admitted = false;
+};
+
+/**
+ * @brief Decides Early Probe Activation from @p inputs
+ *
+ * @return `open` when every condition holds; otherwise the first failing condition in the order
+ * eligibility, Build Layout Completion, own session, Channels, Memory Admission
+ */
+[[nodiscard]] constexpr activation_verdict decide_activation(
+  activation_inputs const& inputs) noexcept
+{
+  if (!inputs.eligible) { return activation_verdict::ineligible; }
+  if (!inputs.build_layout_complete) { return activation_verdict::build_layout_pending; }
+  if (!inputs.session_terminal) { return activation_verdict::session_pending; }
+  if (inputs.pending_channels != 0) { return activation_verdict::channels_pending; }
+  if (!inputs.memory_admitted) { return activation_verdict::memory_refused; }
+  return activation_verdict::open;
+}
+
+/**
+ * @brief One GPU's memory as the Memory Admission of Early Probe Activation reads it
+ */
+struct gpu_headroom {
+  std::size_t used_bytes           = 0;  ///< Live reservations plus resident data
+  std::size_t stop_threshold_bytes = 0;  ///< Usage at which spilling stops (lower hysteresis edge)
+};
+
+/**
+ * @brief Whether every GPU stays at or below its spill-stop threshold after the build has finished
+ *
+ * This is the Memory Admission of Early Probe Activation. Setting the Build-Progress Demand aside
+ * first leaves the whole band between the spill-stop and spill-start thresholds free for early
+ * probe output before ordinary backpressure begins.
+ *
+ * @param headroom One `gpu_headroom` per GPU of the query
+ * @param demand_bytes The Build-Progress Demand of each GPU, in the order of @p headroom
+ * @return true iff `used + demand <= stop` on every GPU and no demand is left without a GPU
+ */
+template <std::ranges::input_range Headroom, std::ranges::input_range Demand>
+  requires std::convertible_to<std::ranges::range_reference_t<Headroom>, gpu_headroom const&> &&
+           std::convertible_to<std::ranges::range_reference_t<Demand>, std::size_t>
+[[nodiscard]] constexpr bool admits_build_progress(Headroom&& headroom,
+                                                   Demand&& demand_bytes) noexcept
+{
+  auto demand           = std::ranges::begin(demand_bytes);
+  auto const demand_end = std::ranges::end(demand_bytes);
+  for (gpu_headroom const& gpu : headroom) {
+    std::size_t needed = 0;
+    if (demand != demand_end) {
+      needed = *demand;
+      ++demand;
+    }
+    if (gpu.used_bytes > gpu.stop_threshold_bytes ||
+        needed > gpu.stop_threshold_bytes - gpu.used_bytes) {
+      return false;
+    }
+  }
+  return demand == demand_end;
+}
+
+/**
+ * @brief The GPU memory one build partition needs from landing on its GPU until its hash table is
+ * built
+ *
+ * The partition's batches land on the GPU (@p bytes). The build CONCAT writes them into one table
+ * of the same size and releases them, and the join then builds its hash table over that table at
+ * `config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW` per row. So the partition holds twice its bytes
+ * while it is concatenated, and its bytes plus the hash table from then on. The result is the
+ * larger of the two.
+ *
+ * This is the cost model that selects BUILD_PROBE (`compute_hash_join_partition_strategy`), applied
+ * to what was really routed to the partition instead of to an average per GPU, so an uneven hash
+ * split is counted. The result is never below that model. What the model leaves out is left out
+ * here as well: the slots cuDF adds when it rounds a hash table's capacity, and a key column the
+ * join restores from a compressed carrier and keeps beside its hash table.
+ *
+ * The landing is charged whether or not the bytes are on the GPU now. Build data waiting for its
+ * CONCAT is idle repository data, which the downgrade executor moves to host memory first, so where
+ * it resides is not a fact the build can rely on. Bytes already on the GPU are part of its measured
+ * usage as well, so for them the result is too high by what the GPU already holds.
+ *
+ * @param bytes The bytes routed to the partition, as `sirius_physical_partition::routing_record`
+ * counts them
+ * @param rows The rows routed to the partition
+ * @return The bytes to set aside on the partition's GPU, saturating
+ */
+[[nodiscard]] constexpr std::size_t build_partition_demand(std::size_t bytes,
+                                                           std::size_t rows) noexcept
+{
+  auto const hash_table =
+    memory::saturating_mul(rows, config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW);
+  return memory::saturating_add(bytes, std::max(bytes, hash_table));
+}
+
+/**
+ * @brief Adds one build partition's share of the Build-Progress Demand
+ *
+ * The partition is charged to the GPU it is placed on. A partition that is unpinned, or placed on a
+ * GPU outside @p gpu_ids, may be built anywhere and is charged to every GPU.
+ *
+ * @param[in,out] demand_bytes Demand per GPU, in the order of @p gpu_ids; sums saturate
+ * @param gpu_ids The device IDs of the query's GPUs
+ * @param placed_on The GPU the partition is placed on, or nullopt when unpinned
+ * @param partition_demand_bytes The partition's `build_partition_demand`
+ */
+constexpr void charge_build_partition(std::span<std::size_t> demand_bytes,
+                                      std::span<int const> gpu_ids,
+                                      std::optional<int> placed_on,
+                                      std::size_t partition_demand_bytes) noexcept
+{
+  auto const pinned = placed_on && std::ranges::find(gpu_ids, *placed_on) != gpu_ids.end();
+  auto const count  = std::min(demand_bytes.size(), gpu_ids.size());
+  for (std::size_t index = 0; index < count; ++index) {
+    if (pinned && *placed_on != gpu_ids[index]) { continue; }
+    demand_bytes[index] = memory::saturating_add(demand_bytes[index], partition_demand_bytes);
+  }
+}
+
+/**
+ * @brief The GPU that decides `admits_build_progress`: the one with the least room left below its
+ * spill-stop threshold once its demand is set aside
+ *
+ * If this GPU admits its demand, every GPU does.
+ *
+ * @param headroom One `gpu_headroom` per GPU of the query
+ * @param demand_bytes The Build-Progress Demand of each GPU, in the order of @p headroom; a missing
+ * entry counts as zero
+ * @return The index of that GPU, the first of equals, or nullopt when @p headroom is empty
+ */
+[[nodiscard]] constexpr std::optional<std::size_t> deciding_gpu(
+  std::span<gpu_headroom const> headroom, std::span<std::size_t const> demand_bytes) noexcept
+{
+  if (headroom.empty()) { return std::nullopt; }
+  auto const needed = [&](std::size_t index) {
+    return memory::saturating_add(headroom[index].used_bytes,
+                                  index < demand_bytes.size() ? demand_bytes[index] : 0);
+  };
+  std::size_t decider = 0;
+  for (std::size_t index = 1; index < headroom.size(); ++index) {
+    // stop(index) - needed(index) < stop(decider) - needed(decider), without going below zero.
+    if (memory::saturating_add(headroom[index].stop_threshold_bytes, needed(decider)) <
+        memory::saturating_add(headroom[decider].stop_threshold_bytes, needed(index))) {
+      decider = index;
+    }
+  }
+  return decider;
+}
+
+}  // namespace sirius::op
