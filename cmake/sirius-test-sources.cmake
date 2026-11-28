@@ -380,6 +380,7 @@ set(TEST_SOURCES
     test/cpp/pipeline/test_finalize_listeners.cpp
     test/cpp/pipeline/test_gpu_pipeline_executor.cpp
     test/cpp/pipeline/test_in_task_publication.cpp
+    test/cpp/pipeline/test_pipeline_closure_wake.cpp
     test/cpp/pipeline/test_oom_reschedule.cpp
     test/cpp/pipeline/test_pipeline_memory_history.cpp
     test/cpp/pipeline/test_data_size_estimator.cpp

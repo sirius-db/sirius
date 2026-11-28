@@ -33,6 +33,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -194,6 +195,12 @@ class sirius_pipeline : public std::enable_shared_from_this<sirius_pipeline> {
   //! update_pipeline_status. If it is, we dont want to schedule tasks for its consumers, that will
   //! be done later.
   void notify_downstream_pipelines(bool original_pipeline);
+
+  //! Requests each Closure Wake target (see
+  //! op::sirius_physical_operator::request_on_pipeline_close) through the task creator. Called
+  //! once, when this pipeline finishes, with no pipeline lock held. A failure to post fails the
+  //! query.
+  void post_closure_wakes(std::span<op::sirius_physical_operator* const> targets);
 
   //! Registers a new batch index for a pipeline executor - returns the current minimum batch index
   std::size_t register_new_batch_index();
