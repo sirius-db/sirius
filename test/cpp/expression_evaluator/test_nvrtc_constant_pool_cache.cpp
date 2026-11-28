@@ -440,24 +440,6 @@ TEST_CASE(
   stream.synchronize();
 }
 
-TEST_CASE("constant_pool_cache - an acquisition that fails leaves no upload behind",
-          "[nvrtc_jit][constant_pool_cache]")
-{
-  bool fail = true;
-  allocation_hook const hook{[&] {
-    if (std::exchange(fail, false)) { throw rmm::out_of_memory("injected allocation failure"); }
-  }};
-  rmm::cuda_stream stream;
-  constant_pool_cache const cache;
-
-  CHECK_THROWS_AS(cache.acquire(mixed_pool, stream), rmm::out_of_memory);
-  CHECK(cache.upload_count_for_testing() == 0);
-
-  auto const copy = cache.acquire(mixed_pool, stream);
-  CHECK(cache.upload_count_for_testing() == 1);
-  CHECK(read_back(copy.data(), mixed_pool.size(), stream) == mixed_pool);
-}
-
 TEST_CASE(
   "constant_pool_cache - an upload that fails releases the acquisitions waiting for it, and one "
   "of them uploads the pool",

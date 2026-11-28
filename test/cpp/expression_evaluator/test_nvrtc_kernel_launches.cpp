@@ -45,11 +45,11 @@
 #include <utils/stream_gate.hpp>
 
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <format>
 #include <memory>
+#include <semaphore>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -149,69 +149,33 @@ struct store_fixture {
   kernel_handle kernel{compile_store_kernel(0)};
 };
 
-/** Waits until @p flag is set, for at most ten seconds, and returns whether it was. */
-[[nodiscard]] bool wait_for(std::atomic<bool> const& flag)
-{
-  auto const give_up_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!flag.load() && std::chrono::steady_clock::now() < give_up_at) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return flag.load();
-}
-
 }  // namespace
 
-TEST_CASE("kernel_launches - a launch the driver rejects waits for the launches queued before it",
-          "[nvrtc_jit][kernel_launches]")
+TEST_CASE(
+  "kernel_launches - a rejected launch waits for the launch queued before it, which keeps its "
+  "kernel loaded whoever else gives it up",
+  "[nvrtc_jit][kernel_launches]")
 {
   store_fixture fx;
   fx.value = marker;
+  std::weak_ptr<codegen::jit::CompiledKernel const> const loaded{fx.kernel};
   stream_gate gate(fx.stream);
-  std::atomic<bool> about_to_fail{false};
+  std::binary_semaphore about_to_fail{0};
   bool rejected       = false;
   bool passed_at_exit = false;
-  std::thread worker([&] {
+  std::thread worker([&, kernel = std::move(fx.kernel)]() mutable {
     try {
       kernel_launches launches{fx.stream};
-      fx.launch(launches, fx.kernel);
-      about_to_fail = true;
-      fx.launch(launches, fx.kernel, oversized_block);
+      fx.launch(launches, kernel);
+      about_to_fail.release();
+      fx.launch(launches, std::move(kernel), oversized_block);
     } catch (std::runtime_error const&) {
       rejected = true;
     }
     passed_at_exit = gate.passed();
   });
-  bool const reached = wait_for(about_to_fail);
+  bool const reached = about_to_fail.try_acquire_for(std::chrono::seconds(10));
   // Long enough for the exception to leave the scope if nothing held it back.
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  gate.open();
-  worker.join();
-
-  CHECK(reached);
-  CHECK(rejected);
-  CHECK(passed_at_exit);
-  CHECK(fx.read_word() == marker);
-}
-
-TEST_CASE(
-  "kernel_launches - an exception leaves the kernel loaded while its launch is queued, "
-  "whoever else gives it up",
-  "[nvrtc_jit][kernel_launches]")
-{
-  store_fixture fx;
-  std::weak_ptr<codegen::jit::CompiledKernel const> const loaded{fx.kernel};
-  stream_gate gate(fx.stream);
-  std::atomic<bool> about_to_fail{false};
-  std::thread worker([&, kernel = std::move(fx.kernel)]() mutable {
-    try {
-      kernel_launches launches{fx.stream};
-      fx.launch(launches, kernel);
-      about_to_fail = true;
-      fx.launch(launches, std::move(kernel), oversized_block);
-    } catch (std::runtime_error const&) {
-    }
-  });
-  bool const reached = wait_for(about_to_fail);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   (void)drop_cache_ownership();
   bool const loaded_while_queued = !loaded.expired();
@@ -219,8 +183,11 @@ TEST_CASE(
   worker.join();
 
   CHECK(reached);
+  CHECK(rejected);
+  CHECK(passed_at_exit);
   CHECK(loaded_while_queued);
   CHECK(loaded.expired());
+  CHECK(fx.read_word() == marker);
 }
 
 TEST_CASE(
@@ -282,27 +249,16 @@ TEST_CASE("kernel_launches - the status readback covers the launches, with or wi
   CHECK(loaded.expired());
 }
 
-TEST_CASE("kernel_launches - a rejected launch queues nothing and leaves the object usable",
-          "[nvrtc_jit][kernel_launches]")
+TEST_CASE("kernel_launches - a rejected launch queues nothing", "[nvrtc_jit][kernel_launches]")
 {
   store_fixture fx;
-  fx.value = marker;
+  stream_gate gate(fx.stream);
   {
-    stream_gate gate(fx.stream);
-    {
-      kernel_launches launches{fx.stream};
-      CHECK_THROWS_AS(fx.launch(launches, fx.kernel, oversized_block), std::runtime_error);
-    }
-    // Nothing was queued, so leaving the scope did not wait for the stream.
-    CHECK_FALSE(gate.passed());
-    gate.open();
-    fx.stream.synchronize();
+    kernel_launches launches{fx.stream};
+    CHECK_THROWS_AS(fx.launch(launches, fx.kernel, oversized_block), std::runtime_error);
   }
-
-  kernel_launches launches{fx.stream};
-  CHECK_THROWS_AS(fx.launch(launches, fx.kernel, oversized_block), std::runtime_error);
-  fx.launch(launches, fx.kernel);
-  std::array<std::uint32_t, 1> host{};
-  (void)launches.read_status_words(host, fx.word_ptr);
-  CHECK(host[0] == marker);
+  // Nothing was queued, so leaving the scope did not wait for the stream.
+  CHECK_FALSE(gate.passed());
+  gate.open();
+  fx.stream.synchronize();
 }

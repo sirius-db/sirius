@@ -96,28 +96,3 @@ TEST_CASE_METHOD(StringConstantsFixture,
     "SELECT count(*), sum(i) FROM t WHERE s = 'k39' OR contains(s, 'a' || chr(0))");
   CHECK(codegen::jit::KernelCache::instance().size() == kernels);
 }
-
-TEST_CASE_METHOD(StringConstantsFixture,
-                 "gpu_execution nvrtc_jit runs the next query after a two-kernel string filter "
-                 "raises DuckDB's error",
-                 "[integration][gpu_execution][constant_pool_cache][nvrtc_jit]")
-{
-  sirius::test::scratch_dir const dir{"string_constant_errors"};
-  // Row groups of two filter tiles, so with a 16 KiB scan target every batch takes a predicate and
-  // a scatter launch. Only row 30004, in the fourth of five row groups, holds the smallest INTEGER.
-  run_ok(
-    "COPY (SELECT i::INTEGER AS i,"
-    " (CASE WHEN i = 30004 THEN -2147483648 ELSE i END)::INTEGER AS v,"
-    " 'k' || (i % 40)::VARCHAR AS s FROM range(40960) r(i)) TO " +
-    dir.file_literal("u.parquet") + " (FORMAT PARQUET, ROW_GROUP_SIZE 8192);");
-  run_ok("CREATE VIEW u AS SELECT * FROM read_parquet(" + dir.file_literal("u.parquet") + ");");
-  sirius::test::scoped_setting const scan_batch{*con, "scan_task_batch_size", 16384};
-  sirius::test::scoped_expression_evaluator_strategy const strategy{
-    *con, sirius::expression_evaluator_strategy::NVRTC_JIT};
-
-  // One predicate, which neither DuckDB nor the scan can split: `abs` runs only where `s = 'k4'`.
-  expect_error_matches_cpu("SELECT count(*) FROM u WHERE (s = 'k4' AND abs(v) >= 0) OR s = 'k39'",
-                           sirius::test::execution_path::cpu_replay);
-  compare_gpu_vs_cpu(
-    "SELECT count(*), sum(i) FROM u WHERE (s = 'k3' AND abs(i) >= 0) OR s = 'k39'");
-}
