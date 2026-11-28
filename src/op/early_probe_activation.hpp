@@ -25,9 +25,34 @@
  * finished, and Memory Admission holds. Probe batches then wait in the ordinary repositories; hash
  * probing still waits for each partition's built hash table.
  *
- * This file holds the pure decisions (`decide_activation`, `admits_build_progress`,
- * `build_partition_demand`, `charge_build_partition`, `deciding_gpu`), the Started Consumers walk,
- * and the latch a hash join owns.
+ * `wire_early_probe_activation` runs once per query, after the plan's ports and pipelines exist.
+ * For every eligible join it calls `sirius_physical_hash_join::bind_early_probe`, which fills an
+ * `early_probe_activation::wiring`, and it registers the Closure Wakes
+ * (`sirius_physical_operator::request_on_pipeline_close`) that make `task_creator` ask the join
+ * again when a pipeline it waits for has finished.
+ *
+ * `sirius_physical_hash_join::get_next_task_hint` calls `early_probe_activation::claim` whenever it
+ * would wait for its build, and `early_probe_activation::close` whenever Ordinary Probe Activation
+ * has taken over. Both run under the join's `op_state_mutex`, which is the only protection of the
+ * class's own state. `claim` decides through the pure functions `decide_activation` and
+ * `admits_build_progress`.
+ *
+ * The build's size comes from one source: the `sirius_physical_partition::routing_record` of the
+ * join's build PARTITION, which records each batch's bytes and rows when it is deposited. `claim`
+ * therefore reads no batch and no repository, and what happens to a build batch after its deposit
+ * (the build CONCAT claiming it, a move to host memory, a lock held on it) cannot change the
+ * reading. `build_partition_demand` turns the record into the Build-Progress Demand. Build Layout
+ * Completion is read from the same record: the build PARTITION's pipeline has finished and every
+ * input its tasks claimed has been routed. A pipeline that finished because its query failed does
+ * not qualify.
+ *
+ * Locks `claim` takes while `op_state_mutex` is held: none until the build PARTITION's pipeline has
+ * finished (`sirius_pipeline::is_pipeline_finished`, `dynamic_filter_publication_session::terminal`
+ * and `sirius_dynamic_filter_set::terminal` are lock-free); from then on the build PARTITION's
+ * routing mutex, once per call, which no task contends for any more. Memory Admission is read once
+ * per join.
+ *
+ * A join that is never activated early behaves exactly as without this file.
  */
 
 #pragma once
@@ -405,5 +430,44 @@ class early_probe_activation final {
   state _state                = state::ineligible;
   activation_verdict _verdict = activation_verdict::ineligible;
 };
+
+/**
+ * @brief The GPUs of a query as Memory Admission reads them
+ *
+ * Capacity and spill-stop usage come from each GPU's configuration, because a `memory_space`
+ * exposes neither.
+ *
+ * @param gpu_spaces The engine's GPU memory spaces
+ * @param configs The engine's memory space configurations
+ * @param active_gpu_ids The device IDs of the GPUs the query runs on
+ * @return One entry per ID in @p active_gpu_ids, in that order; empty, with a warning logged, when
+ * any of those GPUs has no memory space or no configuration, since Memory Admission cannot be shown
+ * without measuring every GPU the build may use
+ */
+[[nodiscard]] std::vector<early_probe_activation::memory_admission_space> memory_admission_spaces(
+  std::span<cucascade::memory::memory_space const* const> gpu_spaces,
+  std::span<cucascade::memory::memory_space_config const> configs,
+  std::span<int const> active_gpu_ids);
+
+/**
+ * @brief Binds Early Probe Activation for every eligible hash join of a converted plan
+ *
+ * Call once per query, after `materialize_repository_wiring` has created the ports and
+ * `planner::query` has told every operator its pipeline, and before the query starts. For each
+ * `sirius_physical_hash_join` that `sirius_physical_hash_join::bind_early_probe` accepts, registers
+ * two kinds of Closure Wake targeting the join: on its own build PARTITION, and on the Construction
+ * Site of every other join that publishes into the Channel of one of its Started Consumers. A
+ * Construction Site's pipeline finishes no earlier than its session becomes Terminal, so these
+ * wakes are the notifications of "Build Layout Completion" and "last Producer Terminal".
+ *
+ * @param pipelines The query's scheduled pipelines
+ * @param spaces The query's GPUs, from `memory_admission_spaces`; when empty, every armed join is
+ * refused Memory Admission
+ * @param stats Receives the early-probe counters; may be null
+ */
+void wire_early_probe_activation(
+  std::span<std::shared_ptr<pipeline::sirius_pipeline> const> pipelines,
+  std::span<early_probe_activation::memory_admission_space const> spaces,
+  dynamic_filter_stats* stats);
 
 }  // namespace sirius::op

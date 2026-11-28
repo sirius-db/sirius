@@ -31,6 +31,7 @@
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/dynamic_filter/dynamic_filter_stats.hpp"
+#include "op/early_probe_activation.hpp"
 #include "op/join_cross_schedule.hpp"
 #include "op/partition/partition_sizing.hpp"
 #include "op/sirius_physical_partition_consumer_operator.hpp"
@@ -280,6 +281,10 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   //! planning time. 0 disables BUILD_PROBE for all joins including MARK.
   uint64_t max_build_probe_resident_bytes = config::DEFAULT_MAX_BUILD_PROBE_RESIDENT_BYTES;
 
+  //! Which joins may use Early Probe Activation (see `early_probe_activation.hpp`). Set from
+  //! operator_params at planning time.
+  early_probe_mode early_probe = early_probe_mode::off;
+
   //! `dynamic_filter_join_signature` of this join's type and conditions, which names the join in
   //! its `[dynamic_filter_key]` lines independently of operator IDs. Set at planning time;
   //! `sirius_pipeline_converter` passes it to the session with the join's occurrence and ID.
@@ -337,6 +342,30 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   [[nodiscard]] bool build_first() const noexcept
   {
     return _input_order == input_order::build_first;
+  }
+
+  /**
+   * @brief Arms this join for Early Probe Activation if it is eligible.
+   *
+   * Eligible: `early_probe` allows it (`filter_joins` requires an enabled Publication Plan), the
+   * join is build-first with a build CONCAT, and it is neither MARK nor a Right-Family Join. Call
+   * once its ports exist and before the query starts (`wire_early_probe_activation` does).
+   *
+   * @param spaces The query's GPUs, as Memory Admission reads them
+   * @param stats Receives the early-probe counters; may be null
+   * @return Whether the join was armed
+   */
+  [[nodiscard]] bool bind_early_probe(
+    std::span<early_probe_activation::memory_admission_space const> spaces,
+    dynamic_filter_stats* stats);
+
+  /**
+   * @brief This join's Early Probe Activation state. Reading anything but its fixed wiring
+   * requires `op_state_mutex`.
+   */
+  [[nodiscard]] early_probe_activation const& early_probe_state() const noexcept
+  {
+    return _early_probe_activation;
   }
 
   static void build_join_pipelines(pipeline::sirius_pipeline& current,
@@ -559,6 +588,9 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   sirius_physical_concat* _build_concat       = nullptr;
   enum class input_order : std::uint8_t { unbound, build_first, probe_first };
   input_order _input_order = input_order::unbound;
+
+  // Guarded by op_state_mutex once the query runs.
+  early_probe_activation _early_probe_activation;
 
   /// Global build facts a MARK probe needs: whether a build key is NULL, and whether marks are
   /// definite (all-null-safe keys, or a globally empty build).

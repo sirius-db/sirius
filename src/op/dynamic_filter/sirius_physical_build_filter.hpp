@@ -47,6 +47,12 @@ class sirius_physical_build_filter final : public sirius_physical_operator {
                                std::size_t estimated_cardinality,
                                dynamic_filter_publication_session& session);
 
+  /// The owning join's Publication Session, which this stage leaves Terminal when it finalizes.
+  [[nodiscard]] dynamic_filter_publication_session const& session() const noexcept
+  {
+    return _session;
+  }
+
   bool is_source() const override { return true; }
   bool is_sink() const override { return true; }
   [[nodiscard]] MemoryBarrierType input_barrier_for(

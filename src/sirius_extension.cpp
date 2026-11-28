@@ -3245,6 +3245,18 @@ static void SetEnableDynamicFilter(ClientContext& context, SetScope scope, Value
   SIRIUS_LOG_DEBUG("Updated config ENABLE_DYNAMIC_FILTER to {}", params->enable_dynamic_filter);
 }
 
+static void SetTestEarlyProbeActivation(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const text = StringValue::Get(parameter);
+  auto const mode = sirius::op::parse_early_probe_mode(text);
+  if (!mode) {
+    throw InvalidInputException(
+      "sirius_test_early_probe_activation must be 'off', 'filter_joins' or 'all_joins'");
+  }
+  get_operator_params(context, scope)->early_probe = *mode;
+  SIRIUS_LOG_DEBUG("Updated config EARLY_PROBE_ACTIVATION to {}", text);
+}
+
 static void SetEnableDynamicZoneMapFilter(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto* params                           = get_operator_params(context, scope);
@@ -3778,6 +3790,14 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_dynamic_filter),
                     SetEnableDynamicFilter);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "sirius_test_early_probe_activation",
+                    "which hash joins may name their probe producer before their build is "
+                    "deposited: off, filter_joins, or all_joins",
+                    LogicalType::VARCHAR,
+                    Value(std::string{sirius::op::to_string(operator_defaults.early_probe)}),
+                    SetTestEarlyProbeActivation);
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_dynamic_zone_map_filter",

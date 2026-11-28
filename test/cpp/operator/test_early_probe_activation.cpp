@@ -17,42 +17,41 @@
 /**
  * @file test_early_probe_activation.cpp
  * @brief Early Probe Activation: the pure decisions, the Started Consumers walk over hand-built
- * plans, and the latch.
+ * plans, and the hint sequence of a real hash join with its PARTITION and CONCAT operators.
  *
  * The plans are wired by hand: every operator is the only member of its pipeline unless a test says
- * otherwise, and a test finishes a pipeline by setting a flag. No task runs.
+ * otherwise, and a test finishes a pipeline by setting a flag. No task runs; build data is claimed
+ * and deposited through the build PARTITION as a task would.
  */
 
-#include "data/data_batch_utils.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/dynamic_filter/dynamic_filter_stats.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
 #include "op/early_probe_activation.hpp"
 #include "op/partition_placement.hpp"
-#include "op/scan/dynamic_filter_merge.hpp"
-#include "op/scan/sirius_physical_dynamic_filter.hpp"
 #include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_partition.hpp"
-#include "operator/operator_test_utils.hpp"
+#include "operator/early_probe_test_utils.hpp"
 #include "operator/partitioned_join_test_utils.hpp"
-#include "pipeline/sirius_pipeline.hpp"
-#include "utils/test_physical_operator.hpp"
-
-#include <cudf/column/column_factories.hpp>
-#include <cudf/table/table.hpp>
+#include "sirius_config.hpp"
+#include "utils/log_test_utils.hpp"
 
 #include <catch.hpp>
+#include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
+#include <cucascade/memory/common.hpp>
 
 #include <algorithm>
 #include <array>
-#include <cstdint>
+#include <cstddef>
+#include <format>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
-#include <string_view>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -64,185 +63,12 @@ using op::early_probe_activation;
 using op::early_probe_mode;
 using op::gpu_headroom;
 using op::sirius_physical_operator;
+using sirius::test::early_probe::consumer;
+using sirius::test::early_probe::gpu_fixture;
+using sirius::test::early_probe::plan;
+using sirius::test::early_probe::plan_publishing_to;
+using sirius::test::early_probe::wire_join;
 using sirius::test::operator_utils::controllable_pipeline;
-using sirius::test::operator_utils::make_partitioned_join;
-using sirius::test::operator_utils::partitioned_join;
-
-//===----------------------------------------------------------------------===//
-// Hand-built plans
-//===----------------------------------------------------------------------===//
-
-/// A filter operator and the Channel it reads, standing for a scan with a dynamic filter.
-struct consumer {
-  std::shared_ptr<op::sirius_dynamic_filter_set> channel;
-  sirius_physical_operator* op = nullptr;
-};
-
-/// Owns the operators, pipelines and repositories of one hand-built plan.
-struct plan {
-  /// A pipeline of `members`, first operator first; not finished.
-  std::shared_ptr<controllable_pipeline> pipeline(std::vector<sirius_physical_operator*> members)
-  {
-    auto result = std::make_shared<controllable_pipeline>(/*finished_at_start=*/false);
-    for (auto* member : members) {
-      build_state.add_pipeline_operator(*result, *member);
-      member->set_pipeline(result);
-    }
-    pipelines.push_back(result);
-    return result;
-  }
-
-  /// Feeds `producer`'s output into `port_id` of `target`.
-  cucascade::shared_data_repository* connect(sirius_physical_operator& target,
-                                             std::string_view port_id,
-                                             std::shared_ptr<controllable_pipeline> producer)
-  {
-    repositories.push_back(std::make_unique<cucascade::shared_data_repository>());
-    auto port           = std::make_unique<sirius_physical_operator::port>();
-    port->type          = op::MemoryBarrierType::FULL;
-    port->repo          = repositories.back().get();
-    port->src_pipeline  = std::move(producer);
-    port->dest_pipeline = target.get_pipeline();
-    target.add_port(port_id, std::move(port));
-    return repositories.back().get();
-  }
-
-  /// An operator that reads no Channel.
-  sirius_physical_operator& plain()
-  {
-    owned.push_back(duckdb::make_uniq<op::test_physical_operator>(
-      op::SiriusPhysicalOperatorType::PROJECTION, duckdb::vector<sirius::logical_type>{}, 0));
-    return *owned.back();
-  }
-
-  /// A filter operator reading a new Channel.
-  consumer filter()
-  {
-    consumer result;
-    result.channel = std::make_shared<op::sirius_dynamic_filter_set>();
-    owned.push_back(duckdb::make_uniq<op::scan::sirius_physical_dynamic_filter>(
-      duckdb::vector<sirius::logical_type>{},
-      0,
-      op::scan::make_dynamic_filter_consumer(
-        result.channel,
-        op::scan::dynamic_filter_apply_mode::MEMBERSHIP_MASKS_ONLY,
-        /*keep_threshold=*/1.0,
-        /*decode_bindings=*/{},
-        /*stats=*/nullptr)));
-    result.op = owned.back().get();
-    return result;
-  }
-
-  /// A one-operator pipeline reading `source`'s Channel: the scan side of a join input.
-  std::shared_ptr<controllable_pipeline> scan(consumer const& source)
-  {
-    return pipeline({source.op});
-  }
-
-  /// A one-operator pipeline reading no Channel.
-  std::shared_ptr<controllable_pipeline> scan() { return pipeline({&plain()}); }
-
-  [[nodiscard]] std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>> all_pipelines()
-    const
-  {
-    return {pipelines.begin(), pipelines.end()};
-  }
-
-  sirius::pipeline::sirius_pipeline_build_state build_state;
-  std::size_t next_operator_id = 0;
-  std::vector<std::shared_ptr<controllable_pipeline>> pipelines;
-  std::vector<duckdb::unique_ptr<sirius_physical_operator>> owned;
-  std::vector<std::unique_ptr<cucascade::shared_data_repository>> repositories;
-};
-
-/// A real hash join over PARTITION and CONCAT operators, wired into a `plan`.
-struct wired_join {
-  partitioned_join tree;
-  op::sirius_physical_concat* build_concat = nullptr;
-  op::sirius_physical_concat* probe_concat = nullptr;
-  std::shared_ptr<controllable_pipeline> build_layout;           ///< The build PARTITION's pipeline
-  std::shared_ptr<controllable_pipeline> build_delivery;         ///< The build CONCAT's pipeline
-  std::shared_ptr<controllable_pipeline> probe_delivery;         ///< The probe CONCAT's pipeline
-  std::shared_ptr<controllable_pipeline> output;                 ///< The join's own pipeline
-  cucascade::shared_data_repository* pending_build   = nullptr;  ///< The build CONCAT's input
-  cucascade::shared_data_repository* deposited_build = nullptr;  ///< The join's build port
-  cucascade::shared_data_repository* probe_input     = nullptr;  ///< The join's probe port
-
-  [[nodiscard]] op::sirius_physical_hash_join& join() const { return *tree.join; }
-};
-
-/// Wires a join whose build side reads `build_source` and whose probe side reads `probe_source`.
-wired_join wire_join(plan& graph,
-                     std::shared_ptr<controllable_pipeline> build_source,
-                     std::shared_ptr<controllable_pipeline> probe_source,
-                     sirius::test::operator_utils::partitioned_join_options options = {})
-{
-  wired_join wired;
-  wired.tree         = make_partitioned_join(std::move(options));
-  wired.probe_concat = &wired.join().children[0]->Cast<op::sirius_physical_concat>();
-  wired.build_concat = &wired.join().children[1]->Cast<op::sirius_physical_concat>();
-
-  // Numbered as pipeline conversion would number them.
-  for (sirius_physical_operator* member :
-       std::initializer_list<sirius_physical_operator*>{&wired.join(),
-                                                        wired.build_concat,
-                                                        wired.probe_concat,
-                                                        wired.tree.build_partition,
-                                                        wired.tree.probe_partition}) {
-    member->operator_id = graph.next_operator_id++;
-  }
-
-  wired.build_layout   = graph.pipeline({wired.tree.build_partition});
-  wired.build_delivery = graph.pipeline({wired.build_concat});
-  auto probe_layout    = graph.pipeline({wired.tree.probe_partition});
-  wired.probe_delivery = graph.pipeline({wired.probe_concat});
-  wired.output         = graph.pipeline({&wired.join()});
-
-  graph.connect(*wired.tree.build_partition, "default", std::move(build_source));
-  wired.pending_build   = graph.connect(*wired.build_concat, "default", wired.build_layout);
-  wired.deposited_build = graph.connect(wired.join(), "build", wired.build_delivery);
-  graph.connect(*wired.tree.probe_partition, "default", std::move(probe_source));
-  graph.connect(*wired.probe_concat, "default", std::move(probe_layout));
-  wired.probe_input = graph.connect(wired.join(), "default", wired.probe_delivery);
-  return wired;
-}
-
-/// One GPU with a real memory space, as Memory Admission reads it.
-struct gpu_fixture {
-  static constexpr std::size_t capacity = std::size_t{512} << 20;
-  std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> memory_manager =
-    sirius::test::operator_utils::initialize_memory_manager(1, {.gpu_bytes = capacity});
-  cucascade::memory::memory_space* space =
-    memory_manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
-  op::dynamic_filter_stats stats;
-
-  /// The GPU with spilling configured to stop at `stop_threshold_bytes` of usage.
-  [[nodiscard]] std::vector<early_probe_activation::memory_admission_space> spaces(
-    std::size_t stop_threshold_bytes = std::numeric_limits<std::size_t>::max()) const
-  {
-    return {
-      {.space = space, .capacity_bytes = capacity, .stop_threshold_bytes = stop_threshold_bytes}};
-  }
-
-  /// The GPU's usage as Memory Admission measures it.
-  [[nodiscard]] std::size_t used() const { return capacity - space->get_available_memory(); }
-
-  /// A one-column batch of `rows` INT64 values resident on the GPU.
-  [[nodiscard]] std::shared_ptr<cucascade::data_batch> batch(cudf::size_type rows) const
-  {
-    auto stream = space->acquire_stream();
-    std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
-                                                rows,
-                                                cudf::mask_state::UNALLOCATED,
-                                                stream,
-                                                space->get_default_allocator()));
-    auto result = sirius::make_data_batch(
-      cudf::table{std::move(columns)}, *space, stream, sirius::telemetry::batch_telemetry_info{});
-    stream.sync();
-    return result;
-  }
-};
 
 [[nodiscard]] std::vector<op::sirius_dynamic_filter_set const*> channels_of(
   std::optional<std::vector<op::started_consumer>> const& started)
@@ -662,5 +488,520 @@ TEST_CASE("early_probe_activation activates at most once and stays closed", "[ea
     CHECK(activation.last_verdict() == activation_verdict::build_layout_pending);
     CHECK(gpu.stats.early_probe_activations.load() == 0);
     CHECK(gpu.stats.early_probe_activations_closed.load() == 1);
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// The join's hint
+//===----------------------------------------------------------------------===//
+
+TEST_CASE("a hash join names its probe producer once Build Layout Completion and its session allow",
+          "[early_probe]")
+{
+  gpu_fixture gpu;
+  plan graph;
+  auto wired = wire_join(graph, graph.scan(), graph.scan());
+  op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+  REQUIRE(wired.join().early_probe_state().armed());
+  // The join asks to be requested again when its build PARTITION's pipeline finishes.
+  REQUIRE(wired.tree.build_partition->pipeline_close_requests().size() == 1);
+  CHECK(wired.tree.build_partition->pipeline_close_requests().front() == &wired.join());
+  wired.enter_build_probe();
+
+  SECTION("layout first, then the session")
+  {
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(wired.join().early_probe_state().last_verdict() ==
+          activation_verdict::build_layout_pending);
+    wired.build_layout->finished = true;
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(wired.join().early_probe_state().last_verdict() == activation_verdict::session_pending);
+    wired.join().dynamic_filter_session().finalize_input();
+  }
+  SECTION("the session first, then the layout")
+  {
+    wired.join().dynamic_filter_session().finalize_input();
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(wired.join().early_probe_state().last_verdict() ==
+          activation_verdict::build_layout_pending);
+    wired.build_layout->finished = true;
+  }
+
+  // The first request after both hold names the probe producer; every later one names the build
+  // producer again, as without Early Probe Activation, so the build is never left unrequested.
+  CHECK(wired.asked_producer() == wired.probe_concat);
+  CHECK(wired.join().early_probe_state().activated());
+  CHECK(wired.asked_producer() == wired.build_concat);
+  CHECK(wired.asked_producer() == wired.build_concat);
+  CHECK(gpu.stats.early_probe_activations.load() == 1);
+  CHECK(gpu.stats.early_probe_activations_closed.load() == 0);
+}
+
+TEST_CASE("a pending Producer on a Started Consumer's Channel holds the join until it is Terminal",
+          "[early_probe]")
+{
+  gpu_fixture gpu;
+  plan graph;
+  auto const probe_scan = graph.filter();
+  // `other` publishes into the scan this join's probe side starts; it sits elsewhere in the plan.
+  auto other      = wire_join(graph,
+                         graph.scan(),
+                         graph.scan(),
+                              {.filter_plan = plan_publishing_to(gpu, probe_scan.channel)});
+  auto probe_side = graph.scan(probe_scan);
+  auto wired      = wire_join(graph, graph.scan(), probe_side);
+  other.join().seal_dynamic_filter_plan();
+  op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+  wired.enter_build_probe();
+
+  // The other join's Construction Site asks this join again when its pipeline finishes.
+  auto const wakes = other.tree.build_partition->pipeline_close_requests();
+  CHECK(std::ranges::find(wakes, static_cast<sirius_physical_operator*>(&wired.join())) !=
+        wakes.end());
+
+  wired.complete_build_layout();
+  CHECK(wired.asked_producer() == wired.build_concat);
+  CHECK(wired.join().early_probe_state().last_verdict() == activation_verdict::channels_pending);
+
+  SECTION("the other Producer becomes Terminal without a filter")
+  {
+    other.complete_build_layout();
+    CHECK(wired.asked_producer() == wired.probe_concat);
+  }
+  SECTION("the scan's pipeline finishes first, so its Channel no longer matters")
+  {
+    probe_side->finished = true;
+    CHECK(wired.asked_producer() == wired.probe_concat);
+  }
+  SECTION("the build is deposited first, so Ordinary Probe Activation takes over")
+  {
+    wired.deposited_build->add_data_batch(gpu.batch(8), 0);
+    CHECK(wired.asked_producer() == wired.probe_concat);
+    CHECK_FALSE(wired.join().early_probe_state().activated());
+    CHECK_FALSE(wired.join().early_probe_state().armed());
+    CHECK(gpu.stats.early_probe_activations_closed.load() == 1);
+    other.complete_build_layout();
+    CHECK(gpu.stats.early_probe_activations.load() == 0);
+  }
+}
+
+TEST_CASE("a Producer in the join's own probe subtree does not hold it", "[early_probe]")
+{
+  gpu_fixture gpu;
+  plan graph;
+  auto const lower_probe_scan = graph.filter();
+  // The lower join publishes into a scan on its own probe side, and will do so only after the
+  // upper join has started its probe side: waiting for it would wait forever.
+  auto lower = wire_join(graph,
+                         graph.scan(),
+                         graph.scan(lower_probe_scan),
+                         {.filter_plan = plan_publishing_to(gpu, lower_probe_scan.channel)});
+  auto upper = wire_join(graph, graph.scan(), lower.output);
+  lower.join().seal_dynamic_filter_plan();
+  op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+  upper.enter_build_probe();
+  CHECK(upper.join().early_probe_state().started().empty());
+  CHECK(lower.tree.build_partition->pipeline_close_requests().size() == 1);
+
+  upper.complete_build_layout();
+  REQUIRE_FALSE(lower_probe_scan.channel->terminal());
+  CHECK(upper.asked_producer() == upper.probe_concat);
+}
+
+TEST_CASE("a join whose session ended without a filter is still activated early", "[early_probe]")
+{
+  gpu_fixture gpu;
+  plan graph;
+  auto const target = graph.filter();
+  auto wired        = wire_join(graph,
+                         graph.scan(),
+                         graph.scan(target),
+                                {.filter_plan = plan_publishing_to(gpu, target.channel)});
+  wired.join().seal_dynamic_filter_plan();
+  op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+  wired.enter_build_probe();
+  auto& session = wired.join().dynamic_filter_session();
+
+  SECTION("a declined build") { session.decline(op::construction_decline::INPUT_SHAPE); }
+  SECTION("a cancelled publication") { session.cancel(); }
+  SECTION("an empty attempt") {}
+
+  wired.complete_build_layout();
+  CHECK(wired.asked_producer() == wired.probe_concat);
+  CHECK(target.channel->terminal());
+  CHECK_FALSE(target.channel->has_filters());
+}
+
+TEST_CASE("the mode decides which joins are armed", "[early_probe]")
+{
+  gpu_fixture gpu;
+  plan graph;
+  auto const target = graph.filter();
+
+  SECTION("filter_joins arms a join with a Publication Plan and leaves the others alone")
+  {
+    auto with_plan = wire_join(graph,
+                               graph.scan(),
+                               graph.scan(target),
+                               {.filter_plan = plan_publishing_to(gpu, target.channel)},
+                               early_probe_mode::filter_joins);
+    auto without_plan =
+      wire_join(graph, graph.scan(), graph.scan(), {}, early_probe_mode::filter_joins);
+    op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+    CHECK(with_plan.join().early_probe_state().armed());
+    CHECK_FALSE(without_plan.join().early_probe_state().armed());
+    CHECK(without_plan.join().early_probe_state().last_verdict() == activation_verdict::ineligible);
+    CHECK(without_plan.tree.build_partition->pipeline_close_requests().empty());
+
+    without_plan.enter_build_probe();
+    without_plan.complete_build_layout();
+    CHECK(without_plan.asked_producer() == without_plan.build_concat);
+    CHECK(without_plan.asked_producer() == without_plan.build_concat);
+  }
+
+  SECTION("off arms nothing and registers no Closure Wake")
+  {
+    auto wired = wire_join(graph,
+                           graph.scan(),
+                           graph.scan(target),
+                           {.filter_plan = plan_publishing_to(gpu, target.channel)},
+                           early_probe_mode::off);
+    op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+    CHECK_FALSE(wired.join().early_probe_state().armed());
+    CHECK(wired.tree.build_partition->pipeline_close_requests().empty());
+    wired.enter_build_probe();
+    wired.complete_build_layout();
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(gpu.stats.early_probe_activations.load() == 0);
+    CHECK(gpu.stats.early_probe_activations_closed.load() == 0);
+  }
+}
+
+TEST_CASE("join shapes outside Early Probe Activation are never armed", "[early_probe]")
+{
+  gpu_fixture gpu;
+  plan graph;
+  auto const join_type = GENERATE(duckdb::JoinType::MARK,
+                                  duckdb::JoinType::RIGHT,
+                                  duckdb::JoinType::RIGHT_SEMI,
+                                  duckdb::JoinType::RIGHT_ANTI);
+  auto wired           = wire_join(graph, graph.scan(), graph.scan(), {.join_type = join_type});
+  op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+  CHECK_FALSE(wired.join().early_probe_state().armed());
+  CHECK(wired.tree.build_partition->pipeline_close_requests().empty());
+}
+
+TEST_CASE("an armed join that never waits for a build is closed, not activated", "[early_probe]")
+{
+  gpu_fixture gpu;
+  plan graph;
+  auto wired = wire_join(graph, graph.scan(), graph.scan());
+  op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+
+  SECTION("an empty build never negotiates BUILD_PROBE, so the hint never asks")
+  {
+    wired.complete_build_layout();
+    wired.build_delivery->finished = true;
+    // STANDARD mode with a finished, empty build: the probe producer is named the ordinary way.
+    CHECK(wired.asked_producer() == wired.probe_concat);
+    CHECK(wired.join().early_probe_state().armed());
+    wired.join().finalize_operator();
+    CHECK_FALSE(wired.join().early_probe_state().armed());
+    CHECK_FALSE(wired.join().early_probe_state().activated());
+  }
+
+  SECTION("a probe side that has already finished is not named again")
+  {
+    wired.enter_build_probe();
+    wired.complete_build_layout();
+    wired.probe_delivery->finished = true;
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(wired.join().early_probe_state().armed());
+  }
+
+  CHECK(gpu.stats.early_probe_activations.load() == 0);
+}
+
+TEST_CASE("Memory Admission sets aside what the routed build needs until its hash table is built",
+          "[early_probe]")
+{
+  /// One 4-byte key per row, one 8-byte key per row, 32 bytes per row: the hash table is larger
+  /// than, twice, and smaller than the build.
+  struct shape {
+    cudf::type_id type;
+    int column_count;
+    std::size_t bytes_per_row;
+  };
+  auto const build           = GENERATE(shape{cudf::type_id::INT32, 1, 4},
+                              shape{cudf::type_id::INT64, 1, 8},
+                              shape{cudf::type_id::INT64, 4, 32});
+  constexpr std::size_t rows = std::size_t{1} << 16;
+  CAPTURE(build.bytes_per_row);
+
+  gpu_fixture gpu;
+  plan graph;
+  auto wired           = wire_join(graph, graph.scan(), graph.scan());
+  auto const new_batch = [&] {
+    return gpu.batch(static_cast<cudf::size_type>(rows), build.type, build.column_count);
+  };
+  auto const batch = new_batch();
+  auto const bytes = batch->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+  REQUIRE(bytes == rows * build.bytes_per_row);
+  // Two copies while the build is concatenated, then one copy and the hash table.
+  auto const demand =
+    std::max(2 * bytes, bytes + rows * sirius::config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW);
+  auto const& latch = wired.join().early_probe_state();
+  wired.enter_build_probe();
+  wired.route_build_through_partition();
+
+  /// Arms the join with spilling configured to stop `room` bytes above the usage of this moment,
+  /// then asks its hint.
+  auto const asked_with_room = [&](std::size_t room) {
+    op::wire_early_probe_activation(
+      graph.all_pipelines(), gpu.spaces(gpu.used() + room), &gpu.stats);
+    return wired.asked_producer();
+  };
+
+  SECTION("the verdict turns at exactly that demand, whatever became of the batch since")
+  {
+    enum class fate {
+      waits_for_its_concat,
+      claimed_by_its_concat,
+      moved_to_host,
+      held_by_a_writer
+    };
+    auto const became   = GENERATE(fate::waits_for_its_concat,
+                                 fate::claimed_by_its_concat,
+                                 fate::moved_to_host,
+                                 fate::held_by_a_writer);
+    auto const admitted = GENERATE(true, false);
+    CAPTURE(static_cast<int>(became), admitted);
+    wired.route_build_batch(batch);
+    wired.complete_build_layout();
+
+    std::unique_ptr<op::operator_data> concat_input;
+    std::optional<cucascade::mutable_data_batch> writer;
+    switch (became) {
+      case fate::waits_for_its_concat: REQUIRE(wired.pending_build->total_size() == 1); break;
+      case fate::claimed_by_its_concat:
+        concat_input = wired.build_concat->get_next_task_input_data();
+        REQUIRE(concat_input != nullptr);
+        REQUIRE(wired.pending_build->total_size() == 0);
+        break;
+      case fate::moved_to_host:
+        gpu.move_to_host(*batch);
+        REQUIRE(batch->to_read_only().get_memory_space()->get_tier() ==
+                cucascade::memory::Tier::HOST);
+        break;
+      case fate::held_by_a_writer: writer.emplace(batch->to_mutable()); break;
+    }
+
+    auto const asked = asked_with_room(admitted ? demand : demand - 1);
+    CHECK(asked == (admitted ? static_cast<sirius_physical_operator*>(wired.probe_concat)
+                             : wired.build_concat));
+    CHECK(latch.last_verdict() ==
+          (admitted ? activation_verdict::open : activation_verdict::memory_refused));
+    CHECK(latch.activated() == admitted);
+    // One reading decides either way.
+    CHECK_FALSE(latch.armed());
+  }
+
+  SECTION("the bytes and rows of every routed batch add up")
+  {
+    auto const admitted = GENERATE(true, false);
+    wired.route_build_batch(batch);
+    wired.route_build_batch(new_batch());
+    wired.complete_build_layout();
+    asked_with_room(admitted ? 2 * demand : 2 * demand - 1);
+    CHECK(latch.activated() == admitted);
+  }
+
+  SECTION("an output that could not be deposited is never taken for an empty build")
+  {
+    auto const input = wired.claim_build_input(batch);
+    CHECK_THROWS_AS(wired.deposit_build_output(nullptr), std::invalid_argument);
+    wired.complete_build_layout();
+
+    // Room for the whole GPU.
+    op::wire_early_probe_activation(
+      graph.all_pipelines(), gpu.spaces(gpu_fixture::capacity), &gpu.stats);
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(latch.last_verdict() == activation_verdict::build_layout_pending);
+    CHECK_FALSE(latch.activated());
+  }
+
+  SECTION("a finished pipeline with a claimed input that was never routed is not a complete layout")
+  {
+    // What a failed query leaves behind: its task counts as completed without having deposited.
+    wired.route_build_batch(batch);
+    auto const abandoned = wired.claim_build_input(new_batch());
+    wired.complete_build_layout();
+
+    op::wire_early_probe_activation(
+      graph.all_pipelines(), gpu.spaces(gpu_fixture::capacity), &gpu.stats);
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(latch.last_verdict() == activation_verdict::build_layout_pending);
+    CHECK(latch.armed());
+    CHECK(gpu.stats.early_probe_activations.load() == 0);
+
+    wired.join().finalize_operator();
+    CHECK_FALSE(latch.armed());
+    CHECK_FALSE(latch.activated());
+    CHECK(latch.last_verdict() == activation_verdict::build_layout_pending);
+  }
+
+  SECTION("a build that claimed and routed nothing has no demand")
+  {
+    wired.complete_build_layout();
+    CHECK(asked_with_room(0) == wired.probe_concat);
+    CHECK(latch.activated());
+  }
+
+  SECTION("a refusal is final: memory freed later does not activate the join early")
+  {
+    wired.route_build_batch(batch);
+    wired.complete_build_layout();
+    CHECK(asked_with_room(demand - 1) == wired.build_concat);
+    REQUIRE(latch.last_verdict() == activation_verdict::memory_refused);
+
+    // Asked afresh with this much room, the join would be admitted.
+    gpu.move_to_host(*batch);
+    REQUIRE(gpu.used() + demand <= gpu_fixture::capacity);
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK_FALSE(latch.activated());
+
+    // Ordinary Probe Activation follows at the deposit.
+    wired.deposited_build->add_data_batch(batch, 0);
+    CHECK(wired.asked_producer() == wired.probe_concat);
+    CHECK_FALSE(latch.activated());
+    CHECK(gpu.stats.early_probe_activations.load() == 0);
+    CHECK(gpu.stats.early_probe_activations_closed.load() == 1);
+  }
+
+  SECTION("without a GPU to measure, Memory Admission cannot be shown")
+  {
+    wired.complete_build_layout();
+    op::wire_early_probe_activation(graph.all_pipelines(), {}, &gpu.stats);
+    CHECK(wired.asked_producer() == wired.build_concat);
+    CHECK(latch.last_verdict() == activation_verdict::memory_refused);
+  }
+}
+
+TEST_CASE("the [early_probe] line reports the Memory Admission reading of the deciding GPU",
+          "[early_probe]")
+{
+  gpu_fixture gpu;
+  plan graph;
+  auto wired       = wire_join(graph, graph.scan(), graph.scan());
+  auto const batch = gpu.batch(1 << 24);  // 128 MiB resident on the GPU
+  auto const bytes = batch->to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+  // Rows of 8 bytes: the hash table is twice the build.
+  auto const demand =
+    bytes + (std::size_t{1} << 24) * sirius::config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW;
+  wired.enter_build_probe();
+  wired.route_build_through_partition();
+  constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+
+  /// The one `[early_probe]` line logged while `act` runs.
+  auto const line_of = [](auto&& act) {
+    sirius::test::scoped_recording_log_sink log{"info"};
+    act();
+    std::vector<std::string> lines;
+    for (auto const& record : log.records()) {
+      if (record.message.starts_with("[early_probe] join ")) { lines.push_back(record.message); }
+    }
+    REQUIRE(lines.size() == 1);
+    return lines.front();
+  };
+  auto const reading = [](int gpu_id, double demand_gib, double headroom_gib) {
+    return std::format(
+      " gpu={} demand_gib={:.3f} headroom_gib={:.3f}", gpu_id, demand_gib, headroom_gib);
+  };
+
+  SECTION("a refusal shows a demand above the room left on that GPU")
+  {
+    wired.route_build_batch(batch);
+    wired.complete_build_layout();
+    auto const line = line_of([&] {
+      op::wire_early_probe_activation(
+        graph.all_pipelines(), gpu.spaces(gpu.used() + 2 * bytes), &gpu.stats);
+      CHECK(wired.asked_producer() == wired.build_concat);
+    });
+    CHECK_THAT(line, Catch::Matchers::ContainsSubstring("closed verdict=memory_refused"));
+    CHECK_THAT(line, Catch::Matchers::EndsWith(reading(0, demand / gib, 2 * bytes / gib)));
+  }
+
+  SECTION("an activation shows a demand within that room")
+  {
+    wired.route_build_batch(batch);
+    wired.complete_build_layout();
+    auto const line = line_of([&] {
+      op::wire_early_probe_activation(
+        graph.all_pipelines(), gpu.spaces(gpu.used() + demand), &gpu.stats);
+      CHECK(wired.asked_producer() == wired.probe_concat);
+    });
+    CHECK_THAT(line, Catch::Matchers::ContainsSubstring("activated verdict=open"));
+    CHECK_THAT(line, Catch::Matchers::EndsWith(reading(0, demand / gib, demand / gib)));
+  }
+
+  SECTION("a GPU above its spill-stop threshold shows negative room")
+  {
+    wired.complete_build_layout();
+    auto const line = line_of([&] {
+      op::wire_early_probe_activation(
+        graph.all_pipelines(), gpu.spaces(gpu.used() - bytes), &gpu.stats);
+      CHECK(wired.asked_producer() == wired.build_concat);
+    });
+    CHECK_THAT(line, Catch::Matchers::ContainsSubstring("closed verdict=memory_refused"));
+    CHECK_THAT(line, Catch::Matchers::EndsWith(reading(0, 0.0, -(bytes / gib))));
+  }
+
+  SECTION("a join closed before Memory Admission was read names no GPU")
+  {
+    auto const line = line_of([&] {
+      op::wire_early_probe_activation(graph.all_pipelines(), gpu.spaces(), &gpu.stats);
+      CHECK(wired.asked_producer() == wired.build_concat);
+      wired.join().finalize_operator();
+    });
+    CHECK_THAT(line, Catch::Matchers::ContainsSubstring("closed verdict=build_layout_pending"));
+    CHECK_THAT(line, Catch::Matchers::EndsWith(reading(-1, 0.0, 0.0)));
+  }
+}
+
+TEST_CASE("memory_admission_spaces lists every GPU of the query or none", "[early_probe]")
+{
+  gpu_fixture gpu;
+  auto const device = gpu.space->get_device_id();
+  std::array<cucascade::memory::memory_space const*, 1> const gpu_spaces{gpu.space};
+  cucascade::memory::gpu_memory_space_config configured;
+  configured.device_id               = device;
+  configured.memory_capacity         = gpu_fixture::capacity;
+  configured.downgrade_stop_fraction = 0.5;
+  std::vector<cucascade::memory::memory_space_config> const configs{
+    cucascade::memory::host_memory_space_config{}, configured};
+
+  SECTION("a GPU takes its capacity and spill-stop usage from its configuration")
+  {
+    auto const spaces = op::memory_admission_spaces(gpu_spaces, configs, std::array{device});
+    REQUIRE(spaces.size() == 1);
+    CHECK(spaces[0].space == gpu.space);
+    CHECK(spaces[0].capacity_bytes == gpu_fixture::capacity);
+    CHECK(spaces[0].stop_threshold_bytes == gpu_fixture::capacity / 2);
+  }
+  SECTION("a query on no GPU has none")
+  {
+    CHECK(op::memory_admission_spaces(gpu_spaces, configs, std::span<int const>{}).empty());
+  }
+  SECTION("one GPU without a memory space leaves no GPU, not the others")
+  {
+    CHECK(op::memory_admission_spaces(gpu_spaces, configs, std::array{device, device + 1}).empty());
+  }
+  SECTION("one GPU without a configuration leaves no GPU")
+  {
+    std::vector<cucascade::memory::memory_space_config> const host_only{
+      cucascade::memory::host_memory_space_config{}};
+    CHECK(op::memory_admission_spaces(gpu_spaces, host_only, std::array{device}).empty());
   }
 }

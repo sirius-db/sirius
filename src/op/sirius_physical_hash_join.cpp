@@ -45,6 +45,7 @@
 #include "op/join/kept_build_marks.hpp"
 #include "op/key_preparation.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
+#include "op/sirius_physical_partition.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
@@ -1018,6 +1019,57 @@ bool sirius_physical_hash_join::publishes_dynamic_filters() const
   return _dynamic_filter_session.plan().enabled();
 }
 
+bool sirius_physical_hash_join::bind_early_probe(
+  std::span<early_probe_activation::memory_admission_space const> spaces,
+  dynamic_filter_stats* stats)
+{
+  auto const has_filter_plan = _dynamic_filter_session.plan().enabled();
+  auto const* build_port     = try_get_port("build");
+  auto const* probe_port     = try_get_port("default");
+  auto build_layout = _build_partition != nullptr ? _build_partition->get_pipeline() : nullptr;
+  auto const wired  = build_port != nullptr && build_port->repo != nullptr &&
+                     probe_port != nullptr && probe_port->src_pipeline && build_layout;
+
+  // The first reason that applies, or null when the join is eligible.
+  char const* reason = nullptr;
+  if (early_probe == early_probe_mode::off) {
+    reason = "mode off";
+  } else if (early_probe == early_probe_mode::filter_joins && !has_filter_plan) {
+    reason = "no Publication Plan";
+  } else if (join_type == duckdb::JoinType::MARK || is_right_family()) {
+    reason = "join type";
+  } else if (!build_first() || _build_concat == nullptr) {
+    reason = "not build-first";
+  } else if (!wired) {
+    reason = "inputs not wired";
+  }
+  // A plan too deep to walk keeps Ordinary Probe Activation.
+  std::optional<std::vector<started_consumer>> started;
+  if (reason == nullptr) {
+    auto const probe_producers = std::as_const(*probe_port->src_pipeline).get_operators();
+    if (!probe_producers.empty()) { started = started_consumers(probe_producers.front().get()); }
+    if (!started) { reason = "probe side not walkable"; }
+  }
+  auto const join_id = has_operator_id() ? get_operator_id() : invalid_operator_id;
+  if (reason != nullptr) {
+    SIRIUS_LOG_DEBUG("[early_probe] join {} not armed: {}", join_id, reason);
+    return false;
+  }
+  SIRIUS_LOG_DEBUG("[early_probe] join {} armed: filter_plan={} started_consumers={}",
+                   join_id,
+                   has_filter_plan,
+                   started->size());
+  _early_probe_activation.bind({.join_id         = join_id,
+                                .has_filter_plan = has_filter_plan,
+                                .build_layout    = std::move(build_layout),
+                                .build_partition = _build_partition,
+                                .session         = &_dynamic_filter_session,
+                                .started         = std::move(*started),
+                                .spaces          = {spaces.begin(), spaces.end()},
+                                .stats           = stats});
+  return true;
+}
+
 std::vector<build_probe_slot_view> sirius_physical_hash_join::snapshot_build_probe_slots()
 {
   auto* build_port = get_port("build");
@@ -1138,6 +1190,7 @@ std::optional<task_creation_hint> sirius_physical_hash_join::get_next_task_hint(
         : select_build_probe_action(snapshot_build_probe_slots(), probe_finished);
     switch (decision.action) {
       case build_probe_action::schedule_build:
+        _early_probe_activation.close();
         // Claim this partition's slot so exactly one build task is issued for it. The paired
         // get_next_task_input_data_for_build_probe scans for the SCHEDULING slot and advances it.
         _partition_build_states[decision.partition.value()].build_state.store(
@@ -1145,12 +1198,21 @@ std::optional<task_creation_hint> sirius_physical_hash_join::get_next_task_hint(
         return task_creation_hint{TaskCreationHint::READY, this};
       case build_probe_action::schedule_probe:
       case build_probe_action::schedule_emit:
+        _early_probe_activation.close();
         return task_creation_hint{TaskCreationHint::READY, this};
       case build_probe_action::wait_for_build: {
+        // Early Probe Activation: name the probe producer once, before any build is deposited.
+        // The build producer needs no request from here then: its pipeline's closure already
+        // requested the build CONCAT, which creates all its tasks from that one request.
+        if (!probe_finished && _early_probe_activation.claim(placement().get())) {
+          auto* producer = &probe_port->src_pipeline->get_operators()[0].get();
+          return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA, producer};
+        }
         auto* producer = &build_port->src_pipeline->get_operators()[0].get();
         return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA, producer};
       }
       case build_probe_action::wait_for_probe: {
+        _early_probe_activation.close();
         auto* producer = &probe_port->src_pipeline->get_operators()[0].get();
         return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA, producer};
       }
@@ -2780,6 +2842,7 @@ void sirius_physical_hash_join::on_finalize_operator()
 {
   _dynamic_filter_session.finalize_input();
   std::scoped_lock lg(op_state_mutex);
+  _early_probe_activation.close();
 
   if (_join_mode == HASH_JOIN_MODE::BUILD_PROBE) {
     // Each partition's hash table lives on the GPU its placement names. Free every slot on the
