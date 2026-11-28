@@ -23,12 +23,15 @@
 #include <duckdb/common/arrow/arrow.hpp>
 #include <paimon/fs/file_system_factory.h>
 #include <paimon/memory/memory_pool.h>
+#include <paimon/read_context.h>
 #include <paimon/scan_context.h>
 #include <paimon/table/source/data_split.h>
 #include <paimon/table/source/plan.h>
+#include <paimon/table/source/table_read.h>
 #include <paimon/table/source/table_scan.h>
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -144,6 +147,14 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
   {
   }
 
+  std::function<paimon::Status(std::string const&)> before_open;
+  std::function<void()> on_destroy;
+
+  ~counted_parquet_filesystem() override
+  {
+    if (on_destroy) on_destroy();
+  }
+
   std::pair<size_t, size_t> live_and_peak() const
   {
     std::lock_guard lock(_counts->mutex);
@@ -152,12 +163,21 @@ class counted_parquet_filesystem final : public paimon::FileSystem {
 
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(std::string const& path) const override
   {
+    if (before_open) {
+      auto status = before_open(path);
+      if (!status.ok()) return status;
+    }
     return track(path, _upstream->Open(path));
   }
   paimon::Result<std::unique_ptr<paimon::InputStream>> Open(
     paimon::FileStatus const& status) const override
   {
-    return track(status.GetPath(), _upstream->Open(status));
+    auto path = status.GetPath();
+    if (before_open) {
+      auto failure = before_open(path);
+      if (!failure.ok()) return failure;
+    }
+    return track(path, _upstream->Open(status));
   }
   paimon::Result<std::unique_ptr<paimon::OutputStream>> Create(std::string const& path,
                                                                bool overwrite) const override
@@ -262,7 +282,7 @@ TEST_CASE("Paimon cursor reads retained snapshot from real append files",
       REQUIRE(plan.value()->Splits().size() == 2);
     }
     auto cursor =
-      sirius::op::scan::open_paimon_read(metadata, {0}, pool, owners, 1, {}, filesystem);
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, pool, filesystem}, 1, {});
     REQUIRE(cursor);
     std::vector<int64_t> actual;
     size_t batches = 0;
@@ -319,7 +339,7 @@ TEST_CASE("Paimon native cursor prepares one file at a time within a packed spli
   REQUIRE(files[0].file_path != files[1].file_path);
 
   auto cursor =
-    sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}, filesystem);
+    sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, filesystem}, 1, {});
   REQUIRE(cursor);
   std::vector<int64_t> actual;
   size_t first_batch_live = 0;
@@ -346,44 +366,66 @@ TEST_CASE("Paimon native binding preserves empty and refuses inconsistent select
   SECTION("empty binding never plans latest")
   {
     metadata.snapshot_id.reset();
-    REQUIRE_FALSE(sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}));
+    REQUIRE_FALSE(
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}));
   }
   SECTION("missing retained snapshot is an error")
   {
     metadata.snapshot_id = 9999;
-    REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}));
+    REQUIRE_THROWS(
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}));
   }
   SECTION("conflicting branch selector")
   {
     metadata.options["branch"] = "other";
     REQUIRE_THROWS_AS(
-      sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}),
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}),
       std::invalid_argument);
   }
   SECTION("conflicting numeric selector")
   {
     metadata.options["scan.snapshot-id"] = "2";
     REQUIRE_THROWS_AS(
-      sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}),
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}),
       std::invalid_argument);
+  }
+  SECTION("context snapshot overrides a schema default without changing the binding")
+  {
+    auto const options = metadata.schema_json.find("\"options\"");
+    REQUIRE(options != std::string::npos);
+    auto const object = metadata.schema_json.find('{', options);
+    REQUIRE(object != std::string::npos);
+    metadata.schema_json.insert(object + 1, "\"scan.snapshot-id\":\"2\",");
+    metadata.options["scan.snapshot-id"] = "1";
+    auto cursor =
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {});
+    REQUIRE(cursor);
+    std::vector<int64_t> actual;
+    while (cursor->consume({}, 1, [&](ArrowSchema const& schema, ArrowArray const& array) {
+      append_ids(schema, array, actual);
+    })) {}
+    std::sort(actual.begin(), actual.end());
+    REQUIRE(actual == std::vector<int64_t>{1, 1, 2});
   }
   SECTION("non-numeric selector cannot override retained binding")
   {
     metadata.options["scan.timestamp-millis"] = "1";
     REQUIRE_THROWS_AS(
-      sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}),
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}),
       std::invalid_argument);
   }
   SECTION("empty binding still validates projection")
   {
     metadata.snapshot_id.reset();
-    REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {99}, owners->pool, owners, 1, {}));
+    REQUIRE_THROWS(
+      sirius::op::scan::open_paimon_read(metadata, {99}, {owners, owners->pool, {}}, 1, {}));
   }
   SECTION("empty binding still validates schema")
   {
     metadata.snapshot_id.reset();
     metadata.schema_json = "{}";
-    REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {}));
+    REQUIRE_THROWS(
+      sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}));
   }
   SECTION("stop precedes native initialization")
   {
@@ -392,8 +434,7 @@ TEST_CASE("Paimon native binding preserves empty and refuses inconsistent select
     REQUIRE_THROWS_AS(sirius::op::scan::open_paimon_read(
                         metadata,
                         {0},
-                        owners->pool,
-                        owners,
+                        {owners, owners->pool, {}},
                         1,
                         sirius::scan_manager::preparation_stop_token(source.get_token())),
                       std::system_error);
@@ -407,11 +448,12 @@ TEST_CASE("Paimon native planning allocation refusal cannot become EOF",
   auto owners   = std::make_shared<native_fixture>();
   auto metadata = fixture_metadata();
   auto pool     = std::make_shared<fault_pool>(true);
-  REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {0}, pool, owners, 1, {}));
+  REQUIRE_THROWS(sirius::op::scan::open_paimon_read(metadata, {0}, {owners, pool, {}}, 1, {}));
   REQUIRE(pool->attempts > 0);
   REQUIRE(pool->CurrentUsage() == 0);
   // The failed attempt must not poison a subsequent healthy reader.
-  auto cursor = sirius::op::scan::open_paimon_read(metadata, {0}, owners->pool, owners, 1, {});
+  auto cursor =
+    sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {});
   REQUIRE(cursor);
   REQUIRE(cursor->consume({}, 1, [](ArrowSchema const&, ArrowArray const&) {}));
   cursor->close();
@@ -425,7 +467,7 @@ TEST_CASE("Paimon native read allocation refusal is terminal and drains",
   auto owners   = std::make_shared<native_fixture>();
   auto metadata = fixture_metadata();
   auto pool     = std::make_shared<fault_pool>(false);
-  auto cursor   = sirius::op::scan::open_paimon_read(metadata, {0}, pool, owners, 1, {});
+  auto cursor   = sirius::op::scan::open_paimon_read(metadata, {0}, {owners, pool, {}}, 1, {});
   REQUIRE(cursor);
   pool->reject = true;
   REQUIRE_THROWS(cursor->consume({}, 1, [](ArrowSchema const&, ArrowArray const&) {}));
@@ -436,4 +478,164 @@ TEST_CASE("Paimon native read allocation refusal is terminal and drains",
   cursor->close();
   cursor.reset();
   REQUIRE(pool->CurrentUsage() == 0);
+}
+
+TEST_CASE("Paimon native rejects unsupported selectors before filesystem I/O",
+          "[paimon_cursor][paimon_native][paimon_maintainer_review]")
+{
+  using sirius::op::scan::open_paimon_read;
+  auto owners     = std::make_shared<native_fixture>();
+  auto metadata   = fixture_metadata();
+  auto filesystem = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(filesystem.ok());
+  auto counted   = std::make_shared<counted_parquet_filesystem>(std::move(filesystem).value());
+  unsigned opens = 0;
+  counted->before_open = [&](auto const&) {
+    ++opens;
+    return paimon::Status::OK();
+  };
+  auto set_schema_options = [&](std::string const& options) {
+    auto const position = metadata.schema_json.find("\"options\"");
+    REQUIRE(position != std::string::npos);
+    auto const object = metadata.schema_json.find('{', position);
+    REQUIRE(object != std::string::npos);
+    metadata.schema_json.insert(object + 1, options + ",");
+  };
+  SECTION("runtime internal option") { metadata.options["__paimon.internal.read-optimized"] = "1"; }
+  SECTION("schema internal option")
+  {
+    set_schema_options("\"__paimon.internal.read-optimized\":\"true\"");
+  }
+  SECTION("schema snapshot contradicts the binding")
+  {
+    set_schema_options("\"scan.snapshot-id\":\"2\"");
+  }
+  SECTION("system table alias") { metadata.path += "$ro"; }
+  CHECK_THROWS_AS(open_paimon_read(metadata, {0}, {owners, owners->pool, counted}, 1, {}),
+                  std::invalid_argument);
+  CHECK(opens == 0);
+  CHECK(owners->pool->CurrentUsage() == 0);
+}
+
+TEST_CASE("Stock Paimon can omit live lower-level rows from the same PK snapshot",
+          "[paimon_cursor][paimon_native][paimon_sdk_oracle]")
+{
+  using sirius::op::scan::paimon_batch_cursor;
+  auto owners   = std::make_shared<native_fixture>();
+  auto metadata = fixture_metadata();
+  metadata.path.replace(
+    metadata.path.find_last_of('/') + 1, std::string::npos, "pk_filter_history");
+  metadata.snapshot_id = 2;
+  std::ifstream file(metadata.path + "/schema/schema-0");
+  REQUIRE(file.good());
+  std::ostringstream schema;
+  schema << file.rdbuf();
+  metadata.schema_json = schema.str();
+  bool const optimized = GENERATE(false, true);
+  auto scan_context =
+    paimon::ScanContextBuilder(metadata.path)
+      .SetTableSchema(metadata.schema_json)
+      .SetOptions({{"scan.mode", "from-snapshot-full"},
+                   {"scan.snapshot-id", "2"},
+                   {"num-levels", "3"},
+                   {"__paimon.internal.read-optimized", optimized ? "true" : "false"}})
+      .WithMemoryPool(owners->pool)
+      .Finish();
+  REQUIRE(scan_context.ok());
+  auto scan = paimon::TableScan::Create(std::move(scan_context).value());
+  REQUIRE(scan.ok());
+  auto plan = scan.value()->CreatePlan();
+  REQUIRE(plan.ok());
+  REQUIRE(plan.value()->SnapshotId() == 2);
+  std::vector<int64_t> rows;
+  if (!plan.value()->Splits().empty()) {
+    auto read_context = paimon::ReadContextBuilder(metadata.path)
+                          .SetTableSchema(metadata.schema_json)
+                          .SetReadFieldIds({0})
+                          .WithMemoryPool(owners->pool)
+                          .Finish();
+    REQUIRE(read_context.ok());
+    auto table_read = paimon::TableRead::Create(std::move(read_context).value());
+    REQUIRE(table_read.ok());
+    auto reader = table_read.value()->CreateReader(plan.value()->Splits());
+    REQUIRE(reader.ok());
+    paimon_batch_cursor cursor(std::move(reader).value(), owners);
+    while (cursor.consume(
+      {}, 10, [&](auto const& schema, auto const& array) { append_ids(schema, array, rows); })) {}
+  }
+  REQUIRE(rows == (optimized ? std::vector<int64_t>{} : std::vector<int64_t>{201}));
+}
+
+TEST_CASE("Paimon native refuses PK tables before filesystem I/O",
+          "[paimon_cursor][paimon_native][paimon_maintainer_review]")
+{
+  auto owners   = std::make_shared<native_fixture>();
+  auto metadata = fixture_metadata();
+  metadata.path.replace(
+    metadata.path.find_last_of('/') + 1, std::string::npos, "pk_filter_history");
+  metadata.snapshot_id = 2;
+  std::ifstream file(metadata.path + "/schema/schema-0");
+  REQUIRE(file.good());
+  std::ostringstream schema;
+  schema << file.rdbuf();
+  metadata.schema_json = schema.str();
+  auto fs              = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(fs.ok());
+  auto counted         = std::make_shared<counted_parquet_filesystem>(std::move(fs).value());
+  unsigned opens       = 0;
+  counted->before_open = [&](auto const&) {
+    ++opens;
+    return paimon::Status::OK();
+  };
+  CHECK_THROWS_AS(
+    sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, counted}, 1, {}),
+    std::invalid_argument);
+  CHECK(opens == 0);
+}
+
+TEST_CASE("Paimon native retires the supplied filesystem before its last module owner",
+          "[paimon_cursor][paimon_native][paimon_maintainer_review]")
+{
+  using sirius::op::scan::open_paimon_read;
+  auto fixture    = std::make_shared<native_fixture>();
+  auto metadata   = fixture_metadata();
+  auto const exit = GENERATE(0, 1, 2, 3);
+  std::stop_source stop;
+  if (exit == 0) metadata.snapshot_id.reset();
+  if (exit == 2) stop.request_stop();
+  auto result = paimon::FileSystemFactory::Get("local", metadata.path, {});
+  REQUIRE(result.ok());
+  auto filesystem = std::make_shared<counted_parquet_filesystem>(std::move(result).value());
+  std::array<int, 2> retirement{};
+  size_t events = 0;
+  auto modules  = std::shared_ptr<void>(nullptr, [&](void*) { retirement.at(events++) = 2; });
+  // Alias a non-null pointer, with the same sole ownership/deleter.
+  modules                = std::shared_ptr<void>(std::move(modules), &retirement);
+  auto weak              = std::weak_ptr<void>(modules);
+  filesystem->on_destroy = [&] { retirement.at(events++) = weak.expired() ? -1 : 1; };
+  if (exit == 1)
+    filesystem->before_open = [](auto const&) { return paimon::Status::IOError("open witness"); };
+  auto open = [&] {
+    return open_paimon_read(metadata,
+                            {0},
+                            {std::move(modules), fixture->pool, std::move(filesystem)},
+                            1,
+                            sirius::scan_manager::preparation_stop_token(stop.get_token()));
+  };
+  if (exit == 0) {
+    REQUIRE_FALSE(open());
+  } else if (exit == 1) {
+    REQUIRE_THROWS_WITH(open(), Catch::Matchers::ContainsSubstring("open witness"));
+  } else if (exit == 2) {
+    REQUIRE_THROWS_AS(open(), std::system_error);
+  } else {
+    auto cursor = open();
+    REQUIRE(cursor);
+    CHECK(events == 0);
+    cursor.reset();
+  }
+  CHECK(events == 2);
+  CHECK(retirement == std::array<int, 2>{1, 2});
+  CHECK(weak.expired());
+  CHECK(fixture->pool->CurrentUsage() == 0);
 }

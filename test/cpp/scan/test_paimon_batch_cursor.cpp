@@ -17,6 +17,7 @@
 #include "catch.hpp"
 #include "op/scan/paimon/paimon_batch_cursor.hpp"
 #include "scan_manager/preparation_ledger.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <duckdb/common/arrow/arrow.hpp>
 #include <paimon/reader/batch_reader.h>
@@ -164,9 +165,11 @@ TEST_CASE("Paimon cursor preserves SDK resource and cancellation status", "[paim
       CHECK(code != paimon::StatusCode::Cancelled);
       CHECK(failure.bound_exceeded == (code == paimon::StatusCode::CapacityError));
       CHECK(std::string_view(failure.what()).find("selected status") != std::string_view::npos);
-    } catch (std::system_error const& failure) {
+    } catch (sirius::transparent::classified_execution_error const& failure) {
       CHECK(code == paimon::StatusCode::Cancelled);
-      CHECK(failure.code() == std::errc::operation_canceled);
+      CHECK(failure.cause == sirius::transparent::late_failure_cause::other);
+      CHECK(failure.reason == "paimon_sdk_cancelled");
+      CHECK(std::string_view(failure.what()).find("selected status") != std::string_view::npos);
     }
   }
   CHECK(state->reads == 1);

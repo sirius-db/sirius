@@ -17,6 +17,7 @@
 #include "op/scan/paimon/paimon_batch_cursor.hpp"
 
 #include "scan_manager/preparation_ledger.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <duckdb/common/arrow/arrow.hpp>
 #include <paimon/reader/batch_reader.h>
@@ -48,7 +49,8 @@ void detail::throw_paimon_status(paimon::Status const& status)
   if (status.IsCapacityError() || status.IsOutOfMemory())
     throw scan_manager::preparation_resource_error(status.ToString(), status.IsCapacityError());
   if (status.IsCancelled())
-    throw std::system_error(std::make_error_code(std::errc::operation_canceled), status.ToString());
+    throw transparent::classified_execution_error(
+      transparent::late_failure_cause::other, status.ToString(), "paimon_sdk_cancelled");
   throw std::runtime_error(status.ToString());
 }
 paimon_batch_cursor::paimon_batch_cursor(std::unique_ptr<paimon::BatchReader> reader,

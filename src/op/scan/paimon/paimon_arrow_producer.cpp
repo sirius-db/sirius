@@ -97,8 +97,12 @@ struct paimon_arrow_producer::impl {
   bool opened = false, eof = false, closed = false;
   void check_stop(sm::preparation_stop_token stop) const
   {
-    if (cancelled || stop.stop_requested())
+    if (stop.stop_requested())
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    if (cancelled)
+      throw transparent::classified_execution_error(transparent::late_failure_cause::other,
+                                                    "Paimon producer was cancelled",
+                                                    "paimon_producer_cancelled");
   }
 };
 paimon_arrow_producer::paimon_arrow_producer(materialization_program program,

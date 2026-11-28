@@ -21,6 +21,7 @@
 #include "scan/paimon_native_test_fixture.hpp"
 
 #include <paimon/reader/batch_reader.h>
+#include <paimon/status.h>
 #endif
 #include "data/data_batch_utils.hpp"
 #include "expression/ast/node.hpp"
@@ -2887,6 +2888,7 @@ struct native_kind_tree {
 struct native_read_script {
   std::vector<std::shared_ptr<native_kind_tree>> batches;
   std::function<void()> before_next;
+  std::optional<::paimon::Status> read_failure;
   sm::preparation_stop_token stop;
   std::thread::id owner, close_owner;
   std::atomic<unsigned> reads{0}, closes{0};
@@ -2905,6 +2907,7 @@ class native_kind_reader final : public ::paimon::BatchReader {
     script_->reads_on_owner &= script_->owner == std::this_thread::get_id();
     auto index = script_->reads++;
     if (script_->before_next) script_->before_next();
+    if (script_->read_failure) return *script_->read_failure;
     if (index >= script_->batches.size()) return MakeEofBatch();
     auto const& value    = script_->batches[index];
     auto array           = std::make_unique<ArrowArray>(value->values.array);
@@ -3123,6 +3126,85 @@ TEST_CASE("Paimon worker drains a stopped initial native open without reading",
   check_native_ledger(h);
 }
 
+TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
+          "[paimon_maintainer_review][paimon_cancel_origin]")
+{
+  auto const scenario = GENERATE(0, 1, 2, 3);
+  CAPTURE(scenario);
+  // SDK failure while token live, SDK failure while an in-flight read is stopped,
+  // direct producer cancel with live token, and a genuine token stop.
+  bool const independent = scenario != 3;
+  auto script            = std::make_shared<native_read_script>();
+  sirius::test::preparation::hold in_read, escaped;
+  script->before_next = [&] { in_read.wait(); };
+  if (scenario < 2) script->read_failure = ::paimon::Status::Cancelled("SDK cancel witness");
+  auto producer = scripted_paimon(script);
+  harness h(producer, integer_program(), false);
+  native_worker_run run;
+  struct unblock {
+    sirius::test::preparation::hold& reading;
+    sirius::test::preparation::hold& error;
+    ~unblock()
+    {
+      reading.release();
+      error.release();
+    }
+  } unblocker{in_read, escaped};
+  unsigned publications = 0;
+  std::exception_ptr worker_error;
+  bool live_when_escaped = false;
+  auto source            = run.source(*h.driver);
+  source.try_claim       = [&, claim = std::move(source.try_claim)]() mutable {
+    auto result = claim();
+    if (auto* work = std::get_if<sm::preparation_job>(&result)) {
+      *work = sm::preparation_job{[&, work = std::move(*work)](auto stop) mutable {
+        try {
+          return work.run(stop);
+        } catch (...) {
+          worker_error      = std::current_exception();
+          live_when_escaped = !stop.stop_requested();
+          escaped.wait();
+          throw;
+        }
+      }};
+    }
+    return result;
+  };
+  run.coordinator.add_source(std::move(source));
+  run.coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
+  run.start();
+  REQUIRE(run.until([&] {
+    std::lock_guard lock(in_read.mutex);
+    return in_read.entered;
+  }));
+  if (scenario == 2) producer->cancel();
+  if (scenario == 1 || scenario == 3) run.coordinator.request_stop(sm::stop_reason::normal_eos);
+  in_read.release();
+  REQUIRE(escaped.await());
+  REQUIRE(worker_error);
+  CHECK(live_when_escaped == (scenario == 0 || scenario == 2));
+  CHECK_FALSE(run.completion.has_error());
+  if (live_when_escaped) run.coordinator.request_stop(sm::stop_reason::normal_eos);
+  escaped.release();
+  run.coordinator.drain();
+  if (independent) {
+    CHECK(run.completion.terminal_error() == worker_error);
+    CHECK(run.completion.has_error());
+    try {
+      std::rethrow_exception(worker_error);
+    } catch (sirius::transparent::classified_execution_error const& error) {
+      CHECK(error.cause == sirius::transparent::late_failure_cause::other);
+      CHECK(error.reason == (scenario < 2 ? "paimon_sdk_cancelled" : "paimon_producer_cancelled"));
+      if (scenario < 2)
+        CHECK(std::string_view(error.what()).find("SDK cancel witness") != std::string_view::npos);
+    }
+  } else {
+    CHECK_FALSE(run.completion.has_error());
+  }
+  CHECK(publications == 0);
+  check_native_retirement(*script, 1, 0);
+  check_native_ledger(h);
+}
 TEST_CASE("Paimon producer checks its row budget before inspecting row kinds",
           "[paimon_kind_profile]")
 {
@@ -3402,7 +3484,7 @@ TEST_CASE("Paimon native lane detaches roots before GPU import and cancellation 
   materialization_program program{701, 4, {cudf::data_type{cudf::type_id::INT64}}, 0, false};
   program.input_types = program.output_types;
   auto open           = [metadata, owners](int64_t max_rows, sm::preparation_stop_token stop) {
-    return open_paimon_read(metadata, {0}, owners->pool, owners, max_rows, stop);
+    return open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, max_rows, stop);
   };
   auto producer = std::make_shared<paimon_arrow_producer>(
     program, arrow_copy_limits{1, 8192, 8192}, std::move(open));

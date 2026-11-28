@@ -1036,6 +1036,12 @@ contain `arrow/c/abi.h` and can point to the matching Arrow install used to buil
 Paimon. Tests load LocalFS, Avro and Parquet shared modules from the same Paimon
 installation. The runtime loader must resolve the matching core and C++ runtimes.
 
+The component accepts ordinary managed append-only tables on the main branch.
+It rejects primary-key schemas and SDK system-table aliases before planning.
+It validates table-level and caller options together, with caller options taking
+precedence. SDK-internal options and alternate scan selectors are rejected.
+The native reader fixes the scan mode and snapshot ID to the bound full snapshot.
+
 The first job on the native worker plans the retained snapshot and opens one
 cursor. It can also read its first batch. Each later job reads at most one batch
 from that cursor, including when moving across splits. The native path forces
