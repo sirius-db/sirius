@@ -38,6 +38,8 @@ Each tier has configurable thresholds:
 - Bridges Sirius' task execution with cuCascade's tiered memory management
 - On destruction, restores previous cuDF resources to avoid crashes during cleanup
 
+`sirius_memory_reservation_manager` also owns the `host-or` helper threads (`host_or_workers`, `src/memory/host_or.hpp`), which share a bitwise OR over pinned host memory with the thread that submits it; accumulated dynamic-filter publication is their user. The constructor starts them only when its GPU spaces form two or more [islands](../glossary.md#i) (`sirius::memory::peer_islands`) and the thread budget is above 1. The budget, `host_or_workers::thread_budget`, is a quarter of the CPUs the constructing thread may run on, at least 1 and at most 8; it counts the submitting thread, so the manager starts one helper fewer than the budget. The helpers inherit the constructing thread's CPUs: `SiriusContext::initialize` constructs the manager while it holds its startup affinity, so in the engine they run on the worker startup CPUs. They are stopped and joined when the manager is destroyed. `sirius_memory_reservation_manager::host_or_workers_of(space)` returns the workers of the manager that owns a GPU space, or null when that manager created none.
+
 ### Memory Space Configuration
 
 From `sirius_config`:
