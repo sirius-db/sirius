@@ -21,7 +21,8 @@
 //   sirius_unittest "[expr_bench]"
 //
 // Case groups (the prefix of a case name):
-//   P, F, B, S   single projections, filters, Materialization Boundaries, string constants
+//   P, F, B, S   single projections, filters, Materialization Boundaries and Nested Kernels,
+//                string constants
 //   L            complexity ladders: one expression shape at increasing size
 //                (LA/LN/LD/LF chain depth, LW output count, LC/LO conjunct count, LK CASE arms,
 //                LX filter selectivity, LG operand cost behind a selective AND operand,
@@ -1357,6 +1358,31 @@ void add_basic_cases(case_list& cases)
   project("B03_boundary_under_varchar_case", [=] {
     std::vector<sirius::ast::case_expr::when_then> whens;
     whens.push_back({cmp(ct::equal, upper_mode(), make_str_const("MAIL")), ref_comment()});
+    return list(
+      std::make_unique<ast_node>(sirius::ast::case_expr{std::move(whens), ref_mode(), t_str}));
+  });
+  // Nested Kernels: an operation that can raise Overflow Poison runs in a kernel of its own, under
+  // a boundary (B04) or under an arm of a CASE the materialize path evaluates (B05, B06), and
+  // reports its poisoned rows instead of raising. B04 and B05 poison no row. In B06 the guard
+  // excludes the rows the product overflows on, somewhat under half of them.
+  auto checked_sum_text = [] {
+    return make_cast(bin(fid::add, ref_int32(), ref_int32(), t_int), t_str, false);
+  };
+  auto int32_below_half = [] { return cmp(ct::lt, ref_int32(), make_int_const(500'000)); };
+  project("B04_boundary_over_checked_add", [=] {
+    return list(fn1(fid::strlen, fn1(fid::upper, checked_sum_text(), t_str), t_big));
+  });
+  project("B05_varchar_case_checked_arm", [=] {
+    std::vector<sirius::ast::case_expr::when_then> whens;
+    whens.push_back({int32_below_half(), checked_sum_text()});
+    return list(
+      std::make_unique<ast_node>(sirius::ast::case_expr{std::move(whens), ref_mode(), t_str}));
+  });
+  project("B06_varchar_case_guarded_overflow", [=] {
+    std::vector<sirius::ast::case_expr::when_then> whens;
+    whens.push_back(
+      {int32_below_half(),
+       make_cast(bin(fid::mul, ref_int32(), make_int_const(4000), t_int), t_str, false)});
     return list(
       std::make_unique<ast_node>(sirius::ast::case_expr{std::move(whens), ref_mode(), t_str}));
   });
