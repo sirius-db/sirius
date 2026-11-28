@@ -39,13 +39,15 @@ sample_all_gather_boundaries::sample_all_gather_boundaries(
   cucascade::memory::memory_space& gpu,
   std::vector<cudf::order> column_order,
   std::vector<cudf::null_order> null_precedence,
-  std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries)
+  std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries,
+  std::chrono::milliseconds timeout)
   : _service(std::move(service)),
     _stream(stream),
     _gpu(&gpu),
     _column_order(std::move(column_order)),
     _null_precedence(std::move(null_precedence)),
-    _set_exchange_boundaries(std::move(set_exchange_boundaries))
+    _set_exchange_boundaries(std::move(set_exchange_boundaries)),
+    _timeout(timeout)
 {
 }
 
@@ -120,8 +122,8 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
   }
   // Not under _mutex: summaries that are already here complete the gather while it is made, and
   // _wake may ask ready(). The caller looks at ready() again once this has returned.
-  auto gather =
-    std::make_unique<exchange::pending_all_gather>(*_service, _stream, std::move(summary), _wake);
+  auto gather = std::make_unique<exchange::pending_all_gather>(
+    *_service, _stream, std::move(summary), _wake, _timeout);
   std::lock_guard lock{_mutex};
   _gather = std::move(gather);
 }

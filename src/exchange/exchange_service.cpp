@@ -22,8 +22,11 @@
 #include <cucascade/data/data_batch.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -102,6 +105,20 @@ exchange_service::exchange_service(fabric& fabric,
                               std::make_exception_ptr(sirius::internal_exception(
                                 "exchange: query {} failed on worker {}: {}", query, from, what)));
                           }};
+  opts.on_tick = [this](std::chrono::steady_clock::time_point now) {
+    std::vector<std::shared_ptr<inbound>> receivers;
+    {
+      std::lock_guard lock{_mutex};
+      receivers.reserve(_receivers.size());
+      for (auto const& [stream, r] : _receivers) {
+        receivers.push_back(r);
+      }
+    }
+    // Outside the lock: a receiver that gives up calls its owner.
+    for (auto const& r : receivers) {
+      r->on_tick(now);
+    }
+  };
   auto started = std::make_unique<transport>(fabric, send, recv, gpu, host, std::move(cb), opts);
   // Under the lock: the engine thread may already be in a callback that reads _transport.
   std::lock_guard lock{_mutex};
