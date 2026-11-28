@@ -3129,17 +3129,23 @@ TEST_CASE("Paimon worker drains a stopped initial native open without reading",
 TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
           "[paimon_maintainer_review][paimon_cancel_origin]")
 {
-  auto const scenario = GENERATE(0, 1, 2, 3);
+  auto const scenario = GENERATE(0, 1, 2, 3, 4, 5);
   CAPTURE(scenario);
   // SDK failure while token live, SDK failure while an in-flight read is stopped,
-  // direct producer cancel with live token, and a genuine token stop.
+  // direct producer cancel with live token, a genuine token stop, and a direct cancel
+  // followed by normal stop before NextBatch returns EOF or two live roots.
   bool const independent = scenario != 3;
+  bool const live_roots  = scenario == 5;
   auto script            = std::make_shared<native_read_script>();
   sirius::test::preparation::hold in_read, escaped;
   script->before_next = [&] { in_read.wait(); };
   if (scenario < 2) script->read_failure = ::paimon::Status::Cancelled("SDK cancel witness");
+  if (live_roots) script->batches.push_back(std::make_shared<native_kind_tree>(-1));
   auto producer = scripted_paimon(script);
   harness h(producer, integer_program(), false);
+  unsigned publications = 0;
+  std::exception_ptr worker_error;
+  bool live_when_escaped = false;
   native_worker_run run;
   struct unblock {
     sirius::test::preparation::hold& reading;
@@ -3150,11 +3156,8 @@ TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
       error.release();
     }
   } unblocker{in_read, escaped};
-  unsigned publications = 0;
-  std::exception_ptr worker_error;
-  bool live_when_escaped = false;
-  auto source            = run.source(*h.driver);
-  source.try_claim       = [&, claim = std::move(source.try_claim)]() mutable {
+  auto source      = run.source(*h.driver);
+  source.try_claim = [&, claim = std::move(source.try_claim)]() mutable {
     auto result = claim();
     if (auto* work = std::get_if<sm::preparation_job>(&result)) {
       *work = sm::preparation_job{[&, work = std::move(*work)](auto stop) mutable {
@@ -3177,8 +3180,8 @@ TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
     std::lock_guard lock(in_read.mutex);
     return in_read.entered;
   }));
-  if (scenario == 2) producer->cancel();
-  if (scenario == 1 || scenario == 3) run.coordinator.request_stop(sm::stop_reason::normal_eos);
+  if (scenario == 2 || scenario >= 4) producer->cancel();
+  if (scenario == 1 || scenario >= 3) run.coordinator.request_stop(sm::stop_reason::normal_eos);
   in_read.release();
   REQUIRE(escaped.await());
   REQUIRE(worker_error);
@@ -3197,12 +3200,14 @@ TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
       CHECK(error.reason == (scenario < 2 ? "paimon_sdk_cancelled" : "paimon_producer_cancelled"));
       if (scenario < 2)
         CHECK(std::string_view(error.what()).find("SDK cancel witness") != std::string_view::npos);
+    } catch (std::exception const& error) {
+      FAIL_CHECK(error.what());
     }
   } else {
     CHECK_FALSE(run.completion.has_error());
   }
   CHECK(publications == 0);
-  check_native_retirement(*script, 1, 0);
+  check_native_retirement(*script, 1, live_roots ? 2 : 0);
   check_native_ledger(h);
 }
 TEST_CASE("Paimon producer checks its row budget before inspecting row kinds",

@@ -20,6 +20,7 @@
 #include "yyjson.hpp"
 
 #include <paimon/catalog/identifier.h>
+#include <paimon/defs.h>
 #include <paimon/executor.h>
 #include <paimon/fs/file_system.h>
 #include <paimon/memory/memory_pool.h>
@@ -58,6 +59,18 @@ class inline_executor final : public paimon::Executor {
   uint32_t GetThreadNum() const override { return 1; }
 };
 
+void check_table_profile_option(std::string const& key, std::string const& value)
+{
+  if (key == paimon::Options::TYPE && !duckdb::StringUtil::CIEquals(value, "table"))
+    throw std::invalid_argument("Paimon native read requires a managed table");
+  if (key == paimon::Options::DATA_EVOLUTION_ENABLED ||
+      key == paimon::Options::DELETION_VECTORS_ENABLED) {
+    auto const setting = duckdb::StringUtil::Lower(value);
+    if (setting != "false" && setting != "f" && setting != "no" && setting != "n" && setting != "0")
+      throw std::invalid_argument("Unsupported Paimon native reader option: " + key);
+  }
+}
+
 std::map<std::string, std::string> append_table_options(paimon_read_metadata const& metadata)
 {
   using namespace duckdb_yyjson;
@@ -94,13 +107,18 @@ std::map<std::string, std::string> append_table_options(paimon_read_metadata con
     if (!yyjson_is_str(value)) throw std::invalid_argument("Invalid Paimon schema option");
     std::string name(yyjson_get_str(key), yyjson_get_len(key));
     std::string setting(yyjson_get_str(value), yyjson_get_len(value));
+    // The SDK dispatches format tables from schema alone. Context options must also
+    // never hide an unsupported layout or deletion policy persisted in that schema.
+    check_table_profile_option(name, setting);
     if (name.find('\0') != name.npos || setting.find('\0') != setting.npos ||
         !options.emplace(std::move(name), std::move(setting)).second)
       throw std::invalid_argument("Invalid or duplicate Paimon schema option");
   }
   // The context options override schema options in the pinned SDK.
-  for (auto const& [key, value] : metadata.options)
+  for (auto const& [key, value] : metadata.options) {
+    check_table_profile_option(key, value);
     options.insert_or_assign(key, value);
+  }
   return options;
 }
 
@@ -148,8 +166,6 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
   for (auto const& [key, value] : append_table_options(metadata)) {
     if (key.starts_with("__paimon.internal."))
       throw std::invalid_argument("Paimon native read forbids internal SDK options");
-    if (key == "type" && !duckdb::StringUtil::CIEquals(value, "table"))
-      throw std::invalid_argument("Paimon native read requires a managed table");
     if (key == "branch" && value != metadata.branch)
       throw std::invalid_argument("Paimon read options disagree with retained branch");
     if (!key.starts_with("scan.")) continue;

@@ -1037,9 +1037,10 @@ Paimon. Tests load LocalFS, Avro and Parquet shared modules from the same Paimon
 installation. The runtime loader must resolve the matching core and C++ runtimes.
 
 The component accepts ordinary managed append-only tables on the main branch.
-It rejects primary-key schemas and SDK system-table aliases before planning.
-It validates table-level and caller options together, with caller options taking
-precedence. SDK-internal options and alternate scan selectors are rejected.
+It rejects primary-key schemas, SDK system-table aliases, data evolution, and
+deletion vectors before planning. It checks the table profile in the schema and
+caller options separately, then follows the SDK's caller precedence for scan
+selectors. SDK-internal options and alternate scan selectors are rejected.
 The native reader fixes the scan mode and snapshot ID to the bound full snapshot.
 
 The first job on the native worker plans the retained snapshot and opens one

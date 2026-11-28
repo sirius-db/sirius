@@ -28,6 +28,13 @@
 namespace sirius::op::scan {
 namespace sm = scan_manager;
 namespace {
+transparent::classified_execution_error producer_cancelled_error()
+{
+  return {transparent::late_failure_cause::other,
+          "Paimon producer was cancelled",
+          "paimon_producer_cancelled"};
+}
+
 uint64_t copy_charge(arrow_copy_limits const& limits)
 {
   if (limits.max_copy_bytes > UINT64_MAX - 15)
@@ -97,12 +104,9 @@ struct paimon_arrow_producer::impl {
   bool opened = false, eof = false, closed = false;
   void check_stop(sm::preparation_stop_token stop) const
   {
+    if (cancelled) throw producer_cancelled_error();
     if (stop.stop_requested())
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-    if (cancelled)
-      throw transparent::classified_execution_error(transparent::late_failure_cause::other,
-                                                    "Paimon producer was cancelled",
-                                                    "paimon_producer_cancelled");
   }
 };
 paimon_arrow_producer::paimon_arrow_producer(materialization_program program,
@@ -163,6 +167,13 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
       return arrow_end_of_stream{};
     }
     return produced_arrow_input{std::move(output), {}};
+  } catch (std::system_error const& error) {
+    impl_->failure = std::current_exception();
+    // The cursor/factory can observe the coordinator token before control returns
+    // here. Keep a direct cancel from being treated as a normal stop in that race.
+    if (error.code() == std::errc::operation_canceled && impl_->cancelled)
+      impl_->failure = std::make_exception_ptr(producer_cancelled_error());
+    std::rethrow_exception(impl_->failure);
   } catch (...) {
     impl_->failure = std::current_exception();
     throw;

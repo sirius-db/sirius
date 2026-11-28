@@ -501,20 +501,56 @@ TEST_CASE("Paimon native rejects unsupported selectors before filesystem I/O",
     REQUIRE(object != std::string::npos);
     metadata.schema_json.insert(object + 1, options + ",");
   };
-  SECTION("runtime internal option") { metadata.options["__paimon.internal.read-optimized"] = "1"; }
+  auto reject_before_open = [&] {
+    CHECK_THROWS_AS(open_paimon_read(metadata, {0}, {owners, owners->pool, counted}, 1, {}),
+                    std::invalid_argument);
+    CHECK(opens == 0);
+    CHECK(owners->pool->CurrentUsage() == 0);
+  };
+  SECTION("runtime internal option")
+  {
+    metadata.options["__paimon.internal.read-optimized"] = "1";
+    reject_before_open();
+  }
   SECTION("schema internal option")
   {
     set_schema_options("\"__paimon.internal.read-optimized\":\"true\"");
+    reject_before_open();
   }
   SECTION("schema snapshot contradicts the binding")
   {
     set_schema_options("\"scan.snapshot-id\":\"2\"");
+    reject_before_open();
   }
-  SECTION("system table alias") { metadata.path += "$ro"; }
-  CHECK_THROWS_AS(open_paimon_read(metadata, {0}, {owners, owners->pool, counted}, 1, {}),
-                  std::invalid_argument);
-  CHECK(opens == 0);
-  CHECK(owners->pool->CurrentUsage() == 0);
+  SECTION("caller managed type cannot hide a format table schema")
+  {
+    set_schema_options("\"type\":\"format-table\"");
+    metadata.options["type"] = "table";
+    metadata.snapshot_id.reset();
+    reject_before_open();
+  }
+  SECTION("caller cannot hide data evolution in the schema")
+  {
+    set_schema_options("\"row-tracking.enabled\":\"true\",\"data-evolution.enabled\":\"true\"");
+    metadata.options["data-evolution.enabled"] = "false";
+    reject_before_open();
+  }
+  SECTION("caller cannot hide deletion vectors in the schema")
+  {
+    set_schema_options("\"deletion-vectors.enabled\":\"1\"");
+    metadata.options["deletion-vectors.enabled"] = "false";
+    reject_before_open();
+  }
+  SECTION("caller cannot enable a different reader profile")
+  {
+    metadata.options["deletion-vectors.enabled"] = "YES";
+    reject_before_open();
+  }
+  SECTION("system table alias")
+  {
+    metadata.path += "$ro";
+    reject_before_open();
+  }
 }
 
 TEST_CASE("Stock Paimon can omit live lower-level rows from the same PK snapshot",
