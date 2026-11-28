@@ -18,11 +18,16 @@
 
 #include "compression/simpatico_compressed_representation.hpp"
 
+#include <cudf/column/column_view.hpp>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/types.hpp>
+
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/disk_data_representation.hpp>
 #include <cucascade/memory/column_metadata.hpp>
 
+#include <cstdint>
 #include <vector>
 
 namespace sirius {
@@ -35,6 +40,44 @@ std::optional<std::size_t> first_column_rows(
 {
   if (columns.empty()) { return std::nullopt; }
   return static_cast<std::size_t>(columns.front().num_rows);
+}
+
+/// Bytes that widening every 32-bit STRING offset in @p column and below it to 64 bits adds.
+std::size_t offset_widening_bytes(cudf::column_view const& column)
+{
+  if (column.type().id() == cudf::type_id::STRING) {
+    if (column.num_children() == 0) { return 0; }
+    auto const offsets = column.child(cudf::strings_column_view::offsets_column_index);
+    return offsets.type().id() == cudf::type_id::INT32
+             ? static_cast<std::size_t>(offsets.size()) *
+                 (sizeof(std::int64_t) - sizeof(std::int32_t))
+             : 0;
+  }
+  std::size_t bytes = 0;
+  for (auto child = column.child_begin(); child != column.child_end(); ++child) {
+    bytes = memory::saturating_add(bytes, offset_widening_bytes(*child));
+  }
+  return bytes;
+}
+
+/// As above, for a column of a host or disk table.
+std::size_t offset_widening_bytes(cucascade::memory::column_metadata const& column)
+{
+  auto const is = [](cucascade::memory::column_metadata const& candidate, cudf::type_id type) {
+    return candidate.type_id == static_cast<std::int32_t>(type);
+  };
+  if (is(column, cudf::type_id::STRING)) {
+    if (column.children.empty()) { return 0; }
+    auto const& offsets = column.children[cudf::strings_column_view::offsets_column_index];
+    return is(offsets, cudf::type_id::INT32) ? static_cast<std::size_t>(offsets.num_rows) *
+                                                 (sizeof(std::int64_t) - sizeof(std::int32_t))
+                                             : 0;
+  }
+  std::size_t bytes = 0;
+  for (auto const& child : column.children) {
+    bytes = memory::saturating_add(bytes, offset_widening_bytes(child));
+  }
+  return bytes;
 }
 
 }  // namespace
@@ -67,6 +110,24 @@ batch_rows_and_bytes get_batch_rows_and_bytes(cucascade::data_batch const& batch
   if (data == nullptr) { return {}; }
   return {.rows  = representation_num_rows(*data),
           .bytes = data->get_uncompressed_data_size_in_bytes()};
+}
+
+std::size_t landed_size_in_bytes(cucascade::idata_representation const& data)
+{
+  auto bytes       = data.get_uncompressed_data_size_in_bytes();
+  auto const widen = [&](auto const& columns) {
+    for (auto const& column : columns) {
+      bytes = memory::saturating_add(bytes, offset_widening_bytes(column));
+    }
+  };
+  if (auto const* gpu = dynamic_cast<cucascade::gpu_table_representation const*>(&data)) {
+    widen(gpu->get_table_view());
+  } else if (auto const* host = dynamic_cast<cucascade::host_data_representation const*>(&data)) {
+    if (auto const& table = host->get_host_table()) { widen(table->columns); }
+  } else if (auto const* disk = dynamic_cast<cucascade::disk_data_representation const*>(&data)) {
+    widen(disk->get_disk_table().columns);
+  }
+  return bytes;
 }
 
 }  // namespace sirius
