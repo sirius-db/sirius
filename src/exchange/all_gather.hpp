@@ -46,21 +46,28 @@ class exchange_service;
  */
 class pending_all_gather {
  public:
+  /// No limit on how long the other ranks may take.
+  static constexpr std::chrono::milliseconds no_timeout = std::chrono::milliseconds::max();
+
   /**
    * @param mine This rank's table, on the GPU; null or empty to contribute nothing.
    * @param on_complete Called each time complete() may have turned true, from any thread and
    * possibly before this constructor returns. It must not call into exchange_service.
+   * @param timeout How long the other ranks have to send theirs. Once it has passed with a rank
+   * missing, the gather is complete() with all_gather()'s timeout error. No thread waits for
+   * that: the transport's engine thread watches the clock.
    * @throws the exchange's error; the stream is then left detached.
    */
   pending_all_gather(exchange_service& service,
                      stream_id stream,
                      std::shared_ptr<cucascade::data_batch> mine,
-                     std::function<void()> on_complete = {});
+                     std::function<void()> on_complete = {},
+                     std::chrono::milliseconds timeout = no_timeout);
   ~pending_all_gather();
   pending_all_gather(pending_all_gather const&)            = delete;
   pending_all_gather& operator=(pending_all_gather const&) = delete;
 
-  /// Every rank's table has arrived, or the exchange has failed: tables() will not wait.
+  /// Every rank's table has arrived, or the gather has failed: tables() will not wait.
   [[nodiscard]] bool complete() const;
 
   /// Waits for complete(). Never on the transport's engine thread, which delivers the tables.

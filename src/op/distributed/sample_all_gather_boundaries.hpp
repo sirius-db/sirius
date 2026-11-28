@@ -22,6 +22,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -51,8 +52,10 @@ namespace sirius::op {
  * the part of the sample inside its range. Every rank takes part, one with no input included.
  *
  * No thread waits for another rank: share() sends this rank's summary and returns, and the
- * summaries of the others are kept as they arrive. Like an EXCHANGE_SOURCE it has no timeout of
- * its own: a query that fails on any rank fails the gather on every rank.
+ * summaries of the others are kept as they arrive. A query that fails on any rank fails the
+ * gather on every rank. So does a rank that has not shared `timeout` after this one did: a rank
+ * that died says nothing, and the transport's stall timeout counts only while it has work in
+ * flight.
  *
  * distribute_plan() sets it on the plan's SORT_SAMPLE.
  */
@@ -62,12 +65,16 @@ class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
   static constexpr std::size_t distributed_summary_rows = 1024;
   //! Sample rows each of a rank's partitions gets from the global sample.
   static constexpr std::size_t summary_rows_per_partition = 32;
+  //! all_gather's default: the sort cannot go on without every rank's sample.
+  static constexpr std::chrono::milliseconds default_timeout{std::chrono::minutes{10}};
 
   /**
    * @param stream The all-gather's stream id, the same on every rank.
    * @param gpu Where gathered summaries are merged.
    * @param column_order The order of each sort key column.
    * @param set_exchange_boundaries Receives the range exchange's boundaries.
+   * @param timeout The query fails when a rank has not shared its sample this long after this
+   * rank did.
    */
   sample_all_gather_boundaries(
     std::shared_ptr<exchange::exchange_service> service,
@@ -75,7 +82,8 @@ class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
     cucascade::memory::memory_space& gpu,
     std::vector<cudf::order> column_order,
     std::vector<cudf::null_order> null_precedence,
-    std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries);
+    std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries,
+    std::chrono::milliseconds timeout = default_timeout);
   ~sample_all_gather_boundaries() override;
 
   //! Sends a summary of the request's sample (sorted, possibly empty) to every rank; this rank
@@ -109,6 +117,7 @@ class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
   std::vector<cudf::order> _column_order;
   std::vector<cudf::null_order> _null_precedence;
   std::function<void(std::shared_ptr<cudf::table const>)> _set_exchange_boundaries;
+  std::chrono::milliseconds _timeout;
   std::function<void()> _wake;
   //! From share()'s request, for make().
   std::size_t _num_parts = 1;

@@ -172,7 +172,9 @@ An all-gather sends one small table from every rank to every rank. It has two fo
 - `pending_all_gather` sends this rank's table when it is made and keeps the others' as they
   arrive. It never waits. A callback tells the caller when every table is in, or when the
   exchange has failed, and the tables stay held until it is destroyed, so a retried task can
-  take them again.
+  take them again. Given a time limit, it fails once a rank has missed it. No thread waits for
+  that either: the transport's engine thread passes the time to every attached receiver about
+  every 100 ms (`transport::options::on_tick`, `inbound::on_tick`).
 - `all_gather()` is the same with a wait, for a caller that may block: it returns once every
   rank's table has arrived.
 
@@ -202,8 +204,10 @@ It is used three ways:
   `share()` in task 1, `ready()` when the task creator asks for a task, `make()` in task 2.
   `share()` synchronizes its CUDA stream before it returns, since task 2 reads the rank's own
   summary on another stream. It
-  cannot be set again once the first task is claimed. Like an `EXCHANGE_SOURCE` it has no
-  timeout of its own: a query that fails on any rank fails the gather on every rank. It keeps
+  cannot be set again once the first task is claimed. A query that fails on any rank fails the
+  gather on every rank. A rank that has not shared 10 minutes after this one did fails it too
+  (`default_timeout`): a rank that died says nothing, and the transport's stall timeout counts
+  only while it has work in flight. It keeps
   what it gathered for a retry of task 2, and frees it once the boundaries are made.
 - **The plan-shape check** (below), with a wait, on the client thread.
 - **The Bloom merge** (below), with a wait.
