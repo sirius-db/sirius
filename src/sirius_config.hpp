@@ -265,7 +265,7 @@ struct operator_params {
 
   /// Engine-owned: which hash joins may use Early Probe Activation. Not YAML-configurable; only
   /// the test-only setting `sirius_test_early_probe_activation` changes it.
-  op::early_probe_mode early_probe = op::early_probe_mode::off;
+  op::early_probe_mode early_probe = op::early_probe_mode::filter_joins;
 
   /**
    * @brief Engine-owned per-GPU cap on the sum of one join's Bloom arrays: the larger of 4x this
