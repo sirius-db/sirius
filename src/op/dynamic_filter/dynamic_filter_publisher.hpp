@@ -165,6 +165,8 @@ class dynamic_filter_publication_session final {
   /**
    * @brief Whether every Producer of the session is Terminal: published, skipped, failed, or
    * cancelled.
+   *
+   * Lock-free and monotone: once true it stays true.
    */
   [[nodiscard]] bool terminal() const noexcept;
 

@@ -512,6 +512,16 @@ struct sirius_dynamic_filter_set::state {
   std::atomic<std::size_t> producer_count{0};
   std::atomic<bool> unscoped{false};
   std::atomic<bool> accepting{true};
+  /// Set once, under `mutex`, when registration is frozen and every producer has finished.
+  std::atomic<bool> terminal{false};
+
+  /// Records the terminal transition. The caller holds `mutex`.
+  void note_if_terminal() noexcept
+  {
+    if (registration_frozen && completed_producers == producers.size()) {
+      terminal.store(true, std::memory_order_release);
+    }
+  }
 };
 
 //===----------sirius_dynamic_filter_set----------===//
@@ -572,6 +582,7 @@ void sirius_dynamic_filter_set::producer::finish(completion result) const noexce
   slot.result   = result;
   slot.terminal = true;
   ++_channel->completed_producers;
+  _channel->note_if_terminal();
 }
 //===--------------------------------------------------===//
 
@@ -585,8 +596,7 @@ dynamic_filter_snapshot sirius_dynamic_filter_set::snapshot() const
       result._entries.push_back({column, filter});
     }
   }
-  result._terminal =
-    _state->registration_frozen && _state->completed_producers == _state->producers.size();
+  result._terminal = _state->terminal.load(std::memory_order_relaxed);
   return result;
 }
 
@@ -633,6 +643,12 @@ void sirius_dynamic_filter_set::freeze_registration() noexcept
 {
   std::scoped_lock lock(_state->mutex);
   _state->registration_frozen = true;
+  _state->note_if_terminal();
+}
+
+bool sirius_dynamic_filter_set::terminal() const noexcept
+{
+  return _state->terminal.load(std::memory_order_acquire);
 }
 
 bool sirius_dynamic_filter_set::has_producers() const noexcept

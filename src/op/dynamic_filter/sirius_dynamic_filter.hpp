@@ -789,6 +789,14 @@ class sirius_dynamic_filter_set {
    */
   void freeze_registration() noexcept;
 
+  /**
+   * @brief Whether registration is frozen and every producer has finished, so no filter will be
+   * added
+   *
+   * Lock-free and monotone: once true it stays true. Agrees with `snapshot().terminal()`.
+   */
+  [[nodiscard]] bool terminal() const noexcept;
+
   [[nodiscard]] bool has_producers() const noexcept;
 
   /**

@@ -395,6 +395,7 @@ struct dynamic_filter_publication_session::state {
       producer.finish(result);
     }
     current = phase::TERMINAL;
+    terminal.store(true, std::memory_order_release);
     if (stats && account_attempt) {
       if (result == completion::PUBLISHED || result == completion::SKIPPED) {
         stats->publications_finished.fetch_add(1, std::memory_order_relaxed);
@@ -829,6 +830,8 @@ struct dynamic_filter_publication_session::state {
   std::string_view ending_counter;  ///< The counter that ended the accumulation attempt, named by
                                     ///< its unpublished key lines
   phase current = phase::OPEN;
+  /// Mirrors `current == phase::TERMINAL` for readers that must not take `mutex`.
+  std::atomic<bool> terminal{false};
   /// Distributed: this rank has started its part in every key's merge, with filters or without.
   bool merge_started = false;
   bool sealed        = false;
@@ -1116,8 +1119,7 @@ std::size_t dynamic_filter_publication_session::task_scratch_bound() const noexc
 
 bool dynamic_filter_publication_session::terminal() const noexcept
 {
-  std::scoped_lock lock(_state->mutex);
-  return _state->current == state::phase::TERMINAL;
+  return _state->terminal.load(std::memory_order_acquire);
 }
 
 void dynamic_filter_publication_session::contribute(std::uint64_t original_id,

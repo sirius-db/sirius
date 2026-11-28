@@ -17,6 +17,7 @@
 #include "cudf/ast_compat.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
 #include "utils/host_allocation_fault.hpp"
+#include "utils/thread_race_test_utils.hpp"
 
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -45,6 +46,7 @@ using sirius::op::sirius_dynamic_filter_kind;
 using sirius::op::sirius_dynamic_filter_set;
 using sirius::op::sirius_dynamic_zone_map_filter;
 using sirius::op::zone_map_entry;
+using sirius::test::racing_threads;
 using sirius::test::scoped_host_allocation_fault;
 
 namespace {
@@ -197,6 +199,149 @@ TEST_CASE("each dynamic filter producer completes exactly once for every outcome
     remaining.finish(outcome);
     REQUIRE(set.snapshot().terminal());
   }
+}
+
+TEST_CASE("the lock-free terminal flag of a channel agrees with its snapshots",
+          "[dynamic_filter][channel_lifecycle]")
+{
+  using completion  = sirius_dynamic_filter_set::completion;
+  auto const agrees = [](sirius_dynamic_filter_set const& set) {
+    return set.terminal() == set.snapshot().terminal();
+  };
+
+  SECTION("a channel without producers is terminal once frozen")
+  {
+    sirius_dynamic_filter_set set;
+    REQUIRE_FALSE(set.terminal());
+    set.freeze_registration();
+    REQUIRE(set.terminal());
+    REQUIRE(agrees(set));
+  }
+
+  SECTION("the last producer to finish makes a frozen channel terminal")
+  {
+    sirius_dynamic_filter_set set;
+    auto first  = set.register_producer({0});
+    auto second = set.register_producer({1});
+    REQUIRE(agrees(set));
+    set.freeze_registration();
+    REQUIRE_FALSE(set.terminal());
+    first.finish(completion::PUBLISHED);
+    REQUIRE_FALSE(set.terminal());
+    REQUIRE(agrees(set));
+    second.finish(completion::FAILED);
+    REQUIRE(set.terminal());
+    REQUIRE(agrees(set));
+  }
+
+  SECTION("producers that finish before the freeze make the channel terminal at the freeze")
+  {
+    sirius_dynamic_filter_set set;
+    set.register_producer({0}).finish(completion::CANCELLED);
+    REQUIRE_FALSE(set.terminal());
+    REQUIRE(agrees(set));
+    set.freeze_registration();
+    REQUIRE(set.terminal());
+    REQUIRE(agrees(set));
+  }
+}
+
+TEST_CASE("a reader that sees a channel terminal sees every filter, and never sees it open again",
+          "[dynamic_filter][channel_lifecycle][concurrent]")
+{
+  using completion                                          = sirius_dynamic_filter_set::completion;
+  constexpr int iterations                                  = 3000;
+  constexpr int producers                                   = 3;
+  constexpr int readers                                     = 2;
+  std::shared_ptr<sirius_dynamic_filter const> const filter = make_single_zone_filter(1, 9);
+  std::atomic<int> missing_filters{0};
+  std::atomic<int> snapshot_disagreed{0};
+  std::atomic<int> reopened{0};
+
+  for (int iteration = 0; iteration < iterations; ++iteration) {
+    sirius_dynamic_filter_set set;
+    std::vector<sirius_dynamic_filter_set::producer> handles;
+    for (int index = 0; index < producers; ++index) {
+      handles.push_back(set.register_producer({static_cast<std::size_t>(index)}));
+    }
+    racing_threads race;
+    for (int index = 0; index < producers; ++index) {
+      race.add([&, index] {
+        static_cast<void>(handles[index].push_filter(static_cast<std::size_t>(index), filter));
+        handles[index].finish(completion::PUBLISHED);
+      });
+    }
+    race.add([&] { set.freeze_registration(); });
+    for (int reader = 0; reader < readers; ++reader) {
+      race.add([&, reader] {
+        while (true) {
+          if (reader == 1) {
+            // A locked snapshot that reports terminal obliges the flag read after it.
+            auto const snapshot = set.snapshot();
+            if (snapshot.terminal() && !set.terminal()) { snapshot_disagreed.fetch_add(1); }
+          }
+          if (set.terminal()) { break; }
+        }
+        auto const snapshot = set.snapshot();
+        if (!snapshot.terminal()) { snapshot_disagreed.fetch_add(1); }
+        if (snapshot.entries().size() != producers) { missing_filters.fetch_add(1); }
+        for (int repeat = 0; repeat < 64; ++repeat) {
+          if (!set.terminal()) { reopened.fetch_add(1); }
+        }
+      });
+    }
+    race.run();
+  }
+  CHECK(missing_filters.load() == 0);
+  CHECK(snapshot_disagreed.load() == 0);
+  CHECK(reopened.load() == 0);
+}
+
+TEST_CASE("a channel is not terminal while a producer or the freeze is outstanding",
+          "[dynamic_filter][channel_lifecycle][concurrent]")
+{
+  using completion         = sirius_dynamic_filter_set::completion;
+  constexpr int iterations = 3000;
+  std::atomic<int> early{0};
+  int open_after_last_step = 0;
+
+  for (int iteration = 0; iteration < iterations; ++iteration) {
+    sirius_dynamic_filter_set set;
+    auto first  = set.register_producer({0});
+    auto second = set.register_producer({1});
+    // The writers stop one step short of terminal; which step is left alternates.
+    auto const leave_unfrozen = iteration % 2 == 0;
+    std::atomic<bool> done{false};
+    auto const count_if_terminal = [&] {
+      if (set.terminal() || set.snapshot().terminal()) { early.fetch_add(1); }
+    };
+    racing_threads race;
+    race.add([&] { first.finish(completion::PUBLISHED); });
+    race.add([&] {
+      if (leave_unfrozen) {
+        second.finish(completion::SKIPPED);
+      } else {
+        set.freeze_registration();
+      }
+      done.store(true);
+    });
+    race.add([&] {
+      while (!done.load()) {
+        count_if_terminal();
+      }
+      count_if_terminal();
+    });
+    race.run();
+
+    if (leave_unfrozen) {
+      set.freeze_registration();
+    } else {
+      second.finish(completion::FAILED);
+    }
+    if (!set.terminal()) { ++open_after_last_step; }
+  }
+  CHECK(early.load() == 0);
+  CHECK(open_after_last_step == 0);
 }
 
 TEST_CASE("dropping a producer during construction unwinding resolves its registration",

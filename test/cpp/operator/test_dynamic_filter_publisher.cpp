@@ -65,6 +65,7 @@
 #include "operator_test_utils.hpp"
 #include "utils/host_allocation_fault.hpp"
 #include "utils/log_test_utils.hpp"
+#include "utils/thread_race_test_utils.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/filling.hpp>
@@ -87,6 +88,7 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -2188,6 +2190,56 @@ TEST_CASE("the plan reports replica presence per device", "[dynamic_filter][publ
 
   plan.restrict_replicas_to({kDeviceId + 1});
   CHECK_FALSE(plan.has_replica_on_device(kDeviceId));
+}
+
+TEST_CASE("a reader that sees a session terminal sees its channel terminal",
+          "[dynamic_filter][publication_lifecycle][concurrent]")
+{
+  publisher_fixture fixture;
+  sirius::op::dynamic_filter_stats stats;
+  constexpr int iterations = 2000;
+  std::atomic<int> channel_behind{0};
+  std::atomic<int> reopened{0};
+  std::atomic<int> early{0};
+
+  for (int iteration = 0; iteration < iterations; ++iteration) {
+    auto plan          = make_single_replica_plan(fixture);
+    auto const channel = plan.probe_targets().front().filter_set;
+    sirius::op::dynamic_filter_publication_session session{std::move(plan), &stats};
+    if (session.terminal()) { early.fetch_add(1); }
+    std::atomic<bool> writers_started{false};
+    sirius::test::racing_threads race;
+    race.add([&] {
+      writers_started.store(true);
+      session.finalize_input();
+    });
+    // Every other iteration a second finalization races the first.
+    race.add([&] {
+      writers_started.store(true);
+      if (iteration % 2 == 0) { session.finalize_input(); }
+    });
+    for (int reader = 0; reader < 2; ++reader) {
+      race.add([&] {
+        while (true) {
+          if (session.terminal()) {
+            // Read after the terminal state: a writer sets the flag before it finalizes.
+            if (!writers_started.load()) { early.fetch_add(1); }
+            break;
+          }
+        }
+        // A scheduler that saw the session terminal reads the channel next, with either read.
+        if (!channel->terminal()) { channel_behind.fetch_add(1); }
+        if (!channel->snapshot().terminal()) { channel_behind.fetch_add(1); }
+        for (int repeat = 0; repeat < 64; ++repeat) {
+          if (!session.terminal()) { reopened.fetch_add(1); }
+        }
+      });
+    }
+    race.run();
+  }
+  CHECK(channel_behind.load() == 0);
+  CHECK(reopened.load() == 0);
+  CHECK(early.load() == 0);
 }
 
 namespace {
