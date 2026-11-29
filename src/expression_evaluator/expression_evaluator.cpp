@@ -202,6 +202,25 @@ expression_evaluator::expression_evaluator(
 }
 
 expression_evaluator::expression_evaluator(
+  filter_set_predicate filters,
+  rmm::device_async_resource_ref resource_ref,
+  ::cuda::stream_ref stream,
+  expression_query_policy policy,
+  std::size_t min_ast_size,
+  bool like_swar_fastpath,
+  std::shared_ptr<expression_query_caches const> expression_caches)
+  : expression_evaluator(filters.predicate,
+                         resource_ref,
+                         stream,
+                         policy,
+                         min_ast_size,
+                         like_swar_fastpath,
+                         std::move(expression_caches))
+{
+  _predicate_position = nvrtc::operand_position::filter_set;
+}
+
+expression_evaluator::expression_evaluator(
   std::vector<sirius::ast::node const*> expressions,
   rmm::device_async_resource_ref resource_ref,
   ::cuda::stream_ref stream,
@@ -443,7 +462,11 @@ nvrtc::sink_options expression_evaluator::nvrtc_sink_options(
 
 std::unique_ptr<cudf::table> expression_evaluator::evaluate(cudf::table_view input)
 {
-  return evaluate_roots(std::move(input), nvrtc::operand_position::value);
+  // DuckDB never computes the AND of a Filter Set as a value: it runs the filters separately.
+  bool const is_filter_set = _predicate_position == nvrtc::operand_position::filter_set;
+  return evaluate_roots(
+    std::move(input),
+    is_filter_set ? nvrtc::operand_position::filter_set : nvrtc::operand_position::value);
 }
 
 std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_view input,
@@ -550,7 +573,8 @@ std::optional<std::unique_ptr<cudf::table>> expression_evaluator::try_select_nvr
                                                 out_survivors != nullptr,
                                                 _stream,
                                                 _mr,
-                                                nvrtc_sink_options(boundary_map)));
+                                                nvrtc_sink_options(boundary_map),
+                                                _predicate_position));
     });
 }
 
@@ -560,8 +584,9 @@ std::unique_ptr<cudf::column> expression_evaluator::compute_mask(cudf::table_vie
   // A filter predicate must be BOOLEAN. Read the type natively from the Sirius AST.
   D_ASSERT(_ast_expressions[0]->return_type().id() == sirius::type_id::BOOLEAN);
 
-  // DuckDB evaluates a filter predicate with `Select`.
-  return std::move(evaluate_roots(input, nvrtc::operand_position::condition)->release()[0]);
+  // DuckDB evaluates the predicate of a FILTER operator with `Select`, and the filters of a Filter
+  // Set separately.
+  return std::move(evaluate_roots(input, _predicate_position)->release()[0]);
 }
 
 std::unique_ptr<cudf::table> expression_evaluator::select(
@@ -647,6 +672,11 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::node const& expr,
   if (_policy.strategy != expression_evaluator_strategy::NVRTC_JIT ||
       !expr.holds<sirius::ast::conjunction>()) {
     position = nvrtc::operand_position::value;
+  } else if (position == nvrtc::operand_position::filter_set &&
+             expr.get<sirius::ast::conjunction>().op != sirius::ast::conjunction::kind::op_and) {
+    // Only an AND joins the filters of a Filter Set; an OR is one filter, which DuckDB runs with
+    // `Select`.
+    position = nvrtc::operand_position::condition;
   }
   if (_policy.strategy == expression_evaluator_strategy::NVRTC_JIT &&
       mode == evaluation_mode::MATERIALIZE && !expr.holds<sirius::ast::reference>() &&
@@ -656,7 +686,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::node const& expr,
       return evaluate_result(std::move(projected->table->release()[0]));
     }
   }
-  if (position == nvrtc::operand_position::condition) {
+  if (position != nvrtc::operand_position::value) {
     return evaluate(expr.get<sirius::ast::conjunction>(), mode, position);
   }
 

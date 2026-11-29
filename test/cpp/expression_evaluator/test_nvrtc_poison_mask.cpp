@@ -285,6 +285,65 @@ TEST_CASE("poison_mask - select takes each row's poison from the mask its select
   }
 }
 
+TEST_CASE("poison_mask - true_where_poisoned replaces the value of exactly the poisoned rows",
+          "[nvrtc_jit][poison_mask]")
+{
+  auto const rows =
+    GENERATE(std::size_t{1}, std::size_t{31}, std::size_t{32}, std::size_t{33}, std::size_t{1025});
+  auto const has_poison = GENERATE(true, false);
+  auto const sliced     = GENERATE(false, true);
+  CAPTURE(rows, has_poison, sliced);
+  device_fixture gpu;
+  site_fixture const sites;
+
+  // A sliced condition starts 3 rows into its column.
+  std::size_t const lead = sliced ? 3 : 0;
+  std::vector<std::optional<bool>> condition_values(lead + rows);
+  for (std::size_t i = 0; i < condition_values.size(); ++i) {
+    switch ((i * 5 + i / 7) % 3) {
+      case 0: condition_values[i] = false; break;
+      case 1: condition_values[i] = std::nullopt; break;
+      default: condition_values[i] = true; break;
+    }
+  }
+  auto const condition_column = make_selector(condition_values, gpu);
+  auto const condition =
+    cudf::slice(condition_column->view(),
+                {static_cast<cudf::size_type>(lead), static_cast<cudf::size_type>(lead + rows)},
+                gpu.stream)
+      .front();
+
+  std::vector<bool> poisoned(rows, false);
+  std::vector<std::optional<bool>> expected(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    poisoned[i] = has_poison && (pattern_bit(i, 5) || i == 0 || i + 1 == rows);
+    expected[i] = poisoned[i] ? std::optional{true} : condition_values[lead + i];
+  }
+
+  auto const result = make_poison(poisoned, {sites.sum_site()}, gpu)
+                        .true_where_poisoned(condition, gpu.stream, gpu.mr);
+  REQUIRE(result->size() == static_cast<cudf::size_type>(rows));
+  gpu.stream.synchronize();
+  std::vector<std::uint8_t> payload(rows);
+  REQUIRE(cudaMemcpy(payload.data(),
+                     result->view().head<std::uint8_t>(),
+                     payload.size(),
+                     cudaMemcpyDeviceToHost) == cudaSuccess);
+  std::vector<cudf::bitmask_type> validity(
+    static_cast<std::size_t>(cudf::num_bitmask_words(result->size())), ~cudf::bitmask_type{0});
+  if (result->nullable()) {
+    REQUIRE(cudaMemcpy(validity.data(),
+                       result->view().null_mask(),
+                       validity.size() * sizeof(cudf::bitmask_type),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+  }
+  std::vector<std::optional<bool>> actual(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    if (((validity[i / 32] >> (i % 32)) & 1U) != 0U) { actual[i] = payload[i] != 0; }
+  }
+  CHECK(actual == expected);
+}
+
 TEST_CASE("poison_mask - masks over different row counts are rejected", "[nvrtc_jit][poison_mask]")
 {
   device_fixture gpu;
@@ -300,5 +359,8 @@ TEST_CASE("poison_mask - masks over different row counts are rejected", "[nvrtc_
                                       {},
                                       gpu.stream,
                                       gpu.mr),
+                  sirius::internal_exception);
+  CHECK_THROWS_AS(make_poison({true, false, true}, {}, gpu)
+                    .true_where_poisoned(selector->view(), gpu.stream, gpu.mr),
                   sirius::internal_exception);
 }

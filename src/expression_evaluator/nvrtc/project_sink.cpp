@@ -256,8 +256,7 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
   std::vector<register_value> out_regs;
   out_regs.reserve(expressions.size());
   for (auto const* expr : expressions) {
-    out_regs.push_back(mode.roots == operand_position::condition ? ctx.produce_condition(*expr)
-                                                                 : ctx.produce(*expr));
+    out_regs.push_back(ctx.produce_at(*expr, mode.roots));
   }
   bool any_nullable_output = false;
   bool any_can_overflow    = false;

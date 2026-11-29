@@ -1255,3 +1255,138 @@ TEST_CASE(
     CHECK(body.find("kleene_and_may_change(") == std::string::npos);
   }
 }
+
+TEST_CASE(
+  "nvrtc_codegen - the AND of a Filter Set drops Overflow Poison only after a filter that can "
+  "overflow",
+  "[expression_evaluator][nvrtc_codegen][sql_errors]")
+{
+  using sirius::nvrtc::operand_position;
+  using sirius::nvrtc::optional_fragment;
+  using kind = sirius::ast::conjunction::kind;
+  fake_table const table;
+
+  struct translation {
+    std::string body;
+    std::vector<optional_fragment> fragments;
+    bool can_overflow;
+  };
+  auto const translate = [&](ast_node const& predicate, operand_position position) {
+    sirius::nvrtc::translation_context ctx(table.view);
+    auto const reg       = ctx.produce_at(predicate, position);
+    auto const fragments = ctx.optional_fragments();
+    return translation{ctx.body_code(), {fragments.begin(), fragments.end()}, reg.can_overflow};
+  };
+  auto const conjunction_of = [](kind op, auto... operands) {
+    std::vector<std::unique_ptr<ast_node>> children;
+    (children.push_back(std::move(operands)), ...);
+    return make_conj(op, std::move(children));
+  };
+  // CAST(c1 AS INTEGER) = 100 can overflow; c0 < 2 only tests a fixed-width input; year(c6) = 1995
+  // computes a value that cannot raise.
+  auto const narrowed_is_100 = [] {
+    return make_cmp(sirius::comparison_type::equal,
+                    make_cast(make_ref_typed(1, bigint_t), int_t, false),
+                    make_int_const(100));
+  };
+  auto const small_id = [] {
+    return make_cmp(sirius::comparison_type::lt, make_ref_typed(0, int_t), make_int_const(2));
+  };
+  auto const year_is_1995 = [] {
+    return make_cmp(sirius::comparison_type::equal,
+                    make_unary_func(sirius::function_id::year, make_ref_typed(6, date_t), bigint_t),
+                    make_bigint_const(1995));
+  };
+  std::vector<optional_fragment> const filter_set_fragment{optional_fragment::filter_set};
+
+  SECTION("without a filter that can overflow before another, the kernel is the condition's")
+  {
+    for (auto const& predicate :
+         {conjunction_of(kind::op_and, small_id(), year_is_1995()),
+          conjunction_of(kind::op_and, small_id(), narrowed_is_100()),
+          conjunction_of(kind::op_and, small_id(), year_is_1995(), narrowed_is_100()),
+          narrowed_is_100()}) {
+      auto const in_set = translate(*predicate, operand_position::filter_set);
+      CHECK(in_set.body == translate(*predicate, operand_position::condition).body);
+      CHECK(in_set.fragments.empty());
+    }
+  }
+
+  SECTION("a filter after one that can overflow is joined by filter_set_and")
+  {
+    auto const predicate = conjunction_of(kind::op_and, narrowed_is_100(), small_id());
+    auto const in_set    = translate(*predicate, operand_position::filter_set);
+    CHECK(count_occurrences(in_set.body, "filter_set_and(") == 1);
+    CHECK(count_occurrences(in_set.body, "eval_kleene_and(") == 0);
+    // A test of a fixed-width input is cheaper to run than to skip.
+    CHECK(count_occurrences(in_set.body, "if (") == 0);
+    CHECK(in_set.can_overflow);
+    CHECK(in_set.fragments == filter_set_fragment);
+
+    // In a FILTER operator the same AND keeps the written order.
+    auto const in_condition = translate(*predicate, operand_position::condition);
+    CHECK(count_occurrences(in_condition.body, "filter_set_and(") == 0);
+    CHECK(count_occurrences(in_condition.body, "eval_kleene_and(") == 1);
+    CHECK(in_condition.fragments.empty());
+  }
+
+  SECTION("a later filter that computes a value or can raise skips the rows already excluded")
+  {
+    for (auto const& predicate :
+         {conjunction_of(kind::op_and, narrowed_is_100(), year_is_1995()),
+          conjunction_of(kind::op_and, narrowed_is_100(), narrowed_is_100())}) {
+      auto const body = translate(*predicate, operand_position::filter_set).body;
+      CHECK(count_occurrences(body, "if (!filter_set_excludes(") == 1);
+      CHECK(count_occurrences(body, "if (") == 1);
+      CHECK(count_occurrences(body, "filter_set_and(") == 1);
+      CHECK(body.find("if (!filter_set_excludes(") < body.find("filter_set_and("));
+    }
+  }
+
+  SECTION("an AND directly under the set's AND belongs to the set")
+  {
+    auto const nested_first = conjunction_of(
+      kind::op_and, conjunction_of(kind::op_and, narrowed_is_100(), small_id()), small_id());
+    auto const first_body = translate(*nested_first, operand_position::filter_set).body;
+    CHECK(count_occurrences(first_body, "filter_set_and(") == 2);
+    CHECK(count_occurrences(first_body, "eval_kleene_and(") == 0);
+
+    auto const nested_last = conjunction_of(
+      kind::op_and, small_id(), conjunction_of(kind::op_and, narrowed_is_100(), small_id()));
+    auto const last_body = translate(*nested_last, operand_position::filter_set).body;
+    // The inner AND drops its own poison; the outer one reaches it only where `c0 < 2` is TRUE.
+    CHECK(count_occurrences(last_body, "filter_set_and(") == 1);
+    CHECK(count_occurrences(last_body, "if (condition_and_continues(") == 1);
+  }
+
+  SECTION("an OR, and an AND under it, is one filter evaluated in its written order")
+  {
+    auto const or_root = conjunction_of(kind::op_or, narrowed_is_100(), small_id());
+    CHECK(translate(*or_root, operand_position::filter_set).body ==
+          translate(*or_root, operand_position::condition).body);
+
+    // (c8 OR (CAST(c1 AS INTEGER) = 100 AND c0 < 2)) AND c0 < 2
+    auto const or_operand =
+      conjunction_of(kind::op_and,
+                     conjunction_of(kind::op_or,
+                                    make_ref_typed(8, bool_t),
+                                    conjunction_of(kind::op_and, narrowed_is_100(), small_id())),
+                     small_id());
+    auto const body = translate(*or_operand, operand_position::filter_set).body;
+    CHECK(count_occurrences(body, "eval_kleene_or(") == 1);
+    CHECK(count_occurrences(body, "eval_kleene_and(") == 1);
+    CHECK(count_occurrences(body, "filter_set_and(") == 1);
+    CHECK(body.find("eval_kleene_and(") < body.find("filter_set_and("));
+  }
+
+  SECTION("the fragment defines the helpers, and the device runtime does not")
+  {
+    auto const fragment =
+      sirius::nvrtc::nvrtc_optional_fragment_source(optional_fragment::filter_set);
+    auto const runtime = sirius::nvrtc::nvrtc_device_runtime_source();
+    for (std::string_view const helper : {"filter_set_excludes(", "filter_set_and("}) {
+      CHECK(fragment.find(helper) != std::string_view::npos);
+      CHECK(runtime.find(helper) == std::string_view::npos);
+    }
+  }
+}

@@ -118,10 +118,11 @@ struct like_policy {
 inline constexpr std::size_t max_like_pattern_parameters = 8;
 
 /**
- * @brief Where DuckDB evaluates a node: in a condition through `Select`, or as a value through
- * `Execute`.
+ * @brief Where DuckDB evaluates a node: in a condition through `Select`, as a value through
+ * `Execute`, or as the AND of a Filter Set, whose filters it runs separately in an order of its
+ * own.
  */
-enum class operand_position : std::uint8_t { condition, value };
+enum class operand_position : std::uint8_t { condition, value, filter_set };
 
 /**
  * @brief Compile-time state passed through produce/consume, tracking input column bindings, loaded
@@ -153,6 +154,14 @@ enum class operand_position : std::uint8_t { condition, value };
  * These rules determine which rows must evaluate operands that can raise a SQL
  * error. The generated code may skip other operands once the result is known.
  * Input columns are loaded before any branch.
+ *
+ * `produce_at` with `operand_position::filter_set` translates the AND of a Filter Set: the filters
+ * DuckDB pushed into one scan, which it runs separately, cheapest first by a static estimate, after
+ * skipping row groups by zone map. Sirius does not see that order, so a filter counts only on the
+ * rows that no other filter of the set excludes: a row raises exactly when it carries Overflow
+ * Poison in at least one filter and no filter excludes it, whatever the order of the filters. An
+ * AND directly under the set's AND belongs to the set; an OR, and every AND or OR inside a filter,
+ * is a condition.
  *
  * A Materialization Boundary whose `boundary_column` has a non-empty Poison Mask is loaded with
  * that mask as the `overflow` bit of its Register Value, so the guards above decide for the poison
@@ -196,6 +205,19 @@ class translation_context {
    * @return The @c register_value of the produced code.
    */
   [[nodiscard]] register_value produce_condition(sirius::ast::node const& expr);
+
+  /**
+   * @brief Emits the code for a root that DuckDB evaluates at @p position and returns its @c
+   * register_value.
+   *
+   * At `operand_position::filter_set`, as at `operand_position::condition`, only the truth of the
+   * value is meaningful.
+   *
+   * @param expr The root to produce code for.
+   * @param position Where DuckDB evaluates @p expr.
+   * @return The @c register_value of the produced code.
+   */
+  [[nodiscard]] register_value produce_at(sirius::ast::node const& expr, operand_position position);
 
   [[nodiscard]] std::vector<input_column_binding> const& input_columns() const noexcept
   {
@@ -321,8 +343,8 @@ class translation_context {
    *        whose result is @p operand, runs only for the rows that the earlier operands leave
    *        undecided.
    *
-   * In @p position `condition` an operand that can raise must be skipped for the other rows, and
-   * as a value it must run on every row. An operand that cannot raise is skipped for them when it
+   * As a value an operand that can raise must run on every row, and in every other @p position it
+   * must be skipped for the other rows. An operand that cannot raise is skipped for them when it
    * computes a value, reads a string or searches a Constant List, and runs on every row when it
    * only tests fixed-width inputs.
    */
@@ -330,7 +352,7 @@ class translation_context {
                                         register_value const& operand,
                                         operand_position position) const noexcept
   {
-    if (can_raise_since(mark, operand)) { return position == operand_position::condition; }
+    if (can_raise_since(mark, operand)) { return position != operand_position::value; }
     return _computed_values > mark.computed_values;
   }
 

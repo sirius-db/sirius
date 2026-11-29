@@ -55,6 +55,15 @@
 namespace sirius {
 
 /**
+ * @brief The AND of a scan's Filter Set (the filters DuckDB pushed into the scan), or what is left
+ * of it after the scan applied some of the filters, as the predicate of an @c expression_evaluator.
+ * Non-owning.
+ */
+struct filter_set_predicate {
+  sirius::ast::node const* predicate;  ///< The predicate, which must outlive the evaluator.
+};
+
+/**
  * @brief The expression_evaluator is responsible for evaluating Sirius AST expressions on the GPU
  * using cuDF.
  *
@@ -298,6 +307,34 @@ class expression_evaluator {
     std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
 
   /**
+   * @brief Construct an expression_evaluator for the predicate of a scan's Filter Set.
+   *
+   * DuckDB runs the filters of a Filter Set separately, cheapest first by a static estimate, after
+   * skipping row groups by zone map, so no order of the AND's operands is DuckDB's. Under
+   * `NVRTC_JIT` a filter therefore raises Overflow Poison only on the rows that no other filter of
+   * the set excludes, in whatever order the filters are written; an AND directly under the
+   * predicate's AND belongs to the set. The other strategies evaluate the predicate like any other.
+   * select(), select_with_survivors() and evaluate() all evaluate the predicate this way, and only
+   * the truth of each row of evaluate()'s column is meaningful.
+   *
+   * A predicate DuckDB evaluates in one FILTER operator takes the other constructors: its operands
+   * run in their written order.
+   *
+   * @param filters The predicate; the caller retains ownership.
+   * @param like_swar_fastpath Whether eligible multi-literal LIKE expressions use the SWAR kernel.
+   * @param expression_caches Query-owned expression caches shared across task-local evaluators. A
+   * null value creates evaluator-local caches.
+   */
+  explicit expression_evaluator(
+    filter_set_predicate filters,
+    rmm::device_async_resource_ref resource_ref = cudf::get_current_device_resource_ref(),
+    ::cuda::stream_ref stream                   = cudf::get_default_stream(),
+    expression_query_policy policy              = {},
+    std::size_t min_ast_size                    = default_min_ast_size,
+    bool like_swar_fastpath                     = false,
+    std::shared_ptr<expression_query_caches const> expression_caches = nullptr);
+
+  /**
    * @brief Non-owning ctor for a pre-filtered list of expressions (e.g. the projection operator's
    * subset of select_list entries that actually need evaluation, after pulling out pure
    * BOUND_REF passthroughs).
@@ -386,7 +423,10 @@ class expression_evaluator {
    * predicate, a CASE WHEN, or an AND/OR operand of one. Only the truth of each row of the result
    * is then meaningful. Under NVRTC_JIT an AND or OR in a condition runs a later operand that can
    * raise only on the rows the earlier operands leave undecided, in one kernel when a kernel can
-   * compute it; anything else is evaluated as a value.
+   * compute it; anything else is evaluated as a value. `filter_set` for the predicate of a Filter
+   * Set: under NVRTC_JIT an AND keeps the Overflow Poison of an operand only on the rows no other
+   * operand excludes, an OR is a condition, and only the truth of each row of the result is
+   * meaningful.
    */
   evaluate_result evaluate(sirius::ast::node const& expr,
                            evaluation_mode mode             = evaluation_mode::AST,
@@ -439,6 +479,9 @@ class expression_evaluator {
                               ///< MATERIALIZE mode to AST mode
   bool _like_swar_fastpath;   ///< Whether eligible multi-literal LIKE expressions use SWAR
   std::shared_ptr<expression_query_caches const> _expression_caches;
+  /// How DuckDB evaluates the predicate of select(): `condition` in a FILTER operator, `filter_set`
+  /// for a scan's Filter Set.
+  nvrtc::operand_position _predicate_position{nvrtc::operand_position::condition};
   like_classification_memo _like_classifications;
   std::size_t _like_shared_cache_lookup_count{0};
   std::size_t _ast_jit_evaluation_count{0};
@@ -685,10 +728,17 @@ class expression_evaluator {
   evaluate_result evaluate(sirius::ast::case_expr const& expr, evaluation_mode mode);
   evaluate_result evaluate(sirius::ast::cast const& expr, evaluation_mode mode);
   evaluate_result evaluate(sirius::ast::comparison const& expr, evaluation_mode mode);
-  // `position` is `condition` only under NVRTC_JIT; see evaluate(node, mode, position).
+  // `position` is other than `value` only under NVRTC_JIT; see evaluate(node, mode, position).
   evaluate_result evaluate(sirius::ast::conjunction const& expr,
                            evaluation_mode mode,
                            nvrtc::operand_position position = nvrtc::operand_position::value);
+  // The AND of a Filter Set on the materialize path: every operand over all rows in a Poison Scope
+  // of its own, and the Overflow Poison of the rows that no operand excludes delivered.
+  evaluate_result evaluate_filter_set(sirius::ast::conjunction const& expr);
+  // The Kleene AND or OR of two operands of a conjunction, either of which may be a scalar.
+  evaluate_result combine_operands(evaluate_result output,
+                                   evaluate_result child,
+                                   sirius::ast::conjunction::kind op);
   evaluate_result evaluate(sirius::ast::function_call const& expr, evaluation_mode mode);
   // Runs the function's libcudf kernel, whose result may be narrower than the declared type.
   evaluate_result evaluate_function_kernel(sirius::ast::function_call const& expr);

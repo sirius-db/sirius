@@ -39,6 +39,8 @@ namespace sirius::nvrtc {
 enum class optional_fragment : std::uint8_t {
   /** @brief The FLOAT or DOUBLE nearest to a DECIMAL that one division cannot convert. */
   decimal_to_float,
+  /** @brief The AND of a Filter Set once one of its filters can carry Overflow Poison. */
+  filter_set,
   /** @brief FLOAT and DOUBLE casts to DECIMAL and to HUGEINT. */
   float_rounding,
 };

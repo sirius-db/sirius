@@ -36,11 +36,13 @@ This document contains definitions of key terms and concepts used throughout the
 
 ## E
 
-**Evaluated Operation** - An operation that DuckDB actually applies to a given row: one not inside a branch that a Row-exact Guard excluded for that row, nor an AND or OR operand that a filter predicate or CASE WHEN condition skipped because the row was already decided. Only an evaluated operation can raise a SQL error.
+**Evaluated Operation** - An operation that DuckDB actually applies to a given row: one not inside a branch that a Row-exact Guard excluded for that row, nor an AND or OR operand that a filter predicate or CASE WHEN condition skipped because the row was already decided, nor in a filter of a Filter Set for a row that another filter of the set excludes. Only an evaluated operation can raise a SQL error.
 
 **Expression Evaluator Strategy** - The per-query choice of how Sirius evaluates expressions on the GPU: `materialize`, `ast_interpret`, `ast_jit`, or `nvrtc_jit`.
 
 ## F
+
+**Filter Set** - The filters DuckDB pushed into one scan, which it runs as separate filters, cheapest first, skipping row groups by zone map. Sirius evaluates their AND as the scan's predicate, in which a row that any filter excludes raises no Overflow Poison.
 
 ## G
 

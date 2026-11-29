@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
 
@@ -136,6 +137,24 @@ class poison_mask {
                                           poison_mask failing,
                                           ::cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Returns @p condition with TRUE in place of its value on the poisoned rows.
+   *
+   * This is how the AND of a Filter Set keeps a filter's poisoned rows from being excluded by that
+   * filter itself: only another filter of the set may exclude them.
+   *
+   * @param condition One BOOL8 value per row, whose value at a poisoned row is not read.
+   * @param stream The stream on which to order the device work.
+   * @param mr The device memory resource of the returned column.
+   * @return A copy of @p condition for the empty mask.
+   * @throws internal_exception if the mask is non-empty and does not cover exactly the rows of @p
+   * condition.
+   */
+  [[nodiscard]] std::unique_ptr<cudf::column> true_where_poisoned(
+    cudf::column_view const& condition,
+    ::cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr) const;
 
  private:
   std::unique_ptr<rmm::device_buffer> _bits;  ///< Null exactly when no row is poisoned.

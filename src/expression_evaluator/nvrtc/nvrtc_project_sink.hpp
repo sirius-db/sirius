@@ -77,8 +77,8 @@ enum class poison_delivery : std::uint8_t {
  */
 struct project_sink_mode {
   /**
-   * @brief How DuckDB evaluates the expressions. `condition` translates each with
-   * `translation_context::produce_condition`, so only the truth of each output is meaningful.
+   * @brief How DuckDB evaluates the expressions, which `translation_context::produce_at` translates
+   * accordingly. Under `condition` and `filter_set` only the truth of each output is meaningful.
    */
   operand_position roots{operand_position::value};
   /** @brief Where the Overflow Poison of the outputs goes. */
@@ -137,15 +137,19 @@ struct filter_sink_result {
  * @param stream The CUDA stream on which to allocate outputs and launch the kernel.
  * @param mr The device memory resource used for output column allocations.
  * @param options Boundary map, LIKE policy, constant pool cache, and fused multiply-add choice.
+ * @param predicate_position How DuckDB evaluates @p predicate: `condition` for the predicate of a
+ * FILTER operator, `filter_set` for the AND of a scan's Filter Set.
  * @return The surviving rows of @p projected_input, the survivors when requested, and the
  *         translation statistics.
  */
-[[nodiscard]] filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
-                                                      cudf::table_view const& input,
-                                                      cudf::table_view const& projected_input,
-                                                      bool want_survivors,
-                                                      ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref mr,
-                                                      sink_options const& options = {});
+[[nodiscard]] filter_sink_result evaluate_filter_sink(
+  sirius::ast::node const& predicate,
+  cudf::table_view const& input,
+  cudf::table_view const& projected_input,
+  bool want_survivors,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  sink_options const& options         = {},
+  operand_position predicate_position = operand_position::condition);
 
 }  // namespace sirius::nvrtc

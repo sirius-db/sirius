@@ -117,4 +117,20 @@ poison_mask poison_mask::select(cudf::column_view const& selector,
   return result;
 }
 
+std::unique_ptr<cudf::column> poison_mask::true_where_poisoned(
+  cudf::column_view const& condition,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr) const
+{
+  if (empty()) { return std::make_unique<cudf::column>(condition, stream, mr); }
+  if (_num_rows != condition.size()) {
+    throw internal_exception("[nvrtc] a Poison Mask over {} rows cannot be applied to {} rows",
+                             _num_rows,
+                             condition.size());
+  }
+  auto const poisoned = cudf::mask_to_bools(bits(), 0, _num_rows, stream, mr);
+  cudf::numeric_scalar<bool> const is_true{true, true, stream, mr};
+  return cudf::copy_if_else(is_true, condition, poisoned->view(), stream, mr);
+}
+
 }  // namespace sirius::nvrtc

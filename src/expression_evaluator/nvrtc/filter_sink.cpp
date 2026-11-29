@@ -364,7 +364,8 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
                                         bool want_survivors,
                                         ::cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr,
-                                        sink_options const& options)
+                                        sink_options const& options,
+                                        operand_position predicate_position)
 {
   auto const num_rows = input.num_rows();
   if (num_rows == 0) {
@@ -375,7 +376,7 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
 
   translation_context ctx(
     input, options.boundary_map, like_policy{options.like_swar_fastpath, options.classify_like});
-  auto const pred_reg = ctx.produce_condition(predicate);
+  auto const pred_reg = ctx.produce_at(predicate, predicate_position);
 
   // status_and_counts: [0] = status flags,
   //                    [1] = total survivors (written by the predicate kernel for a single tile, by

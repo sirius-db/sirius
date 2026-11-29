@@ -811,28 +811,33 @@ register_value translation_context::produce_between(sirius::ast::between const& 
 register_value translation_context::produce_conjunction(sirius::ast::conjunction const& expr,
                                                         operand_position position)
 {
-  bool const in_condition    = (position == operand_position::condition);
-  auto const produce_operand = [&](sirius::ast::node const& operand) {
-    return in_condition ? produce_condition(operand) : produce(operand);
-  };
   auto const var_name = next_var_name();
-  auto const first    = produce_operand(*expr.children.front());
+  auto const first    = produce_at(*expr.children.front(), position);
   emit_reg_val_assign("bool", var_name, first.var_name);
 
-  bool non_null        = first.is_statically_non_null;
-  bool can_ovf         = first.can_overflow;
-  bool const is_and    = (expr.op == sirius::ast::conjunction::kind::op_and);
-  char const* fn_name  = is_and ? "eval_kleene_and" : "eval_kleene_or";
-  char const* guard_fn = !is_and
-                           ? "kleene_or_may_change"
-                           : (in_condition ? "condition_and_continues" : "kleene_and_may_change");
-  auto const guard     = format("{}({})", guard_fn, var_name);
-
+  bool non_null     = first.is_statically_non_null;
+  bool can_ovf      = first.can_overflow;
+  bool const is_and = (expr.op == sirius::ast::conjunction::kind::op_and);
   for (auto it = std::next(expr.children.begin()); it != expr.children.end(); ++it) {
+    // In a Filter Set, the poison of an earlier filter does not decide the row: this filter may
+    // still exclude it. Until a filter can overflow, the accumulator carries no poison and the
+    // steps are those of a condition.
+    bool const drops_excluded_poison = position == operand_position::filter_set && can_ovf;
+    if (drops_excluded_poison) { require_fragment(optional_fragment::filter_set); }
+    char const* fn_name  = !is_and                 ? "eval_kleene_or"
+                           : drops_excluded_poison ? "filter_set_and"
+                                                   : "eval_kleene_and";
+    char const* guard_fn = !is_and                               ? "kleene_or_may_change"
+                           : drops_excluded_poison               ? "!filter_set_excludes"
+                           : position == operand_position::value ? "kleene_and_may_change"
+                                                                 : "condition_and_continues";
+
     auto const mark = mark_operand();
-    auto const rhs  = produce_operand(**it);
+    auto const rhs  = produce_at(**it, position);
     emit_line(format("{0} = {1}({0}, {2});", var_name, fn_name, rhs.var_name));
-    if (skips_decided_rows(mark, rhs, position)) { guard_since(mark, guard); }
+    if (skips_decided_rows(mark, rhs, position)) {
+      guard_since(mark, format("{}({})", guard_fn, var_name));
+    }
     non_null = non_null && rhs.is_statically_non_null;
     can_ovf  = can_ovf || rhs.can_overflow;
   }
@@ -1559,8 +1564,23 @@ bool translation_context::is_boundary_column(sirius::ast::node const& expr) cons
 
 register_value translation_context::produce_condition(sirius::ast::node const& expr)
 {
-  if (!expr.holds<sirius::ast::conjunction>() || is_boundary_column(expr)) { return produce(expr); }
-  return produce_conjunction(expr.get<sirius::ast::conjunction>(), operand_position::condition);
+  return produce_at(expr, operand_position::condition);
+}
+
+register_value translation_context::produce_at(sirius::ast::node const& expr,
+                                               operand_position position)
+{
+  if (position == operand_position::value || !expr.holds<sirius::ast::conjunction>() ||
+      is_boundary_column(expr)) {
+    return produce(expr);
+  }
+  auto const& conjunction = expr.get<sirius::ast::conjunction>();
+  // Only the AND of a Filter Set joins filters; an OR is one filter, which DuckDB runs with
+  // `Select`.
+  if (conjunction.op != sirius::ast::conjunction::kind::op_and) {
+    position = operand_position::condition;
+  }
+  return produce_conjunction(conjunction, position);
 }
 
 register_value translation_context::produce(sirius::ast::node const& expr)

@@ -16,8 +16,9 @@
 
 /**
  * @file test_nvrtc_overflow_poison.cpp
- * @brief Overflow Poison in `NVRTC_JIT` evaluation: which rows raise, what a NULL row decides, and
- * Poison Scopes whose guard and guarded operation are in different kernels.
+ * @brief Overflow Poison in `NVRTC_JIT` evaluation: which rows raise, what a NULL row decides,
+ * Poison Scopes whose guard and guarded operation are in different kernels, and the filters of a
+ * Filter Set.
  */
 
 // test
@@ -47,6 +48,7 @@
 // cudf, etc.
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/stream_compaction.hpp>
 
 // standard library
 #include <algorithm>
@@ -1073,4 +1075,301 @@ TEST_CASE_METHOD(
   (void)exec.evaluate(clean.view());
   (void)exec.evaluate(poisoned.view());
   CHECK(cache.size() == 3);
+}
+
+namespace {
+
+/** `a + b > 0`, which carries Overflow Poison where the sum overflows. */
+[[nodiscard]] std::unique_ptr<ast_node> sum_is_positive()
+{
+  return make_cmp(sirius::comparison_type::gt, a_plus_b(), make_int_const(0));
+}
+/** `CAST(a AS SMALLINT) >= 0`, which carries Overflow Poison where `a` is past SMALLINT. */
+[[nodiscard]] std::unique_ptr<ast_node> narrowed_a_is_not_negative()
+{
+  return make_cmp(sirius::comparison_type::ge,
+                  make_cast(ref_a(), logical_type::make(type_id::SMALLINT), false),
+                  make_int_const(0));
+}
+/** `a >= 0`, TRUE on every row of the tables below. */
+[[nodiscard]] std::unique_ptr<ast_node> a_is_not_negative()
+{
+  return make_cmp(sirius::comparison_type::ge, ref_a(), make_int_const(0));
+}
+/** `b < 100`, FALSE exactly on the rows whose `a + b` overflows. */
+[[nodiscard]] std::unique_ptr<ast_node> b_is_small()
+{
+  return make_cmp(sirius::comparison_type::lt, ref_b(), make_int_const(100));
+}
+
+/** What the error names when `CAST(a AS SMALLINT)` overflows. */
+constexpr char const* narrowing_site = "CAST(INTEGER AS SMALLINT)";
+/** What the error names when `a % g` divides by zero. */
+constexpr char const* modulo_site = "INTEGER % INTEGER";
+
+/** A row on which `a % g` divides by zero and `b < 100` is FALSE. */
+constexpr guard_row excluded_zero_divisor{0, 5, int32_max};
+/** A row on which `a % g` divides by zero and `b < 100` is TRUE. */
+constexpr guard_row exposed_zero_divisor{0, 5, 7};
+
+/** The two outcomes a Filter Set test requires of `NVRTC_JIT`, through every entry point. */
+struct filter_set_test : poison_scope_test {
+  /**
+   * Requires that the Filter Set @p predicate raises nothing over @p input and selects the rows
+   * that `MATERIALIZE` selects, which wraps an operation on the rows another filter excludes.
+   */
+  void require_selects(ast_node const& predicate, cudf::table_view const& input) const
+  {
+    std::array<cudf::size_type, 2> const output{1, 3};
+    exp_executor oracle(predicate, mr, stream, materialize_policy);
+    std::unique_ptr<cudf::column> expected_survivors;
+    auto const expected_projection =
+      oracle.select_with_survivors(input, output, expected_survivors);
+    auto const expected = oracle.select(input);
+
+    exp_executor jit(sirius::filter_set_predicate{&predicate}, mr, stream, nvrtc_policy);
+    expect_tables_equal(jit.select(input)->view(), expected->view());
+    expect_tables_equal(jit.select(input, output)->view(), expected_projection->view());
+    std::unique_ptr<cudf::column> survivors;
+    expect_tables_equal(jit.select_with_survivors(input, output, survivors)->view(),
+                        expected_projection->view());
+    expect_columns_equal(survivors->view(), expected_survivors->view());
+    // The mask a scan folds its dynamic filters into: only the truth of a row is meaningful.
+    auto const mask = jit.evaluate(input);
+    expect_tables_equal(cudf::apply_boolean_mask(input, mask->view().column(0), stream, mr)->view(),
+                        expected->view());
+  }
+
+  /** Requires that the Filter Set @p predicate over @p input raises an error naming @p sites. */
+  void require_raises(ast_node const& predicate,
+                      cudf::table_view const& input,
+                      std::initializer_list<std::string> sites) const
+  {
+    std::array<cudf::size_type, 1> const output{1};
+    std::unique_ptr<cudf::column> survivors;
+    exp_executor jit(sirius::filter_set_predicate{&predicate}, mr, stream, nvrtc_policy);
+    for (auto const& site : sites) {
+      auto const names_site =
+        Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring(site));
+      REQUIRE_THROWS_MATCHES(jit.select(input), sirius::invalid_input_exception, names_site);
+      REQUIRE_THROWS_MATCHES(
+        jit.select(input, output), sirius::invalid_input_exception, names_site);
+      REQUIRE_THROWS_MATCHES(jit.select_with_survivors(input, output, survivors),
+                             sirius::invalid_input_exception,
+                             names_site);
+      REQUIRE_THROWS_MATCHES(jit.evaluate(input), sirius::invalid_input_exception, names_site);
+    }
+  }
+
+  /** Requires that @p predicate over @p input raises as the predicate of a FILTER operator. */
+  void require_filter_operator_raises(ast_node const& predicate,
+                                      cudf::table_view const& input) const
+  {
+    exp_executor jit(predicate, mr, stream, nvrtc_policy);
+    REQUIRE_THROWS_AS(jit.select(input), sirius::invalid_input_exception);
+  }
+};
+
+/** A Filter Set whose poisoned rows another filter excludes in `guarded_rows()`. */
+struct excluded_poison_shape {
+  std::string name;
+  std::unique_ptr<ast_node> predicate;
+  bool fused;  ///< Whether a FilterSink kernel computes the predicate.
+  /** Whether the same AND raises in a FILTER operator, whose operands run in written order. */
+  bool raises_in_written_order;
+};
+
+[[nodiscard]] std::vector<excluded_poison_shape> excluded_poison_shapes()
+{
+  using kind = sirius::ast::conjunction::kind;
+  std::vector<excluded_poison_shape> shapes;
+  shapes.push_back(
+    {"a + b > 0 AND g = 1", conjunction_of(kind::op_and, sum_is_positive(), g_is_1()), true, true});
+  shapes.push_back({"g = 1 AND a + b > 0",
+                    conjunction_of(kind::op_and, g_is_1(), sum_is_positive()),
+                    true,
+                    false});
+  shapes.push_back(
+    {"(a + b > 0 AND a >= 0) AND g = 1",
+     conjunction_of(kind::op_and,
+                    conjunction_of(kind::op_and, sum_is_positive(), a_is_not_negative()),
+                    g_is_1()),
+     true,
+     true});
+  shapes.push_back({"a >= 0 AND (a + b > 0 AND g = 1)",
+                    conjunction_of(kind::op_and,
+                                   a_is_not_negative(),
+                                   conjunction_of(kind::op_and, sum_is_positive(), g_is_1())),
+                    true,
+                    true});
+  // Inside the OR the written order holds: `a + b` runs first. The set drops its poison outside.
+  shapes.push_back(
+    {"(a + b > 0 OR b = 5) AND g = 1",
+     conjunction_of(
+       kind::op_and,
+       conjunction_of(kind::op_or,
+                      sum_is_positive(),
+                      make_cmp(sirius::comparison_type::equal, ref_b(), make_int_const(5))),
+       g_is_1()),
+     true,
+     true});
+  // The first filter is a Materialization Boundary, whose Poison Mask the kernel reads.
+  shapes.push_back({"upper(CAST(a + b AS VARCHAR)) <> 'X' AND g = 1",
+                    conjunction_of(kind::op_and,
+                                   make_cmp(sirius::comparison_type::not_equal,
+                                            upper_of(as_text(a_plus_b())),
+                                            make_str_const("X")),
+                                   g_is_1()),
+                    true,
+                    true});
+  // No kernel computes DATE + INTEGER, so the materialize path joins the filters.
+  shapes.push_back({"d + (a % g) > DATE '2000-01-01' AND g <> 0",
+                    conjunction_of(kind::op_and, d_plus_a_mod_g_is_later(), g_is_not_0()),
+                    false,
+                    true});
+  // The materialize path joins a filter with an AND that a Nested Kernel computes.
+  shapes.push_back({"d + (a % g) > DATE '2000-01-01' AND (a + b > 0 AND g = 1)",
+                    conjunction_of(kind::op_and,
+                                   d_plus_a_mod_g_is_later(),
+                                   conjunction_of(kind::op_and, sum_is_positive(), g_is_1())),
+                    false,
+                    true});
+  return shapes;
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(
+  filter_set_test,
+  "nvrtc_jit - a Filter Set drops the Overflow Poison of the rows another filter excludes",
+  "[expression_evaluator][nvrtc_jit][sql_errors][filter_set]")
+{
+  auto const guarded = table_of(guarded_rows());
+  auto const empty   = table_of({});
+  for (auto const& shape : excluded_poison_shapes()) {
+    CAPTURE(shape.name);
+    REQUIRE(sirius::nvrtc::plan_filter_sink(*shape.predicate, guarded.view()).has_value() ==
+            shape.fused);
+    require_selects(*shape.predicate, guarded.view());
+    require_selects(*shape.predicate, empty.view());
+    if (shape.raises_in_written_order) {
+      require_filter_operator_raises(*shape.predicate, guarded.view());
+    }
+  }
+}
+
+TEST_CASE_METHOD(filter_set_test,
+                 "nvrtc_jit - a Filter Set raises for a poisoned row that no filter excludes",
+                 "[expression_evaluator][nvrtc_jit][sql_errors][filter_set]")
+{
+  using kind = sirius::ast::conjunction::kind;
+
+  SECTION("in every order of three filters")
+  {
+    auto const guarded = table_of(guarded_rows());
+    auto const exposed = table_of(exposed_rows());
+    std::array<std::function<std::unique_ptr<ast_node>()>, 3> const filters{
+      sum_is_positive, g_is_1, a_is_not_negative};
+    std::array<std::size_t, 3> order{0, 1, 2};
+    do {
+      CAPTURE(order);
+      auto const predicate =
+        conjunction_of(kind::op_and, filters[order[0]](), filters[order[1]](), filters[order[2]]());
+      require_selects(*predicate, guarded.view());
+      require_raises(*predicate, exposed.view(), {sum_site});
+    } while (std::ranges::next_permutation(order).found);
+  }
+
+  SECTION("for every shape, where the row passes the other filters")
+  {
+    auto const exposed = table_of(exposed_rows());
+    for (auto const& shape : excluded_poison_shapes()) {
+      if (!shape.fused) { continue; }
+      CAPTURE(shape.name);
+      require_raises(*shape.predicate, exposed.view(), {sum_site});
+    }
+    // `a % g` divides by zero only where `g <> 0` excludes the row, so another filter exposes it.
+    auto const zero_divisors = table_of(guard_rows_with(100, {3, 64}, exposed_zero_divisor));
+    require_raises(*conjunction_of(kind::op_and, d_plus_a_mod_g_is_later(), b_is_small()),
+                   zero_divisors.view(),
+                   {modulo_site});
+    require_raises(*conjunction_of(kind::op_and,
+                                   d_plus_a_mod_g_is_later(),
+                                   conjunction_of(kind::op_and, a_is_not_negative(), b_is_small())),
+                   zero_divisors.view(),
+                   {modulo_site});
+  }
+
+  SECTION("two filters poisoned on one row")
+  {
+    // `a + b` and `CAST(a AS SMALLINT)` both overflow on rows 0, 40 and 99, where `g = 1`.
+    auto const table = table_of(guard_rows_with(100, {0, 40, 99}, exposed_poison));
+    for (bool const sum_first : {true, false}) {
+      CAPTURE(sum_first);
+      auto const two_poisoned_and = [&](std::unique_ptr<ast_node> third) {
+        return sum_first ? conjunction_of(kind::op_and,
+                                          sum_is_positive(),
+                                          narrowed_a_is_not_negative(),
+                                          std::move(third))
+                         : conjunction_of(kind::op_and,
+                                          std::move(third),
+                                          narrowed_a_is_not_negative(),
+                                          sum_is_positive());
+      };
+      // Neither poisoned filter excludes the row for the other; the third filter does for both.
+      require_selects(*two_poisoned_and(b_is_small()), table.view());
+      require_raises(
+        *two_poisoned_and(a_is_not_negative()), table.view(), {sum_site, narrowing_site});
+    }
+  }
+}
+
+TEST_CASE_METHOD(filter_set_test,
+                 "nvrtc_jit - a Filter Set drops and keeps Overflow Poison in any batch shape",
+                 "[expression_evaluator][nvrtc_jit][sql_errors][filter_set]")
+{
+  using kind = sirius::ast::conjunction::kind;
+  auto const count =
+    GENERATE(std::size_t{1}, std::size_t{31}, std::size_t{32}, std::size_t{33}, std::size_t{1025});
+  // Where the poisoned rows are: the first row, the last row, or either side of a bitmask word.
+  enum class placement { first, last, edges };
+  auto const where = GENERATE(placement::first, placement::last, placement::edges);
+  auto const lead  = GENERATE(std::size_t{0}, std::size_t{5});
+  // Whether one kernel computes the predicate, or the materialize path joins the filters.
+  auto const fused = GENERATE(true, false);
+  CAPTURE(count, static_cast<int>(where), lead, fused);
+
+  auto const predicate = fused
+                           ? conjunction_of(kind::op_and, sum_is_positive(), g_is_1())
+                           : conjunction_of(kind::op_and, d_plus_a_mod_g_is_later(), b_is_small());
+  auto const excluded  = fused ? guarded_poison : excluded_zero_divisor;
+  auto const exposed   = fused ? exposed_poison : exposed_zero_divisor;
+
+  auto const rows_with = [&](guard_row poisoned) {
+    std::vector<guard_row> body;
+    switch (where) {
+      case placement::first: body = guard_rows_with(count, {0}, poisoned); break;
+      case placement::last: body = guard_rows_with(count, {count - 1}, poisoned); break;
+      case placement::edges:
+        body = guard_rows_with(count, {31, 32, 63, 64, 1023, 1024}, poisoned);
+        break;
+    }
+    // The rows before a sliced input raise if anything reads them.
+    std::vector<guard_row> rows(lead, exposed);
+    rows.insert(rows.end(), body.begin(), body.end());
+    return rows;
+  };
+  auto const sliced = [&](cudf::table const& table) {
+    return cudf::slice(
+             table.view(),
+             {static_cast<cudf::size_type>(lead), static_cast<cudf::size_type>(lead + count)},
+             stream)
+      .front();
+  };
+
+  require_selects(*predicate, sliced(table_of(rows_with(excluded))));
+  if (where != placement::edges || count > 31) {
+    require_raises(
+      *predicate, sliced(table_of(rows_with(exposed))), {fused ? sum_site : modulo_site});
+  }
 }

@@ -45,5 +45,6 @@
 // The optional fragments (`optional_fragment` in `device_runtime.hpp`). Each may use every fragment
 // above and no other optional fragment.
 #include "optional/decimal_to_float.cuh"
+#include "optional/filter_set.cuh"
 #include "optional/float_rounding.cuh"
 // clang-format on
