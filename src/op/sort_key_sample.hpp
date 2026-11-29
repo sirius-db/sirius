@@ -41,19 +41,23 @@ namespace sirius::op {
  * @brief Evenly spaced key rows of the sorted batches of one sort, kept in host memory.
  *
  * Every batch gives the rows at one common stride, so each kept row stands for the same number
- * of input rows. The stride is a power of two. It doubles until at most max_key_rows() rows are
- * kept, and the rows taken at a smaller stride are then thinned to it. The rows kept at a stride
- * are among those kept at every smaller stride, so the kept rows depend only on the batches, not
- * on the order they are added in.
+ * of input rows. The stride is a power of two. It doubles until at most max_key_rows() rows and
+ * max_key_bytes() bytes are kept, and the rows taken at a smaller stride are then thinned to it.
+ * The rows kept at a stride are among those kept at every smaller stride, so the kept rows depend
+ * only on the batches, not on the order they are added in.
  *
  * Thread safe.
  */
 class sort_key_sample {
  public:
   static constexpr std::size_t default_max_key_rows = 1048576;
+  //! Reached by wide keys only. The boundary task holds the kept rows on its GPU twice, copied
+  //! and merged.
+  static constexpr std::size_t default_max_key_bytes = std::size_t{256} << 20;
 
-  //! @throws std::invalid_argument if @p max_key_rows is zero.
-  explicit sort_key_sample(std::size_t max_key_rows = default_max_key_rows);
+  //! @throws std::invalid_argument if @p max_key_rows or @p max_key_bytes is zero.
+  explicit sort_key_sample(std::size_t max_key_rows  = default_max_key_rows,
+                           std::size_t max_key_bytes = default_max_key_bytes);
 
   //! Position of the first row kept at @p stride, which must be a power of two.
   [[nodiscard]] static constexpr std::size_t first_row(std::size_t stride) noexcept
@@ -98,9 +102,12 @@ class sort_key_sample {
   [[nodiscard]] totals seen() const;
   [[nodiscard]] std::size_t stride() const;
   [[nodiscard]] std::size_t max_key_rows() const noexcept { return _max_key_rows; }
+  [[nodiscard]] std::size_t max_key_bytes() const noexcept { return _max_key_bytes; }
 
   //! Key rows held in host memory: at most max_key_rows() while no add() is running.
   [[nodiscard]] std::size_t host_key_rows() const;
+  //! Their bytes: at most max_key_bytes() while no add() is running.
+  [[nodiscard]] std::size_t host_key_bytes() const;
 
   //! Later add() calls keep nothing.
   void close() noexcept { _closed.store(true, std::memory_order_release); }
@@ -136,12 +143,16 @@ class sort_key_sample {
 
   //! Key rows held in host memory. Caller holds _mutex.
   [[nodiscard]] std::size_t held_key_rows() const;
+  //! Their bytes. Caller holds _mutex.
+  [[nodiscard]] std::size_t held_key_bytes() const;
 
-  //! Thin the rows taken at a smaller stride than the current one until the held rows fit the cap.
+  //! Thin the held rows until they fit both caps: the rows taken at a smaller stride than the
+  //! current one, then all of them at a doubled stride while their bytes do not fit.
   //! One caller thins at a time; the others return and leave the rows they added to it.
   void thin_held_rows(cucascade::memory::memory_space& space, ::cuda::stream_ref stream);
 
   std::size_t _max_key_rows;
+  std::size_t _max_key_bytes;
   mutable std::mutex _mutex;
   std::unordered_map<std::uint64_t, std::shared_ptr<piece const>> _pieces;
   totals _seen;

@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <exception>
 #include <numeric>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -102,6 +103,38 @@ std::vector<std::int32_t> rows_at(std::vector<run> const& runs, std::size_t stri
   return values;
 }
 
+//! @p value as a key of @p key_bytes bytes that sorts as the number does.
+std::string long_key(std::int32_t value, std::size_t key_bytes)
+{
+  auto const digits = std::to_string(value);
+  return std::string(key_bytes - digits.size(), '0') + digits;
+}
+
+std::shared_ptr<cucascade::data_batch> sorted_long_key_batch(cucascade::memory::memory_space& space,
+                                                             run const& values,
+                                                             std::size_t key_bytes)
+{
+  std::vector<std::string> column;
+  column.reserve(values.rows);
+  for (std::size_t row = 0; row < values.rows; ++row) {
+    column.push_back(long_key(values.first + static_cast<std::int32_t>(row), key_bytes));
+  }
+  return make_string_batch(space, column);
+}
+
+std::vector<std::string> kept_long_keys(sort_key_sample const& sample,
+                                        cucascade::memory::memory_space& space)
+{
+  auto const keys = sample.on_device(space, cudf::get_default_stream());
+  std::vector<std::string> values;
+  for (auto const& table : keys.tables) {
+    auto const part = copy_column_to_host<std::string>(table.column(0));
+    values.insert(values.end(), part.begin(), part.end());
+  }
+  std::sort(values.begin(), values.end());
+  return values;
+}
+
 }  // namespace
 
 TEST_CASE("Sort key rows kept at a stride are among those kept at smaller strides",
@@ -118,6 +151,7 @@ TEST_CASE("Sort key rows kept at a stride are among those kept at smaller stride
     CHECK(sort_key_sample::key_row_count(first + stride + 1, stride) == 2);
   }
   CHECK_THROWS_AS(sort_key_sample(0), std::invalid_argument);
+  CHECK_THROWS_AS(sort_key_sample(1024, 0), std::invalid_argument);
 }
 
 TEST_CASE("Sort key sample keeps every key row of a small input", "[sort_key_sample]")
@@ -194,6 +228,46 @@ TEST_CASE("Sort key sample holds at most its cap of key rows in host memory", "[
   REQUIRE(stride > 16);
   CHECK(sample.stride() == stride);
   CHECK(kept(sample, *space) == rows_at(runs, stride));
+}
+
+TEST_CASE("Sort key sample thins long keys until their bytes fit, whatever the order",
+          "[sort_key_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  constexpr std::size_t max_key_rows  = 1024;
+  constexpr std::size_t key_bytes     = 1024;
+  constexpr std::size_t max_key_bytes = 64 * key_bytes;
+  constexpr std::size_t stride        = 16;
+  std::vector<run> const runs{{0, 200}, {1000, 60}, {2000, 500}};
+  // The row cap keeps every row. The keys of half the stride do not fit the bytes.
+  REQUIRE(smallest_stride(runs, max_key_rows) == 1);
+  REQUIRE(rows_at(runs, stride / 2).size() * key_bytes > max_key_bytes);
+  REQUIRE(rows_at(runs, stride).size() * key_bytes < max_key_bytes);
+
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  for (auto const& r : runs) {
+    batches.push_back(sorted_long_key_batch(*space, r, key_bytes));
+  }
+  sort_key_sample forward(max_key_rows, max_key_bytes);
+  for (auto const& batch : batches) {
+    add(forward, *batch, *space);
+    CHECK(forward.host_key_bytes() <= max_key_bytes);
+  }
+  sort_key_sample backward(max_key_rows, max_key_bytes);
+  for (auto it = batches.rbegin(); it != batches.rend(); ++it) {
+    add(backward, **it, *space);
+    CHECK(backward.host_key_bytes() <= max_key_bytes);
+  }
+
+  std::vector<std::string> expected;
+  for (auto const value : rows_at(runs, stride)) {
+    expected.push_back(long_key(value, key_bytes));
+  }
+  CHECK(forward.stride() == stride);
+  CHECK(backward.stride() == stride);
+  CHECK(kept_long_keys(forward, *space) == expected);
+  CHECK(kept_long_keys(backward, *space) == expected);
 }
 
 TEST_CASE("Sort key sample holds its cap when several threads add batches", "[sort_key_sample]")

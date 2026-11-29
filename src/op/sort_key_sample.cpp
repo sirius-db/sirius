@@ -104,10 +104,14 @@ std::unique_ptr<rmm::device_buffer> to_device(std::vector<std::uint8_t> const& d
 
 }  // namespace
 
-sort_key_sample::sort_key_sample(std::size_t max_key_rows) : _max_key_rows(max_key_rows)
+sort_key_sample::sort_key_sample(std::size_t max_key_rows, std::size_t max_key_bytes)
+  : _max_key_rows(max_key_rows), _max_key_bytes(max_key_bytes)
 {
   if (max_key_rows == 0) {
     throw std::invalid_argument("[sort_key_sample] max_key_rows must be positive");
+  }
+  if (max_key_bytes == 0) {
+    throw std::invalid_argument("[sort_key_sample] max_key_bytes must be positive");
   }
 }
 
@@ -181,6 +185,15 @@ std::size_t sort_key_sample::held_key_rows() const
   return held;
 }
 
+std::size_t sort_key_sample::held_key_bytes() const
+{
+  std::size_t held = 0;
+  for (auto const& [id, entry] : _pieces) {
+    held += entry->data.size();
+  }
+  return held;
+}
+
 void sort_key_sample::thin_held_rows(cucascade::memory::memory_space& space,
                                      ::cuda::stream_ref stream)
 {
@@ -197,12 +210,20 @@ void sort_key_sample::thin_held_rows(cucascade::memory::memory_space& space,
       std::vector<std::shared_ptr<piece const>> dense;
       {
         std::lock_guard lock(_mutex);
-        // At the current stride the rows fit, so past the cap some piece is denser than that.
-        if (!_closed.load(std::memory_order_acquire) && held_key_rows() > _max_key_rows) {
-          stride = _stride;
+        if (!_closed.load(std::memory_order_acquire) &&
+            (held_key_rows() > _max_key_rows || held_key_bytes() > _max_key_bytes)) {
           for (auto const& [id, entry] : _pieces) {
-            if (entry->stride < stride) { dense.push_back(entry); }
+            if (entry->stride < _stride) { dense.push_back(entry); }
           }
+          // At the current stride the rows fit. The bytes are known only once the rows are taken,
+          // so the stride doubles for them when every piece is at it and they still do not fit.
+          if (dense.empty()) {
+            _stride *= 2;
+            for (auto const& [id, entry] : _pieces) {
+              dense.push_back(entry);
+            }
+          }
+          stride = _stride;
         }
         // Stops in the step that finds nothing to thin, so no rows added meanwhile are missed.
         if (dense.empty()) {
@@ -255,6 +276,12 @@ std::size_t sort_key_sample::host_key_rows() const
 {
   std::lock_guard lock(_mutex);
   return held_key_rows();
+}
+
+std::size_t sort_key_sample::host_key_bytes() const
+{
+  std::lock_guard lock(_mutex);
+  return held_key_bytes();
 }
 
 void sort_key_sample::clear()
