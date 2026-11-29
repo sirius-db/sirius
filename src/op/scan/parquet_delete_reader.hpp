@@ -60,11 +60,13 @@ struct parquet_delete_read_options {
 using parquet_delete_bind =
   std::function<std::vector<uint64_t>(std::vector<parquet_delete_column> const&, uint64_t)>;
 
-using parquet_delete_consumer = std::function<void(duckdb::DataChunk&)>;
+// @p row_group is the index, in the file, of the row group the batch was decoded from.
+using parquet_delete_consumer = std::function<void(duckdb::DataChunk&, uint64_t row_group)>;
 
 // The factory runs on the caller's thread once per worker. Each consumer receives
 // batches from its worker only. Consumers may overlap. A callback admitted
-// before a peer publishes failure may finish. Batches across workers are unordered.
+// before a peer publishes failure may finish. One worker decodes a whole row group, so
+// its batches arrive in file order; row groups are unordered, across and within workers.
 // Stop and identity callbacks must be safe to invoke concurrently. All workers
 // use the caller's ClientContext and finish before this call returns or throws.
 // The caller owns the active query/transaction needed for filesystem secret lookup.

@@ -653,7 +653,7 @@ void check_footer_cache_consumers(bool bypass,
         return std::vector<uint64_t>{1};
       },
       [&] {
-        return [&](duckdb::DataChunk& chunk) {
+        return [&](duckdb::DataChunk& chunk, uint64_t) {
           for (duckdb::idx_t row = 0; row < chunk.size(); ++row) {
             positions.push_back(chunk.GetValue(0, row).GetValue<int64_t>());
           }
@@ -1123,7 +1123,7 @@ TEST_CASE("Sirius S3 Parquet position delete reader preserves results and admiss
         return std::vector<uint64_t>{1};
       },
       [&] {
-        return [&](duckdb::DataChunk& chunk) {
+        return [&](duckdb::DataChunk& chunk, uint64_t) {
           std::lock_guard lock(consume_mutex);
           for (duckdb::idx_t i = 0; i < chunk.size(); ++i)
             pending.push_back(chunk.GetValue(0, i).GetValue<int64_t>());

@@ -350,6 +350,22 @@ struct equality_build_resources {
   cucascade::memory::memory_space const* space = nullptr;
 };
 
+/// The positions one worker read for one data file out of one row group of a position-delete file.
+struct position_delete_run {
+  uint64_t row_group;
+  std::string data_file;
+  std::vector<int64_t> positions;
+};
+
+/// Appends @p runs to @p positions_by_data_file in row-group order, the order the delete file
+/// stores them in. The runs of one row group must already be in the order they were read.
+void append_position_delete_runs(
+  std::vector<position_delete_run> runs,
+  std::unordered_map<std::string, std::vector<int64_t>>& positions_by_data_file);
+
+/// Sorts @p positions unless they already ascend. Returns whether it sorted.
+bool sort_delete_positions_if_unordered(std::vector<int64_t>& positions);
+
 /**
  * @brief Load immutable legacy delete payloads from this scan's supplied discovery.
  *
