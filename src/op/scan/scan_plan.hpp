@@ -85,7 +85,25 @@ struct scan_column_layout {
  * but are not in the final output layout, so they are dropped after filter evaluation.
  */
 struct scan_plan {
-  enum class parquet_virtual_column_kind : std::uint8_t { FILENAME, FILE_INDEX, FILE_ROW_NUMBER };
+  /// ROW_ID and LAST_UPDATED_SEQUENCE_NUMBER are the row-lineage columns of an Iceberg V3 table.
+  enum class parquet_virtual_column_kind : std::uint8_t {
+    FILENAME,
+    FILE_INDEX,
+    FILE_ROW_NUMBER,
+    ROW_ID,
+    LAST_UPDATED_SEQUENCE_NUMBER
+  };
+  /// True for a kind computed from a row's position in its file.
+  static constexpr bool reads_row_position(parquet_virtual_column_kind kind)
+  {
+    return kind == parquet_virtual_column_kind::FILE_ROW_NUMBER ||
+           kind == parquet_virtual_column_kind::ROW_ID;
+  }
+  static constexpr bool is_row_lineage(parquet_virtual_column_kind kind)
+  {
+    return kind == parquet_virtual_column_kind::ROW_ID ||
+           kind == parquet_virtual_column_kind::LAST_UPDATED_SEQUENCE_NUMBER;
+  }
 
   /// A user-visible column synthesized from per-row parquet provenance.
   struct virtual_column {

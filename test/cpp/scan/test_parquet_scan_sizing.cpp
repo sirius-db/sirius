@@ -1727,6 +1727,56 @@ TEST_CASE_METHOD(
 }
 
 TEST_CASE_METHOD(carrier_file_fixture,
+                 "parquet preparation refuses row lineage it cannot read from a file",
+                 "[scan][parquet][iceberg][virtual_columns]")
+{
+  // The fixture's 6144 rows with a stored `_row_id` under the field id Iceberg reserves for it.
+  {
+    sirius::test::scoped_sirius_disable disable;
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    for (auto const* type : {"INTEGER", "BIGINT"}) {
+      auto result =
+        con.Query("COPY (SELECT *, id::" + std::string{type} + " AS _row_id FROM read_parquet(" +
+                  sirius::test::sql_literal(path("a")) + ")) TO " +
+                  scratch.file_literal(std::string{type} + ".parquet") +
+                  " (FORMAT PARQUET, ROW_GROUP_SIZE 2048, FIELD_IDS {_row_id: 2147483540})");
+      REQUIRE_FALSE(result->HasError());
+    }
+  }
+  // Empty when preparation accepts the file, else the refusal's text.
+  auto refusal = [&](std::string const& file, int64_t first_row_id) -> std::string {
+    auto const id                = duckdb::COLUMN_IDENTIFIER_ROW_ID;
+    auto info                    = make_info({});
+    info->resolved_file_paths    = {file};
+    info->column_ids             = {duckdb::ColumnIndex(id)};
+    info->projected_output_count = 1;
+    info->virtual_columns        = {{id,
+                                     "_row_id",
+                                     sirius::logical_type::make(sirius::type_id::BIGINT),
+                                     scan::scan_plan::parquet_virtual_column_kind::ROW_ID}};
+    info->resolved_file_lineage  = {scan::file_row_lineage{first_row_id, 1}};
+    auto reader                  = scan::make_ingestible(std::move(info));
+    try {
+      (void)read_file(*reader);
+    } catch (scan::unsupported_physical_input const& error) {
+      CHECK(error.reason == scan::verdict_reason::iceberg_row_lineage);
+      return error.what();
+    }
+    return {};
+  };
+  auto const contains = [](std::string const& text, char const* part) {
+    return text.find(part) != std::string::npos;
+  };
+  auto const last_first_row_id = std::numeric_limits<int64_t>::max() - 6144;
+  CHECK(refusal(path("a"), last_first_row_id).empty());
+  CHECK(contains(refusal(path("a"), last_first_row_id + 1), "exceed 64 bits"));
+  CHECK(contains(refusal(scratch.file("INTEGER.parquet"), 0), "not a top-level 64-bit integer"));
+  // These scans carry no field mapping, so the reader takes its columns by name.
+  CHECK(contains(refusal(scratch.file("BIGINT.parquet"), 0), "read by column name"));
+}
+
+TEST_CASE_METHOD(carrier_file_fixture,
                  "parquet count retains its physical reader and carrier type",
                  "[scan][parquet][carrier][provenance_mechanism]")
 {

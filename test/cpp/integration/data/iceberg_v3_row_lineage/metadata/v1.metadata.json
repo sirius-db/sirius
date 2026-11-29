@@ -1,16 +1,16 @@
 {
   "current-schema-id": 0,
-  "current-snapshot-id": 9000000000000000001,
+  "current-snapshot-id": 9000000000000000002,
   "default-sort-order-id": 0,
   "default-spec-id": 0,
   "format-version": 3,
   "last-column-id": 2,
   "last-partition-id": 999,
-  "last-sequence-number": 1,
+  "last-sequence-number": 2,
   "last-updated-ms": 1700000000000,
   "location": "test/cpp/integration/data/iceberg_v3_row_lineage",
   "metadata-log": [],
-  "next-row-id": 105,
+  "next-row-id": 203,
   "partition-specs": [
     {
       "fields": [],
@@ -19,7 +19,7 @@
   ],
   "refs": {
     "main": {
-      "snapshot-id": 9000000000000000001,
+      "snapshot-id": 9000000000000000002,
       "type": "branch"
     }
   },
@@ -45,18 +45,18 @@
   ],
   "snapshot-log": [
     {
-      "snapshot-id": 9000000000000000001,
+      "snapshot-id": 9000000000000000002,
       "timestamp-ms": 1700000000000
     }
   ],
   "snapshots": [
     {
-      "added-rows": 5,
-      "first-row-id": 100,
-      "manifest-list": "test/cpp/integration/data/iceberg_v3_row_lineage/metadata/snap-9000000000000000001.avro",
+      "added-rows": 3,
+      "first-row-id": 200,
+      "manifest-list": "test/cpp/integration/data/iceberg_v3_row_lineage/metadata/snap-9000000000000000002.avro",
       "schema-id": 0,
-      "sequence-number": 1,
-      "snapshot-id": 9000000000000000001,
+      "sequence-number": 2,
+      "snapshot-id": 9000000000000000002,
       "summary": {
         "added-data-files": "1",
         "operation": "append"

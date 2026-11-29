@@ -68,6 +68,13 @@ class dynamic_filter_snapshot;
 
 namespace sirius::op::scan {
 
+/// What an Iceberg V3 data file's manifest entry gives rows that store no lineage of their own.
+struct file_row_lineage {
+  int64_t first_row_id;     ///< `_row_id` of the file's first row
+  int64_t sequence_number;  ///< the file's data sequence number
+  bool operator==(file_row_lineage const&) const = default;
+};
+
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
@@ -107,6 +114,9 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// once across scan instances. One file keeps one entry even when this scan owns several of
   /// its ranges: the bound read view requires one entry per bound file.
   std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> resolved_file_ranges;
+  /// Parallel to @ref resolved_file_paths when the scan reads a row-lineage column, else empty.
+  /// A file without an entry has no row ids: its rows read NULL unless they store a value.
+  std::vector<std::optional<file_row_lineage>> resolved_file_lineage;
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
   duckdb::vector<std::string> names;

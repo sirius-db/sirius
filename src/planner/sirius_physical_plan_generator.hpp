@@ -37,6 +37,9 @@
 
 namespace sirius::op {
 class sirius_physical_table_scan;
+namespace scan {
+struct file_row_lineage;
+}
 }  // namespace sirius::op
 namespace sirius::transparent {
 class read_view_registry;
@@ -47,6 +50,7 @@ class ClientContext;
 class Expression;
 class FunctionData;
 class LogicalType;
+struct TableColumn;
 class Value;
 class LogicalOperator;
 class LogicalAggregate;
@@ -102,6 +106,17 @@ struct scan_contract_provenance {
   // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
   bool host_export_available = true;
 };
+
+/// True when virtual column @p id of an `iceberg_scan` is a row-lineage column of a V3 table:
+/// `_row_id`, bound to the row-id column id, or `_last_updated_sequence_number`.
+[[nodiscard]] bool is_iceberg_row_lineage_column(duckdb::column_t id,
+                                                 duckdb::TableColumn const& column);
+
+/// Row lineage of each of @p paths, read off what the Iceberg extension attached to the files
+/// of the scan's bound file list. Throws std::invalid_argument naming what a file's entry does
+/// not prove.
+[[nodiscard]] std::vector<std::optional<op::scan::file_row_lineage>> bound_file_row_lineage(
+  duckdb::FunctionData const* bind_data, std::span<std::string const> paths);
 
 /// Resolved parquet file set identifying a parquet-family scan
 /// ("parquet_scan" / "read_parquet" / "sirius_read_parquet"), derived exactly

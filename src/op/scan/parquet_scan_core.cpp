@@ -50,6 +50,7 @@
 #include <transparent/read_view_registry.hpp>
 
 // cudf
+#include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
@@ -59,9 +60,11 @@
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/io/text/byte_range_info.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/utilities.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
@@ -908,6 +911,47 @@ std::vector<scan_info::fadvise_entry> parquet_fadvise_entries(
   return entries;
 }
 
+// Field ids the Iceberg spec reserves for the lineage a data file stores for its own rows.
+constexpr int32_t stored_row_id_field          = 2147483540;
+constexpr int32_t stored_sequence_number_field = 2147483539;
+
+/// Top-level reader indices of the lineage columns a data file stores.
+struct stored_lineage {
+  std::optional<cudf::size_type> row_id;
+  std::optional<cudf::size_type> sequence_number;
+};
+
+/// The stored columns of @p footer for the lineage kinds @p plan reads. Throws
+/// std::invalid_argument for one that is not a top-level INT64.
+stored_lineage find_stored_lineage(scan_plan const& plan,
+                                   cudf::io::parquet::FileMetaData const& footer)
+{
+  namespace pq    = cudf::io::parquet;
+  using kind      = scan_plan::parquet_virtual_column_kind;
+  auto const find = [&](kind wanted, int32_t id) -> std::optional<cudf::size_type> {
+    if (std::none_of(plan.virtual_columns.begin(),
+                     plan.virtual_columns.end(),
+                     [&](auto const& column) { return column.kind == wanted; }))
+      return std::nullopt;
+    auto const stored =
+      std::find_if(footer.schema.begin(), footer.schema.end(), [&](auto const& column) {
+        return column.field_id && *column.field_id == id;
+      });
+    if (stored == footer.schema.end()) return std::nullopt;
+    auto const roots = io::parquet_helpers::top_level_schema_indices(footer);
+    auto const root  = std::find(
+      roots.begin(), roots.end(), static_cast<std::size_t>(stored - footer.schema.begin()));
+    if (root == roots.end() || stored->num_children != 0 || stored->type != pq::Type::INT64 ||
+        stored->repetition_type == pq::FieldRepetitionType::REPEATED ||
+        (stored->converted_type && *stored->converted_type != pq::ConvertedType::INT_64) ||
+        (stored->logical_type && stored->logical_type->type != pq::LogicalType::INTEGER))
+      throw std::invalid_argument("stored row-lineage column '" + stored->name +
+                                  "' is not a top-level 64-bit integer");
+    return static_cast<cudf::size_type>(root - roots.begin());
+  };
+  return {find(kind::ROW_ID, stored_row_id_field),
+          find(kind::LAST_UPDATED_SEQUENCE_NUMBER, stored_sequence_number_field)};
+}
 }  // namespace
 
 bool parquet_split_info::position_reader_filter_available(std::optional<int> device) const noexcept
@@ -960,15 +1004,16 @@ bool parquet_ingestible_table_info::has_requested_user_virtual_columns() const
 {
   for (auto const& column : column_ids) {
     if (!column.HasPrimaryIndex()) { continue; }
-    auto const id = column.GetPrimaryIndex();
-    if ((column.IsVirtualColumn() || std::any_of(virtual_columns.begin(),
-                                                 virtual_columns.end(),
-                                                 [id](auto const& virtual_column) {
-                                                   return virtual_column.column_id == id;
-                                                 })) &&
-        id != duckdb::COLUMN_IDENTIFIER_ROW_ID && id != duckdb::COLUMN_IDENTIFIER_EMPTY) {
-      return true;
-    }
+    auto const id    = column.GetPrimaryIndex();
+    auto const bound = std::find_if(
+      virtual_columns.begin(), virtual_columns.end(), [id](auto const& virtual_column) {
+        return virtual_column.column_id == id;
+      });
+    // The row-id column is a count marker unless the bind gave it a kind (Iceberg `_row_id`).
+    bool const marker =
+      id == duckdb::COLUMN_IDENTIFIER_EMPTY ||
+      (id == duckdb::COLUMN_IDENTIFIER_ROW_ID && !(bound != virtual_columns.end() && bound->kind));
+    if ((column.IsVirtualColumn() || bound != virtual_columns.end()) && !marker) { return true; }
   }
   return false;
 }
@@ -1584,6 +1629,24 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
         "adapter-owned field mapping was not usable: " + std::string(error.what()));
     }
   }
+  if (!_info->resolved_file_lineage.empty()) {
+    // The decoder adds positions to the file's first row id, and reads a stored lineage column
+    // by index beside the mapped ones.
+    try {
+      auto const stored = find_stored_lineage(*_plan, metadata);
+      if ((stored.row_id || stored.sequence_number) && !mapping)
+        throw std::invalid_argument("a file read by column name stores row lineage");
+      auto const& inherited = _info->resolved_file_lineage.at(file_index);
+      if (inherited &&
+          inherited->first_row_id > std::numeric_limits<int64_t>::max() - metadata.num_rows)
+        throw std::invalid_argument("the file's row ids exceed 64 bits");
+    } catch (std::invalid_argument const& error) {
+      if (_info->profiles->counters)
+        _info->profiles->counters->record(verdict_reason::iceberg_row_lineage);
+      throw unsupported_physical_input(
+        _info->contract_id, file_path, verdict_reason::iceberg_row_lineage, error.what());
+    }
+  }
   // An encrypted ColumnMetaData is opaque: names/statistics needed to resolve
   // the working set are absent. The store already retained the raw evidence;
   // refuse this prerequisite without misreporting an absent projection column.
@@ -2108,6 +2171,10 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       } else {
         bytes         = memory::saturating_mul(row_count, sizeof(std::uint64_t));
         working_bytes = bytes;
+        // Per-row file value, INT64 positions, their sum and a stored column can coexist
+        // with the output.
+        if (scan_plan::is_row_lineage(virtual_column.kind))
+          working_bytes = memory::saturating_mul(bytes, std::size_t{5});
       }
       estimate.decode_working_bytes =
         memory::saturating_add(estimate.decode_working_bytes, working_bytes);
@@ -2131,7 +2198,7 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       bool row_index    = false;
       bool filename     = false;
       for (auto const& column : _plan->virtual_columns) {
-        row_index |= column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
+        row_index |= scan_plan::reads_row_position(column.kind);
         source_index |= column.kind != scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
         filename |= column.kind == scan_plan::parquet_virtual_column_kind::FILENAME;
       }
@@ -2449,10 +2516,71 @@ provenance_columns requested_provenance(scan_plan const& plan)
 {
   provenance_columns result;
   for (auto const& column : plan.virtual_columns) {
-    result.row |= column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
+    result.row |= scan_plan::reads_row_position(column.kind);
     result.source |= column.kind != scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
   }
   return result;
+}
+
+/// `_row_id` or `_last_updated_sequence_number` of each decoded row: the value its file stores
+/// for it, else the one the file's manifest entry implies, NULL for a file without row ids.
+std::unique_ptr<cudf::column> row_lineage_column(
+  scan_plan::parquet_virtual_column_kind kind,
+  std::vector<row_group_slice const*> const& sources,
+  std::span<std::optional<file_row_lineage> const> lineage,
+  cudf::column const* source,
+  cudf::column const* row,
+  std::unique_ptr<cudf::column> stored,
+  cudf::size_type rows,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  bool const row_id = kind == scan_plan::parquet_virtual_column_kind::ROW_ID;
+  std::vector<int64_t> values;
+  std::vector<uint8_t> known;
+  for (auto const* slice : sources) {
+    if (slice->file_index >= lineage.size())
+      throw sirius::internal_exception("parquet provenance: source has no row lineage entry");
+    auto const& file = lineage[slice->file_index];
+    values.push_back(!file ? 0 : row_id ? file->first_row_id : file->sequence_number);
+    known.push_back(file.has_value());
+  }
+  std::unique_ptr<cudf::column> inherited;
+  if (!source) {
+    if (sources.size() != 1) {
+      throw sirius::internal_exception(
+        "parquet provenance: missing source index for multiple sources");
+    }
+    cudf::numeric_scalar<int64_t> value(values.front(), known.front() != 0, stream, mr);
+    inherited = cudf::make_column_from_scalar(value, rows, stream, mr);
+  } else {
+    auto dictionary = metadata_column(values, cudf::type_id::INT64, stream, mr);
+    if (std::find(known.begin(), known.end(), 0) != known.end()) {
+      auto valid         = metadata_column(known, cudf::type_id::BOOL8, stream, mr);
+      auto [mask, nulls] = cudf::bools_to_mask(valid->view(), stream, mr);
+      dictionary->set_null_mask(std::move(*mask), nulls);
+    }
+    auto gathered = cudf::gather(cudf::table_view{{dictionary->view()}},
+                                 source->view(),
+                                 cudf::out_of_bounds_policy::DONT_CHECK,
+                                 stream,
+                                 mr);
+    inherited     = std::move(gathered->release().front());
+  }
+  if (row_id) {
+    auto const position =
+      cudf::cast(row->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+    inherited = cudf::binary_operation(inherited->view(),
+                                       position->view(),
+                                       cudf::binary_operator::ADD,
+                                       cudf::data_type{cudf::type_id::INT64},
+                                       stream,
+                                       mr);
+  }
+  if (!stored) return inherited;
+  if (stored->type().id() != cudf::type_id::INT64)
+    throw sirius::internal_exception("parquet provenance: stored row lineage is not INT64");
+  return cudf::replace_nulls(stored->view(), inherited->view(), stream, mr);
 }
 
 /// R = [optional source, optional row, physical columns]. Move physical owners into M,
@@ -2465,9 +2593,12 @@ std::unique_ptr<cudf::table> normalize_provenance(
   provenance_columns flags,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
-  gpu_row_positions* positions    = nullptr,
-  field_id_mapping const* mapping = nullptr)
+  gpu_row_positions* positions                             = nullptr,
+  field_id_mapping const* mapping                          = nullptr,
+  std::span<std::optional<file_row_lineage> const> lineage = {},
+  stored_lineage stored                                    = {})
 {
+  using kind                 = scan_plan::parquet_virtual_column_kind;
   auto const rows            = decoded->num_rows();
   auto input                 = decoded->release();
   std::size_t physical_start = 0;
@@ -2483,6 +2614,17 @@ std::unique_ptr<cudf::table> normalize_provenance(
   if (flags.source) { source = take_index(cudf::type_id::INT32); }
   if (flags.row) { row = take_index(cudf::type_id::UINT64); }
   input.erase(input.begin(), input.begin() + physical_start);
+  // The reader appended the lineage columns the file stores, `_row_id` first.
+  auto take_stored = [&](bool present) -> std::unique_ptr<cudf::column> {
+    if (!present) return nullptr;
+    if (input.empty())
+      throw sirius::internal_exception("parquet provenance: stored row lineage was not decoded");
+    auto column = std::move(input.back());
+    input.pop_back();
+    return column;
+  };
+  auto stored_sequence_number = take_stored(stored.sequence_number.has_value());
+  auto stored_row_id          = take_stored(stored.row_id.has_value());
   if (mapping) {
     auto mapped = mapping->apply(
       owning_table_view{std::make_unique<cudf::table>(std::move(input))}, rows, stream, mr);
@@ -2506,16 +2648,27 @@ std::unique_ptr<cudf::table> normalize_provenance(
   }
   for (auto const& column : plan.virtual_columns) {
     if (rows == 0) {
-      auto const type = column.kind == scan_plan::parquet_virtual_column_kind::FILENAME
-                          ? cudf::type_id::STRING
-                        : column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER
-                          ? cudf::type_id::INT64
-                          : cudf::type_id::UINT64;
+      auto const type = column.kind == kind::FILENAME     ? cudf::type_id::STRING
+                        : column.kind == kind::FILE_INDEX ? cudf::type_id::UINT64
+                                                          : cudf::type_id::INT64;
       output.push_back(cudf::make_empty_column(type));
       continue;
     }
     if (column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER) {
       output.push_back(cudf::cast(row->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr));
+      continue;
+    }
+    if (scan_plan::is_row_lineage(column.kind)) {
+      output.push_back(row_lineage_column(
+        column.kind,
+        sources,
+        lineage,
+        source.get(),
+        row.get(),
+        std::move(column.kind == kind::ROW_ID ? stored_row_id : stored_sequence_number),
+        rows,
+        stream,
+        mr));
       continue;
     }
     if (!source) {
@@ -2877,6 +3030,21 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     // Source identity is constant for a single source, even after filtering.
     // Original row positions come directly from cuDF, including pruned/filtered reads.
     if (bindings.size() == 1) { flags.source = false; }
+    // A file an UPDATE or a compaction wrote stores lineage for the rows it carried over.
+    // Such a file is read through its field mapping, one file a batch, by column index.
+    stored_lineage stored;
+    for (auto const* binding : bindings) {
+      auto const found = find_stored_lineage(*_plan, *binding->file_metadata);
+      if (!found.row_id && !found.sequence_number) continue;
+      if (bindings.size() != 1 || !split.field_mapping || !opts.get_column_indices())
+        throw sirius::internal_exception(
+          "parquet scan: a file that stores row lineage is not read alone by column index");
+      stored       = found;
+      auto indices = *opts.get_column_indices();
+      for (auto const& index : {stored.row_id, stored.sequence_number})
+        if (index) indices.push_back(*index);
+      opts.set_column_indices(std::move(indices));
+    }
     opts.enable_prepend_source_index_column(flags.source);
     opts.enable_prepend_row_index_column(flags.row);
     if (auto const& counters = _info->profiles->counters;
@@ -2896,7 +3064,9 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
                                  stream,
                                  mr_ref,
                                  positions.get(),
-                                 split.field_mapping.get());
+                                 split.field_mapping.get(),
+                                 _info->resolved_file_lineage,
+                                 stored);
     if (_info->profiles->counters)
       for (auto const* slice : bindings)
         _info->profiles->counters->parquet_phase(slice->file_path, false);

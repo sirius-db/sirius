@@ -155,6 +155,62 @@ std::vector<std::string> resolve_parquet_scan_file_paths(
   return {};
 }
 
+bool is_iceberg_row_lineage_column(duckdb::column_t id, duckdb::TableColumn const& column)
+{
+  // The extension gives `_row_id` the row-id column id and the other an id of its own.
+  return column.type == duckdb::LogicalType::BIGINT &&
+         column.name.GetIdentifierName() ==
+           (id == duckdb::COLUMN_IDENTIFIER_ROW_ID ? "_row_id" : "_last_updated_sequence_number");
+}
+
+std::vector<std::optional<op::scan::file_row_lineage>> bound_file_row_lineage(
+  duckdb::FunctionData const* bind_data, std::span<std::string const> paths)
+{
+  using lineage     = std::optional<op::scan::file_row_lineage>;
+  auto const* bound = dynamic_cast<duckdb::MultiFileBindData const*>(bind_data);
+  if (bound == nullptr || !bound->file_list)
+    throw std::invalid_argument("the scan has no bound file list");
+  auto const files = bound->file_list->GetAllFiles();
+  std::unordered_map<std::string_view, lineage> by_path;
+  for (auto const& file : files) {
+    auto const fail = [&](char const* what) {
+      throw std::invalid_argument("data file '" + file.path + "' " + what);
+    };
+    // Absent or NULL reads as "not set"; anything but a non-negative integer proves nothing.
+    auto const number = [&](char const* key) -> std::optional<int64_t> {
+      auto const found = file.extended_info->options.find(key);
+      if (found == file.extended_info->options.end() || found->second.IsNull()) return std::nullopt;
+      auto const value = found->second.type().IsIntegral()
+                           ? found->second.DefaultTryCastAs(duckdb::LogicalType::BIGINT)
+                           : std::nullopt;
+      if (!value || value->GetValue<int64_t>() < 0)
+        fail("has a row-lineage property that is not a non-negative integer");
+      return value->GetValue<int64_t>();
+    };
+    if (!file.extended_info) fail("has no Iceberg file properties");
+    // 0 is the extension's mode for a committed file: a stored value, else an inherited one.
+    if (number("row_lineage_mode") != 0) fail("does not read committed row lineage");
+    lineage entry;
+    if (auto const first_row_id = number("first_row_id")) {
+      auto const sequence_number = number("sequence_number");
+      if (!sequence_number) fail("has a first row id and no data sequence number");
+      entry = op::scan::file_row_lineage{*first_row_id, *sequence_number};
+    }
+    if (auto const [seen, inserted] = by_path.emplace(file.path, entry);
+        !inserted && seen->second != entry)
+      fail("is listed with two row lineages");
+  }
+  std::vector<lineage> result;
+  result.reserve(paths.size());
+  for (auto const& path : paths) {
+    auto const found = by_path.find(path);
+    if (found == by_path.end())
+      throw std::invalid_argument("data file '" + path + "' is not in the bound file list");
+    result.push_back(found->second);
+  }
+  return result;
+}
+
 namespace {
 std::atomic<uint64_t> next_standalone_plan_generation{1};
 
@@ -287,6 +343,12 @@ void populate_parquet_schema(sirius::op::scan::parquet_ingestible_table_info& ou
       kind = sirius::op::scan::scan_plan::parquet_virtual_column_kind::FILE_INDEX;
     } else if (column_id == duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
       kind = sirius::op::scan::scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
+    } else if (scan_op.function.GetName() == "iceberg_scan" &&
+               is_iceberg_row_lineage_column(column_id, column)) {
+      kind =
+        column_id == duckdb::COLUMN_IDENTIFIER_ROW_ID
+          ? sirius::op::scan::scan_plan::parquet_virtual_column_kind::ROW_ID
+          : sirius::op::scan::scan_plan::parquet_virtual_column_kind::LAST_UPDATED_SEQUENCE_NUMBER;
     }
     info->virtual_columns.push_back(sirius::op::scan::bound_virtual_column{
       column_id, column.name.GetIdentifierName(), sirius::from_duckdb(column.type), kind});
@@ -558,6 +620,18 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
   if (scan_op.prepared_iceberg_info) return std::move(scan_op.prepared_iceberg_info);
   auto info = std::make_unique<sirius::op::scan::iceberg_ingestible_table_info>();
   populate_parquet_table_info(*info, scan_op, op_params, context);
+  bool const reads_row_lineage =
+    std::any_of(info->column_ids.begin(), info->column_ids.end(), [&](auto const& id) {
+      return id.HasPrimaryIndex() &&
+             std::any_of(
+               info->virtual_columns.begin(), info->virtual_columns.end(), [&](auto const& v) {
+                 return v.column_id == id.GetPrimaryIndex() && v.kind &&
+                        sirius::op::scan::scan_plan::is_row_lineage(*v.kind);
+               });
+    });
+  if (reads_row_lineage)
+    info->resolved_file_lineage =
+      bound_file_row_lineage(scan_op.bind_data.get(), info->resolved_file_paths);
   if (iceberg_table_schema_has_field_ids(scan_op.bind_data.get())) {
     auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(scan_op.bind_data.get());
     D_ASSERT(bind != nullptr);
