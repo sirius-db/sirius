@@ -22,8 +22,11 @@ GROUPS = {
     "worker": (
         "[paimon_kind_profile],[paimon_worker_open_stop],[paimon_cancel_origin],"
         "[paimon_worker_eof],[paimon_worker_backpressure],[paimon_worker_failure_drain]",
-        8,
-        {"Paimon independent cancellations survive a coordinator normal stop"},
+        9,
+        {
+            "Paimon independent cancellations survive a coordinator normal stop",
+            "Paimon honors an already stopped token on first producer entry",
+        },
     ),
     "gpu": (
         "[paimon_worker_handoff],[paimon_native_gpu]",
