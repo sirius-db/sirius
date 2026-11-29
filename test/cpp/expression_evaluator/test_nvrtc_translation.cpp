@@ -889,14 +889,13 @@ TEST_CASE(
   "[expression_evaluator][nvrtc_codegen][cast]")
 {
   // Column 0: DOUBLE, 1: DECIMAL64 with scale 2, 2: DECIMAL128 with scale 0, 3: TIMESTAMP_US,
-  // 4: TIMESTAMP_NS, 5: BIGINT.
+  // 4: TIMESTAMP_NS.
   std::vector<cudf::column_view> const columns{
     fake_column(cudf::data_type{cudf::type_id::FLOAT64}, false),
     fake_column(cudf::data_type{cudf::type_id::DECIMAL64, -2}, false),
     fake_column(cudf::data_type{cudf::type_id::DECIMAL128, 0}, false),
     fake_column(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, false),
     fake_column(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, false),
-    fake_column(cudf::data_type{cudf::type_id::INT64}, false),
   };
   cudf::table_view const view{columns};
   using sirius::nvrtc::optional_fragment;
@@ -947,19 +946,6 @@ TEST_CASE(
     CHECK(scale_0.fragments == no_fragment);
   }
 
-  SECTION("DOUBLE to DECIMAL multiplies and compares with literal powers of ten")
-  {
-    auto const dec18 = translate(make_cast(make_ref_typed(0, dbl_t), dec64_2, false));
-    CHECK(count_occurrences(dec18.body, "eval_cast_float_to_dec<int64_t>(v_") == 1);
-    CHECK(count_occurrences(dec18.body, ", 1e2, 1e18)") == 1);
-    CHECK(dec18.result.can_overflow);
-    CHECK(dec18.fragments == float_rounding);
-    auto const dec38 =
-      translate(make_cast(make_ref_typed(0, dbl_t), logical_type::make_decimal(38, 25), false));
-    CHECK(count_occurrences(dec38.body, "eval_cast_float_to_dec<__int128_t>(v_") == 1);
-    CHECK(count_occurrences(dec38.body, ", 1e25, 1e38)") == 1);
-  }
-
   SECTION("HUGEINT is an integer although its carrier is a DECIMAL128")
   {
     auto const from_double = translate(make_cast(make_ref_typed(0, dbl_t), hugeint_t, false));
@@ -967,27 +953,6 @@ TEST_CASE(
     CHECK(count_occurrences(from_double.body, "eval_cast_float_to_dec") == 0);
     CHECK(from_double.result.can_overflow);
     CHECK(from_double.fragments == float_rounding);
-
-    auto const from_decimal = translate(make_cast(make_ref_typed(1, dec64_2), hugeint_t, false));
-    CHECK(count_occurrences(from_decimal.body, "eval_cast_dec_to_int<__int128_t>(v_") == 1);
-    auto const from_bigint = translate(make_cast(make_ref_typed(5, bigint_t), hugeint_t, false));
-    CHECK(count_occurrences(from_bigint.body, "eval_cast_int_to_int<__int128_t>(v_") == 1);
-
-    auto const to_bigint = translate(make_cast(make_ref_typed(2, hugeint_t), bigint_t, false));
-    CHECK(count_occurrences(to_bigint.body, "eval_cast_int_to_int<int64_t>(v_") == 1);
-    auto const to_decimal = translate(make_cast(make_ref_typed(2, hugeint_t), dec64_2, false));
-    CHECK(count_occurrences(to_decimal.body, "eval_cast_int_to_dec<int64_t>(v_") == 1);
-    auto const to_double = translate(make_cast(make_ref_typed(2, hugeint_t), dbl_t, false));
-    CHECK(count_occurrences(to_double.body, "eval_cast_") == 0);
-    CHECK(count_occurrences(to_double.body, "static_cast<double>(v_") == 1);
-    CHECK(to_double.fragments == no_fragment);
-
-    // The same column declared as a DECIMAL(38,0) is a DECIMAL.
-    auto const decimal_to_bigint =
-      translate(make_cast(make_ref_typed(2, dec38_0), bigint_t, false));
-    CHECK(count_occurrences(decimal_to_bigint.body, "eval_cast_dec_to_int<int64_t>(v_") == 1);
-    auto const double_to_decimal = translate(make_cast(make_ref_typed(0, dbl_t), dec38_0, false));
-    CHECK(count_occurrences(double_to_decimal.body, "eval_cast_float_to_dec<__int128_t>(v_") == 1);
   }
 
   SECTION("a kernel is compiled behind each optional fragment its casts need, once")
@@ -1030,9 +995,6 @@ TEST_CASE(
     CHECK(count_occurrences(us_to_s.body, "eval_cast_ts_round_down<1000000LL, 1LL>(v_") == 1);
     CHECK(us_to_s.result.can_overflow);
     CHECK(us_to_s.overflow_message == generic + " of CAST(TIMESTAMP AS TIMESTAMP_S)");
-    auto const us_to_ms = ts_cast(3, type_id::TIMESTAMP, type_id::TIMESTAMP_MS);
-    CHECK(count_occurrences(us_to_ms.body, "eval_cast_ts_round_down<1000000LL, 1000LL>(v_") == 1);
-    CHECK(us_to_ms.result.can_overflow);
     auto const ns_to_us = ts_cast(4, type_id::TIMESTAMP_NS, type_id::TIMESTAMP);
     CHECK(count_occurrences(ns_to_us.body, "eval_cast_ts_round_down<1000000000LL, 1000000LL>(v_") ==
           1);

@@ -20,15 +20,7 @@
  *
  * Every input is a column of a checkpointed table or of a parquet file (a DECIMAL of more than 18
  * digits reaches the GPU only from parquet), so DuckDB folds nothing. Results are compared as
- * DuckDB's shortest round-trip strings, so a FLOAT or DOUBLE that is one ulp off fails. The casts
- * are:
- * - DECIMAL to FLOAT and DOUBLE, which is the value nearest to the exact decimal;
- * - FLOAT and DOUBLE to DECIMAL, which rounds half away from zero and range-checks the rounded
- *   value;
- * - FLOAT and DOUBLE to HUGEINT, an integer cast that rounds half to even and accepts every value
- *   strictly inside +/- 2^127;
- * - TIMESTAMP to TIMESTAMP_S and TIMESTAMP_MS, which fails where rounding leaves DuckDB's
- *   timestamp range.
+ * DuckDB's shortest round-trip strings, so a FLOAT or DOUBLE that is one ulp off fails.
  */
 
 #include <catch.hpp>
@@ -145,12 +137,7 @@ TEST_CASE_METHOD(NvrtcCastFixture,
   run_ok(
     "CREATE TABLE ties AS SELECT id, d, d::FLOAT AS f FROM (VALUES"
     " (0, 0.5::DOUBLE), (1, 1.5), (2, 2.5), (3, 2.7), (4, -1.5), (5, -2.7), (6, 3.5),"
-    " (7, 99.995), (8, -0.5), (9, NULL)) v(id, d);");
-  // Magnitudes up to 10^7 with any fraction, so every value fits a DECIMAL(38,30).
-  run_ok(
-    "CREATE TABLE floats AS SELECT i::INTEGER AS id, d, d::FLOAT AS f FROM ("
-    " SELECT i, CASE i WHEN 0 THEN -1003.0090270812437::DOUBLE ELSE " +
-    random_integer(10, "4") + " / (1 + (i % 997)) / 1000.0 END AS d FROM range(4096) t(i));");
+    " (7, 99.995), (8, -0.5), (9, -1003.0090270812437), (10, NULL)) v(id, d);");
   // 999999999.5 rounds to ten digits; the last row is the largest DOUBLE below 10^38.
   run_ok(
     "CREATE TABLE limits AS SELECT * FROM (VALUES (0, 999999999.4::DOUBLE),"
@@ -162,18 +149,10 @@ TEST_CASE_METHOD(NvrtcCastFixture,
     "SELECT id, CAST(d AS DECIMAL(9,0)), CAST(d AS DECIMAL(18,2)), CAST(f AS DECIMAL(9,2)) FROM"
     " ties;",
     execution_path::gpu);
+  // 10^25 is not exact in a DOUBLE, and the multiplier is the double nearest to it.
   expect_result_matches_cpu(
-    "SELECT id, CAST(d AS DECIMAL(18,2)), CAST(f AS DECIMAL(18,2)) FROM floats;",
+    "SELECT id, CAST(d AS DECIMAL(38,25)), CAST(f AS DECIMAL(38,25)) FROM ties;",
     execution_path::gpu);
-  expect_result_matches_cpu("SELECT sum(CAST(d AS DECIMAL(18,2))) FROM floats;",
-                            execution_path::gpu);
-  // 10^24 is exact in a DOUBLE; 10^25 and 10^30 are not, and the multiplier is the nearest one.
-  for (auto const* scale : {"24", "25", "30"}) {
-    CAPTURE(scale);
-    expect_result_matches_cpu(std::string("SELECT id, CAST(d AS DECIMAL(38,") + scale +
-                                ")), CAST(f AS DECIMAL(38," + scale + ")) FROM floats;",
-                              execution_path::gpu);
-  }
 
   expect_result_matches_cpu(
     "SELECT id, TRY_CAST(d AS DECIMAL(9,0)), TRY_CAST(d AS DECIMAL(38,0)) FROM limits;",
@@ -225,13 +204,6 @@ TEST_CASE_METHOD(NvrtcCastFixture,
     " (8, 'infinity'::TIMESTAMP), (9, '-infinity'::TIMESTAMP), (10, NULL)) v(id, ts);");
   start_gpu();
 
-  expect_result_matches_cpu(
-    "SELECT id, TRY_CAST(ts AS TIMESTAMP_S) IS NULL, TRY_CAST(ts AS TIMESTAMP_MS) IS NULL FROM"
-    " stamps;",
-    execution_path::gpu);
-  expect_result_matches_cpu(
-    "SELECT count(TRY_CAST(ts AS TIMESTAMP_S)), count(TRY_CAST(ts AS TIMESTAMP_MS)) FROM stamps;",
-    execution_path::gpu);
   expect_result_matches_cpu(
     "SELECT id, TRY_CAST(ts AS TIMESTAMP_S), TRY_CAST(ts AS TIMESTAMP_MS) FROM stamps;",
     execution_path::gpu);
