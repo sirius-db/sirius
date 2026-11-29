@@ -87,12 +87,19 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_expression_evaluator_ast_equivalence.cpp
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
     test/cpp/expression_evaluator/test_like_multiliteral.cpp
+    test/cpp/expression_evaluator/test_nvrtc_arithmetic.cpp
+    test/cpp/expression_evaluator/test_nvrtc_casts.cpp
     test/cpp/expression_evaluator/test_nvrtc_compile_failure.cpp
     test/cpp/expression_evaluator/test_nvrtc_constant_list.cpp
+    test/cpp/expression_evaluator/test_nvrtc_evaluator.cpp
     test/cpp/expression_evaluator/test_nvrtc_in_list.cpp
     test/cpp/expression_evaluator/test_nvrtc_kernel_launches.cpp
     test/cpp/expression_evaluator/test_nvrtc_constant_pool_cache.cpp
+    test/cpp/expression_evaluator/test_nvrtc_overflow_poison.cpp
     test/cpp/expression_evaluator/test_nvrtc_poison_mask.cpp
+    test/cpp/expression_evaluator/test_nvrtc_predicates.cpp
+    test/cpp/expression_evaluator/test_nvrtc_strings.cpp
+    test/cpp/expression_evaluator/test_nvrtc_temporal.cpp
     test/cpp/expression_evaluator/test_nvrtc_translation.cpp
     test/cpp/expression_evaluator/test_round_floating_point.cpp
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
