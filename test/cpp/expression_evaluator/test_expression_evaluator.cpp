@@ -18,6 +18,8 @@
 #include "ast_test_support.hpp"
 
 #include <catch.hpp>
+#include <utils/cudf_column_builders.hpp>
+#include <utils/expression_evaluator_test_utils.hpp>
 #include <utils/utils.hpp>
 
 // sirius
@@ -95,280 +97,10 @@
 using namespace cucascade;
 using namespace cucascade::memory;
 using namespace sirius::expr_test;
-using memory_mgr = ::sirius::memory::sirius_memory_reservation_manager;
+using sirius::test::make_bulk_column;
+using sirius::test::make_bulk_strings;
 
 namespace {
-
-std::unique_ptr<memory_mgr> initialize_memory_manager()
-{
-  ::sirius::converter_registry::reset_for_testing();
-  reservation_manager_configurator builder;
-  auto constexpr gpu_capacity  = 256ull << 20;  // 256MB
-  auto constexpr host_capacity = 512ull << 20;  // 512MB
-  auto constexpr limit_ratio   = 0.75;
-  builder.set_number_of_gpus(1)
-    .set_gpu_usage_limit(gpu_capacity)
-    .set_reservation_fraction_per_gpu(limit_ratio)
-    .set_per_numa_region_capacity(host_capacity)
-    .use_gpu_id_as_host_id()
-    .set_reservation_fraction_per_numa_region(limit_ratio);
-  auto configs = builder.build();
-  auto manager = std::make_unique<memory_mgr>(std::move(configs));
-  ::sirius::converter_registry::initialize();
-  return manager;
-}
-
-memory_space* get_default_gpu_space()
-{
-  static auto manager = initialize_memory_manager();
-  return const_cast<memory_space*>(manager->get_memory_space(Tier::GPU, 0));
-}
-
-rmm::device_async_resource_ref get_resource_ref(memory_space& space)
-{
-  return space.get_default_allocator();
-}
-
-std::shared_ptr<data_batch> make_input_batch(
-  memory_space& space,
-  const std::vector<cudf::data_type>& column_types,
-  const std::vector<std::optional<std::pair<int, int>>>& ranges)
-{
-  auto mr    = get_resource_ref(space);
-  auto table = ::sirius::create_cudf_table_with_random_data(
-    128, column_types, ranges, cudf::get_default_stream(), mr);
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_int32_batch_with_nulls(memory_space& space,
-                                                        const std::vector<int32_t>& values,
-                                                        const std::vector<bool>& valids)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values.size());
-
-  auto null_mask = cudf::create_null_mask(size, cudf::mask_state::ALL_VALID, stream, mr);
-  auto* mask_ptr = reinterpret_cast<cudf::bitmask_type*>(null_mask.data());
-
-  cudf::size_type null_count = 0;
-  for (cudf::size_type i = 0; i < size; ++i) {
-    if (!valids[i]) {
-      cudf::set_null_mask(mask_ptr, i, i + 1, false, stream);
-      ++null_count;
-    }
-  }
-
-  auto col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, size, std::move(null_mask), null_count, stream, mr);
-  cudaMemcpy(col->mutable_view().data<int32_t>(),
-             values.data(),
-             sizeof(int32_t) * values.size(),
-             cudaMemcpyHostToDevice);
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(col));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_two_int32_batch_with_nulls(memory_space& space,
-                                                            const std::vector<int32_t>& values_a,
-                                                            const std::vector<bool>& valids_a,
-                                                            const std::vector<int32_t>& values_b,
-                                                            const std::vector<bool>& valids_b)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values_a.size());
-
-  auto make_col = [&](const std::vector<int32_t>& values, const std::vector<bool>& valids) {
-    auto null_mask = cudf::create_null_mask(size, cudf::mask_state::ALL_VALID, stream, mr);
-    auto* mask_ptr = reinterpret_cast<cudf::bitmask_type*>(null_mask.data());
-    cudf::size_type null_count = 0;
-    for (cudf::size_type i = 0; i < size; ++i) {
-      if (!valids[i]) {
-        cudf::set_null_mask(mask_ptr, i, i + 1, false, stream);
-        ++null_count;
-      }
-    }
-    auto col = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT32}, size, std::move(null_mask), null_count, stream, mr);
-    cudaMemcpy(col->mutable_view().data<int32_t>(),
-               values.data(),
-               sizeof(int32_t) * values.size(),
-               cudaMemcpyHostToDevice);
-    return col;
-  };
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(make_col(values_a, valids_a));
-  cols.push_back(make_col(values_b, valids_b));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_decimal64_batch(memory_space& space,
-                                                 int8_t scale,
-                                                 const std::vector<int64_t>& values)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values.size());
-
-  auto col = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -scale},
-                                           size,
-                                           cudf::mask_state::UNALLOCATED,
-                                           stream,
-                                           mr);
-  cudaMemcpy(col->mutable_view().data<int64_t>(),
-             values.data(),
-             sizeof(int64_t) * values.size(),
-             cudaMemcpyHostToDevice);
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(col));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_decimal64_two_col_batch(memory_space& space,
-                                                         int8_t scale,
-                                                         const std::vector<int64_t>& values_a,
-                                                         const std::vector<int64_t>& values_b)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values_a.size());
-
-  auto make_col = [&](const std::vector<int64_t>& values) {
-    auto col = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -scale},
-                                             size,
-                                             cudf::mask_state::UNALLOCATED,
-                                             stream,
-                                             mr);
-    cudaMemcpy(col->mutable_view().data<int64_t>(),
-               values.data(),
-               sizeof(int64_t) * values.size(),
-               cudaMemcpyHostToDevice);
-    return col;
-  };
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(make_col(values_a));
-  cols.push_back(make_col(values_b));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_decimal32_batch(memory_space& space,
-                                                 int8_t scale,
-                                                 const std::vector<int32_t>& values)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values.size());
-
-  auto col = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL32, -scale},
-                                           size,
-                                           cudf::mask_state::UNALLOCATED,
-                                           stream,
-                                           mr);
-  cudaMemcpy(col->mutable_view().data<int32_t>(),
-             values.data(),
-             sizeof(int32_t) * values.size(),
-             cudaMemcpyHostToDevice);
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(col));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_decimal128_batch(memory_space& space,
-                                                  int8_t scale,
-                                                  const std::vector<__int128_t>& values)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values.size());
-
-  auto col = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL128, -scale},
-                                           size,
-                                           cudf::mask_state::UNALLOCATED,
-                                           stream,
-                                           mr);
-  cudaMemcpy(col->mutable_view().data<__int128_t>(),
-             values.data(),
-             sizeof(__int128_t) * values.size(),
-             cudaMemcpyHostToDevice);
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(col));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-// A column of type `carrier` holding `values`. make_input_batch's generator stops at
-// INT32, INT64, and STRING; the narrow-domain paths need carriers strictly narrower than the
-// reference's declared type, and a reference pair needs two of them side by side.
-template <typename T>
-std::unique_ptr<cudf::column> make_carrier_column(memory_space& space,
-                                                  cudf::data_type carrier,
-                                                  const std::vector<T>& values)
-{
-  auto stream = cudf::get_default_stream();
-  auto col    = cudf::make_numeric_column(carrier,
-                                       static_cast<cudf::size_type>(values.size()),
-                                       cudf::mask_state::UNALLOCATED,
-                                       stream,
-                                       get_resource_ref(space));
-  cudaMemcpy(col->mutable_view().data<T>(),
-             values.data(),
-             sizeof(T) * values.size(),
-             cudaMemcpyHostToDevice);
-  return col;
-}
-
-std::shared_ptr<data_batch> make_batch_from_columns(
-  memory_space& space, std::vector<std::unique_ptr<cudf::column>> columns)
-{
-  auto table = std::make_unique<cudf::table>(std::move(columns));
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  return data_batch::make(::sirius::get_next_batch_id(), std::move(gpu_repr));
-}
-
-using exp_executor      = ::sirius::expression_evaluator;
-using exp_strategy_enum = ::sirius::expression_evaluator_strategy;
-auto constexpr MAT      = exp_strategy_enum::MATERIALIZE;
 
 // Strategy tag types for TEMPLATE_TEST_CASE: each test instantiates against all three strategies
 // so MATERIALIZE, AST_INTERPRET, and AST_JIT all get coverage from the same assertions.
@@ -451,26 +183,6 @@ exec_result run_select(memory_space& space,
   return {input_batch, output_batch, in_repr.get_table_view(), out_repr.get_table_view()};
 }
 
-// Convenience: pack a single node into the projection driver's vector.
-std::vector<std::unique_ptr<ast_node>> one(std::unique_ptr<ast_node> n)
-{
-  std::vector<std::unique_ptr<ast_node>> v;
-  v.push_back(std::move(n));
-  return v;
-}
-
-// DATE literals. The shared builders in ast_test_support.hpp stop at the literal kinds its GPU
-// suites materialize; only the narrow-domain eligibility tests below need a date.
-sirius::ast::constant date_literal(int32_t days)
-{
-  return sirius::ast::constant{sirius::value{sirius::date_value{days}},
-                               logical_type::make(type_id::DATE)};
-}
-
-std::unique_ptr<ast_node> make_date_const(int32_t days)
-{
-  return std::make_unique<ast_node>(date_literal(days));
-}
 }  // namespace
 
 TEST_CASE("restored numeric references are memoized per evaluate call",
@@ -2743,36 +2455,9 @@ TEMPLATE_TEST_CASE("evaluate mixed arithmetic and CASE projection",
 
 namespace {
 
-// Build a single-column INT32 input batch [0..127] and return its table view.
-struct int32_batch {
-  std::shared_ptr<data_batch> batch;
-  cudf::table_view view;
-};
-
-int32_batch make_int32_input(memory_space& space)
-{
-  auto batch =
-    make_input_batch(space, {cudf::data_type{cudf::type_id::INT32}}, {std::pair<int, int>{0, 100}});
-  auto ro       = batch->to_read_only();
-  auto& in_repr = ro.get_data()->cast<gpu_table_representation>();
-  return {batch, in_repr.get_table_view()};
-}
-
 std::unique_ptr<sirius::ast::node> ref_node_native(uint32_t idx) { return make_ref(idx); }
 
 std::unique_ptr<sirius::ast::node> int_const_node_native(int32_t v) { return make_int_const(v); }
-
-std::unique_ptr<cudf::table> run_native_ast(memory_space& space,
-                                            sirius::ast::node const* expr_ptr,
-                                            cudf::table_view tv,
-                                            exp_strategy_enum strategy = MAT)
-{
-  exp_executor executor(expr_ptr,
-                        get_resource_ref(space),
-                        cudf::get_default_stream(),
-                        sirius::expression_query_policy{strategy});
-  return executor.evaluate(tv);
-}
 
 }  // namespace
 
@@ -8354,58 +8039,6 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
 
 namespace {
 
-// Build the column buffers on the host and copy each buffer to the device once.
-rmm::device_buffer make_mask_from_valids(std::vector<bool> const& valids,
-                                         cudf::size_type& null_count,
-                                         rmm::cuda_stream_view stream,
-                                         rmm::device_async_resource_ref mr)
-{
-  auto const n = static_cast<cudf::size_type>(valids.size());
-  // cuDF reads masks in 64-byte padded units, so the buffer must have the padded allocation size.
-  std::vector<cudf::bitmask_type> host(
-    cudf::bitmask_allocation_size_bytes(n) / sizeof(cudf::bitmask_type), 0u);
-  null_count = 0;
-  for (cudf::size_type i = 0; i < n; ++i) {
-    if (valids[i]) {
-      host[i / 32] |= (1u << (i % 32));
-    } else {
-      ++null_count;
-    }
-  }
-  rmm::device_buffer mask(host.size() * sizeof(cudf::bitmask_type), stream, mr);
-  REQUIRE(cudaMemcpy(mask.data(),
-                     host.data(),
-                     host.size() * sizeof(cudf::bitmask_type),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
-  return mask;
-}
-
-template <typename T>
-std::unique_ptr<cudf::column> make_bulk_column(cudf::data_type type,
-                                               std::vector<T> const& vals,
-                                               std::vector<bool> const& valids,
-                                               rmm::cuda_stream_view stream,
-                                               rmm::device_async_resource_ref mr)
-{
-  auto const n               = static_cast<cudf::size_type>(vals.size());
-  cudf::size_type null_count = 0;
-  rmm::device_buffer mask =
-    valids.empty() ? rmm::device_buffer{} : make_mask_from_valids(valids, null_count, stream, mr);
-  std::unique_ptr<cudf::column> col;
-  if (cudf::is_timestamp(type)) {
-    col = cudf::make_timestamp_column(type, n, std::move(mask), null_count, stream, mr);
-  } else if (cudf::is_fixed_point(type)) {
-    col = cudf::make_fixed_point_column(type, n, std::move(mask), null_count, stream, mr);
-  } else {
-    col = cudf::make_numeric_column(type, n, std::move(mask), null_count, stream, mr);
-  }
-  REQUIRE(cudaMemcpy(col->mutable_view().head<T>(),
-                     vals.data(),
-                     vals.size() * sizeof(T),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
-  return col;
-}
-
 /**
  * @brief Device memory resource that hands out every block filled with 0xFF bytes, so that code
  *        which relies on new memory being zero fails whatever the upstream resource returns.
@@ -8453,84 +8086,6 @@ class dirty_memory_resource {
  private:
   rmm::device_async_resource_ref _upstream;
 };
-
-std::unique_ptr<cudf::column> make_bulk_strings(std::vector<std::string> const& strs,
-                                                std::vector<bool> const& valids,
-                                                rmm::cuda_stream_view stream,
-                                                rmm::device_async_resource_ref mr)
-{
-  auto const n = static_cast<cudf::size_type>(strs.size());
-  std::vector<std::int32_t> offsets(static_cast<std::size_t>(n) + 1, 0);
-  std::string chars;
-  for (cudf::size_type i = 0; i < n; ++i) {
-    offsets[i] = static_cast<std::int32_t>(chars.size());
-    if (valids.empty() || valids[i]) { chars += strs[i]; }
-  }
-  offsets[n] = static_cast<std::int32_t>(chars.size());
-  auto offsets_col =
-    make_bulk_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, offsets, {}, stream, mr);
-  rmm::device_buffer chars_buf(chars.size(), stream, mr);
-  if (!chars.empty()) {
-    REQUIRE(cudaMemcpy(chars_buf.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice) ==
-            cudaSuccess);
-  }
-  cudf::size_type null_count = 0;
-  rmm::device_buffer mask =
-    valids.empty() ? rmm::device_buffer{} : make_mask_from_valids(valids, null_count, stream, mr);
-  return cudf::make_strings_column(
-    n, std::move(offsets_col), std::move(chars_buf), null_count, std::move(mask));
-}
-
-// Compares validity and, for valid rows, the payload bytes (fixed width) or the text (strings).
-void expect_columns_equal(cudf::column_view const& actual, cudf::column_view const& expected)
-{
-  REQUIRE(actual.type() == expected.type());
-  REQUIRE(actual.size() == expected.size());
-  CHECK(actual.null_count() == expected.null_count());
-  auto const av = copy_valids_to_host(actual);
-  auto const ev = copy_valids_to_host(expected);
-  REQUIRE(av == ev);
-  if (actual.type().id() == cudf::type_id::STRING) {
-    auto const as = copy_string_column_to_host(actual);
-    auto const es = copy_string_column_to_host(expected);
-    for (std::size_t r = 0; r < as.size(); ++r) {
-      if (av[r]) { CHECK(as[r] == es[r]); }
-    }
-    return;
-  }
-  auto const width = cudf::size_of(actual.type());
-  auto const bytes = [&](cudf::column_view const& col) {
-    std::vector<std::uint8_t> host(static_cast<std::size_t>(col.size()) * width);
-    if (!host.empty()) {
-      REQUIRE(cudaMemcpy(host.data(),
-                         static_cast<std::uint8_t const*>(col.head()) +
-                           static_cast<std::size_t>(col.offset()) * width,
-                         host.size(),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
-    }
-    return host;
-  };
-  auto const ab          = bytes(actual);
-  auto const eb          = bytes(expected);
-  std::size_t mismatches = 0;
-  for (std::size_t r = 0; r < av.size(); ++r) {
-    if (!av[r]) { continue; }
-    if (!std::equal(ab.begin() + r * width, ab.begin() + (r + 1) * width, eb.begin() + r * width)) {
-      ++mismatches;
-    }
-  }
-  CHECK(mismatches == 0);
-}
-
-void expect_tables_equal(cudf::table_view const& actual, cudf::table_view const& expected)
-{
-  REQUIRE(actual.num_columns() == expected.num_columns());
-  REQUIRE(actual.num_rows() == expected.num_rows());
-  for (cudf::size_type c = 0; c < actual.num_columns(); ++c) {
-    CAPTURE(c);
-    expect_columns_equal(actual.column(c), expected.column(c));
-  }
-}
 
 }  // namespace
 
@@ -12457,38 +12012,6 @@ TEST_CASE("DATE scalar broadcast preserves NULL and infinity semantics",
 }
 
 namespace {
-
-// A fixed-width column of @p type whose rows are @p rows; std::nullopt is a NULL row whose payload
-// is @p null_payload, so a test can hide a value the evaluator must ignore beneath a NULL.
-template <typename Rep>
-std::unique_ptr<cudf::column> make_nullable_rep_column(memory_space& space,
-                                                       cudf::data_type type,
-                                                       std::vector<std::optional<Rep>> const& rows,
-                                                       Rep null_payload)
-{
-  auto stream = cudf::get_default_stream();
-  auto col    = cudf::make_fixed_width_column(type,
-                                           static_cast<cudf::size_type>(rows.size()),
-                                           cudf::mask_state::ALL_VALID,
-                                           stream,
-                                           get_resource_ref(space));
-  std::vector<Rep> payload;
-  cudf::size_type null_count = 0;
-  for (std::size_t i = 0; i < rows.size(); ++i) {
-    payload.push_back(rows[i].value_or(null_payload));
-    if (!rows[i]) {
-      auto const row = static_cast<cudf::size_type>(i);
-      cudf::set_null_mask(col->mutable_view().null_mask(), row, row + 1, false, stream);
-      ++null_count;
-    }
-  }
-  col->set_null_count(null_count);
-  REQUIRE(cudaMemcpy(col->mutable_view().head<Rep>(),
-                     payload.data(),
-                     payload.size() * sizeof(Rep),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
-  return col;
-}
 
 std::unique_ptr<sirius::ast::node> make_negate(std::unique_ptr<sirius::ast::node> operand,
                                                sirius::logical_type type)
