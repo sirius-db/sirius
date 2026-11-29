@@ -23,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <stop_token>
 #include <system_error>
@@ -96,7 +97,7 @@ struct paimon_arrow_producer::impl {
   std::unique_ptr<paimon_batch_cursor> cursor;
   std::exception_ptr failure;
   mutable std::mutex cancel_mutex;
-  std::stop_token attempt_stop;
+  std::optional<std::stop_token> attempt_stop;
   std::atomic<bool> cancelled{false};
   bool opened = false, eof = false, closed = false;
 
@@ -104,15 +105,18 @@ struct paimon_arrow_producer::impl {
   {
     // The serialized worker is the sole writer. Jobs on the same attempt
     // already share this token, so ordinary batches need no mutex acquisition.
-    if (attempt_stop == stop) return;
+    if (attempt_stop && *attempt_stop == stop) return;
     std::lock_guard lock(cancel_mutex);
+    // Between the driver's entry check and this first binding, cancel() could
+    // not see the coordinator token. Honor an already stopped token here.
+    if (!attempt_stop && stop.stop_requested()) cancelled = false;
     attempt_stop = std::move(stop);
   }
 
   void request_cancel() noexcept
   {
     std::lock_guard lock(cancel_mutex);
-    if (!attempt_stop.stop_requested()) cancelled = true;
+    if (!attempt_stop || !attempt_stop->stop_requested()) cancelled = true;
   }
 
   bool independent_cancel_pending() const
