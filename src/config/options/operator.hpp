@@ -5,6 +5,7 @@
 #include "config/option.hpp"
 #include "config/size.hpp"
 #include "config/validators.hpp"
+#include "op/merge/merge_config.hpp"
 #include "sirius_config.hpp"
 
 #include <cstddef>
@@ -340,6 +341,81 @@ struct operator_options : block_base<operator_options> {
       .fallback(ubytes(defaults().agg_table_budget_bytes))
       .describe("cap on one table of agg_table_enabled; 0 = no cap")
       .build();
+  config_option<bool> sort_partition_auto_sizing =
+    option<bool>("sort_partition_auto_sizing")
+      .fallback(defaults().sort_partition_auto_sizing)
+      .describe("derive sort partition sizes from the GPU limit and the input size")
+      .build();
+  config_option<sort_merge_mode> sort_merge_mode_setting =
+    option<sort_merge_mode>("sort_merge_mode")
+      .fallback(defaults().sort_merge_mode_setting)
+      .describe("how MERGE_SORT merges sorted runs: auto, windowed or one_shot")
+      .build();
+  config_option<std::uint64_t> sort_merge_window_rows =
+    option<std::uint64_t>("sort_merge_window_rows")
+      .validate(
+        [](std::uint64_t rows) { return rows == 0 || rows >= op::merge::kMinExplicitWindowRows; },
+        "must be 0 (derive) or at least " + std::to_string(op::merge::kMinExplicitWindowRows))
+      .fallback(defaults().sort_merge_window_rows)
+      .describe("rows per merge window; 0 = derived")
+      .build();
+  config_option<ubytes> sort_merge_output_bytes =
+    option<ubytes>("sort_merge_output_bytes")
+      .validate([](ubytes bytes) { return bytes.count() == 0 || bytes.count() >= (1ULL << 20); },
+                "must be 0 (derive) or at least 1 MiB")
+      .fallback(ubytes(defaults().sort_merge_output_bytes))
+      .describe("bytes per merged output batch; 0 = derived")
+      .build();
+  config_option<double> sort_merge_one_shot_max_fraction =
+    option<double>("sort_merge_one_shot_max_fraction")
+      .validate(fraction{})
+      .fallback(defaults().sort_merge_one_shot_max_fraction)
+      .describe("share of GPU memory a one-shot merge may take; 0 = derived")
+      .build();
+  config_option<std::uint64_t> sort_merge_max_fan_in =
+    option<std::uint64_t>("sort_merge_max_fan_in")
+      .validate(at_least<std::uint64_t>{2})
+      .fallback(defaults().sort_merge_max_fan_in)
+      .describe("most sorted runs merged at once")
+      .build();
+  config_option<std::uint64_t> sort_merge_disabled_rules =
+    option<std::uint64_t>("sort_merge_disabled_rules")
+      .validate(
+        [](std::uint64_t rules) { return (rules & ~sort_merge_rule::ALL) == 0; },
+        "unknown rule bit (the valid bits are " + std::to_string(sort_merge_rule::ALL) + ")")
+      .fallback(defaults().sort_merge_disabled_rules)
+      .describe("bit mask of merge sizing and planning rules to turn off")
+      .build();
+  config_option<bool> sort_key_encoding =
+    option<bool>("sort_key_encoding")
+      .fallback(defaults().sort_key_encoding)
+      .describe("sort string and multi-column keys through an encoded key")
+      .build();
+  config_option<bool> sort_coalesce_runs =
+    option<bool>("sort_coalesce_runs")
+      .fallback(defaults().sort_coalesce_runs)
+      .describe("coalesce ORDER BY input batches into large sorted runs")
+      .build();
+  config_option<double> sort_coalesce_memory_fraction =
+    option<double>("sort_coalesce_memory_fraction")
+      .validate(positive_fraction{})
+      .fallback(defaults().sort_coalesce_memory_fraction)
+      .describe("share of GPU memory one coalesced sorted run may take")
+      .build();
+  config_option<std::uint64_t> sort_coalesce_concurrent_runs =
+    option<std::uint64_t>("sort_coalesce_concurrent_runs")
+      .fallback(defaults().sort_coalesce_concurrent_runs)
+      .describe("sorted runs built at the same time")
+      .build();
+  config_option<bool> sort_input_backpressure =
+    option<bool>("sort_input_backpressure")
+      .fallback(defaults().sort_input_backpressure)
+      .describe("hold the producer back while sort input is waiting")
+      .build();
+  config_option<bool> sort_coalesce_string_keys = option<bool>("sort_coalesce_string_keys")
+                                                    .fallback(defaults().sort_coalesce_string_keys)
+                                                    .describe("coalesce runs of string-key sorts")
+                                                    .build();
 
   auto fields()
   {
@@ -406,7 +482,20 @@ struct operator_options : block_base<operator_options> {
       use_hw_decompression,
       agg_table_enabled,
       agg_table_memory_fraction,
-      agg_table_budget_bytes);
+      agg_table_budget_bytes,
+      sort_partition_auto_sizing,
+      sort_merge_mode_setting,
+      sort_merge_window_rows,
+      sort_merge_output_bytes,
+      sort_merge_one_shot_max_fraction,
+      sort_merge_max_fan_in,
+      sort_merge_disabled_rules,
+      sort_key_encoding,
+      sort_coalesce_runs,
+      sort_coalesce_memory_fraction,
+      sort_coalesce_concurrent_runs,
+      sort_input_backpressure,
+      sort_coalesce_string_keys);
   }
 };
 

@@ -42,9 +42,13 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -213,8 +217,11 @@ size_t resolve_num_gpus(size_t requested, const cucascade::memory::system_topolo
 struct gpu_mem_config {
   std::variant<double, std::uint64_t> usage_limit{0.95};
   std::variant<double, std::uint64_t> reservation_limit{1.0};
-  double downgrade_trigger_fraction{0.8};
-  double downgrade_stop_fraction{0.6};
+  // A narrow band close to the limit: what is evicted between trigger and stop is read back
+  // later, so a wide band (0.8 / 0.6) moves a fifth of the GPU per request and makes a sort
+  // of twice the GPU limit about a third slower, with no difference for inputs that fit.
+  double downgrade_trigger_fraction{0.95};
+  double downgrade_stop_fraction{0.9};
 
   void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
   {
@@ -241,9 +248,21 @@ struct gpu_mem_config {
   }
 };
 
+/// Default host tier size: this share of a GPU's CPU NUMA node per selected GPU on that node,
+/// for at most this many GPUs, so a node carrying two GPUs gives two thirds to the host tier and
+/// keeps one third for everything else (the page cache of the spill files included).
+constexpr double default_host_capacity_fraction_per_gpu   = 1.0 / 3.0;
+constexpr std::size_t default_host_capacity_gpus_per_node = 2;
+
 struct host_mem_config {
-  // Default to 90% of each backing NUMA node's RAM, or explicit bytes per NUMA node.
-  std::variant<double, std::uint64_t> capacity{0.9};
+  // fraction of each backing NUMA node's total RAM, or absolute bytes per NUMA node. Unless
+  // one of the capacity keys is set, the fraction is per selected GPU on the node (see
+  // apply_default_capacity()).
+  std::variant<double, std::uint64_t> capacity{default_host_capacity_fraction_per_gpu};
+  bool capacity_is_default{true};
+  /// Share of the capacity to pin when the host space is created (raises
+  /// initial_number_pools to cover it). 0 keeps initial_number_pools as given.
+  double prepin_fraction{0.0};
   std::variant<double, std::uint64_t> reservation_limit{1.0};
   // stop < trigger < reservation_limit, like the GPU tier. Host->disk eviction still
   // needs a configured downgrade_root_dirs; without one the executor warns and skips.
@@ -279,12 +298,75 @@ struct host_mem_config {
     // build() only creates configs; resolve() replaces this temporary count before allocation.
     builder.set_host_pool_features(block_size, pool_size, 1);
   }
+
+  /// Scale the default capacity of the host spaces the configurator built by the number of
+  /// selected GPUs on each space's NUMA node.
+  void apply_default_capacity(std::vector<cucascade::memory::memory_space_config>& spaces,
+                              const cucascade::memory::system_topology_info& hw) const
+  {
+    std::vector<int> gpu_numa_nodes;
+    for (auto const& space : spaces) {
+      if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
+        auto const it = std::ranges::find_if(
+          hw.gpus, [&](auto const& info) { return static_cast<int>(info.id) == gpu->device_id; });
+        gpu_numa_nodes.push_back(it != hw.gpus.end() ? it->numa_node : -1);
+      }
+    }
+    for (auto& space : spaces) {
+      auto* host = std::get_if<cucascade::memory::host_memory_space_config>(&space);
+      if (host == nullptr) { continue; }
+      if (capacity_is_default) {
+        auto const gpus_on_node =
+          static_cast<std::size_t>(std::ranges::count(gpu_numa_nodes, host->numa_id));
+        auto const counted =
+          std::clamp<std::size_t>(gpus_on_node, 1, default_host_capacity_gpus_per_node);
+        if (counted > 1 && host->memory_capacity > 0) {
+          auto const one_gpu = host->memory_capacity;
+          host->memory_capacity =
+            sirius::memory::saturating_mul(one_gpu, static_cast<std::uint64_t>(counted));
+          if (std::holds_alternative<std::uint64_t>(reservation_limit)) {
+            // The byte limit was turned into a fraction of the one-GPU capacity.
+            host->reservation_limit_fraction *=
+              static_cast<double>(one_gpu) / static_cast<double>(host->memory_capacity);
+          }
+        }
+        SIRIUS_LOG_INFO(
+          "sirius_config: host memory capacity defaulted to {} bytes on NUMA node {} ({} "
+          "selected GPU(s) on the node, one third of the node per GPU for at most {} GPUs); set "
+          "sirius.memory.host.capacity_bytes or capacity_fraction to override",
+          host->memory_capacity,
+          host->numa_id,
+          gpus_on_node,
+          default_host_capacity_gpus_per_node);
+      }
+    }
+  }
+
+  /// Raise initial_number_pools to cover prepin_fraction of the capacity. Runs after the
+  /// default initial pool count is derived, so it only ever adds to it.
+  void apply_prepin(std::vector<cucascade::memory::memory_space_config>& spaces) const
+  {
+    for (auto& space : spaces) {
+      auto* host = std::get_if<cucascade::memory::host_memory_space_config>(&space);
+      if (host == nullptr) { continue; }
+      if (prepin_fraction > 0.0) {
+        auto const pool_bytes = sirius::memory::saturating_mul(host->block_size, host->pool_size);
+        if (pool_bytes > 0) {
+          auto const pools = static_cast<std::size_t>(
+            std::ceil(prepin_fraction * static_cast<double>(host->memory_capacity) /
+                      static_cast<double>(pool_bytes)));
+          host->initial_number_pools = std::max(host->initial_number_pools, pools);
+        }
+      }
+    }
+  }
 };
 
 struct disk_mem_config {
   int id{0};
   std::size_t capacity_bytes{1024UL << 30};  // 1TB
   std::string downgrade_root_dirs;
+  std::optional<disk_io_config> io;
 
   void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
   {
@@ -497,9 +579,11 @@ try {
   impl->gpu_cfg.usage_limit                 = bytes_or_fraction(gpu.usage_limit);
   impl->gpu_cfg.reservation_limit           = bytes_or_fraction(gpu.reservation_limit);
   impl->gpu_cfg.downgrade_trigger_fraction  = gpu.downgrade_trigger_fraction.get();
-  impl->gpu_cfg.downgrade_stop_fraction     = gpu.downgrade_stop_fraction.get();
+  impl->gpu_cfg.downgrade_stop_fraction     = gpu.effective_downgrade_stop_fraction();
   auto const& host                          = user.memory.host;
   impl->host_cfg.capacity                   = bytes_or_fraction(host.capacity);
+  impl->host_cfg.capacity_is_default        = !host.capacity.user_defined();
+  impl->host_cfg.prepin_fraction            = host.prepin_fraction.get();
   impl->host_cfg.reservation_limit          = bytes_or_fraction(host.reservation_limit);
   impl->host_cfg.downgrade_trigger_fraction = host.downgrade_trigger_fraction.get();
   impl->host_cfg.downgrade_stop_fraction    = host.downgrade_stop_fraction.get();
@@ -512,7 +596,11 @@ try {
   impl->disk_cfg.id                  = disk.disk_id.get();
   impl->disk_cfg.capacity_bytes      = disk.capacity_bytes.get().count();
   impl->disk_cfg.downgrade_root_dirs = disk.downgrade_root_dirs.get();
-  settings._max_concurrent_queries   = user.max_concurrent_queries.get();
+  if (disk.io.has_user_values()) {
+    impl->disk_cfg.io                            = disk.io.to_config();
+    settings._disk_io_configs[impl->disk_cfg.id] = *impl->disk_cfg.io;
+  }
+  settings._max_concurrent_queries = user.max_concurrent_queries.get();
 
   // -- executors
   auto const& creator = user.executor.task_creator;
@@ -522,7 +610,10 @@ try {
 
   auto const& pipeline = user.executor.pipeline;
   assign_if_set(pipeline.num_threads, settings._gpu_pipeline_executor_config.num_threads);
-  named.pipeline = pipeline.num_threads.user_defined();
+  named.pipeline                                   = pipeline.num_threads.user_defined();
+  settings._reservation_wait_policy.wait_on_worker = pipeline.wait_for_memory_on_worker.get();
+  settings._reservation_wait_policy.fail_fast_on_full_space_oom =
+    pipeline.fail_fast_on_full_gpu_oom.get();
 
   auto const& downgrade = user.executor.downgrade;
   auto& downgrade_cfg   = settings._downgrade_executor_config;
@@ -530,6 +621,7 @@ try {
   downgrade_cfg.thread_pool.cpu_affinity_list = downgrade.cpu_affinity.get();
   downgrade_cfg.monitor_period                = downgrade.monitor_period.get();
   downgrade_cfg.copy_chunk_bytes              = downgrade.copy_chunk_bytes.get().count();
+  downgrade_cfg.prioritize_reserve_requests   = downgrade.prioritize_reserve_requests.get();
   named.downgrade                             = downgrade.num_threads.user_defined();
 
   // -- scan manager
@@ -566,6 +658,9 @@ try {
   gds.read_timeout         = sm.gds.read_timeout.get();
   gds.slow_read_ms_per_mib = sm.gds.slow_read_ms_per_mib.get();
   gds.max_gb_per_s         = sm.gds.max_gb_per_s.get();
+
+  sm_cfg.cufile_n_reactors = sm.cufile_n_reactors.get();
+  sm.cufile.apply(sm_cfg.cufile);
 
   auto const& r = sm.rest;
   auto& rest    = sm_cfg.rest;
@@ -713,13 +808,26 @@ try {
     op.parquet_footer_statistics_max_remote_reads.get();
   ops.parquet_footer_statistics_max_local_reads =
     op.parquet_footer_statistics_max_local_reads.get();
-  ops.admission_bytes_per_gpu        = op.admission_bytes_per_gpu.get().count();
-  ops.avg_variable_column_bytes      = op.avg_variable_column_bytes.get().count();
-  ops.enable_runtime_size_estimation = op.enable_runtime_size_estimation.get();
-  ops.use_hw_decompression           = op.use_hw_decompression.get();
-  ops.agg_table_enabled              = op.agg_table_enabled.get();
-  ops.agg_table_memory_fraction      = op.agg_table_memory_fraction.get();
-  ops.agg_table_budget_bytes         = op.agg_table_budget_bytes.get().count();
+  ops.admission_bytes_per_gpu          = op.admission_bytes_per_gpu.get().count();
+  ops.avg_variable_column_bytes        = op.avg_variable_column_bytes.get().count();
+  ops.enable_runtime_size_estimation   = op.enable_runtime_size_estimation.get();
+  ops.use_hw_decompression             = op.use_hw_decompression.get();
+  ops.agg_table_enabled                = op.agg_table_enabled.get();
+  ops.agg_table_memory_fraction        = op.agg_table_memory_fraction.get();
+  ops.agg_table_budget_bytes           = op.agg_table_budget_bytes.get().count();
+  ops.sort_partition_auto_sizing       = op.sort_partition_auto_sizing.get();
+  ops.sort_merge_mode_setting          = op.sort_merge_mode_setting.get();
+  ops.sort_merge_window_rows           = op.sort_merge_window_rows.get();
+  ops.sort_merge_output_bytes          = op.sort_merge_output_bytes.get().count();
+  ops.sort_merge_one_shot_max_fraction = op.sort_merge_one_shot_max_fraction.get();
+  ops.sort_merge_max_fan_in            = op.sort_merge_max_fan_in.get();
+  ops.sort_merge_disabled_rules        = op.sort_merge_disabled_rules.get();
+  ops.sort_key_encoding                = op.sort_key_encoding.get();
+  ops.sort_coalesce_runs               = op.sort_coalesce_runs.get();
+  ops.sort_coalesce_memory_fraction    = op.sort_coalesce_memory_fraction.get();
+  ops.sort_coalesce_concurrent_runs    = op.sort_coalesce_concurrent_runs.get();
+  ops.sort_input_backpressure          = op.sort_input_backpressure.get();
+  ops.sort_coalesce_string_keys        = op.sort_coalesce_string_keys.get();
   // Unset batch sizes are derived from GPU memory when the configuration is resolved.
   for (auto const& setting : batch_settings) {
     if (auto const* value = batch_option(op, setting).get_if()) {
@@ -747,6 +855,10 @@ try {
   compression.spill_min_batch_bytes         = c.spill_min_batch_bytes.get().count();
   compression.spill_max_compressed_fraction = c.spill_max_compressed_fraction.get();
   compression.spill_encode_reserve_fraction = c.spill_encode_reserve_fraction.get();
+  compression.spill_read_cache_max_bytes    = c.spill_read_cache_max_bytes.get().count();
+  compression.spill_whole_decode_max_bytes  = c.spill_whole_decode_max_bytes.get().count();
+  compression.spill_encode_wait_ms          = c.spill_encode_wait_ms.get();
+  compression.spill_plan_reuse_batches      = c.spill_plan_reuse_batches.get();
 
   settings._parquet_output_compression = user.output.parquet.compression.get();
 
@@ -778,6 +890,9 @@ try {
     cfg.disk_id         = space.disk_id.get();
     cfg.mount_paths     = space.mount_path.get();
     cfg.memory_capacity = space.memory_capacity.get().count();
+    if (space.io.has_user_values()) {
+      settings._disk_io_configs[cfg.disk_id] = space.io.to_config();
+    }
     settings._memory_space_configs.emplace_back(std::move(cfg));
   }
   impl->use_effective_gpu_capacity = settings._memory_space_configs.empty()
@@ -1048,13 +1163,17 @@ try {
       for (auto const& space : build_memory_spaces(capacity_builder, hw_topology)) {
         if (auto gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
             gpu && *bytes > gpu->memory_capacity) {
+          // The capacity is what the device reports as usable, which is below the total that
+          // nvidia-smi shows: name both numbers so the largest accepted limit is not a guess.
           throw configuration_input_error(
             "sirius.memory.gpu.usage_limit_bytes exceeds the capacity of GPU " +
-            std::to_string(gpu->device_id));
+            std::to_string(gpu->device_id) + ": requested " + std::to_string(*bytes) +
+            " bytes, capacity " + std::to_string(gpu->memory_capacity) + " bytes");
         }
       }
     }
     settings._memory_space_configs = build_memory_spaces(builder, hw_topology);
+    host_cfg.apply_default_capacity(settings._memory_space_configs, hw_topology);
     for (auto& space : settings._memory_space_configs) {
       auto* host = std::get_if<cucascade::memory::host_memory_space_config>(&space);
       if (!host) { continue; }
@@ -1083,6 +1202,7 @@ try {
       host->initial_number_pools = std::min(node->memory_capacity / 10, host->memory_capacity) /
                                    (aligned_block_size * host->pool_size);
     }
+    host_cfg.apply_prepin(settings._memory_space_configs);
   }
 
   const auto defaults =
@@ -1331,21 +1451,42 @@ void sirius_config::enforce_native_backend_for_multi_gpu()
   size_t num_gpus = std::ranges::count_if(_memory_space_configs, [](auto const& space) {
     return std::holds_alternative<cucascade::memory::gpu_memory_space_config>(space);
   });
-  // Rewriting gds to native would read through io_uring without saying so.
   if (num_gpus > 1 && _scan_manager_config.backend == scan_manager::io_backend::gds) {
     throw std::runtime_error(
       "sirius_config: scan_manager.backend 'gds' supports one GPU per "
       "process, but " +
       std::to_string(num_gpus) + " GPUs are configured");
   }
-  if (num_gpus > 1 && _scan_manager_config.backend != scan_manager::io_backend::native) {
-    SIRIUS_LOG_WARN(
-      "sirius_config: backend was not 'native' but {} GPUs are configured; "
-      "the native backend is required for multi-GPU IO routing. Overriding "
-      "backend to 'native'.",
-      num_gpus);
-    _scan_manager_config.backend = scan_manager::io_backend::native;
+}
+
+void validate_spill_directory(const std::string& directory)
+{
+  if (directory.empty()) { return; }
+  auto const fail = [&](const std::string& why) {
+    throw std::runtime_error(
+      "sirius.memory.disk.downgrade_root_dirs: spill directory '" + directory + "' " + why +
+      ". Spilling to disk cannot work with it; create the directory, make it writable, or "
+      "remove the setting to run without a disk tier.");
+  };
+  std::error_code ec;
+  auto status = std::filesystem::status(directory, ec);
+  if (status.type() == std::filesystem::file_type::not_found) {
+    ec.clear();
+    // A missing directory is created (configurations name directories under /tmp that nothing
+    // else creates); one that cannot be created is the error.
+    std::filesystem::create_directories(directory, ec);
+    if (ec) { fail("does not exist and cannot be created (" + ec.message() + ")"); }
+    SIRIUS_LOG_INFO("sirius_config: created spill directory '{}'", directory);
+    status = std::filesystem::status(directory, ec);
   }
+  if (ec) { fail("cannot be accessed (" + ec.message() + ")"); }
+  if (!std::filesystem::is_directory(status)) { fail("is not a directory"); }
+  // The spill files are created with mkstemps in this directory; do the same once.
+  std::string probe = (std::filesystem::path(directory) / "sirius_probe_XXXXXX.tmp").string();
+  int const fd      = ::mkstemps(probe.data(), 4);
+  if (fd < 0) { fail(std::string("is not writable (") + std::strerror(errno) + ")"); }
+  ::close(fd);
+  ::unlink(probe.c_str());
 }
 
 const std::vector<cucascade::memory::memory_space_config>& sirius_config::get_memory_space_configs()
@@ -1364,6 +1505,61 @@ std::uint64_t sirius_config::smallest_gpu_downgrade_threshold() const
     smallest                      = smallest == 0 ? threshold : std::min(smallest, threshold);
   }
   return smallest;
+}
+
+disk_io_config sirius_config::get_disk_io_config(int disk_id) const
+{
+  auto const it = _disk_io_configs.find(disk_id);
+  return it != _disk_io_configs.end() ? it->second : disk_io_config{};
+}
+
+std::optional<disk_io_backend> parse_disk_io_backend(std::string_view name) noexcept
+{
+  if (name == "automatic") { return disk_io_backend::AUTOMATIC; }
+  if (name == "uring") { return disk_io_backend::URING; }
+  if (name == "cufile") { return disk_io_backend::CUFILE; }
+  return std::nullopt;
+}
+
+std::string_view to_string(disk_io_backend backend) noexcept
+{
+  switch (backend) {
+    case disk_io_backend::AUTOMATIC: return "automatic";
+    case disk_io_backend::URING: return "uring";
+    case disk_io_backend::CUFILE: return "cufile";
+  }
+  return "unknown";
+}
+
+disk_io_backend effective_disk_io_backend(const disk_io_config& config) noexcept
+{
+  if (config.backend) { return *config.backend; }
+#ifdef CUCASCADE_HAS_CUFILE
+  return disk_io_backend::CUFILE;
+#else
+  return disk_io_backend::AUTOMATIC;
+#endif
+}
+
+cucascade::disk_io_context_options to_disk_io_context_options(const disk_io_config& config)
+{
+  cucascade::disk_io_context_options options;
+  switch (effective_disk_io_backend(config)) {
+    case disk_io_backend::AUTOMATIC: options.backend = cucascade::disk_io_backend::automatic; break;
+    case disk_io_backend::URING: options.backend = cucascade::disk_io_backend::uring; break;
+    case disk_io_backend::CUFILE: options.backend = cucascade::disk_io_backend::cufile; break;
+  }
+  // AUTOMATIC may resolve to either stack, so both get the settings. 0 reactors keeps
+  // cuCascade's own counts.
+  options.io.uring.use_odirect = config.direct_io;
+  if (config.reactors > 0) { options.io.uring_n_reactors = config.reactors; }
+#ifdef CUCASCADE_HAS_CUFILE
+  options.io.cufile.use_odirect = config.direct_io;
+  if (config.reactors > 0) { options.io.cufile_n_reactors = config.reactors; }
+  // Buffered transfers never reach cuFile, so they need no registered device staging slots.
+  if (!config.direct_io) { options.io.cufile.staging_mode = cucascade::io::cufile::staging::never; }
+#endif
+  return options;
 }
 
 const exec::thread_pool_config& sirius_config::get_gpu_pipeline_executor_config() const noexcept

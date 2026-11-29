@@ -3,6 +3,7 @@
 
 #include "config/block.hpp"
 #include "config/option.hpp"
+#include "config/options/disk_io.hpp"
 #include "config/size.hpp"
 #include "config/validators.hpp"
 
@@ -164,7 +165,9 @@ struct disk_space_options : block_base<disk_space_options> {
       .describe("maximum disk space for spill files")
       .build();
 
-  auto fields() { return field_list(disk_id, mount_path, memory_capacity); }
+  disk_io_options io;
+
+  auto fields() { return field_list(disk_id, mount_path, memory_capacity, sub("io", io)); }
 };
 
 /// `sirius.space`: memory spaces listed one by one (the low-level alternative to sirius.memory).

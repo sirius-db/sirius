@@ -57,8 +57,21 @@ struct pipeline_options : block_base<pipeline_options> {
                                      .mark_production()
                                      .describe("GPU pipeline worker threads")
                                      .build();
+  config_option<bool> wait_for_memory_on_worker =
+    option<bool>("wait_for_memory_on_worker")
+      .fallback(exec::reservation_wait_policy{}.wait_on_worker)
+      .describe("wait for a task's memory reservation on its worker thread")
+      .build();
+  config_option<bool> fail_fast_on_full_gpu_oom =
+    option<bool>("fail_fast_on_full_gpu_oom")
+      .fallback(exec::reservation_wait_policy{}.fail_fast_on_full_space_oom)
+      .describe("fail a task at once when it runs out of memory with the whole GPU reserved")
+      .build();
 
-  auto fields() { return field_list(num_threads); }
+  auto fields()
+  {
+    return field_list(num_threads, wait_for_memory_on_worker, fail_fast_on_full_gpu_oom);
+  }
 };
 
 /// `sirius.executor.downgrade`: the threads that spill batches to lower memory tiers.
@@ -87,8 +100,17 @@ struct downgrade_options : block_base<downgrade_options> {
       .fallback(ubytes(detail::downgrade_defaults().copy_chunk_bytes))
       .describe("copy granularity of GPU-to-host spills")
       .build();
+  config_option<bool> prioritize_reserve_requests =
+    option<bool>("prioritize_reserve_requests")
+      .fallback(detail::downgrade_defaults().prioritize_reserve_requests)
+      .describe("serve a waiting task's eviction request before the monitor's")
+      .build();
 
-  auto fields() { return field_list(num_threads, cpu_affinity, monitor_period, copy_chunk_bytes); }
+  auto fields()
+  {
+    return field_list(
+      num_threads, cpu_affinity, monitor_period, copy_chunk_bytes, prioritize_reserve_requests);
+  }
 };
 
 /// `sirius.executor`: the engine's thread pools and the scan manager.

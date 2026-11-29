@@ -267,6 +267,19 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.agg_table_enabled, true);
   check(op.agg_table_memory_fraction, true);
   check(op.agg_table_budget_bytes, true);
+  check(op.sort_partition_auto_sizing, true);
+  check(op.sort_merge_mode_setting, true);
+  check(op.sort_merge_window_rows, true);
+  check(op.sort_merge_output_bytes, true);
+  check(op.sort_merge_one_shot_max_fraction, true);
+  check(op.sort_merge_max_fan_in, true);
+  check(op.sort_merge_disabled_rules, true);
+  check(op.sort_key_encoding, true);
+  check(op.sort_coalesce_runs, true);
+  check(op.sort_coalesce_memory_fraction, true);
+  check(op.sort_coalesce_concurrent_runs, true);
+  check(op.sort_input_backpressure, true);
+  check(op.sort_coalesce_string_keys, true);
 }
 
 TEST_CASE("operator validator boundaries", "[config][config_operator]")

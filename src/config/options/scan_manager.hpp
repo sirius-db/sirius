@@ -9,17 +9,21 @@
 #include "scan_manager/preparation_options.hpp"
 
 #include <cucascade/io/cache/config.hpp>
+#include <cucascade/io/cufile/config.hpp>
 #include <cucascade/io/rest/config.hpp>
 #include <cucascade/io/tls/config.hpp>
 #include <cucascade/io/uring/config.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace sirius::config {
@@ -710,6 +714,178 @@ struct preparation_options : block_base<preparation_options> {
   }
 };
 
+/// `sirius.executor.scan_manager.cufile`: local cuFile reads (`backend: cufile`). cuFile cannot
+/// use fs_cache, so cache-driven readahead is off for these reads whatever cache.mode says.
+struct cufile_options : block_base<cufile_options> {
+  using compat  = cucascade::io::cufile::compat;
+  using staging = cucascade::io::cufile::staging;
+
+  static const cucascade::io::cufile::config& defaults()
+  {
+    return detail::scan_manager_defaults().cufile;
+  }
+
+  config_option<std::size_t> max_inflight = option<std::size_t>("max_inflight")
+                                              .validate(positive<std::size_t>{})
+                                              .fallback(defaults().max_inflight)
+                                              .describe("cuFile reads in flight per reactor queue")
+                                              .build();
+  config_option<std::size_t> poll_interval_us =
+    option<std::size_t>("poll_interval_us")
+      .fallback(defaults().poll_interval_us)
+      .describe("microseconds an idle cuFile reactor waits between polls")
+      .build();
+  config_option<std::size_t> low_service_interval =
+    option<std::size_t>("low_service_interval")
+      .fallback(defaults().low_service_interval)
+      .describe("high-priority reads served between two low-priority ones")
+      .build();
+  config_option<ubytes> max_op_bytes =
+    option<ubytes>("max_op_bytes")
+      .validate([](ubytes bytes) { return bytes.count() >= cucascade::io::IO_BLOCK_SIZE; },
+                "must be at least 4 KiB")
+      .fallback(ubytes(defaults().max_op_bytes))
+      .describe("largest single cuFile read")
+      .build();
+  config_option<ubytes> gds_threshold = option<ubytes>("gds_threshold")
+                                          .fallback(ubytes(defaults().gds_threshold))
+                                          .describe("smallest device read sent through cuFile")
+                                          .build();
+  config_option<bool> use_odirect = option<bool>("use_odirect")
+                                      .fallback(defaults().use_odirect)
+                                      .describe("open files with O_DIRECT for cuFile")
+                                      .build();
+  /// Unset: cuCascade's choice.
+  config_option<compat> compat_mode =
+    option<compat>("compat_mode")
+      .choices({{"auto", compat::automatic}, {"on", compat::on}, {"off", compat::off}})
+      .describe("cuFile compatibility mode: auto, on (POSIX only) or off (cuFile enforced)")
+      .build();
+  config_option<staging> staging_mode =
+    option<staging>("staging_mode")
+      .choices(
+        {{"automatic", staging::automatic}, {"always", staging::always}, {"never", staging::never}})
+      .fallback(defaults().staging_mode)
+      .describe("stage device reads through registered slots")
+      .build();
+  config_option<ubytes> staging_piece_bytes =
+    option<ubytes>("staging_piece_bytes")
+      .validate(
+        [](ubytes bytes) {
+          return bytes.count() != 0 && bytes.count() % cucascade::io::IO_BLOCK_SIZE == 0;
+        },
+        "must be a positive multiple of 4 KiB")
+      .fallback(ubytes(defaults().staging_piece_bytes))
+      .describe("bytes one staged cuFile read covers")
+      .build();
+  config_option<std::size_t> staging_slots_per_reactor =
+    option<std::size_t>("staging_slots_per_reactor")
+      .validate(positive<std::size_t>{})
+      .fallback(defaults().staging_slots_per_reactor)
+      .describe("registered staging slots per cuFile reactor")
+      .build();
+  config_option<ubytes> fuse_gap_bytes = option<ubytes>("fuse_gap_bytes")
+                                           .fallback(ubytes(defaults().fuse_gap_bytes))
+                                           .describe("largest gap between reads fused into one")
+                                           .build();
+  /// 0 = no cap beyond the device limits.
+  config_option<ubytes> max_staging_bytes_per_device =
+    option<ubytes>("max_staging_bytes_per_device")
+      .fallback(ubytes(defaults().max_staging_bytes_per_device))
+      .describe("registered staging memory per GPU")
+      .build();
+  /// 0 = sized from storage_hint_path.
+  config_option<std::size_t> reactors_per_device = option<std::size_t>("reactors_per_device")
+                                                     .fallback(defaults().reactors_per_device)
+                                                     .describe("cuFile reactors per GPU")
+                                                     .build();
+  config_option<bool> pin_to_device_cpus =
+    option<bool>("pin_to_device_cpus")
+      .fallback(defaults().pin_to_device_cpus)
+      .describe("pin a GPU's cuFile reactors to the CPUs of its NUMA node")
+      .build();
+  config_option<std::vector<int>> devices =
+    option<std::vector<int>>("devices")
+      .validate(
+        [](std::vector<int> const& ids) {
+          auto sorted = ids;
+          std::ranges::sort(sorted);
+          return std::ranges::none_of(sorted, [](int id) { return id < 0; }) &&
+                 std::ranges::adjacent_find(sorted) == sorted.end();
+        },
+        "must contain non-negative device ids, each once")
+      .fallback(defaults().devices)
+      .describe("GPUs the cuFile pool serves; empty = every selected GPU")
+      .build();
+  /// The planner sizes the pool from the storage of a regular file; a directory would silently
+  /// read as unknown storage.
+  config_option<std::string> storage_hint_path =
+    option<std::string>("storage_hint_path")
+      .validate(
+        [](std::string const& path) {
+          std::error_code ec;
+          return !std::filesystem::is_directory(path, ec);
+        },
+        "must name a file on the data filesystem, not a directory")
+      .fallback(defaults().storage_hint_path)
+      .describe("a file on the data filesystem, to size the cuFile pool from its storage")
+      .build();
+
+  auto fields()
+  {
+    return field_list(
+      removed("n_max_concurrent_scans",
+              "not configurable; cuFile cannot use fs_cache or scan readahead (use "
+              "cufile.reactors_per_device or cufile_n_reactors, and cufile.max_inflight, for read "
+              "concurrency)"),
+      max_inflight,
+      poll_interval_us,
+      low_service_interval,
+      max_op_bytes,
+      gds_threshold,
+      use_odirect,
+      compat_mode,
+      staging_mode,
+      staging_piece_bytes,
+      staging_slots_per_reactor,
+      fuse_gap_bytes,
+      max_staging_bytes_per_device,
+      reactors_per_device,
+      pin_to_device_cpus,
+      devices,
+      storage_hint_path);
+  }
+
+  void validate(std::string_view path) const
+  {
+    auto const* mode = compat_mode.get_if();
+    if (!use_odirect.get() && mode != nullptr && *mode == compat::off) {
+      throw config_error("'" + join_path(path, "use_odirect") +
+                         "': false conflicts with compat_mode: off");
+    }
+  }
+
+  void apply(cucascade::io::cufile::config& out) const
+  {
+    out.max_inflight         = max_inflight.get();
+    out.poll_interval_us     = poll_interval_us.get();
+    out.low_service_interval = low_service_interval.get();
+    out.max_op_bytes         = max_op_bytes.get().count();
+    out.gds_threshold        = gds_threshold.get().count();
+    out.use_odirect          = use_odirect.get();
+    if (auto const* mode = compat_mode.get_if()) { out.compat_mode = *mode; }
+    out.staging_mode                 = staging_mode.get();
+    out.staging_piece_bytes          = staging_piece_bytes.get().count();
+    out.staging_slots_per_reactor    = staging_slots_per_reactor.get();
+    out.fuse_gap_bytes               = fuse_gap_bytes.get().count();
+    out.max_staging_bytes_per_device = max_staging_bytes_per_device.get().count();
+    out.reactors_per_device          = reactors_per_device.get();
+    out.pin_to_device_cpus           = pin_to_device_cpus.get();
+    out.devices                      = devices.get();
+    out.storage_hint_path            = storage_hint_path.get();
+  }
+};
+
 /// `sirius.executor.scan_manager.gds`: GPUDirect Storage reads (`backend: gds`).
 struct gds_options : block_base<gds_options> {
   static const sirius::io::gds::gds_config& defaults()
@@ -797,6 +973,12 @@ struct scan_manager_options : block_base<scan_manager_options> {
       .validate(positive<std::size_t>{})
       .describe("io_uring reactors for local-disk reads")
       .build();
+  /// 0 plans a pinned pool per GPU; a positive count is one flat pool.
+  config_option<std::size_t> cufile_n_reactors =
+    option<std::size_t>("cufile_n_reactors")
+      .fallback(detail::scan_manager_defaults().cufile_n_reactors)
+      .describe("cuFile reactors for local reads with backend: cufile")
+      .build();
   /// Unset: derived from the egress NIC and the CPU count when the configuration is resolved;
   /// 0 lets cuCascade size each pool from the NIC.
   config_option<std::size_t> rest_n_reactors = option<std::size_t>("rest_n_reactors")
@@ -831,6 +1013,7 @@ struct scan_manager_options : block_base<scan_manager_options> {
   memory_prefetcher_options memory_prefetcher;
   preparation_options preparation;
   gds_options gds;
+  cufile_options cufile;
 
   auto fields()
   {
@@ -843,6 +1026,7 @@ struct scan_manager_options : block_base<scan_manager_options> {
       cpu_affinity,
       backend,
       uring_n_reactors,
+      cufile_n_reactors,
       rest_n_reactors,
       reserve_rest_reactor_cpus,
       httpfs_external_file_cache,
@@ -853,7 +1037,8 @@ struct scan_manager_options : block_base<scan_manager_options> {
       sub("cache", cache),
       sub("memory_prefetcher", memory_prefetcher),
       sub("preparation", preparation),
-      sub("gds", gds));
+      sub("gds", gds),
+      sub("cufile", cufile));
   }
 
   void validate(std::string_view path) const

@@ -81,6 +81,27 @@ struct compression_options : block_base<compression_options> {
       .fallback(defaults().spill_encode_reserve_fraction)
       .describe("GPU headroom, as a share of the batch, needed to encode a spill")
       .build();
+  config_option<ubytes> spill_read_cache_max_bytes =
+    option<ubytes>("spill_read_cache_max_bytes")
+      .fallback(ubytes(defaults().spill_read_cache_max_bytes))
+      .describe("largest compressed spill payload kept in host memory after its first read")
+      .build();
+  config_option<ubytes> spill_whole_decode_max_bytes =
+    option<ubytes>("spill_whole_decode_max_bytes")
+      .fallback(ubytes(defaults().spill_whole_decode_max_bytes))
+      .describe("largest compressed spilled batch a merge decodes whole")
+      .build();
+  config_option<std::uint64_t> spill_encode_wait_ms =
+    option<std::uint64_t>("spill_encode_wait_ms")
+      .fallback(defaults().spill_encode_wait_ms)
+      .describe("milliseconds a spill waits for GPU headroom to encode")
+      .build();
+  config_option<std::uint64_t> spill_plan_reuse_batches =
+    option<std::uint64_t>("spill_plan_reuse_batches")
+      .validate(positive<std::uint64_t>{})
+      .fallback(defaults().spill_plan_reuse_batches)
+      .describe("spilled batches that reuse one batch's sampled compression plans")
+      .build();
 
   auto fields()
   {
@@ -92,7 +113,11 @@ struct compression_options : block_base<compression_options> {
                       enable_spill_compression,
                       spill_min_batch_bytes,
                       spill_max_compressed_fraction,
-                      spill_encode_reserve_fraction);
+                      spill_encode_reserve_fraction,
+                      spill_read_cache_max_bytes,
+                      spill_whole_decode_max_bytes,
+                      spill_encode_wait_ms,
+                      spill_plan_reuse_batches);
   }
 };
 

@@ -18,10 +18,15 @@ sirius:
       block_size: 2MiB
       pool_size: 64
       initial_number_pools: 2
+      prepin_fraction: 0.001
     disk:
       disk_id: 1
       capacity_bytes: 2TiB
       downgrade_root_dirs: /tmp
+      io:
+        backend: uring
+        direct_io: true
+        reactors: 4
   max_concurrent_queries: 2
   executor:
     task_creator:
@@ -32,6 +37,7 @@ sirius:
       cpu_affinity: [2, 3]
       backend: native
       uring_n_reactors: 3
+      cufile_n_reactors: 2
       rest_n_reactors: 6
       reserve_rest_reactor_cpus: false
       httpfs_external_file_cache: true
@@ -48,6 +54,22 @@ sirius:
         read_timeout_s: 45
         slow_read_ms_per_mib: 2.5
         max_gb_per_s: 12.5
+      cufile:
+        max_inflight: 16
+        poll_interval_us: 100
+        low_service_interval: 2
+        max_op_bytes: 32MiB
+        gds_threshold: 128KiB
+        use_odirect: false
+        compat_mode: on
+        staging_mode: never
+        staging_piece_bytes: 4MiB
+        staging_slots_per_reactor: 3
+        fuse_gap_bytes: 64KiB
+        max_staging_bytes_per_device: 512MiB
+        reactors_per_device: 4
+        pin_to_device_cpus: false
+        devices: [0]
       rest:
         n_max_concurrent_scans: 12
         request_timeout_s: 45
@@ -128,11 +150,14 @@ sirius:
         interrupt_check_interval: 20ms
     pipeline:
       num_threads: 5
+      wait_for_memory_on_worker: true
+      fail_fast_on_full_gpu_oom: false
     downgrade:
       num_threads: 2
       cpu_affinity: [4]
       monitor_period: 20ms
       copy_chunk_bytes: 512MiB
+      prioritize_reserve_requests: true
   telemetry:
     enable_quent: false
     enable_nvtx: true
@@ -148,6 +173,10 @@ sirius:
     spill_min_batch_bytes: 32MiB
     spill_max_compressed_fraction: 0.5
     spill_encode_reserve_fraction: 0.25
+    spill_read_cache_max_bytes: 4MiB
+    spill_whole_decode_max_bytes: 8MiB
+    spill_encode_wait_ms: 250
+    spill_plan_reuse_batches: 3
   operator_params:
     enable_late_materialization: false
     enable_fused_scan_filter: false
@@ -203,3 +232,16 @@ sirius:
     agg_table_enabled: true
     agg_table_memory_fraction: 0.5
     agg_table_budget_bytes: 64MiB
+    sort_partition_auto_sizing: false
+    sort_merge_mode: windowed
+    sort_merge_window_rows: 2048
+    sort_merge_output_bytes: 64MiB
+    sort_merge_one_shot_max_fraction: 0.5
+    sort_merge_max_fan_in: 4
+    sort_merge_disabled_rules: 3
+    sort_key_encoding: false
+    sort_coalesce_runs: false
+    sort_coalesce_memory_fraction: 0.5
+    sort_coalesce_concurrent_runs: 3
+    sort_input_backpressure: false
+    sort_coalesce_string_keys: false

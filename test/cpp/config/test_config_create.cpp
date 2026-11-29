@@ -272,7 +272,16 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
                                                     o.dense_count_join_memory_fraction)(
     "op.admission", o.admission_bytes_per_gpu)("op.var_bytes", o.avg_variable_column_bytes)(
     "op.agg_table", o.agg_table_enabled)("op.agg_table_fraction", o.agg_table_memory_fraction)(
-    "op.agg_table_budget", o.agg_table_budget_bytes);
+    "op.agg_table_budget", o.agg_table_budget_bytes)("op.sort_auto", o.sort_partition_auto_sizing)(
+    "op.sort_mode", o.sort_merge_mode_setting)("op.sort_window", o.sort_merge_window_rows)(
+    "op.sort_output", o.sort_merge_output_bytes)("op.sort_one_shot",
+                                                 o.sort_merge_one_shot_max_fraction)(
+    "op.sort_fan_in", o.sort_merge_max_fan_in)("op.sort_rules", o.sort_merge_disabled_rules)(
+    "op.sort_encoding", o.sort_key_encoding)("op.sort_coalesce", o.sort_coalesce_runs)(
+    "op.sort_coalesce_fraction", o.sort_coalesce_memory_fraction)("op.sort_coalesce_runs_n",
+                                                                  o.sort_coalesce_concurrent_runs)(
+    "op.sort_backpressure", o.sort_input_backpressure)("op.sort_coalesce_strings",
+                                                       o.sort_coalesce_string_keys);
 
   auto const& tel = c.get_telemetry_config();
   d("tel.quent", tel.enable_quent)("tel.nvtx", tel.enable_nvtx)("tel.dir", tel.output_directory)(
@@ -590,6 +599,10 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(z.spill_min_batch_bytes == 32 * MiB);
   CHECK(z.spill_max_compressed_fraction == 0.5);
   CHECK(z.spill_encode_reserve_fraction == 0.25);
+  CHECK(z.spill_read_cache_max_bytes == 4 * MiB);
+  CHECK(z.spill_whole_decode_max_bytes == 8 * MiB);
+  CHECK(z.spill_encode_wait_ms == 250);
+  CHECK(z.spill_plan_reuse_batches == 3);
 
   auto const& o = c.get_operator_params();
   CHECK_FALSE(o.enable_late_materialization);
@@ -643,10 +656,23 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.avg_variable_column_bytes == 48);
   CHECK(o.enable_runtime_size_estimation);
   CHECK(o.use_hw_decompression);
+  CHECK(o.agg_table_enabled);
+  CHECK(o.agg_table_memory_fraction == 0.5);
+  CHECK(o.agg_table_budget_bytes == 64 * MiB);
+  CHECK(!o.sort_partition_auto_sizing);
+  CHECK(o.sort_merge_mode_setting == sirius::sort_merge_mode::windowed);
+  CHECK(o.sort_merge_window_rows == 2048);
+  CHECK(o.sort_merge_output_bytes == 64 * MiB);
+  CHECK(o.sort_merge_one_shot_max_fraction == 0.5);
+  CHECK(o.sort_merge_max_fan_in == 4);
+  CHECK(o.sort_merge_disabled_rules == 3);
+  CHECK(!o.sort_key_encoding);
+  CHECK(!o.sort_coalesce_runs);
+  CHECK(o.sort_coalesce_memory_fraction == 0.5);
+  CHECK(o.sort_coalesce_concurrent_runs == 3);
+  CHECK(!o.sort_input_backpressure);
+  CHECK(!o.sort_coalesce_string_keys);
 }
-CHECK(o.agg_table_enabled);
-CHECK(o.agg_table_memory_fraction == 0.5);
-CHECK(o.agg_table_budget_bytes == 64 * MiB);
 
 TEST_CASE("explicit REST values gate what is derived from the NIC and kernel TLS",
           "[config][config_create]")
