@@ -350,7 +350,7 @@ void attach_delete_set(parquet_file_scan_info& file,
     file.disable_filter_pushdown = false;
     bool virtual_row = false, virtual_source = false;
     for (auto const& column : plan.virtual_columns) {
-      virtual_row |= column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
+      virtual_row |= scan_plan::reads_row_position(column.kind);
       virtual_source |= column.kind != scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
     }
     // Reader indices before/after filtering: 2 * (8 B row + 4 B source).

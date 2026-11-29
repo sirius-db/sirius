@@ -39,6 +39,8 @@
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <duckdb/common/multi_file/multi_file_function.hpp>
+#include <duckdb/common/multi_file/multi_file_reader.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/common/types/blob.hpp>
@@ -3163,7 +3165,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
 //===----------------------------------------------------------------------===//
 
 TEST_CASE_METHOD(GPUExecutionIcebergFixture,
-                 "gpu_execution iceberg - a query that reads _row_id leaves the GPU",
+                 "gpu_execution iceberg - row lineage is a row's stored value or its file's",
                  "[integration][gpu_execution][iceberg][virtual_columns]")
 {
   auto const table =
@@ -3174,24 +3176,100 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   auto const declines = [&] {
     return sirius::test::get_transparent_execution_stats(*con).semantic_declines[reason];
   };
-  // `_row_id` reads 100..104. The GPU scan produces no row lineage and returned `count`, 1..5,
-  // in its place. The column is the scan's only one, follows a column the scan reads for a
-  // pushed filter, and is read by a pushed filter only.
-  std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> const reads{
-    {"SELECT _row_id FROM " + scan + " ORDER BY 1;", {{"100"}, {"101"}, {"102"}, {"103"}, {"104"}}},
-    {"SELECT _row_id FROM " + scan + " WHERE count > 3 ORDER BY 1;", {{"103"}, {"104"}}},
-    {"SELECT count(*) FROM " + scan + " WHERE _row_id > 101;", {{"3"}}}};
-  for (auto const& [query, expected] : reads) {
-    auto const before = declines();
-    expect_iceberg_rows(query, gpu_route::plan_fallback, expected);
-    CHECK(declines() == before + 1);
-  }
-  // A query that needs no column scans the extension's empty column and stays on the GPU. If
-  // the extension scanned the row-id column instead, the gate would have to tell the two apart.
   auto const before = declines();
+  // a.parquet and a2.parquet hold the same five rows and inherit 100..104 and 105..109 at
+  // sequence 1: taking one file's first row id for a batch of both repeats 100..104, and the
+  // position alone reads 0..4. b.parquet inherits 200.. at sequence 2 and stores both columns
+  // out of the table's column order: `_row_id` 7, null, 9 and the sequence number null, 1,
+  // null. Ignoring the stored values reads 200, 201, 202 and 2, 2, 2; reading the file's
+  // columns in their own order hands out `count`.
   expect_iceberg_rows(
-    "SELECT 1 FROM " + scan + ";", gpu_route::gpu, {{"1"}, {"1"}, {"1"}, {"1"}, {"1"}});
+    "SELECT _row_id, _last_updated_sequence_number, count FROM " + scan + " ORDER BY 1;",
+    gpu_route::gpu,
+    {{"7", "2", "6"},
+     {"9", "2", "8"},
+     {"100", "1", "1"},
+     {"101", "1", "2"},
+     {"102", "1", "3"},
+     {"103", "1", "4"},
+     {"104", "1", "5"},
+     {"105", "1", "1"},
+     {"106", "1", "2"},
+     {"107", "1", "3"},
+     {"108", "1", "4"},
+     {"109", "1", "5"},
+     {"201", "1", "7"}});
+  // The column is the scan's only one, follows a column the scan reads for a pushed filter,
+  // and is read by a pushed filter only; the last reads the sequence number without `_row_id`.
+  std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> const reads{
+    {"SELECT _row_id FROM " + scan + " WHERE _row_id < 102 ORDER BY 1;",
+     {{"7"}, {"9"}, {"100"}, {"101"}}},
+    {"SELECT _row_id FROM " + scan + " WHERE count > 4 ORDER BY 1;",
+     {{"7"}, {"9"}, {"104"}, {"109"}, {"201"}}},
+    {"SELECT count(*) FROM " + scan + " WHERE _row_id > 101;", {{"9"}}},
+    {"SELECT count FROM " + scan + " WHERE _last_updated_sequence_number = 2 ORDER BY 1;",
+     {{"6"}, {"8"}}}};
+  for (auto const& [query, expected] : reads) {
+    expect_iceberg_rows(query, gpu_route::gpu, expected);
+  }
+  // A data file without a first row id has no row ids: both columns read NULL.
+  auto const unassigned =
+    (get_project_root() / "test/cpp/integration/data/iceberg_v3_deletion_vector").string();
+  expect_iceberg_rows(
+    "SELECT count(*), count(_row_id), count(_last_updated_sequence_number) FROM " +
+      pinned_scan(unassigned) + ";",
+    gpu_route::gpu,
+    {{"3", "0", "0"}});
+  // A query that needs no column scans the extension's empty column, not the row-id column.
+  expect_iceberg_rows("SELECT 1 FROM " + scan + " LIMIT 1;", gpu_route::gpu, {{"1"}});
   CHECK(declines() == before);
+
+  // What the extension attached to each bound file decides the plan-time verdict.
+  using properties = std::vector<std::pair<std::string, duckdb::Value>>;
+  auto const big   = [](int64_t value) { return duckdb::Value::BIGINT(value); };
+  auto const bound = [](std::vector<std::pair<std::string, properties>> const& files) {
+    duckdb::vector<duckdb::OpenFileInfo> list;
+    std::vector<std::string> paths;
+    for (auto const& [path, options] : files) {
+      duckdb::OpenFileInfo file(path);
+      file.extended_info = duckdb::make_shared_ptr<duckdb::ExtendedOpenFileInfo>();
+      for (auto const& [key, value] : options)
+        file.extended_info->options.emplace(key, value);
+      list.push_back(std::move(file));
+      paths.push_back(path);
+    }
+    duckdb::MultiFileBindData bind;
+    bind.file_list = duckdb::make_shared_ptr<duckdb::SimpleMultiFileList>(std::move(list));
+    return sirius::planner::bound_file_row_lineage(&bind, paths);
+  };
+  properties const committed{
+    {"row_lineage_mode", big(0)}, {"first_row_id", big(40)}, {"sequence_number", big(3)}};
+  auto const proved =
+    bound({{"a", committed}, {"b", {{"row_lineage_mode", big(0)}}}, {"a", committed}});
+  REQUIRE(proved.size() == 3);
+  CHECK(proved[0] == sirius::op::scan::file_row_lineage{40, 3});
+  CHECK_FALSE(proved[1].has_value());
+  CHECK(proved[2] == proved[0]);
+  std::vector<std::pair<std::vector<std::pair<std::string, properties>>, std::string>> const
+    unproved{
+      {{{"a", {{"first_row_id", big(40)}, {"sequence_number", big(3)}}}},
+       "does not read committed row lineage"},
+      {{{"a", {{"row_lineage_mode", big(1)}, {"first_row_id", big(40)}}}},
+       "does not read committed row lineage"},
+      {{{"a", {{"row_lineage_mode", big(0)}, {"first_row_id", big(-1)}}}},
+       "not a non-negative integer"},
+      {{{"a", {{"row_lineage_mode", big(0)}, {"first_row_id", duckdb::Value("40")}}}},
+       "not a non-negative integer"},
+      {{{"a", {{"row_lineage_mode", big(0)}, {"first_row_id", big(40)}}}},
+       "no data sequence number"},
+      {{{"a", committed},
+        {"a",
+         {{"row_lineage_mode", big(0)}, {"first_row_id", big(41)}, {"sequence_number", big(3)}}}},
+       "two row lineages"}};
+  for (auto const& [files, why] : unproved) {
+    CAPTURE(why);
+    REQUIRE_THROWS_WITH(bound(files), Catch::Matchers::ContainsSubstring(why));
+  }
 }
 
 //===----------------------------------------------------------------------===//

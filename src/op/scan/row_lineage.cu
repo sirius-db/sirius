@@ -780,6 +780,8 @@ void append_lineage_virtual_columns(owning_table_view& table,
   using kind     = scan_plan::parquet_virtual_column_kind;
   bool need_rows = false, need_files = false;
   for (auto const& col : plan.virtual_columns) {
+    if (scan_plan::is_row_lineage(col.kind))
+      throw std::invalid_argument("virtual assembly does not produce Iceberg row lineage");
     need_rows |= col.kind == kind::FILE_ROW_NUMBER;
     need_files |= col.kind != kind::FILE_ROW_NUMBER;
     if (col.kind == kind::FILE_INDEX && file_indices.size() != lineage.domain()->files.size())

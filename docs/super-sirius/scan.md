@@ -259,6 +259,8 @@ failures, and typed planning refusals retain their own outcomes.
 
 The catalog lookup runs on a connection of its own. A catalog credential only the statement's transaction can see fails that lookup, which declines the scan.
 
+**Row lineage.** `_row_id` and `_last_updated_sequence_number` of a V3 table are virtual columns computed beside `file_row_number`, from cuDF's original row indices: `_row_id` is the value the data file stores for the row, else the file's first row id plus the row's position; `_last_updated_sequence_number` is the stored value, else the file's data sequence number. Both are NULL for a file without a first row id unless stored. The first row id and sequence number come from the properties the Iceberg extension attaches to each file of the bound file list, which has already inherited them from the manifests; no manifest is read for them, and they are collected only when the scan reads one of the two columns. A file that stores a lineage column has more fields than the table and is read through its `iceberg_flat_v1` mapping, one file a batch, by column index; the stored columns are read after the mapped ones and replaced by the computed value where NULL. Predicates on either column are evaluated after the columns are computed and prune no file or row group. The replacement-decoder seam does not produce them.
+
 Known unsupported bindings **decline at plan time** (`sirius_plan_get.cpp`); file-schema checks and admitted deletion-vector reads run during metadata preparation. Execution-time failures stop and drain the query before the [CPU replay policy](scan-contracts-design.md#cpu-replay-policy) is applied.
 
 Currently declined:
@@ -269,7 +271,7 @@ Currently declined:
 - **`allow_moved_paths = true`.** It rewrites every data-file path to `<table_path>/data/<name>`, while delete discovery calls `iceberg_metadata()` without the flag and keeps the manifests' original paths; the two would not match and the deletes would be dropped.
 - **Schema changes outside `iceberg_flat_v1`**, including nested transformations, date/timestamp or decimal evolution, files lacking complete field IDs, and missing columns whose partition-constant semantics cannot be proved. Existing matching-schema support for these types is unchanged.
 - **A deletion vector whose Puffin footer descriptor contradicts its manifest entry**, or whose decoded position count contradicts the entry's `record_count`.
-- **`_row_id` of a V3 table** (`iceberg_row_lineage`). The GPU scan produces no row lineage, so a scan whose column ids include the row-id column is declined. A query that needs no column scans the extension's empty column instead and runs on the GPU.
+- **Row lineage that a data file does not prove** (`iceberg_row_lineage`). A scan that reads `_row_id` or `_last_updated_sequence_number` is declined when a bound file carries no properties, its row-lineage mode is not the committed one, a first row id or data sequence number is not a non-negative integer, a first row id comes without a data sequence number, or one path is listed with two lineages. A file that stores a lineage column which is not a top-level 64-bit integer, or stores one and is read by column name, or whose row ids would exceed 64 bits, fails metadata preparation under the same reason.
 
 Any code opening its own `Connection` on this path must bracket it with `SiriusContext::InternalQueryGuard` on **that connection's** context — the bracket is per-connection, so a caller's guard does not cover a connection it opens.
 

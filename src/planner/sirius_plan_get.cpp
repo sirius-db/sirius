@@ -49,6 +49,7 @@
 #include "log/logging.hpp"
 #include "op/scan/duckdb_mvcc_visibility.hpp"
 #include "op/scan/iceberg_metadata_reader.hpp"
+#include "op/scan/parquet_scan_types.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
@@ -275,14 +276,27 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
   std::string_view injection)
 {
   // The Iceberg extension scans its empty column when a query needs none, so the row-id column
-  // in a scan is `_row_id` of a V3 table. The GPU scan produces no row lineage and would hand
-  // out another column's values.
-  auto const& column_ids = op.GetColumnIds();
-  if (std::any_of(
-        column_ids.begin(), column_ids.end(), [](auto const& id) { return id.IsRowIdColumn(); })) {
-    return iceberg_decline(scan_reason::iceberg_row_lineage,
-                           "the query reads the row-lineage column '_row_id', which the GPU scan "
-                           "path does not produce");
+  // in a scan is `_row_id` of a V3 table. The scan computes row lineage from what the extension
+  // says of each data file; a row-id column bound as anything else would read as a count marker.
+  bool reads_row_lineage = false;
+  for (auto const& id : op.GetColumnIds()) {
+    auto const bound   = id.HasPrimaryIndex() ? op.virtual_columns.find(id.GetPrimaryIndex())
+                                              : op.virtual_columns.end();
+    bool const lineage = bound != op.virtual_columns.end() &&
+                         is_iceberg_row_lineage_column(bound->first, bound->second);
+    if (id.IsRowIdColumn() && !lineage) {
+      return iceberg_decline(scan_reason::iceberg_row_lineage,
+                             "the scan reads the row-id column, which is not bound as '_row_id'");
+    }
+    reads_row_lineage |= lineage;
+  }
+  if (reads_row_lineage) {
+    try {
+      (void)bound_file_row_lineage(op.bind_data.get(), {});
+    } catch (std::exception const& error) {
+      return iceberg_decline(scan_reason::iceberg_row_lineage,
+                             std::string("the query reads row lineage and ") + error.what());
+    }
   }
 
   std::string table_path;
