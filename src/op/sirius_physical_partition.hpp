@@ -72,6 +72,13 @@ class sirius_physical_partition : public sirius_physical_operator {
   [[nodiscard]] bool is_size_estimation_enabled() const { return _enable_size_estimation; }
   [[nodiscard]] std::vector<int> const& partition_keys() const { return _spec.key_columns; }
   [[nodiscard]] partition_spec const& specification() const { return _spec; }
+  /// Whether a task of this partition hashed several input batches into its output batches. Such
+  /// an output holds rows of each input: a key that every input batch holds once (the partials of
+  /// an aggregate) can repeat in it. Set before the first such output leaves.
+  [[nodiscard]] bool groups_input_batches() const noexcept
+  {
+    return _grouped_input.load(std::memory_order_acquire);
+  }
 
   /// Fixed layouts need no consumer or negotiation. Also used by a bound exchange's transaction.
   void set_layout(partition_layout layout);
@@ -98,6 +105,11 @@ class sirius_physical_partition : public sirius_physical_operator {
 
  private:
   partition_input_stats compute_input_totals();
+  /// The next task's input when it may hold several batches: the waiting batches, in arrival
+  /// order, up to operator_params::concat_batch_bytes. nullptr when the port is empty or this
+  /// partition takes one batch per task: it does not hash, an input observer follows each batch,
+  /// or the input order matters. The batches of a group are in one memory space.
+  std::unique_ptr<operator_data> claim_input_group();
   uint64_t compute_total_bytes() { return compute_input_totals().bytes; }
   std::optional<uint64_t> estimated_total_input_bytes();
 
@@ -114,6 +126,11 @@ class sirius_physical_partition : public sirius_physical_operator {
   sizing_basis _sizing_basis{sizing_basis::measured};
   uint64_t _sizing_bytes{0};
   std::atomic<uint64_t> _actual_bytes{0};
+  /// Hash tasks that succeeded, and the batches they took and left; logged when the operator ends.
+  std::atomic<uint64_t> _hash_tasks{0};
+  std::atomic<uint64_t> _hash_input_batches{0};
+  std::atomic<uint64_t> _hash_output_batches{0};
+  std::atomic<bool> _grouped_input{false};
 };
 
 }  // namespace sirius::op

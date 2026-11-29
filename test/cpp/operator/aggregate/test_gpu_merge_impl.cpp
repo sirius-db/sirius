@@ -749,21 +749,10 @@ TEST_CASE("Grouped merge aggregate with invalid input", "[operator][merge_groupe
                                                      cudf::data_type{cudf::type_id::INT64}};
   std::vector<int> group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> aggregates = {cudf::aggregation::Kind::MIN};
-  std::vector<int> aggregate_idx                  = {1};
 
-  // Invalid input: less than two input batches
-  auto input = create_batches_with_local_grouped_agg_result(num_batches,
-                                                            num_base_input_rows,
-                                                            column_types,
-                                                            group_idx,
-                                                            aggregates,
-                                                            aggregate_idx,
-                                                            *mem_space);
+  // Invalid input: no input batch
   {
     std::vector<read_only_data_batch> ro;
-    for (auto& b : input.batches) {
-      ro.push_back(b->to_read_only());
-    }
     REQUIRE_THROWS_AS(
       gpu_merge_impl::merge_grouped_aggregate(
         ro, group_idx.size(), aggregates, 0, {}, cudf::get_default_stream(), *mem_space),

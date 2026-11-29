@@ -256,9 +256,8 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
   const std::vector<bool>& is_wide_integer_sum)
 {
   // Sanity check.
-  if (input.size() < 2) {
-    throw std::runtime_error(
-      "`input` in `merge_grouped_aggregate()` should at least contain two data batches");
+  if (input.empty()) {
+    throw std::runtime_error("`input` in `merge_grouped_aggregate()` should contain a data batch");
   }
 
   auto mr = memory_space.get_default_allocator();
