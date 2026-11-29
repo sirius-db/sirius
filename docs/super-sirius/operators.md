@@ -485,7 +485,7 @@ Runs after ORDER_BY and ends its pipeline. It keeps evenly spaced sort-key rows 
 batch in the `sort_key_sample` store (`src/op/sort_key_sample.hpp`) that the plan's SORT_SAMPLE
 reads, and passes the batches on unchanged.
 
-- The store keeps the rows in host memory: one stride for all batches, a power of two that doubles until at most about 1M rows are kept.
+- The store keeps the rows in host memory: one stride for all batches, a power of two that doubles until at most about 1M rows and 256 MiB are kept. Only wide keys, such as long strings, reach the byte limit.
 - A batch is named by its original ID, so a retried task replaces its earlier rows, also when the retry runs on another GPU and gets clones of its input.
 - It keeps nothing once SORT_SAMPLE has chosen the boundaries and closed the store.
 
