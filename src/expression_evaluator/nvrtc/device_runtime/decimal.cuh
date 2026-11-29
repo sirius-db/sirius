@@ -299,6 +299,9 @@ constexpr double exact_pow10()
 template <typename DstFloat, int Scale, typename Int>
 __device__ __forceinline__ DstFloat exact_operands_quotient(Int n)
 {
+  static_assert(Scale <= sirius::nvrtc::abi::max_exact_pow10(
+                           sirius::nvrtc::abi::significand_bits(sizeof(DstFloat))),
+                "the destination type holds 10^Scale exactly");
   constexpr double divisor = exact_pow10<Scale>();
   if constexpr (sizeof(DstFloat) == 4) {
     return static_cast<float>(n) / static_cast<float>(divisor);
@@ -320,7 +323,7 @@ __device__ __forceinline__ DstFloat nearest_decimal_quotient(SrcRep n);
  *
  * This is the result of DuckDB's `TryCastDecimalToFloatingPoint`. A DECIMAL whose integer and
  * 10^Scale are always exact in the destination type takes one division, and any other takes
- * `nearest_decimal_quotient` (`abi::decimal_to_float_needs_nearest_quotient` decides).
+ * `nearest_decimal_quotient`. `translation_context` decides which from the source's precision.
  *
  * @note A scale of 0 converts the integer directly. For a 128-bit integer DuckDB rounds twice there
  * (`CastBigintToFloating`), so its last bit can differ.
@@ -328,16 +331,15 @@ __device__ __forceinline__ DstFloat nearest_decimal_quotient(SrcRep n);
  * declared precision) can take the single division with an integer the destination type rounds, and
  * then its last bit can differ from DuckDB's.
  *
- * @tparam Precision The most decimal digits a value has: the precision of the source's SQL type, or
- * what its carrier holds where the type is not known.
  * @tparam Scale The source's SQL scale.
+ * @tparam Nearest Whether one division can miss the nearest value, so that the kernel is compiled
+ * behind the optional fragment that defines `nearest_decimal_quotient`.
  */
-template <typename DstFloat, int Precision, int Scale, typename SrcRep>
+template <typename DstFloat, int Scale, bool Nearest, typename SrcRep>
 __device__ __forceinline__ reg_val<DstFloat> eval_cast_dec_to_float(reg_val<SrcRep> in)
 {
   static_assert(Scale >= 0, "a SQL scale is not negative");
-  if constexpr (sirius::nvrtc::abi::decimal_to_float_needs_nearest_quotient(
-                  sirius::nvrtc::abi::significand_bits(sizeof(DstFloat)), Precision, Scale)) {
+  if constexpr (Nearest) {
     return reg_val<DstFloat>{
       nearest_decimal_quotient<DstFloat, Scale>(in.val), in.valid, in.overflow};
   } else if constexpr (Scale == 0) {

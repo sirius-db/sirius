@@ -24,9 +24,8 @@
  * cast is compiled behind it.
  *
  * The casts round, compare and convert through the bits of the DOUBLE and not with floating-point
- * instructions, which decide the run time of such a kernel: measured on a GB300, a double-precision
- * instruction per row adds up to a third of the time a kernel takes to load and store the rows, and
- * `round` alone is two of them.
+ * instructions, which decide the run time of such a kernel (measured in
+ * `docs/super-sirius/expression-executor.md`).
  */
 
 /** @brief The bits of the magnitude of a DOUBLE, which order as the magnitudes do, a NaN last. */

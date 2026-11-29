@@ -11,23 +11,19 @@ set(_nvrtc_device_runtime_dir
 set(_nvrtc_device_runtime_umbrella
     "${_nvrtc_device_runtime_dir}/device_runtime.cuh")
 file(STRINGS "${_nvrtc_device_runtime_umbrella}" _nvrtc_device_runtime_includes
-     REGEX "^#include \"[A-Za-z0-9_]+\\.cuh\"")
+     REGEX "^#include \"(optional/)?[A-Za-z0-9_]+\\.cuh\"")
 set(_nvrtc_device_runtime_fragments)
-foreach(_line IN LISTS _nvrtc_device_runtime_includes)
-  string(REGEX REPLACE "^#include \"([A-Za-z0-9_]+\\.cuh)\".*" "\\1" _fragment
-                       "${_line}")
-  list(APPEND _nvrtc_device_runtime_fragments
-       "${_nvrtc_device_runtime_dir}/${_fragment}")
-endforeach()
-file(STRINGS "${_nvrtc_device_runtime_umbrella}"
-     _nvrtc_device_runtime_optional_includes
-     REGEX "^#include \"optional/[A-Za-z0-9_]+\\.cuh\"")
 set(_nvrtc_device_runtime_optional_fragments)
-foreach(_line IN LISTS _nvrtc_device_runtime_optional_includes)
-  string(REGEX REPLACE "^#include \"(optional/[A-Za-z0-9_]+\\.cuh)\".*" "\\1"
-                       _fragment "${_line}")
-  list(APPEND _nvrtc_device_runtime_optional_fragments
-       "${_nvrtc_device_runtime_dir}/${_fragment}")
+foreach(_line IN LISTS _nvrtc_device_runtime_includes)
+  string(REGEX REPLACE "^#include \"([A-Za-z0-9_/]+\\.cuh)\".*" "\\1" _fragment
+                       "${_line}")
+  if(_fragment MATCHES "^optional/")
+    list(APPEND _nvrtc_device_runtime_optional_fragments
+         "${_nvrtc_device_runtime_dir}/${_fragment}")
+  else()
+    list(APPEND _nvrtc_device_runtime_fragments
+         "${_nvrtc_device_runtime_dir}/${_fragment}")
+  endif()
 endforeach()
 if(NOT _nvrtc_device_runtime_fragments)
   message(

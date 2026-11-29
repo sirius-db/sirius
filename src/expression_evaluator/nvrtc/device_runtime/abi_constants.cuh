@@ -96,32 +96,4 @@ constexpr int max_exact_pow10(int bits)
   return n;
 }
 
-/**
- * @brief The most decimal digits of which a significand of @p bits bits holds every integer
- * exactly: 7 for FLOAT and 15 for DOUBLE.
- */
-constexpr int max_exact_digits(int bits)
-{
-  int n = 0;
-  for (unsigned long long pow10 = 10; pow10 <= (1ULL << bits); pow10 *= 10) {
-    ++n;
-  }
-  return n;
-}
-
-/**
- * @brief Whether a cast of DECIMAL(@p precision, @p scale) to the floating-point type of @p bits
- * significand bits needs `nearest_decimal_quotient`.
- *
- * It does not where one conversion gives the nearest value: at scale 0, and where the integer and
- * 10^scale are both always exact in that type, which are the bounds of the single-division path of
- * DuckDB's `TryCastDecimalToFloatingPoint`. `eval_cast_dec_to_float` selects its code by this, and
- * `translation_context` adds the optional fragment that defines `nearest_decimal_quotient` to
- * exactly the kernels that need it.
- */
-constexpr bool decimal_to_float_needs_nearest_quotient(int bits, int precision, int scale)
-{
-  return scale != 0 && (precision > max_exact_digits(bits) || scale > max_exact_pow10(bits));
-}
-
 }  // namespace sirius::nvrtc::abi

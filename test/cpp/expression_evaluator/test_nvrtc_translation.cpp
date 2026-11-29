@@ -923,26 +923,27 @@ TEST_CASE(
   std::vector<optional_fragment> const decimal_to_float{optional_fragment::decimal_to_float};
   std::vector<optional_fragment> const float_rounding{optional_fragment::float_rounding};
 
-  SECTION("DECIMAL to DOUBLE passes the declared precision and the scale, and no power of ten")
+  SECTION("DECIMAL to DOUBLE or FLOAT needs its fragment only where one division can miss")
   {
-    auto const declared =
-      translate(make_cast(make_ref_typed(1, logical_type::make_decimal(15, 2)), dbl_t, false));
-    CHECK(count_occurrences(declared.body, "eval_cast_dec_to_float<double, 15, 2>(v_") == 1);
+    auto const to_double = [&](int precision) {
+      return translate(
+        make_cast(make_ref_typed(1, logical_type::make_decimal(precision, 2)), dbl_t, false));
+    };
+    auto const declared = to_double(15);
     CHECK_FALSE(declared.result.can_overflow);
     // 15 digits and 10^2 are exact in a DOUBLE: one division, and nothing but the device runtime.
     CHECK(declared.fragments == no_fragment);
+    // The kernel carries that decision and not the precision.
+    CHECK(to_double(12).body == declared.body);
     // A FLOAT holds 7 digits, and a reference without a declared SQL type can hold whatever its
     // carrier holds: neither is always exact, so the kernel needs the fragment that rounds them.
     auto const to_float =
       translate(make_cast(make_ref_typed(1, logical_type::make_decimal(15, 2)), flt_t, false));
-    CHECK(count_occurrences(to_float.body, "eval_cast_dec_to_float<float, 15, 2>(v_") == 1);
     CHECK(to_float.fragments == decimal_to_float);
     auto const untyped = translate(make_cast(make_ref(1), dbl_t, false));
-    CHECK(count_occurrences(untyped.body, "eval_cast_dec_to_float<double, 18, 2>(v_") == 1);
     CHECK(untyped.fragments == decimal_to_float);
     // A scale of 0 converts the integer directly.
     auto const scale_0 = translate(make_cast(make_ref_typed(2, dec38_0), flt_t, false));
-    CHECK(count_occurrences(scale_0.body, "eval_cast_dec_to_float<float, 38, 0>(v_") == 1);
     CHECK(scale_0.fragments == no_fragment);
   }
 

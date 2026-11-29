@@ -94,6 +94,26 @@ enum class cast_class { boolean, integer, decimal, floating, temporal };
   }
 }
 
+/**
+ * @brief Whether one conversion can miss the FLOAT or DOUBLE @p dst nearest to a DECIMAL of at most
+ * @p precision digits and of scale @p scale, so that the cast needs `nearest_decimal_quotient`.
+ *
+ * It cannot at scale 0, nor where the integer and 10^scale are both always exact in @p dst, which
+ * are the bounds of the single-division path of DuckDB's `TryCastDecimalToFloatingPoint`.
+ */
+[[nodiscard]] bool decimal_to_float_needs_nearest_quotient(cudf::data_type dst,
+                                                           int precision,
+                                                           int scale)
+{
+  int const bits = abi::significand_bits(cudf::size_of(dst));
+  // The most decimal digits of which the significand holds every integer exactly: 7 and 15.
+  int max_exact_digits = 0;
+  for (std::uint64_t pow10 = 10; pow10 <= (std::uint64_t{1} << bits); pow10 *= 10) {
+    ++max_exact_digits;
+  }
+  return scale != 0 && (precision > max_exact_digits || scale > abi::max_exact_pow10(bits));
+}
+
 /** @brief @p val as an __int128_t literal built from the two 64-bit halves of its bits. */
 [[nodiscard]] std::string format_int128(__int128_t val)
 {
@@ -1074,11 +1094,9 @@ register_value translation_context::produce_cast(sirius::ast::cast const& expr)
   } else if (src_class == decimal && dst_class == floating) {
     int const precision = source_decimal_precision(expr.child->return_type(), src_type);
     int const scale     = sql_decimal_scale(src_type);
-    if (abi::decimal_to_float_needs_nearest_quotient(
-          abi::significand_bits(cudf::size_of(dst_type)), precision, scale)) {
-      require_fragment(optional_fragment::decimal_to_float);
-    }
-    call(format("eval_cast_dec_to_float<{}, {}, {}>({})", dst_str, precision, scale, c));
+    bool const nearest  = decimal_to_float_needs_nearest_quotient(dst_type, precision, scale);
+    if (nearest) { require_fragment(optional_fragment::decimal_to_float); }
+    call(format("eval_cast_dec_to_float<{}, {}, {}>({})", dst_str, scale, nearest, c));
   } else if (src_class == integer && dst_class == decimal) {
     int const p_out = expr.target_type.decimal_precision();
     int const s_out = sql_decimal_scale(dst_type);

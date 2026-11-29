@@ -21,7 +21,7 @@
  * @brief The FLOAT or DOUBLE nearest to a DECIMAL that one division cannot convert.
  *
  * An optional fragment of the NVRTC expression evaluator device runtime: only a kernel that casts
- * such a DECIMAL (`abi::decimal_to_float_needs_nearest_quotient`) is compiled behind it.
+ * such a DECIMAL (`eval_cast_dec_to_float` with `Nearest`) is compiled behind it.
  */
 
 /** @brief A divisor shifted left by `shift` bits so that its highest bit is set. */
