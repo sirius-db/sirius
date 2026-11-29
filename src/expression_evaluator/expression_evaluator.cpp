@@ -366,14 +366,8 @@ expression_evaluator::guarded_result expression_evaluator::evaluate_guarded(
     ~scope_swap() { current = enclosing; }
     scope_swap(scope_swap const&)            = delete;
     scope_swap& operator=(scope_swap const&) = delete;
-  };
-  auto value = [&] {
-    scope_swap const swapped{_poison_scope, poison};
-    return position == nvrtc::operand_position::condition
-             ? evaluate_condition(expr)
-             : evaluate(expr, evaluation_mode::MATERIALIZE);
-  }();
-  return guarded_result{std::move(value), std::move(poison)};
+  } const swapped{_poison_scope, poison};
+  return {evaluate(expr, evaluation_mode::MATERIALIZE, position), std::move(poison)};
 }
 
 void expression_evaluator::deliver_poison(nvrtc::poison_mask poison)
@@ -397,24 +391,6 @@ nvrtc::poison_mask expression_evaluator::select_poison(evaluate_result const& se
     cudf::make_column_from_scalar(selector.get_scalar(), _input_table.num_rows(), _stream, _mr);
   return nvrtc::poison_mask::select(
     rows->view(), test, std::move(passing), std::move(failing), _stream, _mr);
-}
-
-evaluate_result expression_evaluator::evaluate_condition(sirius::ast::node const& expr)
-{
-  // Only an AND or OR has a `Select` of its own in DuckDB; any other condition is computed as a
-  // value. The other strategies never report Overflow Poison, so for them every condition is one.
-  if (_policy.strategy != expression_evaluator_strategy::NVRTC_JIT ||
-      !expr.holds<sirius::ast::conjunction>()) {
-    return evaluate(expr, evaluation_mode::MATERIALIZE);
-  }
-  std::array<sirius::ast::node const*, 1> single_expr{&expr};
-  if (auto projected =
-        try_evaluate_nvrtc_with_boundaries(single_expr, nvrtc::operand_position::condition)) {
-    return evaluate_result(std::move(projected->table->release()[0]));
-  }
-  return evaluate(expr.get<sirius::ast::conjunction>(),
-                  evaluation_mode::MATERIALIZE,
-                  nvrtc::operand_position::condition);
 }
 
 template <typename Run>
@@ -505,12 +481,6 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_vi
     }
   }
 
-  auto const evaluate_root = [&](sirius::ast::node const& root) {
-    return position == nvrtc::operand_position::condition
-             ? evaluate_condition(root)
-             : evaluate(root, evaluation_mode::MATERIALIZE);
-  };
-
   //===----------NVRTC_JIT mode----------===//
   // One fused kernel computes every root it can; a mixed projection list (e.g. top-level VARCHAR
   // or STRUCT expressions beside fixed-width ones) evaluates the remaining roots through the
@@ -524,7 +494,7 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_vi
       }
       for (std::size_t i = 0; i < _ast_expressions.size(); ++i) {
         if (_output_columns[i]) { continue; }
-        auto result        = evaluate_root(*_ast_expressions[i]);
+        auto result        = evaluate(*_ast_expressions[i], evaluation_mode::MATERIALIZE, position);
         _output_columns[i] = materialize_result_column(*_ast_expressions[i], std::move(result));
       }
       _temp_scalars.clear();
@@ -536,7 +506,7 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_vi
   // Iterate _ast_expressions and route through the std::visit dispatcher, then
   // post-process each result using the node's native kind + return type.
   for (auto const* ast_expr : _ast_expressions) {
-    auto result = evaluate_root(*ast_expr);
+    auto result = evaluate(*ast_expr, evaluation_mode::MATERIALIZE, position);
     _output_columns.push_back(materialize_result_column(*ast_expr, std::move(result)));
   }
 
@@ -668,15 +638,26 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::aggregate const& /*e
     "(#863).");
 }
 
-evaluate_result expression_evaluator::evaluate(sirius::ast::node const& expr, evaluation_mode mode)
+evaluate_result expression_evaluator::evaluate(sirius::ast::node const& expr,
+                                               evaluation_mode mode,
+                                               nvrtc::operand_position position)
 {
+  // Only an AND or OR has a `Select` of its own in DuckDB; any other condition is computed as a
+  // value. The other strategies never report Overflow Poison, so for them every condition is one.
+  if (_policy.strategy != expression_evaluator_strategy::NVRTC_JIT ||
+      !expr.holds<sirius::ast::conjunction>()) {
+    position = nvrtc::operand_position::value;
+  }
   if (_policy.strategy == expression_evaluator_strategy::NVRTC_JIT &&
       mode == evaluation_mode::MATERIALIZE && !expr.holds<sirius::ast::reference>() &&
       !expr.holds<sirius::ast::constant>()) {
     std::array<sirius::ast::node const*, 1> single_expr{&expr};
-    if (auto projected = try_evaluate_nvrtc_with_boundaries(single_expr)) {
+    if (auto projected = try_evaluate_nvrtc_with_boundaries(single_expr, position)) {
       return evaluate_result(std::move(projected->table->release()[0]));
     }
+  }
+  if (position == nvrtc::operand_position::condition) {
+    return evaluate(expr.get<sirius::ast::conjunction>(), mode, position);
   }
 
   // Every sirius::ast alternative has a matching private evaluate(alt, mode)

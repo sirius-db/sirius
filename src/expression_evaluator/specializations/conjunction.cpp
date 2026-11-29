@@ -109,20 +109,16 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::conjunction const& a
   auto const evaluate_later_operand = [&](sirius::ast::node const& operand,
                                           evaluate_result const& earlier) {
     if (!in_condition) { return evaluate(operand, evaluation_mode::MATERIALIZE); }
-    auto guarded = evaluate_guarded(operand, nvrtc::operand_position::condition);
-    deliver_poison(
-      is_and
-        ? select_poison(
-            earlier, nvrtc::row_test::is_true, std::move(guarded.poison), nvrtc::poison_mask{})
-        : select_poison(
-            earlier, nvrtc::row_test::is_true, nvrtc::poison_mask{}, std::move(guarded.poison)));
-    return std::move(guarded.value);
+    auto [value, poison] = evaluate_guarded(operand, position);
+    deliver_poison(is_and
+                     ? select_poison(earlier, nvrtc::row_test::is_true, std::move(poison), {})
+                     : select_poison(earlier, nvrtc::row_test::is_true, {}, std::move(poison)));
+    return std::move(value);
   };
 
   // Resolve the children incrementally into the output. Scalar children survive constant folding
   // when they can't decide the result, e.g. `x OR NULL`.
-  auto output = in_condition ? evaluate_condition(*alt.children[0])
-                             : evaluate(*alt.children[0], evaluation_mode::MATERIALIZE);
+  auto output = evaluate(*alt.children[0], evaluation_mode::MATERIALIZE, position);
   for (std::size_t i = 1; i < alt.children.size(); ++i) {
     auto child = evaluate_later_operand(*alt.children[i], output);
     if (output.is_scalar() && child.is_scalar()) {

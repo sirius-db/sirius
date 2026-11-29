@@ -49,9 +49,8 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
   // for.
 
   // First, evaluate the ELSE
-  auto else_part      = evaluate_guarded(*alt.else_);
-  auto current_result = std::move(else_part.value);
-  auto poison         = std::move(else_part.poison);
+  auto [else_value, poison] = evaluate_guarded(*alt.else_);
+  auto current_result       = std::move(else_value);
 
   // Iterate in reverse so the THEN of the first true WHEN is copied to the
   // output column last (overwrites any later match). SQL CASE semantics:
@@ -60,8 +59,8 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
 
   for (auto const& case_check : std::views::reverse(alt.cases)) {
     // Execute the WHEN expression to get a boolean array intermediate.
-    auto when_part    = evaluate_guarded(*case_check.when_, nvrtc::operand_position::condition);
-    auto current_mask = std::move(when_part.value);
+    auto [current_mask, when_poison] =
+      evaluate_guarded(*case_check.when_, nvrtc::operand_position::condition);
 
     // Check for the implicit error() function that DuckDB inserts as a CASE THEN.
     if (case_check.then_->holds<sirius::ast::function_call>() &&
@@ -86,7 +85,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
           "[expression_evaluator:case]: More than one row returned by a subquery used as an "
           "expression.");
       }
-      poison.merge(std::move(when_part.poison), _stream, _mr);
+      poison.merge(std::move(when_poison), _stream, _mr);
       continue;
     }
 
@@ -97,13 +96,12 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::case_expr const& alt
     }
 
     // Otherwise, evaluate the THEN and selectively copy to the output.
-    auto then_part    = evaluate_guarded(*case_check.then_);
-    auto current_then = std::move(then_part.value);
+    auto [current_then, then_poison] = evaluate_guarded(*case_check.then_);
     // The rows this WHEN takes evaluate its THEN and none of the later cases. The WHEN itself was
     // evaluated on every row that reaches this case, so its own poison stays on all of them.
     poison = select_poison(
-      current_mask, nvrtc::row_test::is_true, std::move(then_part.poison), std::move(poison));
-    poison.merge(std::move(when_part.poison), _stream, _mr);
+      current_mask, nvrtc::row_test::is_true, std::move(then_poison), std::move(poison));
+    poison.merge(std::move(when_poison), _stream, _mr);
     if (current_result.is_scalar()) {
       // This can only possibly happen when i = num_checks - 1
       if (current_then.is_scalar()) {

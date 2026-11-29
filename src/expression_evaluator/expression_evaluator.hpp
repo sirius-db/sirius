@@ -382,9 +382,15 @@ class expression_evaluator {
    * @param mode AST hint vs. MATERIALIZE hint; honored only where the node kind
    *             supports AST mode. AST breakers (case_expr, coalesce, op_try,
    *             etc.) always materialize regardless of the hint.
+   * @param position `condition` for an expression DuckDB evaluates as a condition: a filter
+   * predicate, a CASE WHEN, or an AND/OR operand of one. Only the truth of each row of the result
+   * is then meaningful. Under NVRTC_JIT an AND or OR in a condition runs a later operand that can
+   * raise only on the rows the earlier operands leave undecided, in one kernel when a kernel can
+   * compute it; anything else is evaluated as a value.
    */
   evaluate_result evaluate(sirius::ast::node const& expr,
-                           evaluation_mode mode = evaluation_mode::AST);
+                           evaluation_mode mode             = evaluation_mode::AST,
+                           nvrtc::operand_position position = nvrtc::operand_position::value);
 
   /// Number of numeric restoration casts issued by the most recent top-level evaluation.
   /// Exposed so tests can verify repeated references share one cached restoration.
@@ -540,16 +546,9 @@ class expression_evaluator {
   // The kernel translates the expressions for `position`, and its Overflow Poison goes where
   // deliver_poison() sends it.
   std::optional<nvrtc_projection> try_evaluate_nvrtc_with_boundaries(
-    std::span<sirius::ast::node const* const> expressions,
-    nvrtc::operand_position position = nvrtc::operand_position::value);
+    std::span<sirius::ast::node const* const> expressions, nvrtc::operand_position position);
 
-  // Poison Scopes (see nvrtc/poison_mask.hpp). Under NVRTC_JIT, evaluate(node, MATERIALIZE) retries
-  // every subexpression as a kernel of its own, a Nested Kernel, which reports its Overflow Poison
-  // into the current scope instead of raising. The materialize-path guards (CASE, COALESCE, a
-  // condition's AND/OR) and the Materialization Boundaries evaluate each part DuckDB runs on only
-  // some rows in a scope of its own (evaluate_guarded), keep its poison on those rows
-  // (select_poison) and pass the rest on (deliver_poison). The other strategies never report
-  // poison: for them these steps only swap a pointer.
+  // Poison Scopes: nvrtc/poison_mask.hpp describes the mechanism.
 
   // The Poison Mask collecting what is reported while one guarded part of an expression is
   // evaluated, or null where DuckDB evaluates every row.
@@ -562,9 +561,8 @@ class expression_evaluator {
     nvrtc::poison_mask poison;
   };
 
-  // Evaluates `expr` on the materialize path in a fresh Poison Scope, as a value or, for a WHEN or
-  // a later operand of a condition's AND/OR, as a condition (evaluate_condition). The enclosing
-  // scope is current again on every path out.
+  // Evaluates `expr` on the materialize path in a fresh Poison Scope, as evaluate(expr,
+  // MATERIALIZE, position) does. The enclosing scope is current again on every path out.
   guarded_result evaluate_guarded(
     sirius::ast::node const& expr,
     nvrtc::operand_position position = nvrtc::operand_position::value);
@@ -578,13 +576,6 @@ class expression_evaluator {
                                                  nvrtc::row_test test,
                                                  nvrtc::poison_mask passing,
                                                  nvrtc::poison_mask failing);
-
-  // Evaluates on the materialize path an expression that DuckDB evaluates as a condition: a filter
-  // predicate, a CASE WHEN, or an AND/OR operand of one. Only the truth of each row of the result
-  // is meaningful. Under NVRTC_JIT an AND or OR runs a later operand that can raise only on the
-  // rows the earlier operands leave undecided, in one kernel when a kernel can compute it; anything
-  // else is evaluate(expr, MATERIALIZE).
-  evaluate_result evaluate_condition(sirius::ast::node const& expr);
 
   // Attempt to evaluate a single boolean filter predicate via the NVRTC_JIT FilterSink kernel
   // (using Sparse-to-Dense Compaction), evaluating the Materialization Boundaries of its plan
@@ -694,7 +685,7 @@ class expression_evaluator {
   evaluate_result evaluate(sirius::ast::case_expr const& expr, evaluation_mode mode);
   evaluate_result evaluate(sirius::ast::cast const& expr, evaluation_mode mode);
   evaluate_result evaluate(sirius::ast::comparison const& expr, evaluation_mode mode);
-  // `position` is `condition` only from evaluate_condition.
+  // `position` is `condition` only under NVRTC_JIT; see evaluate(node, mode, position).
   evaluate_result evaluate(sirius::ast::conjunction const& expr,
                            evaluation_mode mode,
                            nvrtc::operand_position position = nvrtc::operand_position::value);

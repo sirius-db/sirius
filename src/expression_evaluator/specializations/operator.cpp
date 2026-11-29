@@ -590,11 +590,9 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::coalesce const& alt,
   for (std::size_t child_idx = 1; child_idx < alt.children.size(); ++child_idx) {
     // Short-circuit if the null_count is zero
     if (!current_result.get_column_view().has_nulls()) { break; }
-    auto guarded = evaluate_guarded(*alt.children[child_idx]);
+    auto [replacement, poison] = evaluate_guarded(*alt.children[child_idx]);
     // DuckDB evaluates this child only on the rows whose earlier children are all NULL.
-    deliver_poison(select_poison(
-      current_result, nvrtc::row_test::is_null, std::move(guarded.poison), nvrtc::poison_mask{}));
-    auto replacement = std::move(guarded.value);
+    deliver_poison(select_poison(current_result, nvrtc::row_test::is_null, std::move(poison), {}));
     if (replacement.is_scalar()) {
       current_result = evaluate_result(cudf::replace_nulls(
         current_result.get_column_view(), replacement.get_scalar(), _stream, _mr));

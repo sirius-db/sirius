@@ -45,11 +45,6 @@
  * `expression_evaluator` first plans each kernel with `plan_project_sink` or `plan_filter_sink`
  * (`supportability.hpp`), evaluates the plan's Materialization Boundaries, and passes their columns
  * through the `boundary_column_map` in `sink_options`.
- *
- * Both sinks raise the Overflow Poison that reaches them. `expression_evaluator` also runs
- * `evaluate_project_sink` for a Nested Kernel, whose rows a guard outside the kernel may exclude;
- * with `poison_delivery::report` such a kernel returns its poisoned rows as a `poison_mask`
- * (`poison_mask.hpp`) and leaves the decision to the evaluator.
  */
 
 namespace sirius::nvrtc {
