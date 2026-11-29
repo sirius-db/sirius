@@ -47,6 +47,7 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <duckdb/common/error_data.hpp>
 #include <duckdb/common/exception.hpp>
 
 #include <array>
@@ -3129,17 +3130,33 @@ TEST_CASE("Paimon worker drains a stopped initial native open without reading",
 TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
           "[paimon_maintainer_review][paimon_cancel_origin]")
 {
-  auto const scenario = GENERATE(0, 1, 2, 3, 4, 5);
+  enum schedule {
+    sdk_then_stop,
+    stop_then_sdk,
+    cancel_delivered_then_stop,
+    token_only,
+    producer_then_stop_at_eof,
+    producer_then_stop_with_batch,
+    stop_then_producer
+  };
+  auto const scenario = GENERATE(sdk_then_stop,
+                                 stop_then_sdk,
+                                 cancel_delivered_then_stop,
+                                 token_only,
+                                 producer_then_stop_at_eof,
+                                 producer_then_stop_with_batch,
+                                 stop_then_producer);
   CAPTURE(scenario);
-  // SDK failure while token live, SDK failure while an in-flight read is stopped,
-  // direct producer cancel with live token, a genuine token stop, and a direct cancel
-  // followed by normal stop before NextBatch returns EOF or two live roots.
-  bool const independent = scenario != 3;
-  bool const live_roots  = scenario == 5;
-  auto script            = std::make_shared<native_read_script>();
+  bool const sdk_cancel  = scenario == sdk_then_stop || scenario == stop_then_sdk;
+  bool const independent = scenario != token_only && scenario != stop_then_producer;
+  bool const live_roots =
+    scenario == producer_then_stop_with_batch || scenario == stop_then_producer;
+  bool const stop_after_delivery =
+    scenario == sdk_then_stop || scenario == cancel_delivered_then_stop;
+  auto script = std::make_shared<native_read_script>();
   sirius::test::preparation::hold in_read, escaped;
   script->before_next = [&] { in_read.wait(); };
-  if (scenario < 2) script->read_failure = ::paimon::Status::Cancelled("SDK cancel witness");
+  if (sdk_cancel) script->read_failure = ::paimon::Status::Cancelled("SDK cancel witness");
   if (live_roots) script->batches.push_back(std::make_shared<native_kind_tree>(-1));
   auto producer = scripted_paimon(script);
   harness h(producer, integer_program(), false);
@@ -3180,31 +3197,53 @@ TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
     std::lock_guard lock(in_read.mutex);
     return in_read.entered;
   }));
-  if (scenario == 2 || scenario >= 4) producer->cancel();
-  if (scenario == 1 || scenario >= 3) run.coordinator.request_stop(sm::stop_reason::normal_eos);
+  if (scenario == cancel_delivered_then_stop || scenario == producer_then_stop_at_eof ||
+      scenario == producer_then_stop_with_batch) {
+    REQUIRE_FALSE(script->stop.stop_requested());
+    producer->cancel();
+  }
+  if (!stop_after_delivery) {
+    run.coordinator.request_stop(sm::stop_reason::normal_eos);
+    REQUIRE(script->stop.stop_requested());
+  }
+  if (scenario == stop_then_producer) producer->cancel();
   in_read.release();
   REQUIRE(escaped.await());
   REQUIRE(worker_error);
-  CHECK(live_when_escaped == (scenario == 0 || scenario == 2));
+  CHECK(live_when_escaped == stop_after_delivery);
   CHECK_FALSE(run.completion.has_error());
-  if (live_when_escaped) run.coordinator.request_stop(sm::stop_reason::normal_eos);
+  if (stop_after_delivery) run.coordinator.request_stop(sm::stop_reason::normal_eos);
   escaped.release();
   run.coordinator.drain();
   if (independent) {
     CHECK(run.completion.terminal_error() == worker_error);
     CHECK(run.completion.has_error());
-    try {
-      std::rethrow_exception(worker_error);
-    } catch (sirius::transparent::classified_execution_error const& error) {
-      CHECK(error.cause == sirius::transparent::late_failure_cause::other);
-      CHECK(error.reason == (scenario < 2 ? "paimon_sdk_cancelled" : "paimon_producer_cancelled"));
-      if (scenario < 2)
+    if (sdk_cancel) {
+      try {
+        std::rethrow_exception(worker_error);
+      } catch (sirius::transparent::classified_execution_error const& error) {
+        CHECK(error.cause == sirius::transparent::late_failure_cause::other);
+        CHECK(error.reason == "paimon_sdk_cancelled");
         CHECK(std::string_view(error.what()).find("SDK cancel witness") != std::string_view::npos);
-    } catch (std::exception const& error) {
-      FAIL_CHECK(error.what());
+      }
+    } else {
+      CHECK_THROWS_AS(std::rethrow_exception(worker_error), duckdb::InterruptException);
+      try {
+        std::rethrow_exception(worker_error);
+      } catch (std::exception const& error) {
+        // This is the DuckDB error type checked by PhysicalSiriusExecution before replay.
+        CHECK(duckdb::ErrorData(error).Type() == duckdb::ExceptionType::INTERRUPT);
+      }
     }
   } else {
     CHECK_FALSE(run.completion.has_error());
+    try {
+      std::rethrow_exception(worker_error);
+    } catch (std::system_error const& error) {
+      CHECK(error.code() == std::errc::operation_canceled);
+    } catch (std::exception const& error) {
+      FAIL_CHECK(error.what());
+    }
   }
   CHECK(publications == 0);
   check_native_retirement(*script, 1, live_roots ? 2 : 0);
