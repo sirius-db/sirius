@@ -349,7 +349,7 @@ struct operator_options : block_base<operator_options> {
   config_option<sort_merge_mode> sort_merge_mode_setting =
     option<sort_merge_mode>("sort_merge_mode")
       .fallback(defaults().sort_merge_mode_setting)
-      .describe("how MERGE_SORT merges sorted runs: auto, windowed or one_shot")
+      .describe("how MERGE_SORT merges sorted runs; valid values: auto, windowed, one_shot")
       .build();
   config_option<std::uint64_t> sort_merge_window_rows =
     option<std::uint64_t>("sort_merge_window_rows")

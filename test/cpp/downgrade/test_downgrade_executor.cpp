@@ -948,26 +948,26 @@ void require_sweep_order(const std::vector<std::pair<size_t, int32_t>>& repos,
 
 }  // namespace
 
-TEST_CASE("tier-1 sweep orders repositories by downgrade priority, then by get_repositories()",
+TEST_CASE("tier-1 sweep orders repositories by downgrade priority, then last consumer first",
           "[downgrade_executor][downgrade_priority]")
 {
-  SECTION("equal priorities: get_repositories() order")
+  SECTION("equal priorities: get_repositories() order, reversed")
   {
     // Registered out of order: get_repositories() is ascending {operator_id, port_id}, so with
-    // every priority at the default the lowest operator id is spilled first.
-    require_sweep_order({{3, 0}, {1, 0}, {2, 0}}, {1, 2});
+    // every priority at the default the highest operator id is spilled first.
+    require_sweep_order({{3, 0}, {1, 0}, {2, 0}}, {0, 2});
   }
   SECTION("a higher-priority repository is spilled first")
   {
     require_sweep_order({{1, 0}, {2, 0}, {3, 100}}, {2});
   }
-  SECTION("repositories with equal priority keep their relative order")
+  SECTION("repositories with equal priority go last consumer first")
   {
-    require_sweep_order({{1, 0}, {2, 100}, {3, 100}}, {1, 2});
+    require_sweep_order({{1, 0}, {2, 100}, {3, 100}}, {2, 1});
   }
   SECTION("a negative-priority repository is visited after the default ones")
   {
-    require_sweep_order({{1, -5}, {2, 0}, {3, 0}}, {1, 2});
+    require_sweep_order({{1, -5}, {2, 0}, {3, 0}}, {2, 1});
   }
 }
 

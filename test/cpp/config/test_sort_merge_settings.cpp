@@ -306,9 +306,9 @@ TEST_CASE("sort_merge config-file keys reject invalid values", "[sort_merge_sett
   auto const [line, message] =
     GENERATE(std::pair{"sort_merge_mode: oneshot", "valid values: auto, windowed, one_shot"},
              std::pair{"sort_merge_window_rows: 1023", "must be 0 (derive) or at least 1024"},
-             std::pair{"sort_merge_window_rows: -1", "must be non-negative"},
+             std::pair{"sort_merge_window_rows: -1", "must be a nonnegative integer"},
              std::pair{"sort_merge_output_bytes: -1", "must be non-negative"},
-             std::pair{"sort_merge_max_fan_in: -1", "must be non-negative"},
+             std::pair{"sort_merge_max_fan_in: -1", "must be a nonnegative integer"},
              std::pair{"sort_merge_output_bytes: 1023KiB", "must be 0 (derive) or at least 1 MiB"},
              std::pair{"sort_merge_one_shot_max_fraction: 1.5", "value out of range"},
              std::pair{"sort_merge_one_shot_max_fraction: -0.1", "value out of range"},
@@ -453,7 +453,7 @@ TEST_CASE("sort_merge_disabled_rules is a config-file key", "[sort_merge_setting
   {
     auto const [line, message] =
       GENERATE(std::pair{"sort_merge_disabled_rules: 1024", "unknown rule bit"},
-               std::pair{"sort_merge_disabled_rules: -1", "must be non-negative"});
+               std::pair{"sort_merge_disabled_rules: -1", "must be a nonnegative integer"});
     CAPTURE(line);
     temp_config_file const file(operator_params_yaml("    " + std::string(line) + "\n"));
     sirius_config cfg;
