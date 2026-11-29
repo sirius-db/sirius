@@ -11,7 +11,9 @@ from run_paimon_sdk_tests import verify_reports
 DISCOVERY = (
     "<MatchingTests><TestCase><Name>native reader</Name></TestCase></MatchingTests>"
 )
-ASSERTIONS = '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
+ASSERTIONS = (
+    '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
+)
 EXECUTION = f"""<Catch2TestRun>
 <TestCase name="native reader"><OverallResult success="true" skips="0"/></TestCase>
 {ASSERTIONS}

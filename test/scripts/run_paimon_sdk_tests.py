@@ -89,7 +89,9 @@ def verify_reports(discovery_path, execution_path, minimum, required):
     if (
         not passes.isdecimal()
         or int(passes) < 1
-        or any(counts.get(key) != "0" for key in ("failures", "expectedFailures", "skips"))
+        or any(
+            counts.get(key) != "0" for key in ("failures", "expectedFailures", "skips")
+        )
     ):
         raise ValueError("Catch2 did not report all assertions as passed without skips")
     for case in cases:

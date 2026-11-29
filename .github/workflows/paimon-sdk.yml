@@ -11,6 +11,8 @@ on:
       - "duckdb"
       - "pixi.toml"
       - "pixi.lock"
+      - "sirius-duckdb/duckdb"
+      - "sirius-duckdb/extension-ci-tools"
       - "substrait"
       - "src/op/scan/arrow/**"
       - "src/op/scan/paimon/**"
@@ -21,8 +23,7 @@ on:
       - "test/cpp/utils/sirius_test_env.*"
       - "test/scripts/*paimon_sdk*"
   push:
-    # An opt-in ref for testing the workflow in a fork with a matching runner.
-    branches: ["codex/paimon-sdk-ci/**"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -34,7 +35,7 @@ defaults:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   sdk-on:
