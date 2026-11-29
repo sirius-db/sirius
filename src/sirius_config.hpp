@@ -402,7 +402,7 @@ struct operator_params {
 
   /// Join a lookup table whose columns are only GROUP BY keys after the aggregation. See
   /// `join_dimensions_after_aggregate`.
-  bool enable_late_dimension_join = true;
+  bool enable_late_dimension_join = false;
 
   /// Compute a projection's expression below the inner join under it when that narrows the rows.
   /// See `push_narrowing_expressions`.

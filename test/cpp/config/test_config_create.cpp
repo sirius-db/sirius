@@ -632,7 +632,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.enable_subquery_key_carry);
   CHECK(o.enable_exists_from_aggregate);
   CHECK_FALSE(o.enable_complete_group_having);
-  CHECK_FALSE(o.enable_late_dimension_join);
+  CHECK(o.enable_late_dimension_join);
   CHECK_FALSE(o.enable_narrowing_expression_pushdown);
   CHECK(o.parquet_footer_statistics_max_remote_reads == 64);
   CHECK(o.parquet_footer_statistics_max_local_reads == -1);
