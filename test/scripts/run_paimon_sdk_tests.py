@@ -78,9 +78,20 @@ def verify_reports(discovery_path, execution_path, minimum, required):
         "expectedFailures": "0",
         "skips": "0",
     }
-    totals = execution.find("OverallResultsCases")
-    if totals is None or totals.attrib != expected:
+    totals = execution.findall("OverallResultsCases")
+    if len(totals) != 1 or totals[0].attrib != expected:
         raise ValueError("Catch2 did not report all cases as passed without skips")
+    assertions = execution.findall("OverallResults")
+    if len(assertions) != 1:
+        raise ValueError("expected one Catch2 assertion summary")
+    counts = assertions[0].attrib
+    passes = counts.get("successes", "")
+    if (
+        not passes.isdecimal()
+        or int(passes) < 1
+        or any(counts.get(key) != "0" for key in ("failures", "expectedFailures", "skips"))
+    ):
+        raise ValueError("Catch2 did not report all assertions as passed without skips")
     for case in cases:
         outcome = case.find("OverallResult")
         if (

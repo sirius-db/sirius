@@ -11,8 +11,10 @@ from run_paimon_sdk_tests import verify_reports
 DISCOVERY = (
     "<MatchingTests><TestCase><Name>native reader</Name></TestCase></MatchingTests>"
 )
-EXECUTION = """<Catch2TestRun>
+ASSERTIONS = '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
+EXECUTION = f"""<Catch2TestRun>
 <TestCase name="native reader"><OverallResult success="true" skips="0"/></TestCase>
+{ASSERTIONS}
 <OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>
 </Catch2TestRun>"""
 
@@ -66,3 +68,17 @@ class PaimonSdkReportsTest(unittest.TestCase):
             )
         with self.assertRaises(ET.ParseError):
             self.verify(execution=EXECUTION.removesuffix("</Catch2TestRun>"))
+
+    def test_incomplete_or_failed_assertion_summary(self):
+        for bad_summary in (
+            "",
+            ASSERTIONS + ASSERTIONS,
+            ASSERTIONS.replace('successes="1"', 'successes="0"'),
+            ASSERTIONS.replace('successes="1"', 'successes="missing"'),
+            ASSERTIONS.replace('failures="0"', 'failures="1"'),
+            ASSERTIONS.replace('expectedFailures="0"', 'expectedFailures="1"'),
+            ASSERTIONS.replace('skips="0"', 'skips="1"'),
+        ):
+            with self.subTest(summary=bad_summary):
+                with self.assertRaises(ValueError):
+                    self.verify(execution=EXECUTION.replace(ASSERTIONS, bad_summary))
