@@ -22,19 +22,14 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <stop_token>
 #include <system_error>
 
 namespace sirius::op::scan {
 namespace sm = scan_manager;
 namespace {
-transparent::classified_execution_error producer_cancelled_error()
-{
-  return {transparent::late_failure_cause::other,
-          "Paimon producer was cancelled",
-          "paimon_producer_cancelled"};
-}
-
 uint64_t copy_charge(arrow_copy_limits const& limits)
 {
   if (limits.max_copy_bytes > UINT64_MAX - 15)
@@ -100,11 +95,36 @@ struct paimon_arrow_producer::impl {
   read_factory open;
   std::unique_ptr<paimon_batch_cursor> cursor;
   std::exception_ptr failure;
+  mutable std::mutex cancel_mutex;
+  std::stop_token attempt_stop;
   std::atomic<bool> cancelled{false};
   bool opened = false, eof = false, closed = false;
+
+  void bind_stop(std::stop_token stop)
+  {
+    // The serialized worker is the sole writer. Jobs on the same attempt
+    // already share this token, so ordinary batches need no mutex acquisition.
+    if (attempt_stop == stop) return;
+    std::lock_guard lock(cancel_mutex);
+    attempt_stop = std::move(stop);
+  }
+
+  void request_cancel() noexcept
+  {
+    std::lock_guard lock(cancel_mutex);
+    if (!attempt_stop.stop_requested()) cancelled = true;
+  }
+
+  bool independent_cancel_pending() const
+  {
+    // Settle an in-progress request_cancel() before selecting a terminal stop.
+    std::lock_guard lock(cancel_mutex);
+    return cancelled.load();
+  }
+
   void check_stop(sm::preparation_stop_token stop) const
   {
-    if (cancelled) throw producer_cancelled_error();
+    if (cancelled) throw arrow_producer_interrupted("Paimon producer was cancelled");
     if (stop.stop_requested())
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
   }
@@ -143,6 +163,7 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
 {
   if (impl_->failure) std::rethrow_exception(impl_->failure);
   if (impl_->closed) throw std::logic_error("Paimon producer is closed");
+  impl_->bind_stop(stop.token());
   try {
     impl_->check_stop(stop);
     if (impl_->eof) return arrow_end_of_stream{};
@@ -169,10 +190,11 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
     return produced_arrow_input{std::move(output), {}};
   } catch (std::system_error const& error) {
     impl_->failure = std::current_exception();
-    // The cursor/factory can observe the coordinator token before control returns
-    // here. Keep a direct cancel from being treated as a normal stop in that race.
-    if (error.code() == std::errc::operation_canceled && impl_->cancelled)
-      impl_->failure = std::make_exception_ptr(producer_cancelled_error());
+    // A cursor or factory can observe the token after an explicit cancellation
+    // that was requested while the token was still live.
+    if (error.code() == std::errc::operation_canceled && impl_->independent_cancel_pending())
+      impl_->failure =
+        std::make_exception_ptr(arrow_producer_interrupted("Paimon producer was cancelled"));
     std::rethrow_exception(impl_->failure);
   } catch (...) {
     impl_->failure = std::current_exception();
@@ -192,5 +214,5 @@ void paimon_arrow_producer::close()
     throw;
   }
 }
-void paimon_arrow_producer::cancel() noexcept { impl_->cancelled = true; }
+void paimon_arrow_producer::cancel() noexcept { impl_->request_cancel(); }
 }  // namespace sirius::op::scan

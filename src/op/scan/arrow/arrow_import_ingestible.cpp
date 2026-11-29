@@ -220,6 +220,9 @@ struct arrow_import_ingestible::impl {
     arrow_production result;
     try {
       result = producer->next({claim->key, claim->ledger->allocator(claim->permit), claim}, stop);
+    } catch (arrow_producer_interrupted const&) {
+      // A later token stop cannot change the source of an explicit interruption.
+      throw;
     } catch (duckdb::InterruptException const&) {
       // A producer that observes the token inside next() may still report it as an
       // interrupt; the coordinator classifies only the cancellation status.
