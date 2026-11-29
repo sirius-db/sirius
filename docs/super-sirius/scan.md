@@ -1039,9 +1039,9 @@ installation. The runtime loader must resolve the matching core and C++ runtimes
 The component accepts ordinary managed append-only tables on the main branch.
 It rejects primary-key schemas, SDK system-table aliases, data evolution, and
 deletion vectors before planning. It checks the table profile in the schema and
-caller options separately, then follows the SDK's caller precedence for scan
-selectors. SDK-internal options and alternate scan selectors are rejected.
-The native reader fixes the scan mode and snapshot ID to the bound full snapshot.
+caller options separately. SDK-internal options, fallback branches and alternate
+caller scan selectors are rejected. The native reader fixes the scan mode and
+snapshot ID to the bound full snapshot, overriding stored startup defaults.
 
 The first job on the native worker plans the retained snapshot and opens one
 cursor. It can also read its first batch. Each later job reads at most one batch

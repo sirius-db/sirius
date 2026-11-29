@@ -389,14 +389,15 @@ TEST_CASE("Paimon native binding preserves empty and refuses inconsistent select
       sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}),
       std::invalid_argument);
   }
-  SECTION("context snapshot overrides a schema default without changing the binding")
+  SECTION("persisted startup options keep the retained numbered snapshot")
   {
     auto const options = metadata.schema_json.find("\"options\"");
     REQUIRE(options != std::string::npos);
     auto const object = metadata.schema_json.find('{', options);
     REQUIRE(object != std::string::npos);
-    metadata.schema_json.insert(object + 1, "\"scan.snapshot-id\":\"2\",");
-    metadata.options["scan.snapshot-id"] = "1";
+    metadata.schema_json.insert(
+      object + 1,
+      "\"scan.mode\":\"latest\",\"scan.parallelism\":\"4\",\"scan.snapshot-id\":\"2\",");
     auto cursor =
       sirius::op::scan::open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {});
     REQUIRE(cursor);
@@ -517,9 +518,14 @@ TEST_CASE("Paimon native rejects unsupported selectors before filesystem I/O",
     set_schema_options("\"__paimon.internal.read-optimized\":\"true\"");
     reject_before_open();
   }
-  SECTION("schema snapshot contradicts the binding")
+  SECTION("schema fallback branch")
   {
-    set_schema_options("\"scan.snapshot-id\":\"2\"");
+    set_schema_options("\"scan.fallback-branch\":\"other\"");
+    reject_before_open();
+  }
+  SECTION("caller fallback branch")
+  {
+    metadata.options["scan.fallback-branch"] = "other";
     reject_before_open();
   }
   SECTION("caller managed type cannot hide a format table schema")
@@ -551,6 +557,44 @@ TEST_CASE("Paimon native rejects unsupported selectors before filesystem I/O",
     metadata.path += "$ro";
     reject_before_open();
   }
+}
+
+TEST_CASE("Paimon native table profile accepts stock boolean and table type spellings",
+          "[paimon_cursor][paimon_native]")
+{
+  using sirius::op::scan::open_paimon_read;
+  auto const* key             = GENERATE("data-evolution.enabled", "deletion-vectors.enabled");
+  auto const [value, enabled] = GENERATE(table<char const*, bool>({
+    {"T", true},
+    {"TRUE", true},
+    {"Y", true},
+    {"YES", true},
+    {"1", true},
+    {"F", false},
+    {"FALSE", false},
+    {"N", false},
+    {"NO", false},
+    {"0", false},
+  }));
+  CAPTURE(key, value);
+  auto owners              = std::make_shared<native_fixture>();
+  auto metadata            = fixture_metadata();
+  metadata.options["type"] = "TaBlE";
+  metadata.options[key]    = value;
+  if (enabled) {
+    REQUIRE_THROWS_AS(open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {}),
+                      std::invalid_argument);
+  } else {
+    auto cursor = open_paimon_read(metadata, {0}, {owners, owners->pool, {}}, 1, {});
+    REQUIRE(cursor);
+    std::vector<int64_t> actual;
+    while (cursor->consume({}, 1, [&](ArrowSchema const& schema, ArrowArray const& array) {
+      append_ids(schema, array, actual);
+    })) {}
+    std::sort(actual.begin(), actual.end());
+    REQUIRE(actual == std::vector<int64_t>{1, 1, 2});
+  }
+  REQUIRE(owners->pool->CurrentUsage() == 0);
 }
 
 TEST_CASE("Stock Paimon can omit live lower-level rows from the same PK snapshot",

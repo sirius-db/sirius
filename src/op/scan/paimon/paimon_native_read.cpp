@@ -61,6 +61,8 @@ class inline_executor final : public paimon::Executor {
 
 void check_table_profile_option(std::string const& key, std::string const& value)
 {
+  if (key.starts_with("__paimon.internal."))
+    throw std::invalid_argument("Paimon native read forbids internal SDK options");
   if (key == paimon::Options::TYPE && !duckdb::StringUtil::CIEquals(value, "table"))
     throw std::invalid_argument("Paimon native read requires a managed table");
   if (key == paimon::Options::DATA_EVOLUTION_ENABLED ||
@@ -71,7 +73,7 @@ void check_table_profile_option(std::string const& key, std::string const& value
   }
 }
 
-std::map<std::string, std::string> append_table_options(paimon_read_metadata const& metadata)
+void check_append_table_schema(paimon_read_metadata const& metadata)
 {
   using namespace duckdb_yyjson;
   std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
@@ -101,25 +103,24 @@ std::map<std::string, std::string> append_table_options(paimon_read_metadata con
   if (yyjson_arr_size(primary_keys))
     throw std::invalid_argument("Paimon native read supports append tables only");
 
-  std::map<std::string, std::string> options;
+  std::set<std::string> seen;
   yyjson_obj_foreach(schema_options, index, count, key, value)
   {
     if (!yyjson_is_str(value)) throw std::invalid_argument("Invalid Paimon schema option");
     std::string name(yyjson_get_str(key), yyjson_get_len(key));
     std::string setting(yyjson_get_str(value), yyjson_get_len(value));
-    // The SDK dispatches format tables from schema alone. Context options must also
-    // never hide an unsupported layout or deletion policy persisted in that schema.
-    check_table_profile_option(name, setting);
     if (name.find('\0') != name.npos || setting.find('\0') != setting.npos ||
-        !options.emplace(std::move(name), std::move(setting)).second)
+        !seen.insert(name).second)
       throw std::invalid_argument("Invalid or duplicate Paimon schema option");
+    // Schema options establish the table profile before caller overrides. The scan
+    // context fixes startup mode and snapshot, but the reader can still follow a
+    // fallback branch. Other stored scan defaults do not select a different snapshot.
+    check_table_profile_option(name, setting);
+    if (name == paimon::Options::SCAN_FALLBACK_BRANCH)
+      throw std::invalid_argument("Paimon native read forbids a fallback branch");
+    if (name == "branch" && !metadata.options.contains(name) && setting != metadata.branch)
+      throw std::invalid_argument("Paimon read options disagree with retained branch");
   }
-  // The context options override schema options in the pinned SDK.
-  for (auto const& [key, value] : metadata.options) {
-    check_table_profile_option(key, value);
-    options.insert_or_assign(key, value);
-  }
-  return options;
 }
 
 void check_data_table_path(std::string_view path)
@@ -163,9 +164,9 @@ std::unique_ptr<paimon_batch_cursor> open_paimon_read(paimon_read_metadata const
     if (id < 0 || !unique.insert(id).second)
       throw std::invalid_argument("Paimon read projection requires distinct stable field IDs");
   check_data_table_path(metadata.path);
-  for (auto const& [key, value] : append_table_options(metadata)) {
-    if (key.starts_with("__paimon.internal."))
-      throw std::invalid_argument("Paimon native read forbids internal SDK options");
+  check_append_table_schema(metadata);
+  for (auto const& [key, value] : metadata.options) {
+    check_table_profile_option(key, value);
     if (key == "branch" && value != metadata.branch)
       throw std::invalid_argument("Paimon read options disagree with retained branch");
     if (!key.starts_with("scan.")) continue;
