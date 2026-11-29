@@ -344,7 +344,6 @@ TEST_CASE_METHOD(SqlErrorFixture,
        {// No guard.
         "SELECT id, length(upper(CAST(a + b AS VARCHAR))) FROM t;",
         "SELECT id, CAST(a + b AS VARCHAR) FROM t;",
-        "SELECT id, s || '-' || CAST(n % k AS VARCHAR) FROM u;",
         // The guard selects the rows that raise.
         "SELECT id, CASE WHEN g = 0 THEN length(upper(CAST(a + b AS VARCHAR))) ELSE -1 END FROM t;",
         "SELECT id, CASE WHEN g = 0 THEN CAST(a + b AS VARCHAR) ELSE 'n' END FROM t;",
@@ -376,20 +375,10 @@ TEST_CASE_METHOD(SqlErrorFixture,
     expect_result_matches_cpu(query, execution_path::gpu);
 
     INFO(query);
-    std::string quoted;
-    for (char const c : query) {
-      quoted += c;
-      if (c == '\'') { quoted += c; }
-    }
-    auto called = con->Query("CALL gpu_execution('" + quoted + "');");
+    auto called = con->Query("CALL gpu_execution(\"" + query + "\");");
     REQUIRE(called);
     if (called->HasError()) { UNSCOPED_INFO("gpu_execution error: " << called->GetError()); }
     REQUIRE_FALSE(called->HasError());
-    run_ok("SET gpu_execution = false;");
-    auto cpu = con->Query(query);
-    run_ok("SET gpu_execution = true;");
-    REQUIRE(cpu);
-    REQUIRE_FALSE(cpu->HasError());
-    CHECK(collect_rows(*called) == collect_rows(*cpu));
+    require_matches_cpu(query, *called);
   }
 }

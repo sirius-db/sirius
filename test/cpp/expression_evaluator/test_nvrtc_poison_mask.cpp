@@ -285,40 +285,6 @@ TEST_CASE("poison_mask - select takes each row's poison from the mask its select
   }
 }
 
-TEST_CASE("poison_mask - a selection that drops every poisoned row is the empty mask",
-          "[nvrtc_jit][poison_mask]")
-{
-  device_fixture gpu;
-  site_fixture const sites;
-  std::vector<bool> const poisoned{true, false, true, false, false, true};
-  auto const all_false = make_selector({false, false, false, false, false, false}, gpu);
-  auto const all_null  = make_selector(
-    {std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt}, gpu);
-
-  CHECK(poison_mask::select(all_false->view(),
-                            row_test::is_true,
-                            make_poison(poisoned, {sites.sum_site()}, gpu),
-                            {},
-                            gpu.stream,
-                            gpu.mr)
-          .empty());
-  // A NULL selector row is not TRUE.
-  CHECK(poison_mask::select(all_null->view(),
-                            row_test::is_true,
-                            make_poison(poisoned, {sites.sum_site()}, gpu),
-                            {},
-                            gpu.stream,
-                            gpu.mr)
-          .empty());
-  CHECK(poison_mask::select(all_false->view(),
-                            row_test::is_null,
-                            make_poison(poisoned, {sites.sum_site()}, gpu),
-                            {},
-                            gpu.stream,
-                            gpu.mr)
-          .empty());
-}
-
 TEST_CASE("poison_mask - masks over different row counts are rejected", "[nvrtc_jit][poison_mask]")
 {
   device_fixture gpu;

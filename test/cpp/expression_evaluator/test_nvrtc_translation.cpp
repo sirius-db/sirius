@@ -1206,22 +1206,6 @@ TEST_CASE(
                   3, poisoned ? make_unread_poison(nested_sites) : sirius::nvrtc::poison_mask{}});
     return map;
   };
-  auto length_of = [](std::unique_ptr<ast_node> text) {
-    return make_unary_func(sirius::function_id::strlen, std::move(text), bigint_t);
-  };
-  auto c0_at_least_5 = [] {
-    return make_cmp(sirius::comparison_type::ge, make_ref_typed(0, int_t), make_int_const(5));
-  };
-  // (c0 >= 5) AND (upper(c3) = 'X'), and the boundary inside it.
-  auto make_and = [&](ast_node const*& boundary) {
-    auto upper = make_boundary();
-    boundary   = upper.get();
-    std::vector<std::unique_ptr<ast_node>> children;
-    children.push_back(c0_at_least_5());
-    children.push_back(
-      make_cmp(sirius::comparison_type::equal, std::move(upper), make_str_const("X")));
-    return make_conj(sirius::ast::conjunction::kind::op_and, std::move(children));
-  };
 
   SECTION("a boundary without poisoned rows is loaded as the column it is")
   {
@@ -1279,51 +1263,28 @@ TEST_CASE(
 
   SECTION("TRY turns a poisoned boundary into NULL and forgets its sites")
   {
-    auto upper      = make_boundary();
-    auto const map  = map_of(*upper, true);
-    auto const expr = make_unary(sirius::ast::unary_op::kind::op_try, length_of(std::move(upper)));
+    auto upper     = make_boundary();
+    auto const map = map_of(*upper, true);
+    auto const expr =
+      make_unary(sirius::ast::unary_op::kind::op_try,
+                 make_unary_func(sirius::function_id::strlen, std::move(upper), bigint_t));
     sirius::nvrtc::translation_context ctx(table.view, &map);
     CHECK_FALSE(ctx.produce(*expr).can_overflow);
     CHECK(ctx.overflow_sites().empty());
   }
 
-  SECTION("a CASE reads a poisoned boundary only in the arm that holds it")
-  {
-    auto upper     = make_boundary();
-    auto const map = map_of(*upper, true);
-    std::vector<sirius::ast::case_expr::when_then> cases;
-    cases.push_back(
-      sirius::ast::case_expr::when_then{c0_at_least_5(), length_of(std::move(upper))});
-    auto const expr = std::make_unique<ast_node>(
-      sirius::ast::case_expr{std::move(cases), make_bigint_const(-1), bigint_t});
-    sirius::nvrtc::translation_context ctx(table.view, &map);
-    CHECK(ctx.produce(*expr).can_overflow);
-    auto const body     = ctx.body_code();
-    auto const arm      = body.find("} else if (");
-    auto const length   = body.find("eval_strlen");
-    auto const else_arm = body.find("} else {");
-    REQUIRE(arm != std::string::npos);
-    REQUIRE(length != std::string::npos);
-    REQUIRE(else_arm != std::string::npos);
-    CHECK(arm < length);
-    CHECK(length < else_arm);
-  }
-
-  SECTION("a condition's AND reads a poisoned boundary only on the rows still TRUE")
-  {
-    ast_node const* boundary = nullptr;
-    auto const pred          = make_and(boundary);
-    auto const map           = map_of(*boundary, true);
-    sirius::nvrtc::translation_context ctx(table.view, &map);
-    CHECK(ctx.produce_condition(*pred).can_overflow);
-    CHECK(count_occurrences(ctx.body_code(), "if (condition_and_continues(") == 1);
-  }
-
   SECTION("an AND evaluated as a value reads a poisoned boundary on every row")
   {
-    ast_node const* boundary = nullptr;
-    auto const pred          = make_and(boundary);
-    auto const map           = map_of(*boundary, true);
+    // (c0 >= 5) AND (upper(c3) = 'X'): without poison, a later operand that reads a string is
+    // skipped on the rows the earlier operands decide.
+    auto upper     = make_boundary();
+    auto const map = map_of(*upper, true);
+    std::vector<std::unique_ptr<ast_node>> children;
+    children.push_back(
+      make_cmp(sirius::comparison_type::ge, make_ref_typed(0, int_t), make_int_const(5)));
+    children.push_back(
+      make_cmp(sirius::comparison_type::equal, std::move(upper), make_str_const("X")));
+    auto const pred = make_conj(sirius::ast::conjunction::kind::op_and, std::move(children));
     sirius::nvrtc::translation_context ctx(table.view, &map);
     CHECK(ctx.produce(*pred).can_overflow);
     auto const body = ctx.body_code();

@@ -316,7 +316,7 @@ class GpuExecutionFixture {
     REQUIRE(result->GetError() == cpu_result->GetError());
   }
 
- private:
+ protected:
   /// Reruns @p query on DuckDB's CPU execution and requires exactly @p gpu_result's column types
   /// and rows, ignoring row order.
   void require_matches_cpu(const std::string& query, duckdb::QueryResult& gpu_result)
@@ -332,6 +332,7 @@ class GpuExecutionFixture {
     REQUIRE(collect_rows(gpu_result, true) == collect_rows(*cpu_result, true));
   }
 
+ private:
   void compare_gpu_vs_cpu_impl(const std::string& query,
                                bool ordered,
                                const std::set<size_t>& approx_cols = {},
