@@ -42,6 +42,7 @@
 #include <expression_evaluator/query_caches.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
 #include <sirius/exception.hpp>
+#include <utils/cudf_column_builders.hpp>
 #include <utils/stream_gate.hpp>
 
 #include <array>
@@ -217,27 +218,8 @@ class watched_threads {
 /** Builds a STRING column with INT32 offsets from @p rows, all valid. */
 std::unique_ptr<cudf::column> make_strings(std::vector<std::string> const& rows)
 {
-  auto const stream = cudf::get_default_stream();
-  auto const mr     = cudf::get_current_device_resource_ref();
-  std::string chars;
-  std::vector<std::int32_t> offsets{0};
-  for (auto const& row : rows) {
-    chars += row;
-    offsets.push_back(static_cast<std::int32_t>(chars.size()));
-  }
-  auto offsets_col = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
-                                               static_cast<cudf::size_type>(offsets.size()),
-                                               cudf::mask_state::UNALLOCATED,
-                                               stream,
-                                               mr);
-  REQUIRE(cudaMemcpy(offsets_col->mutable_view().data<std::int32_t>(),
-                     offsets.data(),
-                     offsets.size() * sizeof(std::int32_t),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
-  rmm::device_buffer chars_buf(chars.data(), chars.size(), stream, mr);
-  stream.sync();
-  return cudf::make_strings_column(
-    static_cast<cudf::size_type>(rows.size()), std::move(offsets_col), std::move(chars_buf), 0, {});
+  return sirius::test::make_bulk_strings(
+    rows, {}, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
 }
 
 auto const varchar = sirius::logical_type::make(sirius::type_id::VARCHAR);

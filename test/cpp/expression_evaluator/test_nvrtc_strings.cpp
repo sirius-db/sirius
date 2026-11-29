@@ -44,15 +44,12 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
-#include <cudf/utilities/type_dispatcher.hpp>
-
-#include <cuda_runtime_api.h>
+#include <cudf/unary.hpp>
 
 // standard library
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -63,6 +60,7 @@
 using namespace sirius::expr_test;
 using sirius::logical_type;
 using sirius::type_id;
+using sirius::test::make_bulk_column;
 using sirius::test::make_bulk_strings;
 
 TEST_CASE(
@@ -79,86 +77,6 @@ TEST_CASE(
   auto const bigint_t  = logical_type::make(type_id::BIGINT);
   auto const int_t     = logical_type::make(type_id::INTEGER);
   auto const bool_t    = logical_type::make(type_id::BOOLEAN);
-
-  auto make_str_col = [&](std::vector<std::string> const& rows,
-                          std::vector<bool> const& valids = {},
-                          bool int64_offsets              = false) {
-    auto const n = static_cast<cudf::size_type>(rows.size());
-    std::string chars;
-    std::vector<std::int64_t> offsets(rows.size() + 1, 0);
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-      if (valids.empty() || valids[i]) { chars += rows[i]; }
-      offsets[i + 1] = static_cast<std::int64_t>(chars.size());
-    }
-
-    rmm::device_buffer chars_buf(chars.data(), chars.size(), stream, mr);
-    std::unique_ptr<cudf::column> offsets_col;
-    if (int64_offsets) {
-      offsets_col = cudf::make_numeric_column(
-        cudf::data_type{cudf::type_id::INT64}, n + 1, cudf::mask_state::UNALLOCATED, stream, mr);
-      REQUIRE(cudaMemcpy(offsets_col->mutable_view().data<std::int64_t>(),
-                         offsets.data(),
-                         offsets.size() * sizeof(std::int64_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
-    } else {
-      std::vector<std::int32_t> offsets32(offsets.begin(), offsets.end());
-      offsets_col = cudf::make_numeric_column(
-        cudf::data_type{cudf::type_id::INT32}, n + 1, cudf::mask_state::UNALLOCATED, stream, mr);
-      REQUIRE(cudaMemcpy(offsets_col->mutable_view().data<std::int32_t>(),
-                         offsets32.data(),
-                         offsets32.size() * sizeof(std::int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
-    }
-
-    auto mask_buf = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
-    cudf::size_type null_count = 0;
-    if (!valids.empty()) {
-      mask_buf   = cudf::create_null_mask(n, cudf::mask_state::ALL_VALID, stream, mr);
-      auto* mptr = static_cast<cudf::bitmask_type*>(mask_buf.data());
-      for (cudf::size_type i = 0; i < n; ++i) {
-        if (!valids[i]) {
-          cudf::set_null_mask(mptr, i, i + 1, false, stream);
-          ++null_count;
-        }
-      }
-    }
-    return cudf::make_strings_column(
-      n, std::move(offsets_col), std::move(chars_buf), null_count, std::move(mask_buf));
-  };
-
-  auto check_tables_match = [&](cudf::table_view jit_tv, cudf::table_view mat_tv) {
-    REQUIRE(jit_tv.num_columns() == mat_tv.num_columns());
-    REQUIRE(jit_tv.num_rows() == mat_tv.num_rows());
-    auto const n_rows = jit_tv.num_rows();
-    for (cudf::size_type c = 0; c < jit_tv.num_columns(); ++c) {
-      CAPTURE(c);
-      auto const jcol = jit_tv.column(c);
-      auto const mcol = mat_tv.column(c);
-      REQUIRE(jcol.type() == mcol.type());
-      CHECK(jcol.null_count() == mcol.null_count());
-      auto const jvalids = copy_valids_to_host(jcol);
-      auto const mvalids = copy_valids_to_host(mcol);
-      REQUIRE(jvalids == mvalids);
-      auto const elem_size = cudf::size_of(jcol.type());
-      std::vector<std::uint8_t> jbytes(n_rows * elem_size);
-      std::vector<std::uint8_t> mbytes(n_rows * elem_size);
-      REQUIRE(cudaMemcpy(jbytes.data(),
-                         jcol.head<std::uint8_t>() + jcol.offset() * elem_size,
-                         jbytes.size(),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
-      REQUIRE(cudaMemcpy(mbytes.data(),
-                         mcol.head<std::uint8_t>() + mcol.offset() * elem_size,
-                         mbytes.size(),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
-      for (cudf::size_type r = 0; r < n_rows; ++r) {
-        if (jvalids[r]) {
-          CAPTURE(r);
-          CHECK(std::memcmp(
-                  jbytes.data() + r * elem_size, mbytes.data() + r * elem_size, elem_size) == 0);
-        }
-      }
-    }
-  };
 
   SECTION(
     "string comparisons, BETWEEN, IN, strlen, length (UTF-8), PREFIX, SUFFIX, CONTAINS, LIKE, "
@@ -201,18 +119,28 @@ TEST_CASE(
     std::vector<bool> valids_b = {
       true, true, false, true, true, true, true, true, true, false, false, true};
 
-    auto col_a_nullable = make_str_col(rows_a, valids_a, /*int64_offsets=*/false);
-    auto col_b_int64    = make_str_col(rows_b, valids_b, /*int64_offsets=*/true);
-    auto col_c_nonnull  = make_str_col(rows_a, {}, /*int64_offsets=*/false);
+    // The same strings behind INT64 offsets, as cuDF's large strings columns have.
+    auto const with_int64_offsets = [&](std::unique_ptr<cudf::column> strings) {
+      auto const rows       = strings->size();
+      auto const null_count = strings->null_count();
+      auto contents         = strings->release();
+      auto offsets =
+        cudf::cast(contents.children[0]->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+      return cudf::make_strings_column(rows,
+                                       std::move(offsets),
+                                       std::move(*contents.data),
+                                       null_count,
+                                       std::move(*contents.null_mask));
+    };
+
+    auto col_a_nullable = make_bulk_strings(rows_a, valids_a, stream, mr);
+    auto col_b_int64    = with_int64_offsets(make_bulk_strings(rows_b, valids_b, stream, mr));
+    auto col_c_nonnull  = make_bulk_strings(rows_a, {}, stream, mr);
 
     // Narrowed INT16 column (to verify zero full-column restoration casts in fused kernel)
     std::vector<std::int16_t> narrow_vals = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    auto col_narrow                       = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT16}, 12, cudf::mask_state::UNALLOCATED, stream, mr);
-    REQUIRE(cudaMemcpy(col_narrow->mutable_view().data<std::int16_t>(),
-                       narrow_vals.data(),
-                       12 * sizeof(std::int16_t),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    auto col_narrow                       = make_bulk_column<std::int16_t>(
+      cudf::data_type{cudf::type_id::INT16}, narrow_vals, {}, stream, mr);
 
     auto build_exprs = [&]() {
       duckdb::vector<std::unique_ptr<ast_node>> exprs;
@@ -367,13 +295,13 @@ TEST_CASE(
       exp_executor mat_exec(exprs,
                             mr,
                             stream,
-                            sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE},
+                            materialize_policy,
                             exp_executor::default_min_ast_size,
                             /*like_swar_fastpath=*/true);
       exp_executor jit_exec(exprs,
                             mr,
                             stream,
-                            sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT},
+                            nvrtc_policy,
                             exp_executor::default_min_ast_size,
                             /*like_swar_fastpath=*/true);
 
@@ -382,7 +310,7 @@ TEST_CASE(
       REQUIRE(mat_out != nullptr);
       REQUIRE(jit_out != nullptr);
       CHECK(jit_exec.restored_reference_cast_count_for_testing() == 0);
-      check_tables_match(jit_out->view(), mat_out->view());
+      expect_tables_equal(jit_out->view(), mat_out->view());
     }
 
     // Sliced table evaluation (offset = 2, length = 8)
@@ -397,13 +325,13 @@ TEST_CASE(
       exp_executor mat_exec(exprs,
                             mr,
                             stream,
-                            sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE},
+                            materialize_policy,
                             exp_executor::default_min_ast_size,
                             /*like_swar_fastpath=*/true);
       exp_executor jit_exec(exprs,
                             mr,
                             stream,
-                            sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT},
+                            nvrtc_policy,
                             exp_executor::default_min_ast_size,
                             /*like_swar_fastpath=*/true);
 
@@ -412,7 +340,7 @@ TEST_CASE(
       REQUIRE(mat_out != nullptr);
       REQUIRE(jit_out != nullptr);
       CHECK(jit_exec.restored_reference_cast_count_for_testing() == 0);
-      check_tables_match(jit_out->view(), mat_out->view());
+      expect_tables_equal(jit_out->view(), mat_out->view());
     }
   }
 
@@ -431,16 +359,12 @@ TEST_CASE(
       "",
     };
     std::vector<bool> valids = {true, true, false, true, true, true, true, true, true};
-    auto col_phone           = make_str_col(phones, valids, false);
+    auto col_phone           = make_bulk_strings(phones, valids, stream, mr);
 
     // Narrowed INT16 column to confirm fused single-kernel execution
     std::vector<std::int16_t> narrow_vals = {10, 20, 30, 40, 50, 60, 70, 80, 90};
-    auto col_narrow                       = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT16}, 9, cudf::mask_state::UNALLOCATED, stream, mr);
-    REQUIRE(cudaMemcpy(col_narrow->mutable_view().data<std::int16_t>(),
-                       narrow_vals.data(),
-                       9 * sizeof(std::int16_t),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    auto col_narrow                       = make_bulk_column<std::int16_t>(
+      cudf::data_type{cudf::type_id::INT16}, narrow_vals, {}, stream, mr);
 
     cudf::table_view tv{{col_phone->view(), col_narrow->view()}};
 
@@ -507,13 +431,13 @@ TEST_CASE(
     exp_executor mat_exec(exprs,
                           mr,
                           stream,
-                          sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE},
+                          materialize_policy,
                           exp_executor::default_min_ast_size,
                           /*like_swar_fastpath=*/true);
     exp_executor jit_exec(exprs,
                           mr,
                           stream,
-                          sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT},
+                          nvrtc_policy,
                           exp_executor::default_min_ast_size,
                           /*like_swar_fastpath=*/true);
 
@@ -522,7 +446,7 @@ TEST_CASE(
     REQUIRE(mat_out != nullptr);
     REQUIRE(jit_out != nullptr);
     CHECK(jit_exec.restored_reference_cast_count_for_testing() == 0);
-    check_tables_match(jit_out->view(), mat_out->view());
+    expect_tables_equal(jit_out->view(), mat_out->view());
   }
 
   SECTION(
@@ -559,7 +483,7 @@ TEST_CASE(
       }
     }
 
-    auto col_str = make_str_col(rows, valids, false);
+    auto col_str = make_bulk_strings(rows, valids, stream, mr);
     cudf::table_view tv{{col_str->view()}};
 
     auto make_query = [&](std::string const& like_pat, std::string const& contains_needle) {
@@ -592,40 +516,40 @@ TEST_CASE(
     exp_executor mat1(exprs1,
                       mr,
                       stream,
-                      sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE},
+                      materialize_policy,
                       exp_executor::default_min_ast_size,
                       /*like_swar_fastpath=*/true);
     exp_executor jit1(exprs1,
                       mr,
                       stream,
-                      sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT},
+                      nvrtc_policy,
                       exp_executor::default_min_ast_size,
                       /*like_swar_fastpath=*/true);
 
     auto mat_out1 = mat1.evaluate(tv);
     auto jit_out1 = jit1.evaluate(tv);
     CHECK(codegen::jit::KernelCache::instance().size() == 1);
-    check_tables_match(jit_out1->view(), mat_out1->view());
+    expect_tables_equal(jit_out1->view(), mat_out1->view());
 
     // Changing runtime string constants reuses the compiled kernel without recompiling!
     auto exprs2 = make_query("%express%packages%", "special");
     exp_executor mat2(exprs2,
                       mr,
                       stream,
-                      sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE},
+                      materialize_policy,
                       exp_executor::default_min_ast_size,
                       /*like_swar_fastpath=*/true);
     exp_executor jit2(exprs2,
                       mr,
                       stream,
-                      sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT},
+                      nvrtc_policy,
                       exp_executor::default_min_ast_size,
                       /*like_swar_fastpath=*/true);
 
     auto mat_out2 = mat2.evaluate(tv);
     auto jit_out2 = jit2.evaluate(tv);
     CHECK(codegen::jit::KernelCache::instance().size() == 1);
-    check_tables_match(jit_out2->view(), mat_out2->view());
+    expect_tables_equal(jit_out2->view(), mat_out2->view());
   }
 }
 
@@ -643,114 +567,6 @@ TEST_CASE(
   auto const int_t     = logical_type::make(type_id::INTEGER);
   auto const bool_t    = logical_type::make(type_id::BOOLEAN);
   auto const struct_t  = logical_type::make(type_id::STRUCT);
-
-  auto make_str_col = [&](std::vector<std::string> const& rows,
-                          std::vector<bool> const& valids = {},
-                          bool int64_offsets              = false) {
-    auto const n = static_cast<cudf::size_type>(rows.size());
-    std::string chars;
-    std::vector<std::int64_t> offsets(rows.size() + 1, 0);
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-      if (valids.empty() || valids[i]) { chars += rows[i]; }
-      offsets[i + 1] = static_cast<std::int64_t>(chars.size());
-    }
-
-    rmm::device_buffer chars_buf(chars.data(), chars.size(), stream, mr);
-    std::unique_ptr<cudf::column> offsets_col;
-    if (int64_offsets) {
-      offsets_col = cudf::make_numeric_column(
-        cudf::data_type{cudf::type_id::INT64}, n + 1, cudf::mask_state::UNALLOCATED, stream, mr);
-      REQUIRE(cudaMemcpy(offsets_col->mutable_view().data<std::int64_t>(),
-                         offsets.data(),
-                         offsets.size() * sizeof(std::int64_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
-    } else {
-      std::vector<std::int32_t> offsets32(offsets.begin(), offsets.end());
-      offsets_col = cudf::make_numeric_column(
-        cudf::data_type{cudf::type_id::INT32}, n + 1, cudf::mask_state::UNALLOCATED, stream, mr);
-      REQUIRE(cudaMemcpy(offsets_col->mutable_view().data<std::int32_t>(),
-                         offsets32.data(),
-                         offsets32.size() * sizeof(std::int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
-    }
-
-    auto mask_buf = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
-    cudf::size_type null_count = 0;
-    if (!valids.empty()) {
-      mask_buf   = cudf::create_null_mask(n, cudf::mask_state::ALL_VALID, stream, mr);
-      auto* mptr = static_cast<cudf::bitmask_type*>(mask_buf.data());
-      for (cudf::size_type i = 0; i < n; ++i) {
-        if (!valids[i]) {
-          cudf::set_null_mask(mptr, i, i + 1, false, stream);
-          ++null_count;
-        }
-      }
-    }
-    return cudf::make_strings_column(
-      n, std::move(offsets_col), std::move(chars_buf), null_count, std::move(mask_buf));
-  };
-
-  auto check_column_match =
-    [&](auto const& self, cudf::column_view jcol, cudf::column_view mcol) -> void {
-    REQUIRE(jcol.type() == mcol.type());
-    REQUIRE(jcol.size() == mcol.size());
-    CHECK(jcol.null_count() == mcol.null_count());
-    auto const n_rows  = jcol.size();
-    auto const jvalids = copy_valids_to_host(jcol);
-    auto const mvalids = copy_valids_to_host(mcol);
-    REQUIRE(jvalids == mvalids);
-
-    if (jcol.type().id() == cudf::type_id::STRING) {
-      auto const jstrs = copy_string_column_to_host(jcol);
-      auto const mstrs = copy_string_column_to_host(mcol);
-      for (cudf::size_type r = 0; r < n_rows; ++r) {
-        if (jvalids[r]) {
-          CAPTURE(r);
-          CHECK(jstrs[r] == mstrs[r]);
-        }
-      }
-      return;
-    }
-
-    if (jcol.type().id() == cudf::type_id::STRUCT) {
-      REQUIRE(jcol.num_children() == mcol.num_children());
-      for (cudf::size_type ch = 0; ch < jcol.num_children(); ++ch) {
-        CAPTURE(ch);
-        self(self, jcol.child(ch), mcol.child(ch));
-      }
-      return;
-    }
-
-    auto const elem_size = cudf::size_of(jcol.type());
-    std::vector<std::uint8_t> jbytes(n_rows * elem_size);
-    std::vector<std::uint8_t> mbytes(n_rows * elem_size);
-    if (n_rows > 0) {
-      REQUIRE(cudaMemcpy(jbytes.data(),
-                         jcol.head<std::uint8_t>() + jcol.offset() * elem_size,
-                         jbytes.size(),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
-      REQUIRE(cudaMemcpy(mbytes.data(),
-                         mcol.head<std::uint8_t>() + mcol.offset() * elem_size,
-                         mbytes.size(),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
-    }
-    for (cudf::size_type r = 0; r < n_rows; ++r) {
-      if (jvalids[r]) {
-        CAPTURE(r);
-        CHECK(std::memcmp(
-                jbytes.data() + r * elem_size, mbytes.data() + r * elem_size, elem_size) == 0);
-      }
-    }
-  };
-
-  auto check_tables_match = [&](cudf::table_view jit_tv, cudf::table_view mat_tv) {
-    REQUIRE(jit_tv.num_columns() == mat_tv.num_columns());
-    REQUIRE(jit_tv.num_rows() == mat_tv.num_rows());
-    for (cudf::size_type c = 0; c < jit_tv.num_columns(); ++c) {
-      CAPTURE(c);
-      check_column_match(check_column_match, jit_tv.column(c), mat_tv.column(c));
-    }
-  };
 
   SECTION(
     "in-tree Materialization Boundaries (concat, ||, upper, lower, regexp_replace) fused with "
@@ -780,18 +596,14 @@ TEST_CASE(
     };
     std::vector<bool> valids_s2 = {true, false, true, true, true, true, true, true};
 
-    auto col_s1 = make_str_col(rows_s1, valids_s1);
-    auto col_s2 = make_str_col(rows_s2, valids_s2);
+    auto col_s1 = make_bulk_strings(rows_s1, valids_s1, stream, mr);
+    auto col_s2 = make_bulk_strings(rows_s2, valids_s2, stream, mr);
 
     // Narrowed INT16 column representing a BIGINT column (verifies in-register Carrier Restoration
     // still occurs inside the fused NVRTC kernel even when Materialization Boundaries are present!)
     std::vector<std::int16_t> narrow_vals = {10, 20, 30, 40, 50, 60, 70, 80};
-    auto col_narrow                       = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT16}, 8, cudf::mask_state::UNALLOCATED, stream, mr);
-    REQUIRE(cudaMemcpy(col_narrow->mutable_view().data<std::int16_t>(),
-                       narrow_vals.data(),
-                       8 * sizeof(std::int16_t),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    auto col_narrow                       = make_bulk_column<std::int16_t>(
+      cudf::data_type{cudf::type_id::INT16}, narrow_vals, {}, stream, mr);
 
     cudf::table_view tv{{col_s1->view(), col_s2->view(), col_narrow->view()}};
 
@@ -921,10 +733,8 @@ TEST_CASE(
         sirius::ast::case_expr{std::move(cases), make_ref_typed(2, bigint_t), bigint_t}));
     }
 
-    exp_executor mat_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor jit_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
 
     auto mat_out = mat_exec.evaluate(tv);
     auto jit_out = jit_exec.evaluate(tv);
@@ -933,7 +743,7 @@ TEST_CASE(
     // Proves the outer fixed-width expressions ran in the fused NVRTC kernel with in-register
     // Carrier Restoration (not falling back to full-column cast_through_rep):
     CHECK(jit_exec.restored_reference_cast_count_for_testing() == 0);
-    check_tables_match(jit_out->view(), mat_out->view());
+    expect_tables_equal(jit_out->view(), mat_out->view());
   }
 
   SECTION(
@@ -961,24 +771,15 @@ TEST_CASE(
     };
     std::vector<bool> valids_s2 = {true, false, true, true, true, false};
 
-    auto col_s1 = make_str_col(rows_s1, valids_s1);
-    auto col_s2 = make_str_col(rows_s2, valids_s2);
+    auto col_s1 = make_bulk_strings(rows_s1, valids_s1, stream, mr);
+    auto col_s2 = make_bulk_strings(rows_s2, valids_s2, stream, mr);
 
     // Narrowed INT16 column representing a BIGINT column
     std::vector<std::int16_t> narrow_a = {5, 15, 25, 35, 45, 55};
     std::vector<std::int16_t> narrow_b = {2, 3, 4, 5, 6, 7};
-    auto col_na                        = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT16}, 6, cudf::mask_state::UNALLOCATED, stream, mr);
-    auto col_nb = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT16}, 6, cudf::mask_state::UNALLOCATED, stream, mr);
-    REQUIRE(cudaMemcpy(col_na->mutable_view().data<std::int16_t>(),
-                       narrow_a.data(),
-                       6 * sizeof(std::int16_t),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-    REQUIRE(cudaMemcpy(col_nb->mutable_view().data<std::int16_t>(),
-                       narrow_b.data(),
-                       6 * sizeof(std::int16_t),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    cudf::data_type const int16_c{cudf::type_id::INT16};
+    auto col_na = make_bulk_column<std::int16_t>(int16_c, narrow_a, {}, stream, mr);
+    auto col_nb = make_bulk_column<std::int16_t>(int16_c, narrow_b, {}, stream, mr);
 
     cudf::table_view tv{{col_s1->view(), col_s2->view(), col_na->view(), col_nb->view()}};
 
@@ -1122,10 +923,8 @@ TEST_CASE(
       exprs.push_back(make_func(sirius::function_id::add, std::move(add_args), bigint_t));
     }
 
-    exp_executor mat_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor jit_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
 
     // Run twice to also verify temporary columns are released cleanly between evaluations!
     for (int iter = 0; iter < 2; ++iter) {
@@ -1137,7 +936,7 @@ TEST_CASE(
       // Both fixed-width root expressions AND the fixed-width child expressions of CASE /
       // struct_pack / row evaluated via NVRTC_JIT with in-register Carrier Restoration:
       CHECK(jit_exec.restored_reference_cast_count_for_testing() == 0);
-      check_tables_match(jit_out->view(), mat_out->view());
+      expect_tables_equal(jit_out->view(), mat_out->view());
     }
   }
 }
@@ -1178,7 +977,7 @@ TEST_CASE("nvrtc_jit - word-wise LIKE matches up to the last character byte of a
     exp_executor jit_exec(exprs,
                           mr,
                           stream,
-                          sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT},
+                          nvrtc_policy,
                           exp_executor::default_min_ast_size,
                           /*like_swar_fastpath=*/true);
     auto const out = jit_exec.evaluate(tv);
@@ -1304,13 +1103,13 @@ TEST_CASE(
   exp_executor mat_exec(exprs,
                         mr,
                         stream,
-                        sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE},
+                        materialize_policy,
                         exp_executor::default_min_ast_size,
                         /*like_swar_fastpath=*/false);
   exp_executor jit_exec(exprs,
                         mr,
                         stream,
-                        sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT},
+                        nvrtc_policy,
                         exp_executor::default_min_ast_size,
                         /*like_swar_fastpath=*/true);
   auto mat_out = mat_exec.evaluate(tv);

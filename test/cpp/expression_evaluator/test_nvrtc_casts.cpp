@@ -38,7 +38,6 @@
 #include <sirius/exception.hpp>
 
 // cudf, etc.
-#include <cudf/column/column_factories.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda_runtime_api.h>
@@ -96,12 +95,8 @@ TEST_CASE(
     auto col0 = make_carrier_column(*space, cudf::data_type{cudf::type_id::INT16}, c0);
     auto col1 = make_carrier_column(*space, cudf::data_type{cudf::type_id::INT32}, c1);
     auto col2 = make_carrier_column(*space, cudf::data_type{cudf::type_id::FLOAT64}, c2);
-    auto col3 = cudf::make_fixed_point_column(
-      cudf::data_type{cudf::type_id::DECIMAL64, -2}, 3, cudf::mask_state::UNALLOCATED, stream, mr);
-    REQUIRE(cudaMemcpy(col3->mutable_view().data<std::int64_t>(),
-                       c3.data(),
-                       3 * sizeof(std::int64_t),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    auto col3 = make_bulk_column<std::int64_t>(
+      cudf::data_type{cudf::type_id::DECIMAL64, -2}, c3, {}, stream, mr);
 
     cudf::table_view tv{{col0->view(), col1->view(), col2->view(), col3->view()}};
 
@@ -141,10 +136,8 @@ TEST_CASE(
                               logical_type::make_decimal(18, 2),
                               false));
 
-    exp_executor mat_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor jit_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
 
     auto mat_out = mat_exec.evaluate(tv);
     auto jit_out = jit_exec.evaluate(tv);
@@ -186,8 +179,7 @@ TEST_CASE(
       auto ro    = batch->to_read_only();
       auto tv    = ro.get_data()->cast<gpu_table_representation>().get_table_view();
       auto expr  = try_cast_x_plus_1();
-      exp_executor exec(
-        *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor exec(*expr, mr, stream, nvrtc_policy);
       return exec.evaluate(tv);
     };
 
@@ -223,24 +215,21 @@ TEST_CASE(
     // 1. Strict CAST to TINYINT throws
     {
       auto expr = make_cast(make_ref_typed(0, int_t), tinyint_t, /*try_cast=*/false);
-      exp_executor exec(
-        *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor exec(*expr, mr, stream, nvrtc_policy);
       REQUIRE_THROWS_AS(exec.evaluate(tv), sirius::invalid_input_exception);
     }
 
     // 2. Strict CAST to UINTEGER throws on -5
     {
       auto expr = make_cast(make_ref_typed(0, int_t), uint_t, /*try_cast=*/false);
-      exp_executor exec(
-        *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor exec(*expr, mr, stream, nvrtc_policy);
       REQUIRE_THROWS_AS(exec.evaluate(tv), sirius::invalid_input_exception);
     }
 
     // 3. Strict CAST to DECIMAL(5, 2) throws on 1000
     {
       auto expr = make_cast(make_ref_typed(0, int_t), dec4_2, /*try_cast=*/false);
-      exp_executor exec(
-        *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor exec(*expr, mr, stream, nvrtc_policy);
       REQUIRE_THROWS_AS(exec.evaluate(tv), sirius::invalid_input_exception);
     }
 
@@ -251,8 +240,7 @@ TEST_CASE(
       try_exprs.push_back(make_cast(make_ref_typed(0, int_t), uint_t, /*try_cast=*/true));
       try_exprs.push_back(make_cast(make_ref_typed(0, int_t), dec4_2, /*try_cast=*/true));
 
-      exp_executor exec(
-        try_exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor exec(try_exprs, mr, stream, nvrtc_policy);
       auto out = exec.evaluate(tv);
       REQUIRE(out != nullptr);
       REQUIRE(out->num_columns() == 3);
@@ -302,20 +290,17 @@ TEST_CASE(
       // Strict casts throw invalid_input_exception
       {
         auto c_flt = make_cast(make_ref_typed(0, dbl_t), flt_t, false);
-        exp_executor ex(
-          *c_flt, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+        exp_executor ex(*c_flt, mr, stream, nvrtc_policy);
         REQUIRE_THROWS_AS(ex.evaluate(d_tv), sirius::invalid_input_exception);
       }
       {
         auto c_i64 = make_cast(make_ref_typed(0, dbl_t), i64_t, false);
-        exp_executor ex(
-          *c_i64, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+        exp_executor ex(*c_i64, mr, stream, nvrtc_policy);
         REQUIRE_THROWS_AS(ex.evaluate(d_tv), sirius::invalid_input_exception);
       }
       {
         auto c_u64 = make_cast(make_ref_typed(0, dbl_t), u64_t, false);
-        exp_executor ex(
-          *c_u64, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+        exp_executor ex(*c_u64, mr, stream, nvrtc_policy);
         REQUIRE_THROWS_AS(ex.evaluate(d_tv), sirius::invalid_input_exception);
       }
 
@@ -326,8 +311,7 @@ TEST_CASE(
       d_try.push_back(make_cast(make_ref_typed(0, dbl_t), u64_t, true));
       d_try.push_back(make_cast(make_ref_typed(0, dbl_t), dec4_2, true));
 
-      exp_executor d_exec(
-        d_try, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor d_exec(d_try, mr, stream, nvrtc_policy);
       auto d_out = d_exec.evaluate(d_tv);
       // Col 0 (FLOAT): row 1 (1e300) is NULL
       CHECK(copy_valids_to_host(d_out->view().column(0)) ==
@@ -361,8 +345,7 @@ TEST_CASE(
       auto dec_tv    = dec_in_ro.get_data()->cast<gpu_table_representation>().get_table_view();
 
       auto strict_dec = make_cast(make_ref_typed(0, dec18_3), dec5_1, false);
-      exp_executor ex_strict(
-        *strict_dec, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor ex_strict(*strict_dec, mr, stream, nvrtc_policy);
       REQUIRE_THROWS_AS(ex_strict.evaluate(dec_tv), sirius::invalid_input_exception);
 
       duckdb::vector<std::unique_ptr<ast_node>> dec_exprs;
@@ -370,8 +353,7 @@ TEST_CASE(
       dec_exprs.push_back(make_cast(make_ref_typed(0, dec18_3), tinyint_t, true));
       dec_exprs.push_back(make_cast(make_ref_typed(0, dec18_3), bool_t, false));
 
-      exp_executor ex_dec(
-        dec_exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor ex_dec(dec_exprs, mr, stream, nvrtc_policy);
       auto dec_out = ex_dec.evaluate(dec_tv);
       // Col 0 (DECIMAL(5,1)): {123, -999, 0, NULL}
       CHECK(copy_valids_to_host(dec_out->view().column(0)) ==
@@ -408,15 +390,8 @@ TEST_CASE(
     // 1. DATE -> TIMESTAMP_{S, MS, US, NS} with +/-infinity and finite values
     {
       std::vector<std::int32_t> days = {-date_inf, -1, 0, 18000, date_inf};
-      auto col_d = cudf::make_timestamp_column(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
-                                               5,
-                                               cudf::mask_state::UNALLOCATED,
-                                               stream,
-                                               mr);
-      REQUIRE(cudaMemcpy(col_d->mutable_view().data<std::int32_t>(),
-                         days.data(),
-                         5 * sizeof(std::int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      auto col_d                     = make_bulk_column<std::int32_t>(
+        cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, days, {}, stream, mr);
       cudf::table_view tv{{col_d->view()}};
 
       duckdb::vector<std::unique_ptr<ast_node>> exprs;
@@ -425,10 +400,8 @@ TEST_CASE(
       exprs.push_back(make_cast(make_ref_typed(0, date_t), ts_us_t, false));
       exprs.push_back(make_cast(make_ref_typed(0, date_t), ts_ns_t, false));
 
-      exp_executor mat_exec(
-        exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-      exp_executor jit_exec(
-        exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+      exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
       auto mat_out = mat_exec.evaluate(tv);
       auto jit_out = jit_exec.evaluate(tv);
       for (cudf::size_type c = 0; c < 4; ++c) {
@@ -440,25 +413,16 @@ TEST_CASE(
     // 2. DATE -> TIMESTAMP out-of-range throws on CAST and returns NULL on TRY_CAST
     {
       std::vector<std::int32_t> days = {0, 110'000'000};
-      auto col_d = cudf::make_timestamp_column(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
-                                               2,
-                                               cudf::mask_state::UNALLOCATED,
-                                               stream,
-                                               mr);
-      REQUIRE(cudaMemcpy(col_d->mutable_view().data<std::int32_t>(),
-                         days.data(),
-                         2 * sizeof(std::int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      auto col_d                     = make_bulk_column<std::int32_t>(
+        cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, days, {}, stream, mr);
       cudf::table_view tv{{col_d->view()}};
 
       auto strict_cast = make_cast(make_ref_typed(0, date_t), ts_us_t, /*try_cast=*/false);
-      exp_executor strict_exec(
-        *strict_cast, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor strict_exec(*strict_cast, mr, stream, nvrtc_policy);
       REQUIRE_THROWS_AS(strict_exec.evaluate(tv), sirius::invalid_input_exception);
 
       auto try_cast = make_cast(make_ref_typed(0, date_t), ts_us_t, /*try_cast=*/true);
-      exp_executor try_exec(
-        *try_cast, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor try_exec(*try_cast, mr, stream, nvrtc_policy);
       auto try_out = try_exec.evaluate(tv);
       CHECK(try_out->view().column(0).null_count() == 1);
       CHECK(copy_valids_to_host(try_out->view().column(0)) == std::vector<bool>{true, false});
@@ -468,24 +432,13 @@ TEST_CASE(
     {
       std::vector<std::int64_t> ns_vals = {
         -ts_inf, -1500, -1499, -500, -499, 0, 499, 500, 1499, 1500, ts_inf};
-      auto const n_ns = static_cast<cudf::size_type>(ns_vals.size());
-      auto col_ns =
-        cudf::make_timestamp_column(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS},
-                                    n_ns,
-                                    cudf::mask_state::UNALLOCATED,
-                                    stream,
-                                    mr);
-      REQUIRE(cudaMemcpy(col_ns->mutable_view().data<std::int64_t>(),
-                         ns_vals.data(),
-                         n_ns * sizeof(std::int64_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      auto col_ns = make_bulk_column<std::int64_t>(
+        cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, ns_vals, {}, stream, mr);
       cudf::table_view tv{{col_ns->view()}};
 
       auto expr = make_cast(make_ref_typed(0, ts_ns_t), ts_us_t, false);
-      exp_executor mat_exec(
-        *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-      exp_executor jit_exec(
-        *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor mat_exec(*expr, mr, stream, materialize_policy);
+      exp_executor jit_exec(*expr, mr, stream, nvrtc_policy);
       auto mat_out = mat_exec.evaluate(tv);
       auto jit_out = jit_exec.evaluate(tv);
       CHECK(copy_column_to_host<std::int64_t>(jit_out->view().column(0)) ==
@@ -495,25 +448,16 @@ TEST_CASE(
     // 4. TIMESTAMP_S -> TIMESTAMP_US overflow throws on CAST and returns NULL on TRY_CAST
     {
       std::vector<std::int64_t> s_vals = {-ts_inf, 100, ts_inf / 1000000 + 1, ts_inf};
-      auto col_s = cudf::make_timestamp_column(cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS},
-                                               4,
-                                               cudf::mask_state::UNALLOCATED,
-                                               stream,
-                                               mr);
-      REQUIRE(cudaMemcpy(col_s->mutable_view().data<std::int64_t>(),
-                         s_vals.data(),
-                         4 * sizeof(std::int64_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      auto col_s                       = make_bulk_column<std::int64_t>(
+        cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, s_vals, {}, stream, mr);
       cudf::table_view tv{{col_s->view()}};
 
       auto strict_cast = make_cast(make_ref_typed(0, ts_s_t), ts_us_t, /*try_cast=*/false);
-      exp_executor strict_exec(
-        *strict_cast, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor strict_exec(*strict_cast, mr, stream, nvrtc_policy);
       REQUIRE_THROWS_AS(strict_exec.evaluate(tv), sirius::invalid_input_exception);
 
       auto try_cast = make_cast(make_ref_typed(0, ts_s_t), ts_us_t, /*try_cast=*/true);
-      exp_executor try_exec(
-        *try_cast, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor try_exec(*try_cast, mr, stream, nvrtc_policy);
       auto try_out = try_exec.evaluate(tv);
       CHECK(try_out->view().column(0).null_count() == 1);
       CHECK(copy_valids_to_host(try_out->view().column(0)) ==
@@ -554,10 +498,8 @@ TEST_CASE("nvrtc_jit - FLOAT/DOUBLE to integer casts round to nearest even like 
     exprs.push_back(make_cast(make_ref_typed(0, dbl_t), int_t, false));
     exprs.push_back(make_cast(make_ref_typed(1, flt_t), bigint_t, false));
 
-    exp_executor mat_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor jit_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
     auto mat_out = mat_exec.evaluate(tv);
     auto jit_out = jit_exec.evaluate(tv);
     expect_tables_equal(jit_out->view(), mat_out->view());
@@ -581,8 +523,7 @@ TEST_CASE("nvrtc_jit - FLOAT/DOUBLE to integer casts round to nearest even like 
     duckdb::vector<std::unique_ptr<ast_node>> exprs;
     exprs.push_back(make_cast(make_ref_typed(0, dbl_t), int_t, true));
     exprs.push_back(make_cast(make_ref_typed(0, dbl_t), tinyint_t, true));
-    exp_executor jit_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
     auto out = jit_exec.evaluate(tv);
     CHECK(copy_valids_to_host(out->view().column(0)) == std::vector<bool>{false, true, true, true});
     auto const ints = copy_column_to_host<std::int32_t>(out->view().column(0));
@@ -594,8 +535,7 @@ TEST_CASE("nvrtc_jit - FLOAT/DOUBLE to integer casts round to nearest even like 
     CHECK(copy_column_to_host<std::int8_t>(out->view().column(1))[3] == -128);
 
     auto strict = make_cast(make_ref_typed(0, dbl_t), int_t, false);
-    exp_executor strict_exec(
-      *strict, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor strict_exec(*strict, mr, stream, nvrtc_policy);
     REQUIRE_THROWS_AS(strict_exec.evaluate(tv), sirius::invalid_input_exception);
   }
 }
@@ -632,8 +572,7 @@ TEST_CASE(
   exprs.push_back(make_cast(make_ref_typed(1, ts_ns_t), ts_s_t, false));
   exprs.push_back(make_cast(make_ref_typed(1, ts_ns_t), ts_ms_t, false));
 
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
   auto out = jit_exec.evaluate(tv);
   CHECK(copy_column_to_host<std::int64_t>(out->view().column(0)) ==
         std::vector<std::int64_t>{-2, -1, -1, 0, 0, 0, 1, 1, 2, -ts_inf, ts_inf});
@@ -780,7 +719,7 @@ TEST_CASE("nvrtc_jit - CAST(DECIMAL AS DOUBLE or FLOAT) is the value nearest to 
   auto stream = cudf::get_default_stream();
   auto mr     = get_resource_ref(*space);
 
-  auto const nvrtc = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
+  auto const nvrtc = nvrtc_policy;
   auto const dbl_t = logical_type::make(type_id::DOUBLE);
   auto const flt_t = logical_type::make(type_id::FLOAT);
   std::mt19937_64 rng{20261123};
@@ -904,7 +843,7 @@ TEST_CASE(
   auto stream = cudf::get_default_stream();
   auto mr     = get_resource_ref(*space);
 
-  auto const nvrtc = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
+  auto const nvrtc = nvrtc_policy;
   struct decimal_type {
     int precision;
     int scale;
@@ -1033,7 +972,7 @@ TEST_CASE("nvrtc_jit - HUGEINT casts are integer casts like DuckDB's",
   auto stream = cudf::get_default_stream();
   auto mr     = get_resource_ref(*space);
 
-  auto const nvrtc     = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
+  auto const nvrtc     = nvrtc_policy;
   auto const hugeint_t = logical_type::make(type_id::HUGEINT);
   cudf::data_type const hugeint_column{cudf::type_id::DECIMAL128, 0};
   // Evaluates @p expr on the GPU as one kernel.
@@ -1127,7 +1066,7 @@ TEST_CASE("nvrtc_jit - a timestamp cast to seconds or milliseconds fails where D
   auto stream = cudf::get_default_stream();
   auto mr     = get_resource_ref(*space);
 
-  auto const nvrtc  = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
+  auto const nvrtc  = nvrtc_policy;
   auto const ts_max = std::numeric_limits<std::int64_t>::max();
   auto const ts_min = std::numeric_limits<std::int64_t>::min();
   // The last microseconds of DuckDB's timestamp range (294247-01-10 04:00:54.775806 is the last

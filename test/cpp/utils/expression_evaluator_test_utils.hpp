@@ -344,6 +344,9 @@ using exp_executor      = ::sirius::expression_evaluator;
 using exp_strategy_enum = ::sirius::expression_evaluator_strategy;
 auto constexpr MAT      = exp_strategy_enum::MATERIALIZE;
 
+inline sirius::expression_query_policy const nvrtc_policy{exp_strategy_enum::NVRTC_JIT};
+inline sirius::expression_query_policy const materialize_policy{exp_strategy_enum::MATERIALIZE};
+
 // Convenience: pack a single node into the projection driver's vector.
 inline std::vector<std::unique_ptr<ast_node>> one(std::unique_ptr<ast_node> n)
 {
@@ -424,7 +427,8 @@ std::unique_ptr<cudf::column> make_nullable_rep_column(memory_space& space,
   return col;
 }
 
-// Compares validity and, for valid rows, the payload bytes (fixed width) or the text (strings).
+// Compares validity and, for valid rows, the payload bytes (fixed width), the text (strings) or
+// each child column (structs).
 inline void expect_columns_equal(cudf::column_view const& actual, cudf::column_view const& expected)
 {
   REQUIRE(actual.type() == expected.type());
@@ -433,6 +437,14 @@ inline void expect_columns_equal(cudf::column_view const& actual, cudf::column_v
   auto const av = copy_valids_to_host(actual);
   auto const ev = copy_valids_to_host(expected);
   REQUIRE(av == ev);
+  if (actual.type().id() == cudf::type_id::STRUCT) {
+    REQUIRE(actual.num_children() == expected.num_children());
+    for (cudf::size_type child = 0; child < actual.num_children(); ++child) {
+      CAPTURE(child);
+      expect_columns_equal(actual.child(child), expected.child(child));
+    }
+    return;
+  }
   if (actual.type().id() == cudf::type_id::STRING) {
     auto const as = copy_string_column_to_host(actual);
     auto const es = copy_string_column_to_host(expected);

@@ -46,11 +46,8 @@
 
 // cudf, etc.
 #include <cudf/column/column_factories.hpp>
-#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
-#include <cudf/scalar/scalar.hpp>
-#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/mr/cuda_memory_resource.hpp>
 
@@ -61,7 +58,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -96,32 +92,21 @@ TEST_CASE("nvrtc_jit - Carrier Restoration inline in registers without temporary
 
   // Column 0: INT16 physical carrier with BIGINT logical type
   std::vector<int16_t> int16_vals = {-32000, -1, 0, 42, 32000};
-  auto col0                       = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT16}, 5, cudf::mask_state::UNALLOCATED, stream, mr);
-  REQUIRE(cudaMemcpy(col0->mutable_view().data<int16_t>(),
-                     int16_vals.data(),
-                     int16_vals.size() * sizeof(int16_t),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
+  auto col0 =
+    make_bulk_column<int16_t>(cudf::data_type{cudf::type_id::INT16}, int16_vals, {}, stream, mr);
 
   // Column 1: DECIMAL32(scale=-2) physical carrier with DECIMAL(15, 2) (DECIMAL64) logical type
   std::vector<int32_t> dec32_vals = {-99999, 0, 12345, 500, -1};
-  auto col1                       = cudf::make_fixed_point_column(
-    cudf::data_type{cudf::type_id::DECIMAL32, -2}, 5, cudf::mask_state::ALL_VALID, stream, mr);
-  REQUIRE(cudaMemcpy(col1->mutable_view().data<int32_t>(),
-                     dec32_vals.data(),
-                     dec32_vals.size() * sizeof(int32_t),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
-  cudf::set_null_mask(col1->mutable_view().null_mask(), 2, 3, false, stream);
-  col1->set_null_count(1);
+  auto col1 = make_bulk_column<int32_t>(cudf::data_type{cudf::type_id::DECIMAL32, -2},
+                                        dec32_vals,
+                                        {true, true, false, true, true},
+                                        stream,
+                                        mr);
 
   // Column 2: INT16 physical carrier with DATE (TIMESTAMP_DAYS) logical type
   std::vector<int16_t> date_vals = {-1000, 0, 18000, 19500, 20000};
-  auto col2                      = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT16}, 5, cudf::mask_state::UNALLOCATED, stream, mr);
-  REQUIRE(cudaMemcpy(col2->mutable_view().data<int16_t>(),
-                     date_vals.data(),
-                     date_vals.size() * sizeof(int16_t),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
+  auto col2 =
+    make_bulk_column<int16_t>(cudf::data_type{cudf::type_id::INT16}, date_vals, {}, stream, mr);
 
   cudf::table_view tv{{col0->view(), col1->view(), col2->view()}};
 
@@ -136,14 +121,12 @@ TEST_CASE("nvrtc_jit - Carrier Restoration inline in registers without temporary
   // Reference column 0 a second time to verify deduplication in TranslationContext
   exprs.push_back(make_ref_typed(0, bigint_type));
 
-  exp_executor mat_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
+  exp_executor mat_exec(exprs, mr, stream, materialize_policy);
   auto mat_out = mat_exec.evaluate(tv);
   REQUIRE(mat_out != nullptr);
   CHECK(mat_exec.restored_reference_cast_count_for_testing() == 3);
 
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
   auto jit_out = jit_exec.evaluate(tv);
   REQUIRE(jit_out != nullptr);
   CHECK(jit_exec.restored_reference_cast_count_for_testing() == 0);
@@ -346,47 +329,16 @@ TEST_CASE("nvrtc_jit - ProjectSink evaluates references and constants across all
   exprs.push_back(make_null_const(logical_type::make_decimal(18, 4)));
   exprs.push_back(make_null_const(logical_type::make_decimal(38, 6)));
 
-  exp_executor mat_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
+  exp_executor mat_exec(exprs, mr, stream, materialize_policy);
   auto mat_out = mat_exec.evaluate(tv);
   REQUIRE(mat_out != nullptr);
 
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
   auto jit_out = jit_exec.evaluate(tv);
   REQUIRE(jit_out != nullptr);
 
-  REQUIRE(jit_out->num_columns() == mat_out->num_columns());
   REQUIRE(jit_out->num_rows() == n_rows);
-
-  for (cudf::size_type c = 0; c < jit_out->num_columns(); ++c) {
-    CAPTURE(c);
-    auto const jcol = jit_out->view().column(c);
-    auto const mcol = mat_out->view().column(c);
-    REQUIRE(jcol.type() == mcol.type());
-    REQUIRE(jcol.null_count() == mcol.null_count());
-    auto const jvalids = copy_valids_to_host(jcol);
-    auto const mvalids = copy_valids_to_host(mcol);
-    REQUIRE(jvalids == mvalids);
-
-    auto const elem_size = cudf::size_of(jcol.type());
-    std::vector<std::uint8_t> jbytes(n_rows * elem_size);
-    std::vector<std::uint8_t> mbytes(n_rows * elem_size);
-    REQUIRE(cudaMemcpy(jbytes.data(),
-                       jcol.head<std::uint8_t>() + jcol.offset() * elem_size,
-                       jbytes.size(),
-                       cudaMemcpyDeviceToHost) == cudaSuccess);
-    REQUIRE(cudaMemcpy(mbytes.data(),
-                       mcol.head<std::uint8_t>() + mcol.offset() * elem_size,
-                       mbytes.size(),
-                       cudaMemcpyDeviceToHost) == cudaSuccess);
-    for (cudf::size_type r = 0; r < n_rows; ++r) {
-      if (jvalids[r]) {
-        CHECK(std::memcmp(
-                jbytes.data() + r * elem_size, mbytes.data() + r * elem_size, elem_size) == 0);
-      }
-    }
-  }
+  expect_tables_equal(jit_out->view(), mat_out->view());
 }
 
 TEST_CASE("nvrtc_jit - sliced input column_views with non-zero offset and 0-row batches",
@@ -405,31 +357,16 @@ TEST_CASE("nvrtc_jit - sliced input column_views with non-zero offset and 0-row 
     valids[i] = ((i % 4) != 1);
   }
 
-  auto mask   = cudf::create_null_mask(full_rows, cudf::mask_state::ALL_VALID, stream, mr);
-  auto* maskp = static_cast<cudf::bitmask_type*>(mask.data());
-  cudf::size_type null_count = 0;
-  for (cudf::size_type i = 0; i < full_rows; ++i) {
-    if (!valids[i]) {
-      cudf::set_null_mask(maskp, i, i + 1, false, stream);
-      ++null_count;
-    }
-  }
-  auto col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT64}, full_rows, std::move(mask), null_count, stream, mr);
-  REQUIRE(cudaMemcpy(col->mutable_view().data<std::int64_t>(),
-                     values.data(),
-                     full_rows * sizeof(std::int64_t),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
+  auto col = make_bulk_column<std::int64_t>(
+    cudf::data_type{cudf::type_id::INT64}, values, valids, stream, mr);
 
   duckdb::vector<std::unique_ptr<ast_node>> exprs;
   exprs.push_back(make_ref_typed(0, logical_type::make(type_id::BIGINT)));
   exprs.push_back(make_int_const(77));
   exprs.push_back(make_null_const(logical_type::make(type_id::BIGINT)));
 
-  exp_executor mat_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
 
   SECTION("non-zero unaligned slice offset (offset 7, length 70)")
   {
@@ -499,8 +436,7 @@ TEST_CASE("nvrtc_jit - changing scalar constant values reuses cached compiled ke
     } else {
       exprs.push_back(make_bigint_const(c2));
     }
-    exp_executor exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor exec(exprs, mr, stream, nvrtc_policy);
     return exec.evaluate(in.view);
   };
 
@@ -542,62 +478,6 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
   auto const bigint_t  = logical_type::make(type_id::BIGINT);
   auto const varchar_t = logical_type::make(type_id::VARCHAR);
 
-  auto make_str_col = [&](std::vector<std::string> const& strs, std::vector<bool> const& valids) {
-    std::vector<std::unique_ptr<cudf::column>> rows;
-    std::vector<cudf::column_view> views;
-    rows.reserve(strs.size());
-    views.reserve(strs.size());
-    for (std::size_t i = 0; i < strs.size(); ++i) {
-      cudf::string_scalar sc(strs[i], valids[i], stream, mr);
-      rows.push_back(cudf::make_column_from_scalar(sc, 1, stream, mr));
-      views.push_back(rows.back()->view());
-    }
-    return cudf::concatenate(views, stream, mr);
-  };
-
-  auto check_column_matches = [&](cudf::column_view jcol, cudf::column_view mcol) {
-    REQUIRE(jcol.type() == mcol.type());
-    REQUIRE(jcol.size() == mcol.size());
-    CHECK(jcol.null_count() == mcol.null_count());
-    auto const jv = copy_valids_to_host(jcol);
-    auto const mv = copy_valids_to_host(mcol);
-    REQUIRE(jv == mv);
-    if (jcol.type().id() == cudf::type_id::INT32) {
-      auto const jd = copy_column_to_host<std::int32_t>(jcol);
-      auto const md = copy_column_to_host<std::int32_t>(mcol);
-      for (std::size_t r = 0; r < jd.size(); ++r) {
-        if (jv[r]) { CHECK(jd[r] == md[r]); }
-      }
-    } else if (jcol.type().id() == cudf::type_id::INT64) {
-      auto const jd = copy_column_to_host<std::int64_t>(jcol);
-      auto const md = copy_column_to_host<std::int64_t>(mcol);
-      for (std::size_t r = 0; r < jd.size(); ++r) {
-        if (jv[r]) { CHECK(jd[r] == md[r]); }
-      }
-    } else if (jcol.type().id() == cudf::type_id::INT16) {
-      auto const jd = copy_column_to_host<std::int16_t>(jcol);
-      auto const md = copy_column_to_host<std::int16_t>(mcol);
-      for (std::size_t r = 0; r < jd.size(); ++r) {
-        if (jv[r]) { CHECK(jd[r] == md[r]); }
-      }
-    } else if (jcol.type().id() == cudf::type_id::STRING) {
-      auto const jd = copy_string_column_to_host(jcol);
-      auto const md = copy_string_column_to_host(mcol);
-      for (std::size_t r = 0; r < jd.size(); ++r) {
-        if (jv[r]) { CHECK(jd[r] == md[r]); }
-      }
-    }
-  };
-
-  auto check_tables_match = [&](cudf::table_view jtv, cudf::table_view mtv) {
-    REQUIRE(jtv.num_columns() == mtv.num_columns());
-    REQUIRE(jtv.num_rows() == mtv.num_rows());
-    for (cudf::size_type c = 0; c < jtv.num_columns(); ++c) {
-      CAPTURE(c);
-      check_column_matches(jtv.column(c), mtv.column(c));
-    }
-  };
-
   SECTION(
     "single-tile input (1200 rows): 0%, ~1%, ~50%, and 100% selectivities with nullable "
     "predicate, mixed fixed-width + VARCHAR output_indices, and ascending survivors")
@@ -622,30 +502,11 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
       col2_valids[i] = (i % 19) != 0;
     }
 
-    auto make_nullable_col = [&]<typename T>(cudf::type_id tid,
-                                             std::vector<T> const& vals,
-                                             std::vector<bool> const& valids) {
-      auto mask  = cudf::create_null_mask(n_rows, cudf::mask_state::ALL_VALID, stream, mr);
-      auto* mptr = static_cast<cudf::bitmask_type*>(mask.data());
-      cudf::size_type nulls = 0;
-      for (cudf::size_type i = 0; i < n_rows; ++i) {
-        if (!valids[i]) {
-          cudf::set_null_mask(mptr, i, i + 1, false, stream);
-          ++nulls;
-        }
-      }
-      auto col =
-        cudf::make_numeric_column(cudf::data_type{tid}, n_rows, std::move(mask), nulls, stream, mr);
-      REQUIRE(cudaMemcpy(col->mutable_view().data<T>(),
-                         vals.data(),
-                         n_rows * sizeof(T),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
-      return col;
-    };
-
-    auto col0 = make_nullable_col(cudf::type_id::INT32, col0_vals, col0_valids);
-    auto col1 = make_nullable_col(cudf::type_id::INT64, col1_vals, col1_valids);
-    auto col2 = make_str_col(col2_strs, col2_valids);
+    auto col0 =
+      make_bulk_column(cudf::data_type{cudf::type_id::INT32}, col0_vals, col0_valids, stream, mr);
+    auto col1 =
+      make_bulk_column(cudf::data_type{cudf::type_id::INT64}, col1_vals, col1_valids, stream, mr);
+    auto col2 = make_bulk_strings(col2_strs, col2_valids, stream, mr);
     cudf::table_view tv{{col0->view(), col1->view(), col2->view()}};
 
     // Projections: reorder and select subset (VARCHAR col 2 and BIGINT col 1, omitting filter col
@@ -683,24 +544,22 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
 
     for (auto const& tc : cases) {
       CAPTURE(tc.name);
-      exp_executor mat_exec(
-        *tc.pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-      exp_executor jit_exec(
-        *tc.pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor mat_exec(*tc.pred, mr, stream, materialize_policy);
+      exp_executor jit_exec(*tc.pred, mr, stream, nvrtc_policy);
 
       // 1. select(input) -- all columns
       auto mat_all = mat_exec.select(tv);
       auto jit_all = jit_exec.select(tv);
       REQUIRE(mat_all != nullptr);
       REQUIRE(jit_all != nullptr);
-      check_tables_match(jit_all->view(), mat_all->view());
+      expect_tables_equal(jit_all->view(), mat_all->view());
 
       // 2. select(input, output_indices) -- projected columns
       auto mat_proj = mat_exec.select(tv, proj_indices);
       auto jit_proj = jit_exec.select(tv, proj_indices);
       REQUIRE(mat_proj != nullptr);
       REQUIRE(jit_proj != nullptr);
-      check_tables_match(jit_proj->view(), mat_proj->view());
+      expect_tables_equal(jit_proj->view(), mat_proj->view());
 
       // 3. select_with_survivors(input, output_indices, survivors)
       std::unique_ptr<cudf::column> mat_survivors;
@@ -711,8 +570,8 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
       REQUIRE(jit_surv_tbl != nullptr);
       REQUIRE(mat_survivors != nullptr);
       REQUIRE(jit_survivors != nullptr);
-      check_tables_match(jit_surv_tbl->view(), mat_surv_tbl->view());
-      check_column_matches(jit_survivors->view(), mat_survivors->view());
+      expect_tables_equal(jit_surv_tbl->view(), mat_surv_tbl->view());
+      expect_columns_equal(jit_survivors->view(), mat_survivors->view());
 
       // Verify survivors are strictly ascending and non-nullable INT32
       CHECK(jit_survivors->type() == cudf::data_type{cudf::type_id::INT32});
@@ -741,7 +600,7 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
     auto batch = make_int32_batch_with_nulls(*space, vals, valids);
     auto ro    = batch->to_read_only();
     auto col0  = ro.get_data()->cast<gpu_table_representation>().get_table_view().column(0);
-    auto col1  = make_str_col(strs, str_valids);
+    auto col1  = make_bulk_strings(strs, str_valids, stream, mr);
 
     // Slice from row 37 to 550 (513 rows -> 3 blocks, non-aligned offset 37)
     auto sliced0 = cudf::slice(col0, {37, 550}, stream)[0];
@@ -762,18 +621,16 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
     auto pred = std::make_unique<ast_node>(
       sirius::ast::conjunction{sirius::ast::conjunction::kind::op_and, std::move(and_ch)});
 
-    exp_executor mat_exec(
-      *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor jit_exec(
-      *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor mat_exec(*pred, mr, stream, materialize_policy);
+    exp_executor jit_exec(*pred, mr, stream, nvrtc_policy);
 
     std::array<cudf::size_type, 2> const indices{1, 0};
     std::unique_ptr<cudf::column> mat_surv;
     std::unique_ptr<cudf::column> jit_surv;
     auto mat_out = mat_exec.select_with_survivors(sliced_tv, indices, mat_surv);
     auto jit_out = jit_exec.select_with_survivors(sliced_tv, indices, jit_surv);
-    check_tables_match(jit_out->view(), mat_out->view());
-    check_column_matches(jit_surv->view(), mat_surv->view());
+    expect_tables_equal(jit_out->view(), mat_out->view());
+    expect_columns_equal(jit_surv->view(), mat_surv->view());
 
     // Also test 0-row sliced input
     auto empty0 = cudf::slice(col0, {50, 50}, stream)[0];
@@ -800,22 +657,20 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
       make_carrier_column(*space, cudf::data_type{cudf::type_id::INT16}, narrow_vals);
     std::vector<std::string> str_vals = {"aa", "BBB", "cc", "DDD", "ee", "FFF", "gg", "HHH"};
     std::vector<bool> str_valids(8, true);
-    auto col_str = make_str_col(str_vals, str_valids);
+    auto col_str = make_bulk_strings(str_vals, str_valids, stream, mr);
     cudf::table_view tv{{col_narrow->view(), col_str->view()}};
 
     // 1. Narrow-domain comparison in filter: narrow_col > 30
     auto narrow_cmp =
       make_cmp(sirius::comparison_type::gt, make_ref_typed(0, bigint_t), make_bigint_const(30));
-    exp_executor jit_narrow(
-      *narrow_cmp, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
-    exp_executor mat_narrow(
-      *narrow_cmp, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
+    exp_executor jit_narrow(*narrow_cmp, mr, stream, nvrtc_policy);
+    exp_executor mat_narrow(*narrow_cmp, mr, stream, materialize_policy);
 
     auto jit_n_out = jit_narrow.select(tv);
     auto mat_n_out = mat_narrow.select(tv);
     CHECK(jit_narrow.restored_reference_cast_count_for_testing() == 0);
     CHECK(jit_narrow.narrow_domain_comparison_count_for_testing() == 1);
-    check_tables_match(jit_n_out->view(), mat_n_out->view());
+    expect_tables_equal(jit_n_out->view(), mat_n_out->view());
 
     // 2. Filter with in-tree Materialization Boundary (upper(s) = 'DDD' OR narrow_col * 2 >= 110)
     std::vector<std::unique_ptr<ast_node>> up_args;
@@ -837,10 +692,8 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
     auto boundary_pred = std::make_unique<ast_node>(
       sirius::ast::conjunction{sirius::ast::conjunction::kind::op_or, std::move(or_ch)});
 
-    exp_executor jit_b(
-      *boundary_pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
-    exp_executor mat_b(
-      *boundary_pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
+    exp_executor jit_b(*boundary_pred, mr, stream, nvrtc_policy);
+    exp_executor mat_b(*boundary_pred, mr, stream, materialize_policy);
 
     std::array<cudf::size_type, 1> const out_idx{1};
     std::unique_ptr<cudf::column> jit_surv;
@@ -848,8 +701,8 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
     auto jit_b_out = jit_b.select_with_survivors(tv, out_idx, jit_surv);
     auto mat_b_out = mat_b.select_with_survivors(tv, out_idx, mat_surv);
     CHECK(jit_b.restored_reference_cast_count_for_testing() == 0);
-    check_tables_match(jit_b_out->view(), mat_b_out->view());
-    check_column_matches(jit_surv->view(), mat_surv->view());
+    expect_tables_equal(jit_b_out->view(), mat_b_out->view());
+    expect_columns_equal(jit_surv->view(), mat_surv->view());
   }
 
   SECTION(
@@ -872,8 +725,7 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
     // 1. Unguarded overflow in filter predicate (col0 + 1 > 0) -> throws invalid_input_exception
     {
       auto pred = make_cmp(sirius::comparison_type::gt, make_ovf_add(), make_int_const(0));
-      exp_executor jit_exec(
-        *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor jit_exec(*pred, mr, stream, nvrtc_policy);
       REQUIRE_THROWS_AS(jit_exec.select(tv), sirius::invalid_input_exception);
 
       std::array<cudf::size_type, 1> const idx{0};
@@ -888,8 +740,7 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
       auto try_add = std::make_unique<ast_node>(
         sirius::ast::unary_op{sirius::ast::unary_op::kind::op_try, make_ovf_add()});
       auto pred = make_cmp(sirius::comparison_type::gt, std::move(try_add), make_int_const(15));
-      exp_executor jit_exec(
-        *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor jit_exec(*pred, mr, stream, nvrtc_policy);
       std::array<cudf::size_type, 1> const idx{0};
       std::unique_ptr<cudf::column> surv;
       auto out = jit_exec.select_with_survivors(tv, idx, surv);
@@ -908,8 +759,7 @@ TEST_CASE("nvrtc_jit - FilterSink select and select_with_survivors across select
       and_ch.push_back(make_cmp(sirius::comparison_type::gt, make_ovf_add(), make_int_const(0)));
       auto pred = std::make_unique<ast_node>(
         sirius::ast::conjunction{sirius::ast::conjunction::kind::op_and, std::move(and_ch)});
-      exp_executor jit_exec(
-        *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor jit_exec(*pred, mr, stream, nvrtc_policy);
       auto out = jit_exec.select(tv);
       REQUIRE(out != nullptr);
       CHECK(copy_column_to_host<std::int32_t>(out->view().column(0)) ==
@@ -1167,10 +1017,8 @@ TEST_CASE("nvrtc_jit - multi-tile FilterSink compaction (scatter kernel) matches
 
     for (auto const& tc : cases) {
       CAPTURE(tc.name);
-      exp_executor mat_exec(
-        *tc.pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-      exp_executor jit_exec(
-        *tc.pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor mat_exec(*tc.pred, mr, stream, materialize_policy);
+      exp_executor jit_exec(*tc.pred, mr, stream, nvrtc_policy);
 
       expect_tables_equal(jit_exec.select(tv)->view(), mat_exec.select(tv)->view());
       expect_tables_equal(jit_exec.select(tv, proj_indices)->view(),
@@ -1310,13 +1158,13 @@ TEST_CASE("nvrtc_jit - FilterSink matches MATERIALIZE at every tile and warp bou
     exp_executor mat_exec(*tc.pred,
                           mr,
                           stream,
-                          sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE},
+                          materialize_policy,
                           exp_executor::default_min_ast_size,
                           /*like_swar_fastpath=*/false);
     exp_executor jit_exec(*tc.pred,
                           mr,
                           stream,
-                          sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT},
+                          nvrtc_policy,
                           exp_executor::default_min_ast_size,
                           /*like_swar_fastpath=*/true);
     std::unique_ptr<cudf::column> mat_survivors;
@@ -1400,8 +1248,7 @@ TEST_CASE("nvrtc_jit - FilterSink keeps the survivors of a batch of many tiles i
   std::array<cudf::size_type, 1> const out_indices{0};
   for (auto const& tc : cases) {
     CAPTURE(tc.name);
-    exp_executor jit_exec(
-      *tc.pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor jit_exec(*tc.pred, mr, stream, nvrtc_policy);
     std::unique_ptr<cudf::column> survivors;
     auto const filtered = jit_exec.select_with_survivors(tv, out_indices, survivors);
     REQUIRE(survivors != nullptr);
@@ -1438,8 +1285,7 @@ TEST_CASE(
   auto col =
     make_bulk_column<std::int8_t>(cudf::data_type{cudf::type_id::BOOL8}, vals, {}, stream, mr);
   auto const pred = make_ref_typed(0, logical_type::make(type_id::BOOLEAN));
-  exp_executor jit_exec(
-    *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor jit_exec(*pred, mr, stream, nvrtc_policy);
 
   std::array<cudf::size_type, 1> const out_indices{0};
   std::unique_ptr<cudf::column> survivors;
@@ -1470,8 +1316,7 @@ TEST_CASE("nvrtc_jit - FilterSink raises an overflow exactly when a row of the b
   auto const pred = make_cmp(sirius::comparison_type::gt,
                              make_func(sirius::function_id::add, std::move(args), int_t),
                              make_int_const(0));
-  exp_executor jit_exec(
-    *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor jit_exec(*pred, mr, stream, nvrtc_policy);
 
   auto const int_max = std::numeric_limits<std::int32_t>::max();
   auto const select  = [&](std::vector<std::int32_t> const& vals, std::vector<bool> const& valids) {
@@ -1632,10 +1477,8 @@ TEST_CASE("nvrtc_jit - ProjectSink matches MATERIALIZE at every tile and warp bo
   exprs.push_back(make_cmp(
     sirius::comparison_type::gt, make_ref_typed(0, int_t), make_int_const(500)));  // nullable
 
-  exp_executor mat_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
   auto mat_out = mat_exec.evaluate(tv);
   auto jit_out = jit_exec.evaluate(tv);
   expect_tables_equal(jit_out->view(), mat_out->view());
@@ -1668,8 +1511,7 @@ TEST_CASE("nvrtc_jit - ProjectSink raises an overflow exactly when a row of the 
     args.push_back(make_int_const(1));
     exprs.push_back(make_func(sirius::function_id::add, std::move(args), int_t));
   }
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
 
   auto const int_max  = std::numeric_limits<std::int32_t>::max();
   auto const evaluate = [&](std::vector<std::int32_t> const& vals,
@@ -1762,10 +1604,8 @@ TEST_CASE("nvrtc_jit - sliced DECIMAL128 and sliced nullable BOOL8 inputs match 
       sirius::ast::case_expr{std::move(cases), make_dec128_const(0, 38, 2), dec38_2}));
   }
 
-  exp_executor mat_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
   auto mat_out = mat_exec.evaluate(tv);
   auto jit_out = jit_exec.evaluate(tv);
   expect_tables_equal(jit_out->view(), mat_out->view());

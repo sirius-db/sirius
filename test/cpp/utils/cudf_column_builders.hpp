@@ -31,10 +31,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <catch.hpp>
@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -51,7 +52,7 @@ namespace sirius::test {
 // Build the column buffers on the host and copy each buffer to the device once.
 inline rmm::device_buffer make_mask_from_valids(std::vector<bool> const& valids,
                                                 cudf::size_type& null_count,
-                                                rmm::cuda_stream_view stream,
+                                                ::cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(valids.size());
@@ -78,7 +79,7 @@ template <typename T>
 std::unique_ptr<cudf::column> make_bulk_column(cudf::data_type type,
                                                std::vector<T> const& vals,
                                                std::vector<bool> const& valids,
-                                               rmm::cuda_stream_view stream,
+                                               ::cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   auto const n               = static_cast<cudf::size_type>(vals.size());
@@ -93,16 +94,25 @@ std::unique_ptr<cudf::column> make_bulk_column(cudf::data_type type,
   } else {
     col = cudf::make_numeric_column(type, n, std::move(mask), null_count, stream, mr);
   }
-  REQUIRE(cudaMemcpy(col->mutable_view().head<T>(),
-                     vals.data(),
-                     vals.size() * sizeof(T),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
+  // `std::vector<bool>` has no contiguous storage.
+  if constexpr (std::is_same_v<T, bool>) {
+    std::vector<std::uint8_t> const bytes(vals.begin(), vals.end());
+    REQUIRE(cudaMemcpy(col->mutable_view().head<std::uint8_t>(),
+                       bytes.data(),
+                       bytes.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+  } else {
+    REQUIRE(cudaMemcpy(col->mutable_view().head<T>(),
+                       vals.data(),
+                       vals.size() * sizeof(T),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+  }
   return col;
 }
 
 inline std::unique_ptr<cudf::column> make_bulk_strings(std::vector<std::string> const& strs,
                                                        std::vector<bool> const& valids,
-                                                       rmm::cuda_stream_view stream,
+                                                       ::cuda::stream_ref stream,
                                                        rmm::device_async_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(strs.size());

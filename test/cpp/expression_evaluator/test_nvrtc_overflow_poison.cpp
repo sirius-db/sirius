@@ -45,11 +45,8 @@
 #include <sirius/exception.hpp>
 
 // cudf, etc.
-#include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
-
-#include <cuda_runtime_api.h>
 
 // standard library
 #include <algorithm>
@@ -103,8 +100,7 @@ TEST_CASE("nvrtc_jit - Overflow Poison raises at either sink even when the row's
     auto const plan                                  = sirius::nvrtc::plan_project_sink(in, tv);
     REQUIRE(plan.has_value());
     REQUIRE(plan->is_direct());
-    exp_executor exec(
-      *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor exec(*expr, mr, stream, nvrtc_policy);
     REQUIRE_THROWS_AS(exec.evaluate(tv), sirius::invalid_input_exception);
   }
 
@@ -114,8 +110,7 @@ TEST_CASE("nvrtc_jit - Overflow Poison raises at either sink even when the row's
     auto const plan = sirius::nvrtc::plan_filter_sink(*pred, tv);
     REQUIRE(plan.has_value());
     REQUIRE(plan->is_direct());
-    exp_executor exec(
-      *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor exec(*pred, mr, stream, nvrtc_policy);
     REQUIRE_THROWS_AS(exec.select(tv), sirius::invalid_input_exception);
   }
 }
@@ -132,18 +127,11 @@ TEST_CASE(
   // Row 0 of every nullable column is NULL and carries its type's lowest value, the payload that
   // makes each operation below overflow if it were computed; row 1 is an ordinary valid value.
   auto make_column = [&]<typename T>(cudf::data_type type, T row0, T row1, bool nullable) {
-    auto col = cudf::make_fixed_width_column(
-      type, 2, nullable ? cudf::mask_state::ALL_VALID : cudf::mask_state::UNALLOCATED, stream, mr);
-    std::array<T, 2> const payloads{row0, row1};
-    REQUIRE(cudaMemcpy(col->mutable_view().template head<T>(),
-                       payloads.data(),
-                       sizeof(payloads),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-    if (nullable) {
-      cudf::set_null_mask(col->mutable_view().null_mask(), 0, 1, false, stream);
-      col->set_null_count(1);
-    }
-    return col;
+    return make_bulk_column<T>(type,
+                               {row0, row1},
+                               nullable ? std::vector<bool>{false, true} : std::vector<bool>{},
+                               stream,
+                               mr);
   };
   constexpr auto int_min = std::numeric_limits<std::int32_t>::min();
   std::vector<std::unique_ptr<cudf::column>> columns;
@@ -226,8 +214,7 @@ TEST_CASE(
     auto const plan                                  = sirius::nvrtc::plan_project_sink(in, tv);
     REQUIRE(plan.has_value());
     REQUIRE(plan->is_direct());
-    exp_executor project(
-      *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor project(*expr, mr, stream, nvrtc_policy);
     std::unique_ptr<cudf::table> projected;
     REQUIRE_NOTHROW(projected = project.evaluate(tv));
     CHECK(copy_valids_to_host(projected->view().column(0)) == std::vector<bool>{false, true});
@@ -235,8 +222,7 @@ TEST_CASE(
     // `<expr> IS NULL` keeps the value valid, so the FilterSink sees any poison of row 0 as well.
     auto const pred = make_unary(sirius::ast::unary_op::kind::op_is_null, std::move(expr));
     REQUIRE(sirius::nvrtc::plan_filter_sink(*pred, tv).has_value());
-    exp_executor filter(
-      *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor filter(*pred, mr, stream, nvrtc_policy);
     std::unique_ptr<cudf::table> survivors;
     REQUIRE_NOTHROW(survivors = filter.select(tv));
     CHECK(survivors->num_rows() == 1);
@@ -252,18 +238,11 @@ TEST_CASE("nvrtc_jit - the payload an operation computes for a NULL row decides 
   auto mr     = get_resource_ref(*space);
 
   auto make_column = [&]<typename T>(cudf::data_type type, T row0, T row1, bool row0_null) {
-    auto col = cudf::make_fixed_width_column(
-      type, 2, row0_null ? cudf::mask_state::ALL_VALID : cudf::mask_state::UNALLOCATED, stream, mr);
-    std::array<T, 2> const payloads{row0, row1};
-    REQUIRE(cudaMemcpy(col->mutable_view().template head<T>(),
-                       payloads.data(),
-                       sizeof(payloads),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-    if (row0_null) {
-      cudf::set_null_mask(col->mutable_view().null_mask(), 0, 1, false, stream);
-      col->set_null_count(1);
-    }
-    return col;
+    return make_bulk_column<T>(type,
+                               {row0, row1},
+                               row0_null ? std::vector<bool>{false, true} : std::vector<bool>{},
+                               stream,
+                               mr);
   };
   // A column load zeroes the payload of a NULL, so a NULL operand with a chosen payload has to be
   // computed: `null_column + payload_column` is NULL in row 0, where its payload is the payload
@@ -422,8 +401,6 @@ TEST_CASE("nvrtc_jit - the payload an operation computes for a NULL row decides 
     return cases;
   };
 
-  auto const nvrtc = sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT};
-
   SECTION("a NULL operand's payload raises nothing and leaves the row NULL")
   {
     for (auto& [name, expr] : make_cases(/*poisoned=*/false)) {
@@ -432,7 +409,7 @@ TEST_CASE("nvrtc_jit - the payload an operation computes for a NULL row decides 
       auto const plan                                  = sirius::nvrtc::plan_project_sink(in, tv);
       REQUIRE(plan.has_value());
       REQUIRE(plan->is_direct());
-      exp_executor project(*expr, mr, stream, nvrtc);
+      exp_executor project(*expr, mr, stream, nvrtc_policy);
       std::unique_ptr<cudf::table> projected;
       REQUIRE_NOTHROW(projected = project.evaluate(tv));
       CHECK(copy_valids_to_host(projected->view().column(0)) == std::vector<bool>{false, true});
@@ -440,7 +417,7 @@ TEST_CASE("nvrtc_jit - the payload an operation computes for a NULL row decides 
       // `<expr> IS NULL` keeps the value valid, so the FilterSink sees any poison of row 0.
       auto const pred = make_unary(sirius::ast::unary_op::kind::op_is_null, std::move(expr));
       REQUIRE(sirius::nvrtc::plan_filter_sink(*pred, tv).has_value());
-      exp_executor filter(*pred, mr, stream, nvrtc);
+      exp_executor filter(*pred, mr, stream, nvrtc_policy);
       std::unique_ptr<cudf::table> survivors;
       REQUIRE_NOTHROW(survivors = filter.select(tv));
       CHECK(survivors->num_rows() == 1);
@@ -455,12 +432,12 @@ TEST_CASE("nvrtc_jit - the payload an operation computes for a NULL row decides 
       auto const plan                                  = sirius::nvrtc::plan_project_sink(in, tv);
       REQUIRE(plan.has_value());
       REQUIRE(plan->is_direct());
-      exp_executor project(*expr, mr, stream, nvrtc);
+      exp_executor project(*expr, mr, stream, nvrtc_policy);
       CHECK_THROWS_AS(project.evaluate(tv), sirius::invalid_input_exception);
 
       auto const pred = make_unary(sirius::ast::unary_op::kind::op_is_null, std::move(expr));
       REQUIRE(sirius::nvrtc::plan_filter_sink(*pred, tv).has_value());
-      exp_executor filter(*pred, mr, stream, nvrtc);
+      exp_executor filter(*pred, mr, stream, nvrtc_policy);
       CHECK_THROWS_AS(filter.select(tv), sirius::invalid_input_exception);
     }
   }
@@ -736,9 +713,6 @@ struct split_guard_shape {
      ""});
   return shapes;
 }
-
-sirius::expression_query_policy const nvrtc_policy{exp_strategy_enum::NVRTC_JIT};
-sirius::expression_query_policy const materialize_policy{exp_strategy_enum::MATERIALIZE};
 
 /** The device resources of a Poison Scope test, and the two outcomes it requires of `NVRTC_JIT`. */
 struct poison_scope_test {

@@ -23,6 +23,7 @@
 #include "ast_test_support.hpp"
 
 #include <catch.hpp>
+#include <utils/cudf_column_builders.hpp>
 #include <utils/expression_evaluator_test_utils.hpp>
 
 // sirius
@@ -33,16 +34,8 @@
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <helper/logical_type.hpp>
 
-// cudf, etc.
-#include <cudf/column/column_factories.hpp>
-#include <cudf/null_mask.hpp>
-#include <cudf/utilities/type_dispatcher.hpp>
-
-#include <cuda_runtime_api.h>
-
 // standard library
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
@@ -52,6 +45,7 @@
 using namespace sirius::expr_test;
 using sirius::logical_type;
 using sirius::type_id;
+using sirius::test::make_bulk_column;
 
 TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and fuse in one kernel",
           "[expression_evaluator][nvrtc_jit][ticket9]")
@@ -74,61 +68,6 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
   auto const date_min = std::numeric_limits<std::int32_t>::lowest();
   auto const ts_inf   = std::numeric_limits<std::int64_t>::max();
   auto const ts_min   = std::numeric_limits<std::int64_t>::lowest();
-
-  auto make_ts_col = [&]<typename Rep>(cudf::data_type dt,
-                                       std::vector<Rep> const& vals,
-                                       std::vector<bool> const& valids) {
-    auto const n          = static_cast<cudf::size_type>(vals.size());
-    auto mask             = cudf::create_null_mask(n, cudf::mask_state::ALL_VALID, stream, mr);
-    auto* mptr            = static_cast<cudf::bitmask_type*>(mask.data());
-    cudf::size_type nulls = 0;
-    for (cudf::size_type i = 0; i < n; ++i) {
-      if (!valids[i]) {
-        cudf::set_null_mask(mptr, i, i + 1, false, stream);
-        ++nulls;
-      }
-    }
-    auto col = cudf::make_timestamp_column(dt, n, std::move(mask), nulls, stream, mr);
-    REQUIRE(cudaMemcpy(col->mutable_view().data<Rep>(),
-                       vals.data(),
-                       n * sizeof(Rep),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-    return col;
-  };
-
-  auto check_tables_match = [&](cudf::table_view jit_tv, cudf::table_view mat_tv) {
-    REQUIRE(jit_tv.num_columns() == mat_tv.num_columns());
-    REQUIRE(jit_tv.num_rows() == mat_tv.num_rows());
-    auto const n_rows = jit_tv.num_rows();
-    for (cudf::size_type c = 0; c < jit_tv.num_columns(); ++c) {
-      CAPTURE(c);
-      auto const jcol = jit_tv.column(c);
-      auto const mcol = mat_tv.column(c);
-      REQUIRE(jcol.type() == mcol.type());
-      CHECK(jcol.null_count() == mcol.null_count());
-      auto const jvalids = copy_valids_to_host(jcol);
-      auto const mvalids = copy_valids_to_host(mcol);
-      REQUIRE(jvalids == mvalids);
-      auto const elem_size = cudf::size_of(jcol.type());
-      std::vector<std::uint8_t> jbytes(n_rows * elem_size);
-      std::vector<std::uint8_t> mbytes(n_rows * elem_size);
-      REQUIRE(cudaMemcpy(jbytes.data(),
-                         jcol.head<std::uint8_t>() + jcol.offset() * elem_size,
-                         jbytes.size(),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
-      REQUIRE(cudaMemcpy(mbytes.data(),
-                         mcol.head<std::uint8_t>() + mcol.offset() * elem_size,
-                         mbytes.size(),
-                         cudaMemcpyDeviceToHost) == cudaSuccess);
-      for (cudf::size_type r = 0; r < n_rows; ++r) {
-        if (jvalids[r]) {
-          CAPTURE(r);
-          CHECK(std::memcmp(
-                  jbytes.data() + r * elem_size, mbytes.data() + r * elem_size, elem_size) == 0);
-        }
-      }
-    }
-  };
 
   SECTION("datetime extraction (year..microsecond) across DATE and all TIMESTAMP precisions")
   {
@@ -200,21 +139,19 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
     // Narrowed INT16 DATE carrier (column 5)
     std::vector<std::int16_t> narrow_date_vals = {
       -25509, -365, -1, 0, 11016, 19782, 1000, -1000, 0, 7};
-    auto col_narrow_date = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT16}, 10, cudf::mask_state::UNALLOCATED, stream, mr);
-    REQUIRE(cudaMemcpy(col_narrow_date->mutable_view().data<std::int16_t>(),
-                       narrow_date_vals.data(),
-                       10 * sizeof(std::int16_t),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    auto col_narrow_date = make_bulk_column<std::int16_t>(
+      cudf::data_type{cudf::type_id::INT16}, narrow_date_vals, {}, stream, mr);
 
-    auto col_d = make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, date_vals, valids);
-    auto col_s = make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, ts_s_vals, valids);
-    auto col_ms =
-      make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS}, ts_ms_vals, valids);
-    auto col_us =
-      make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ts_us_vals, valids);
-    auto col_ns =
-      make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, ts_ns_vals, valids);
+    auto col_d = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, date_vals, valids, stream, mr);
+    auto col_s = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, ts_s_vals, valids, stream, mr);
+    auto col_ms = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS}, ts_ms_vals, valids, stream, mr);
+    auto col_us = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ts_us_vals, valids, stream, mr);
+    auto col_ns = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, ts_ns_vals, valids, stream, mr);
 
     cudf::table_view tv{{col_d->view(),
                          col_s->view(),
@@ -244,17 +181,15 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
       }
     }
 
-    exp_executor mat_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor jit_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
 
     auto mat_out = mat_exec.evaluate(tv);
     auto jit_out = jit_exec.evaluate(tv);
     REQUIRE(mat_out != nullptr);
     REQUIRE(jit_out != nullptr);
     CHECK(jit_exec.restored_reference_cast_count_for_testing() == 0);
-    check_tables_match(jit_out->view(), mat_out->view());
+    expect_tables_equal(jit_out->view(), mat_out->view());
   }
 
   SECTION("date_trunc across all supported units and temporal types matches MATERIALIZE")
@@ -278,14 +213,16 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
                                             -365LL * 86400'000'000'000LL - 1LL,
                                             0LL};
 
-    auto col_d = make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, date_vals, valids);
-    auto col_s = make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, ts_s_vals, valids);
-    auto col_ms =
-      make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS}, ts_ms_vals, valids);
-    auto col_us =
-      make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ts_us_vals, valids);
-    auto col_ns =
-      make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, ts_ns_vals, valids);
+    auto col_d = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, date_vals, valids, stream, mr);
+    auto col_s = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, ts_s_vals, valids, stream, mr);
+    auto col_ms = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS}, ts_ms_vals, valids, stream, mr);
+    auto col_us = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ts_us_vals, valids, stream, mr);
+    auto col_ns = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, ts_ns_vals, valids, stream, mr);
 
     cudf::table_view tv{
       {col_d->view(), col_s->view(), col_ms->view(), col_us->view(), col_ns->view()}};
@@ -312,16 +249,14 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
       exprs.push_back(make_func(sirius::function_id::date_trunc, std::move(args), ts_us_t));
     }
 
-    exp_executor mat_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor jit_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
 
     auto mat_out = mat_exec.evaluate(tv);
     auto jit_out = jit_exec.evaluate(tv);
     REQUIRE(mat_out != nullptr);
     REQUIRE(jit_out != nullptr);
-    check_tables_match(jit_out->view(), mat_out->view());
+    expect_tables_equal(jit_out->view(), mat_out->view());
   }
 
   SECTION(
@@ -336,8 +271,8 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
       ts_inf,
       0LL};
     std::vector<bool> valids = {true, true, true, true, true, false};
-    auto col_us =
-      make_ts_col(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ts_us_vals, valids);
+    auto col_us              = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ts_us_vals, valids, stream, mr);
     cudf::table_view tv{{col_us->view()}};
 
     auto make_extract = [&](sirius::function_id fid) {
@@ -413,28 +348,22 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
 
     // Verify NVRTC_JIT compiles and fuses the compound expressions
     std::vector<cudf::column_view> extra_views = {col_us->view()};
-    auto narrow_date_col                       = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT16}, 6, cudf::mask_state::UNALLOCATED, stream, mr);
-    std::vector<std::int16_t> nd_vals = {-1, 0, 11016, 19782, 100, 0};
-    REQUIRE(cudaMemcpy(narrow_date_col->mutable_view().data<std::int16_t>(),
-                       nd_vals.data(),
-                       6 * sizeof(std::int16_t),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    std::vector<std::int16_t> nd_vals          = {-1, 0, 11016, 19782, 100, 0};
+    auto narrow_date_col                       = make_bulk_column<std::int16_t>(
+      cudf::data_type{cudf::type_id::INT16}, nd_vals, {}, stream, mr);
     cudf::table_view tv_with_narrow{{col_us->view(), narrow_date_col->view()}};
     std::vector<std::unique_ptr<ast_node>> y_narrow_args;
     y_narrow_args.push_back(make_ref_typed(1, date_t));
     exprs.push_back(make_func(sirius::function_id::year, std::move(y_narrow_args), bigint_t));
 
-    exp_executor mat_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor jit_exec(
-      exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor mat_exec(exprs, mr, stream, materialize_policy);
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
 
     auto mat_out = mat_exec.evaluate(tv_with_narrow);
     auto jit_out = jit_exec.evaluate(tv_with_narrow);
     REQUIRE(mat_out != nullptr);
     REQUIRE(jit_out != nullptr);
     CHECK(jit_exec.restored_reference_cast_count_for_testing() == 0);
-    check_tables_match(jit_out->view(), mat_out->view());
+    expect_tables_equal(jit_out->view(), mat_out->view());
   }
 }

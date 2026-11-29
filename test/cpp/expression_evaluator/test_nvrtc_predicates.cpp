@@ -24,6 +24,7 @@
 #include "ast_test_support.hpp"
 
 #include <catch.hpp>
+#include <utils/cudf_column_builders.hpp>
 #include <utils/expression_evaluator_test_utils.hpp>
 
 // sirius
@@ -40,12 +41,6 @@
 #include <helper/logical_type.hpp>
 #include <sirius/exception.hpp>
 
-// cudf, etc.
-#include <cudf/column/column_factories.hpp>
-#include <cudf/null_mask.hpp>
-
-#include <cuda_runtime_api.h>
-
 // standard library
 #include <cstddef>
 #include <cstdint>
@@ -57,6 +52,7 @@
 using namespace sirius::expr_test;
 using sirius::logical_type;
 using sirius::type_id;
+using sirius::test::make_bulk_column;
 
 TEST_CASE("nvrtc_jit - comparisons, IS [NOT] DISTINCT FROM, BETWEEN, NOT, and IS [NOT] NULL",
           "[expression_evaluator][nvrtc_jit][ticket6][narrow_domain]")
@@ -107,13 +103,11 @@ TEST_CASE("nvrtc_jit - comparisons, IS [NOT] DISTINCT FROM, BETWEEN, NOT, and IS
   exprs.push_back(
     make_unary(sirius::ast::unary_op::kind::op_is_not_null, make_ref_typed(0, int_t)));
 
-  exp_executor mat_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
+  exp_executor mat_exec(exprs, mr, stream, materialize_policy);
   auto mat_out = mat_exec.evaluate(tv);
   REQUIRE(mat_out != nullptr);
 
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
   auto jit_out = jit_exec.evaluate(tv);
   REQUIRE(jit_out != nullptr);
 
@@ -155,12 +149,10 @@ TEST_CASE("nvrtc_jit - comparisons, IS [NOT] DISTINCT FROM, BETWEEN, NOT, and IS
     narrow_exprs.push_back(make_between(
       make_ref_typed(0, bigint_t), make_bigint_const(0), make_bigint_const(20), true, false));
 
-    exp_executor narrow_mat(
-      narrow_exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
+    exp_executor narrow_mat(narrow_exprs, mr, stream, materialize_policy);
     auto n_mat_out = narrow_mat.evaluate(narrow_tv);
 
-    exp_executor narrow_jit(
-      narrow_exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor narrow_jit(narrow_exprs, mr, stream, nvrtc_policy);
     auto n_jit_out = narrow_jit.evaluate(narrow_tv);
 
     CHECK(narrow_jit.restored_reference_cast_count_for_testing() == 0);
@@ -178,10 +170,8 @@ TEST_CASE("nvrtc_jit - comparisons, IS [NOT] DISTINCT FROM, BETWEEN, NOT, and IS
   {
     auto pred =
       make_between(make_ref_typed(0, int_t), make_int_const(15), make_int_const(50), true, true);
-    exp_executor sel_mat(
-      *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-    exp_executor sel_jit(
-      *pred, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor sel_mat(*pred, mr, stream, materialize_policy);
+    exp_executor sel_jit(*pred, mr, stream, nvrtc_policy);
 
     auto sel_mat_out = sel_mat.select(tv);
     auto sel_jit_out = sel_jit.select(tv);
@@ -207,37 +197,11 @@ TEST_CASE("nvrtc_jit - conjunction, case_expr, coalesce, and in_list match MATER
   std::vector<bool> col1_valids       = {true, true, false, false, true, false, true, false};
   auto const n_rows                   = static_cast<cudf::size_type>(col0_vals.size());
 
-  auto mask0             = cudf::create_null_mask(n_rows, cudf::mask_state::ALL_VALID, stream, mr);
-  auto* mptr0            = static_cast<cudf::bitmask_type*>(mask0.data());
-  cudf::size_type nulls0 = 0;
-  for (cudf::size_type i = 0; i < n_rows; ++i) {
-    if (!col0_valids[i]) {
-      cudf::set_null_mask(mptr0, i, i + 1, false, stream);
-      ++nulls0;
-    }
-  }
-  auto col0 = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT16}, n_rows, std::move(mask0), nulls0, stream, mr);
-  REQUIRE(cudaMemcpy(col0->mutable_view().data<std::int16_t>(),
-                     col0_vals.data(),
-                     n_rows * sizeof(std::int16_t),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
+  auto col0 = make_bulk_column<std::int16_t>(
+    cudf::data_type{cudf::type_id::INT16}, col0_vals, col0_valids, stream, mr);
 
-  auto mask1             = cudf::create_null_mask(n_rows, cudf::mask_state::ALL_VALID, stream, mr);
-  auto* mptr1            = static_cast<cudf::bitmask_type*>(mask1.data());
-  cudf::size_type nulls1 = 0;
-  for (cudf::size_type i = 0; i < n_rows; ++i) {
-    if (!col1_valids[i]) {
-      cudf::set_null_mask(mptr1, i, i + 1, false, stream);
-      ++nulls1;
-    }
-  }
-  auto col1 = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, n_rows, std::move(mask1), nulls1, stream, mr);
-  REQUIRE(cudaMemcpy(col1->mutable_view().data<std::int32_t>(),
-                     col1_vals.data(),
-                     n_rows * sizeof(std::int32_t),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
+  auto col1 = make_bulk_column<std::int32_t>(
+    cudf::data_type{cudf::type_id::INT32}, col1_vals, col1_valids, stream, mr);
 
   cudf::table_view tv{{col0->view(), col1->view()}};
 
@@ -329,14 +293,12 @@ TEST_CASE("nvrtc_jit - conjunction, case_expr, coalesce, and in_list match MATER
     exprs.push_back(make_in(make_ref_typed(0, int_t), std::move(vals), /*negated=*/true));
   }
 
-  exp_executor mat_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
+  exp_executor mat_exec(exprs, mr, stream, materialize_policy);
   auto mat_out = mat_exec.evaluate(tv);
   REQUIRE(mat_out != nullptr);
   CHECK(mat_exec.restored_reference_cast_count_for_testing() == 1);
 
-  exp_executor jit_exec(
-    exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+  exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
   auto jit_out = jit_exec.evaluate(tv);
   REQUIRE(jit_out != nullptr);
   // NVRTC_JIT must compile all 9 expressions in a single kernel and restore col0 in registers!
@@ -399,8 +361,7 @@ TEST_CASE("nvrtc_jit - lazy branching and poison-safe control flow for CASE, COA
     auto batch = make_int32_batch_with_nulls(*space, vals, valids);
     auto ro    = batch->to_read_only();
     auto tv    = ro.get_data()->cast<gpu_table_representation>().get_table_view();
-    exp_executor exec(
-      expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor exec(expr, mr, stream, nvrtc_policy);
     return exec.evaluate(tv);
   };
 
@@ -411,8 +372,7 @@ TEST_CASE("nvrtc_jit - lazy branching and poison-safe control flow for CASE, COA
     auto batch = make_int32_batch_with_nulls(*space, vals, valids);
     auto ro    = batch->to_read_only();
     auto tv    = ro.get_data()->cast<gpu_table_representation>().get_table_view();
-    exp_executor exec(
-      expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+    exp_executor exec(expr, mr, stream, nvrtc_policy);
     return exec.select(tv)->num_rows();
   };
 
@@ -763,14 +723,12 @@ TEST_CASE("nvrtc_jit - lazy branching and poison-safe control flow for CASE, COA
       ch.push_back(std::move(ovf_col1));
       auto expr = make_coalesce(std::move(ch), int_t);
 
-      exp_executor exec(
-        *expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor exec(*expr, mr, stream, nvrtc_policy);
       REQUIRE_THROWS_AS(exec.evaluate(tv), sirius::invalid_input_exception);
 
       // Wrapped in TRY -> row 0 is 10, row 1 becomes NULL!
       auto try_expr = make_unary(sirius::ast::unary_op::kind::op_try, std::move(expr));
-      exp_executor try_exec(
-        *try_expr, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor try_exec(*try_expr, mr, stream, nvrtc_policy);
       auto try_out = try_exec.evaluate(tv);
       CHECK(try_out->view().column(0).null_count() == 1);
       CHECK(copy_valids_to_host(try_out->view().column(0)) == std::vector<bool>{true, false});
@@ -871,47 +829,21 @@ TEST_CASE("nvrtc_jit - lazy branching and poison-safe control flow for CASE, COA
       auto const dec64_t = logical_type::make_decimal(18, 2);
       auto const dbl_t   = logical_type::make(type_id::DOUBLE);
 
-      auto col_d = cudf::make_timestamp_column(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
-                                               3,
-                                               cudf::mask_state::UNALLOCATED,
-                                               stream,
-                                               mr);
       std::vector<std::int32_t> d_v = {18000, 19000, 20000};
-      REQUIRE(cudaMemcpy(col_d->mutable_view().data<std::int32_t>(),
-                         d_v.data(),
-                         3 * sizeof(std::int32_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      auto col_d                    = make_bulk_column<std::int32_t>(
+        cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, d_v, {}, stream, mr);
 
-      auto col_ts =
-        cudf::make_timestamp_column(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS},
-                                    3,
-                                    cudf::mask_state::UNALLOCATED,
-                                    stream,
-                                    mr);
       std::vector<std::int64_t> ts_v = {1000000LL, 2000000LL, 3000000LL};
-      REQUIRE(cudaMemcpy(col_ts->mutable_view().data<std::int64_t>(),
-                         ts_v.data(),
-                         3 * sizeof(std::int64_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      auto col_ts                    = make_bulk_column<std::int64_t>(
+        cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ts_v, {}, stream, mr);
 
-      auto col_dec = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -2},
-                                                   3,
-                                                   cudf::mask_state::UNALLOCATED,
-                                                   stream,
-                                                   mr);
       std::vector<std::int64_t> dec_v = {125, 250, 500};
-      REQUIRE(cudaMemcpy(col_dec->mutable_view().data<std::int64_t>(),
-                         dec_v.data(),
-                         3 * sizeof(std::int64_t),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      auto col_dec                    = make_bulk_column<std::int64_t>(
+        cudf::data_type{cudf::type_id::DECIMAL64, -2}, dec_v, {}, stream, mr);
 
-      auto col_dbl = cudf::make_numeric_column(
-        cudf::data_type{cudf::type_id::FLOAT64}, 3, cudf::mask_state::UNALLOCATED, stream, mr);
       std::vector<double> dbl_v = {1.5, 2.5, 3.5};
-      REQUIRE(cudaMemcpy(col_dbl->mutable_view().data<double>(),
-                         dbl_v.data(),
-                         3 * sizeof(double),
-                         cudaMemcpyHostToDevice) == cudaSuccess);
+      auto col_dbl =
+        make_bulk_column<double>(cudf::data_type{cudf::type_id::FLOAT64}, dbl_v, {}, stream, mr);
 
       cudf::table_view multi_tv{{col_d->view(), col_ts->view(), col_dec->view(), col_dbl->view()}};
 
@@ -941,10 +873,8 @@ TEST_CASE("nvrtc_jit - lazy branching and poison-safe control flow for CASE, COA
         in_exprs.push_back(make_in(make_ref_typed(3, dbl_t), std::move(v), false));
       }
 
-      exp_executor m_exec(
-        in_exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::MATERIALIZE});
-      exp_executor j_exec(
-        in_exprs, mr, stream, sirius::expression_query_policy{exp_strategy_enum::NVRTC_JIT});
+      exp_executor m_exec(in_exprs, mr, stream, materialize_policy);
+      exp_executor j_exec(in_exprs, mr, stream, nvrtc_policy);
       auto m_out = m_exec.evaluate(multi_tv);
       auto j_out = j_exec.evaluate(multi_tv);
       for (cudf::size_type c = 0; c < 4; ++c) {

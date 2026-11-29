@@ -28,18 +28,13 @@
 #include "ast_test_support.hpp"
 
 #include <cudf/column/column.hpp>
-#include <cudf/column/column_factories.hpp>
 #include <cudf/cudf_utils.hpp>
-#include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
-
-#include <cuda_runtime_api.h>
 
 #include <catch.hpp>
 #include <expression_evaluator/nvrtc/constant_list.hpp>
@@ -47,6 +42,7 @@
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
 #include <helper/logical_type.hpp>
 #include <sirius/exception.hpp>
+#include <utils/cudf_column_builders.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -79,27 +75,6 @@ struct device_fixture {
   }
 };
 
-[[nodiscard]] rmm::device_buffer make_mask(std::vector<bool> const& valid,
-                                           cudf::size_type& null_count,
-                                           device_fixture& gpu)
-{
-  auto const rows = static_cast<cudf::size_type>(valid.size());
-  // cuDF reads masks in 64-byte padded units, so the buffer has the padded allocation size.
-  std::vector<cudf::bitmask_type> host(
-    cudf::bitmask_allocation_size_bytes(rows) / sizeof(cudf::bitmask_type), 0U);
-  null_count = 0;
-  for (cudf::size_type i = 0; i < rows; ++i) {
-    if (valid[i]) {
-      host[i / 32] |= 1U << (i % 32);
-    } else {
-      ++null_count;
-    }
-  }
-  rmm::device_buffer mask(host.size() * sizeof(cudf::bitmask_type), gpu.stream, gpu.mr);
-  REQUIRE(cudaMemcpy(mask.data(), host.data(), mask.size(), cudaMemcpyHostToDevice) == cudaSuccess);
-  return mask;
-}
-
 /** Returns a column of @p type holding @p values; an empty @p valid makes it non-nullable. */
 template <typename T>
 [[nodiscard]] std::unique_ptr<cudf::column> make_column(cudf::data_type type,
@@ -107,58 +82,11 @@ template <typename T>
                                                         std::vector<bool> const& valid,
                                                         device_fixture& gpu)
 {
-  auto const rows            = static_cast<cudf::size_type>(values.size());
-  cudf::size_type null_count = 0;
-  auto mask = valid.empty() ? rmm::device_buffer{} : make_mask(valid, null_count, gpu);
-  std::unique_ptr<cudf::column> column;
-  if (cudf::is_timestamp(type)) {
-    column =
-      cudf::make_timestamp_column(type, rows, std::move(mask), null_count, gpu.stream, gpu.mr);
-  } else if (cudf::is_fixed_point(type)) {
-    column =
-      cudf::make_fixed_point_column(type, rows, std::move(mask), null_count, gpu.stream, gpu.mr);
+  if constexpr (std::is_same_v<T, std::string>) {
+    return sirius::test::make_bulk_strings(values, valid, gpu.stream, gpu.mr);
   } else {
-    column = cudf::make_numeric_column(type, rows, std::move(mask), null_count, gpu.stream, gpu.mr);
+    return sirius::test::make_bulk_column(type, values, valid, gpu.stream, gpu.mr);
   }
-  // `std::vector<bool>` has no contiguous storage.
-  if constexpr (std::is_same_v<T, bool>) {
-    std::vector<std::uint8_t> const bytes(values.begin(), values.end());
-    REQUIRE(cudaMemcpy(column->mutable_view().head<std::uint8_t>(),
-                       bytes.data(),
-                       bytes.size(),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-  } else {
-    REQUIRE(cudaMemcpy(column->mutable_view().head<T>(),
-                       values.data(),
-                       values.size() * sizeof(T),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
-  }
-  return column;
-}
-
-[[nodiscard]] std::unique_ptr<cudf::column> make_column(cudf::data_type,
-                                                        std::vector<std::string> const& values,
-                                                        std::vector<bool> const& valid,
-                                                        device_fixture& gpu)
-{
-  auto const rows = static_cast<cudf::size_type>(values.size());
-  std::vector<std::int32_t> offsets(values.size() + 1, 0);
-  std::string chars;
-  for (std::size_t i = 0; i < values.size(); ++i) {
-    offsets[i] = static_cast<std::int32_t>(chars.size());
-    if (valid.empty() || valid[i]) { chars += values[i]; }
-  }
-  offsets[values.size()] = static_cast<std::int32_t>(chars.size());
-  auto offsets_column    = make_column(cudf::data_type{cudf::type_id::INT32}, offsets, {}, gpu);
-  rmm::device_buffer chars_buffer(chars.size(), gpu.stream, gpu.mr);
-  if (!chars.empty()) {
-    REQUIRE(cudaMemcpy(chars_buffer.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice) ==
-            cudaSuccess);
-  }
-  cudf::size_type null_count = 0;
-  auto mask = valid.empty() ? rmm::device_buffer{} : make_mask(valid, null_count, gpu);
-  return cudf::make_strings_column(
-    rows, std::move(offsets_column), std::move(chars_buffer), null_count, std::move(mask));
 }
 
 /** DuckDB's equality: all NaNs are equal, and `-0.0` equals `0.0`. */
