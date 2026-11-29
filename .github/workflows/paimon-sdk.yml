@@ -45,7 +45,6 @@ jobs:
     timeout-minutes: 180
     env:
       PAIMON_REVISION: 9520864cb8b222a671eda24cf6c56b48231d63e5
-      CUDAARCHS: "75"
       SIRIUS_TEST_SINGLE_GPU: "1"
       GIT_LFS_SKIP_SMUDGE: "1"
     steps:
@@ -117,10 +116,13 @@ jobs:
           sdk_lib="$PAIMON_CI_ROOT/install/lib"
           cmake --preset release -B "$sirius_build" \
             -DSIRIUS_DUCKDB_SOURCE_DIR="$PWD/duckdb" -DSIRIUS_TPCH_HAVOC=OFF \
+            -DCMAKE_CUDA_ARCHITECTURES:STRING=75 \
             -DSIRIUS_ENABLE_PAIMON_SDK=ON -DPaimon_DIR="$sdk_lib/cmake/Paimon" \
             -DSIRIUS_PAIMON_ARROW_INCLUDE_DIR="$PAIMON_CI_ROOT/sdk-build/arrow_ep-install/include" \
             2>&1 | tee "$REPORT_DIR/sirius-configure.log"
           grep -Fx 'SIRIUS_ENABLE_PAIMON_SDK:BOOL=ON' "$sirius_build/CMakeCache.txt"
+          grep -Fx 'CMAKE_CUDA_ARCHITECTURES:STRING=75' "$sirius_build/CMakeCache.txt" \
+            | tee -a "$REPORT_DIR/build-revisions.txt"
           cmake --build "$sirius_build" --target sirius_unittest 2>&1 | tee "$REPORT_DIR/sirius-build.log"
           executable="$sirius_build/test/cpp/sirius_unittest"
           ldd "$executable" > "$REPORT_DIR/sirius-loader.txt"
