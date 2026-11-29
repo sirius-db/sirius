@@ -708,6 +708,7 @@ try {
   ops.enable_complete_group_having             = op.enable_complete_group_having.get();
   ops.enable_late_dimension_join               = op.enable_late_dimension_join.get();
   ops.enable_narrowing_expression_pushdown     = op.enable_narrowing_expression_pushdown.get();
+  ops.stream_right_joins                       = op.stream_right_joins.get();
   ops.parquet_footer_statistics_max_remote_reads =
     op.parquet_footer_statistics_max_remote_reads.get();
   ops.parquet_footer_statistics_max_local_reads =

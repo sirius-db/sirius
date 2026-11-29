@@ -279,6 +279,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_narrowing_expression_pushdown)
       .describe("compute a narrowing expression below the inner join")
       .build();
+  config_option<bool> stream_right_joins =
+    option<bool>("stream_right_joins")
+      .fallback(defaults().stream_right_joins)
+      .describe("stream the probe of a RIGHT hash join whose build fits in memory")
+      .build();
   /// Uncached footers the footer-statistics pass reads for one scan: -1 no limit, 0 cached only.
   config_option<std::int64_t> parquet_footer_statistics_max_remote_reads =
     option<std::int64_t>("parquet_footer_statistics_max_remote_reads")
@@ -374,6 +379,7 @@ struct operator_options : block_base<operator_options> {
       enable_complete_group_having,
       enable_late_dimension_join,
       enable_narrowing_expression_pushdown,
+      stream_right_joins,
       parquet_footer_statistics_max_remote_reads,
       parquet_footer_statistics_max_local_reads,
       admission_bytes_per_gpu,

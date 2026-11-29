@@ -3316,6 +3316,13 @@ static void SetEnableNarrowingExpressionPushdown(ClientContext& context,
                    params->enable_narrowing_expression_pushdown);
 }
 
+static void SetStreamRightJoins(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params               = get_operator_params(context, scope);
+  params->stream_right_joins = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config STREAM_RIGHT_JOINS to {}", params->stream_right_joins);
+}
+
 static void SetDenseCountJoinMaxBytes(ClientContext& context, SetScope scope, Value& parameter)
 {
   // 0 is meaningful: it restores the derived budget (a share of GPU tier capacity).
@@ -4006,6 +4013,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_narrowing_expression_pushdown),
                     SetEnableNarrowingExpressionPushdown);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "stream_right_joins",
+                    "runtime override for streaming the probe of RIGHT hash joins",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.stream_right_joins),
+                    SetStreamRightJoins);
   add_sirius_option(config,
                     option_visibility::internal,
                     "dense_count_join_max_bytes",
