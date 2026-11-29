@@ -3249,6 +3249,45 @@ TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
   check_native_retirement(*script, 1, live_roots ? 2 : 0);
   check_native_ledger(h);
 }
+
+TEST_CASE("Paimon honors an already stopped token on first producer entry",
+          "[paimon_maintainer_review][paimon_cancel_origin]")
+{
+  bool const already_stopped = GENERATE(false, true);
+  auto script                = std::make_shared<native_read_script>();
+  auto producer              = scripted_paimon(script);
+  harness h(producer, integer_program(), false);
+  std::stop_source stop;
+  if (already_stopped) stop.request_stop();
+  // The coordinator can stop after the driver has checked its token, but before
+  // it enters the producer. The producer does not have the attempt token yet.
+  producer->cancel();
+  sm::unit_key key{99, 0};
+  auto permit = h.ledger->try_acquire_unit(key, 0);
+  REQUIRE(permit);
+  auto error = capture_rejection([&] {
+    (void)producer->next({key, h.ledger->allocator(permit), {}},
+                         sm::preparation_stop_token{stop.get_token()});
+  });
+  if (already_stopped) {
+    try {
+      std::rethrow_exception(error);
+    } catch (std::system_error const& e) {
+      CHECK(e.code() == std::errc::operation_canceled);
+    } catch (std::exception const& e) {
+      FAIL_CHECK(e.what());
+    }
+  } else {
+    CHECK_THROWS_AS(std::rethrow_exception(error), duckdb::InterruptException);
+  }
+  producer->close();
+  permit.release();
+  h.ledger->retire_unit(key);
+  CHECK(script->reads == 0);
+  CHECK(script->closes == 0);
+  check_native_ledger(h);
+}
+
 TEST_CASE("Paimon producer checks its row budget before inspecting row kinds",
           "[paimon_kind_profile]")
 {
