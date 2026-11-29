@@ -254,6 +254,49 @@ struct gpu_mem_config {
 constexpr double default_host_capacity_fraction_per_gpu   = 1.0 / 3.0;
 constexpr std::size_t default_host_capacity_gpus_per_node = 2;
 
+/// The CPU NUMA node of every GPU memory space in @p spaces (-1: unknown).
+std::vector<int> selected_gpu_numa_nodes(
+  const std::vector<cucascade::memory::memory_space_config>& spaces,
+  const cucascade::memory::system_topology_info& hw)
+{
+  std::vector<int> nodes;
+  for (auto const& space : spaces) {
+    if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
+      auto const it = std::ranges::find_if(
+        hw.gpus, [&](auto const& info) { return static_cast<int>(info.id) == gpu->device_id; });
+      nodes.push_back(it != hw.gpus.end() ? it->numa_node : -1);
+    }
+  }
+  return nodes;
+}
+
+/// The selected GPUs on @p numa_id that the default host capacity counts: at least one, at most
+/// default_host_capacity_gpus_per_node.
+std::size_t counted_gpus_on_node(const std::vector<int>& gpu_numa_nodes, int numa_id)
+{
+  auto const on_node = static_cast<std::size_t>(std::ranges::count(gpu_numa_nodes, numa_id));
+  return std::clamp<std::size_t>(on_node, 1, default_host_capacity_gpus_per_node);
+}
+
+/// The counted GPUs per host space when every host space of @p spaces counts the same number,
+/// else none. With one number for all, the default capacity is a capacity_fraction: the effective
+/// configuration can name it and resolves to the same spaces.
+std::optional<std::size_t> uniform_host_gpu_count(
+  const std::vector<cucascade::memory::memory_space_config>& spaces,
+  const cucascade::memory::system_topology_info& hw)
+{
+  auto const gpu_numa_nodes = selected_gpu_numa_nodes(spaces, hw);
+  std::optional<std::size_t> count;
+  for (auto const& space : spaces) {
+    auto const* host = std::get_if<cucascade::memory::host_memory_space_config>(&space);
+    if (host == nullptr) { continue; }
+    auto const counted = counted_gpus_on_node(gpu_numa_nodes, host->numa_id);
+    if (count && *count != counted) { return std::nullopt; }
+    count = counted;
+  }
+  return count;
+}
+
 struct host_mem_config {
   // fraction of each backing NUMA node's total RAM, or absolute bytes per NUMA node. Unless
   // one of the capacity keys is set, the fraction is per selected GPU on the node (see
@@ -300,43 +343,40 @@ struct host_mem_config {
   }
 
   /// Scale the default capacity of the host spaces the configurator built by the number of
-  /// selected GPUs on each space's NUMA node.
+  /// selected GPUs on each space's NUMA node. For machines whose NUMA nodes carry different
+  /// numbers of selected GPUs; see uniform_host_gpu_count() for the others.
   void apply_default_capacity(std::vector<cucascade::memory::memory_space_config>& spaces,
                               const cucascade::memory::system_topology_info& hw) const
   {
-    std::vector<int> gpu_numa_nodes;
-    for (auto const& space : spaces) {
-      if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
-        auto const it = std::ranges::find_if(
-          hw.gpus, [&](auto const& info) { return static_cast<int>(info.id) == gpu->device_id; });
-        gpu_numa_nodes.push_back(it != hw.gpus.end() ? it->numa_node : -1);
-      }
-    }
+    auto const gpu_numa_nodes = selected_gpu_numa_nodes(spaces, hw);
     for (auto& space : spaces) {
       auto* host = std::get_if<cucascade::memory::host_memory_space_config>(&space);
       if (host == nullptr) { continue; }
-      if (capacity_is_default) {
-        auto const gpus_on_node =
-          static_cast<std::size_t>(std::ranges::count(gpu_numa_nodes, host->numa_id));
-        auto const counted =
-          std::clamp<std::size_t>(gpus_on_node, 1, default_host_capacity_gpus_per_node);
-        if (counted > 1 && host->memory_capacity > 0) {
-          auto const one_gpu = host->memory_capacity;
-          host->memory_capacity =
-            sirius::memory::saturating_mul(one_gpu, static_cast<std::uint64_t>(counted));
-          if (std::holds_alternative<std::uint64_t>(reservation_limit)) {
-            // The byte limit was turned into a fraction of the one-GPU capacity.
-            host->reservation_limit_fraction *=
-              static_cast<double>(one_gpu) / static_cast<double>(host->memory_capacity);
-          }
+      auto const counted = counted_gpus_on_node(gpu_numa_nodes, host->numa_id);
+      if (counted > 1 && host->memory_capacity > 0) {
+        auto const one_gpu = host->memory_capacity;
+        host->memory_capacity =
+          sirius::memory::saturating_mul(one_gpu, static_cast<std::uint64_t>(counted));
+        if (std::holds_alternative<std::uint64_t>(reservation_limit)) {
+          // The byte limit was turned into a fraction of the one-GPU capacity.
+          host->reservation_limit_fraction *=
+            static_cast<double>(one_gpu) / static_cast<double>(host->memory_capacity);
         }
+      }
+    }
+  }
+
+  static void log_default_capacity(
+    const std::vector<cucascade::memory::memory_space_config>& spaces)
+  {
+    for (auto const& space : spaces) {
+      if (auto const* host = std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
         SIRIUS_LOG_INFO(
-          "sirius_config: host memory capacity defaulted to {} bytes on NUMA node {} ({} "
-          "selected GPU(s) on the node, one third of the node per GPU for at most {} GPUs); set "
+          "sirius_config: host memory capacity defaulted to {} bytes on NUMA node {} (one third "
+          "of the node per selected GPU on it, for at most {} GPUs); set "
           "sirius.memory.host.capacity_bytes or capacity_fraction to override",
           host->memory_capacity,
           host->numa_id,
-          gpus_on_node,
           default_host_capacity_gpus_per_node);
       }
     }
@@ -939,6 +979,12 @@ config::user_config effective_user_config(const config::user_config& user,
         std::ranges::adjacent_find(host_pools, std::ranges::not_equal_to{}) == host_pools.end()) {
       derived(out.memory.host.initial_number_pools, host_pools.front());
     }
+    // The default host capacity counts the selected GPUs of each NUMA node.
+    if (auto const gpus =
+          uniform_host_gpu_count(resolved.get_memory_space_configs(), resolved.get_hw_topology())) {
+      derived(out.memory.host.capacity,
+              default_host_capacity_fraction_per_gpu * static_cast<double>(*gpus));
+    }
   }
 
   auto& executor = out.executor;
@@ -1173,7 +1219,18 @@ try {
       }
     }
     settings._memory_space_configs = build_memory_spaces(builder, hw_topology);
-    host_cfg.apply_default_capacity(settings._memory_space_configs, hw_topology);
+    if (host_cfg.capacity_is_default) {
+      auto const gpus = uniform_host_gpu_count(settings._memory_space_configs, hw_topology);
+      if (gpus && *gpus > 1) {
+        auto scaled = builder;
+        scaled.set_usage_limit_ratio_per_numa_region(default_host_capacity_fraction_per_gpu *
+                                                     static_cast<double>(*gpus));
+        settings._memory_space_configs = build_memory_spaces(scaled, hw_topology);
+      } else if (!gpus) {
+        host_cfg.apply_default_capacity(settings._memory_space_configs, hw_topology);
+      }
+      host_mem_config::log_default_capacity(settings._memory_space_configs);
+    }
     for (auto& space : settings._memory_space_configs) {
       auto* host = std::get_if<cucascade::memory::host_memory_space_config>(&space);
       if (!host) { continue; }

@@ -67,11 +67,11 @@ TEST_CASE("absent memory blocks take today's defaults", "[config][config_memory]
   auto const& gpu = root.memory.gpu;
   REQUIRE(gpu.usage_limit.get<double>() == 0.95);
   REQUIRE(gpu.reservation_limit.get<double>() == 1.0);
-  REQUIRE(gpu.downgrade_trigger_fraction.get() == 0.8);
-  REQUIRE(gpu.downgrade_stop_fraction.get() == 0.6);
+  REQUIRE(gpu.downgrade_trigger_fraction.get() == 0.95);
+  REQUIRE(gpu.downgrade_stop_fraction.get() == 0.9);
 
   auto const& host = root.memory.host;
-  REQUIRE(host.capacity.get<double>() == 0.9);
+  REQUIRE(host.capacity.get<double>() == 1.0 / 3.0);  // per selected GPU on the node
   REQUIRE(host.reservation_limit.get<double>() == 1.0);
   REQUIRE(host.downgrade_trigger_fraction.get() == 0.9);
   REQUIRE(host.downgrade_stop_fraction.get() == 0.8);
@@ -143,7 +143,7 @@ TEST_CASE("GPU memory takes bytes or a fraction", "[config][config_memory]")
 
 TEST_CASE("downgrade fractions keep 0 < stop < trigger", "[config][config_memory]")
 {
-  REQUIRE(read_error("sirius:\n  memory:\n    gpu:\n      downgrade_stop_fraction: 0.9\n") ==
+  REQUIRE(read_error("sirius:\n  memory:\n    gpu:\n      downgrade_stop_fraction: 0.95\n") ==
           "'sirius.memory.gpu.downgrade_stop_fraction': must be less than "
           "downgrade_trigger_fraction");
   REQUIRE(read_error("sirius:\n  memory:\n    host:\n      downgrade_stop_fraction: 0\n") ==
@@ -328,13 +328,14 @@ TEST_CASE("fraction boundaries", "[config][config_memory]")
   REQUIRE(read_error("sirius:\n  memory:\n    host:\n      capacity_fraction: 1.5\n") ==
           "'sirius.memory.host.capacity_fraction': value out of range: '1.5' (must be greater than "
           "0.0 and at most 1.0); pinned host memory capacity per NUMA node");
-  REQUIRE(read_error("sirius:\n  memory:\n    gpu:\n      downgrade_trigger_fraction: 0.6\n") ==
+  REQUIRE(read_error("sirius:\n  memory:\n    gpu:\n      downgrade_trigger_fraction: 0.6\n"
+                     "      downgrade_stop_fraction: 0.6\n") ==
           "'sirius.memory.gpu.downgrade_stop_fraction': must be less than "
           "downgrade_trigger_fraction");  // stop == trigger
   // A null member takes its default before the pair rule runs.
   REQUIRE(read("sirius:\n  memory:\n    gpu:\n      downgrade_trigger_fraction: ~\n"
                "      downgrade_stop_fraction: 0.5\n")
-            .memory.gpu.downgrade_trigger_fraction.get() == 0.8);
+            .memory.gpu.downgrade_trigger_fraction.get() == 0.95);
 }
 
 TEST_CASE("topology shapes", "[config][config_memory]")

@@ -15,8 +15,8 @@ struct disk_io_options : block_base<disk_io_options> {
   /// Unset: cuFile reactors where cuCascade was built with cuFile, else cuCascade's choice.
   config_option<disk_io_backend> backend = option<disk_io_backend>("backend")
                                              .describe(
-                                               "I/O stack of the spill files: automatic, "
-                                               "uring or cufile")
+                                               "I/O stack of the spill files; valid values: "
+                                               "automatic, uring, cufile")
                                              .build();
   config_option<bool> direct_io = option<bool>("direct_io")
                                     .fallback(disk_io_config{}.direct_io)

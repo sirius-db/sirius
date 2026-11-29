@@ -741,7 +741,7 @@ TEST_CASE("a configuration built in code obeys every block's rules", "[config][c
   user.max_concurrent_queries.assign(2);  // never read: fallbacks fill in the rest
   REQUIRE(sirius::create_sirius_config(user, this_machine(), no_nic).max_concurrent_queries() == 2);
 
-  user.memory.gpu.downgrade_trigger_fraction.assign(0.5);  // below the default stop of 0.6
+  user.memory.gpu.downgrade_stop_fraction.assign(0.95);  // the default trigger
   REQUIRE_THROWS_WITH(
     sirius::create_sirius_config(user, this_machine(), no_nic),
     "'sirius.memory.gpu.downgrade_stop_fraction': must be less than downgrade_trigger_fraction");
