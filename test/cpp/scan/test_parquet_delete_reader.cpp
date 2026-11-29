@@ -39,8 +39,10 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <numeric>
 #include <set>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -76,10 +78,16 @@ struct delete_fixture {
   }
   void read(parquet_delete_read_options const& options,
             parquet_delete_bind const& bind,
-            std::function<void(duckdb::DataChunk&)> const& consume)
+            parquet_delete_consumer const& consume)
   {
     read_parquet_delete_batches(
       *connection.context, duckdb::OpenFileInfo(path), options, bind, [&] { return consume; });
+  }
+  void read(parquet_delete_read_options const& options,
+            parquet_delete_bind const& bind,
+            std::function<void(duckdb::DataChunk&)> const& consume)
+  {
+    read(options, bind, [&](duckdb::DataChunk& chunk, uint64_t) { consume(chunk); });
   }
 };
 struct worker_rendezvous {
@@ -116,12 +124,14 @@ TEST_CASE("Parquet deletes project reordered columns across row groups", "[parqu
       REQUIRE(columns[0].type == duckdb::LogicalType::BIGINT);
       return std::vector<uint64_t>{1, 0, 2};
     },
-    [&](duckdb::DataChunk& chunk) {
+    [&](duckdb::DataChunk& chunk, uint64_t row_group) {
       ++batches;
       REQUIRE(chunk.ColumnCount() == 3);
       for (duckdb::idx_t i = 0; i < chunk.size(); ++i) {
         REQUIRE(chunk.GetValue(0, i).GetValue<std::string>() == "data.parquet");
         REQUIRE(chunk.GetValue(1, i).GetValue<int64_t>() == int64_t(count));
+        // The fixture writes row groups of 2048 rows.
+        REQUIRE(row_group == count / 2048);
         REQUIRE(chunk.GetValue(2, i).GetValue<int64_t>() == int64_t(count % 3));
         ++count;
       }
@@ -161,19 +171,23 @@ TEST_CASE("Parquet delete workers claim each group once and propagate consumer f
   };
   worker_rendezvous consumers;
   std::vector<int64_t> positions[2];
+  std::atomic<bool> wrong_group{false};
   auto scan = [&] {
     read_parquet_delete_batches(
       *f.connection.context, duckdb::OpenFileInfo(f.path), options, position_projection, [&] {
         auto worker = workers++;
         REQUIRE(worker < 2);
-        return [&, worker](duckdb::DataChunk& chunk) {
+        return [&, worker](duckdb::DataChunk& chunk, uint64_t row_group) {
           if (fail) {
             ++consumed;
             throw std::runtime_error("consumer failed");
           }
           if (positions[worker].empty()) consumers.wait_for_peer();
-          for (duckdb::idx_t i = 0; i < chunk.size(); ++i)
+          for (duckdb::idx_t i = 0; i < chunk.size(); ++i) {
             positions[worker].push_back(chunk.GetValue(0, i).GetValue<int64_t>());
+            // The fixture writes row groups of 2048 rows.
+            if (row_group != uint64_t(positions[worker].back()) / 2048) wrong_group = true;
+          }
         };
       });
   };
@@ -183,6 +197,7 @@ TEST_CASE("Parquet delete workers claim each group once and propagate consumer f
   } else {
     scan();
     REQUIRE(consumers.threads.size() == 2);
+    REQUIRE_FALSE(wrong_group);
     positions[0].insert(positions[0].end(), positions[1].begin(), positions[1].end());
     std::sort(positions[0].begin(), positions[0].end());
     REQUIRE(positions[0].size() == 10000);
@@ -336,20 +351,52 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
   discovery.positional_delete_files.push_back(f.path);
   auto result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
   REQUIRE(result->positional_deletes.size() == 1);
-  auto const& positions = result->positional_deletes.at("data.parquet");
-  REQUIRE(positions.size() == 10000);
-  REQUIRE(positions.front() == 0);
-  REQUIRE(positions.back() == 9999);
+  std::vector<int64_t> ascending(10000);
+  std::iota(ascending.begin(), ascending.end(), 0);
+  REQUIRE(result->positional_deletes.at("data.parquet") == ascending);
+
+  // A file that is not sorted by position, which the Iceberg rule forbids, is still applied in
+  // order.
+  auto escaped = duckdb::StringUtil::Replace(f.path, "'", "''");
+  std::filesystem::remove(f.path);
+  REQUIRE_FALSE(f.connection
+                  .Query("COPY (SELECT 'data.parquet' AS file_path, (9999 - i)::BIGINT AS pos FROM "
+                         "range(10000) t(i)) TO '" +
+                         escaped + "' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)")
+                  ->HasError());
+  result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
+  REQUIRE(result->positional_deletes.at("data.parquet") == ascending);
 
   for (auto expression : {"NULL::BIGINT", "'bad'::VARCHAR"}) {
     std::filesystem::remove(f.path);
-    auto escaped = duckdb::StringUtil::Replace(f.path, "'", "''");
     auto written =
       f.connection.Query("COPY (SELECT 'data.parquet' AS file_path, " + std::string(expression) +
                          " AS pos) TO '" + escaped + "' (FORMAT PARQUET)");
     REQUIRE_FALSE(written->HasError());
     REQUIRE_THROWS(load_delete_payload(*f.connection.context, "test-table", io, discovery));
   }
+}
+
+TEST_CASE("Iceberg position deletes keep the file's order and sort only unordered positions",
+          "[parquet_delete_reader][iceberg]")
+{
+  // Row groups in the order two workers could hand them over; group 2 spans two data files.
+  std::vector<position_delete_run> runs;
+  runs.push_back({3, "b.parquet", {40, 41}});
+  runs.push_back({0, "a.parquet", {0, 1}});
+  runs.push_back({2, "a.parquet", {6}});
+  runs.push_back({2, "b.parquet", {7, 9}});
+  runs.push_back({1, "a.parquet", {2, 5}});
+  std::unordered_map<std::string, std::vector<int64_t>> positions{{"a.parquet", {-3}}};
+  append_position_delete_runs(std::move(runs), positions);
+  REQUIRE(positions.at("a.parquet") == std::vector<int64_t>{-3, 0, 1, 2, 5, 6});
+  REQUIRE(positions.at("b.parquet") == std::vector<int64_t>{7, 9, 40, 41});
+  REQUIRE_FALSE(sort_delete_positions_if_unordered(positions.at("a.parquet")));
+
+  // Repeated and negative legacy positions are kept.
+  std::vector<int64_t> unordered{5, -1, 5, 2};
+  REQUIRE(sort_delete_positions_if_unordered(unordered));
+  REQUIRE(unordered == std::vector<int64_t>{-1, 2, 5, 5});
 }
 
 // A remote-shaped filesystem with per-open version tags and conditional reads.

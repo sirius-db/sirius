@@ -168,6 +168,8 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
         if (io.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT)
           throw IOException("Parquet delete I/O did not complete");
       }
+      // One scan state decodes one row group; read its index before the scan advances.
+      auto const row_group = state->scan_state.group_index;
       while (true) {
         if (failure.failed.load(std::memory_order_relaxed)) return;
         verify(*state->scan_state.file_handle);
@@ -190,7 +192,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
           } while (!admitted.compare_exchange_weak(
             count, count + chunk.size(), std::memory_order_relaxed));
           if (failure.failed.load(std::memory_order_acquire)) return;
-          consume(chunk);
+          consume(chunk, row_group);
         }
         if (status == AsyncResultType::FINISHED) break;
       }
