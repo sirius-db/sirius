@@ -212,6 +212,7 @@ enum class verdict_reason : uint16_t {
   iceberg_equality_budget,           // delete set above the plan-time budget
   iceberg_equality_remote,           // a remote delete file has no backend that reads it
   iceberg_equality_file_format,      // a delete file is not Parquet
+  iceberg_row_lineage,               // a consumer reads `_row_id`, which the GPU scan lacks
   provider_admission_refused
 };
 

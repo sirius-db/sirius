@@ -87,8 +87,20 @@ struct IcebergDeleteFileEntry {
   [[nodiscard]] bool has_decodable_record_count() const;
 };
 
+/// Data sequence numbers that order Parquet position-delete files against data files: a delete
+/// applies to the data files it names whose number is not greater than its own.
+struct position_delete_sequences {
+  /// One per entry of iceberg_delete_discovery::positional_delete_files, in that order.
+  std::vector<int64_t> delete_files;
+  /// Every live data file, by its manifest path without a `file://` scheme.
+  std::unordered_map<std::string, int64_t> data_files;
+};
+
 struct iceberg_delete_discovery {
   std::vector<std::string> positional_delete_files;
+  /// Set by discover_from_manifests() for a table with @ref positional_delete_files. Without
+  /// it, as in a discovery a test assembles, those files apply by path alone.
+  std::optional<position_delete_sequences> position_sequences;
   /// Live equality-delete entries of the snapshot. Non-empty selects eager loading.
   std::vector<IcebergDeleteFileEntry> equality_delete_entries;
   std::vector<IcebergDeleteFileEntry> deletion_vector_entries;

@@ -274,6 +274,17 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
   std::optional<op::scan::iceberg_delete_inventory>& inventory,
   std::string_view injection)
 {
+  // The Iceberg extension scans its empty column when a query needs none, so the row-id column
+  // in a scan is `_row_id` of a V3 table. The GPU scan produces no row lineage and would hand
+  // out another column's values.
+  auto const& column_ids = op.GetColumnIds();
+  if (std::any_of(
+        column_ids.begin(), column_ids.end(), [](auto const& id) { return id.IsRowIdColumn(); })) {
+    return iceberg_decline(scan_reason::iceberg_row_lineage,
+                           "the query reads the row-lineage column '_row_id', which the GPU scan "
+                           "path does not produce");
+  }
+
   std::string table_path;
   std::optional<duckdb::QualifiedName> catalog_name;
   bool const catalog_table = op.parameters.empty() || op.parameters.front().IsNull();

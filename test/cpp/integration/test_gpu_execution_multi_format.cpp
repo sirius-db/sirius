@@ -3097,6 +3097,104 @@ TEST_CASE_METHOD(GPUExecutionIcebergRetiredFixture,
 }
 
 //===----------------------------------------------------------------------===//
+// A position delete and the data sequence numbers of the data files it names.
+// See data/generate_position_delete_sequence_fixture.py.
+//===----------------------------------------------------------------------===//
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "gpu_execution iceberg - a position delete skips a data file added after it",
+                 "[integration][gpu_execution][iceberg]")
+{
+  auto const table =
+    (get_project_root() / "test/cpp/integration/data/iceberg_v2_pos_delete_sequence").string();
+  require_delete_files(table, 1);
+  // One delete file at sequence 2 names rows of three data files. a.parquet, at sequence 3,
+  // keeps its rows: matching by path alone returns 11 rows. c.parquet, at sequence 2, loses its
+  // row: asking for an older data file returns 14.
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  expect_iceberg_rows("SELECT fruit, count FROM " + pinned_scan(table) + " ORDER BY count;",
+                      gpu_route::gpu,
+                      {{"apple", "1"},
+                       {"banana", "2"},
+                       {"cherry", "3"},
+                       {"date", "4"},
+                       {"elderberry", "5"},
+                       {"grape", "7"},
+                       {"honeydew", "8"},
+                       {"kiwi", "9"},
+                       {"lemon", "10"},
+                       {"mango", "11"},
+                       {"nectarine", "12"},
+                       {"orange", "13"},
+                       {"papaya", "14"}});
+  auto const after = sirius::test::get_transparent_execution_stats(*con);
+  CHECK(after.iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 1);
+
+  // A file without a data sequence number cannot be ordered, nor can a path listed at two.
+  using entries       = std::vector<sirius::op::scan::iceberg_delete_inventory::entry>;
+  auto const discover = [&](std::function<void(entries&)> const& change) {
+    auto inventory =
+      sirius::op::scan::read_delete_inventory(*con->context, table, current_snapshot_id(table));
+    REQUIRE(inventory.inventory);
+    change(inventory.inventory->entries);
+    return sirius::op::scan::discover_from_manifests(
+      *con->context, table, std::move(*inventory.inventory));
+  };
+  auto const first = [](entries& all, std::string_view content) -> auto& {
+    return *std::find_if(
+      all.begin(), all.end(), [&](auto const& entry) { return entry.content == content; });
+  };
+  for (auto const* content : {"POSITION_DELETES", "DATA"}) {
+    CAPTURE(content);
+    REQUIRE_THROWS_WITH(
+      discover([&](entries& all) { first(all, content).data_sequence_number = -1; }),
+      Catch::Matchers::ContainsSubstring("has no data sequence number"));
+  }
+  REQUIRE_THROWS_WITH(discover([&](entries& all) {
+                        auto twin = first(all, "DATA");
+                        ++twin.data_sequence_number;
+                        all.push_back(std::move(twin));
+                      }),
+                      Catch::Matchers::ContainsSubstring("at two data sequence numbers"));
+}
+
+//===----------------------------------------------------------------------===//
+// Row lineage of a V3 table. See data/generate_row_lineage_fixture.py.
+//===----------------------------------------------------------------------===//
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "gpu_execution iceberg - a query that reads _row_id leaves the GPU",
+                 "[integration][gpu_execution][iceberg][virtual_columns]")
+{
+  auto const table =
+    (get_project_root() / "test/cpp/integration/data/iceberg_v3_row_lineage").string();
+  auto const scan = pinned_scan(table);
+  auto const reason =
+    static_cast<std::size_t>(sirius::op::scan::verdict_reason::iceberg_row_lineage);
+  auto const declines = [&] {
+    return sirius::test::get_transparent_execution_stats(*con).semantic_declines[reason];
+  };
+  // `_row_id` reads 100..104. The GPU scan produces no row lineage and returned `count`, 1..5,
+  // in its place. The column is the scan's only one, follows a column the scan reads for a
+  // pushed filter, and is read by a pushed filter only.
+  std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> const reads{
+    {"SELECT _row_id FROM " + scan + " ORDER BY 1;", {{"100"}, {"101"}, {"102"}, {"103"}, {"104"}}},
+    {"SELECT _row_id FROM " + scan + " WHERE count > 3 ORDER BY 1;", {{"103"}, {"104"}}},
+    {"SELECT count(*) FROM " + scan + " WHERE _row_id > 101;", {{"3"}}}};
+  for (auto const& [query, expected] : reads) {
+    auto const before = declines();
+    expect_iceberg_rows(query, gpu_route::plan_fallback, expected);
+    CHECK(declines() == before + 1);
+  }
+  // A query that needs no column scans the extension's empty column and stays on the GPU. If
+  // the extension scanned the row-id column instead, the gate would have to tell the two apart.
+  auto const before = declines();
+  expect_iceberg_rows(
+    "SELECT 1 FROM " + scan + ";", gpu_route::gpu, {{"1"}, {"1"}, {"1"}, {"1"}, {"1"}});
+  CHECK(declines() == before);
+}
+
+//===----------------------------------------------------------------------===//
 // Schema evolution, snapshot selection, and sequence numbers.
 //===----------------------------------------------------------------------===//
 
