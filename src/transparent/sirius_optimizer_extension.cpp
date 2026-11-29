@@ -27,6 +27,7 @@
 #include "transparent/connection_provenance.hpp"
 #include "transparent/join_dimension_after_aggregate.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
+#include "transparent/push_narrowing_expressions.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
 #include <duckdb/common/types/value.hpp>
@@ -503,6 +504,10 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
       if (auto const budget = gpu_memory_budget(context); budget > 0) {
         join_dimensions_after_aggregate(context, copy, input.optimizer.binder, budget);
       }
+    }
+    if (plan_optimization_enabled(context,
+                                  &sirius::operator_params::enable_narrowing_expression_pushdown)) {
+      push_narrowing_expressions(*copy, input.optimizer.binder);
     }
     // Recorded once the plan is final, so the counts describe the plan that is captured.
     ctx->record_exists_minmax_rewrites(exists_rewrites);
