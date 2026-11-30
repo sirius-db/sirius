@@ -21,6 +21,7 @@
 #include "compression/spill_compression.hpp"
 #include "data/convertible_data.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "data/spill_provenance.hpp"
 #include "log/logging.hpp"
 
 #include <cuda/stream>
@@ -162,6 +163,10 @@ class convertible_data_batch : public convertible_data {
       }
 
       auto& converter_registry = sirius::converter_registry::get();
+      auto const convert_start = std::chrono::steady_clock::now();
+      bool const from_gpu =
+        cur_space != nullptr && cur_space->get_tier() == cucascade::memory::Tier::GPU;
+      bool const to_gpu = space->get_tier() == cucascade::memory::Tier::GPU;
 
       switch (space->get_tier()) {
         case cucascade::memory::Tier::GPU:
@@ -196,6 +201,27 @@ class convertible_data_batch : public convertible_data {
 
       // RAII: mutable_data_batch destructor releases the mutable lock and transitions back to idle
       // automatically.
+      if (spill_provenance::enabled()) {
+        auto const ns = spill_provenance::elapsed_ns(convert_start);
+        if (from_gpu && !to_gpu) {
+          spill_provenance::registry::get().record_spilled(_batch->get_batch_id(), data_size, ns);
+        } else if (!from_gpu && to_gpu) {
+          spill_provenance::registry::get().record_restored(_batch->get_batch_id(), data_size, ns);
+        }
+        auto tier_char = [](cucascade::memory::Tier t) {
+          return t == cucascade::memory::Tier::GPU    ? 'G'
+                 : t == cucascade::memory::Tier::HOST ? 'H'
+                                                      : 'D';
+        };
+        spill_provenance::trace_event(!to_gpu ? "S" : "R",
+                                      _batch->get_batch_id(),
+                                      data_size,
+                                      ns,
+                                      cur_space != nullptr ? tier_char(cur_space->get_tier()) : '?',
+                                      tier_char(space->get_tier()),
+                                      spill_provenance::tl_spill_context.kind,
+                                      spill_provenance::tl_spill_context.source);
+      }
       std::vector<std::size_t> bytes_per_target(target_spaces.size(), 0);
       bytes_per_target[idx] = data_size;
       return bytes_per_target;

@@ -186,6 +186,17 @@ Candidates are fetched lazily via `convertible_data_provider` implementations:
 
 Candidates are converted individually via `convertible_data::convert()`, which handles state locking, memory reservation, tier conversion, and failure rollback atomically per batch. A task is not a unit of rollback: its batches convert one at a time, and if a later batch throws, the ones already moved stay at the target but the request is credited nothing for the task, since the exception discards the running totals. Credited bytes are the batches' sizes in the source space, not what they occupy at the target (a batch spilled compressed is credited at its uncompressed GPU size).
 
+### Spill Tracing
+
+**File:** `src/data/spill_provenance.hpp`
+
+Two environment variables, read once per process, record what the downgrade executor moves and whether it was needed:
+
+- `SIRIUS_SPILL_PROVENANCE=1` prints one `[spill_provenance]` line per producer to stderr when a query finishes: batches and bytes produced, spilled and restored, and time spent spilling and restoring. A producer is labelled by its pipeline's operator chain (`pipeline_label` in `src/pipeline/spill_provenance_label.hpp`).
+- `SIRIUS_SPILL_TRACE_DIR=<dir>` also writes `<dir>/q<query_id>_<pid>.tsv` per query, with one tab-separated event per line: a batch pushed into a repository, a task locking its inputs, a spill, a restore, a demand downgrade, a task ending, and, every monitor period, the task queue's length and the GPU bytes its tasks hold. The field order of each event kind is documented at `trace_event`. Events are buffered in memory and written when the query finishes.
+
+With neither variable set, the hooks cost a cached check, a few clock reads and a thread-local write per task. When set, restores and producer tasks synchronize their stream to time and size their output, so timings shift slightly. The trace tells which spilled batches were never used again, which came back within milliseconds, and which stayed on the GPU while a batch needed sooner was evicted.
+
 ## Memory Consumption History
 
 **File:** `src/pipeline/pipeline_memory_history.hpp`
@@ -279,3 +290,4 @@ SF1-sized pressure config.
 | `src/memory/defragmenter_oom_policy.hpp` | Pool defragmentation policy |
 | `src/memory/defragmenter_oom_policy.cpp` | Fragmentation detection and trimming |
 | `src/pipeline/pipeline_memory_history.hpp` | Per-pipeline memory consumption history |
+| `src/data/spill_provenance.hpp` | Opt-in spill accounting and event trace |

@@ -17,10 +17,12 @@
 #include "op/sirius_physical_operator.hpp"
 
 #include "cucascade/utils/overloaded.hpp"
+#include "data/spill_provenance.hpp"
 #include "log/logging.hpp"
 #include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
+#include "pipeline/spill_provenance_label.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
@@ -393,12 +395,46 @@ void sirius_physical_operator::on_input_batch_pushed(std::string_view /*port_id*
 {
 }
 
+namespace {
+
+void record_pushed_batch(sirius_physical_operator const& dest,
+                         std::string_view port_id,
+                         sirius_physical_operator::port const& p,
+                         cucascade::data_batch& batch,
+                         std::int64_t partition_idx)
+{
+  if (!spill_provenance::enabled()) { return; }
+  std::string label =
+    p.src_pipeline ? spill_provenance::pipeline_label(*p.src_pipeline) : std::string("no_source");
+  std::uint64_t bytes = 0;
+  if (auto ro = batch.try_to_read_only()) {
+    if (auto const* data = ro->get_data()) { bytes = data->get_size_in_bytes(); }
+  }
+  spill_provenance::registry::get().record_produced(batch.get_batch_id(), label, bytes);
+  spill_provenance::trace_event(
+    "P",
+    batch.get_batch_id(),
+    bytes,
+    p.src_pipeline ? static_cast<std::int64_t>(p.src_pipeline->get_pipeline_id()) : -1,
+    static_cast<std::int64_t>(dest.get_operator_id()),
+    dest.get_name(),
+    std::string(port_id),
+    static_cast<int>(p.type),
+    partition_idx,
+    label);
+}
+
+}  // namespace
+
 void sirius_physical_operator::push_data_batch_partitioned(
   std::string_view port_id, std::shared_ptr<cucascade::data_batch> batch, std::size_t partition_idx)
 {
   auto* p = get_port(port_id);
   if (p && p->repo) {
-    if (batch) { on_input_batch_pushed(port_id, *batch); }
+    if (batch) {
+      record_pushed_batch(*this, port_id, *p, *batch, static_cast<std::int64_t>(partition_idx));
+      on_input_batch_pushed(port_id, *batch);
+    }
     p->repo->add_data_batch(std::move(batch), partition_idx);
   }
 }
@@ -408,7 +444,10 @@ void sirius_physical_operator::push_data_batch(std::string_view port_id,
 {
   auto* p = get_port(port_id);
   if (p && p->repo) {
-    if (batch) { on_input_batch_pushed(port_id, *batch); }
+    if (batch) {
+      record_pushed_batch(*this, port_id, *p, *batch, -1);
+      on_input_batch_pushed(port_id, *batch);
+    }
     p->repo->add_data_batch(std::move(batch));
   }
 }
@@ -418,7 +457,10 @@ void sirius_physical_operator::push_data_batch_at_position(
 {
   auto* p = get_port(port_id);
   if (p && p->repo) {
-    if (batch) { on_input_batch_pushed(port_id, *batch); }
+    if (batch) {
+      record_pushed_batch(*this, port_id, *p, *batch, -1);
+      on_input_batch_pushed(port_id, *batch);
+    }
     p->repo->add_data_batch_at_position(std::move(batch), position);
   }
 }

@@ -27,6 +27,7 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
+#include "pipeline/spill_provenance_label.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry/nvtx.hpp"
 #include "telemetry/telemetry_context.hpp"
@@ -731,8 +732,21 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     std::format("Pipeline {} Task {} [{}]", pipeline->get_pipeline_id(), get_task_id(), op_chain);
   nvtx_scoped_range nvtx_range{nvtx_label.c_str()};
 
-  auto const prepare_start = std::chrono::high_resolution_clock::now();
-  auto reservation         = local_state.release_reservation();
+  spill_provenance::tl_task_context = {
+    static_cast<std::int64_t>(pipeline->get_pipeline_id()),
+    static_cast<std::int64_t>(get_task_id()),
+    static_cast<std::int64_t>(first_op != nullptr ? first_op->get_operator_id() : -1)};
+  absl::Cleanup task_trace = [&] {
+    spill_provenance::trace_event("E",
+                                  spill_provenance::tl_task_context.pipeline_id,
+                                  spill_provenance::tl_task_context.task_id,
+                                  static_cast<int>(std::uncaught_exceptions() > 0));
+    spill_provenance::tl_task_context = {};
+  };
+
+  auto const provenance_start = std::chrono::steady_clock::now();
+  auto const prepare_start    = std::chrono::high_resolution_clock::now();
+  auto reservation            = local_state.release_reservation();
   if (!reservation) { throw std::runtime_error("GPU pipeline task requires a memory reservation"); }
   auto reservation_bytes = reservation->size();
   const auto* requested_memory_space =
@@ -928,6 +942,13 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
         reservation_bytes,
         peak_bytes,
         local_state.get_reservation_size_info()->bytes_to_materialize_input);
+      if (spill_provenance::enabled() && ratio_eligible) {
+        stream.sync();
+        spill_provenance::registry::get().record_producer_task(
+          spill_provenance::pipeline_label(*pipeline),
+          spill_provenance::elapsed_ns(provenance_start),
+          output_bytes);
+      }
     }
 
     stream.sync();

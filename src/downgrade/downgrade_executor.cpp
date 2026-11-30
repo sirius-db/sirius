@@ -471,6 +471,8 @@ void downgrade_executor::processing_loop()
                 };
                 try {
                   nvtx3::scoped_range nvtx_range{"sirius::downgrade::convert_batch"};
+                  spill_provenance::tl_spill_context = {req_ptr->is_monitor_request ? 'M' : 'X',
+                                                        'R'};
                   auto result =
                     cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
                   if (result) {
@@ -553,6 +555,7 @@ void downgrade_executor::processing_loop()
               };
               try {
                 nvtx3::scoped_range nvtx_range{"sirius::downgrade::convert_task_batches"};
+                spill_provenance::tl_spill_context = {req_ptr->is_monitor_request ? 'M' : 'X', 'T'};
                 auto result =
                   cand->convert(targets, ::cuda::stream_ref{exc_stream.get()}, res_mgr, false);
                 if (result) {
@@ -893,6 +896,38 @@ void downgrade_executor::monitor_loop()
       stalled      = false;
       backoff      = std::chrono::milliseconds::zero();
       next_request = {};
+    }
+    if (spill_provenance::trace::on() && _pipeline_task_queue && _memory_space &&
+        _space_id.tier == cucascade::memory::Tier::GPU) {
+      std::size_t tasks = 0, gpu_tasks = 0, gpu_bytes = 0;
+      (void)_pipeline_task_queue->mutable_pop_if(
+        [&](sirius::parallel::itask& t) {
+          ++tasks;
+          auto* data = convertible_gpu_pipeline_task::get_pipelineable_data(t);
+          if (!data) { return false; }
+          std::size_t bytes = 0;
+          for (auto const& b : data->get_data_batches()) {
+            if (!b) { continue; }
+            auto ro = b->try_to_read_only();
+            if (ro && ro->get_memory_space() == _memory_space) {
+              bytes += ro->get_data()->get_size_in_bytes();
+            }
+          }
+          gpu_tasks += bytes > 0;
+          gpu_bytes += bytes;
+          return false;
+        },
+        true);
+      spill_provenance::trace_event(
+        "Q",
+        0,
+        tasks,
+        gpu_tasks,
+        gpu_bytes,
+        _memory_space->get_max_memory() -
+          std::min(_memory_space->get_available_memory(), _memory_space->get_max_memory()),
+        _memory_space->get_max_memory(),
+        _memory_space->should_downgrade_memory() ? 1 : 0);
     }
     // Wait for the monitor period, but wake immediately on shutdown.
     std::unique_lock<std::mutex> lock(_monitor_cv_mutex);
