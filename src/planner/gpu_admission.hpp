@@ -182,11 +182,11 @@ inline std::optional<uint64_t> blended_string_width(uint64_t known_bytes,
  * @brief blended_string_width for a column the scan reads as @p type, from the decoded
  * byte-array size its Parquet footers state; nullopt unless the type is a scalar VARCHAR.
  *
- * The footers cannot tell a string column from a top-level `repeated binary` field (the one-level
- * list encoding): both are a byte-array leaf with a one-component path, and with one element per
- * row the leaf has one value per row too. That field is read as `LIST<VARCHAR>`, which needs list
- * offsets as well as string offsets, so the scan's type decides and the list keeps
- * @p avg_var_bytes.
+ * The sizes are those of the files that hold the column as a `VARCHAR`
+ * (`transparent::detail::parquet_string_sizes`), but the scan reads every file as the type it
+ * bound, which can come from another file: a `LIST<VARCHAR>` needs list offsets as well as string
+ * offsets, and a fixed-width type has its own width. So the scan's type decides too, and any
+ * other type keeps what it had.
  */
 inline std::optional<uint64_t> footer_string_width(const sirius::logical_type& type,
                                                    uint64_t known_bytes,
@@ -317,11 +317,19 @@ namespace detail {
 // Metadata-only helpers shared with admission regression tests.
 std::optional<uint64_t> reported_row_count(const duckdb::NodeStatistics& stats);
 
+/// The row count the `cardinality` callback of @p function reports, before filters; nullopt when
+/// the function has no such callback or no bind data, the callback reports nothing or zero rows,
+/// or it fails with an ordinary error. A cancelled query, a failed allocation and DuckDB's
+/// internal and fatal errors propagate.
+std::optional<uint64_t> table_function_row_count(duckdb::ClientContext& context,
+                                                 const duckdb::BoundTableFunction& function,
+                                                 const duckdb::FunctionData* bind_data);
+
 /// The longest string, in bytes, that the statistics of @p function report for table column
 /// @p column; nullopt when the function has no statistics callback, the column's statistics are
 /// not string statistics or state no maximum length, or the callback fails with an ordinary
-/// error. A cancelled query and DuckDB's internal and fatal errors propagate. Asks
-/// `statistics_extended` first: DuckDB tables (`seq_scan`) register only that one.
+/// error. A cancelled query, a failed allocation and DuckDB's internal and fatal errors
+/// propagate. Asks `statistics_extended` first: DuckDB tables (`seq_scan`) register only that one.
 std::optional<uint64_t> table_function_max_string_bytes(duckdb::ClientContext& context,
                                                         const duckdb::BoundTableFunction& function,
                                                         const duckdb::FunctionData* bind_data,
@@ -347,8 +355,8 @@ std::optional<uint64_t> table_function_max_string_bytes(duckdb::ClientContext& c
  * Unknown widths, and nested columns, retain the configured average. The columns the scan reads
  * only for pushed-down filters are listed with their widths.
  *
- * A callback that fails with an ordinary error leaves its fact unknown. A cancelled query and
- * DuckDB's internal and fatal errors propagate.
+ * A callback that fails with an ordinary error leaves its fact unknown. A cancelled query, a
+ * failed allocation and DuckDB's internal and fatal errors propagate.
  */
 op::scan::scan_admission_hint derive_scan_admission_hint(duckdb::ClientContext& context,
                                                          const op::sirius_physical_table_scan& scan,

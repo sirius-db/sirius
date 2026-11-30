@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -67,46 +68,17 @@ void collect_gpu_scans(const op::sirius_physical_operator& node,
 namespace {
 
 /// Whether admission can plan around the failure of a statistics callback, sizing the scan
-/// without what the callback would have said. Not a cancelled query, and not DuckDB's internal and
-/// fatal errors: those are not statements about the statistics, and the caller rethrows them.
+/// without what the callback would have said. Not a cancelled query, not a failed allocation, and
+/// not DuckDB's internal and fatal errors: those are not statements about the statistics, and the
+/// caller rethrows them.
 bool can_plan_without(std::exception const& error)
 {
+  // By type first: DuckDB recognizes std::bad_alloc by its message alone, which a derived
+  // allocation failure (RMM's, for one) does not share.
+  if (dynamic_cast<std::bad_alloc const*>(&error) != nullptr) { return false; }
   auto const type = duckdb::ErrorData(error).Type();
-  return type != duckdb::ExceptionType::INTERRUPT && type != duckdb::ExceptionType::INTERNAL &&
-         type != duckdb::ExceptionType::FATAL;
-}
-
-/// The table function's own row count, before filters; nullopt when it has no cardinality
-/// callback, the callback reports nothing or zero rows, or it fails in a way admission can plan
-/// around (can_plan_without).
-///
-/// A Parquet scan answers here too, although the plan Sirius converts is a copy whose bind data
-/// has no open file (`copy_logical_plan`): the bind data keeps the row count of the file DuckDB
-/// opened at bind, and DuckDB estimates the scan from it
-/// (`TableFunctionMultiFileWrapper::GetCardinality`: that count times the number of files left).
-/// It is an estimate of the unfiltered rows, not a count, even for one file, and it is the
-/// fallback for a Parquet scan the footer pass did not cover.
-///
-/// Zero is not a count to size from: it is what a callback returns for a provably empty scan and
-/// what it can return when it has nothing to count, and admission treats a scan of zero rows as
-/// unsized either way (total_scan_bytes).
-std::optional<uint64_t> table_function_row_count(duckdb::ClientContext& context,
-                                                 const op::sirius_physical_table_scan& scan)
-{
-  if (scan.function.cardinality == nullptr || scan.bind_data == nullptr) { return std::nullopt; }
-  try {
-    auto stats = scan.function.cardinality(context, scan.bind_data.get());
-    if (!stats) { return std::nullopt; }
-    auto const rows = detail::reported_row_count(*stats);
-    if (rows.value_or(0) == 0) { return std::nullopt; }
-    return rows;
-  } catch (std::exception const& e) {
-    if (!can_plan_without(e)) { throw; }
-    SIRIUS_LOG_DEBUG("gpu_admission: cardinality callback of {} threw: {}",
-                     scan.function.GetName().GetIdentifierName(),
-                     e.what());
-  }
-  return std::nullopt;
+  return type != duckdb::ExceptionType::INTERRUPT && type != duckdb::ExceptionType::OUT_OF_MEMORY &&
+         type != duckdb::ExceptionType::INTERNAL && type != duckdb::ExceptionType::FATAL;
 }
 
 /// The table column behind output column @p output_idx of @p scan, or nullopt for virtual
@@ -155,6 +127,36 @@ std::optional<uint64_t> reported_row_count(const duckdb::NodeStatistics& stats)
   return rows;
 }
 
+// A Parquet scan answers here too, although the plan Sirius converts is a copy whose bind data
+// has no open file (`copy_logical_plan`): the bind data keeps the row count of the file DuckDB
+// opened at bind, and DuckDB estimates the scan from it
+// (`TableFunctionMultiFileWrapper::GetCardinality`: that count times the number of files left).
+// It is an estimate of the unfiltered rows, not a count, even for one file, and it is the
+// fallback for a Parquet scan the footer pass did not cover.
+//
+// Zero is not a count to size from: it is what a callback returns for a provably empty scan and
+// what it can return when it has nothing to count, and admission treats a scan of zero rows as
+// unsized either way (total_scan_bytes).
+std::optional<uint64_t> table_function_row_count(duckdb::ClientContext& context,
+                                                 const duckdb::BoundTableFunction& function,
+                                                 const duckdb::FunctionData* bind_data)
+{
+  if (function.cardinality == nullptr || bind_data == nullptr) { return std::nullopt; }
+  try {
+    auto stats = function.cardinality(context, bind_data);
+    if (!stats) { return std::nullopt; }
+    auto const rows = reported_row_count(*stats);
+    if (rows.value_or(0) == 0) { return std::nullopt; }
+    return rows;
+  } catch (std::exception const& e) {
+    if (!can_plan_without(e)) { throw; }
+    SIRIUS_LOG_DEBUG("gpu_admission: cardinality callback of {} threw: {}",
+                     function.GetName().GetIdentifierName(),
+                     e.what());
+  }
+  return std::nullopt;
+}
+
 std::optional<uint64_t> table_function_max_string_bytes(duckdb::ClientContext& context,
                                                         const duckdb::BoundTableFunction& function,
                                                         const duckdb::FunctionData* bind_data,
@@ -198,11 +200,12 @@ op::scan::scan_admission_hint derive_scan_admission_hint(duckdb::ClientContext& 
   // A Parquet scan's files were counted from their footers before DuckDB optimized the plan,
   // where the footer statistics pass covered the scan: `parquet_footer_statistics` on and no more
   // uncached footers than its read limits allow. That count is exact. Any other Parquet scan has
-  // the callback's estimate (see table_function_row_count).
+  // the callback's estimate (see detail::table_function_row_count).
   auto const function_name = scan.function.GetName().GetIdentifierName();
   auto const footer_rows = transparent::parquet_scan_row_count(function_name, scan.bind_data.get());
   hint.unfiltered_rows   = footer_rows.has_value() ? std::optional<uint64_t>{*footer_rows}
-                                                   : table_function_row_count(context, scan);
+                                                   : detail::table_function_row_count(
+                                                     context, scan.function, scan.bind_data.get());
   hint.column_widths.assign(scan.types.size(), std::nullopt);
 
   // String sizes come from the same footer pass, summed over every file of the scan; they exist

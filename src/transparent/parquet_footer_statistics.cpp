@@ -304,7 +304,13 @@ std::shared_ptr<file_statistics const> statistics_of(
   }
   if (auto const* metadata = reader.GetFileMetadata()) {
     // Kept with the footer whatever GPU admission is set to now: the cache outlives the setting.
-    auto const sizes = detail::parquet_string_sizes(*metadata, reader.columns.size());
+    // The types are this file's own, which can differ from the scan's (bound from another file).
+    std::vector<duckdb::LogicalType> column_types;
+    column_types.reserve(reader.columns.size());
+    for (auto const& column : reader.columns) {
+      column_types.push_back(column.type);
+    }
+    auto const sizes = detail::parquet_string_sizes(*metadata, column_types);
     for (std::size_t i = 0; i < sizes.size(); ++i) {
       if (sizes[i].rows != 0) {
         result->string_sizes.emplace_back(reader.columns[i].name, sizes[i]);
@@ -905,16 +911,23 @@ std::size_t parquet_files_row_count(duckdb::ClientContext& context,
   return rows;
 }
 
-std::vector<string_size> detail::parquet_string_sizes(duckdb_parquet::FileMetaData const& metadata,
-                                                      std::size_t bound_columns)
+std::vector<string_size> detail::parquet_string_sizes(
+  duckdb_parquet::FileMetaData const& metadata,
+  std::vector<duckdb::LogicalType> const& column_types)
 {
   if (metadata.row_groups.empty()) { return {}; }
   auto const num_leaves = metadata.row_groups.front().columns.size();
-  // The leaves are matched to the bound columns by position, which takes one leaf per column.
-  if (num_leaves == 0 || num_leaves != bound_columns) { return {}; }
+  // The leaves are matched to the file's columns by position, which takes one leaf per column.
+  if (num_leaves == 0 || num_leaves != column_types.size()) { return {}; }
   constexpr auto k_max = std::numeric_limits<std::uint64_t>::max();
   std::vector<string_size> sizes(num_leaves);
-  std::vector<bool> usable(num_leaves, true);
+  // A byte array is the size of a string column only where the reader reads it as one. A DECIMAL
+  // stored as a byte array decodes to a fixed width, a BLOB changes size when the scan casts it to
+  // VARCHAR, and a top-level `repeated binary` field is a LIST<VARCHAR>.
+  std::vector<bool> usable(num_leaves);
+  for (std::size_t c = 0; c < num_leaves; ++c) {
+    usable[c] = column_types[c].id() == duckdb::LogicalTypeId::VARCHAR;
+  }
   for (auto const& row_group : metadata.row_groups) {
     if (row_group.columns.size() != num_leaves) { return {}; }
     if (row_group.num_rows <= 0) { continue; }
@@ -924,8 +937,7 @@ std::vector<string_size> detail::parquet_string_sizes(duckdb_parquet::FileMetaDa
       auto const& meta  = chunk.meta_data;
       // A top-level byte array only. A nested column can have one leaf too, and that leaf one
       // value per row (LIST<VARCHAR>, STRUCT<x VARCHAR>), but its bytes are not the bytes of a
-      // string column. A top-level `repeated binary` field passes this check; admission tells it
-      // apart by the scan's type (planner::footer_string_width).
+      // string column.
       if (!chunk.__isset.meta_data || meta.type != duckdb_parquet::Type::BYTE_ARRAY ||
           meta.path_in_schema.size() != 1) {
         usable[c] = false;

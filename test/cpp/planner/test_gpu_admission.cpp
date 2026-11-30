@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <string>
 #include <vector>
@@ -534,6 +535,92 @@ TEST_CASE("admission reads a DuckDB table's longest string from its statistics",
   };
   CHECK_THROWS_AS(table_function_max_string_bytes(context, broken, bind_data, 1),
                   duckdb::Exception);
+  // Nor is a failed allocation, under either of its names.
+  auto exhausted = get->function;
+  exhausted.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw std::bad_alloc();
+  };
+  CHECK_THROWS_AS(table_function_max_string_bytes(context, exhausted, bind_data, 1),
+                  std::bad_alloc);
+  exhausted.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw duckdb::OutOfMemoryException("statistics do not fit in memory");
+  };
+  CHECK_THROWS_AS(table_function_max_string_bytes(context, exhausted, bind_data, 1),
+                  duckdb::OutOfMemoryException);
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+}
+
+TEST_CASE("admission reads a table function's row count from its cardinality callback",
+          "[gpu_admission]")
+{
+  using sirius::planner::detail::table_function_row_count;
+  using row_count_result = duckdb::unique_ptr<duckdb::NodeStatistics>;
+  // Plain DuckDB with Sirius disabled: the row count is a property of the table function.
+  sirius::test::scoped_sirius_disable disable;
+  duckdb::DuckDB db{nullptr};
+  duckdb::Connection con{db};
+  REQUIRE_FALSE(
+    con.Query("CREATE TABLE admission_counted AS SELECT i::INTEGER AS id FROM range(1000) r(i)")
+      ->HasError());
+  // The cardinality callback of a DuckDB table needs a transaction.
+  REQUIRE_FALSE(con.Query("BEGIN TRANSACTION")->HasError());
+  auto plan = con.ExtractPlan("SELECT id FROM admission_counted");
+  REQUIRE(plan);
+  auto* get = find_admission_get(*plan);
+  REQUIRE(get != nullptr);
+  auto& context         = *con.context;
+  auto const* bind_data = get->bind_data.get();
+
+  CHECK(table_function_row_count(context, get->function, bind_data) ==
+        std::optional<uint64_t>{1000});
+  CHECK_FALSE(table_function_row_count(context, get->function, nullptr).has_value());
+  auto no_cardinality        = get->function;
+  no_cardinality.cardinality = nullptr;
+  CHECK_FALSE(table_function_row_count(context, no_cardinality, bind_data).has_value());
+
+  // Zero rows and no answer are both "unknown" ...
+  auto empty        = get->function;
+  empty.cardinality = [](duckdb::ClientContext&, const duckdb::FunctionData*) -> row_count_result {
+    return duckdb::make_uniq<duckdb::NodeStatistics>(duckdb::idx_t{0});
+  };
+  CHECK_FALSE(table_function_row_count(context, empty, bind_data).has_value());
+  empty.cardinality = [](duckdb::ClientContext&, const duckdb::FunctionData*) -> row_count_result {
+    return nullptr;
+  };
+  CHECK_FALSE(table_function_row_count(context, empty, bind_data).has_value());
+  // ... and so is a callback that fails with an ordinary error.
+  auto unavailable        = get->function;
+  unavailable.cardinality = [](duckdb::ClientContext&,
+                               const duckdb::FunctionData*) -> row_count_result {
+    throw duckdb::IOException("row count unavailable");
+  };
+  CHECK_FALSE(table_function_row_count(context, unavailable, bind_data).has_value());
+
+  // A cancelled query is not a missing row count, and neither is a failed allocation, under
+  // either of its names.
+  auto interrupted        = get->function;
+  interrupted.cardinality = [](duckdb::ClientContext&,
+                               const duckdb::FunctionData*) -> row_count_result {
+    throw duckdb::InterruptException();
+  };
+  CHECK_THROWS_AS(table_function_row_count(context, interrupted, bind_data),
+                  duckdb::InterruptException);
+  auto exhausted        = get->function;
+  exhausted.cardinality = [](duckdb::ClientContext&,
+                             const duckdb::FunctionData*) -> row_count_result {
+    throw duckdb::OutOfMemoryException("row count does not fit in memory");
+  };
+  CHECK_THROWS_AS(table_function_row_count(context, exhausted, bind_data),
+                  duckdb::OutOfMemoryException);
+  exhausted.cardinality = [](duckdb::ClientContext&,
+                             const duckdb::FunctionData*) -> row_count_result {
+    throw std::bad_alloc();
+  };
+  CHECK_THROWS_AS(table_function_row_count(context, exhausted, bind_data), std::bad_alloc);
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
@@ -542,17 +629,20 @@ TEST_CASE("Parquet admission reads the decoded string sizes a footer states", "[
   using duckdb_parquet::Encoding;
   using sirius::transparent::string_size;
   using sirius::transparent::detail::parquet_string_sizes;
+  // What the Parquet reader reads the file's one column as.
+  std::vector<duckdb::LogicalType> const k_varchar{
+    duckdb::LogicalType{duckdb::LogicalTypeId::VARCHAR}};
   duckdb_parquet::FileMetaData metadata;
   metadata.__set_row_groups({admission_string_group(10, 100, Encoding::PLAIN),
                              admission_string_group(30, 900, Encoding::RLE_DICTIONARY)});
-  auto sizes = parquet_string_sizes(metadata, 1);
+  auto sizes = parquet_string_sizes(metadata, k_varchar);
   REQUIRE(sizes.size() == 1);
   CHECK(sizes[0] == string_size{1000, 40});
 
   SECTION("a row group without the size leaves the others counted")
   {
     metadata.row_groups[1] = admission_string_group(30, std::nullopt, Encoding::PLAIN);
-    CHECK(parquet_string_sizes(metadata, 1)[0] == string_size{100, 10});
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{100, 10});
   }
   SECTION("encoded-only chunks state nothing")
   {
@@ -561,23 +651,23 @@ TEST_CASE("Parquet admission reads the decoded string sizes a footer states", "[
                           Encoding::DELTA_BYTE_ARRAY,
                           Encoding::RLE_DICTIONARY}) {
       metadata.__set_row_groups({admission_string_group(10, std::nullopt, encoding)});
-      CHECK(parquet_string_sizes(metadata, 1)[0] == string_size{});
+      CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{});
     }
   }
   SECTION("decoded statistics work for delta-encoded strings")
   {
     metadata.__set_row_groups({admission_string_group(10, 101, Encoding::DELTA_BYTE_ARRAY)});
-    CHECK(parquet_string_sizes(metadata, 1)[0] == string_size{101, 10});
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{101, 10});
   }
   SECTION("empty and all-null strings are counted with zero bytes")
   {
     metadata.__set_row_groups({admission_string_group(10, 0, Encoding::PLAIN)});
-    CHECK(parquet_string_sizes(metadata, 1)[0] == string_size{0, 10});
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{0, 10});
   }
   SECTION("a row group without rows says nothing either way")
   {
     metadata.row_groups.push_back(admission_string_group(0, std::nullopt, Encoding::PLAIN));
-    CHECK(parquet_string_sizes(metadata, 1)[0] == string_size{1000, 40});
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{1000, 40});
   }
   SECTION("the single leaf of a nested column is not a string column")
   {
@@ -586,32 +676,40 @@ TEST_CASE("Parquet admission reads the decoded string sizes a footer states", "[
     for (auto const& path : {duckdb::vector<std::string>{"tags", "list", "element"},
                              duckdb::vector<std::string>{"s", "x"}}) {
       metadata.__set_row_groups({admission_string_group(10, 100, Encoding::PLAIN, path)});
-      auto const nested = parquet_string_sizes(metadata, 1);
+      auto const nested = parquet_string_sizes(metadata, k_varchar);
       REQUIRE(nested.size() == 1);
       CHECK(nested[0] == string_size{});
     }
   }
-  SECTION("a top-level repeated byte array is told apart by the scan's type")
+  SECTION("a byte array the reader does not read as a string states no string size")
   {
-    // `repeated binary tags (UTF8)`, the one-level list encoding, with one element per row: a
-    // one-component path and one value per row, so the footer states a size for it like for a
-    // string column.
-    metadata.__set_row_groups(
-      {admission_string_group(10, 100, Encoding::PLAIN, duckdb::vector<std::string>{"tags"})});
-    auto const repeated = parquet_string_sizes(metadata, 1);
-    REQUIRE(repeated.size() == 1);
-    CHECK(repeated[0] == string_size{100, 10});
-    // The scan reads it as LIST<VARCHAR>, which needs list offsets too: the size is not used.
+    // One top-level byte-array leaf with one value per row and a decoded size, which is all the
+    // footer's column metadata shows. What the bytes are is in the type the reader derives from
+    // the schema: a DECIMAL(38, 0) stored as a byte array decodes to 16 bytes a row whatever its
+    // encoded length, a BLOB changes size when cast to VARCHAR, and `repeated binary tags (UTF8)`
+    // is the one-level encoding of a LIST<VARCHAR>.
+    metadata.__set_row_groups({admission_string_group(10, 10, Encoding::PLAIN)});
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{10, 10});
+    std::vector<duckdb::LogicalType> const not_strings{
+      duckdb::LogicalType::DECIMAL(38, 0),
+      duckdb::LogicalType{duckdb::LogicalTypeId::BLOB},
+      duckdb::LogicalType::LIST(duckdb::LogicalType{duckdb::LogicalTypeId::VARCHAR})};
+    for (auto const& type : not_strings) {
+      auto const sizes_as = parquet_string_sizes(metadata, std::vector<duckdb::LogicalType>{type});
+      REQUIRE(sizes_as.size() == 1);
+      CHECK(sizes_as[0] == string_size{});
+    }
+    // The scan's own type is checked as well: a file that holds the column as a string can sit
+    // in a scan that bound it as a list from another file.
     CHECK_FALSE(
-      footer_string_width(
-        logical_type::make(type_id::LIST), repeated[0].bytes, repeated[0].rows, 10, k_avg_var)
-        .has_value());
+      footer_string_width(logical_type::make(type_id::LIST), 100, 10, 10, k_avg_var).has_value());
   }
   SECTION("malformed and multi-leaf metadata cannot supply a size")
   {
-    CHECK(parquet_string_sizes(metadata, 2).empty());
+    CHECK(parquet_string_sizes(metadata, std::vector<duckdb::LogicalType>(2, k_varchar.front()))
+            .empty());
     metadata.row_groups[1].columns.clear();
-    CHECK(parquet_string_sizes(metadata, 1).empty());
+    CHECK(parquet_string_sizes(metadata, k_varchar).empty());
   }
 }
 

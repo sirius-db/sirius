@@ -126,10 +126,10 @@ struct string_size {
 /// \brief The decoded string sizes the footers of a Parquet scan state, indexed by the scan's
 /// bound column (`MultiFileBindData::names`) and summed over all its files. A file or row group
 /// that states no size for a column adds nothing to it, so `rows` can be less than the scan's row
-/// count; GPU admission prices the remaining rows at the configured average. Only top-level
-/// byte-array columns have an entry with rows; that includes a top-level `repeated binary` field,
-/// which the footers cannot tell from a string column, so a reader checks the scan's type
-/// (planner::footer_string_width). Empty when no column has one, the scan has no row count, GPU
+/// count; GPU admission prices the remaining rows at the configured average. A file adds to a
+/// column only where the file itself holds a top-level `VARCHAR` of that name. The scan can read
+/// the column as another type, bound from another file, so a reader checks the scan's type too
+/// (planner::footer_string_width). Empty when no column has a size, the scan has no row count, GPU
 /// admission was not sizing queries when the scan was planned
 /// (planner::admission_estimate_needed), or the plan was already left to DuckDB. The arguments
 /// are those of parquet_scan_row_count, and the sizes are kept, copied and forgotten with the row
@@ -199,13 +199,16 @@ std::uint64_t inspected_file_count();
 cache_capacities set_cache_capacities_for_testing(cache_capacities replacement);
 /// For tests: drop every cached statistic, merged statistic and row count.
 void clear_caches_for_testing();
-/// The decoded string size one file's footer states for each of its columns, by leaf. A column
-/// has rows only when it is a top-level byte array (the leaf of a LIST<VARCHAR> or of a STRUCT
-/// field is not), and only for the row groups that state its decoded size. Empty when the file
-/// has no row group or not one leaf per bound column (\p bound_columns), as with a STRUCT of
-/// several fields: the leaves then cannot be matched to columns by position.
+/// The decoded string size one file's footer states for each of its columns, by leaf.
+/// \p column_types are the types the Parquet reader gives the file's own columns. A column has
+/// rows only when the reader reads it as `VARCHAR` and its leaf is a top-level byte array, and
+/// only for the row groups that state its decoded size. So a byte array the reader decodes into
+/// something else (a `DECIMAL`, a `BLOB`, the one-level `repeated binary` list) has none, and
+/// neither has the leaf of a `LIST<VARCHAR>` or of a STRUCT field. Empty when the file has no row
+/// group or not one leaf per column, as with a STRUCT of several fields: the leaves then cannot
+/// be matched to columns by position.
 std::vector<string_size> parquet_string_sizes(duckdb_parquet::FileMetaData const& metadata,
-                                              std::size_t bound_columns);
+                                              std::vector<duckdb::LogicalType> const& column_types);
 /// One column's size over several files: the sum of what each states. Nothing (zero rows) when
 /// the sum overflows.
 string_size combined_string_size(std::vector<string_size> const& files);
