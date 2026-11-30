@@ -486,7 +486,7 @@ Aggregate without GROUP BY (e.g., `SELECT COUNT(*), SUM(x) FROM t`).
 Hash-based GROUP BY.
 
 - **GPU execution:** `gpu_aggregate_impl::local_grouped_aggregate()` using `cudf::groupby()`
-- **`list()` handling:** `COLLECT_LIST` includes NULL values, and `MERGE_LISTS` combines batch partials. `list()` with `ORDER BY`, `DISTINCT`, or nested input values falls back to DuckDB.
+- **`list()` handling:** `COLLECT_LIST` includes NULL values, and `MERGE_LISTS` combines batch partials. `list()` with `ORDER BY`, `DISTINCT`, nested input values, or grouping sets such as `ROLLUP` and `CUBE` falls back to DuckDB.
 - **AVG handling:** Decomposed into SUM + COUNT_VALID via `AggregateSlot`; after the merge a DOUBLE AVG is finalized by `average_as_double()`, the same rounding as the ungrouped aggregate
 - **STDDEV_SAMP:** Each local group emits a STRUCT of valid count (INT64), mean (DOUBLE), and M2 (DOUBLE, the sum of squared deviations). Local grouping sorts keys and values to select cuDF's centered M2 implementation; its hash implementation uses a cancellation-prone difference of large sums. Merge uses cuDF `MERGE_M2`, then computes `sqrt(M2 / (count - 1))`. NULL inputs are skipped; fewer than two valid values yield NULL. Non-finite finalized results raise an out-of-range error. DISTINCT remains unsupported. The local and PARTITION schemas carry the STRUCT; the merge schema carries the final DOUBLE. Ungrouped aggregation uses the same state and finalization, obtaining local M2 from population variance times count because cuDF has no M2 reduction API.
 - **COUNT(DISTINCT):** Implemented via `COLLECT_SET` aggregation with struct column synthesis

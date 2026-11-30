@@ -958,16 +958,19 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
   for (auto const& expression : op.expressions) {
     auto const& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
     if (aggregate.GetFilter()) { throw_if_aggregate_filter_unsupported(aggregate); }
-    if (sirius::from_duckdb_aggregate_name(aggregate.Function().GetName().GetIdentifierName()) ==
-          sirius::aggregate_id::list &&
-        aggregate.GetChildren().size() == 1 &&
+    auto const id =
+      sirius::from_duckdb_aggregate_name(aggregate.Function().GetName().GetIdentifierName());
+    if (id == sirius::aggregate_id::list && has_grouping_sets) {
+      throw duckdb::NotImplementedException(
+        "list() with grouping sets is not supported on the GPU (falling back to CPU)");
+    }
+    if (id == sirius::aggregate_id::list && aggregate.GetChildren().size() == 1 &&
         aggregate.GetChildren()[0]->GetReturnType().IsNested()) {
       throw duckdb::NotImplementedException(
         "list() over nested values is not supported on the GPU (falling back to CPU)");
     }
     if (!aggregate.IsDistinct()) { continue; }
-    if (sirius::from_duckdb_aggregate_name(aggregate.Function().GetName().GetIdentifierName()) !=
-        sirius::aggregate_id::count) {
+    if (id != sirius::aggregate_id::count) {
       throw duckdb::NotImplementedException(op.groups.empty()
                                               ? "DISTINCT in ungrouped aggregates other than "
                                                 "COUNT not supported in GPU"

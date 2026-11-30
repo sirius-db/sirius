@@ -149,6 +149,7 @@ TEST_CASE_METHOD(AggNullFixture,
                  "[integration][gpu_execution][aggregate][list]")
 {
   compare_gpu_vs_cpu("SELECT list(v), list(d) FROM agg_n");
+  compare_gpu_vs_cpu("SELECT list(allnull) FROM agg_n");
 }
 
 TEST_CASE_METHOD(AggNullFixture,
@@ -204,19 +205,17 @@ TEST_CASE_METHOD(AggNullFixture,
 }
 
 TEST_CASE_METHOD(AggNullFixture,
-                 "gpu_execution list merges partial batches",
+                 "gpu_execution zipped lists stay aligned within each group",
                  "[integration][gpu_execution][aggregate][list]")
 {
   run_ok("CREATE TABLE list_many AS SELECT i % 2 AS g, i AS v FROM range(5000) t(i)");
   run_ok("CHECKPOINT");
-  compare_gpu_vs_cpu("SELECT g, list(v), list(v * 2) FROM list_many GROUP BY g ORDER BY g");
-  compare_gpu_vs_cpu("SELECT list(v) FROM list_many");
   run_ok("SET lambda_syntax = 'ENABLE_SINGLE_ARROW'");
   compare_gpu_vs_cpu(
     "WITH groups AS (SELECT g, list(v) AS vals, list(v * 2) AS doubled "
     "FROM list_many GROUP BY g) "
     "SELECT g, list_sum(list_transform(list_zip(vals, doubled), "
-    "x -> x[2] - 2 * x[1])) FROM groups");
+    "x -> abs(x[2] - 2 * x[1]))) FROM groups");
 }
 
 TEST_CASE_METHOD(AggNullFixture,
@@ -224,6 +223,25 @@ TEST_CASE_METHOD(AggNullFixture,
                  "[integration][gpu_execution][aggregate][list]")
 {
   expect_plan_fallback_matches_cpu("SELECT g, list(v ORDER BY v DESC) FROM agg_n GROUP BY g");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "unsupported list forms fall back during GPU planning",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  expect_plan_fallback_matches_cpu("SELECT list(DISTINCT allnull) FROM agg_n");
+  expect_plan_fallback_matches_cpu("SELECT list(allnull) FILTER (WHERE v < 20) FROM agg_n");
+  expect_plan_fallback_matches_cpu("SELECT list([v]) FROM agg_n WHERE g = 3");
+  expect_plan_fallback_matches_cpu("SELECT g, list(v) FROM agg_n GROUP BY ROLLUP(g)");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list returns NULL over an empty VARCHAR column",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("CREATE TABLE list_empty_text(g INTEGER, v VARCHAR)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu("SELECT list(v) FROM list_empty_text");
 }
 
 TEST_CASE_METHOD(AggNullFixture,

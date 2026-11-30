@@ -529,13 +529,10 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
           break;
         }
         case aggregate_kind::LIST: {
-          auto const mr = space->get_default_allocator();
-          auto col      = view.column(static_cast<cudf::size_type>(spec.input_idx));
-          auto agg_op   = cudf::make_collect_list_aggregation<cudf::reduce_aggregation>(
-            cudf::null_policy::INCLUDE);
-          auto scalar = cudf::reduce(
-            col, *agg_op, cudf::data_type{cudf::type_id::LIST}, std::nullopt, stream, mr);
-          cols.push_back(cudf::make_column_from_scalar(*scalar, 1, stream, mr));
+          auto const mr  = space->get_default_allocator();
+          auto const col = view.column(static_cast<cudf::size_type>(spec.input_idx));
+          auto scalar    = cudf::list_scalar{col, col.size() != 0, stream, mr};
+          cols.push_back(cudf::make_column_from_scalar(scalar, 1, stream, mr));
           break;
         }
         case aggregate_kind::STDDEV_SAMP: {

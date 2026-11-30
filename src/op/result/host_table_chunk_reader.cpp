@@ -64,6 +64,8 @@ host_table_chunk_reader::column_reader::column_reader(
   if (null_count > 0) { mask_accessor.initialize(col.null_mask_offset, allocation); }
 
   if (cudf_type_id == cudf::type_id::STRING) {
+    // cuDF can omit offsets from a zero-row STRING, such as the child of a NULL list.
+    if (size == 0 && col.children.empty()) { return; }
     if (col.children.size() != 1) {
       throw std::runtime_error(
         "[host_table_chunk_reader::column_reader::initialize_accessors] STRING type must have one "
