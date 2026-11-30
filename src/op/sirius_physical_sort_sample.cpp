@@ -491,16 +491,23 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
     } else {
       size_t total_batch_count = valid_batches.size();
       size_t bytes_for_sizing  = total_sample_bytes;
+      // The plan's estimate counts every rank's rows. Behind a range exchange this rank sorts
+      // its share, so partitions sized for all of them would be that many times too small.
+      size_t const estimated_rows =
+        _cross_rank_boundaries
+          ? ceil_div(estimated_cardinality,
+                     std::max<std::size_t>(_cross_rank_boundaries->processes(), 1))
+          : estimated_cardinality;
       if (!complete_input) {
-        total_batch_count = (estimated_cardinality + avg_rows_per_batch - 1) / avg_rows_per_batch;
+        total_batch_count = (estimated_rows + avg_rows_per_batch - 1) / avg_rows_per_batch;
         bytes_for_sizing  = avg_batch_bytes * total_batch_count;
       }
       sort_partition_sizing_input sizing_input;
-      sizing_input.data_bytes          = bytes_for_sizing;
-      sizing_input.data_rows           = complete_input ? total_rows : estimated_cardinality;
-      sizing_input.avg_batch_bytes     = avg_batch_bytes;
-      sizing_input.gpu_capacity_bytes  = space->get_max_memory();
-      sizing_input.gpu_available_bytes = space->get_available_memory(stream);
+      sizing_input.data_bytes                   = bytes_for_sizing;
+      sizing_input.data_rows                    = complete_input ? total_rows : estimated_rows;
+      sizing_input.avg_batch_bytes              = avg_batch_bytes;
+      sizing_input.gpu_capacity_bytes           = space->get_max_memory();
+      sizing_input.gpu_available_bytes          = space->get_available_memory(stream);
       sizing_input.max_partition_bytes_override = _max_partition_bytes_override;
       sizing_input.memory_fraction              = _max_partition_memory_fraction;
       sizing_input.policy                       = _partition_policy;
@@ -599,8 +606,8 @@ bool sirius_physical_sort_sample::input_backlogged(std::string_view /*port_id*/)
       // A run that is being moved between tiers is exclusively locked: do not wait for it.
       auto const read_only = batch->try_to_read_only();
       if (!read_only || !read_only->get_data()) { continue; }
-      waiting = memory::saturating_add(waiting,
-                                       read_only->get_data()->get_uncompressed_data_size_in_bytes());
+      waiting = memory::saturating_add(
+        waiting, read_only->get_data()->get_uncompressed_data_size_in_bytes());
       ++runs;
     }
   }
