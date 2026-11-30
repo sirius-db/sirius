@@ -86,8 +86,10 @@ duckdb::unique_ptr<duckdb::Expression> resolve(duckdb::Expression const& express
 bool grouped_by_its_group(duckdb::LogicalAggregate const& aggregate);
 
 /// Flatten @p op into @p tree. Operators other than inner joins, cross products, filters,
-/// projections, scans and (with @p keys) the key source become opaque leaves. False when a
-/// predicate or column cannot be expressed over the leaves.
+/// projections, scans and (with @p keys) the key source become opaque leaves. A scan's filters
+/// become predicates, except DuckDB's optional filters: hints that are TRUE for every row the plan
+/// needs, which Sirius does not apply. False when a predicate or column cannot be expressed over
+/// the leaves.
 bool flatten(duckdb::LogicalOperator& op, flat_tree& tree, key_source* keys);
 
 /// Whether two scans read the same view of the same source, including what selects its rows (two
@@ -120,7 +122,8 @@ std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_eq
 /// of the other (so a tree reading one source twice never matches). Their plain `x = y`
 /// predicates must put the same leaf columns into the same equality classes, and their other
 /// predicates must be equal multisets under `same_predicate`. Neither the join order nor the form
-/// of the equalities matters: `a = b AND b = c` matches `a = c AND b = a`.
+/// of the equalities matters: `a = b AND b = c` matches `a = c AND b = a`. DuckDB's optional scan
+/// filters, hints Sirius does not apply, are no predicates (`flatten` leaves them out).
 [[nodiscard]] std::optional<std::vector<std::size_t>> same_relation(duckdb::ClientContext& context,
                                                                     flat_tree const& a,
                                                                     flat_tree const& b);

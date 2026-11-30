@@ -153,6 +153,20 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
 }
 
 TEST_CASE_METHOD(EqualJoinSharingFixture,
+                 "gpu_execution equal joins, one under a Top-N that filters its scan",
+                 "[integration][gpu_execution][equal_join_sharing]")
+{
+  // DuckDB's optional Top-N filter on one side's `partsupp` scan does not keep the joins apart.
+  auto const side =
+    "SELECT ps_partkey, ps_availqty, ps_supplycost FROM partsupp, supplier, nation WHERE " +
+    q11_where;
+  auto const top =
+    "SELECT * FROM (" + side + " ORDER BY ps_supplycost, ps_partkey, ps_availqty LIMIT 5)";
+  compare_shared_and_not(top + " UNION ALL " + side, true);
+  compare_shared_and_not(side + " UNION ALL " + top, true);
+}
+
+TEST_CASE_METHOD(EqualJoinSharingFixture,
                  "gpu_execution joins that differ only on NULL rows are each computed",
                  "[integration][gpu_execution][equal_join_sharing]")
 {

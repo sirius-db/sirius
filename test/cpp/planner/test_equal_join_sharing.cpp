@@ -472,3 +472,23 @@ TEST_CASE_METHOD(equal_join_fixture,
     CHECK(share(side("0.5::DOUBLE") + " UNION ALL " + side("0.5::DOUBLE")).removed == 1);
   }
 }
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal join sharing ignores an optional scan filter on one side",
+                 "[planner][equal_join_sharing]")
+{
+  // DuckDB pushes the Top-N's dynamic filter through the join into the scan of `partsupp`, on that
+  // side only. Such a filter is a hint that keeps every row the plan needs.
+  auto const side =
+    "SELECT ps_partkey, ps_availqty, ps_supplycost FROM partsupp, supplier, "
+    "nation WHERE " +
+    q11_where;
+  for (auto const& query :
+       {"SELECT * FROM (" + side + " ORDER BY ps_supplycost LIMIT 5) UNION ALL " + side,
+        side + " UNION ALL SELECT * FROM (" + side + " ORDER BY ps_supplycost LIMIT 5)"}) {
+    auto const result = share(query);
+    INFO(result.before);
+    REQUIRE(result.before.find("optional") != std::string::npos);
+    CHECK(result.removed == 1);
+  }
+}

@@ -20,9 +20,11 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
@@ -114,8 +116,24 @@ bool add_opaque(LogicalOperator& op, flat_tree& tree)
   return true;
 }
 
-/// A scan as a leaf, its pushed-down filters as predicates. False when a column or filter is not
-/// a plain base column, leaving the scan to be an opaque leaf.
+/// Append the terms of the conjunction @p predicate to @p out, leaving out DuckDB's optional
+/// filters. An optional filter is a hint that is TRUE for every row the plan needs, which Sirius
+/// does not apply (`sirius::ast::from_duckdb` translates it to TRUE): leaving it out keeps two
+/// scans that differ only in such hints the same relation.
+void add_required_terms(unique_ptr<Expression> predicate, std::vector<unique_ptr<Expression>>& out)
+{
+  if (duckdb::ExpressionFilter::IsRootOptionalExpression(*predicate)) { return; }
+  if (predicate->GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+    out.push_back(std::move(predicate));
+    return;
+  }
+  for (auto& term : predicate->Cast<duckdb::BoundConjunctionExpression>().GetChildrenMutable()) {
+    add_required_terms(std::move(term), out);
+  }
+}
+
+/// A scan as a leaf, its pushed-down filters other than optional ones as predicates. False when a
+/// column or filter is not a plain base column, leaving the scan to be an opaque leaf.
 bool add_scan(duckdb::LogicalGet& get, flat_tree& tree)
 {
   if (!get.children.empty() || get.table_filters.HasMultiColumnFilters()) { return false; }
@@ -132,7 +150,7 @@ bool add_scan(duckdb::LogicalGet& get, flat_tree& tree)
     auto const base = base_column(get, entry.GetIndex().GetIndex());
     if (!base) { return false; }
     auto const tested = column(get.returned_types[*base], canonical(id, *base));
-    filters.push_back(entry.Filter().ToExpression(*tested));
+    add_required_terms(entry.Filter().ToExpression(*tested), filters);
   }
   tree.leaves.push_back({leaf_kind::scan, &get});
   for (auto& [binding, value] : columns) {
