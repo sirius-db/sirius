@@ -17,6 +17,7 @@
 #pragma once
 
 #include "exchange/fabric.hpp"
+#include "op/aggregate/table_aggregate_pending_state.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 #include <cudf/table/table.hpp>
@@ -102,6 +103,19 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   /// order; rank i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
   void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
 
+  /// Makes this sink drain rows that its producer still holds in operator state when the
+  /// producer's pipeline ends (see pending_state_source), as a PARTITION does for its producer:
+  /// one input-free task per unit of state, whose batches enter this sink's own input port and
+  /// are sent like every other batch. Without it those rows would stay on this rank.
+  void set_pending_state_source(std::shared_ptr<pending_state_source> source)
+  {
+    _pending_state = std::move(source);
+  }
+
+  std::optional<task_creation_hint> get_next_task_hint() override;
+  std::unique_ptr<operator_data> get_next_task_input_data() override;
+  [[nodiscard]] bool all_ports_empty() override;
+
   /// Splits each batch into its ranks' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
   /// may already have sent earlier slices.
@@ -131,9 +145,13 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
     std::shared_ptr<cucascade::data_batch> const& handle,
     ::cuda::stream_ref stream);
 
+  /// The producer's pipeline has finished and it still holds state no task has claimed.
+  [[nodiscard]] bool pending_state_claimable() const;
+
   std::shared_ptr<exchange::exchange_service> _service;
   exchange::stream_id _stream;
   exchange_spec _spec;
+  std::shared_ptr<pending_state_source> _pending_state;
   std::mutex _boundaries_mutex;
   std::shared_ptr<cudf::table const> _boundaries;
   mutable std::mutex _input_schema_mutex;
