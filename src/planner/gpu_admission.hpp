@@ -35,6 +35,10 @@ class NodeStatistics;
 class SiriusContext;
 }  // namespace duckdb
 
+namespace sirius {
+struct operator_params;
+}  // namespace sirius
+
 namespace sirius::op {
 class sirius_physical_operator;
 class sirius_physical_table_scan;
@@ -175,6 +179,26 @@ inline std::optional<uint64_t> blended_string_width(uint64_t known_bytes,
 }
 
 /**
+ * @brief blended_string_width for a column the scan reads as @p type, from the decoded
+ * byte-array size its Parquet footers state; nullopt unless the type is a scalar VARCHAR.
+ *
+ * The footers cannot tell a string column from a top-level `repeated binary` field (the one-level
+ * list encoding): both are a byte-array leaf with a one-component path, and with one element per
+ * row the leaf has one value per row too. That field is read as `LIST<VARCHAR>`, which needs list
+ * offsets as well as string offsets, so the scan's type decides and the list keeps
+ * @p avg_var_bytes.
+ */
+inline std::optional<uint64_t> footer_string_width(const sirius::logical_type& type,
+                                                   uint64_t known_bytes,
+                                                   uint64_t known_rows,
+                                                   uint64_t total_rows,
+                                                   uint64_t avg_var_bytes)
+{
+  if (!type.is_varchar()) { return std::nullopt; }
+  return blended_string_width(known_bytes, known_rows, total_rows, avg_var_bytes);
+}
+
+/**
  * @brief The row count admission sizes a scan from: the planner's filtered estimate, raised to
  * the table function's unfiltered count when that is known and larger.
  * Under-estimating rows puts a large query on too few GPUs; over-estimating only keeps today's
@@ -275,13 +299,28 @@ inline bool admission_estimate_needed(uint64_t bytes_per_gpu,
 /// logging is on. False when Sirius is not registered on the connection.
 [[nodiscard]] bool admission_estimate_needed(duckdb::ClientContext& context);
 
+/**
+ * @brief The GPUs the query of @p plan is admitted with: a prefix of @p gpu_ids, its candidates
+ * (admission_candidate_gpu_ids).
+ *
+ * A non-zero `admission_bytes_per_gpu` narrows the candidates to the smallest count that keeps the
+ * plan's estimated scan bytes under it per GPU (gpu_count_for_bytes). The estimate reads each GPU
+ * scan's planner row count, output types and admission hint. Every candidate is kept when the
+ * setting is `0`, when the plan cannot be sized (total_scan_bytes), or on a single GPU, where the
+ * estimate is only logged at DEBUG.
+ */
+[[nodiscard]] std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
+                                                std::vector<int> gpu_ids,
+                                                const operator_params& op_params);
+
 namespace detail {
 // Metadata-only helpers shared with admission regression tests.
 std::optional<uint64_t> reported_row_count(const duckdb::NodeStatistics& stats);
 
 /// The longest string, in bytes, that the statistics of @p function report for table column
 /// @p column; nullopt when the function has no statistics callback, the column's statistics are
-/// not string statistics or state no maximum length, or the callback throws. Asks
+/// not string statistics or state no maximum length, or the callback fails with an ordinary
+/// error. A cancelled query and DuckDB's internal and fatal errors propagate. Asks
 /// `statistics_extended` first: DuckDB tables (`seq_scan`) register only that one.
 std::optional<uint64_t> table_function_max_string_bytes(duckdb::ClientContext& context,
                                                         const duckdb::BoundTableFunction& function,
@@ -300,13 +339,16 @@ std::optional<uint64_t> table_function_max_string_bytes(duckdb::ClientContext& c
  * count of zero from the callback is read as unknown, since a callback can report zero for a
  * count it does not have. A footer total is exact and is kept, zero included.
  *
- * Widths, for variable-width columns only: for a Parquet scan, the decoded byte-array sizes its
+ * Widths, for scalar VARCHAR columns only: for a Parquet scan, the decoded byte-array sizes its
  * footers state (`transparent::parquet_scan_string_sizes`) plus the 4-byte offset word, with
  * @p avg_var_bytes for the rows of the files and row groups that state none
- * (blended_string_width); otherwise the maximum string length in the table function's statistics
+ * (footer_string_width); otherwise the maximum string length in the table function's statistics
  * (`statistics_extended`, or `statistics` where that is the only callback) plus the offset.
- * Unknown widths retain the configured average. The columns the scan reads only for pushed-down
- * filters are listed with their widths.
+ * Unknown widths, and nested columns, retain the configured average. The columns the scan reads
+ * only for pushed-down filters are listed with their widths.
+ *
+ * A callback that fails with an ordinary error leaves its fact unknown. A cancelled query and
+ * DuckDB's internal and fatal errors propagate.
  */
 op::scan::scan_admission_hint derive_scan_admission_hint(duckdb::ClientContext& context,
                                                          const op::sirius_physical_table_scan& scan,

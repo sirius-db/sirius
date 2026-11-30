@@ -791,13 +791,14 @@ void visit(duckdb::ClientContext& context,
 }  // namespace
 
 std::size_t add_parquet_footer_statistics(duckdb::ClientContext& context,
-                                          duckdb::LogicalOperator& plan)
+                                          duckdb::LogicalOperator& plan,
+                                          bool gpu_candidate)
 {
   std::size_t added = 0;
   visit(context,
         plan,
         footer_read_limits_of(context),
-        planner::admission_estimate_needed(context),
+        gpu_candidate && planner::admission_estimate_needed(context),
         added);
   return added;
 }
@@ -923,7 +924,8 @@ std::vector<string_size> detail::parquet_string_sizes(duckdb_parquet::FileMetaDa
       auto const& meta  = chunk.meta_data;
       // A top-level byte array only. A nested column can have one leaf too, and that leaf one
       // value per row (LIST<VARCHAR>, STRUCT<x VARCHAR>), but its bytes are not the bytes of a
-      // string column.
+      // string column. A top-level `repeated binary` field passes this check; admission tells it
+      // apart by the scan's type (planner::footer_string_width).
       if (!chunk.__isset.meta_data || meta.type != duckdb_parquet::Type::BYTE_ARRAY ||
           meta.path_in_schema.size() != 1) {
         usable[c] = false;

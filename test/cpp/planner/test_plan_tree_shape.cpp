@@ -54,6 +54,7 @@
 #include "sirius/exception.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
+#include "utils/log_test_utils.hpp"
 #include "utils/pipeline_conversion_test_utils.hpp"
 #include "utils/scoped_sirius_setting.hpp"
 #include "utils/sirius_test_env.hpp"
@@ -378,6 +379,37 @@ class dynamic_filter_switch_guard {
   bool _original = true;
 };
 
+/// Sets `admission_bytes_per_gpu` in the engine configuration for a scope.
+class admission_target_guard {
+ public:
+  admission_target_guard(Connection& con, uint64_t bytes_per_gpu)
+    : _state(con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state"))
+  {
+    REQUIRE(_state != nullptr);
+    auto& params                   = _state->get_config().get_operator_params();
+    _original                      = params.admission_bytes_per_gpu;
+    params.admission_bytes_per_gpu = bytes_per_gpu;
+  }
+
+  ~admission_target_guard()
+  {
+    _state->get_config().get_operator_params().admission_bytes_per_gpu = _original;
+  }
+
+  admission_target_guard(const admission_target_guard&)            = delete;
+  admission_target_guard& operator=(const admission_target_guard&) = delete;
+
+  /// The engine's operator parameters with the target set.
+  [[nodiscard]] sirius::operator_params params() const
+  {
+    return _state->get_config().get_operator_params();
+  }
+
+ private:
+  duckdb::shared_ptr<duckdb::SiriusContext> _state;
+  uint64_t _original = 0;
+};
+
 struct plan_tree_shape_fixture {
   plan_tree_shape_fixture()
   {
@@ -416,6 +448,59 @@ struct plan_tree_shape_fixture {
 };
 
 }  // namespace
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - admission sizes a scan from the hint the generator stamps",
+                 "[plan_tree_shape][gpu_admission][isolated_context]")
+{
+  constexpr uint64_t rows = 20000;
+  // `name` is 12 bytes and `note` 400: neither is the 32 bytes assumed for a string column.
+  REQUIRE_FALSE(
+    con->Query("CREATE TABLE admission_wide (id BIGINT, name VARCHAR, flag INTEGER, note VARCHAR)")
+      ->HasError());
+  REQUIRE_FALSE(con
+                  ->Query("INSERT INTO admission_wide SELECT range, repeat('n', 12), range % 7, "
+                          "repeat('x', 400) FROM range(20000)")
+                  ->HasError());
+
+  // The fixture has one GPU, where the generator collects hints only when DEBUG logging is on.
+  sirius::test::scoped_recording_log_sink debug_log("debug");
+  admission_target_guard target(*con, 4ULL << 20);
+
+  // The output is not in the table's column order, and `note` is read only for the filter.
+  auto plan = generate_sirius_plan(
+    *con, "SELECT name, id FROM admission_wide WHERE note = '" + std::string(400, 'x') + "'");
+  INFO(tree_to_string(plan.get()));
+  auto gpu_scans = collect(plan.get(), SiriusPhysicalOperatorType::GPU_SCAN);
+  REQUIRE(gpu_scans.size() == 1);
+  auto* scan = dynamic_cast<sirius::op::scan::sirius_gpu_scan_operator*>(gpu_scans.front());
+  REQUIRE(scan != nullptr);
+
+  auto const hint = scan->admission_hint();
+  CHECK(hint.unfiltered_rows == std::optional<uint64_t>{rows});
+  // Each output column has the width of its own table column: the string's 12 bytes and an
+  // offset, and nothing for the BIGINT.
+  REQUIRE(scan->types.size() == 2);
+  REQUIRE(hint.column_widths.size() == 2);
+  for (std::size_t i = 0; i < scan->types.size(); ++i) {
+    if (scan->types[i].is_varchar()) {
+      CHECK(hint.column_widths[i] == std::optional<uint64_t>{12 + 4});
+    } else {
+      CHECK_FALSE(hint.column_widths[i].has_value());
+    }
+  }
+  REQUIRE(hint.filter_only_columns.size() == 1);
+  CHECK(hint.filter_only_columns[0].type.is_varchar());
+  CHECK(hint.filter_only_columns[0].width == std::optional<uint64_t>{400 + 4});
+
+  // With the hint: 20000 rows of 8 + 16 + 404 bytes, 8.2 MiB, which is three GPUs at 4 MiB each.
+  const std::vector<int> candidates{0, 1, 2, 3};
+  auto const params = target.params();
+  CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0, 1, 2});
+  // Without it: the planner's filtered rows of 8 + 32 bytes, under 1 MiB, which is one GPU.
+  scan->set_admission_hint({});
+  CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0});
+}
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - scan leaves are replaced by GPU_SCAN",

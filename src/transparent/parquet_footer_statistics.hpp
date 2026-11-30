@@ -61,9 +61,14 @@ namespace sirius::transparent {
 ///
 /// Must run before DuckDB's optimizer, from the pre-optimizer hook.
 ///
+/// \p gpu_candidate is false for a plan the caller already knows DuckDB will run. Its scans get
+/// the same statistics and row counts, but not the string sizes GPU admission reads
+/// (parquet_scan_string_sizes), which cost a search of every file's size list per column.
+///
 /// \return The number of scans given statistics.
 std::size_t add_parquet_footer_statistics(duckdb::ClientContext& context,
-                                          duckdb::LogicalOperator& plan);
+                                          duckdb::LogicalOperator& plan,
+                                          bool gpu_candidate = true);
 
 /// The most footers add_parquet_footer_statistics may read for one scan; a negative limit is none.
 struct footer_read_limits {
@@ -122,10 +127,13 @@ struct string_size {
 /// bound column (`MultiFileBindData::names`) and summed over all its files. A file or row group
 /// that states no size for a column adds nothing to it, so `rows` can be less than the scan's row
 /// count; GPU admission prices the remaining rows at the configured average. Only top-level
-/// string columns have an entry with rows. Empty when no column has one, the scan has no row
-/// count, or GPU admission was not sizing queries when the scan was planned
-/// (planner::admission_estimate_needed). The arguments are those of parquet_scan_row_count, and
-/// the sizes are kept, copied and forgotten with the row count.
+/// byte-array columns have an entry with rows; that includes a top-level `repeated binary` field,
+/// which the footers cannot tell from a string column, so a reader checks the scan's type
+/// (planner::footer_string_width). Empty when no column has one, the scan has no row count, GPU
+/// admission was not sizing queries when the scan was planned
+/// (planner::admission_estimate_needed), or the plan was already left to DuckDB. The arguments
+/// are those of parquet_scan_row_count, and the sizes are kept, copied and forgotten with the row
+/// count.
 [[nodiscard]] std::vector<string_size> parquet_scan_string_sizes(
   std::string_view function_name, duckdb::FunctionData const* bind_data);
 

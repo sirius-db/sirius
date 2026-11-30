@@ -67,85 +67,6 @@ void finish_scan_preparation(op::sirius_physical_operator const* plan) noexcept
   });
 }
 
-/// Select the GPU subset this query is admitted with. @p gpu_ids are its candidates
-/// (planner::admission_candidate_gpu_ids: the fleet capped by gpus_per_query); a non-zero
-/// admission_bytes_per_gpu narrows them further by estimated scan bytes. With neither set, every
-/// active GPU is used.
-std::vector<int> compute_admission_gpu_ids(const op::sirius_physical_operator& plan,
-                                           std::vector<int> gpu_ids,
-                                           const operator_params& op_params)
-{
-  auto const bpg    = op_params.admission_bytes_per_gpu;
-  auto const n_gpus = static_cast<int>(gpu_ids.size());
-  // On a single GPU the estimate cannot change the allocation, so it is computed only when DEBUG
-  // logging is on: the `[gpu_alloc] estimated` line is how the estimate is checked against real
-  // scan sizes, and single-GPU hosts are where that check usually runs. The plan generator
-  // collected the scans' admission hints under the same condition.
-  if (!planner::admission_estimate_needed(
-        bpg, gpu_ids.size(), sirius::log::get_sink()->should_log(sirius::log::level::debug))) {
-    return gpu_ids;
-  }
-
-  std::vector<const op::sirius_physical_operator*> scans;
-  planner::collect_gpu_scans(plan, scans);
-  std::vector<planner::scan_estimate> estimates;
-  estimates.reserve(scans.size());
-  std::size_t scans_with_table_rows   = 0;
-  std::size_t scans_with_known_widths = 0;
-  op::scan::scan_admission_hint const no_hint{};
-  for (auto const* scan : scans) {
-    // The plan generator stamped each GPU scan with the table function's unfiltered row count
-    // and any column widths its source could state (see scan_admission_hint). Rows never drop
-    // below the planner estimate; widths only replace the configured variable-width average.
-    // The hint also lists the columns the scan reads only for pushed-down filters, which it
-    // decodes but does not output.
-    auto const* gpu_scan = dynamic_cast<const op::scan::sirius_gpu_scan_operator*>(scan);
-    auto const& hint     = gpu_scan != nullptr ? gpu_scan->admission_hint() : no_hint;
-    if (hint.unfiltered_rows.has_value()) { ++scans_with_table_rows; }
-    if (std::ranges::any_of(hint.column_widths,
-                            [](auto const& width) { return width.has_value(); }) ||
-        std::ranges::any_of(hint.filter_only_columns,
-                            [](auto const& column) { return column.width.has_value(); })) {
-      ++scans_with_known_widths;
-    }
-
-    auto const rows = planner::admission_row_count(
-      static_cast<uint64_t>(scan->estimated_cardinality), hint.unfiltered_rows);
-    auto const bytes_per_row =
-      planner::scan_bytes_per_row(scan->types, hint, op_params.avg_variable_column_bytes);
-    estimates.push_back({rows, bytes_per_row});
-  }
-
-  // nullopt means at least one scan carried no usable row estimate; admit the full capped
-  // fleet rather than size the query from what is left.
-  auto const total_bytes = planner::total_scan_bytes(estimates);
-  if (!total_bytes.has_value()) { return gpu_ids; }
-
-  auto const k = planner::gpu_count_for_bytes(*total_bytes, bpg, n_gpus);
-  if (n_gpus > 1) {
-    SIRIUS_LOG_INFO("[gpu_alloc] estimated {} MiB over {} scan(s) -> {} of {} GPU(s)",
-                    *total_bytes / (1024 * 1024),
-                    scans.size(),
-                    k,
-                    n_gpus);
-  } else {
-    // Nothing was decided: the same line, as a diagnostic.
-    SIRIUS_LOG_DEBUG("[gpu_alloc] estimated {} MiB over {} scan(s) -> {} of {} GPU(s)",
-                     *total_bytes / (1024 * 1024),
-                     scans.size(),
-                     k,
-                     n_gpus);
-  }
-  SIRIUS_LOG_DEBUG(
-    "[gpu_alloc] estimate sources: {} of {} scan(s) sized from the table's unfiltered row count, "
-    "{} with column widths from Parquet footers or table statistics",
-    scans_with_table_rows,
-    scans.size(),
-    scans_with_known_widths);
-  if (static_cast<int>(gpu_ids.size()) > k) { gpu_ids.resize(static_cast<size_t>(k)); }
-  return gpu_ids;
-}
-
 std::shared_ptr<const telemetry::telemetry_context> get_telemetry_context_from_client_context(
   duckdb::ClientContext& context)
 {
@@ -402,7 +323,7 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   // matters: task_creator holds it, and create_query later reads it back for scan_manager.
   auto query_operator_params      = duckdb::query_operator_options(context);
   auto const full_gpu_count       = planner::runtime_gpu_ids(*sirius_ctx_ptr).size();
-  std::vector<int> active_gpu_ids = compute_admission_gpu_ids(
+  std::vector<int> active_gpu_ids = planner::admitted_gpu_ids(
     plan, planner::admission_candidate_gpu_ids(*sirius_ctx_ptr), *query_operator_params);
   sirius_ctx_ptr->get_task_creator().set_active_gpu_ids(query_id_, active_gpu_ids, full_gpu_count);
   // A scan may have built state at plan time for GPUs the estimate has now left out.

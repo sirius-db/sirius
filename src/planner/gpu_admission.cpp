@@ -17,6 +17,7 @@
 #include "planner/gpu_admission.hpp"
 
 #include "log/logging.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "op/sirius_physical_result_collector.hpp"
@@ -27,6 +28,8 @@
 
 #include <cucascade/memory/memory_space.hpp>
 #include <duckdb/common/column_index.hpp>
+#include <duckdb/common/error_data.hpp>
+#include <duckdb/common/exception.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/storage/statistics/base_statistics.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
@@ -63,16 +66,26 @@ void collect_gpu_scans(const op::sirius_physical_operator& node,
 
 namespace {
 
+/// Whether admission can plan around the failure of a statistics callback, sizing the scan
+/// without what the callback would have said. Not a cancelled query, and not DuckDB's internal and
+/// fatal errors: those are not statements about the statistics, and the caller rethrows them.
+bool can_plan_without(std::exception const& error)
+{
+  auto const type = duckdb::ErrorData(error).Type();
+  return type != duckdb::ExceptionType::INTERRUPT && type != duckdb::ExceptionType::INTERNAL &&
+         type != duckdb::ExceptionType::FATAL;
+}
+
 /// The table function's own row count, before filters; nullopt when it has no cardinality
-/// callback, the callback reports nothing or zero rows, or it throws.
+/// callback, the callback reports nothing or zero rows, or it fails in a way admission can plan
+/// around (can_plan_without).
 ///
 /// A Parquet scan answers here too, although the plan Sirius converts is a copy whose bind data
-/// has no open file (`copy_logical_plan`): `ParquetReadBindData::Copy` keeps the first file's row
-/// count, and `ParquetMultiFileInfo::GetCardinality` returns it for one file and, for several,
-/// the sum of the footers DuckDB has cached, or else an estimate from the first file (its rows
-/// per byte times the files' sizes, or its row count times the number of files, at least 1000 per
-/// file). That is an estimate of the unfiltered rows, so it is the fallback for a Parquet scan
-/// the footer pass did not cover.
+/// has no open file (`copy_logical_plan`): the bind data keeps the row count of the file DuckDB
+/// opened at bind, and DuckDB estimates the scan from it
+/// (`TableFunctionMultiFileWrapper::GetCardinality`: that count times the number of files left).
+/// It is an estimate of the unfiltered rows, not a count, even for one file, and it is the
+/// fallback for a Parquet scan the footer pass did not cover.
 ///
 /// Zero is not a count to size from: it is what a callback returns for a provably empty scan and
 /// what it can return when it has nothing to count, and admission treats a scan of zero rows as
@@ -88,6 +101,7 @@ std::optional<uint64_t> table_function_row_count(duckdb::ClientContext& context,
     if (rows.value_or(0) == 0) { return std::nullopt; }
     return rows;
   } catch (std::exception const& e) {
+    if (!can_plan_without(e)) { throw; }
     SIRIUS_LOG_DEBUG("gpu_admission: cardinality callback of {} threw: {}",
                      scan.function.GetName().GetIdentifierName(),
                      e.what());
@@ -165,6 +179,7 @@ std::optional<uint64_t> table_function_max_string_bytes(duckdb::ClientContext& c
       return static_cast<uint64_t>(duckdb::StringStats::MaxStringLength(*stats));
     }
   } catch (std::exception const& e) {
+    if (!can_plan_without(e)) { throw; }
     SIRIUS_LOG_DEBUG("gpu_admission: statistics callback of {} threw for column {}: {}",
                      function.GetName().GetIdentifierName(),
                      column,
@@ -197,11 +212,14 @@ op::scan::scan_admission_hint derive_scan_admission_hint(duckdb::ClientContext& 
   // Bytes per row of table column `column`, read as `type`, where a source states one.
   auto const width_of = [&](duckdb::column_t column,
                             sirius::logical_type const& type) -> std::optional<uint64_t> {
-    if (type.is_fixed_width()) { return std::nullopt; }
     if (column < footer_sizes.size() && footer_rows.has_value()) {
-      // The rows of the files and row groups that state no size keep the configured average.
-      if (auto const width = blended_string_width(
-            footer_sizes[column].bytes, footer_sizes[column].rows, *footer_rows, avg_var_bytes)) {
+      // For a scalar string only. The rows of the files and row groups that state no size keep
+      // the configured average.
+      if (auto const width = footer_string_width(type,
+                                                 footer_sizes[column].bytes,
+                                                 footer_sizes[column].rows,
+                                                 *footer_rows,
+                                                 avg_var_bytes)) {
         return width;
       }
     }
@@ -255,6 +273,81 @@ std::vector<int> runtime_gpu_ids(duckdb::SiriusContext& runtime)
 std::vector<int> admission_candidate_gpu_ids(duckdb::SiriusContext& runtime)
 {
   return apply_gpu_cap(runtime_gpu_ids(runtime), runtime.get_config().gpus_per_query());
+}
+
+std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
+                                  std::vector<int> gpu_ids,
+                                  const operator_params& op_params)
+{
+  auto const bpg    = op_params.admission_bytes_per_gpu;
+  auto const n_gpus = static_cast<int>(gpu_ids.size());
+  // On a single GPU the estimate cannot change the allocation, so it is computed only when DEBUG
+  // logging is on: the `[gpu_alloc] estimated` line is how the estimate is checked against real
+  // scan sizes, and single-GPU hosts are where that check usually runs. The plan generator
+  // collected the scans' admission hints under the same condition.
+  if (!admission_estimate_needed(
+        bpg, gpu_ids.size(), sirius::log::get_sink()->should_log(sirius::log::level::debug))) {
+    return gpu_ids;
+  }
+
+  std::vector<const op::sirius_physical_operator*> scans;
+  collect_gpu_scans(plan, scans);
+  std::vector<scan_estimate> estimates;
+  estimates.reserve(scans.size());
+  std::size_t scans_with_table_rows   = 0;
+  std::size_t scans_with_known_widths = 0;
+  op::scan::scan_admission_hint const no_hint{};
+  for (auto const* scan : scans) {
+    // The plan generator stamped each GPU scan with the table function's unfiltered row count
+    // and any column widths its source could state (see scan_admission_hint). Rows never drop
+    // below the planner estimate; widths only replace the configured variable-width average.
+    // The hint also lists the columns the scan reads only for pushed-down filters, which it
+    // decodes but does not output.
+    auto const* gpu_scan = dynamic_cast<const op::scan::sirius_gpu_scan_operator*>(scan);
+    auto const& hint     = gpu_scan != nullptr ? gpu_scan->admission_hint() : no_hint;
+    if (hint.unfiltered_rows.has_value()) { ++scans_with_table_rows; }
+    if (std::ranges::any_of(hint.column_widths,
+                            [](auto const& width) { return width.has_value(); }) ||
+        std::ranges::any_of(hint.filter_only_columns,
+                            [](auto const& column) { return column.width.has_value(); })) {
+      ++scans_with_known_widths;
+    }
+
+    auto const rows =
+      admission_row_count(static_cast<uint64_t>(scan->estimated_cardinality), hint.unfiltered_rows);
+    auto const bytes_per_row =
+      scan_bytes_per_row(scan->types, hint, op_params.avg_variable_column_bytes);
+    estimates.push_back({rows, bytes_per_row});
+  }
+
+  // nullopt means at least one scan carried no usable row estimate; admit the full capped
+  // fleet rather than size the query from what is left.
+  auto const total_bytes = total_scan_bytes(estimates);
+  if (!total_bytes.has_value()) { return gpu_ids; }
+
+  auto const k = gpu_count_for_bytes(*total_bytes, bpg, n_gpus);
+  if (n_gpus > 1) {
+    SIRIUS_LOG_INFO("[gpu_alloc] estimated {} MiB over {} scan(s) -> {} of {} GPU(s)",
+                    *total_bytes / (1024 * 1024),
+                    scans.size(),
+                    k,
+                    n_gpus);
+  } else {
+    // Nothing was decided: the same line, as a diagnostic.
+    SIRIUS_LOG_DEBUG("[gpu_alloc] estimated {} MiB over {} scan(s) -> {} of {} GPU(s)",
+                     *total_bytes / (1024 * 1024),
+                     scans.size(),
+                     k,
+                     n_gpus);
+  }
+  SIRIUS_LOG_DEBUG(
+    "[gpu_alloc] estimate sources: {} of {} scan(s) sized from the table's unfiltered row count, "
+    "{} with column widths from Parquet footers or table statistics",
+    scans_with_table_rows,
+    scans.size(),
+    scans_with_known_widths);
+  if (static_cast<int>(gpu_ids.size()) > k) { gpu_ids.resize(static_cast<size_t>(k)); }
+  return gpu_ids;
 }
 
 bool admission_estimate_needed(duckdb::ClientContext& context)

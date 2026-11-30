@@ -21,7 +21,9 @@
 #include "utils/parquet_fixture_utils.hpp"
 
 #include <duckdb.hpp>  // IWYU pragma: keep
+#include <duckdb/common/exception.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
+#include <duckdb/storage/statistics/base_statistics.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
 #include <parquet_types.h>
 
@@ -40,6 +42,7 @@ using sirius::planner::admission_row_count;
 using sirius::planner::apply_gpu_cap;
 using sirius::planner::blended_string_width;
 using sirius::planner::estimate_bytes_per_row;
+using sirius::planner::footer_string_width;
 using sirius::planner::gpu_count_for_bytes;
 using sirius::planner::scan_bytes_per_row;
 using sirius::planner::scan_estimate;
@@ -263,6 +266,21 @@ TEST_CASE("blended_string_width charges the average only to the rows without a k
   CHECK_FALSE(blended_string_width(k_max, 2, 2, k_avg_var).has_value());
   CHECK_FALSE(blended_string_width(0, k_max / 2, k_max / 2, k_avg_var).has_value());
   CHECK_FALSE(blended_string_width(0, 1, k_max, k_avg_var).has_value());
+}
+
+TEST_CASE("footer_string_width sizes a scalar string column only", "[admission_estimator]")
+{
+  // 100 bytes over 10 rows, all stated: 10 bytes a row plus the four-byte offset.
+  CHECK(footer_string_width(logical_type::make(type_id::VARCHAR), 100, 10, 10, k_avg_var) ==
+        uint64_t{14});
+  // A nested column needs more than string offsets, whatever its leaf states.
+  for (auto const nested : {type_id::LIST, type_id::STRUCT, type_id::ARRAY}) {
+    CHECK_FALSE(
+      footer_string_width(logical_type::make(nested), 100, 10, 10, k_avg_var).has_value());
+  }
+  // Nothing stated: the caller keeps the configured average.
+  CHECK_FALSE(
+    footer_string_width(logical_type::make(type_id::VARCHAR), 0, 0, 10, k_avg_var).has_value());
 }
 
 TEST_CASE("admission collects scan facts only for a query it will size", "[gpu_admission]")
@@ -490,6 +508,32 @@ TEST_CASE("admission reads a DuckDB table's longest string from its statistics",
   no_statistics.statistics          = nullptr;
   no_statistics.statistics_extended = nullptr;
   CHECK_FALSE(table_function_max_string_bytes(context, no_statistics, bind_data, 1).has_value());
+
+  // A callback that fails with an ordinary error leaves the width unknown ...
+  auto unavailable = get->function;
+  unavailable.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw duckdb::IOException("statistics unavailable");
+  };
+  CHECK_FALSE(table_function_max_string_bytes(context, unavailable, bind_data, 1).has_value());
+  // ... but a cancelled query is not a missing statistic, and neither is an internal error.
+  auto interrupted = get->function;
+  interrupted.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw duckdb::InterruptException();
+  };
+  CHECK_THROWS_AS(table_function_max_string_bytes(context, interrupted, bind_data, 1),
+                  duckdb::InterruptException);
+  auto broken = get->function;
+  broken.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw duckdb::Exception(duckdb::ExceptionType::INTERNAL, "statistics are inconsistent");
+  };
+  CHECK_THROWS_AS(table_function_max_string_bytes(context, broken, bind_data, 1),
+                  duckdb::Exception);
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
@@ -546,6 +590,22 @@ TEST_CASE("Parquet admission reads the decoded string sizes a footer states", "[
       REQUIRE(nested.size() == 1);
       CHECK(nested[0] == string_size{});
     }
+  }
+  SECTION("a top-level repeated byte array is told apart by the scan's type")
+  {
+    // `repeated binary tags (UTF8)`, the one-level list encoding, with one element per row: a
+    // one-component path and one value per row, so the footer states a size for it like for a
+    // string column.
+    metadata.__set_row_groups(
+      {admission_string_group(10, 100, Encoding::PLAIN, duckdb::vector<std::string>{"tags"})});
+    auto const repeated = parquet_string_sizes(metadata, 1);
+    REQUIRE(repeated.size() == 1);
+    CHECK(repeated[0] == string_size{100, 10});
+    // The scan reads it as LIST<VARCHAR>, which needs list offsets too: the size is not used.
+    CHECK_FALSE(
+      footer_string_width(
+        logical_type::make(type_id::LIST), repeated[0].bytes, repeated[0].rows, 10, k_avg_var)
+        .has_value());
   }
   SECTION("malformed and multi-leaf metadata cannot supply a size")
   {
