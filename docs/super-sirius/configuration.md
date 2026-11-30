@@ -106,7 +106,7 @@ scripts with nothing applied. See the
 sirius:
   distributed:
     cluster: tpch
-    gateway: { min_ranks: 8, networks: 10.87.140.0/24 }
+    gateway: { min_workers: 8, networks: 10.87.140.0/24 }
     node: { gpus: all }
 ```
 
@@ -484,7 +484,7 @@ The `sirius.executor.scan_manager` block configures the scan-metadata thread poo
 | `backend` | enum: `native` | `native` | IO backend for reads. `native` uses cuCascade's native IO stack: io_uring for local paths and native REST (HTTP/1.1 over io_uring, with kTLS or user-space TLS) for `s3://`, including S3 listing and globs. `sirius` remains a deprecated alias of `native`. `backend: kvikio` and any `scan_manager.kvikio` block are rejected with an error to use `native`; they are not accepted as aliases. Values are lowercase. |
 | `uring_n_reactors` | int (**> 0**) | 2 if T < 32, otherwise 4 | Number of uring reactors for local-disk reads. Each reactor is one worker thread with its own io_uring ring and request queue, and allocates its own pinned staging from the host memory space when the IO context starts: 64 MiB of whole host blocks (at most 64 slots, at least one block). |
 | `rest_n_reactors` | int (**>= 0**) | kTLS loaded: one per steered NIC IRQ CPU when there are fewer than 16, else clamp(floor(T/6), 4, 16); no kTLS: clamp(floor(T/6), 8, 16) | Number of REST reactors for object-store (`s3://`) reads, each one worker thread with its own io_uring ring and HTTP/1.1 connection pool. The count is per routed REST context and shared by all GPUs, not a process total: each distinct resolved object-store configuration (a different endpoint or credentials) builds its own context, so two resident configurations with `rest_n_reactors: 2` and `rest.max_connections: 64` hold 4 reactors and 256 connection slots. `0` sizes each pool from the egress NIC (`rest.interface`, else the default route's interface): when the NIC's queue IRQs are steered to a strict subset of its NUMA node's cores, one reactor per distinct IRQ CPU, each pinned to that CPU (`rest.pin_to_irq_cpus`); otherwise 2 unpinned reactors. A pinned reactor keeps its inherited scheduling priority unless `rest.raise_reactor_priority` is set. Pinning never widens the process's inherited CPU affinity. Unnamed, the count depends on whether cuCascade's topology reports kernel TLS loaded (`system_topology_info::kernel_tls.loaded`: the kernel `tls` module loaded or built in). With kTLS, when the egress NIC's queue IRQs are also steered to a strict subset of its NUMA node's cores on fewer than 16 CPUs, the count is the number of IRQ CPUs, at least 4 (the reactors are pinned round-robin onto those CPUs); otherwise it is clamp(floor(T/6), 4, 16). Without kTLS it is clamp(floor(T/6), 8, 16): user-space TLS costs the reactor threads CPU per byte. A named count, `0` included, is used as written. |
-| `reserve_rest_reactor_cpus` | bool | true | Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator, downgrade) off the CPUs the REST reactors pin to, so those CPUs carry only the NIC's interrupts and the reactors. The CPUs come from cuCascade's `planned_reactor_cpus` at startup; no effect when the reactors run unpinned. A pool whose configured `cpu_affinity` lies entirely on reactor CPUs keeps it, and a GPU pipeline executor whose GPU has no local core left in the pool keeps the pool's CPUs. A REST context first used from a restricted pool thread (e.g. a deferred Puffin read on a metadata worker) is built under the saved rank startup mask, so it pins the same way while preserving the caller's CUDA and thread-local context. |
+| `reserve_rest_reactor_cpus` | bool | true | Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator, downgrade) off the CPUs the REST reactors pin to, so those CPUs carry only the NIC's interrupts and the reactors. The CPUs come from cuCascade's `planned_reactor_cpus` at startup; no effect when the reactors run unpinned. A pool whose configured `cpu_affinity` lies entirely on reactor CPUs keeps it, and a GPU pipeline executor whose GPU has no local core left in the pool keeps the pool's CPUs. A REST context first used from a restricted pool thread (e.g. a deferred Puffin read on a metadata worker) is built under the saved process startup mask, so it pins the same way while preserving the caller's CUDA and thread-local context. |
 | `httpfs_external_file_cache` | bool | false | Whether DuckDB's external file cache (EFC) may keep what DuckDB reads through Sirius's S3 file system: bind-time footer reads, the footer-statistics pass with `sirius_analyze_parquet` and `pin_table`, and the CPU Parquet delete reader. With `false`, DuckDB requests the needed ranges and retains no EFC byte blocks; the probe stash and metadata caches remain separate. With `true`, DuckDB may fetch an object no larger than its remote cache block (`external_file_cache_remote_max_block_size`, 2 MiB by default) whole, which after a footer probe requires another data GET when the whole-file range is not already in the stash, and it can serve a later read of the unchanged object from the cache; without it, a planning that reads an Iceberg Parquet position-delete file through the CPU reader can fetch the same bytes again. ETag and size checks are unaffected, and so is DuckDB's `enable_external_file_cache` for other file systems. Taken when a file is opened: set it in the configuration the database starts with. GPU Parquet column-data reads use cuCascade directly and are not affected. |
 | `max_readahead_scans` | int | — (unset) | Scans the readahead may keep in flight, and the switch that runs it at all. See below. |
 | `readahead_strategy` | enum: `eager`, `opportunistic` | — (unset) | When the readahead issues. Unset takes the serving backend's own preference: `eager` for object-store (REST) reads, `opportunistic` for local (uring) ones. Values are lowercase. |
@@ -1315,21 +1315,21 @@ registered.
 Distributed execution is experimental: these settings can change or go away between releases.
 
 See [Distributed Execution](distributed-sirius.md). The exchange belongs to the process, not the
-connection: with `sirius_exchange_peers` already set, `SET sirius_exchange_rank` connects it and
+connection: with `sirius_exchange_peers` already set, `SET sirius_exchange_worker` connects it and
 waits for every peer; set the other way round, the first distributed query connects it. Once it is
 connected, none of these settings can change, on any connection.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `sirius_exchange_peers` | `''` | `host:port` of every rank's exchange listener, comma-separated in rank order. Empty, or one entry, runs in one process. |
-| `sirius_exchange_rank` | 0 | This process's position in `sirius_exchange_peers`. |
-| `sirius_exchange_host_staging` | `auto` | How exchange writes reach a peer. `auto`: over the NVLink fabric where it reaches the peer (`sirius_exchange_mnnvl`), else over TCP lanes to ranks on other hosts, and through a pinned shared-memory mirror to same-host GPUs without peer access, or, from a GPU without NVLink on a host of more than two ranks, to same-host peers that keep a mirror. `never`: the fabric where it reaches the peer, else NIXL to every peer, other hosts included. `always`: the mirror for every same-host peer and TCP lanes to other hosts, also where the fabric reaches. `remote`: TCP lanes to every peer (tests). On a cluster with RDMA between hosts and no fabric memory, set `never`: direct NIXL writes are faster than lanes there. Same on every rank; set it before `sirius_exchange_rank`, which connects. |
-| `sirius_exchange_mnnvl` | `auto` | `auto`, `require` or `off` put the exchange's rings in fabric memory, so that GPUs on other nodes of the NVLink domain write them over NVLink. `auto` falls back to `cudaMalloc` with a warning; `require` fails instead. Same on every rank. |
-| `sirius_exchange_frame_bytes` | 8388608 | The exchange's frame size; a positive multiple of 256 up to 1 GiB. One write covers up to half of the smaller of a peer's receive frames and the send frames, or one frame over TCP lanes. For NVLink between nodes use 16777216, with 32 send frames and 16 receive frames per peer. Same on every rank. |
-| `sirius_exchange_send_frames` | 16 | Send frames, shared by all peers; they bound the bytes in flight. Same on every rank. |
-| `sirius_exchange_recv_frames_per_peer` | 8 | Receive frames (credits) each peer may fill; ring memory grows with this times the peers. A TCP lane carries one frame, so fewer frames than lanes leave lanes idle. Same on every rank. |
-| `sirius_exchange_tcp_lanes` | 0 | TCP lanes per rank to ranks on other hosts (at most 64). 0 shares 16 among the ranks on this host, at least 2 each. Set it before `sirius_exchange_rank`. |
-| `sirius_distributed_query_id` | 0 | Number of the next distributed query, which numbers its exchange streams. Set by the [gateway](distributed-gateway.md) on every rank; it must increase, and gaps are fine. 0 numbers queries per process. |
+| `sirius_exchange_peers` | `''` | `host:port` of every worker's exchange listener, comma-separated in worker order. Empty, or one entry, runs in one process. |
+| `sirius_exchange_worker` | 0 | This process's position in `sirius_exchange_peers`. |
+| `sirius_exchange_host_staging` | `auto` | How exchange writes reach a peer. `auto`: over the NVLink fabric where it reaches the peer (`sirius_exchange_mnnvl`), else over TCP lanes to workers on other hosts, and through a pinned shared-memory mirror to same-host GPUs without peer access, or, from a GPU without NVLink on a host of more than two workers, to same-host peers that keep a mirror. `never`: the fabric where it reaches the peer, else NIXL to every peer, other hosts included. `always`: the mirror for every same-host peer and TCP lanes to other hosts, also where the fabric reaches. `remote`: TCP lanes to every peer (tests). On a cluster with RDMA between hosts and no fabric memory, set `never`: direct NIXL writes are faster than lanes there. Same on every worker; set it before `sirius_exchange_worker`, which connects. |
+| `sirius_exchange_mnnvl` | `auto` | `auto`, `require` or `off` put the exchange's rings in fabric memory, so that GPUs on other nodes of the NVLink domain write them over NVLink. `auto` falls back to `cudaMalloc` with a warning; `require` fails instead. Same on every worker. |
+| `sirius_exchange_frame_bytes` | 8388608 | The exchange's frame size; a positive multiple of 256 up to 1 GiB. One write covers up to half of the smaller of a peer's receive frames and the send frames, or one frame over TCP lanes. For NVLink between nodes use 16777216, with 32 send frames and 16 receive frames per peer. Same on every worker. |
+| `sirius_exchange_send_frames` | 16 | Send frames, shared by all peers; they bound the bytes in flight. Same on every worker. |
+| `sirius_exchange_recv_frames_per_peer` | 8 | Receive frames (credits) each peer may fill; ring memory grows with this times the peers. A TCP lane carries one frame, so fewer frames than lanes leave lanes idle. Same on every worker. |
+| `sirius_exchange_tcp_lanes` | 0 | TCP lanes per worker to workers on other hosts (at most 64). 0 shares 16 among the workers on this host, at least 2 each. Set it before `sirius_exchange_worker`. |
+| `sirius_distributed_query_id` | 0 | Number of the next distributed query, which numbers its exchange streams. Set by the [gateway](distributed-gateway.md) on every worker; it must increase, and gaps are fine. 0 numbers queries per process. |
 
 ### Pinned Tables
 
@@ -1541,7 +1541,7 @@ is 18; after discovering eligible domains, initialization
 raises that default if necessary to provide at least one worker per domain. An explicitly
 supplied value is never raised: initialization rejects it when it cannot cover all eligible
 domains. Each worker binds once, before accepting work; there is no per-operation affinity
-guard or extra coalescing pool. cuCascade discovers the rank's main-thread CPU affinity
+guard or extra coalescing pool. cuCascade discovers the worker's main-thread CPU affinity
 and its effective cgroup v2 CPU allowance. Configuration resolution saves their intersection
 as the startup CPU boundary shared by metadata placement, worker startup and lazy REST and
 exchange construction. GPU-local CPU sets and explicit pool affinity may narrow this boundary;
@@ -1549,7 +1549,7 @@ they cannot expand it. Reserved REST-reactor CPUs remain excluded from worker po
 to the documented explicit-affinity fallback.
 
 A `taskset` or `numactl --cpunodebind` launch is honored through the main thread's mask, even
-when several ranks share a broader cgroup. A later single-CPU DuckDB worker mask does not
+when several workers share a broader cgroup. A later single-CPU DuckDB worker mask does not
 replace that boundary. Capture occurs at engine configuration resolution: the embedder must
 preserve the launch mask on the main thread until then. Changing the main thread's affinity
 before capture changes the boundary; this mechanism cannot reconstruct historical launch
@@ -1566,7 +1566,7 @@ unavailable, it retains the main-thread affinity with a diagnostic. If the main 
 cannot be read, it falls back to caller affinity with a diagnostic. A known empty intersection
 fails initialization; no broader mask is substituted. Missing GPU-local topology uses the
 permitted CPU boundary and reports the locality fallback. CPU restrictions do not select GPUs
-or change memory-binding policy, and ranks sharing a socket are not automatically assigned
+or change memory-binding policy, and workers sharing a socket are not automatically assigned
 exclusive CPU or memory shares.
 
 Each preparation source selects a stable coalescing domain from the query's eligible GPU

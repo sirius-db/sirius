@@ -270,12 +270,12 @@ struct operator_params {
     return memory::saturating_mul(4, scan_task_batch_size);
   }
 
-  /// Distributed execution: "host:port" of every rank's exchange listener, indexed by rank.
-  /// Fewer than two run in one process. Every rank runs the same SQL over every file of each table
-  /// and scans its own share of the files; rank 0 returns the result.
+  /// Distributed execution: "host:port" of every worker's exchange listener, indexed by worker.
+  /// Fewer than two run in one process. Every worker runs the same SQL over every file of each
+  /// table and scans its own share of the files; worker 0 returns the result.
   std::vector<std::string> exchange_peers;
-  /// This process's rank among exchange_peers.
-  uint32_t exchange_rank = 0;
+  /// This process's position among exchange_peers.
+  uint32_t exchange_worker = 0;
   /// Distributed execution: "auto", "always", "never" or "remote" host-stage the exchange's writes
   /// to peers (sirius::exchange::host_staging).
   exchange::host_staging exchange_host_staging = exchange::host_staging::automatic;
@@ -289,15 +289,15 @@ struct operator_params {
   /// Distributed execution: receive frames (credits) each peer may fill; over TCP lanes, one per
   /// lane in flight.
   uint32_t exchange_recv_frames_per_peer = 8;
-  /// Distributed execution: TCP lanes per rank to ranks on other hosts; 0 shares 16 among the
-  /// ranks on this host.
+  /// Distributed execution: TCP lanes per worker to workers on other hosts; 0 shares 16 among the
+  /// workers on this host.
   uint32_t exchange_tcp_lanes = 0;
 
   /// Nonzero: the number of the next distributed query, set by a gateway that numbers every
-  /// rank's queries. Must increase; zero numbers queries per process.
+  /// worker's queries. Must increase; zero numbers queries per process.
   uint64_t distributed_query_id = 0;
 
-  /// More than one rank: plans are split across processes and exchange rows.
+  /// More than one worker: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
 
   /// Emit build-key min/max filters in addition to membership filters.
@@ -622,7 +622,7 @@ struct sirius_config {
 
   [[nodiscard]] const exec::thread_pool_config& get_gpu_pipeline_executor_config() const noexcept;
 
-  /// Rank CPU boundary shared by pool startup, metadata placement and lazy I/O/exchange.
+  /// Process CPU boundary shared by pool startup, metadata placement and lazy I/O/exchange.
   [[nodiscard]] const std::vector<int>& get_startup_cpus() const noexcept
   {
     return _scan_manager_config.startup_cpus;
@@ -630,7 +630,7 @@ struct sirius_config {
 
   /// Startup CPUs for unconfigured worker/management and exchange threads, excluding
   /// reserved reactor CPUs when any were reserved. Explicit pool masks remain authoritative
-  /// within the rank boundary.
+  /// within the process boundary.
   [[nodiscard]] std::vector<int> get_worker_startup_cpus() const;
 
   /// CPUs reserved for the pinned REST reactors and kept out of every Sirius

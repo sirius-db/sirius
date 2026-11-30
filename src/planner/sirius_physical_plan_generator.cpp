@@ -362,7 +362,7 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       throw std::runtime_error(
         "[sirius_physical_plan_generator::build_parquet_table_info] No input files to scan");
     }
-    assign_files_to_rank(*info, std::move(resolved_file_paths), op_params);
+    assign_files_to_worker(*info, std::move(resolved_file_paths), op_params);
   }
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
@@ -2424,7 +2424,8 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       sirius_ctx->physical_counters()->after_lowering_for_testing)
     sirius_ctx->physical_counters()->after_lowering_for_testing();
   if (op_params.distributed()) {
-    // The scans above took this rank's share; without the exchanges each rank's answer is partial.
+    // The scans above took this worker's share; without the exchanges each worker's answer is
+    // partial.
     if (!sirius_ctx) {
       throw sirius::internal_exception(
         "distributed execution: sirius_exchange_peers set on a connection without Sirius state");

@@ -66,7 +66,7 @@ std::string setting(ClientContext& context, char const* name, std::string fallba
 constexpr std::array<char const*, 7> credential_words{
   "secret", "token", "password", "key_id", "access_key", "connection_string", "credential"};
 
-/// Whether a fresh rank must see the effect of @p stmt again: everything but a read. A SELECT
+/// Whether a fresh worker must see the effect of @p stmt again: everything but a read. A SELECT
 /// is no read when one of its CTEs is DML or a COPY, and neither is an EXPLAIN ANALYZE of a
 /// statement that changes state, which runs it.
 bool changes_state(duckdb::SQLStatement& stmt)
@@ -99,7 +99,8 @@ bool changes_state(std::string const& sql)
   });
 }
 
-/// The number of statements in @p sql; 0 for a text that does not parse, which every rank refuses.
+/// The number of statements in @p sql; 0 for a text that does not parse, which every worker
+/// refuses.
 duckdb::idx_t statement_count(std::string const& sql)
 {
   duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
@@ -163,7 +164,7 @@ constexpr std::string_view entry_mark = "-- entry ";
 void save_ddl_log(std::filesystem::path const& file, std::vector<log_entry> const& log)
 {
   std::string text =
-    "-- The sirius_gateway DDL log, replayed on every start of the ranks. Statements with "
+    "-- The sirius_gateway DDL log, replayed on every start of the workers. Statements with "
     "credentials are not saved.\n";
   for (auto const& entry : log) {
     if (entry.secret) { continue; }
@@ -217,7 +218,7 @@ std::vector<log_entry> load_ddl_log(std::filesystem::path const& file)
   return log;
 }
 
-/// Saves @p log to @p file, if set. Its statements already ran on every rank, so a failure to
+/// Saves @p log to @p file, if set. Its statements already ran on every worker, so a failure to
 /// save is reported, not thrown: returns the error, also written to the gateway's stderr.
 std::string try_save_ddl_log(std::filesystem::path const& file, std::vector<log_entry> const& log)
 {
@@ -233,7 +234,7 @@ std::string try_save_ddl_log(std::filesystem::path const& file, std::vector<log_
 }
 
 /// Whether @p sql only reads the catalog: SELECTs that write nothing and whose every source, at
-/// any depth, is a `duckdb_*()`, `pragma_*()` or `sirius_rank_info()` table function or one of
+/// any depth, is a `duckdb_*()`, `pragma_*()` or `sirius_worker_info()` table function or one of
 /// the statement's CTEs. Quack sends such reads on every client's ATTACH. @p touches is set when
 /// one of those functions is read, which `SELECT 1` does not.
 bool reads_only_catalog(std::string const& sql, bool* touches = nullptr)
@@ -256,7 +257,7 @@ bool reads_only_catalog(std::string const& sql, bool* touches = nullptr)
     if (facts.reads_table || facts.writes) { return false; }
     for (auto const& name : facts.table_functions) {
       if (!duckdb::StringUtil::StartsWith(name, "duckdb_") &&
-          !duckdb::StringUtil::StartsWith(name, "pragma_") && name != "sirius_rank_info") {
+          !duckdb::StringUtil::StartsWith(name, "pragma_") && name != "sirius_worker_info") {
         return false;
       }
       if (touches) { *touches = true; }
@@ -265,9 +266,9 @@ bool reads_only_catalog(std::string const& sql, bool* touches = nullptr)
   return true;
 }
 
-std::shared_ptr<rank_result> collect(duckdb::QueryResult& query)
+std::shared_ptr<worker_result> collect(duckdb::QueryResult& query)
 {
-  auto result   = std::make_shared<rank_result>();
+  auto result   = std::make_shared<worker_result>();
   result->types = query.GetTypes();
   for (auto const& name : query.GetNames()) {
     result->names.push_back(name.GetIdentifierName());
@@ -278,23 +279,24 @@ std::shared_ptr<rank_result> collect(duckdb::QueryResult& query)
   return result;
 }
 
-/// The rank another rank's error names as the one that failed first, if any: peers see a rank's
-/// failure as "exchange: query K failed on rank R: ..." or "exchange: rank R failed: ...".
-std::optional<uint32_t> blamed_rank(std::string const& message)
+/// The worker another worker's error names as the one that failed first, if any: peers see a
+/// worker's failure as "exchange: query K failed on worker R: ..." or "exchange: worker R failed:
+/// ...".
+std::optional<uint32_t> blamed_worker(std::string const& message)
 {
   // At most 9 digits, so that the number always fits.
-  static std::regex const query_failed{R"(failed on rank (\d{1,9}))"};
-  static std::regex const rank_failed{R"(exchange: rank (\d{1,9}) failed)"};
+  static std::regex const query_failed{R"(failed on worker (\d{1,9}))"};
+  static std::regex const worker_failed{R"(exchange: worker (\d{1,9}) failed)"};
   std::smatch match;
   if (std::regex_search(message, match, query_failed) ||
-      std::regex_search(message, match, rank_failed)) {
+      std::regex_search(message, match, worker_failed)) {
     return static_cast<uint32_t>(std::stoul(match[1].str()));
   }
   return std::nullopt;
 }
 
-/// The error to report, prefixed with its rank: following each error's "failed on rank R" to
-/// the rank whose own error does not blame another one. @p errors has one entry per rank.
+/// The error to report, prefixed with its worker: following each error's "failed on worker R" to
+/// the worker whose own error does not blame another one. @p errors has one entry per worker.
 duckdb::ErrorData root_cause(std::vector<std::optional<duckdb::ErrorData>> const& errors)
 {
   uint32_t at = 0;
@@ -302,45 +304,45 @@ duckdb::ErrorData root_cause(std::vector<std::optional<duckdb::ErrorData>> const
     ++at;
   }
   for (std::size_t hops = 0; hops < errors.size(); ++hops) {
-    auto const blamed = blamed_rank(errors[at]->RawMessage());
+    auto const blamed = blamed_worker(errors[at]->RawMessage());
     if (!blamed || *blamed == at || *blamed >= errors.size() || !errors[*blamed]) { break; }
     at = *blamed;
   }
   return duckdb::ErrorData(errors[at]->Type(),
-                           "rank " + std::to_string(at) + ": " + errors[at]->RawMessage());
+                           "worker " + std::to_string(at) + ": " + errors[at]->RawMessage());
 }
 
-/// Whether @p message reports that the exchange itself failed on a rank: its transport is gone
-/// for every later query, so the ranks must restart.
+/// Whether @p message reports that the exchange itself failed on a worker: its transport is gone
+/// for every later query, so the workers must restart.
 bool transport_failed(std::string const& message)
 {
   static constexpr std::array<char const*, 4> markers{
-    "exchange: the transport to the other ranks failed",
+    "exchange: the transport to the other workers failed",
     "exchange: no progress for",
     "exchange: a write to a peer failed",
     "exchange: shut down with the Sirius context"};
-  static std::regex const rank_failed{R"(exchange: rank \d+ failed:)"};
+  static std::regex const worker_failed{R"(exchange: worker \d+ failed:)"};
   return std::any_of(
            markers.begin(),
            markers.end(),
            [&](char const* marker) { return message.find(marker) != std::string::npos; }) ||
-         std::regex_search(message, rank_failed);
+         std::regex_search(message, worker_failed);
 }
 
-/// Whether @p message says the gateway could not reach the rank at all: its process or its
-/// forwarded port is gone, so the rank is lost.
-bool rank_unreachable(std::string const& message)
+/// Whether @p message says the gateway could not reach the worker at all: its process or its
+/// forwarded port is gone, so the worker is lost.
+bool worker_unreachable(std::string const& message)
 {
   return message.find("Failed to send message") != std::string::npos ||
          message.find("Invalid connection id") != std::string::npos;
 }
 
-/// Whether @p message is a rank's connect giving up on peers it never heard from: what the other
-/// ranks report when one rank was refused before it listened, so never the cause when another
+/// Whether @p message is a worker's connect giving up on peers it never heard from: what the other
+/// workers report when one worker was refused before it listened, so never the cause when another
 /// error is at hand.
 bool waited_for_peers(std::string const& message)
 {
-  return message.find("exchange NIXL: rank ") != std::string::npos &&
+  return message.find("exchange NIXL: worker ") != std::string::npos &&
          message.find(" peers in ") != std::string::npos;
 }
 
@@ -354,10 +356,10 @@ struct fan_out_shared {
     std::optional<duckdb::ErrorData> error;
     bool done = false;  // under mutex
   };
-  explicit fan_out_shared(std::size_t ranks) : calls(ranks), remaining(ranks) {}
+  explicit fan_out_shared(std::size_t workers) : calls(workers), remaining(workers) {}
 
   std::vector<call> calls;
-  /// Set once the statement is cancelled: no rank starts another statement of its list.
+  /// Set once the statement is cancelled: no worker starts another statement of its list.
   std::atomic<bool> cancel{false};
   std::mutex mutex;
   std::condition_variable changed;
@@ -373,7 +375,7 @@ void run_call(fan_out_shared& shared, std::size_t index)
     for (auto const& sql : call.statements) {
       if (shared.cancel) {
         error = duckdb::ErrorData(duckdb::ExceptionType::INTERRUPT,
-                                  "cancelled before this rank started it");
+                                  "cancelled before this worker started it");
         break;
       }
       result = call.channel->Query(sql);
@@ -393,14 +395,14 @@ void run_call(fan_out_shared& shared, std::size_t index)
   shared.changed.notify_all();
 }
 
-/// Sends quack_cancel every 100 ms to one rank while its call is still running, until told to
-/// stop. A cancel to a rank that does not answer blocks, so each rank has its own, apart from
+/// Sends quack_cancel every 100 ms to one worker while its call is still running, until told to
+/// stop. A cancel to a worker that does not answer blocks, so each worker has its own, apart from
 /// the fan-out, which never waits on them for long.
 struct canceller {
   std::shared_ptr<fan_out_shared> shared;
-  std::size_t index = 0;  // of the rank's call in shared->calls
+  std::size_t index = 0;  // of the worker's call in shared->calls
   std::string catalog;
-  std::string session;  // the rank session's Quack connection id
+  std::string session;  // the worker session's Quack connection id
   std::atomic<bool> stop{false};
   std::mutex mutex;
   std::condition_variable finished_cv;
@@ -442,15 +444,15 @@ char const* to_string(cluster_state state)
   return "unknown";
 }
 
-std::vector<std::string> rank_setup_sql(start_options const& options,
-                                        std::string const& peers,
-                                        uint32_t index)
+std::vector<std::string> worker_setup_sql(start_options const& options,
+                                          std::string const& peers,
+                                          uint32_t index)
 {
   std::vector<std::string> sql;
   if (!options.sirius_extension.empty()) {
     sql.push_back("SET enable_duckdb_fallback = false");
-    // The same on every rank: two ranks that would reach each other in different ways never
-    // finish connecting. With 'auto', ranks tell other hosts apart by boot id and reach them
+    // The same on every worker: two workers that would reach each other in different ways never
+    // finish connecting. With 'auto', workers tell other hosts apart by boot id and reach them
     // over the NVLink fabric where it reaches, else over TCP lanes.
     sql.push_back("SET sirius_exchange_host_staging = " +
                   KeywordHelper::WriteQuoted(options.host_staging));
@@ -461,9 +463,9 @@ std::vector<std::string> rank_setup_sql(start_options const& options,
     sql.push_back("SET sirius_exchange_recv_frames_per_peer = " +
                   std::to_string(options.recv_frames));
     sql.push_back("SET sirius_exchange_peers = " + KeywordHelper::WriteQuoted(peers));
-    sql.push_back("SET sirius_exchange_rank = " + std::to_string(index));
+    sql.push_back("SET sirius_exchange_worker = " + std::to_string(index));
   }
-  if (!options.rank_init.empty()) { sql.push_back(options.rank_init); }
+  if (!options.worker_init.empty()) { sql.push_back(options.worker_init); }
   return sql;
 }
 
@@ -471,7 +473,7 @@ void read_settings(ClientContext& context, start_options& options)
 {
   options.duckdb_binary    = setting(context, "sirius_gateway_duckdb_binary", "");
   options.sirius_extension = setting(context, "sirius_gateway_sirius_extension", "");
-  options.rank_init        = setting(context, "sirius_gateway_rank_init", "");
+  options.worker_init      = setting(context, "sirius_gateway_worker_init", "");
   options.host_staging     = setting(context, "sirius_gateway_exchange_host_staging", "auto");
   options.tcp_lanes =
     static_cast<uint32_t>(std::stoull(setting(context, "sirius_gateway_exchange_tcp_lanes", "0")));
@@ -483,9 +485,9 @@ void read_settings(ClientContext& context, start_options& options)
   options.recv_frames = static_cast<uint32_t>(
     std::stoull(setting(context, "sirius_gateway_exchange_recv_frames_per_peer", "8")));
   options.log_dir     = setting(context, "sirius_gateway_log_dir", "");
-  options.boot_id_sql = setting(context, "sirius_gateway_rank_boot_id_sql", "");
-  options.joined_sql  = setting(context, "sirius_gateway_rank_joined_sql", "");
-  options.exit_sql    = setting(context, "sirius_gateway_rank_exit_sql", "");
+  options.boot_id_sql = setting(context, "sirius_gateway_worker_boot_id_sql", "");
+  options.joined_sql  = setting(context, "sirius_gateway_worker_joined_sql", "");
+  options.exit_sql    = setting(context, "sirius_gateway_worker_exit_sql", "");
   if (options.log_dir.empty()) {
     options.log_dir =
       (std::filesystem::temp_directory_path() / ("sirius_gateway_" + std::to_string(getpid())))
@@ -539,7 +541,7 @@ void gateway_state::start(ClientContext& context, start_options options, bool re
 {
   turn t{*this, context};
   // A start that is refused changes neither the start policy nor the options.
-  static_cast<void>(plan_ranks(options));
+  static_cast<void>(plan_workers(options));
   {
     std::lock_guard lock{state_mutex_};
     auto_start_ = false;
@@ -548,8 +550,8 @@ void gateway_state::start(ClientContext& context, start_options options, bool re
       saved_log_discarded_ = false;  // an earlier fresh start that failed left the file there
     }
   }
-  ranks_cv_.notify_all();
-  // A launch script restarts a gateway whose spawned ranks died with it: the saved log is the
+  workers_cv_.notify_all();
+  // A launch script restarts a gateway whose spawned workers died with it: the saved log is the
   // only record of their catalog, so it is replayed, not discarded.
   if (replay_saved) {
     recover_locked(context);
@@ -565,17 +567,17 @@ void gateway_state::stop(ClientContext& context)
   {
     std::lock_guard lock{state_mutex_};
     state_      = cluster_state::stopped;
-    reason_     = "stopped: CALL sirius_gateway_start(<ranks>) or sirius_gateway_restart()";
+    reason_     = "stopped: CALL sirius_gateway_start(<workers>) or sirius_gateway_restart()";
     auto_start_ = false;
   }
-  ranks_cv_.notify_all();
+  workers_cv_.notify_all();
 }
 
 void gateway_state::restart(ClientContext& context)
 {
   turn t{*this, context};
   {
-    // No start yet (registered ranks, before the first statement): take the settings, as
+    // No start yet (registered workers, before the first statement): take the settings, as
     // auto_start_locked does. read_settings always sets log_dir.
     std::lock_guard lock{state_mutex_};
     if (options_.log_dir.empty()) { read_settings(context, options_); }
@@ -583,23 +585,23 @@ void gateway_state::restart(ClientContext& context)
   recover_locked(context);
 }
 
-std::shared_ptr<rank_result> gateway_state::run(ClientContext& context, std::string const& sql)
+std::shared_ptr<worker_result> gateway_state::run(ClientContext& context, std::string const& sql)
 {
-  // A rank commits each statement of a text on its own. If a later one failed, the earlier ones
-  // would stay on the ranks, not always the same ones on each, and nothing would log them.
+  // A worker commits each statement of a text on its own. If a later one failed, the earlier ones
+  // would stay on the workers, not always the same ones on each, and nothing would log them.
   if (auto const count = statement_count(sql); count > 1) {
     throw InvalidInputException(
       "sirius_gateway_run takes one statement, and this text holds %d: call it once for each",
       count);
   }
-  wait_for_ranks(context, sql);
+  wait_for_workers(context, sql);
   turn t{*this, context};
   return run_locked(context, sql, false);
 }
 
-void gateway_state::wait_for_ranks(ClientContext& context, std::string const& sql)
+void gateway_state::wait_for_workers(ClientContext& context, std::string const& sql)
 {
-  auto const min_ranks = std::stoull(setting(context, "sirius_gateway_min_ranks", "1"));
+  auto const min_workers = std::stoull(setting(context, "sirius_gateway_min_workers", "1"));
   // Clamped to a year: a larger wait (the setting is UBIGINT) overflows the time point, which
   // would put the deadline in the past and fail the statement at once.
   auto const wait_s = std::min<uint64_t>(
@@ -607,7 +609,7 @@ void gateway_state::wait_for_ranks(ClientContext& context, std::string const& sq
   auto const deadline = steady_clock::now() + std::chrono::seconds(wait_s);
   std::unique_lock lock{state_mutex_};
   auto const missing = [&] {
-    return auto_start_ && ranks_.empty() && registered_.size() < min_ranks;
+    return auto_start_ && workers_.empty() && registered_.size() < min_workers;
   };
   if (!missing()) { return; }
   lock.unlock();
@@ -616,49 +618,50 @@ void gateway_state::wait_for_ranks(ClientContext& context, std::string const& sq
   if (reads_only_catalog(sql, &touches) && touches) { return; }
   lock.lock();
   ++join_waiters_;
-  join_min_ranks_ = min_ranks;
+  join_min_workers_ = min_workers;
   struct leave {
     std::size_t& waiters;
     ~leave() { --waiters; }
   } left{join_waiters_};
   while (missing() && steady_clock::now() < deadline) {
-    ranks_cv_.wait_for(lock, 100ms);
+    workers_cv_.wait_for(lock, 100ms);
     if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
   }
 }
 
-gateway_state::rank_plan gateway_state::plan_ranks(start_options const& options)
+gateway_state::worker_plan gateway_state::plan_workers(start_options const& options)
 {
-  std::vector<rank_spec> registered;
+  std::vector<worker_spec> registered;
   {
     std::lock_guard lock{state_mutex_};
     registered = registered_;
   }
-  // By name, so that which rank is rank 0 does not depend on the order the nodes registered.
+  // By name, so that which worker is worker 0 does not depend on the order the nodes registered.
   std::sort(registered.begin(), registered.end(), [](auto const& a, auto const& b) {
     return a.name < b.name;
   });
-  if (options.ranks == 0 && registered.empty()) {
+  if (options.workers == 0 && registered.empty()) {
     throw InvalidInputException(
-      "sirius_gateway_start needs at least one rank, or ranks added with sirius_gateway_add_rank");
+      "sirius_gateway_start needs at least one worker, or workers added with "
+      "sirius_gateway_add_worker");
   }
-  if (!options.gpus.empty() && options.gpus.size() != options.ranks) {
+  if (!options.gpus.empty() && options.gpus.size() != options.workers) {
     throw InvalidInputException(
-      "gpus lists %d GPUs for %d ranks", options.gpus.size(), options.ranks);
+      "gpus lists %d GPUs for %d workers", options.gpus.size(), options.workers);
   }
-  if (options.ranks > 0 && options.duckdb_binary.empty()) {
+  if (options.workers > 0 && options.duckdb_binary.empty()) {
     throw InvalidInputException(
-      "SET sirius_gateway_duckdb_binary to the DuckDB that runs each rank");
+      "SET sirius_gateway_duckdb_binary to the DuckDB that runs each worker");
   }
-  if (options.ranks > 0 &&
-      (options.quack_base_port == 0 || options.exchange_base_port == 0 ||
-       std::max(options.quack_base_port, options.exchange_base_port) + uint64_t{options.ranks} - 1 >
-         65535)) {
-    throw InvalidInputException("the base ports of %d ranks must stay within 1 to 65535",
-                                options.ranks);
+  if (options.workers > 0 && (options.quack_base_port == 0 || options.exchange_base_port == 0 ||
+                              std::max(options.quack_base_port, options.exchange_base_port) +
+                                  uint64_t{options.workers} - 1 >
+                                65535)) {
+    throw InvalidInputException("the base ports of %d workers must stay within 1 to 65535",
+                                options.workers);
   }
-  // Sirius ranks refuse this pair when they connect to a peer, after the running ranks stopped.
-  if (!options.sirius_extension.empty() && options.ranks + registered.size() > 1 &&
+  // Sirius workers refuse this pair when they connect to a peer, after the running workers stopped.
+  if (!options.sirius_extension.empty() && options.workers + registered.size() > 1 &&
       options.mnnvl == "require" &&
       (options.host_staging == "always" || options.host_staging == "remote")) {
     throw InvalidInputException(
@@ -667,26 +670,26 @@ gateway_state::rank_plan gateway_state::plan_ranks(start_options const& options)
       options.host_staging);
   }
 
-  // With no gpus argument, Sirius ranks stay inside the gateway's own CUDA_VISIBLE_DEVICES.
+  // With no gpus argument, Sirius workers stay inside the gateway's own CUDA_VISIBLE_DEVICES.
   std::vector<std::string> visible;
   auto const* mask = std::getenv("CUDA_VISIBLE_DEVICES");
   if (options.gpus.empty() && !options.sirius_extension.empty() && mask != nullptr &&
       *mask != '\0') {
     visible = duckdb::StringUtil::Split(mask, ',');
-    if (visible.size() < options.ranks) {
+    if (visible.size() < options.workers) {
       throw InvalidInputException(
-        "CUDA_VISIBLE_DEVICES lists %d GPUs for %d ranks", visible.size(), options.ranks);
+        "CUDA_VISIBLE_DEVICES lists %d GPUs for %d workers", visible.size(), options.workers);
     }
   }
 
-  rank_plan plan;
-  plan.token  = random_token();
-  auto& ranks = plan.ranks;
-  ranks.resize(options.ranks + registered.size());
-  for (uint32_t i = 0; i < options.ranks; ++i) {
-    auto& r         = ranks[i];
+  worker_plan plan;
+  plan.token    = random_token();
+  auto& workers = plan.workers;
+  workers.resize(options.workers + registered.size());
+  for (uint32_t i = 0; i < options.workers; ++i) {
+    auto& r         = workers[i];
     r.index         = i;
-    r.name          = "rank_" + std::to_string(i);
+    r.name          = "worker_" + std::to_string(i);
     r.token         = plan.token;
     r.gpu           = !options.gpus.empty() ? options.gpus[i]
                       : !visible.empty()    ? visible[i]
@@ -697,11 +700,11 @@ gateway_state::rank_plan gateway_state::plan_ranks(start_options const& options)
     r.exchange_port = options.exchange_base_port + i;
     r.uri           = "quack:127.0.0.1:" + std::to_string(r.quack_port);
   }
-  // Registered ranks follow the spawned ones.
+  // Registered workers follow the spawned ones.
   for (uint32_t j = 0; j < registered.size(); ++j) {
-    auto& r         = ranks[options.ranks + j];
+    auto& r         = workers[options.workers + j];
     auto const& s   = registered[j];
-    r.index         = options.ranks + j;
+    r.index         = options.workers + j;
     r.name          = s.name;
     r.registered    = true;
     r.host          = s.exchange_host;
@@ -712,26 +715,27 @@ gateway_state::rank_plan gateway_state::plan_ranks(start_options const& options)
     r.fingerprint   = s.fingerprint;
     r.uri           = "quack:" + s.quack_host + ":" + std::to_string(s.quack_port);
   }
-  // A loopback exchange address reaches only its own host's ranks, and NIXL then waits two
+  // A loopback exchange address reaches only its own host's workers, and NIXL then waits two
   // minutes for the others; refuse the mix at once.
   auto const loopback = [](std::string const& host) {
     return host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0;
   };
-  for (auto& r : ranks) {
+  for (auto& r : workers) {
     r.host = numeric_address(r.host);
   }
-  for (auto const& r : ranks) {
-    if (loopback(r.host) && !std::all_of(ranks.begin(), ranks.end(), [&](rank const& other) {
+  for (auto const& r : workers) {
+    if (loopback(r.host) && !std::all_of(workers.begin(), workers.end(), [&](worker const& other) {
           return loopback(other.host);
         })) {
       throw InvalidInputException(
-        "rank %s's exchange address %s is a loopback address, which the other ranks cannot reach",
+        "worker %s's exchange address %s is a loopback address, which the other workers cannot "
+        "reach",
         r.name,
         r.host);
     }
   }
-  for (auto& r : ranks) {
-    r.catalog = "sirius_rank_" + std::to_string(r.index);
+  for (auto& r : workers) {
+    r.catalog = "sirius_worker_" + std::to_string(r.index);
     plan.peers += (r.index ? "," : "") + r.host + ":" + std::to_string(r.exchange_port);
   }
   return plan;
@@ -740,8 +744,8 @@ gateway_state::rank_plan gateway_state::plan_ranks(start_options const& options)
 void gateway_state::start_locked(ClientContext& context, start_options options, bool discard_log)
 {
   // Up to stop_locked() this only checks and prepares: a start that is refused there leaves the
-  // running ranks, the state and the DDL log as they were.
-  auto plan = plan_ranks(options);
+  // running workers, the state and the DDL log as they were.
+  auto plan = plan_workers(options);
   std::filesystem::create_directories(options.log_dir);
   stop_locked();
   {
@@ -757,23 +761,23 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
   try {
     {
       std::lock_guard lock{state_mutex_};
-      ranks_   = std::move(plan.ranks);
+      workers_ = std::move(plan.workers);
       options_ = options;
-      for (auto& r : ranks_) {
-        if (!r.registered) { spawn_rank(options_, plan.token, r); }
+      for (auto& r : workers_) {
+        if (!r.registered) { spawn_worker(options_, plan.token, r); }
       }
     }
-    ranks_cv_.notify_all();
-    // Each join may wait minutes for a rank to start, so they run in parallel. The first error
+    workers_cv_.notify_all();
+    // Each join may wait minutes for a worker to start, so they run in parallel. The first error
     // ends the other joins' retries, and is the one reported.
     std::atomic<bool> give_up{false};
     std::exception_ptr first;
-    rank const* first_failed = nullptr;
+    worker const* first_failed = nullptr;
     std::vector<std::future<void>> joins;
-    for (auto& r : ranks_) {
+    for (auto& r : workers_) {
       joins.push_back(std::async(std::launch::async, [&, this] {
         try {
-          connect_rank(r, options_, 600s, true, give_up);
+          connect_worker(r, options_, 600s, true, give_up);
         } catch (...) {
           if (give_up.exchange(true)) { return; }
           first        = std::current_exception();
@@ -797,24 +801,24 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     }
     if (give_up) { throw duckdb::InterruptException(); }
 
-    // Each session's setup. With Sirius, SET sirius_exchange_rank connects NIXL and waits for
-    // every peer, so the ranks run it in parallel.
-    std::vector<std::vector<std::string>> setup(ranks_.size());
-    for (auto& r : ranks_) {
-      setup[r.index] = rank_setup_sql(options_, plan.peers, r.index);
+    // Each session's setup. With Sirius, SET sirius_exchange_worker connects NIXL and waits for
+    // every peer, so the workers run it in parallel.
+    std::vector<std::vector<std::string>> setup(workers_.size());
+    for (auto& r : workers_) {
+      setup[r.index] = worker_setup_sql(options_, plan.peers, r.index);
     }
     auto const setup_done = fan_out(context, setup, client_policy(context));
-    // A rank refused at connect (several GPUs, no fabric memory under 'require') answers at once
-    // and never listens, so every other rank waits out its connect timeout: report the refusal.
-    // A rank whose call the gateway cancelled (timeout, interrupt) is not the cause either.
+    // A worker refused at connect (several GPUs, no fabric memory under 'require') answers at once
+    // and never listens, so every other worker waits out its connect timeout: report the refusal.
+    // A worker whose call the gateway cancelled (timeout, interrupt) is not the cause either.
     std::string earliest;
     std::string cause;
     for (uint32_t i = 0; i < setup_done.outcomes.size(); ++i) {
       if (!setup_done.outcomes[i].error) { continue; }
       auto const& message = setup_done.outcomes[i].error->RawMessage();
-      auto const what     = "rank " + std::to_string(i) + " failed its session setup: " + message;
+      auto const what     = "worker " + std::to_string(i) + " failed its session setup: " + message;
       std::lock_guard lock{state_mutex_};
-      last_errors_[ranks_[i].name] = what;
+      last_errors_[workers_[i].name] = what;
       if (earliest.empty()) { earliest = what; }
       if (cause.empty() && !setup_done.outcomes[i].cancelled && !waited_for_peers(message)) {
         cause = what;
@@ -830,7 +834,7 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     reason_ = duckdb::ErrorData(e).RawMessage();
     throw;
   }
-  // Only once the new ranks run: a start that fails keeps the saved log on disk, for a gateway
+  // Only once the new workers run: a start that fails keeps the saved log on disk, for a gateway
   // that restarts, but this gateway does not load it again.
   bool discarded = false;
   {
@@ -843,11 +847,11 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
   }
 }
 
-void gateway_state::connect_rank(rank& r,
-                                 start_options const& options,
-                                 std::chrono::seconds patience,
-                                 bool join,
-                                 std::atomic<bool> const& give_up)
+void gateway_state::connect_worker(worker& r,
+                                   start_options const& options,
+                                   std::chrono::seconds patience,
+                                   bool join,
+                                   std::atomic<bool> const& give_up)
 {
   Connection admin{db_};
   auto attach = "ATTACH " + KeywordHelper::WriteQuoted(r.uri) + " AS " + r.catalog + " (TOKEN " +
@@ -861,7 +865,7 @@ void gateway_state::connect_rank(rank& r,
     if (!admin.context->TryGetCurrentSetting("http_timeout", current) || current.IsNull() ||
         current.GetValue<uint64_t>() < 86400) {
       if (auto const set = admin.Query("SET GLOBAL http_timeout = 86400"); set->HasError()) {
-        throw IOException("rank %d: cannot raise http_timeout: %s", r.index, set->GetError());
+        throw IOException("worker %d: cannot raise http_timeout: %s", r.index, set->GetError());
       }
     }
   }
@@ -871,9 +875,9 @@ void gateway_state::connect_rank(rank& r,
   for (;;) {
     {
       std::lock_guard lock{state_mutex_};
-      if (rank_exited(r)) {
+      if (worker_exited(r)) {
         throw IOException(
-          "rank %d exited during start; see %s", r.index, log_path(options, r.index));
+          "worker %d exited during start; see %s", r.index, log_path(options, r.index));
       }
     }
     auto channel  = std::make_shared<Connection>(db_);
@@ -881,7 +885,7 @@ void gateway_state::connect_rank(rank& r,
     auto result =
       attached->HasError() ? std::move(attached) : channel->Query("CONNECT " + r.catalog);
     if (!result->HasError()) { result = channel->Query("SELECT 1"); }
-    // A registered rank's exchange peers are fixed once it joins. While it still runs the
+    // A registered worker's exchange peers are fixed once it joins. While it still runs the
     // process the gateway last saw, and that process has joined, ask it to exit; its launcher
     // starts a new one. A process that never joined serves as it is.
     std::string retiring;
@@ -893,7 +897,7 @@ void gateway_state::connect_rank(rank& r,
       } else {
         auto chunk = boot->Fetch();
         if (!chunk || chunk->size() == 0) {
-          throw IOException("rank %s: %s returned no row", r.name, options.boot_id_sql);
+          throw IOException("worker %s: %s returned no row", r.name, options.boot_id_sql);
         }
         id = chunk->GetValue(0, 0).ToString();
         std::lock_guard lock{state_mutex_};
@@ -926,7 +930,7 @@ void gateway_state::connect_rank(rank& r,
     if (!result->HasError() && retiring.empty()) {
       auto id =
         admin.Query("SELECT quack_connection_id(" + KeywordHelper::WriteQuoted(r.catalog) + ")");
-      if (id->HasError()) { throw IOException("rank %d: %s", r.index, id->GetError()); }
+      if (id->HasError()) { throw IOException("worker %d: %s", r.index, id->GetError()); }
       std::lock_guard lock{state_mutex_};
       r.session = id->Fetch()->GetValue(0, 0).ToString();
       r.channel = std::move(channel);
@@ -936,14 +940,14 @@ void gateway_state::connect_rank(rank& r,
       channel.reset();
       admin.Query("DETACH DATABASE IF EXISTS " + r.catalog);
       if (!retiring.empty()) {
-        throw IOException("rank %d (%s) still runs the process the gateway asked to exit (%s)%s",
+        throw IOException("worker %d (%s) still runs the process the gateway asked to exit (%s)%s",
                           r.index,
                           r.name,
                           retiring,
                           exit_error);
       }
       throw IOException(
-        "rank %d (%s) did not answer at %s: %s", r.index, r.name, r.uri, result->GetError());
+        "worker %d (%s) did not answer at %s: %s", r.index, r.name, r.uri, result->GetError());
     }
     channel.reset();
     admin.Query("DETACH DATABASE IF EXISTS " + r.catalog);
@@ -951,16 +955,16 @@ void gateway_state::connect_rank(rank& r,
   }
 }
 
-rank_spec* gateway_state::find_registered(std::string const& name)
+worker_spec* gateway_state::find_registered(std::string const& name)
 {
   auto it = std::find_if(
     registered_.begin(), registered_.end(), [&](auto const& s) { return s.name == name; });
   return it == registered_.end() ? nullptr : &*it;
 }
 
-void gateway_state::add_rank(ClientContext& context, rank_spec spec)
+void gateway_state::add_worker(ClientContext& context, worker_spec spec)
 {
-  // A node registers its rank again after every restart: the same rank is no change, and does
+  // A node registers its worker again after every restart: the same worker is no change, and does
   // not wait for the turn, which a running statement holds.
   auto const known_as_is = [&] {
     std::lock_guard lock{state_mutex_};
@@ -974,26 +978,26 @@ void gateway_state::add_rank(ClientContext& context, rank_spec spec)
   turn t{*this, context};
   if (known_as_is()) { return; }
   // Fail now, with Quack's own error, on a wrong address, token or fingerprint. The probe
-  // records the rank's boot id: the first join uses that process, unless it has already joined.
+  // records the worker's boot id: the first join uses that process, unless it has already joined.
   start_options options;
   read_settings(context, options);
-  rank probe;
+  worker probe;
   probe.name        = spec.name;
   probe.registered  = true;
   probe.uri         = "quack:" + spec.quack_host + ":" + std::to_string(spec.quack_port);
   probe.catalog     = "sirius_probe";
   probe.token       = spec.token;
   probe.fingerprint = spec.fingerprint;
-  connect_rank(probe, options, 10s, false, std::atomic<bool>{false});
+  connect_worker(probe, options, 10s, false, std::atomic<bool>{false});
   auto boot = probe.channel->Query(options.boot_id_sql);
   probe.channel.reset();
   Connection{db_}.Query("DETACH DATABASE IF EXISTS sirius_probe");
   if (boot->HasError()) {
-    throw IOException("rank %s: %s: %s", spec.name, options.boot_id_sql, boot->GetError());
+    throw IOException("worker %s: %s: %s", spec.name, options.boot_id_sql, boot->GetError());
   }
   auto chunk = boot->Fetch();
   if (!chunk || chunk->size() == 0) {
-    throw IOException("rank %s: %s returned no row", spec.name, options.boot_id_sql);
+    throw IOException("worker %s: %s returned no row", spec.name, options.boot_id_sql);
   }
   spec.boot_id = chunk->GetValue(0, 0).ToString();
 
@@ -1008,51 +1012,51 @@ void gateway_state::add_rank(ClientContext& context, rank_spec spec)
     }
     if (state_ != cluster_state::stopped) {
       fail_locked("membership changed: " + std::string(replaced ? "replaced " : "added ") +
-                  spec.name + ", so the gateway restarts the ranks before the next statement");
+                  spec.name + ", so the gateway restarts the workers before the next statement");
     }
   }
-  ranks_cv_.notify_all();
+  workers_cv_.notify_all();
 }
 
-void gateway_state::drop_rank(ClientContext& context, std::string const& name)
+void gateway_state::drop_worker(ClientContext& context, std::string const& name)
 {
   turn t{*this, context};
   bool none_left = false;
   {
     std::lock_guard lock{state_mutex_};
     auto* spec = find_registered(name);
-    if (!spec) { throw InvalidInputException("no rank named %s was added", name); }
+    if (!spec) { throw InvalidInputException("no worker named %s was added", name); }
     registered_.erase(registered_.begin() + (spec - registered_.data()));
     if (state_ != cluster_state::stopped) {
       fail_locked("membership changed: dropped " + name +
-                  ", so the gateway restarts the ranks before the next statement");
+                  ", so the gateway restarts the workers before the next statement");
     }
-    none_left = registered_.empty() && options_.ranks == 0;
+    none_left = registered_.empty() && options_.workers == 0;
   }
-  // No rank is left to start: the next statement's restart would be refused before it ended
+  // No worker is left to start: the next statement's restart would be refused before it ended
   // these sessions, and so would every statement after it, also the catalog reads of an ATTACH,
-  // which a node needs to register its rank.
+  // which a node needs to register its worker.
   if (none_left) { stop_locked(); }
-  ranks_cv_.notify_all();
+  workers_cv_.notify_all();
 }
 
 void gateway_state::stop_locked()
 {
   Connection admin{db_};
   std::lock_guard lock{state_mutex_};
-  for (auto& r : ranks_) {
+  for (auto& r : workers_) {
     r.channel.reset();
     admin.Query("DETACH DATABASE IF EXISTS " + r.catalog);
-    // Every spawned rank is told to end before the first is waited for.
+    // Every spawned worker is told to end before the first is waited for.
     if (!r.registered && r.stdin_fd >= 0) {
       close(r.stdin_fd);
       r.stdin_fd = -1;
     }
   }
-  for (auto& r : ranks_) {
-    end_rank(r);
+  for (auto& r : workers_) {
+    end_worker(r);
   }
-  ranks_.clear();
+  workers_.clear();
 }
 
 void gateway_state::recover_locked(ClientContext& context)
@@ -1067,7 +1071,7 @@ void gateway_state::recover_locked(ClientContext& context)
     from_file = saved_log_pending_;
     discarded = saved_log_discarded_;
   }
-  // A gateway that restarted has an empty log: its ranks replay the one it saved.
+  // A gateway that restarted has an empty log: its workers replay the one it saved.
   auto const file = ddl_file(context);
   if (log.empty() && !discarded && !file.empty() && std::filesystem::exists(file)) {
     log = load_ddl_log(file);
@@ -1087,10 +1091,10 @@ void gateway_state::recover_locked(ClientContext& context)
       std::lock_guard lock{state_mutex_};
       // A saved entry can fail for a reason outside the log: a file deleted since, or a secret,
       // which is never saved. Failing on it would fail every later statement too, including the
-      // one that fixes it, so it is dropped, provided it failed alike on every rank (the cluster
+      // one that fixes it, so it is dropped, provided it failed alike on every worker (the cluster
       // is still ready) and not because the client cancelled it.
       bool const cancelled =
-        context.IsInterrupted() || error.find("cancelled on every rank") != std::string::npos;
+        context.IsInterrupted() || error.find("cancelled on every worker") != std::string::npos;
       if (from_file && state_ == cluster_state::ready && !cancelled) {
         skipped += (skipped.empty() ? "" : "; ") + std::string{"skipped saved DDL entry "} +
                    std::to_string(i + 1) + ": " + error;
@@ -1124,12 +1128,12 @@ void gateway_state::auto_start_locked(ClientContext& context)
     registered = registered_.size();
   }
   if (registered == 0) { return; }
-  // wait_for_ranks gave up: the ranks that are missing register through this same turn.
-  uint64_t const min_ranks = std::stoull(setting(context, "sirius_gateway_min_ranks", "1"));
-  if (registered < min_ranks) {
+  // wait_for_workers gave up: the workers that are missing register through this same turn.
+  uint64_t const min_workers = std::stoull(setting(context, "sirius_gateway_min_workers", "1"));
+  if (registered < min_workers) {
     throw IOException(
-      "the gateway starts once %d ranks are registered (sirius_gateway_min_ranks); %d are",
-      min_ranks,
+      "the gateway starts once %d workers are registered (sirius_gateway_min_workers); %d are",
+      min_workers,
       static_cast<uint64_t>(registered));
   }
   start_options options;
@@ -1138,45 +1142,45 @@ void gateway_state::auto_start_locked(ClientContext& context)
     std::lock_guard lock{state_mutex_};
     options_ = std::move(options);
   }
-  // Also after a start that failed, which leaves no ranks: replay what ran before it.
+  // Also after a start that failed, which leaves no workers: replay what ran before it.
   recover_locked(context);
 }
 
-std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
-                                                       std::string const& sql,
-                                                       bool replay)
+std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
+                                                         std::string const& sql,
+                                                         bool replay)
 {
   bool touches = false;
-  if (ranks_.empty() && !replay && reads_only_catalog(sql, &touches) && touches) {
-    // No ranks run: the gateway answers a client's ATTACH from its own catalog, so that a node
-    // can attach to register its rank, and attaching starts no ranks.
+  if (workers_.empty() && !replay && reads_only_catalog(sql, &touches) && touches) {
+    // No workers run: the gateway answers a client's ATTACH from its own catalog, so that a node
+    // can attach to register its worker, and attaching starts no workers.
     Connection local{db_};
     auto read = local.Query(sql);
     if (read->HasError()) { read->ThrowError(); }
     return collect(*read);
   }
-  if (ranks_.empty() && !replay) { auto_start_locked(context); }
-  if (ranks_.empty() && !replay) {
-    // A recovery that failed leaves no ranks. They are started again here, also the registered
+  if (workers_.empty() && !replay) { auto_start_locked(context); }
+  if (workers_.empty() && !replay) {
+    // A recovery that failed leaves no workers. They are started again here, also the registered
     // ones of an explicit sirius_gateway_start, which auto_start_locked leaves alone; a cluster
     // that was stopped stays stopped.
     bool retry = false;
     {
       std::lock_guard lock{state_mutex_};
-      retry = state_ == cluster_state::failed && (options_.ranks > 0 || !registered_.empty());
+      retry = state_ == cluster_state::failed && (options_.workers > 0 || !registered_.empty());
     }
     if (retry) { recover_locked(context); }
   }
-  if (ranks_.empty()) {
+  if (workers_.empty()) {
     std::lock_guard lock{state_mutex_};
     throw IOException(reason_.empty()
-                        ? "the gateway has no ranks: CALL sirius_gateway_start(<ranks>), "
-                          "or register ranks with sirius_gateway_add_rank"
+                        ? "the gateway has no workers: CALL sirius_gateway_start(<workers>), "
+                          "or register workers with sirius_gateway_add_worker"
                         : reason_);
   }
-  // A registered rank has no process here: one whose port takes no connection is found before
+  // A registered worker has no process here: one whose port takes no connection is found before
   // the statement. One that its launcher already restarted on that port is not: the statement
-  // fails on the old session, and the next one restarts the ranks.
+  // fails on the old session, and the next one restarts the workers.
   bool ready = false;
   {
     std::lock_guard lock{state_mutex_};
@@ -1187,15 +1191,15 @@ std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
   {
     std::lock_guard lock{state_mutex_};
     for (auto const i : dead) {
-      auto const& r        = ranks_[i];
+      auto const& r        = workers_[i];
       last_errors_[r.name] = "lost: " + r.uri + " took no connection";
-      fail_locked("rank " + std::to_string(i) + " (" + r.name + ") does not answer at " + r.uri +
-                  ", so the gateway restarts the ranks");
+      fail_locked("worker " + std::to_string(i) + " (" + r.name + ") does not answer at " + r.uri +
+                  ", so the gateway restarts the workers");
     }
-    for (auto& r : ranks_) {
-      if (rank_exited(r)) {
+    for (auto& r : workers_) {
+      if (worker_exited(r)) {
         auto const what =
-          "rank " + std::to_string(r.index) + " exited; see " + log_path(options_, r.index);
+          "worker " + std::to_string(r.index) + " exited; see " + log_path(options_, r.index);
         last_errors_[r.name] = what;
         fail_locked(what);
       }
@@ -1225,23 +1229,23 @@ std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
   } clear_running{*this};
 
   // Catalog reads run on DuckDB alone: Sirius cannot plan some of them, and with fallback off
-  // that would fail every client's ATTACH. The ranks' catalogs are the same, so rank 0's answer
+  // that would fail every client's ATTACH. The workers' catalogs are the same, so worker 0's answer
   // is still everyone's.
   bool const on_cpu = !options_.sirius_extension.empty() && reads_only_catalog(sql);
   auto const id_setting =
     setting(context, "sirius_gateway_query_id_setting", "sirius_distributed_query_id");
-  std::vector<std::vector<std::string>> statements(ranks_.size());
-  for (auto& sql_of_rank : statements) {
+  std::vector<std::vector<std::string>> statements(workers_.size());
+  for (auto& sql_of_worker : statements) {
     if (!id_setting.empty()) {
-      sql_of_rank.push_back("SET " + id_setting + " = " + std::to_string(query));
+      sql_of_worker.push_back("SET " + id_setting + " = " + std::to_string(query));
     }
-    if (on_cpu) { sql_of_rank.push_back("SET gpu_execution = false"); }
-    sql_of_rank.push_back(sql);
+    if (on_cpu) { sql_of_worker.push_back("SET gpu_execution = false"); }
+    sql_of_worker.push_back(sql);
   }
   auto const policy   = client_policy(context);
   auto ran            = fan_out(context, statements, policy);
   auto const prefix   = "query " + std::to_string(query) + ": ";
-  auto const restarts = ", so the gateway restarts the ranks before the next statement";
+  auto const restarts = ", so the gateway restarts the workers before the next statement";
   // Not after a kill: the cluster is failed then, and the restore would wait behind the call
   // that is stuck.
   if (on_cpu && ran.killed.empty()) {
@@ -1249,12 +1253,12 @@ std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
     // grace period of 0 is no timeout, so the restore gets one second at least.
     auto const restored =
       fan_out(context,
-              std::vector<std::vector<std::string>>(ranks_.size(), {"SET gpu_execution = true"}),
+              std::vector<std::vector<std::string>>(workers_.size(), {"SET gpu_execution = true"}),
               fan_out_policy{false, std::max<uint64_t>(policy.grace_s, 1), policy.grace_s});
     for (uint32_t i = 0; i < restored.outcomes.size(); ++i) {
       if (!restored.outcomes[i].error) { continue; }
       std::lock_guard lock{state_mutex_};
-      fail_locked("rank " + std::to_string(i) + " could not turn gpu_execution back on: " +
+      fail_locked("worker " + std::to_string(i) + " could not turn gpu_execution back on: " +
                   restored.outcomes[i].error->RawMessage());
     }
   }
@@ -1262,7 +1266,7 @@ std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
   auto& outcomes = ran.outcomes;
   std::vector<std::optional<duckdb::ErrorData>> errors(outcomes.size());
   std::size_t failures = 0;
-  std::string failed_ranks;
+  std::string failed_workers;
   std::set<uint32_t> lost;
   bool transport = false;
   for (uint32_t i = 0; i < outcomes.size(); ++i) {
@@ -1271,41 +1275,42 @@ std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
     ++failures;
     auto const& message = outcomes[i].error->RawMessage();
     transport           = transport || transport_failed(message);
-    if (outcomes[i].abandoned || rank_unreachable(message)) { lost.insert(i); }
-    failed_ranks += (failed_ranks.empty() ? "" : "; ") + std::string("rank ") + std::to_string(i) +
-                    ": " + message;
+    if (outcomes[i].abandoned || worker_unreachable(message)) { lost.insert(i); }
+    failed_workers += (failed_workers.empty() ? "" : "; ") + std::string("worker ") +
+                      std::to_string(i) + ": " + message;
   }
   {
     std::lock_guard lock{state_mutex_};
-    for (auto& r : ranks_) {
-      if (rank_exited(r)) { lost.insert(r.index); }
+    for (auto& r : workers_) {
+      if (worker_exited(r)) { lost.insert(r.index); }
     }
     for (auto const i : lost) {
-      last_errors_[ranks_[i].name] =
+      last_errors_[workers_[i].name] =
         "lost in query " + std::to_string(query) + ": " +
         (errors[i] ? errors[i]->RawMessage() : std::string{"the process exited"});
     }
   }
-  // Fail-stop, in order: a killed rank, a lost one, a broken exchange, then a state change only
-  // some ranks made. Each leaves the ranks out of step.
+  // Fail-stop, in order: a killed worker, a lost one, a broken exchange, then a state change only
+  // some workers made. Each leaves the workers out of step.
   std::string fatal;
   if (!ran.killed.empty()) {
     std::string killed;
     for (auto const i : ran.killed) {
       killed += (killed.empty() ? "" : ", ") + std::to_string(i);
     }
-    fatal = prefix + ran.cancelled + "; rank " + killed + " did not stop within " +
+    fatal = prefix + ran.cancelled + "; worker " + killed + " did not stop within " +
             std::to_string(policy.grace_s) + " s of the cancel";
   } else if (!lost.empty()) {
     std::string names;
     for (auto const i : lost) {
       names += (names.empty() ? "" : ", ") + std::to_string(i);
     }
-    fatal = prefix + "lost rank " + names + " (" + failed_ranks + ")";
+    fatal = prefix + "lost worker " + names + " (" + failed_workers + ")";
   } else if (transport) {
-    fatal = prefix + "the exchange between the ranks failed (" + failed_ranks + ")";
+    fatal = prefix + "the exchange between the workers failed (" + failed_workers + ")";
   } else if (failures != 0 && failures != outcomes.size() && (replay || changes_state(sql))) {
-    fatal = prefix + "the ranks disagree on a statement that changes state (" + failed_ranks + ")";
+    fatal =
+      prefix + "the workers disagree on a statement that changes state (" + failed_workers + ")";
   }
   if (!fatal.empty()) {
     std::lock_guard lock{state_mutex_};
@@ -1313,12 +1318,12 @@ std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
     throw IOException(reason_);
   }
   if (!ran.cancelled.empty() && failures != 0) {
-    throw IOException("%s; cancelled on every rank", ran.cancelled);
+    throw IOException("%s; cancelled on every worker", ran.cancelled);
   }
   if (failures == outcomes.size()) { root_cause(errors).Throw(); }
   if (failures != 0) {
-    // A read changes nothing, and every rank has retired the query: the ranks keep serving.
-    throw IOException("%sthe ranks disagree (%s)", prefix, failed_ranks);
+    // A read changes nothing, and every worker has retired the query: the workers keep serving.
+    throw IOException("%sthe workers disagree (%s)", prefix, failed_workers);
   }
   bool const logged = !replay && changes_state(sql);
   bool const secret = logged && holds_credentials(sql);
@@ -1333,7 +1338,7 @@ std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
     }
   }
   if (logged) {
-    // The statement took effect on every rank, so it succeeds even if the log cannot be saved.
+    // The statement took effect on every worker, so it succeeds even if the log cannot be saved.
     // The error (or, once saved, none) replaces an earlier note of a skipped entry or a save
     // that failed.
     auto const save_error = try_save_ddl_log(file, log);
@@ -1341,7 +1346,7 @@ std::shared_ptr<rank_result> gateway_state::run_locked(ClientContext& context,
     if (state_ == cluster_state::ready) { reason_ = save_error; }
   }
 
-  // Only rank 0's answer is returned: the others are released before it is collected.
+  // Only worker 0's answer is returned: the others are released before it is collected.
   for (std::size_t i = 1; i < outcomes.size(); ++i) {
     outcomes[i].result.reset();
   }
@@ -1365,33 +1370,33 @@ gateway_state::fan_out_result gateway_state::fan_out(
   std::vector<std::vector<std::string>> const& statements,
   fan_out_policy policy)
 {
-  auto shared = std::make_shared<fan_out_shared>(ranks_.size());
+  auto shared = std::make_shared<fan_out_shared>(workers_.size());
   std::vector<std::thread> threads;
-  for (std::size_t i = 0; i < ranks_.size(); ++i) {
-    shared->calls[i].channel    = ranks_[i].channel;
+  for (std::size_t i = 0; i < workers_.size(); ++i) {
+    shared->calls[i].channel    = workers_[i].channel;
     shared->calls[i].statements = statements[i];
   }
-  threads.reserve(ranks_.size());
+  threads.reserve(workers_.size());
   try {
-    for (std::size_t i = 0; i < ranks_.size(); ++i) {
+    for (std::size_t i = 0; i < workers_.size(); ++i) {
       threads.emplace_back([shared, i] { run_call(*shared, i); });
     }
   } catch (...) {
-    // Some ranks already run the statement and the others never will.
+    // Some workers already run the statement and the others never will.
     shared->cancel = true;
     for (auto& started : threads) {
       started.join();
     }
     std::lock_guard lock{state_mutex_};
     fail_locked(
-      "could not start the statement on every rank, so the gateway restarts the ranks "
+      "could not start the statement on every worker, so the gateway restarts the workers "
       "before the next statement");
     throw;
   }
 
   fan_out_result out;
   std::vector<std::shared_ptr<canceller>> cancelling;
-  std::vector<bool> running_at_cancel(ranks_.size(), false);
+  std::vector<bool> running_at_cancel(workers_.size(), false);
   auto const started = steady_clock::now();
   std::optional<steady_clock::time_point> cancelled_at;
   std::optional<steady_clock::time_point> killed_at;
@@ -1413,11 +1418,11 @@ gateway_state::fan_out_result gateway_state::fan_out(
       shared->cancel = true;
       {
         std::lock_guard lock{shared->mutex};
-        for (std::size_t i = 0; i < ranks_.size(); ++i) {
+        for (std::size_t i = 0; i < workers_.size(); ++i) {
           running_at_cancel[i] = !shared->calls[i].done;
         }
       }
-      for (auto const& r : ranks_) {
+      for (auto const& r : workers_) {
         auto one     = std::make_shared<canceller>();
         one->shared  = shared;
         one->index   = r.index;
@@ -1427,15 +1432,15 @@ gateway_state::fan_out_result gateway_state::fan_out(
         std::thread(run_canceller, std::ref(db_), std::move(one)).detach();
       }
     } else if (!killed_at && now - *cancelled_at > std::chrono::seconds(policy.grace_s)) {
-      // A spawned rank's process is the gateway's own: killing it ends the call. A registered
+      // A spawned worker's process is the gateway's own: killing it ends the call. A registered
       // one is left to the cluster's failure, which the next statement's restart handles.
       killed_at = now;
       std::lock_guard state_lock{state_mutex_};
       std::lock_guard lock{shared->mutex};
-      for (uint32_t i = 0; i < ranks_.size(); ++i) {
+      for (uint32_t i = 0; i < workers_.size(); ++i) {
         if (shared->calls[i].done) { continue; }
         out.killed.push_back(i);
-        if (ranks_[i].pid > 0) { kill(ranks_[i].pid, SIGKILL); }
+        if (workers_[i].pid > 0) { kill(workers_[i].pid, SIGKILL); }
       }
     } else if (killed_at && now - *killed_at > 10s) {
       break;  // the calls still stuck are abandoned
@@ -1451,8 +1456,8 @@ gateway_state::fan_out_result gateway_state::fan_out(
     one->finished_cv.wait_until(lock, cancel_deadline, [&] { return one->finished; });
   }
   std::lock_guard lock{shared->mutex};
-  out.outcomes.resize(ranks_.size());
-  for (std::size_t i = 0; i < ranks_.size(); ++i) {
+  out.outcomes.resize(workers_.size());
+  for (std::size_t i = 0; i < workers_.size(); ++i) {
     auto& call                = shared->calls[i];
     out.outcomes[i].cancelled = running_at_cancel[i];
     if (call.done) {
@@ -1463,7 +1468,7 @@ gateway_state::fan_out_result gateway_state::fan_out(
       threads[i].detach();
       out.outcomes[i].abandoned = true;
       out.outcomes[i].error     = duckdb::ErrorData(
-        duckdb::ExceptionType::IO, "rank " + std::to_string(i) + " did not answer; abandoned");
+        duckdb::ExceptionType::IO, "worker " + std::to_string(i) + " did not answer; abandoned");
     }
   }
   return out;
@@ -1474,7 +1479,7 @@ std::vector<uint32_t> gateway_state::unreachable_registered(std::chrono::millise
   std::vector<std::pair<uint32_t, std::future<bool>>> probes;
   {
     std::lock_guard lock{state_mutex_};
-    for (auto const& r : ranks_) {
+    for (auto const& r : workers_) {
       if (!r.registered) { continue; }
       probes.emplace_back(
         r.index,
@@ -1490,21 +1495,21 @@ std::vector<uint32_t> gateway_state::unreachable_registered(std::chrono::millise
   return dead;
 }
 
-void gateway_state::signal_rank(uint32_t index, int signal)
+void gateway_state::signal_worker(uint32_t index, int signal)
 {
   std::lock_guard lock{state_mutex_};
-  if (index >= ranks_.size()) { throw InvalidInputException("no running rank %d", index); }
-  auto* process = &ranks_[index];
+  if (index >= workers_.size()) { throw InvalidInputException("no running worker %d", index); }
+  auto* process = &workers_[index];
   if (process->registered) {
     auto const server = std::find_if(test_servers_.begin(),
                                      test_servers_.end(),
-                                     [&](rank const& s) { return s.uri == process->uri; });
+                                     [&](worker const& s) { return s.uri == process->uri; });
     process           = server == test_servers_.end() ? nullptr : &*server;
   }
-  if (!process || process->pid <= 0) { throw InvalidInputException("no running rank %d", index); }
+  if (!process || process->pid <= 0) { throw InvalidInputException("no running worker %d", index); }
   kill(process->pid, signal);
-  // A killed rank is gone before this returns, so the next statement finds it gone.
-  for (int i = 0; signal == SIGKILL && i < 500 && !rank_exited(*process); ++i) {
+  // A killed worker is gone before this returns, so the next statement finds it gone.
+  for (int i = 0; signal == SIGKILL && i < 500 && !worker_exited(*process); ++i) {
     std::this_thread::sleep_for(10ms);
   }
 }
@@ -1515,10 +1520,10 @@ void gateway_state::test_serve(start_options const& options,
                                std::string const& init_sql)
 {
   std::filesystem::create_directories(options.log_dir);
-  rank server;
+  worker server;
   server.index = port;
   server.uri   = "quack:127.0.0.1:" + std::to_string(port);
-  spawn_rank(options, token, server, init_sql);
+  spawn_worker(options, token, server, init_sql);
   std::lock_guard lock{state_mutex_};
   test_servers_.push_back(std::move(server));
 }
@@ -1529,20 +1534,20 @@ uint64_t gateway_state::running_query_id()
   return running_query_id_;
 }
 
-std::vector<gateway_state::rank_status> gateway_state::status()
+std::vector<gateway_state::worker_status> gateway_state::status()
 {
   std::lock_guard lock{state_mutex_};
-  auto const reason     = join_waiters_ > 0 && ranks_.empty()
-                            ? "waiting for " + std::to_string(join_min_ranks_) +
-                            " ranks (sirius_gateway_min_ranks); " +
+  auto const reason     = join_waiters_ > 0 && workers_.empty()
+                            ? "waiting for " + std::to_string(join_min_workers_) +
+                            " workers (sirius_gateway_min_workers); " +
                             std::to_string(registered_.size()) + " are registered"
                             : reason_;
   auto const last_error = [&](std::string const& name) {
     auto const it = last_errors_.find(name);
     return it == last_errors_.end() ? std::string{} : it->second;
   };
-  std::vector<rank_status> rows;
-  for (auto const& r : ranks_) {
+  std::vector<worker_status> rows;
+  for (auto const& r : workers_) {
     auto const up = r.registered ? r.channel != nullptr : r.pid >= 0;
     rows.push_back({r.index,
                     r.name,
@@ -1556,10 +1561,10 @@ std::vector<gateway_state::rank_status> gateway_state::status()
                     reason,
                     last_error(r.name)});
   }
-  // Added since the ranks last started: they join on the next statement.
+  // Added since the workers last started: they join on the next statement.
   for (auto const& spec : registered_) {
     if (std::none_of(
-          ranks_.begin(), ranks_.end(), [&](rank const& r) { return r.name == spec.name; })) {
+          workers_.begin(), workers_.end(), [&](worker const& r) { return r.name == spec.name; })) {
       rows.push_back({0,
                       spec.name,
                       true,

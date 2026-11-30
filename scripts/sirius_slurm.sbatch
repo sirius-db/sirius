@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Starts a distributed gateway and one Sirius rank per GPU on every node of a Slurm job:
+# Starts a distributed gateway and one Sirius worker per GPU on every node of a Slurm job:
 #   sbatch -N2 scripts/sirius_slurm.sbatch      (from the Sirius checkout)
 #   SIRIUS_CLUSTER=<job id> pixi run sirius-client
-# Each task is one rank on one GPU: --ntasks-per-node is the number of GPUs used on each node.
+# Each task is one worker on one GPU: --ntasks-per-node is the number of GPUs used on each node.
 # The gateway is named after the job, so jobs never share one. It serves until the job ends.
 # Needs $HOME shared by the nodes (the gateway writes ~/.sirius/gateways/<job id>/gateway.conf).
 #SBATCH --job-name=sirius
@@ -15,14 +15,14 @@ cd "$SLURM_SUBMIT_DIR"
   echo "submit from the Sirius checkout: sbatch scripts/sirius_slurm.sbatch" >&2
   exit 1
 }
-export SIRIUS_CLUSTER=$SLURM_JOB_ID SIRIUS_GATEWAY_MIN_RANKS=$SLURM_NTASKS
-# Every node starts its ranks in the submit directory: one Sirius log folder per rank.
-export SIRIUS_RANK_LOG_ROOT=${SIRIUS_RANK_LOG_ROOT:-$SLURM_SUBMIT_DIR/log}
+export SIRIUS_CLUSTER=$SLURM_JOB_ID SIRIUS_GATEWAY_MIN_WORKERS=$SLURM_NTASKS
+# Every node starts its workers in the submit directory: one Sirius log folder per worker.
+export SIRIUS_WORKER_LOG_ROOT=${SIRIUS_WORKER_LOG_ROOT:-$SLURM_SUBMIT_DIR/log}
 state=$HOME/.sirius/gateways/$SIRIUS_CLUSTER
 conf=$state/gateway.conf
 rm -f "$conf"
 
-# No GPU, and --overlap so the rank step can still take every CPU and GPU of its node.
+# No GPU, and --overlap so the worker step can still take every CPU and GPU of its node.
 srun -N1 -n1 --gpus=0 --overlap pixi run scripts/sirius_gateway.sh --serve &
 gateway=$!
 nodes=
@@ -43,14 +43,14 @@ echo "gateway $SIRIUS_CLUSTER is up; clients: SIRIUS_CLUSTER=$SIRIUS_CLUSTER pix
 srun --kill-on-bad-exit=1 bash -c 'exec pixi run scripts/sirius_node.sh --gpus slurm \
   --quack-port $((9500 + SLURM_LOCALID)) --exchange-port $((27000 + SLURM_LOCALID))' &
 nodes=$!
-# Neither step ends on its own: the ranks retry a dead gateway forever. When one step exits, end
+# Neither step ends on its own: the workers retry a dead gateway forever. When one step exits, end
 # the job (the EXIT trap stops the other), so that a failed gateway, for example one whose port
 # another job holds, or a crashed one, does not keep every GPU until the time limit.
 rc=0
 wait -n "$gateway" "$nodes" || rc=$?
 if kill -0 "$gateway" 2> /dev/null; then
-  echo "the ranks' step exited with $rc; stopping the gateway" >&2
+  echo "the workers' step exited with $rc; stopping the gateway" >&2
 else
-  echo "the gateway exited with $rc; stopping the ranks" >&2
+  echo "the gateway exited with $rc; stopping the workers" >&2
 fi
 exit 1

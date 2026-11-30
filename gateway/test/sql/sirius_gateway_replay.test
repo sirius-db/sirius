@@ -22,18 +22,18 @@ statement ok
 SET GLOBAL sirius_gateway_state_dir = '{TEST_DIR}/sirius_gateway_replay/state';
 
 statement ok
-SET GLOBAL sirius_gateway_rank_boot_id_sql = 'SELECT 1';
+SET GLOBAL sirius_gateway_worker_boot_id_sql = 'SELECT 1';
 
 statement ok
-SET GLOBAL sirius_gateway_rank_joined_sql = 'SELECT false';
+SET GLOBAL sirius_gateway_worker_joined_sql = 'SELECT false';
 
 statement ok
 FROM sirius_gateway_test_serve(19960, 'replaytoken', '');
 
 statement ok
-FROM sirius_gateway_add_rank('127.0.0.1:19960', exchange_port := 27260, token := 'replaytoken', name := 'a');
+FROM sirius_gateway_add_worker('127.0.0.1:19960', exchange_port := 27260, token := 'replaytoken', name := 'a');
 
-# Views over files the ranks read: a view binds its file when it is created, and again on replay.
+# Views over files the workers read: a view binds its file when it is created, and again on replay.
 statement ok
 COPY (SELECT 7 AS z) TO '{TEST_DIR}/sirius_gateway_replay/z.csv';
 
@@ -54,7 +54,7 @@ SELECT count(*) FROM sirius_gateway_log();
 ----
 3
 
-# Between the runs, z.csv loses its column z: replaying vz now fails on every rank.
+# Between the runs, z.csv loses its column z: replaying vz now fails on every worker.
 restart
 
 statement ok
@@ -73,21 +73,21 @@ statement ok
 SET GLOBAL sirius_gateway_state_dir = '{TEST_DIR}/sirius_gateway_replay/state';
 
 statement ok
-SET GLOBAL sirius_gateway_rank_boot_id_sql = 'SELECT 1';
+SET GLOBAL sirius_gateway_worker_boot_id_sql = 'SELECT 1';
 
 statement ok
-SET GLOBAL sirius_gateway_rank_joined_sql = 'SELECT false';
+SET GLOBAL sirius_gateway_worker_joined_sql = 'SELECT false';
 
 statement ok
 FROM sirius_gateway_test_serve(19961, 'replaytoken', '');
 
 statement ok
-FROM sirius_gateway_add_rank('127.0.0.1:19961', exchange_port := 27261, token := 'replaytoken', name := 'a');
+FROM sirius_gateway_add_worker('127.0.0.1:19961', exchange_port := 27261, token := 'replaytoken', name := 'a');
 
 # A first start that fails before the replay does not make the saved entries fatal: the next
 # start still skips the one that cannot replay.
 statement ok
-SET GLOBAL sirius_gateway_rank_init = 'SELECT error(''setup refused'')';
+SET GLOBAL sirius_gateway_worker_init = 'SELECT error(''setup refused'')';
 
 statement error
 FROM sirius_gateway_run('SELECT 1');
@@ -95,9 +95,9 @@ FROM sirius_gateway_run('SELECT 1');
 failed its session setup
 
 statement ok
-SET GLOBAL sirius_gateway_rank_init = '';
+SET GLOBAL sirius_gateway_worker_init = '';
 
-# The next statement starts the ranks and replays the saved log: the failing entry is skipped,
+# The next statement starts the workers and replays the saved log: the failing entry is skipped,
 # not a reason to fail this statement and every one after it.
 query II
 FROM sirius_gateway_run('SELECT (FROM a), (FROM b)');
@@ -140,7 +140,7 @@ SELECT cluster, error FROM sirius_gateway_status();
 ----
 ready	NULL
 
-# A gateway that spawns its ranks starts them with replay_saved := true, as sirius_gateway.sh
+# A gateway that spawns its workers starts them with replay_saved := true, as sirius_gateway.sh
 # does: the saved log is replayed, with the same skip, and the file is kept.
 restart
 
@@ -179,7 +179,7 @@ SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_replay/state/ddl.sql');
 ----
 1
 
-# A DDL log that cannot be saved does not fail a statement that ran on every rank; the status
+# A DDL log that cannot be saved does not fail a statement that ran on every worker; the status
 # says why.
 statement ok
 SET GLOBAL sirius_gateway_state_dir = '/proc/sirius_gateway_unwritable';

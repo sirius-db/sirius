@@ -46,7 +46,7 @@ namespace op {
  * already whole.
  *
  * `planner::distribute_plan` installs it when the aggregate reads its group key straight from a
- * Parquet scan and the row groups of every file of that scan, on every rank, hold key ranges that
+ * Parquet scan and the row groups of every file of that scan, on every worker, hold key ranges that
  * meet at most at their ends. A key that is no row group's min or max then lies inside one row
  * group, which a scan batch holds whole: the batch's partial for that key is its final value.
  */
@@ -60,7 +60,7 @@ struct complete_group_having {
   std::unique_ptr<sirius::ast::node> predicate;
   /// The output column of the group key.
   cudf::size_type key = 0;
-  /// Every min and max of the group key over the row groups of this rank's files, on the GPU.
+  /// Every min and max of the group key over the row groups of this worker's files, on the GPU.
   std::unique_ptr<cudf::column> row_group_bounds;
   mutable std::atomic<std::uint64_t> groups_seen{0};
   mutable std::atomic<std::uint64_t> groups_kept{0};

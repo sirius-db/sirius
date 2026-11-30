@@ -435,7 +435,7 @@ Both feed the same `resolve_mark_join_result()`, which scatters the match indice
 
 **Mechanism:** No estimate of the filtered side is used.
 - At plan time, an INNER equality join whose build side is a scan with no filter and whose probe side has one is built on the probe side instead, when the scan's estimated rows times the bytes of its columns reach the smallest GPU's downgrade threshold. A scan that fits in one GPU keeps the side DuckDB chose.
-- The distributed planner reads the row count of a join's plain probe scan from its Parquet footers and gives the join's `partition_exchange` the bytes this rank will receive from it.
+- The distributed planner reads the row count of a join's plain probe scan from its Parquet footers and gives the join's `partition_exchange` the bytes this worker will receive from it.
 - While the join runs, a build that has received that many bytes and is still arriving is the larger side. The layout is then sized from the scan, the scan starts, the build is partitioned as it arrives instead of being collected whole, and the join reads the scan before more of the build. A build that ends smaller is held as before, and the scan streams.
 
 The switch is late: the build has already delivered the scan's size by then, and reading the scan next to it is slow when the two do not fit in memory.

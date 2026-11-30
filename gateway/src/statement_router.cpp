@@ -15,23 +15,23 @@ using namespace duckdb;
 
 namespace {
 
-/// Set on each rank by the gateway; a client changing one would desynchronize the ranks.
-constexpr std::array<char const*, 11> rank_settings{"sirius_distributed_query_id",
-                                                    "sirius_exchange_peers",
-                                                    "sirius_exchange_rank",
-                                                    "sirius_exchange_host_staging",
-                                                    "sirius_exchange_mnnvl",
-                                                    "sirius_exchange_frame_bytes",
-                                                    "sirius_exchange_send_frames",
-                                                    "sirius_exchange_recv_frames_per_peer",
-                                                    "sirius_exchange_tcp_lanes",
-                                                    "enable_duckdb_fallback",
-                                                    "gpu_execution"};
+/// Set on each worker by the gateway; a client changing one would desynchronize the workers.
+constexpr std::array<char const*, 11> worker_settings{"sirius_distributed_query_id",
+                                                      "sirius_exchange_peers",
+                                                      "sirius_exchange_worker",
+                                                      "sirius_exchange_host_staging",
+                                                      "sirius_exchange_mnnvl",
+                                                      "sirius_exchange_frame_bytes",
+                                                      "sirius_exchange_send_frames",
+                                                      "sirius_exchange_recv_frames_per_peer",
+                                                      "sirius_exchange_tcp_lanes",
+                                                      "enable_duckdb_fallback",
+                                                      "gpu_execution"};
 
 bool is_gateway_name(std::string const& name)
 {
   return StringUtil::StartsWith(name, "sirius_gateway_") ||
-         StringUtil::StartsWith(name, "quack_") || StringUtil::StartsWith(name, "sirius_rank_");
+         StringUtil::StartsWith(name, "quack_") || StringUtil::StartsWith(name, "sirius_worker_");
 }
 
 /// The gateway function that @p sql calls by name, or empty: an identifier with such a name,
@@ -63,15 +63,16 @@ std::string gateway_call_in(std::string const& sql)
 bool client_may_call(std::string const& name, bool allow_join)
 {
   if (name == "sirius_gateway_status" || name == "sirius_gateway_log") { return true; }
-  return allow_join && (name == "sirius_gateway_add_rank" || name == "sirius_gateway_drop_rank");
+  return allow_join &&
+         (name == "sirius_gateway_add_worker" || name == "sirius_gateway_drop_worker");
 }
 
-/// Whether @p stmt runs on the gateway rather than on every rank.
+/// Whether @p stmt runs on the gateway rather than on every worker.
 bool runs_on_gateway(SQLStatement& stmt, bool allow_join)
 {
-  // Every client shares one session per rank, so a client's transaction there would hold every
+  // Every client shares one session per worker, so a client's transaction there would hold every
   // other client's statements. It stays in the client's own gateway session instead; each
-  // statement still commits on the ranks as it runs.
+  // statement still commits on the workers as it runs.
   if (stmt.type == StatementType::TRANSACTION_STATEMENT) { return true; }
   // A prepared plan keeps the distributed query number it was planned with, which the gateway
   // does not track across statements.
@@ -81,9 +82,9 @@ bool runs_on_gateway(SQLStatement& stmt, bool allow_join)
   }
   if (stmt.type == StatementType::SET_STATEMENT) {
     auto const name = StringUtil::Lower(stmt.Cast<SetStatement>().name.GetIdentifierName());
-    for (auto const* owned : rank_settings) {
+    for (auto const* owned : worker_settings) {
       if (name == owned) {
-        throw InvalidInputException("%s is set on every rank by the gateway", name);
+        throw InvalidInputException("%s is set on every worker by the gateway", name);
       }
     }
     if (is_gateway_name(name)) {
@@ -91,8 +92,8 @@ bool runs_on_gateway(SQLStatement& stmt, bool allow_join)
     }
   }
   // The walk covers CALL and SELECT. Any other statement, and a tree the iterator cannot walk,
-  // goes to the ranks, which have the quack_* and sirius_rank_* functions: a CREATE TABLE AS, an
-  // INSERT, a COPY, a view or a macro must not carry a call there.
+  // goes to the workers, which have the quack_* and sirius_worker_* functions: a CREATE TABLE AS,
+  // an INSERT, a COPY, a view or a macro must not carry a call there.
   bool walked =
     stmt.type == StatementType::CALL_STATEMENT || stmt.type == StatementType::SELECT_STATEMENT;
   statement_facts facts;

@@ -57,7 +57,7 @@ TEST_CASE("distributed queries are numbered on one connection and tied to their 
     CHECK(ctx->distributed_query_of(w.query_id()) == second);
   }
 
-  // Another connection's statements would number differently on each rank.
+  // Another connection's statements would number differently on each worker.
   CHECK_THROWS_AS(ctx->next_distributed_query(*other->context), sirius::invalid_input_exception);
 
   // Closing the connection hands the role on; numbering continues where it stopped.
@@ -88,14 +88,14 @@ TEST_CASE("a gateway-assigned query number is used and must increase", "[exchang
   CHECK(ctx->next_distributed_query(*conn.context) == last + 11);
 }
 
-TEST_CASE("sirius_rank_info names this process, one boot id for its life, and whether it joined",
+TEST_CASE("sirius_worker_info names this process, one boot id for its life, and whether it joined",
           "[exchange][query_windows]")
 {
   REQUIRE(sirius::test::g_integration_env != nullptr);
   if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
   auto conn       = sirius::test::g_integration_env->make_connection();
   auto const info = [&] {
-    auto result = conn.Query("SELECT pid, boot_id, joined FROM sirius_rank_info()");
+    auto result = conn.Query("SELECT pid, boot_id, joined FROM sirius_worker_info()");
     REQUIRE_FALSE(result->HasError());
     auto chunk = result->Fetch();
     REQUIRE(chunk);
@@ -110,22 +110,23 @@ TEST_CASE("sirius_rank_info names this process, one boot id for its life, and wh
   // No unit test connects a real exchange.
   CHECK_FALSE(joined);
   // So this process, like any that runs alone, cannot be told to exit.
-  auto const refused = conn.Query("CALL sirius_rank_exit()");
+  auto const refused = conn.Query("CALL sirius_worker_exit()");
   REQUIRE(refused->HasError());
   CHECK(refused->GetError().find("has not joined an exchange") != std::string::npos);
   // A prepared statement binds once and runs many times: every run returns the row.
-  REQUIRE_FALSE(conn.Query("PREPARE rank_info AS SELECT pid FROM sirius_rank_info()")->HasError());
+  REQUIRE_FALSE(
+    conn.Query("PREPARE worker_info AS SELECT pid FROM sirius_worker_info()")->HasError());
   for (int run = 0; run < 2; ++run) {
-    auto result = conn.Query("EXECUTE rank_info");
+    auto result = conn.Query("EXECUTE worker_info");
     REQUIRE_FALSE(result->HasError());
     auto chunk = result->Fetch();
     REQUIRE(chunk);
     CHECK(chunk->size() == 1);
   }
   // A gateway reuses a process that never joined; one that has must restart to join again.
-  // Its only rank connects to no peer, and still counts as joined once it is set up as a rank.
+  // Its only worker connects to no peer, and still counts as joined once it is set up as a worker.
   REQUIRE_FALSE(conn.Query("SET SESSION sirius_exchange_peers = '127.0.0.1:27000'")->HasError());
-  REQUIRE_FALSE(conn.Query("SET SESSION sirius_exchange_rank = 0")->HasError());
+  REQUIRE_FALSE(conn.Query("SET SESSION sirius_exchange_worker = 0")->HasError());
   auto const after = info();
   CHECK(std::get<1>(after) == boot_id);
   CHECK(std::get<2>(after));
