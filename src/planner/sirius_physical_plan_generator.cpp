@@ -2306,10 +2306,10 @@ namespace {
 //! Whether a sink's input semantics permit merge fusion.
 //!
 //! Only sinks with special multi-input wiring are excluded. Everything else -- including
-//! total-input structural sinks such as ORDER_BY, TOP_N, and an outer GROUP BY -- is fusable:
-//! those sinks already buffer their full input, so folding the merge into their pipeline does
-//! not change when they observe complete data, it only removes a task launch and a repository
-//! round-trip.
+//! total-input structural sinks such as TOP_N, an outer GROUP BY, and SORT_KEY_SAMPLE, the sink
+//! of an ORDER BY's first pipeline -- is fusable: their full input is buffered anyway, so
+//! folding the merge into their pipeline does not change when they observe complete data, it
+//! only removes a task launch and a repository round-trip.
 bool terminal_sink_supports_fusion(const sirius::op::sirius_physical_operator& sink)
 {
   using T = sirius::op::SiriusPhysicalOperatorType;

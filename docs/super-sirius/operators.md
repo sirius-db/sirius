@@ -486,6 +486,7 @@ batch in the `sort_key_sample` store (`src/op/sort_key_sample.hpp`) that the pla
 reads, and passes the batches on unchanged.
 
 - The store keeps the rows in host memory: one stride for all batches, a power of two that doubles until at most about 1M rows and 256 MiB are kept. Only wide keys, such as long strings, reach the byte limit.
+- The rows of a batch are packed on the GPU and copied to the host once. At stride 1 the key columns are packed as they are, and rows that alone are over the byte limit are thinned before the copy.
 - A batch is named by its original ID, so a retried task replaces its earlier rows, also when the retry runs on another GPU and gets clones of its input.
 - It keeps nothing once SORT_SAMPLE has chosen the boundaries and closed the store.
 
@@ -648,6 +649,7 @@ sort left at 0 takes one scan batch, because ranks weight their samples by this 
 Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`.
 - `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.
 - `get_next_task_input_data()` (overridden) claims one waiting batch for the boundary task and moves the state to `SCHEDULED`.
+- The boundary task's peak is set by the key rows of the whole input, not by its one batch. Its input therefore reports no size, as an input-free task's does: `no_history_peak_memory_estimate()` sizes the task (twice its batch plus twice the kept key rows, which are on the GPU copied and merged), and the task adds no record to the pipeline's memory history, so the later one-batch tasks are not sized by it.
 - `execute()` copies the kept key rows to its GPU, merges them, computes boundaries, and moves to `DONE`. Range sizing uses measured input when upstream is finished, otherwise the runtime byte estimate when available, then the planner estimate. It also caps expected rows per range at half cuDF's column limit. If a GPU allocation throws (e.g. OOM), the state stays `SCHEDULED`, the key rows stay, and the rescheduled task retries with the same input, preventing a duplicate boundary task.
 - Once `DONE`, the operator falls back to default scheduling and passes through remaining batches unchanged.
 - Counting repeated boundaries is best-effort: a GPU allocation failure or a retryable CUDA launch error records `repeated_boundaries=unavailable` and keeps the completed boundaries. The task is not retried for it, because the distributed hook rejects a second run and the query would fail. Any other error propagates.

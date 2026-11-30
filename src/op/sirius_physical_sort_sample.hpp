@@ -148,8 +148,14 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   std::optional<task_creation_hint> get_next_task_hint() override;
 
   //! One batch for the boundary task, which reads its sample from key_sample(), then one batch at
-  //! a time.
+  //! a time. The boundary task's input reports no size: see no_history_peak_memory_estimate().
   std::unique_ptr<operator_data> get_next_task_input_data() override;
+
+  //! While the boundary task is claimed, the peak of that task: its batch, and the kept key rows
+  //! on the GPU twice. The task is sized by this each time it runs and stays out of the pipeline's
+  //! memory history, which would scale its peak by the size of the later batches.
+  [[nodiscard]] std::size_t no_history_peak_memory_estimate(
+    input_stats const& stats) const override;
 
   //! Get the computed partition boundaries (P-1 rows, sort key columns only)
   const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
@@ -249,7 +255,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                          ::cuda::stream_ref stream) const;
 
   //! Ends the boundary task with one range, or with the hook's answer to an empty sample.
-  void set_boundaries_without_sample(::cuda::stream_ref stream);
+  //! @p stats holds what is known of the input; the range fields are set here.
+  void set_boundaries_without_sample(range_sample_stats stats, ::cuda::stream_ref stream);
   //! Sets the boundaries from @p key_tables, each sorted and taken at @p stride.
   void set_boundaries(sample_summary const& summary,
                       range_sizing const& sizing,
@@ -274,6 +281,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   size_t _num_partitions = 1;
   range_sample_stats _range_stats;
   std::atomic<std::uint64_t> _input_batches{0};
+  //! Bytes of the batch the boundary task took.
+  std::atomic<std::size_t> _boundary_input_bytes{0};
 
   //! Boundary computation lifecycle: NOT_DONE → SCHEDULED (input claimed) → DONE.
   //! get_next_task_input_data() transitions to SCHEDULED under the task-creation lock;

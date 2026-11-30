@@ -32,7 +32,7 @@ num_partitions = max(1, ceil(total_bytes / hash_partition_bytes))
 
 **Mechanism:** ORDER_BY is split into 3 pipeline phases:
 1. **ORDER_BY + SORT_KEY_SAMPLE**: Local sort of each batch, then key rows of it are kept for the boundaries
-2. **SORT_SAMPLE + SORT_PARTITION**: Sample N batches to compute boundaries, then range-partition — both run back-to-back in the same `gpu_pipeline_task`
+2. **SORT_SAMPLE + SORT_PARTITION**: Choose boundaries from the kept key rows, then range-partition — both run back-to-back in the same `gpu_pipeline_task`
 3. **MERGE_SORT**: Multi-way merge of pre-sorted partitions via `cudf::merge_order_by()`
 
 **Code path:**

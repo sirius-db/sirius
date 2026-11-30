@@ -193,9 +193,13 @@ void sirius_physical_sort_partition::sink(const operator_data& output, ::cuda::s
     }
   });
   for (std::size_t i = 0; i < batches.size(); ++i) {
-    auto const rows =
-      static_cast<std::size_t>(get_cudf_table_view(batches[i]->to_read_only()).num_rows());
-    auto const bytes = batches[i]->to_read_only().get_data()->get_size_in_bytes();
+    std::size_t rows  = 0;
+    std::size_t bytes = 0;
+    {
+      auto const handle = batches[i]->to_read_only();
+      rows              = static_cast<std::size_t>(get_cudf_table_view(handle).num_rows());
+      bytes             = handle.get_data()->get_size_in_bytes();
+    }
     for (auto const& next : next_port_after_sink) {
       next.next_operator->push_data_batch_partitioned(
         next.next_operator_port_name, batches[i], slices.partitions[i]);

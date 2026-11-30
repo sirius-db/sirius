@@ -341,7 +341,42 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     REQUIRE(hook->key_columns.size() == 1);
     CHECK(hook->key_columns[0] == 0);
     CHECK(hook->num_parts[0] == 1);
+    CHECK(sample_op.get_range_sample_stats().complete_input);
+    CHECK(sample_op.get_range_sample_stats().est_source == "measured");
   }
+}
+
+TEST_CASE("sirius_physical_sort_sample keeps its input statistics when no key row was kept",
+          "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  constexpr uint64_t max_partition_bytes = 1 << 20;
+  auto sample_op                         = make_sort_sample(0, max_partition_bytes);
+  auto repo                              = std::make_unique<cucascade::shared_data_repository>();
+  feed(sample_op, *repo, make_numeric_batch<int32_t>(*space, {}, cudf::type_id::INT32));
+
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  src_pipeline->set_finished(true);
+  attach_port(sample_op, *repo, src_pipeline);
+
+  auto input = sample_op.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  REQUIRE(batch_count(*input) == 1);
+  (void)sample_op.execute(*input, cudf::get_default_stream());
+  REQUIRE(sample_op.boundaries_computed());
+  CHECK(sample_op.get_num_partitions() == 1);
+
+  auto const& stats = sample_op.get_range_sample_stats();
+  CHECK(stats.complete_input);
+  CHECK(stats.est_source == "measured");
+  CHECK(stats.sample_batches == 1);
+  CHECK(stats.sample_rows == 0);
+  CHECK(stats.sample_key_rows == 0);
+  CHECK(stats.target_range_bytes == max_partition_bytes);
+  CHECK(stats.num_ranges == 1);
 }
 
 TEST_CASE("sirius_physical_sort_sample with no input ends with one partition, whatever its keys",
@@ -426,6 +461,47 @@ TEST_CASE("sirius_physical_sort_sample samples all input when upstream finished 
     CHECK(batch_count(*next) == 1);
   }
   REQUIRE(sample_op.get_next_task_input_data() == nullptr);
+}
+
+TEST_CASE("sirius_physical_sort_sample sizes the boundary task for the kept key rows",
+          "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  auto sample_op = make_sort_sample(0);
+  auto repo      = std::make_unique<cucascade::shared_data_repository>();
+  add_int_batches(sample_op, *repo, *space, 3, 1000);
+
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  src_pipeline->set_finished(true);
+  attach_port(sample_op, *repo, src_pipeline);
+
+  // Before the boundary task is claimed the operator is sized as any other.
+  input_stats const one_batch{.num_batches = 1, .bytes = 4096};
+  CHECK(sample_op.no_history_peak_memory_estimate(one_batch) == 2 * one_batch.bytes);
+
+  auto boundary = sample_op.get_next_task_input_data();
+  REQUIRE(boundary != nullptr);
+  REQUIRE(batch_count(*boundary) == 1);
+  // No size for the pipeline's memory history to scale a peak from, or to record one under.
+  CHECK(boundary->get_estimated_size_in_bytes() == 0);
+  auto const key_bytes = sample_op.key_sample()->host_key_bytes();
+  REQUIRE(key_bytes > 0);
+  auto const estimate = sample_op.no_history_peak_memory_estimate(
+    {.num_batches = 1, .bytes = 0, .type = boundary->get_type()});
+
+  (void)sample_op.execute(*boundary, cudf::get_default_stream());
+  REQUIRE(sample_op.boundaries_computed());
+
+  // Every batch has the size of the one the boundary task took.
+  auto next = sample_op.get_next_task_input_data();
+  REQUIRE(next != nullptr);
+  auto const batch_bytes = next->get_estimated_size_in_bytes();
+  REQUIRE(batch_bytes > 0);
+  CHECK(estimate == 2 * batch_bytes + 2 * key_bytes);
+  CHECK(sample_op.no_history_peak_memory_estimate(one_batch) == 2 * one_batch.bytes);
 }
 
 TEST_CASE("sirius_physical_sort_sample waits for all its input when sort_sample_bytes is 0",

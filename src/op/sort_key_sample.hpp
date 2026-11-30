@@ -84,7 +84,8 @@ class sort_key_sample {
   /**
    * @brief Keep the key rows of one sorted batch.
    *
-   * Adding a batch id again replaces its earlier rows, so a retried task counts once.
+   * Adding a batch id again replaces its earlier rows, so a retried task counts once. Rows that
+   * alone are over max_key_bytes() are thinned on the GPU, before they are copied to the host.
    *
    * @param batch_id Names the batch.
    * @param sorted_keys Key columns of the sorted batch, on @p space's GPU.
@@ -156,7 +157,7 @@ class sort_key_sample {
   mutable std::mutex _mutex;
   std::unordered_map<std::uint64_t, std::shared_ptr<piece const>> _pieces;
   totals _seen;
-  std::size_t _stride = 1;
+  std::size_t _stride = 1;      //!< Never below the stride of a piece. Guarded by _mutex.
   bool _thinning      = false;  //!< A caller is in thin_held_rows(). Guarded by _mutex.
   std::atomic<bool> _closed{false};
 };

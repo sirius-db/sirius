@@ -64,6 +64,22 @@ std::optional<std::size_t> count_repeated_boundaries(cudf::table const* boundari
   }
 }
 
+//! The boundary task's input. That task's peak is set by the key rows of the whole input, not by
+//! its one batch, so this input reports no size for the pipeline's memory history to scale a
+//! peak from: SORT_SAMPLE sizes the task, and the task leaves no record for the later ones.
+class boundary_task_input final : public pipelineable_operator_data {
+ public:
+  using pipelineable_operator_data::pipelineable_operator_data;
+
+  [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override { return 0; }
+
+  //! The size of its batch, which the task also cuts into ranges.
+  [[nodiscard]] std::size_t batch_bytes() const
+  {
+    return pipelineable_operator_data::get_estimated_size_in_bytes();
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<cudf::column> sirius_physical_sort_sample::index_column(
@@ -215,8 +231,23 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::get_next_task_input_
     if (!runs_without_input() || !upstream_finished) { return nullptr; }
   }
 
+  auto input = std::make_unique<boundary_task_input>(std::move(input_batch));
+  _boundary_input_bytes.store(input->batch_bytes(), std::memory_order_relaxed);
   _boundary_state.store(BoundaryState::SCHEDULED, std::memory_order_release);
-  return std::make_unique<pipelineable_operator_data>(std::move(input_batch));
+  return input;
+}
+
+std::size_t sirius_physical_sort_sample::no_history_peak_memory_estimate(
+  input_stats const& stats) const
+{
+  auto const ordinary = sirius_physical_operator::no_history_peak_memory_estimate(stats);
+  if (boundary_state() != BoundaryState::SCHEDULED) { return ordinary; }
+  // The boundary task: its batch, as a later task takes it, and the kept key rows on the GPU
+  // twice, copied and merged.
+  auto const batch =
+    memory::saturating_mul(_boundary_input_bytes.load(std::memory_order_relaxed), 2);
+  auto const keys = memory::saturating_mul(_key_sample->host_key_bytes(), 2);
+  return std::max(ordinary, memory::saturating_add(batch, keys));
 }
 
 sirius_physical_sort_sample::key_order sirius_physical_sort_sample::sort_key_order() const
@@ -306,15 +337,17 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
   return sizing;
 }
 
-void sirius_physical_sort_sample::set_boundaries_without_sample(::cuda::stream_ref stream)
+void sirius_physical_sort_sample::set_boundaries_without_sample(range_sample_stats stats,
+                                                                ::cuda::stream_ref stream)
 {
-  auto made                      = _cross_rank_boundaries ? _cross_rank_boundaries->make(
+  auto made                 = _cross_rank_boundaries ? _cross_rank_boundaries->make(
                                          {{}, 0, _sort_sample_bytes, 1, batch_telemetry()}, stream)
-                                                          : sort_boundaries{};
-  _num_partitions                = made.num_partitions;
-  _partition_boundaries          = std::move(made.table);
-  auto const repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
-  _range_stats = {.num_ranges = _num_partitions, .repeated_boundaries = repeated_boundaries};
+                                                     : sort_boundaries{};
+  _num_partitions           = made.num_partitions;
+  _partition_boundaries     = std::move(made.table);
+  stats.num_ranges          = _num_partitions;
+  stats.repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
+  _range_stats              = stats;
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 
@@ -326,8 +359,16 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
                                                  cucascade::memory::memory_space& space,
                                                  ::cuda::stream_ref stream)
 {
+  range_sample_stats stats{.complete_input        = summary.complete_input,
+                           .sample_batches        = summary.batches,
+                           .sample_rows           = summary.rows,
+                           .sample_stride         = stride,
+                           .sample_bytes          = summary.bytes,
+                           .estimated_total_bytes = sizing.estimated_total_bytes,
+                           .est_source            = sizing.est_source,
+                           .target_range_bytes    = sizing.target_range_bytes};
   if (key_tables.empty()) {
-    set_boundaries_without_sample(stream);
+    set_boundaries_without_sample(stats, stream);
     return;
   }
   std::unique_ptr<cudf::table> merged_keys;
@@ -349,20 +390,12 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
           {sort_keys_view, summary.bytes, _sort_sample_bytes, sizing.num_parts, batch_telemetry()},
           stream)
       : local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
-  _num_partitions                = made.num_partitions;
-  _partition_boundaries          = std::move(made.table);
-  auto const repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
-  _range_stats                   = {.complete_input        = summary.complete_input,
-                                    .sample_batches        = summary.batches,
-                                    .sample_rows           = summary.rows,
-                                    .sample_key_rows       = sample_key_rows,
-                                    .sample_stride         = stride,
-                                    .sample_bytes          = summary.bytes,
-                                    .estimated_total_bytes = sizing.estimated_total_bytes,
-                                    .est_source            = sizing.est_source,
-                                    .target_range_bytes    = sizing.target_range_bytes,
-                                    .num_ranges            = _num_partitions,
-                                    .repeated_boundaries   = repeated_boundaries};
+  _num_partitions           = made.num_partitions;
+  _partition_boundaries     = std::move(made.table);
+  stats.sample_key_rows     = sample_key_rows;
+  stats.num_ranges          = _num_partitions;
+  stats.repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
+  _range_stats              = stats;
 
   // sort_partition runs in the same gpu_pipeline_task immediately after execute() returns, so
   // _partition_boundaries is visible before partition runs.
@@ -392,17 +425,6 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
     if (!space) { space = batch.get_memory_space(); }
   }
 
-  if (!space) {
-    set_boundaries_without_sample(stream);
-    _key_sample->close();
-    _key_sample->clear();
-    return std::make_unique<pipelineable_operator_data>(input.get_data_batches());
-  }
-
-  // If the GPU work below throws (e.g. rmm::out_of_memory) the state stays SCHEDULED and the
-  // handed-over key rows stay. The rescheduled task carries the same input and retries here, and
-  // task_creator spawns no duplicate boundary task.
-  auto const keys = sort_key_order();
   sample_summary summary;
   // Read before the key rows: once upstream has finished, every batch has been handed over.
   auto port_ids = get_port_ids();
@@ -411,10 +433,25 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
     summary.upstream_finished = port->src_pipeline && port->src_pipeline->is_pipeline_finished();
   }
   summary.complete_input = summary.upstream_finished;
-  auto const sample      = _key_sample->on_device(*space, stream);
-  summary.batches        = sample.input.batches;
-  summary.rows           = sample.input.rows;
-  summary.bytes          = sample.input.bytes;
+
+  if (!space) {
+    range_sample_stats stats{.complete_input = summary.complete_input};
+    // An input that ended without a batch is measured: it has no bytes.
+    if (summary.upstream_finished) { stats.est_source = "measured"; }
+    set_boundaries_without_sample(stats, stream);
+    _key_sample->close();
+    _key_sample->clear();
+    return std::make_unique<pipelineable_operator_data>(input.get_data_batches());
+  }
+
+  // If the GPU work below throws (e.g. rmm::out_of_memory) the state stays SCHEDULED and the
+  // handed-over key rows stay. The rescheduled task carries the same input and retries here, and
+  // task_creator spawns no duplicate boundary task.
+  auto const keys   = sort_key_order();
+  auto const sample = _key_sample->on_device(*space, stream);
+  summary.batches   = sample.input.batches;
+  summary.rows      = sample.input.rows;
+  summary.bytes     = sample.input.bytes;
   if (!summary.upstream_finished && !port_ids.empty()) {
     if (auto projected = pipeline::estimate_port_total_input_bytes(*this, port_ids[0])) {
       summary.projected_bytes = projected->bytes;

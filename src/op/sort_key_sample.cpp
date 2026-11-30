@@ -30,6 +30,8 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <format>
 #include <stdexcept>
 
 namespace sirius::op {
@@ -63,17 +65,35 @@ std::unique_ptr<cudf::column> row_indices(std::size_t first,
 }
 
 //! Of key rows taken at stride @p from, those kept at the larger stride @p to.
+//! @throws std::logic_error unless both are powers of two and @p to is not the smaller.
 std::unique_ptr<cudf::table> thin(cudf::table_view keys,
                                   std::size_t from,
                                   std::size_t to,
                                   ::cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr)
 {
+  if (!std::has_single_bit(from) || !std::has_single_bit(to) || to < from) {
+    throw std::logic_error(
+      std::format("[sort_key_sample] cannot thin key rows of stride {} to stride {}", from, to));
+  }
   // Kept row i is input row first_row(from) + i * from.
   auto const step  = to / from;
   auto const first = (sort_key_sample::first_row(to) - sort_key_sample::first_row(from)) / from;
   auto index = row_indices(first, step, static_cast<std::size_t>(keys.num_rows()), stream, mr);
   return cudf::gather(keys, index->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+}
+
+//! The data of @p packed copied to @p data. Returns its metadata.
+std::unique_ptr<std::vector<std::uint8_t>> to_host(cudf::packed_columns packed,
+                                                   std::vector<std::uint8_t>& data,
+                                                   ::cuda::stream_ref stream)
+{
+  data.resize(packed.gpu_data->size());
+  CUDF_CUDA_TRY(cudaMemcpyAsync(
+    data.data(), packed.gpu_data->data(), data.size(), cudaMemcpyDeviceToHost, stream.get()));
+  // The copy ends before its source is freed and before other tasks read the rows.
+  stream.sync();
+  return std::move(packed.metadata);
 }
 
 //! @p keys as cudf::pack() writes them: the metadata, and the data copied to @p data.
@@ -82,13 +102,7 @@ std::unique_ptr<std::vector<std::uint8_t>> pack_to_host(cudf::table_view keys,
                                                         ::cuda::stream_ref stream,
                                                         rmm::device_async_resource_ref mr)
 {
-  auto packed = cudf::pack(keys, stream, mr);
-  data.resize(packed.gpu_data->size());
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    data.data(), packed.gpu_data->data(), data.size(), cudaMemcpyDeviceToHost, stream.get()));
-  // The copy ends before its source is freed and before other tasks read the rows.
-  stream.sync();
-  return std::move(packed.metadata);
+  return to_host(cudf::pack(keys, stream, mr), data, stream);
 }
 
 //! @p data copied to the GPU. The caller keeps @p data alive until the stream is synchronized.
@@ -148,12 +162,24 @@ void sort_key_sample::add(std::uint64_t batch_id,
   }
   made->key_rows = key_row_count(rows, made->stride);
 
-  if (made->key_rows != 0) {
-    auto const mr = space.get_default_allocator();
-    auto index    = row_indices(first_row(made->stride), made->stride, rows, stream, mr);
-    auto keys =
-      cudf::gather(sorted_keys, index->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
-    made->metadata = pack_to_host(keys->view(), made->data, stream, mr);
+  // The rows are packed on the GPU and reach the host only once they fit the byte cap. The final
+  // stride is not passed: at a stride where this batch alone is over the cap, all the input is.
+  auto const mr = space.get_default_allocator();
+  while (made->key_rows != 0) {
+    // Stride 1 keeps every row: the batch's columns are packed as they are.
+    std::unique_ptr<cudf::table> taken;
+    if (made->stride != 1) {
+      auto index = row_indices(first_row(made->stride), made->stride, rows, stream, mr);
+      taken      = cudf::gather(
+        sorted_keys, index->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+    }
+    auto packed = cudf::pack(taken ? taken->view() : sorted_keys, stream, mr);
+    if (packed.gpu_data->size() <= _max_key_bytes) {
+      made->metadata = to_host(std::move(packed), made->data, stream);
+      break;
+    }
+    made->stride *= 2;
+    made->key_rows = key_row_count(rows, made->stride);
   }
 
   {
@@ -169,6 +195,9 @@ void sort_key_sample::add(std::uint64_t batch_id,
     _seen.rows += rows;
     _seen.bytes += batch_bytes;
     slot = std::move(made);
+    // A piece thinned for its bytes is past the common stride. So would be one whose stride was
+    // chosen before pieces were dropped or replaced by smaller ones.
+    _stride = std::max(_stride, slot->stride);
     while (kept_at(_stride, nullptr) > _max_key_rows) {
       _stride *= 2;
     }
