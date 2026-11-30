@@ -32,9 +32,9 @@ class sirius_dynamic_filter;
  * A publication session calls exactly one of merge() or leave(), once, and a cancelled one
  * neither. A merge() that throws has still taken part in every key, so no leave() follows it.
  */
-class cross_rank_filter_merge {
+class cross_worker_filter_merge {
  public:
-  virtual ~cross_rank_filter_merge() = default;
+  virtual ~cross_worker_filter_merge() = default;
 
   /**
    * @brief Replaces each of @p membership, one per admitted key (null: none built), with the OR

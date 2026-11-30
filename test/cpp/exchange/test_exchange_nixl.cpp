@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-// The exchange transport over NIXL: two ranks in one process, and (hidden, launched by
-// scripts/distributed_test_nixl.sh) one rank per process and GPU.
+// The exchange transport over NIXL: two workers in one process, and (hidden, launched by
+// scripts/distributed_test_nixl.sh) one worker per process and GPU.
 
 #include "catch.hpp"
 #include "exchange/exchange_runtime.hpp"
@@ -48,15 +48,15 @@ using namespace sirius::test::exchange_utils;
 using sirius::exchange::frame_ring;
 using sirius::exchange::nixl_fabric;
 
-/// One rank: its rings, NIXL fabric, transport and what it received.
-struct nixl_rank {
+/// One worker: its rings, NIXL fabric, transport and what it received.
+struct nixl_worker {
   frame_ring send;
   frame_ring recv;
   std::unique_ptr<nixl_fabric> fab;
   received got;
   std::unique_ptr<transport> t;
 
-  nixl_rank(nixl_fabric::config cfg, std::size_t frame_bytes)
+  nixl_worker(nixl_fabric::config cfg, std::size_t frame_bytes)
     : send(4, frame_bytes), recv(4 * static_cast<std::uint32_t>(cfg.peers.size() - 1), frame_bytes)
   {
     fab = std::make_unique<nixl_fabric>(std::move(cfg), send, recv);
@@ -67,19 +67,19 @@ struct nixl_rank {
     t = std::make_unique<transport>(*fab, send, recv, *env().gpu, env().host, recording(got));
   }
 
-  ~nixl_rank() { t.reset(); }
+  ~nixl_worker() { t.reset(); }
 };
 
-/// Closes stream @p barrier to every rank and waits for every rank's: past it, no rank still
+/// Closes stream @p barrier to every worker and waits for every worker's: past it, no worker still
 /// needs anything from another.
-void barrier(nixl_rank& r, stream_id barrier)
+void barrier(nixl_worker& r, stream_id barrier)
 {
-  for (rank_t to = 0; to < r.t->world_size(); ++to) {
+  for (worker_t to = 0; to < r.t->world_size(); ++to) {
     r.t->close(barrier, to);
   }
   REQUIRE(r.got.wait_for([&] {
     if (r.got.error) { return true; }
-    for (rank_t from = 0; from < r.t->world_size(); ++from) {
+    for (worker_t from = 0; from < r.t->world_size(); ++from) {
       if (!r.got.ended.contains({from, barrier})) { return false; }
     }
     return true;
@@ -119,7 +119,7 @@ std::vector<std::string> two_free_peers()
   return {"127.0.0.1:" + std::to_string(first), "127.0.0.1:" + std::to_string(second)};
 }
 
-/// SIRIUS_EXCHANGE_HOST_STAGING for the hidden one-rank-per-process tests (default auto).
+/// SIRIUS_EXCHANGE_HOST_STAGING for the hidden one-worker-per-process tests (default auto).
 nixl_fabric::host_staging staging_from_env()
 {
   auto const* value = std::getenv("SIRIUS_EXCHANGE_HOST_STAGING");
@@ -129,14 +129,14 @@ nixl_fabric::host_staging staging_from_env()
 /// Records what one stream's receiver is handed into @p got.
 struct recording_inbound : sirius::exchange::inbound {
   recording_inbound(received& got, stream_id stream) : got(got), stream(stream) {}
-  void on_batch(rank_t from, std::uint64_t, std::shared_ptr<cucascade::data_batch> data) override
+  void on_batch(worker_t from, std::uint64_t, std::shared_ptr<cucascade::data_batch> data) override
   {
     auto d = digest(data);
     std::lock_guard lock{got.mutex};
     got.batches[{from, stream}].push_back(std::move(d));
     got.changed.notify_all();
   }
-  void on_end(rank_t from) override
+  void on_end(worker_t from) override
   {
     std::lock_guard lock{got.mutex};
     got.ended.insert({from, stream});
@@ -152,29 +152,29 @@ struct recording_inbound : sirius::exchange::inbound {
   stream_id stream;
 };
 
-/// Two ranks in this process, both on its GPU, connected with @p staging.
-std::pair<std::unique_ptr<nixl_rank>, std::unique_ptr<nixl_rank>> two_ranks(
+/// Two workers in this process, both on its GPU, connected with @p staging.
+std::pair<std::unique_ptr<nixl_worker>, std::unique_ptr<nixl_worker>> two_workers(
   nixl_fabric::host_staging staging)
 {
   auto const peers = two_free_peers();
-  auto config      = [&](rank_t rank) {
-    nixl_fabric::config cfg{rank, peers};
+  auto config      = [&](worker_t worker) {
+    nixl_fabric::config cfg{worker, peers};
     cfg.staging = staging;
     return cfg;
   };
   // Each constructor waits for the other's hello.
-  std::unique_ptr<nixl_rank> r0;
+  std::unique_ptr<nixl_worker> r0;
   std::exception_ptr r0_error;
   std::thread other([&] {
     try {
-      r0 = std::make_unique<nixl_rank>(config(0), 64 * KiB);
+      r0 = std::make_unique<nixl_worker>(config(0), 64 * KiB);
     } catch (...) {
       r0_error = std::current_exception();
     }
   });
-  std::unique_ptr<nixl_rank> r1;
+  std::unique_ptr<nixl_worker> r1;
   try {
-    r1 = std::make_unique<nixl_rank>(config(1), 64 * KiB);
+    r1 = std::make_unique<nixl_worker>(config(1), 64 * KiB);
   } catch (...) {
     other.join();
     throw;
@@ -186,14 +186,14 @@ std::pair<std::unique_ptr<nixl_rank>, std::unique_ptr<nixl_rank>> two_ranks(
 
 }  // namespace
 
-TEST_CASE("two ranks in one process exchange batches over NIXL or through host staging",
+TEST_CASE("two workers in one process exchange batches over NIXL or through host staging",
           "[exchange][nixl]")
 {
   // Host staging: frames go device to host into the peer's shared-memory mirror, then host to
   // device.
   auto const staging =
     GENERATE(nixl_fabric::host_staging::never, nixl_fabric::host_staging::always);
-  auto [r0, r1]     = two_ranks(staging);
+  auto [r0, r1]     = two_workers(staging);
   bool const staged = staging == nixl_fabric::host_staging::always;
   REQUIRE(r0->fab->host_staged(1) == staged);
   REQUIRE(r1->fab->host_staged(0) == staged);
@@ -219,7 +219,7 @@ TEST_CASE("a fabric that cannot reach its peer leaves nothing in /dev/shm", "[ex
 }
 
 TEST_CASE(
-  "a NIXL fabric refuses an address that is not host:port, a rank out of range, and a "
+  "a NIXL fabric refuses an address that is not host:port, a worker out of range, and a "
   "listen port in use",
   "[exchange][nixl]")
 {
@@ -227,8 +227,8 @@ TEST_CASE(
   frame_ring send(4, 64 * KiB);
   frame_ring recv(4, 64 * KiB);
   auto const mine   = "127.0.0.1:" + std::to_string(free_port());
-  auto const config = [](rank_t rank, std::vector<std::string> peers) {
-    nixl_fabric::config cfg{rank, std::move(peers)};
+  auto const config = [](worker_t worker, std::vector<std::string> peers) {
+    nixl_fabric::config cfg{worker, std::move(peers)};
     cfg.connect_timeout = std::chrono::milliseconds{500};
     return cfg;
   };
@@ -256,7 +256,7 @@ TEST_CASE(
   ::close(fd);
 }
 
-TEST_CASE("two ranks connect through make_nixl_exchange and exchange a batch", "[exchange][nixl]")
+TEST_CASE("two workers connect through make_nixl_exchange and exchange a batch", "[exchange][nixl]")
 {
   using sirius::exchange::exchange_service;
   auto const peers = two_free_peers();
@@ -285,14 +285,14 @@ TEST_CASE("two ranks connect through make_nixl_exchange and exchange a batch", "
   stream_id const stream = sirius::exchange::make_stream_id(1, 1);
   std::vector<std::shared_ptr<exchange_service>> services{s0, s1};
   std::vector<received> got(2);
-  for (rank_t r = 0; r < 2; ++r) {
+  for (worker_t r = 0; r < 2; ++r) {
     services[r]->attach(stream, std::make_shared<recording_inbound>(got[r], stream));
   }
-  for (rank_t r = 0; r < 2; ++r) {
+  for (worker_t r = 0; r < 2; ++r) {
     services[r]->send(stream, 1 - r, exchange_batch(r, 1 - r, stream, 0, 20'000));
     services[r]->close(stream, 1 - r);
   }
-  for (rank_t r = 0; r < 2; ++r) {
+  for (worker_t r = 0; r < 2; ++r) {
     auto& g = got[r];
     REQUIRE(g.wait_for([&] { return g.error != nullptr || !g.ended.empty(); }));
     std::lock_guard lock{g.mutex};
@@ -306,46 +306,46 @@ TEST_CASE("two ranks connect through make_nixl_exchange and exchange a batch", "
   s1.reset();
 }
 
-TEST_CASE("one rank per process exchanges batches over NIXL", "[.][nixl_multiprocess]")
+TEST_CASE("one worker per process exchanges batches over NIXL", "[.][nixl_multiprocess]")
 {
-  auto const* rank  = std::getenv("SIRIUS_EXCHANGE_RANK");
-  auto const* peers = std::getenv("SIRIUS_EXCHANGE_PEERS");
-  REQUIRE(rank != nullptr);
+  auto const* worker = std::getenv("SIRIUS_EXCHANGE_WORKER");
+  auto const* peers  = std::getenv("SIRIUS_EXCHANGE_PEERS");
+  REQUIRE(worker != nullptr);
   REQUIRE(peers != nullptr);
   nixl_fabric::config cfg;
-  cfg.rank = static_cast<rank_t>(std::stoul(rank));
+  cfg.worker = static_cast<worker_t>(std::stoul(worker));
   std::stringstream list{peers};
   for (std::string peer; std::getline(list, peer, ',');) {
     cfg.peers.push_back(peer);
   }
-  auto const world = static_cast<rank_t>(cfg.peers.size());
+  auto const world = static_cast<worker_t>(cfg.peers.size());
   cfg.staging      = staging_from_env();
 
   // 1 MiB frames; batches of about 7 MiB take several.
-  nixl_rank r(cfg, MiB);
+  nixl_worker r(cfg, MiB);
   r.start();
   send_all(*r.t, {1, 2}, 3, 200'000);
-  check_all(r.got, cfg.rank, world, {1, 2}, 3, 200'000);
+  check_all(r.got, cfg.worker, world, {1, 2}, 3, 200'000);
   barrier(r, 99);
 }
 
-TEST_CASE("one rank per process measures exchange bandwidth", "[.][nixl_bandwidth]")
+TEST_CASE("one worker per process measures exchange bandwidth", "[.][nixl_bandwidth]")
 {
-  // Every rank sends the same number of large batches to every other rank at once, as a shuffle
+  // Every worker sends the same number of large batches to every other worker at once, as a shuffle
   // does, through the transport with the runtime's ring sizes, and reports what it received per
   // second. SIRIUS_EXCHANGE_HOST_STAGING picks the path.
-  auto const* rank  = std::getenv("SIRIUS_EXCHANGE_RANK");
-  auto const* peers = std::getenv("SIRIUS_EXCHANGE_PEERS");
-  REQUIRE(rank != nullptr);
+  auto const* worker = std::getenv("SIRIUS_EXCHANGE_WORKER");
+  auto const* peers  = std::getenv("SIRIUS_EXCHANGE_PEERS");
+  REQUIRE(worker != nullptr);
   REQUIRE(peers != nullptr);
   nixl_fabric::config cfg;
-  cfg.rank = static_cast<rank_t>(std::stoul(rank));
+  cfg.worker = static_cast<worker_t>(std::stoul(worker));
   std::stringstream list{peers};
   for (std::string peer; std::getline(list, peer, ',');) {
     cfg.peers.push_back(peer);
   }
   cfg.staging      = staging_from_env();
-  auto const world = static_cast<rank_t>(cfg.peers.size());
+  auto const world = static_cast<worker_t>(cfg.peers.size());
   sirius::exchange::nixl_exchange_options const ring_opts{};
   frame_ring send(ring_opts.send_frames, ring_opts.frame_bytes);
   frame_ring recv(ring_opts.recv_frames_per_peer * (world - 1), ring_opts.frame_bytes);
@@ -363,12 +363,12 @@ TEST_CASE("one rank per process measures exchange bandwidth", "[.][nixl_bandwidt
               recv,
               *env().gpu,
               env().host,
-              {[&](stream_id, rank_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) {
+              {[&](stream_id, worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) {
                  std::lock_guard lock{mutex};
                  ++batches;
                  changed.notify_all();
                },
-               [&](stream_id stream, rank_t) {
+               [&](stream_id stream, worker_t) {
                  std::lock_guard lock{mutex};
                  ++ended[stream];
                  changed.notify_all();
@@ -378,7 +378,7 @@ TEST_CASE("one rank per process measures exchange bandwidth", "[.][nixl_bandwidt
                  error = e;
                  changed.notify_all();
                },
-               [&](std::uint64_t, rank_t, std::string what) {
+               [&](std::uint64_t, worker_t, std::string what) {
                  std::lock_guard lock{mutex};
                  error = std::make_exception_ptr(std::runtime_error(what));
                  changed.notify_all();
@@ -398,13 +398,13 @@ TEST_CASE("one rank per process measures exchange bandwidth", "[.][nixl_bandwidt
   int const per_peer = 96;
   auto const start   = std::chrono::steady_clock::now();
   for (int i = 0; i < per_peer; ++i) {
-    for (rank_t to = 0; to < world; ++to) {
-      if (to == cfg.rank) { continue; }
+    for (worker_t to = 0; to < world; ++to) {
+      if (to == cfg.worker) { continue; }
       t.send(1, to, batch);
     }
   }
-  for (rank_t to = 0; to < world; ++to) {
-    if (to != cfg.rank) { t.close(1, to); }
+  for (worker_t to = 0; to < world; ++to) {
+    if (to != cfg.worker) { t.close(1, to); }
   }
   {
     std::unique_lock lock{mutex};
@@ -416,15 +416,15 @@ TEST_CASE("one rank per process measures exchange bandwidth", "[.][nixl_bandwidt
   auto const seconds =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   double const gb = static_cast<double>(batch_b) * per_peer * (world - 1) / 1e9;
-  std::printf("BANDWIDTH rank %u: received %.2f GB from %u peers in %.2f s: %.2f GB/s (%s)\n",
-              cfg.rank,
+  std::printf("BANDWIDTH worker %u: received %.2f GB from %u peers in %.2f s: %.2f GB/s (%s)\n",
+              cfg.worker,
               gb,
               world - 1,
               seconds,
               gb / seconds,
-              fab.host_staged((cfg.rank + 1) % world) ? "host-staged" : "NIXL");
-  // Every rank must have taken its batches before any tears down its fabric.
-  for (rank_t to = 0; to < world; ++to) {
+              fab.host_staged((cfg.worker + 1) % world) ? "host-staged" : "NIXL");
+  // Every worker must have taken its batches before any tears down its fabric.
+  for (worker_t to = 0; to < world; ++to) {
     t.close(99, to);
   }
   std::unique_lock lock{mutex};

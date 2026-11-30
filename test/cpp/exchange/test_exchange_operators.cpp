@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-// EXCHANGE_SINK and EXCHANGE_SOURCE on every rank of one process, over a loopback fabric:
+// EXCHANGE_SINK and EXCHANGE_SOURCE on every worker of one process, over a loopback fabric:
 // hash, range, broadcast and gather routing, ordered gather, early arrivals, and failure.
 
 #include "catch.hpp"
@@ -69,8 +69,8 @@ using mode = exchange_spec::mode;
 
 constexpr int rows_per_batch = 2'000;
 
-/// Ranks in one process, each with an exchange service over the loopback fabric.
-struct ranks {
+/// Workers in one process, each with an exchange service over the loopback fabric.
+struct workers {
   struct one {
     std::unique_ptr<frame_ring> send;
     std::unique_ptr<frame_ring> recv;
@@ -80,13 +80,13 @@ struct ranks {
   loopback_hub hub;
   std::vector<one> all;
 
-  ranks(rank_t world,
-        loopback_hub::options opts,
-        cucascade::memory::memory_space* host               = env().host,
-        sirius::exchange::transport::options transport_opts = {})
+  workers(worker_t world,
+          loopback_hub::options opts,
+          cucascade::memory::memory_space* host               = env().host,
+          sirius::exchange::transport::options transport_opts = {})
     : hub(world, opts), all(world)
   {
-    for (rank_t r = 0; r < world; ++r) {
+    for (worker_t r = 0; r < world; ++r) {
       auto& o   = all[r];
       o.send    = std::make_unique<frame_ring>(4, 64 * KiB);
       o.recv    = std::make_unique<frame_ring>(8, 64 * KiB);
@@ -95,14 +95,14 @@ struct ranks {
         *o.fab, *o.send, *o.recv, *env().gpu, host, transport_opts);
     }
   }
-  explicit ranks(rank_t world) : ranks(world, loopback_hub::options{}) {}
-  ~ranks()
+  explicit workers(worker_t world) : workers(world, loopback_hub::options{}) {}
+  ~workers()
   {
     for (auto& o : all) {
       o.service.reset();
     }
   }
-  [[nodiscard]] rank_t world() const { return static_cast<rank_t>(all.size()); }
+  [[nodiscard]] worker_t world() const { return static_cast<worker_t>(all.size()); }
 };
 
 duckdb::vector<sirius::logical_type> key_value_types()
@@ -111,13 +111,14 @@ duckdb::vector<sirius::logical_type> key_value_types()
     duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT, duckdb::LogicalType::INTEGER});
 }
 
-/// Rank @p rank's batch @p i: keys rank * 1e6 + i * rows_per_batch + [0, rows), value = rank.
-std::shared_ptr<cucascade::data_batch> key_value_batch(rank_t rank, int i)
+/// Worker @p worker's batch @p i: keys worker * 1e6 + i * rows_per_batch + [0, rows), value =
+/// worker.
+std::shared_ptr<cucascade::data_batch> key_value_batch(worker_t worker, int i)
 {
   std::vector<std::int64_t> keys(rows_per_batch);
-  std::vector<std::int32_t> values(rows_per_batch, static_cast<std::int32_t>(rank));
+  std::vector<std::int32_t> values(rows_per_batch, static_cast<std::int32_t>(worker));
   for (int k = 0; k < rows_per_batch; ++k) {
-    keys[k] = std::int64_t{rank} * 1'000'000 + i * rows_per_batch + k;
+    keys[k] = std::int64_t{worker} * 1'000'000 + i * rows_per_batch + k;
   }
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys));
@@ -171,19 +172,19 @@ std::vector<std::int64_t> flat(std::vector<std::vector<std::int64_t>> const& tas
   return out;
 }
 
-/// Every rank sinks @p batches batches through an EXCHANGE_SINK of @p spec on @p stream, then
-/// ends; returns each rank's source, built first unless @p sources_late. With @p ordered, each
-/// source returns its senders' batches in rank order instead of arrival order.
+/// Every worker sinks @p batches batches through an EXCHANGE_SINK of @p spec on @p stream, then
+/// ends; returns each worker's source, built first unless @p sources_late. With @p ordered, each
+/// source returns its senders' batches in worker order instead of arrival order.
 std::vector<std::unique_ptr<sirius_physical_exchange_source>> exchange_all(
-  ranks& c, stream_id stream, exchange_spec spec, int batches, bool ordered, bool sources_late)
+  workers& c, stream_id stream, exchange_spec spec, int batches, bool ordered, bool sources_late)
 {
   auto const world = c.world();
   std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources(world);
   auto const make_sources = [&] {
-    for (rank_t r = 0; r < world; ++r) {
-      std::set<rank_t> senders;
+    for (worker_t r = 0; r < world; ++r) {
+      std::set<worker_t> senders;
       if (spec.routing != mode::gather || r == spec.target) {
-        for (rank_t s = 0; s < world; ++s) {
+        for (worker_t s = 0; s < world; ++s) {
           senders.insert(s);
         }
       }
@@ -192,12 +193,12 @@ std::vector<std::unique_ptr<sirius_physical_exchange_source>> exchange_all(
     }
   };
   if (!sources_late) { make_sources(); }
-  // Highest rank first, so arrival order is not rank order.
-  for (rank_t r = world; r-- > 0;) {
+  // Highest worker first, so arrival order is not worker order.
+  for (worker_t r = world; r-- > 0;) {
     sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
     if (spec.routing == mode::range) {
-      // Boundaries 1.5e6 and 2e6 + 100: rank 1 holds [1.5e6, 2e6 + 100), so rank 2's first 100
-      // keys land on rank 1, and the boundary key itself on the higher rank.
+      // Boundaries 1.5e6 and 2e6 + 100: worker 1 holds [1.5e6, 2e6 + 100), so worker 2's first 100
+      // keys land on worker 1, and the boundary key itself on the higher worker.
       std::vector<std::unique_ptr<cudf::column>> cols;
       cols.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64},
                                     std::vector<std::int64_t>{1'500'000, 2'000'100}));
@@ -212,10 +213,10 @@ std::vector<std::unique_ptr<sirius_physical_exchange_source>> exchange_all(
   return sources;
 }
 
-std::vector<std::int64_t> all_keys(rank_t world, int batches)
+std::vector<std::int64_t> all_keys(worker_t world, int batches)
 {
   std::vector<std::int64_t> keys;
-  for (rank_t r = 0; r < world; ++r) {
+  for (worker_t r = 0; r < world; ++r) {
     for (int i = 0; i < batches; ++i) {
       for (int k = 0; k < rows_per_batch; ++k) {
         keys.push_back(std::int64_t{r} * 1'000'000 + i * rows_per_batch + k);
@@ -235,19 +236,19 @@ struct stub_operator : sirius::op::sirius_physical_operator {
 
 }  // namespace
 
-TEST_CASE("hash exchange sends each row to the rank its hash names", "[exchange][operators]")
+TEST_CASE("hash exchange sends each row to the worker its hash names", "[exchange][operators]")
 {
-  ranks c(3);
+  workers c(3);
   int const batches = 2;
   exchange_spec spec;
   spec.key_columns = {0};
   auto sources     = exchange_all(c, 1, spec, batches, /*ordered=*/false, /*sources_late=*/false);
 
   // The same rows hashed by the same kernel and seed, in one process: the expected split.
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     auto got = flat(drain(*sources[r]));
     std::vector<std::int64_t> want;
-    for (rank_t from = 0; from < c.world(); ++from) {
+    for (worker_t from = 0; from < c.world(); ++from) {
       for (int i = 0; i < batches; ++i) {
         auto batch = key_value_batch(from, i);
         auto parts = sirius::op::gpu_partition_impl::hash_partition(batch->to_read_only(),
@@ -269,9 +270,10 @@ TEST_CASE("hash exchange sends each row to the rank its hash names", "[exchange]
   }
 }
 
-TEST_CASE("range exchange sends each row to the rank whose range holds it", "[exchange][operators]")
+TEST_CASE("range exchange sends each row to the worker whose range holds it",
+          "[exchange][operators]")
 {
-  ranks c(3);
+  workers c(3);
   exchange_spec spec;
   spec.routing         = mode::range;
   spec.key_columns     = {0};
@@ -281,7 +283,7 @@ TEST_CASE("range exchange sends each row to the rank whose range holds it", "[ex
   std::vector<std::int64_t> const lo{0, 1'500'000, 2'000'100};
   std::vector<std::int64_t> const hi{1'500'000, 2'000'100, 3'000'000};
   std::vector<std::int64_t> all;
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     auto got = flat(drain(*sources[r]));
     for (auto const k : got) {
       CHECK((k >= lo[r] && k < hi[r]));
@@ -292,32 +294,32 @@ TEST_CASE("range exchange sends each row to the rank whose range holds it", "[ex
   CHECK(all == all_keys(3, 2));
 }
 
-TEST_CASE("broadcast exchange sends every row to every rank, sources attached before or after",
+TEST_CASE("broadcast exchange sends every row to every worker, sources attached before or after",
           "[exchange][operators]")
 {
   // Attached after: what arrived before a source existed is kept for it.
   bool const sources_late = GENERATE(false, true);
-  ranks c(3);
+  workers c(3);
   exchange_spec spec;
   spec.routing = mode::broadcast;
   auto sources = exchange_all(c, 3, spec, 2, false, sources_late);
   auto want    = all_keys(3, 2);
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     auto got = flat(drain(*sources[r]));
     std::sort(got.begin(), got.end());
     CHECK(got == want);
   }
 }
 
-TEST_CASE("a broadcast of a sliced batch sends just its rows to every rank",
+TEST_CASE("a broadcast of a sliced batch sends just its rows to every worker",
           "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   stream_id const stream = sirius::exchange::make_stream_id(4, 1);
   std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     sources.push_back(std::make_unique<sirius_physical_exchange_source>(
-      key_value_types(), 0, c.all[r].service, stream, std::set<rank_t>{0}, false));
+      key_value_types(), 0, c.all[r].service, stream, std::set<worker_t>{0}, false));
   }
   auto whole  = key_value_batch(0, 0);
   auto parent = std::make_shared<cudf::table>(sirius::get_cudf_table_view(whole->to_read_only()),
@@ -343,26 +345,26 @@ TEST_CASE("a broadcast of a sliced batch sends just its rows to every rank",
   }
 }
 
-TEST_CASE("an ordered gather hands rank 0 everything at once, by rank then batch",
+TEST_CASE("an ordered gather hands worker 0 everything at once, by worker then batch",
           "[exchange][operators]")
 {
-  ranks c(3);
+  workers c(3);
   exchange_spec spec;
   spec.routing = mode::gather;
   spec.target  = 0;
   auto sources = exchange_all(c, 4, spec, 3, /*ordered=*/true, false);
   auto tasks   = drain(*sources[0]);
   REQUIRE(tasks.size() == 1);
-  // Keys rise with the sender's rank and its batch number: rank, then send order.
+  // Keys rise with the sender's worker and its batch number: worker, then send order.
   CHECK(tasks[0] == all_keys(3, 3));
-  // The other ranks expect no sender: their streams are over from the start.
+  // The other workers expect no sender: their streams are over from the start.
   CHECK(drain(*sources[1]).empty());
   CHECK(drain(*sources[2]).empty());
 }
 
 TEST_CASE("an unordered gather delivers every row to its target", "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   exchange_spec spec;
   spec.routing = mode::gather;
   spec.target  = 1;
@@ -376,7 +378,7 @@ TEST_CASE("an unordered gather delivers every row to its target", "[exchange][op
 TEST_CASE("an exchange source hints READY with data, waits while open, ends when done",
           "[exchange][operators]")
 {
-  ranks c(1);
+  workers c(1);
   sirius_physical_exchange_source source(key_value_types(), 0, c.all[0].service, 7, {0}, false);
   sirius_physical_exchange_sink sink(
     key_value_types(), 0, c.all[0].service, 7, exchange_spec{.routing = mode::broadcast});
@@ -400,7 +402,7 @@ TEST_CASE("an exchange source hints READY with data, waits while open, ends when
 TEST_CASE("a stream that brings nothing hands on one empty batch, unless nothing is sent to it",
           "[exchange][operators]")
 {
-  ranks c(1);
+  workers c(1);
   sirius_physical_exchange_source source(key_value_types(), 0, c.all[0].service, 9, {0}, false);
   source.set_memory_space(*env().gpu);
   sirius_physical_exchange_source untargeted(key_value_types(), 0, c.all[0].service, 10, {}, false);
@@ -432,11 +434,11 @@ TEST_CASE("a stream that brings nothing hands on one empty batch, unless nothing
 TEST_CASE("an exchange source ends its pipeline under a merge of partial results",
           "[exchange][operators]")
 {
-  ranks c(1);
+  workers c(1);
   stream_id next    = 8;
   auto const source = [&] {
     return duckdb::make_uniq<sirius_physical_exchange_source>(
-      key_value_types(), 0, c.all[0].service, next++, std::set<rank_t>{0}, false);
+      key_value_types(), 0, c.all[0].service, next++, std::set<worker_t>{0}, false);
   };
   using sirius::planner::sirius_physical_plan_generator;
 
@@ -460,7 +462,7 @@ TEST_CASE("an exchange source ends its pipeline under a merge of partial results
 TEST_CASE("an exchange source queues arrivals where they can be spilled, while its query is open",
           "[exchange][operators]")
 {
-  ranks c(1);
+  workers c(1);
   auto const query = sirius::make_query_id(41);
   sirius::exec::query_lifecycle_registry lifecycle;
   lifecycle.open_query(query);
@@ -497,10 +499,10 @@ TEST_CASE("an exchange source queues arrivals where they can be spilled, while i
   CHECK(source.all_ports_empty());
 }
 
-TEST_CASE("an aborted query fails its streams on every rank, and only its streams",
+TEST_CASE("an aborted query fails its streams on every worker, and only its streams",
           "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   stream_id const aborted = sirius::exchange::make_stream_id(5, 1);
   stream_id const other   = sirius::exchange::make_stream_id(6, 1);
   sirius_physical_exchange_source here(
@@ -526,9 +528,9 @@ TEST_CASE("an aborted query fails its streams on every rank, and only its stream
   // The peer stops sending for the query, and still closes its streams.
   auto& service = *c.all[1].service;
   CHECK_THROWS_WITH(service.send(aborted, 0, key_value_batch(1, 0)),
-                    Catch::Matchers::ContainsSubstring("failed on rank 0: injected failure"));
+                    Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
   CHECK_THROWS_WITH(service.send(aborted + 1, 1, key_value_batch(1, 1)),
-                    Catch::Matchers::ContainsSubstring("failed on rank 0: injected failure"));
+                    Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
   CHECK_NOTHROW(service.close(aborted, 0));
   CHECK_NOTHROW(service.close(aborted, 1));
 
@@ -541,9 +543,9 @@ TEST_CASE("an aborted query fails its streams on every rank, and only its stream
 TEST_CASE("a peer's abort wakes a sender waiting for room, which fails with the abort",
           "[exchange][operators]")
 {
-  // About 1.2 MB a batch against a 64 KiB cap and a receiver with no room: rank 0's second send
+  // About 1.2 MB a batch against a 64 KiB cap and a receiver with no room: worker 0's second send
   // waits for room that the first never frees.
-  ranks c(2, loopback_hub::options{}, /*host=*/nullptr, {.max_queued_bytes = 64 * KiB});
+  workers c(2, loopback_hub::options{}, /*host=*/nullptr, {.max_queued_bytes = 64 * KiB});
   stream_id const stream = sirius::exchange::make_stream_id(5, 1);
   auto& service          = *c.all[0].service;
   auto first             = gpu_batch(sample_table(30'000));
@@ -558,21 +560,21 @@ TEST_CASE("a peer's abort wakes a sender waiting for room, which fails with the 
 
   REQUIRE(blocked.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
   CHECK_THROWS_WITH(blocked.get(),
-                    Catch::Matchers::ContainsSubstring("failed on rank 1: injected failure"));
+                    Catch::Matchers::ContainsSubstring("failed on worker 1: injected failure"));
 }
 
-TEST_CASE("a receiver that throws aborts its query on every rank, and the next query runs",
+TEST_CASE("a receiver that throws aborts its query on every worker, and the next query runs",
           "[exchange][operators]")
 {
   struct throwing : sirius::exchange::inbound {
-    void on_batch(rank_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
+    void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
     {
       throw std::runtime_error("receiver failed");
     }
-    void on_end(rank_t) override {}
+    void on_end(worker_t) override {}
     void on_error(std::exception_ptr) override {}
   };
-  ranks c(2);
+  workers c(2);
   stream_id const failing = sirius::exchange::make_stream_id(1, 1);
   stream_id const next    = sirius::exchange::make_stream_id(2, 1);
   c.all[1].service->attach(failing, std::make_shared<throwing>());
@@ -585,7 +587,7 @@ TEST_CASE("a receiver that throws aborts its query on every rank, and the next q
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
   CHECK_THROWS_WITH(here.get_next_task_input_data(),
-                    Catch::Matchers::ContainsSubstring("failed on rank 1: receiver failed"));
+                    Catch::Matchers::ContainsSubstring("failed on worker 1: receiver failed"));
 
   sirius_physical_exchange_source source(key_value_types(), 0, c.all[1].service, next, {0}, false);
   c.all[0].service->send(next, 1, key_value_batch(0, 1));
@@ -596,7 +598,7 @@ TEST_CASE("a receiver that throws aborts its query on every rank, and the next q
 TEST_CASE("a failed exchange fails its sources' next task and tells a later query to restart",
           "[exchange][operators]")
 {
-  ranks c(2, {.fail_after_writes = 0});
+  workers c(2, {.fail_after_writes = 0});
   exchange_spec spec;
   spec.routing = mode::broadcast;
   sirius_physical_exchange_source failed(key_value_types(), 0, c.all[1].service, 8, {0, 1}, false);
@@ -615,15 +617,15 @@ TEST_CASE("a failed exchange fails its sources' next task and tells a later quer
   sirius_physical_exchange_source later(
     key_value_types(), 0, c.all[1].service, next_query, {0, 1}, false);
   CHECK_THROWS_WITH(later.get_next_task_input_data(),
-                    Catch::Matchers::ContainsSubstring("restart every rank"));
+                    Catch::Matchers::ContainsSubstring("restart every worker"));
   CHECK_THROWS_WITH(c.all[0].service->send(next_query, 1, key_value_batch(0, 1)),
-                    Catch::Matchers::ContainsSubstring("restart every rank"));
+                    Catch::Matchers::ContainsSubstring("restart every worker"));
 }
 
 TEST_CASE("a retired query's late arrivals are dropped, a later query's still kept",
           "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   stream_id const retired = sirius::exchange::make_stream_id(1, 1);
   stream_id const later   = sirius::exchange::make_stream_id(2, 1);
   {
@@ -649,7 +651,7 @@ TEST_CASE("a retired query's late arrivals are dropped, a later query's still ke
 TEST_CASE("a stream detached before its peer sends drops what arrives for it",
           "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   stream_id const detached = sirius::exchange::make_stream_id(1, 1);
   stream_id const later    = sirius::exchange::make_stream_id(1, 2);
   {
@@ -675,11 +677,11 @@ TEST_CASE("a stream takes a second receiver only once its first has detached",
           "[exchange][operators]")
 {
   struct ignoring : sirius::exchange::inbound {
-    void on_batch(rank_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
-    void on_end(rank_t) override {}
+    void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
+    void on_end(worker_t) override {}
     void on_error(std::exception_ptr) override {}
   };
-  ranks c(1);
+  workers c(1);
   auto& service          = *c.all[0].service;
   stream_id const stream = sirius::exchange::make_stream_id(1, 1);
   {
@@ -699,23 +701,23 @@ TEST_CASE("a receiver that throws while its held arrivals are replayed is not le
           "[exchange][operators]")
 {
   struct throwing : sirius::exchange::inbound {
-    void on_batch(rank_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
+    void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
     {
       throw std::runtime_error("replay failed");
     }
-    void on_end(rank_t) override {}
+    void on_end(worker_t) override {}
     void on_error(std::exception_ptr) override {}
   };
   struct counting : sirius::exchange::inbound {
     int events{0};
-    void on_batch(rank_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
+    void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
     {
       ++events;
     }
-    void on_end(rank_t) override { ++events; }
+    void on_end(worker_t) override { ++events; }
     void on_error(std::exception_ptr) override { ++events; }
   };
-  ranks c(1);
+  workers c(1);
   auto& service          = *c.all[0].service;
   stream_id const stream = sirius::exchange::make_stream_id(1, 1);
   // Held: nobody is attached yet.
@@ -732,7 +734,7 @@ TEST_CASE("a receiver that throws while its held arrivals are replayed is not le
 
 TEST_CASE("queries retiring out of order are each forgotten", "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   auto& service = *c.all[1].service;
   // Query 2 retires before query 1 (planned first, run later).
   service.forget(2);
@@ -746,9 +748,9 @@ TEST_CASE("queries retiring out of order are each forgotten", "[exchange][operat
 TEST_CASE("a retired range of queries drops their late arrivals, the next query's still kept",
           "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   auto& service = *c.all[1].service;
-  // A gateway skipped queries 2 to 2^40 on this rank; 1 retired alone, out of order.
+  // A gateway skipped queries 2 to 2^40 on this worker; 1 retired alone, out of order.
   service.forget_range(2, std::uint64_t{1} << 40);
   service.forget(1);
   // A range overlapping one already retired, and an empty one, change nothing.
@@ -787,15 +789,15 @@ TEST_CASE("a stream id keeps every bit of its query's number", "[exchange][opera
 TEST_CASE("a shut-down exchange service stops its transport and refuses later sends",
           "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   stream_id const stream = sirius::exchange::make_stream_id(3, 1);
-  // Rank 1 holds what arrives for a stream nobody attached; shutting down frees it.
+  // Worker 1 holds what arrives for a stream nobody attached; shutting down frees it.
   c.all[0].service->send(stream, 1, key_value_batch(0, 0));
   c.all[0].service->close(stream, 1);
   REQUIRE(c.all[0].service->wait_sent(3, std::chrono::seconds{30}));
   auto& service = *c.all[1].service;
   service.shutdown();
-  CHECK(service.rank() == 1);
+  CHECK(service.worker() == 1);
   CHECK(service.world_size() == 2);
   CHECK(service.wait_sent(3, std::chrono::milliseconds{0}));
   CHECK_THROWS_WITH(service.send(stream + 1, 0, key_value_batch(1, 0)),
@@ -814,7 +816,7 @@ TEST_CASE("a batch that arrives while the exchange service shuts down is not kep
     bool entered{false};
     bool released{false};
     int batches{0};
-    void on_batch(rank_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
+    void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override
     {
       std::unique_lock lock{mutex};
       ++batches;
@@ -822,7 +824,7 @@ TEST_CASE("a batch that arrives while the exchange service shuts down is not kep
       changed.notify_all();
       changed.wait(lock, [&] { return released; });
     }
-    void on_end(rank_t) override {}
+    void on_end(worker_t) override {}
     void on_error(std::exception_ptr) override {}
     void release()
     {
@@ -833,7 +835,7 @@ TEST_CASE("a batch that arrives while the exchange service shuts down is not kep
   };
   // Notifications arrive together, so both batches below are copied out before the first is
   // delivered, and the second is delivered in the same pass of the engine thread.
-  ranks c(2, {.deliver_every = 50});
+  workers c(2, {.deliver_every = 50});
   stream_id const attached   = sirius::exchange::make_stream_id(3, 1);
   stream_id const unattached = sirius::exchange::make_stream_id(3, 2);
   auto& service              = *c.all[1].service;
@@ -859,21 +861,22 @@ TEST_CASE("a batch that arrives while the exchange service shuts down is not kep
   CHECK(late->batches == 0);
 }
 
-TEST_CASE("a hash exchange with null keys to every rank sends rows with a NULL key to every rank",
-          "[exchange][operators]")
+TEST_CASE(
+  "a hash exchange with null keys to every worker sends rows with a NULL key to every worker",
+  "[exchange][operators]")
 {
-  ranks c(3);
+  workers c(3);
   exchange_spec spec;
-  spec.key_columns             = {0};
-  spec.null_keys_to_every_rank = true;
-  constexpr stream_id stream   = 10;
+  spec.key_columns               = {0};
+  spec.null_keys_to_every_worker = true;
+  constexpr stream_id stream     = 10;
   std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     sources.push_back(std::make_unique<sirius_physical_exchange_source>(
-      key_value_types(), 0, c.all[r].service, stream, std::set<rank_t>{0, 1, 2}, false));
+      key_value_types(), 0, c.all[r].service, stream, std::set<worker_t>{0, 1, 2}, false));
   }
   cudf::size_type nulls_per_batch = 0;
-  for (rank_t r = c.world(); r-- > 0;) {
+  for (worker_t r = c.world(); r-- > 0;) {
     sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
     auto table = std::make_unique<cudf::table>(
       sirius::get_cudf_table_view(key_value_batch(r, 0)->to_read_only()), utils::default_stream());
@@ -885,7 +888,7 @@ TEST_CASE("a hash exchange with null keys to every rank sends rows with a NULL k
   }
 
   cudf::size_type keyed_total = 0;
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     cudf::size_type nulls = 0;
     auto const deadline   = std::chrono::steady_clock::now() + std::chrono::seconds{60};
     while (!sources[r]->all_ports_empty()) {
@@ -902,23 +905,23 @@ TEST_CASE("a hash exchange with null keys to every rank sends rows with a NULL k
         keyed_total += keys.size() - keys.null_count();
       }
     }
-    // Row 0 has a NULL key, and each sender sends its first row to every rank as well.
+    // Row 0 has a NULL key, and each sender sends its first row to every worker as well.
     CHECK(nulls == (nulls_per_batch + 1) * static_cast<cudf::size_type>(c.world()));
   }
   CHECK(keyed_total ==
         (rows_per_batch - nulls_per_batch) * static_cast<cudf::size_type>(c.world()));
 }
 
-TEST_CASE("a VALUES source keeps its rows on rank 0 alone", "[exchange][operators]")
+TEST_CASE("a VALUES source keeps its rows on worker 0 alone", "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   auto const query = sirius::make_query_id(42);
   sirius::exec::query_lifecycle_registry lifecycle;
   lifecycle.open_query(query);
   std::vector<cudf::size_type> rows(c.world(), -1);
   std::vector<std::string> errors(c.world());
   std::vector<std::thread> threads;
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     threads.emplace_back([&, r] {
       try {
         duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan =
@@ -976,18 +979,18 @@ void null_rows(cudf::column& column, Pred is_null)
 
 }  // namespace
 
-TEST_CASE("a NULL in any of several keys sends the row to every rank", "[exchange][operators]")
+TEST_CASE("a NULL in any of several keys sends the row to every worker", "[exchange][operators]")
 {
-  ranks c(3);
+  workers c(3);
   exchange_spec spec;
-  spec.key_columns             = {0, 1};
-  spec.null_keys_to_every_rank = true;
-  constexpr stream_id stream   = 11;
-  constexpr int all_null_rows  = 50;
+  spec.key_columns               = {0, 1};
+  spec.null_keys_to_every_worker = true;
+  constexpr stream_id stream     = 11;
+  constexpr int all_null_rows    = 50;
   std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     sources.push_back(std::make_unique<sirius_physical_exchange_source>(
-      key_value_types(), 0, c.all[r].service, stream, std::set<rank_t>{0, 1, 2}, false));
+      key_value_types(), 0, c.all[r].service, stream, std::set<worker_t>{0, 1, 2}, false));
   }
   // NULLs fall in different key columns: column 0 every 7th row, column 1 every 5th from row 1.
   auto const null_key0 = [](cudf::size_type i) { return i % 7 == 0; };
@@ -996,7 +999,7 @@ TEST_CASE("a NULL in any of several keys sends the row to every rank", "[exchang
   for (int i = 0; i < rows_per_batch; ++i) {
     any_null += null_key0(i) || null_key1(i) ? 1 : 0;
   }
-  for (rank_t r = c.world(); r-- > 0;) {
+  for (worker_t r = c.world(); r-- > 0;) {
     sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
     auto table = std::make_unique<cudf::table>(
       sirius::get_cudf_table_view(key_value_batch(r, 0)->to_read_only()), utils::default_stream());
@@ -1019,7 +1022,7 @@ TEST_CASE("a NULL in any of several keys sends the row to every rank", "[exchang
   }
 
   cudf::size_type keyed_total = 0;
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     cudf::size_type null_keyed = 0;
     auto const deadline        = std::chrono::steady_clock::now() + std::chrono::seconds{60};
     while (!sources[r]->all_ports_empty()) {
@@ -1037,7 +1040,7 @@ TEST_CASE("a NULL in any of several keys sends the row to every rank", "[exchang
         keyed_total += keyed;
       }
     }
-    // Row 0's first key is NULL, and each sender sends its first row to every rank as well.
+    // Row 0's first key is NULL, and each sender sends its first row to every worker as well.
     CHECK(null_keyed == (any_null + 1) * static_cast<cudf::size_type>(c.world()) + all_null_rows);
   }
   CHECK(keyed_total == (rows_per_batch - any_null) * static_cast<cudf::size_type>(c.world()));
@@ -1045,7 +1048,7 @@ TEST_CASE("a NULL in any of several keys sends the row to every rank", "[exchang
 
 TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][operators]")
 {
-  ranks c(2);
+  workers c(2);
   auto const reject = [&](exchange_spec spec) {
     CHECK_THROWS_AS(
       sirius_physical_exchange_sink(key_value_types(), 0, c.all[0].service, 12, std::move(spec)),
@@ -1065,12 +1068,12 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
           .key_cast_types = {cudf::data_type{cudf::type_id::INT64},
                              cudf::data_type{cudf::type_id::INT64}}});
   reject({.routing = mode::range, .key_columns = {0}});
-  reject({.routing                 = mode::range,
-          .key_columns             = {0},
-          .null_keys_to_every_rank = true,
-          .column_order            = {cudf::order::ASCENDING},
-          .null_precedence         = {cudf::null_order::BEFORE}});
-  reject({.routing = mode::broadcast, .null_keys_to_every_rank = true});
+  reject({.routing                   = mode::range,
+          .key_columns               = {0},
+          .null_keys_to_every_worker = true,
+          .column_order              = {cudf::order::ASCENDING},
+          .null_precedence           = {cudf::null_order::BEFORE}});
+  reject({.routing = mode::broadcast, .null_keys_to_every_worker = true});
   reject({.routing = mode::gather, .target = 2});
 
   exchange_spec range{.routing         = mode::range,
@@ -1091,13 +1094,13 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
   CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 2)), sirius::invalid_input_exception);
   CHECK_NOTHROW(sink.set_range_boundaries(boundaries({1}, 1)));
 
-  // Without its boundaries, a range sink would send every row to one rank.
+  // Without its boundaries, a range sink would send every row to one worker.
   sirius_physical_exchange_sink unbounded(key_value_types(), 0, c.all[0].service, 13, range);
   CHECK_THROWS_WITH(sink_batch(unbounded, key_value_batch(0, 0)),
                     Catch::Matchers::ContainsSubstring("before its boundaries are set"));
 }
 
-TEST_CASE("a waiting exchange source walks on to this rank's unfinished producer",
+TEST_CASE("a waiting exchange source walks on to this worker's unfinished producer",
           "[exchange][operators]")
 {
   struct producer_pipeline : sirius::pipeline::sirius_pipeline {
@@ -1105,7 +1108,7 @@ TEST_CASE("a waiting exchange source walks on to this rank's unfinished producer
     bool finished = false;
     bool is_pipeline_finished() const override { return finished; }
   };
-  ranks c(1);
+  workers c(1);
   constexpr stream_id stream = 13;
   sirius_physical_exchange_source source(
     key_value_types(), 0, c.all[0].service, stream, {0}, false);
@@ -1125,7 +1128,7 @@ TEST_CASE("a waiting exchange source walks on to this rank's unfinished producer
   CHECK(hint->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
   CHECK(hint->producer == &scan);
 
-  // Every sender has ended, but this rank's producer still runs: keep walking to it.
+  // Every sender has ended, but this worker's producer still runs: keep walking to it.
   c.all[0].service->close(stream, 0);
   hint = source.get_next_task_hint();
   REQUIRE(hint.has_value());
@@ -1138,10 +1141,10 @@ TEST_CASE("a waiting exchange source walks on to this rank's unfinished producer
 TEST_CASE("an exchange source shapes its owed empty batch like its sink's input",
           "[exchange][operators]")
 {
-  ranks c(1);
+  workers c(1);
   constexpr stream_id stream = 14;
   auto source                = duckdb::make_uniq<sirius_physical_exchange_source>(
-    key_value_types(), 0, c.all[0].service, stream, std::set<rank_t>{0}, false);
+    key_value_types(), 0, c.all[0].service, stream, std::set<worker_t>{0}, false);
   source->set_memory_space(*env().gpu);
   source->children.push_back(duckdb::make_uniq<sirius_physical_exchange_sink>(
     key_value_types(), 0, c.all[0].service, stream, exchange_spec{.routing = mode::broadcast}));
@@ -1169,30 +1172,30 @@ TEST_CASE("an exchange source shapes its owed empty batch like its sink's input"
   CHECK(view.column(0).type().id() == cudf::type_id::INT32);
 }
 
-TEST_CASE("a MARK build exchange leaves no rank empty when any rank has rows",
+TEST_CASE("a MARK build exchange leaves no worker empty when any worker has rows",
           "[exchange][operators]")
 {
-  ranks c(3);
+  workers c(3);
   exchange_spec spec;
-  spec.key_columns             = {0};
-  spec.null_keys_to_every_rank = true;
-  constexpr stream_id stream   = 15;
+  spec.key_columns               = {0};
+  spec.null_keys_to_every_worker = true;
+  constexpr stream_id stream     = 15;
   std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
-  for (rank_t r = 0; r < c.world(); ++r) {
+  for (worker_t r = 0; r < c.world(); ++r) {
     sources.push_back(std::make_unique<sirius_physical_exchange_source>(
-      key_value_types(), 0, c.all[r].service, stream, std::set<rank_t>{0, 1, 2}, false));
+      key_value_types(), 0, c.all[r].service, stream, std::set<worker_t>{0, 1, 2}, false));
     sources.back()->set_memory_space(*env().gpu);
   }
 
-  SECTION("one rank has build rows")
+  SECTION("one worker has build rows")
   {
-    for (rank_t r = c.world(); r-- > 0;) {
+    for (worker_t r = c.world(); r-- > 0;) {
       sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
       if (r == 0) { sink_batch(sink, key_value_batch(0, 0)); }
       sink.finalize_operator();
     }
     std::size_t total = 0;
-    for (rank_t r = 0; r < c.world(); ++r) {
+    for (worker_t r = 0; r < c.world(); ++r) {
       auto const got = flat(drain(*sources[r]));
       CHECK_FALSE(got.empty());
       total += got.size();
@@ -1200,13 +1203,13 @@ TEST_CASE("a MARK build exchange leaves no rank empty when any rank has rows",
     CHECK(total == rows_per_batch + c.world());
   }
 
-  SECTION("no rank has build rows")
+  SECTION("no worker has build rows")
   {
-    for (rank_t r = c.world(); r-- > 0;) {
+    for (worker_t r = c.world(); r-- > 0;) {
       sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
       sink.finalize_operator();
     }
-    for (rank_t r = 0; r < c.world(); ++r) {
+    for (worker_t r = 0; r < c.world(); ++r) {
       auto const tasks = drain(*sources[r]);
       REQUIRE(tasks.size() == 1);
       CHECK(tasks[0].empty());
@@ -1217,7 +1220,7 @@ TEST_CASE("a MARK build exchange leaves no rank empty when any rank has rows",
 TEST_CASE("a source's last end leaves finishing its pipeline to the task creator",
           "[exchange][operators]")
 {
-  ranks c(1);
+  workers c(1);
   constexpr stream_id stream = 16;
   sirius_physical_exchange_source source(
     key_value_types(), 0, c.all[0].service, stream, {0}, false);
@@ -1229,7 +1232,7 @@ TEST_CASE("a source's last end leaves finishing its pipeline to the task creator
   build.add_pipeline_operator(*pipeline, next);
   source.set_pipeline(pipeline);
 
-  // This rank's own end runs on_end() inline, so it is over once close() returns. A peer's runs
+  // This worker's own end runs on_end() inline, so it is over once close() returns. A peer's runs
   // on the transport's engine thread, where finishing a pipeline would stall every stream.
   c.all[0].service->close(stream, 0);
   REQUIRE(source.all_ports_empty());

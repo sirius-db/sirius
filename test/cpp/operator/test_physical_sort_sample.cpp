@@ -124,7 +124,7 @@ void attach_port(sirius_physical_sort_sample& sample_op,
 }
 
 /// Records each request and returns one partition.
-class recording_boundaries final : public cross_rank_sort_boundaries {
+class recording_boundaries final : public cross_worker_sort_boundaries {
  public:
   sort_boundaries make(request const& request, ::cuda::stream_ref) override
   {
@@ -305,11 +305,11 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     CHECK_FALSE(sample_op.runs_without_input());
   }
 
-  SECTION("with a cross-rank hook: a boundary task with no input, which asks the hook")
+  SECTION("with a cross-worker hook: a boundary task with no input, which asks the hook")
   {
     auto hook = std::make_shared<recording_boundaries>();
-    sample_op.set_cross_rank_boundaries(hook);
-    CHECK(sample_op.cross_rank_boundaries() == hook.get());
+    sample_op.set_cross_worker_boundaries(hook);
+    CHECK(sample_op.cross_worker_boundaries() == hook.get());
 
     // The boundary task is owed before upstream finishes, but cannot run yet.
     CHECK_FALSE(sample_op.all_ports_empty());
@@ -327,17 +327,17 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     CHECK(sample_op.get_next_task_input_data() == nullptr);
 
     // The boundary task is claimed: the hook can no longer change.
-    CHECK_THROWS_AS(sample_op.set_cross_rank_boundaries(std::make_shared<recording_boundaries>()),
+    CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>()),
                     std::logic_error);
-    CHECK_THROWS_AS(sample_op.set_cross_rank_boundaries(nullptr), std::logic_error);
-    CHECK(sample_op.cross_rank_boundaries() == hook.get());
+    CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(nullptr), std::logic_error);
+    CHECK(sample_op.cross_worker_boundaries() == hook.get());
 
     (void)sample_op.execute(*input, cudf::get_default_stream());
     CHECK(sample_op.boundaries_computed());
     CHECK(sample_op.get_num_partitions() == 1);
     CHECK_FALSE(sample_op.runs_without_input());
-    CHECK_THROWS_AS(sample_op.set_cross_rank_boundaries(nullptr), std::logic_error);
-    CHECK(sample_op.cross_rank_boundaries() == hook.get());
+    CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(nullptr), std::logic_error);
+    CHECK(sample_op.cross_worker_boundaries() == hook.get());
     REQUIRE(hook->key_columns.size() == 1);
     CHECK(hook->key_columns[0] == 0);
     CHECK(hook->num_parts[0] == 1);
@@ -552,21 +552,21 @@ TEST_CASE(
   SECTION("left at all input")
   {
     auto sample_op = make_sort_sample(/*sort_sample_bytes=*/0);
-    sample_op.set_cross_rank_boundaries(std::make_shared<recording_boundaries>(), early_bytes);
+    sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>(), early_bytes);
     CHECK(sample_op.sort_sample_bytes() == early_bytes);
   }
 
   SECTION("set to a number of bytes")
   {
     auto sample_op = make_sort_sample(/*sort_sample_bytes=*/512);
-    sample_op.set_cross_rank_boundaries(std::make_shared<recording_boundaries>(), early_bytes);
+    sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>(), early_bytes);
     CHECK(sample_op.sort_sample_bytes() == 512);
   }
 
   SECTION("no bytes given")
   {
     auto sample_op = make_sort_sample(/*sort_sample_bytes=*/0);
-    sample_op.set_cross_rank_boundaries(std::make_shared<recording_boundaries>());
+    sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>());
     CHECK(sample_op.sort_sample_bytes() == 0);
   }
 }
@@ -838,7 +838,7 @@ TEST_CASE("Sort boundary diagnostic failure preserves completed distributed boun
     resource.state->failure = std::make_exception_ptr(
       thrust::system_error(status, thrust::cuda_category(), "injected diagnostic failure"));
   }
-  class one_shot_boundaries final : public cross_rank_sort_boundaries {
+  class one_shot_boundaries final : public cross_worker_sort_boundaries {
    public:
     one_shot_boundaries(std::unique_ptr<cudf::table> boundaries,
                         std::shared_ptr<sirius::test::tracked_scan_resource::counters> counters)
@@ -864,7 +864,7 @@ TEST_CASE("Sort boundary diagnostic failure preserves completed distributed boun
       sirius::get_cudf_table_view(*boundary_batch), stream, space->get_default_allocator()),
     resource.state);
   auto sample = make_sort_sample(1024, 40);
-  sample.set_cross_rank_boundaries(hook);
+  sample.set_cross_worker_boundaries(hook);
   cucascade::shared_data_repository repo;
   if (!empty_input) { add_int_batches(sample, repo, *space, 1, 30); }
   auto source =

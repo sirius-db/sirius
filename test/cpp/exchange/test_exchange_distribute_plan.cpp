@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-// distribute_plan on plans the plan generator built from SQL in one process, each rank's copy
+// distribute_plan on plans the plan generator built from SQL in one process, each worker's copy
 // rewritten on its own thread over a loopback exchange: where the exchanges go, what they route
-// on, what it refuses, and a shape mismatch between ranks.
+// on, what it refuses, and a shape mismatch between workers.
 
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
@@ -60,7 +60,7 @@ using sirius::op::exchange_spec;
 using sirius::op::sirius_physical_operator;
 using sirius::test::exchange_utils::frame_ring;
 using sirius::test::exchange_utils::loopback_hub;
-using sirius::test::exchange_utils::rank_t;
+using sirius::test::exchange_utils::worker_t;
 using T    = sirius::op::SiriusPhysicalOperatorType;
 using plan = duckdb::unique_ptr<sirius_physical_operator>;
 
@@ -169,8 +169,8 @@ struct fixture {
   }
 };
 
-/// Ranks in one process, each with an exchange service over the loopback fabric.
-struct ranks {
+/// Workers in one process, each with an exchange service over the loopback fabric.
+struct workers {
   struct one {
     std::unique_ptr<frame_ring> send;
     std::unique_ptr<frame_ring> recv;
@@ -181,9 +181,9 @@ struct ranks {
   std::vector<one> all;
   sirius::exec::query_lifecycle_registry lifecycle;
 
-  ranks(rank_t world, cucascade::memory::memory_space& gpu) : hub(world), all(world)
+  workers(worker_t world, cucascade::memory::memory_space& gpu) : hub(world), all(world)
   {
-    for (rank_t r = 0; r < world; ++r) {
+    for (worker_t r = 0; r < world; ++r) {
       auto& o   = all[r];
       o.send    = std::make_unique<frame_ring>(4, 64 * KiB);
       o.recv    = std::make_unique<frame_ring>(8, 64 * KiB);
@@ -191,7 +191,7 @@ struct ranks {
       o.service = std::make_shared<exchange_service>(*o.fab, *o.send, *o.recv, gpu, nullptr);
     }
   }
-  ~ranks()
+  ~workers()
   {
     for (auto& o : all) {
       o.service.reset();
@@ -199,18 +199,18 @@ struct ranks {
   }
 };
 
-/// Rewrites plans[r] as rank r of @p c, each on its own thread; returns each rank's error. The
-/// plans hold the ranks' services: declare @p c before them, so it outlives them.
+/// Rewrites plans[r] as worker r of @p c, each on its own thread; returns each worker's error. The
+/// plans hold the workers' services: declare @p c before them, so it outlives them.
 std::vector<std::string> distribute(std::vector<plan>& plans,
-                                    ranks& c,
+                                    workers& c,
                                     fixture& f,
                                     std::uint64_t query             = 7,
                                     std::uint64_t sort_sample_bytes = 0)
 {
-  auto const world = static_cast<rank_t>(plans.size());
+  auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
   std::vector<std::thread> threads;
-  for (rank_t r = 0; r < world; ++r) {
+  for (worker_t r = 0; r < world; ++r) {
     threads.emplace_back([&, r] {
       try {
         sirius::planner::distribute_plan(
@@ -226,10 +226,10 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
   return errors;
 }
 
-std::vector<plan> plan_on_every_rank(fixture& f, std::string const& sql, rank_t world)
+std::vector<plan> plan_on_every_worker(fixture& f, std::string const& sql, worker_t world)
 {
   std::vector<plan> plans;
-  for (rank_t r = 0; r < world; ++r) {
+  for (worker_t r = 0; r < world; ++r) {
     plans.push_back(f.lowered(sql));
   }
   return plans;
@@ -267,8 +267,8 @@ TEST_CASE("distribute_plan broadcasts a small build and hashes a large one", "[e
 
   SECTION("a small build is broadcast and the probe stays")
   {
-    ranks c(2, f.gpu());
-    auto plans = plan_on_every_rank(f, "SELECT b.v FROM big b JOIN small s ON b.k = s.k", 2);
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, "SELECT b.v FROM big b JOIN small s ON b.k = s.k", 2);
     REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
     auto* join = find(*plans[0], T::HASH_JOIN);
     REQUIRE(join);
@@ -278,10 +278,10 @@ TEST_CASE("distribute_plan broadcasts a small build and hashes a large one", "[e
     CHECK_FALSE(sink_below(*probe));
   }
 
-  SECTION("builds as large as their probe are hashed on the join keys, on 3 ranks")
+  SECTION("builds as large as their probe are hashed on the join keys, on 3 workers")
   {
-    ranks c(3, f.gpu());
-    auto plans = plan_on_every_rank(f, "SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k", 3);
+    workers c(3, f.gpu());
+    auto plans = plan_on_every_worker(f, "SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k", 3);
     REQUIRE(distribute(plans, c, f) == std::vector<std::string>(3));
     auto* join = find(*plans[0], T::HASH_JOIN);
     REQUIRE(join);
@@ -292,14 +292,14 @@ TEST_CASE("distribute_plan broadcasts a small build and hashes a large one", "[e
       CHECK(spec.routing == exchange_spec::mode::hash);
       CHECK(spec.key_columns ==
             side->Cast<sirius::op::sirius_physical_partition>().partition_keys());
-      CHECK_FALSE(spec.null_keys_to_every_rank);
+      CHECK_FALSE(spec.null_keys_to_every_worker);
     }
   }
 
-  SECTION("a hashed MARK join sends its NULL build keys to every rank")
+  SECTION("a hashed MARK join sends its NULL build keys to every worker")
   {
-    ranks c(3, f.gpu());
-    auto plans = plan_on_every_rank(f, "SELECT k, k IN (SELECT k FROM big2) FROM big", 3);
+    workers c(3, f.gpu());
+    auto plans = plan_on_every_worker(f, "SELECT k, k IN (SELECT k FROM big2) FROM big", 3);
     REQUIRE(distribute(plans, c, f) == std::vector<std::string>(3));
     auto* join = find(*plans[0], T::HASH_JOIN);
     REQUIRE(join);
@@ -308,15 +308,15 @@ TEST_CASE("distribute_plan broadcasts a small build and hashes a large one", "[e
     auto [probe, build] = join_sides(*join);
     REQUIRE(sink_below(*probe));
     REQUIRE(sink_below(*build));
-    CHECK_FALSE(sink_below(*probe)->spec().null_keys_to_every_rank);
-    CHECK(sink_below(*build)->spec().null_keys_to_every_rank);
+    CHECK_FALSE(sink_below(*probe)->spec().null_keys_to_every_worker);
+    CHECK(sink_below(*build)->spec().null_keys_to_every_worker);
   }
 
   SECTION("a join that emits unmatched build rows is hashed however small its build")
   {
-    ranks c(2, f.gpu());
+    workers c(2, f.gpu());
     auto plans =
-      plan_on_every_rank(f, "SELECT b.v, s.v FROM big b FULL OUTER JOIN small s ON b.k = s.k", 2);
+      plan_on_every_worker(f, "SELECT b.v, s.v FROM big b FULL OUTER JOIN small s ON b.k = s.k", 2);
     REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
     auto* join = find(*plans[0], T::HASH_JOIN);
     REQUIRE(join);
@@ -333,7 +333,7 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
 {
   fixture f;
   // Filtered builds: a build that covers its whole key domain publishes no filter. Both sides
-  // alike, so on 3 ranks the build is too large to broadcast.
+  // alike, so on 3 workers the build is too large to broadcast.
   auto const hashed =
     std::string{"SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k WHERE b.v < 5 AND c.v < 5"};
   auto const broadcast =
@@ -355,23 +355,23 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
 
   SECTION("a hashed join that merges its filters closes at its build's finalize")
   {
-    ranks c(3, f.gpu());
-    auto plans = plan_on_every_rank(f, hashed, 3);
+    workers c(3, f.gpu());
+    auto plans = plan_on_every_worker(f, hashed, 3);
     REQUIRE(distribute(plans, c, f) == std::vector<std::string>(3));
     for (auto& p : plans) {
       auto* join = find(*p, T::HASH_JOIN);
       REQUIRE(join);
       REQUIRE(join->Cast<sirius::op::sirius_physical_hash_join>()
                 .dynamic_filter_plan()
-                .cross_rank_merge());
+                .cross_worker_merge());
       CHECK(closed_by_build_finalize(*join));
     }
   }
 
   SECTION("a broadcast join, and a plan for one process, wait for the join's own finalize")
   {
-    ranks c(2, f.gpu());
-    auto plans = plan_on_every_rank(f, broadcast, 2);
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, broadcast, 2);
     REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
     auto* broadcast_join = find(*plans[0], T::HASH_JOIN);
     REQUIRE(broadcast_join);
@@ -407,8 +407,8 @@ TEST_CASE("distribute_plan drops a right semi or anti join's early build publica
     // At least 2^14 rows, or distribute_plan cancels the publication as too small to merge anyway.
     REQUIRE(join->children[1]->estimated_cardinality >= std::size_t{1} << 14);
   }
-  ranks c(2, f.gpu());
-  auto plans = plan_on_every_rank(f, sql, 2);
+  workers c(2, f.gpu());
+  auto plans = plan_on_every_worker(f, sql, 2);
   REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
   for (auto& p : plans) {
     CHECK_FALSE(find(*p, T::BUILD_FILTER));
@@ -416,7 +416,7 @@ TEST_CASE("distribute_plan drops a right semi or anti join's early build publica
     REQUIRE(join);
     auto& hash_join = join->Cast<sirius::op::sirius_physical_hash_join>();
     // Nothing merges this join's filters, and its targets expect none before it runs.
-    CHECK(hash_join.dynamic_filter_plan().cross_rank_merge() == nullptr);
+    CHECK(hash_join.dynamic_filter_plan().cross_worker_merge() == nullptr);
     auto const& targets = hash_join.dynamic_filter_plan().probe_targets();
     REQUIRE_FALSE(targets.empty());
     for (auto const& target : targets) {
@@ -439,11 +439,11 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
           "[exchange][planner]")
 {
   fixture f;
-  ranks c(2, f.gpu());
+  workers c(2, f.gpu());
   auto const sql = std::string{"SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k"};
-  auto plans     = plan_on_every_rank(f, sql, 2);
+  auto plans     = plan_on_every_worker(f, sql, 2);
   REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
-  // The result is gathered to rank 0 in rank order.
+  // The result is gathered to worker 0 in worker order.
   REQUIRE(plans[0]->type == T::EXCHANGE_SOURCE);
   CHECK(plans[0]->Cast<sirius::op::sirius_physical_exchange_source>().ordered());
   CHECK(
@@ -462,10 +462,10 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   auto* sample = find(*plans[0], T::SORT_SAMPLE);
   REQUIRE(sample);
   CHECK(sample->runs_without_input());
-  // The planned sample stays, now taking its boundaries from every rank's sample: SORT_PARTITION
+  // The planned sample stays, now taking its boundaries from every worker's sample: SORT_PARTITION
   // still reads them from it, and its settings are those of the local plan.
   auto const* distributed = &sample->Cast<sirius::op::sirius_physical_sort_sample>();
-  CHECK(distributed->cross_rank_boundaries() != nullptr);
+  CHECK(distributed->cross_worker_boundaries() != nullptr);
   CHECK(partition->Cast<sirius::op::sirius_physical_sort_partition>().get_sample_op() == sample);
   auto const local = f.lowered(sql);
   auto const& planned =
@@ -477,7 +477,7 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   CHECK(distributed->types == planned.types);
   CHECK(distributed->estimated_cardinality == planned.estimated_cardinality);
   REQUIRE(distributed->children.size() == 1);
-  // The key rows are still taken where the rank sorts, before the exchange.
+  // The key rows are still taken where the worker sorts, before the exchange.
   CHECK(distributed->children[0]->type == T::SORT_KEY_SAMPLE);
 }
 
@@ -485,9 +485,9 @@ TEST_CASE("distribute_plan has a range-exchanged sort left at all input sample e
           "[exchange][planner]")
 {
   fixture f;
-  ranks c(2, f.gpu());
+  workers c(2, f.gpu());
   constexpr std::uint64_t early_bytes = 4096;
-  auto plans = plan_on_every_rank(f, "SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k", 2);
+  auto plans = plan_on_every_worker(f, "SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k", 2);
   auto const sample_bytes = [&] {
     auto* sample = find(*plans[0], T::SORT_SAMPLE);
     REQUIRE(sample);
@@ -496,16 +496,16 @@ TEST_CASE("distribute_plan has a range-exchanged sort left at all input sample e
   // As one process plans it, the sort waits for all its input.
   REQUIRE(sample_bytes() == 0);
   REQUIRE(distribute(plans, c, f, 7, early_bytes) == std::vector<std::string>(2));
-  // The ranks weight their samples by this budget.
+  // The workers weight their samples by this budget.
   CHECK(sample_bytes() == early_bytes);
 }
 
 TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
-  // A refusal throws before the shape check, so one rank is enough.
+  // A refusal throws before the shape check, so one worker is enough.
   auto const refused = [&](std::string const& sql) {
-    ranks c(2, f.gpu());
+    workers c(2, f.gpu());
     auto p = f.lowered(sql);
     try {
       sirius::planner::distribute_plan(p, c.all[0].service, f.gpu(), 7, c.lifecycle);
@@ -537,13 +537,13 @@ TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
   }
 }
 
-TEST_CASE("a rank whose rewrite fails aborts the query on every rank, and the next query plans",
+TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and the next query plans",
           "[exchange][planner]")
 {
   fixture f;
-  ranks c(2, f.gpu());
+  workers c(2, f.gpu());
   {
-    // Rank 0 refuses its plan; rank 1 plans a supported one and waits for rank 0's shape.
+    // Worker 0 refuses its plan; worker 1 plans a supported one and waits for worker 0's shape.
     std::vector<plan> plans;
     plans.push_back(f.lowered("SELECT k FROM big UNION SELECT k FROM big2"));
     plans.push_back(f.lowered("SELECT k FROM big"));
@@ -553,35 +553,35 @@ TEST_CASE("a rank whose rewrite fails aborts the query on every rank, and the ne
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{60});
     CHECK_THAT(errors[0],
                Catch::Matchers::ContainsSubstring("distributed execution does not support"));
-    CHECK_THAT(errors[1], Catch::Matchers::ContainsSubstring("failed on rank 0"));
+    CHECK_THAT(errors[1], Catch::Matchers::ContainsSubstring("failed on worker 0"));
     CHECK_THAT(errors[1],
                Catch::Matchers::ContainsSubstring("distributed execution does not support"));
   }
-  // Both ranks retired the query: their exchanges keep nothing of it, so a receiver attached now
+  // Both workers retired the query: their exchanges keep nothing of it, so a receiver attached now
   // is not failed, as one of a query that was only aborted would be.
   struct recording : sirius::exchange::inbound {
     bool failed = false;
-    void on_batch(rank_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
-    void on_end(rank_t) override {}
+    void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
+    void on_end(worker_t) override {}
     void on_error(std::exception_ptr) override { failed = true; }
   };
   auto const late_stream = sirius::exchange::make_stream_id(7, 1000);
-  for (rank_t r = 0; r < 2; ++r) {
+  for (worker_t r = 0; r < 2; ++r) {
     auto const late = std::make_shared<recording>();
     c.all[r].service->attach(late_stream, late);
     CHECK_FALSE(late->failed);
     c.all[r].service->detach(late_stream);
   }
-  // The next query plans on both ranks.
-  auto plans = plan_on_every_rank(f, "SELECT k FROM big", 2);
+  // The next query plans on both workers.
+  auto plans = plan_on_every_worker(f, "SELECT k FROM big", 2);
   CHECK(distribute(plans, c, f, 8) == std::vector<std::string>(2));
 }
 
-TEST_CASE("distribute_plan fails on every rank when the ranks planned differently",
+TEST_CASE("distribute_plan fails on every worker when the workers planned differently",
           "[exchange][planner]")
 {
   fixture f;
-  ranks c(2, f.gpu());
+  workers c(2, f.gpu());
   std::vector<plan> plans;
   plans.push_back(f.lowered("SELECT k FROM big"));
   plans.push_back(f.lowered("SELECT k + 1 FROM big"));

@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "op/cross_rank_sort_boundaries.hpp"
+#include "op/cross_worker_sort_boundaries.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_key_sample.hpp"
@@ -178,21 +178,22 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! The processes weight their samples by sort_sample_bytes(), so a sort left at 0 takes
   //! @p sample_bytes of input instead, unless that is 0 too.
   //! @throws std::logic_error once the boundary task has been claimed.
-  void set_cross_rank_boundaries(std::shared_ptr<cross_rank_sort_boundaries> hook,
-                                 uint64_t sample_bytes = 0)
+  void set_cross_worker_boundaries(std::shared_ptr<cross_worker_sort_boundaries> hook,
+                                   uint64_t sample_bytes = 0)
   {
     if (boundary_state() != BoundaryState::NOT_DONE) {
       throw std::logic_error(
-        "[sirius_physical_sort_sample::set_cross_rank_boundaries] the plan cannot change during "
+        "[sirius_physical_sort_sample::set_cross_worker_boundaries] the plan cannot change during "
         "execution");
     }
-    _cross_rank_boundaries = std::move(hook);
+    _cross_worker_boundaries = std::move(hook);
     if (_sort_sample_bytes == 0) { _sort_sample_bytes = sample_bytes; }
   }
-  //! The hook set by set_cross_rank_boundaries(), or null when this operator's sample stands alone.
-  [[nodiscard]] cross_rank_sort_boundaries* cross_rank_boundaries() const noexcept
+  //! The hook set by set_cross_worker_boundaries(), or null when this operator's sample stands
+  //! alone.
+  [[nodiscard]] cross_worker_sort_boundaries* cross_worker_boundaries() const noexcept
   {
-    return _cross_rank_boundaries.get();
+    return _cross_worker_boundaries.get();
   }
 
   //! With a hook the boundary task is still owed, input or not, until it has been claimed.
@@ -201,7 +202,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! get_next_task_input_data() has already claimed it (SCHEDULED) when the task creator asks.
   [[nodiscard]] bool runs_without_input() const override
   {
-    return _cross_rank_boundaries != nullptr && boundary_state() != BoundaryState::DONE;
+    return _cross_worker_boundaries != nullptr && boundary_state() != BoundaryState::DONE;
   }
 
   //! A device INT32 column holding @p indices.
@@ -303,8 +304,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Fraction of available GPU memory per partition (from sirius_config operator_params)
   double _max_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION;
 
-  //! See set_cross_rank_boundaries().
-  std::shared_ptr<cross_rank_sort_boundaries> _cross_rank_boundaries;
+  //! See set_cross_worker_boundaries().
+  std::shared_ptr<cross_worker_sort_boundaries> _cross_worker_boundaries;
 };
 
 }  // namespace op
