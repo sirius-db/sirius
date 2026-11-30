@@ -212,11 +212,11 @@ class table_index_source {
 };
 
 /// Make @p edit's kept region the definition of a new CTE around @p slot, read in place of both
-/// regions, and point every reference above them at the reads. Returns the dropped region.
-unique_ptr<LogicalOperator> apply(unique_ptr<LogicalOperator>& slot,
-                                  unique_ptr<LogicalOperator>& plan,
-                                  sharing const& edit,
-                                  table_index_source& indexes)
+/// regions, and point every reference above them at the reads.
+void apply(unique_ptr<LogicalOperator>& slot,
+           unique_ptr<LogicalOperator>& plan,
+           sharing const& edit,
+           table_index_source& indexes)
 {
   auto const cte          = indexes.next();
   auto const kept_read    = indexes.next();
@@ -271,14 +271,13 @@ unique_ptr<LogicalOperator> apply(unique_ptr<LogicalOperator>& slot,
   }
   replacer.BuildIndex();
   replacer.VisitOperator(*plan);
-  return removed;
 }
 
 struct sharer {
   duckdb::ClientContext& context;
   unique_ptr<LogicalOperator>& plan;
   table_index_source indexes;
-  std::vector<unique_ptr<LogicalOperator>> removed;
+  std::size_t shared = 0;
 
   /// Post-order, so that a slot is matched after everything below it. A rewritten slot is a CTE,
   /// which no region contains, so no region is shared twice.
@@ -289,26 +288,27 @@ struct sharer {
       visit(child);
     }
     if (auto const edit = match(context, *node)) {
-      removed.push_back(apply(node, plan, *edit, indexes));
+      apply(node, plan, *edit, indexes);
+      ++shared;
     }
   }
 };
 
 }  // namespace
 
-std::vector<unique_ptr<LogicalOperator>> share_equal_joins(duckdb::ClientContext& context,
-                                                           unique_ptr<LogicalOperator>& plan,
-                                                           idx_t reserved_table_indices)
+std::size_t share_equal_joins(duckdb::ClientContext& context,
+                              unique_ptr<LogicalOperator>& plan,
+                              idx_t reserved_table_indices)
 {
-  sharer pass{context, plan, table_index_source(*plan, reserved_table_indices), {}};
+  sharer pass{context, plan, table_index_source(*plan, reserved_table_indices)};
   pass.visit(plan);
-  if (!pass.removed.empty()) {
+  if (pass.shared > 0) {
     SIRIUS_LOG_INFO(
       "[equal join sharing] Computed {} pair(s) of equal joins once, as a materialized CTE read in "
       "both places",
-      pass.removed.size());
+      pass.shared);
   }
-  return std::move(pass.removed);
+  return pass.shared;
 }
 
 }  // namespace sirius::planner

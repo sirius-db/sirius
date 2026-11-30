@@ -113,6 +113,31 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
 }
 
 TEST_CASE_METHOD(EqualJoinSharingFixture,
+                 "gpu_execution q11 rebuilt at execution still computes its join once",
+                 "[integration][gpu_execution][equal_join_sharing]")
+{
+  // A rebuild at execution plans a copy of the optimizer hook's plan again, which reads fewer
+  // scans than DuckDB's own plan: read-view validation must accept it there too.
+  auto const query = q11() + " ORDER BY ps_partkey";
+  std::string expected;
+  {
+    sirius::test::scoped_sirius_setting cpu{*con, "gpu_execution", false};
+    expected = con->Query(query)->ToString();
+  }
+  sirius::test::scoped_sirius_setting rebuild{*con, "sirius_test_inject_pin_registry_change", true};
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  auto const result = con->Query(query);
+  REQUIRE_FALSE(result->HasError());
+  CHECK(result->ToString() == expected);
+  auto const after = sirius::test::get_transparent_execution_stats(*con);
+  CHECK(after.equal_join_shares == before.equal_join_shares + 1);
+  CHECK(after.execution_rebuilds == before.execution_rebuilds + 1);
+  CHECK(after.read_view_mismatches == before.read_view_mismatches);
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  CHECK(after.executions == before.executions + 1);
+}
+
+TEST_CASE_METHOD(EqualJoinSharingFixture,
                  "gpu_execution equal joins under a join and a UNION ALL",
                  "[integration][gpu_execution][equal_join_sharing]")
 {

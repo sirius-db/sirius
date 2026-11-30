@@ -260,6 +260,13 @@ class SiriusConnectionState : public ClientContextState {
     staged_cte_reader_proofs_.reset();
   }
 
+  /// \brief The CTE reader proofs the pre-optimize hook staged for this optimizer run, or null.
+  [[nodiscard]] std::shared_ptr<sirius::planner::delim_cte_proofs const> const&
+  staged_cte_reader_proofs() const noexcept
+  {
+    return staged_cte_reader_proofs_;
+  }
+
   /// \brief Stage the CTE reader proofs collected by the pre-optimize hook. They are kept only if
   /// the optimizer hook captures the plan of the same run (`set_captured_plan`).
   void stage_cte_reader_proofs(

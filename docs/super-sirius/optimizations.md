@@ -170,7 +170,7 @@ Two fast paths live inside the dense path. When every slot in the domain is occu
 
 **Motivation:** TPC-H q11's `HAVING` threshold, `sum(ps_supplycost * ps_availqty) * fraction`, sums the same `partsupp ⋈ supplier ⋈ nation` join that its `GROUP BY` reads. DuckDB's common-subplan optimizer shares such a join over native tables, but not over Parquet scans, so the plan Sirius receives computes the join twice.
 
-**Mechanism:** `share_equal_joins` runs in `sirius_physical_plan_generator::create_plan`, on Sirius's copy of the logical plan, after `convert_mark_joins` and before column bindings are resolved. Under an operator with two children (SLOT), it looks below each child, through operators with one child, for the first operator with any other number of children (the join region A or B):
+**Mechanism:** `share_equal_joins` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), after the subquery rewrites and `convert_mark_joins`, before the partial aggregate pushdown, and before column bindings are resolved. If it throws, the plan is copied again without it. Plans that do not pass the hook (`gpu_execution(...)`, external plan fragments, SQL re-planned after a fallback) are not rewritten. Under an operator with two children (SLOT), it looks below each child, through operators with one child, for the first operator with any other number of children (the join region A or B):
 
 ```
 SLOT                                   CTE c
@@ -181,12 +181,12 @@ SLOT                                   CTE c
                                                                               └─ CTE_SCAN c
 ```
 
-The region that outputs every column of the other becomes the definition of a new materialized CTE around SLOT, and a read of the CTE takes its place. The other region is replaced by a read of the CTE under a projection that rebuilds its output columns in their order, so every operator above it, positional projection maps included, reads what it read before. In q11 SLOT is the join on `sum(...) > (subquery)`, the `GROUP BY` side is kept, and the subquery's side reads two of its three columns. The removed region's scans are recorded as skipped (`read_view_registry::record_skipped_scans`), since DuckDB's own plan, which a CPU fallback runs, still reads them.
+The region that outputs every column of the other becomes the definition of a new materialized CTE around SLOT, and a read of the CTE takes its place. The other region is replaced by a read of the CTE under a projection that rebuilds its output columns in their order, so every operator above it, positional projection maps included, reads what it read before. In q11 SLOT is the join on `sum(...) > (subquery)`, the `GROUP BY` side is kept, and the subquery's side reads two of its three columns. Each removed scan reads the same view as a scan the plan keeps, which read-view validation accepts as a plan that reads an identical view fewer times.
 
 **When it applies:**
 - SLOT has two children and is not a CTE, a recursive CTE (whose parts are not searched), or a positional join.
-- Each region is an inner join or a cross product of at least two scans, under inner joins, cross products, filters and projections only. Each scan's pushed-down filters count as predicates. A scan that DuckDB samples (`TABLESAMPLE`) is not a repeatable read, so it declines.
-- The two regions hold the same rows (`flat::same_relation` in `src/planner/sirius_plan_flat_tree.cpp`): each scan of one reads the same view of the same source (`capture_bound_read_view`, selector included) as exactly one scan of the other, so a region that reads one table twice declines. Their `=` predicates between two columns put the same columns into the same equality classes, whichever equalities state them (`a = b AND b = c` matches `a = c AND b = a`), and their other predicates are the same, each matched once. A volatile predicate or column declines.
+- Each region is an inner join or a cross product of at least two scans, under inner joins, cross products, filters and projections only. Each scan's pushed-down filters count as predicates, except DuckDB's optional filters (such as a Top-N's dynamic filter), hints that Sirius does not apply. A scan that DuckDB samples (`TABLESAMPLE`) is not a repeatable read, so it declines.
+- The two regions hold the same rows (`flat::same_relation` in `src/planner/sirius_plan_flat_tree.cpp`): each scan of one reads the same view of the same source (`capture_bound_read_view`, selector included) as exactly one scan of the other, so a region that reads one table twice declines. Their `=` predicates between two columns put the same columns into the same equality classes, whichever equalities state them (`a = b AND b = c` matches `a = c AND b = a`), and their other predicates are the same, each matched once. A volatile predicate or column declines, and so does one that reads a floating-point zero constant other than as an operand of a comparison, since DuckDB's expression equality holds `-0.0` equal to `0.0`.
 - One region outputs every column of the other, the same value of the same type, and at least one column.
 
 **Limits:**
@@ -199,7 +199,7 @@ The region that outputs every column of the other becomes the definition of a ne
 **Code path:**
 - `src/planner/equal_join_sharing.cpp` — matching (`region_below`, `match`) and the edit (`apply`)
 - `src/planner/sirius_plan_flat_tree.cpp` — `same_relation`, `remap_leaves`
-- `src/planner/sirius_physical_plan_generator.cpp` — calls it in `create_plan` and records the removed scans; `transparent_execution_stats::equal_join_shares` counts the pairs
+- `src/transparent/sirius_optimizer_extension.cpp` — calls it in `sirius_optimizer_hook`; `transparent_execution_stats::equal_join_shares` counts the pairs
 
 **Config:** `enable_equal_join_sharing` (default `true`, see [Configuration](configuration.md)).
 

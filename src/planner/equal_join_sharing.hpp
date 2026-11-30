@@ -19,7 +19,7 @@
 #include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 
-#include <vector>
+#include <cstddef>
 
 namespace duckdb {
 class ClientContext;
@@ -55,15 +55,16 @@ namespace sirius::planner {
  * keeps state for outside the plan (`delim_cte_proofs::table_index_bound`). If it throws, discard
  * the plan.
  *
+ * Each removed scan reads the same view as a scan the plan keeps, which read-view validation
+ * accepts as a plan that reads an identical view fewer times.
+ *
  * @param context The client context, used to compare the scans' read views
  * @param plan The optimized logical plan, edited in place
  * @param reserved_table_indices The lowest table index a new operator may take
- * @return The removed regions, now owned by the caller, empty when nothing was rewritten. DuckDB's
- *         own plan still reads their scans, which read-view validation must be told about.
+ * @return The number of pairs of joins now computed once, 0 when nothing was rewritten
  */
-[[nodiscard]] std::vector<duckdb::unique_ptr<duckdb::LogicalOperator>> share_equal_joins(
-  duckdb::ClientContext& context,
-  duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
-  duckdb::idx_t reserved_table_indices);
+[[nodiscard]] std::size_t share_equal_joins(duckdb::ClientContext& context,
+                                            duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
+                                            duckdb::idx_t reserved_table_indices);
 
 }  // namespace sirius::planner

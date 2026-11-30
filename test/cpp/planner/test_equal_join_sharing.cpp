@@ -178,7 +178,7 @@ struct equal_join_fixture {
     sharing_result result;
     with_optimized_plan(*con, query, [&](ClientContext& context, auto& plan) {
       result.before  = plan->ToString();
-      result.removed = sirius::planner::share_equal_joins(context, plan, floor).size();
+      result.removed = sirius::planner::share_equal_joins(context, plan, floor);
       result.after   = plan->ToString();
       std::vector<idx_t> shared;
       inspect(*plan, shared, result);
@@ -240,6 +240,8 @@ TEST_CASE_METHOD(equal_join_fixture,
                  "[planner][equal_join_sharing]")
 {
   with_optimized_plan(*con, q11_shape(), [](ClientContext& context, auto& plan) {
+    // The optimizer hook shares the joins before `create_plan`.
+    REQUIRE(sirius::planner::share_equal_joins(context, plan, 0) == 1);
     sirius::planner::sirius_physical_plan_generator generator(context);
     auto physical = generator.create_plan(std::move(plan));
     REQUIRE(physical);
