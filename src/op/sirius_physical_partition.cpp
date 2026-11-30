@@ -133,12 +133,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
     throw std::runtime_error("No input batch for partition operator " +
                              std::to_string(this->get_operator_id()));
   }
-  // An input observer accounts for its input batch by batch: claim_input_group() gives such a
-  // partition no group, and a task input of several batches is refused before it contributes.
-  if (input_batches.size() != 1 && _input_observer) {
-    throw std::runtime_error("We expect only one input batch for partition operator " +
-                             std::to_string(this->get_operator_id()));
-  }
   auto const routing = layout();
   if (!routing) {
     throw std::runtime_error("Num partitions was not set in sirius_physical_partition operator " +
@@ -201,7 +195,7 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   }
 
   std::vector<std::shared_ptr<cucascade::data_batch>> partitioned_results;
-  std::optional<std::uint64_t> publication_id;
+  std::vector<std::uint64_t> publication_ids;
   // Narrow-passthrough observability: count input columns whose actual carrier is narrower
   // than the native mapping of this operator's logical schema. The event reports actual batch
   // types, so a regression anywhere in the narrow-carrier chain drops it to zero.
@@ -228,15 +222,24 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
       }
     }
   }
+  for (auto const& batch : input_batches) {
+    if (batch.get_memory_space() != space) {
+      throw std::runtime_error("PARTITION input was not prepared on one memory space");
+    }
+  }
+  // Contribute to the accumulated filter before scattering to partitions: each batch of a group
+  // on its own, as the observer accounts for its input batch by batch.
+  if (_input_observer) {
+    for (std::size_t i = 0; i < input_batches.size(); ++i) {
+      if (auto const id = _input_observer->before_transform(input, i, input_batches[i], stream)) {
+        publication_ids.push_back(*id);
+      }
+    }
+  }
   std::vector<std::size_t> destinations;
   if (input_batches.size() > 1) {
     // A group claimed by claim_input_group(): the inputs' rows of one partition leave as one batch.
     _grouped_input.store(true, std::memory_order_release);
-    for (auto const& batch : input_batches) {
-      if (batch.get_memory_space() != space) {
-        throw std::runtime_error("PARTITION input was not prepared on one memory space");
-      }
-    }
     auto grouped = gpu_partition_impl::hash_partition(input_batches,
                                                       _spec.key_columns,
                                                       _spec.key_cast_types,
@@ -252,10 +255,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
       partitioned_results.push_back(std::move(output.batch));
     }
   } else {
-    // Contribute to the accumulated filter before scattering to partitions.
-    if (_input_observer) {
-      publication_id = _input_observer->before_transform(input, input_batch_ro, stream);
-    }
     partitioned_results = gpu_partition_impl::hash_partition(input_batch_ro,
                                                              _spec.key_columns,
                                                              _spec.key_cast_types,
@@ -273,7 +272,9 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   _hash_output_batches.fetch_add(partitioned_results.size(), std::memory_order_relaxed);
   auto result =
     std::make_unique<routed_operator_data>(std::move(partitioned_results), std::move(destinations));
-  if (publication_id) { _input_observer->after_transform(*publication_id, *space, stream); }
+  for (auto const id : publication_ids) {
+    _input_observer->after_transform(id, *space, stream);
+  }
   record_actual_bytes();
   return result;
 }
@@ -506,8 +507,7 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
     std::min<uint64_t>(operator_options().concat_batch_bytes,
                        static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()));
   if (!routing || routing->mode != partition_mode::hash ||
-      routing->placement->num_partitions() < 2 || group_bytes == 0 || _input_observer ||
-      ports.size() != 1) {
+      routing->placement->num_partitions() < 2 || group_bytes == 0 || ports.size() != 1) {
     return nullptr;
   }
   // A sorted single key keeps its row order within each partition (see partition_spec), which a

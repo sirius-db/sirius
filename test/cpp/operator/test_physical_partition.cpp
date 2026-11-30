@@ -422,7 +422,8 @@ TEST_CASE(
 
 namespace {
 
-/// Counts batch lookups and records whether any batch left before accumulation was decided.
+/// Counts the batch lookups made, and records whether any batch left, before accumulation was
+/// decided.
 class observed_build_repository final : public cucascade::shared_data_repository {
  public:
   explicit observed_build_repository(dynamic_filter_stats const& counters) : stats{counters} {}
@@ -430,17 +431,28 @@ class observed_build_repository final : public cucascade::shared_data_repository
   cucascade::positioned_data_batch get_data_batch_by_id_unlocked(
     std::uint64_t id, std::size_t partition = 0) const override
   {
-    ++lookups;
+    if (undecided()) { ++lookups; }
     return data_repository::get_data_batch_by_id_unlocked(id, partition);
   }
 
   cucascade::positioned_data_batch pop_next_data_batch_unlocked(std::size_t partition = 0) override
   {
-    auto const counters = stats.snapshot();
-    if (counters.accumulations_started == 0 && counters.accumulations_skipped_inventory == 0) {
-      popped_before_decision.store(true);
-    }
+    if (undecided()) { popped_before_decision.store(true); }
     return data_repository::pop_next_data_batch_unlocked(partition);
+  }
+
+  // A group of batches leaves by ID.
+  cucascade::positioned_data_batch pop_data_batch_by_id_unlocked(std::uint64_t id,
+                                                                 std::size_t partition = 0) override
+  {
+    if (undecided()) { popped_before_decision.store(true); }
+    return data_repository::pop_data_batch_by_id_unlocked(id, partition);
+  }
+
+  [[nodiscard]] bool undecided() const
+  {
+    auto const counters = stats.snapshot();
+    return counters.accumulations_started == 0 && counters.accumulations_skipped_inventory == 0;
   }
 
   dynamic_filter_stats const& stats;
@@ -688,8 +700,10 @@ TEST_CASE("build PARTITION certifies its pushed input once before any batch leav
     std::launch::async, [&] { return fixture.tree.build_partition->get_next_task_input_data(); });
   auto input_a = pull_a.get();
   auto input_b = pull_b.get();
-  REQUIRE(input_a);
-  REQUIRE(input_b);
+  // One of them takes both batches as the input of one task.
+  REQUIRE((input_a == nullptr) != (input_b == nullptr));
+  auto const& input = input_a ? input_a : input_b;
+  REQUIRE(dynamic_cast<pipelineable_operator_data const&>(*input).get_data_batches().size() == 2);
   REQUIRE_FALSE(fixture.repository.popped_before_decision.load());
   REQUIRE(fixture.repository.lookups.load() == 0);
   auto counters = fixture.stats.snapshot();
@@ -697,11 +711,11 @@ TEST_CASE("build PARTITION certifies its pushed input once before any batch leav
   REQUIRE(counters.accumulation_expected_contributions == 2);
 
   // The probe side never accumulates.
-  fixture.execute(*fixture.tree.probe_partition, *input_a);
+  fixture.execute(*fixture.tree.probe_partition, *input);
   REQUIRE(fixture.stats.snapshot().accumulation_completed_contributions == 0);
 
-  fixture.contribute(*input_a);
-  fixture.contribute(*input_b);
+  // Each batch of the task input contributes; the task publishes once.
+  fixture.contribute(*input);
   fixture.tree.build_partition->finalize_operator();
   counters = fixture.stats.snapshot();
   REQUIRE(counters.accumulation_completed_contributions == 2);
@@ -753,13 +767,6 @@ TEST_CASE("build PARTITION declines inputs it cannot account for",
   partition_accumulation_fixture fixture;
   auto const first  = fixture.push({1, 3});
   auto const second = fixture.push({7, 9});
-  SECTION("a multi-batch task input fails the task before it can contribute")
-  {
-    REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
-    REQUIRE_THROWS(fixture.contribute(pipelineable_operator_data({first, second})));
-    REQUIRE(fixture.stats.snapshot().accumulation_completed_contributions == 0);
-    fixture.tree.join->cancel_dynamic_filter_publication();
-  }
   SECTION("a null-bearing task input")
   {
     REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
@@ -941,7 +948,7 @@ TEST_CASE("drained finalization closes and releases unfinished accumulated input
   auto const second     = fixture.push({7, 9});
   auto const* allocator = fixture.gpu->get_memory_resource_of<Tier::GPU>();
   auto const baseline   = allocator->get_total_allocated_bytes();
-  REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
+  // One pull takes both batches.
   REQUIRE(fixture.tree.build_partition->get_next_task_input_data());
   REQUIRE(fixture.repository.total_size() == 0);
   auto const stream = fixture.gpu->acquire_stream();

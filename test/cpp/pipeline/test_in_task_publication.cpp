@@ -27,6 +27,7 @@
 #include "pipeline/query_retirement_test_utils.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/task_scheduler.hpp"
+#include "sirius_config.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "utils/telemetry_utils.hpp"
 
@@ -259,7 +260,11 @@ struct harness {
     receiver->operator_id  = 3;
     partition->set_fixed_layout(sirius::test::operator_utils::fixed_hash_layout(2));
 
-    pipeline = std::make_shared<pl::sirius_pipeline>(pl::pipeline_build_context{nullptr});
+    // concat_batch_bytes 0 keeps one batch per task: these tests schedule each contribution alone.
+    auto params                = std::make_shared<sirius::operator_params>();
+    params->concat_batch_bytes = 0;
+    pipeline                   = std::make_shared<pl::sirius_pipeline>(
+      pl::pipeline_build_context{nullptr, 1, std::move(params)});
     pipeline->set_pipeline_id(7);
     pl::sirius_pipeline_build_state state;
     state.set_pipeline_source(*pipeline, *partition);
