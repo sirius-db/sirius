@@ -286,15 +286,16 @@ void sort_key_sample::thin_held_rows(cucascade::memory::memory_space& space,
       std::vector<std::shared_ptr<piece const>> dense;
       {
         std::lock_guard lock(_mutex);
-        if (!_closed.load(std::memory_order_acquire) &&
+        // One row a batch stays whatever the caps: with no more than that held there is nothing
+        // to thin, and the pieces are not walked.
+        if (!_closed.load(std::memory_order_acquire) && _held_rows > _batches_with_rows &&
             (_held_rows > _max_key_rows || _held_bytes > _max_key_bytes)) {
           for (auto const& [id, entry] : _pieces) {
             if (entry->stride < _stride) { dense.push_back(entry); }
           }
           // At the current stride the rows fit. The bytes are known only once the rows are taken,
           // so the stride doubles for them when every piece is at it and they still do not fit.
-          // It stops at one row a batch, which stays whatever the caps.
-          if (dense.empty() && _held_rows > _batches_with_rows) {
+          if (dense.empty()) {
             set_stride(_stride * 2);
             for (auto const& [id, entry] : _pieces) {
               dense.push_back(entry);
