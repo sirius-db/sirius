@@ -57,12 +57,12 @@ bloom_all_gather_merge::bloom_all_gather_merge(std::shared_ptr<exchange::exchang
 void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filter>> membership,
                                    ::cuda::stream_ref stream)
 {
-  // A rank's contribution: rep | family | scale | storage bytes | the Bloom's words, as UINT32.
+  // A worker's contribution: rep | family | scale | storage bytes | the Bloom's words, as UINT32.
   constexpr std::size_t header = 4;
   auto const mr                = _gpu->get_default_allocator();
-  // The peers wait on this rank in every key's gather, so however this ends, this rank takes part
-  // in the gathers it has not entered. Keys from a failed one on publish nothing: this rank's Bloom
-  // alone would drop rows another rank's build matches.
+  // The peers wait on this worker in every key's gather, so however this ends, this worker takes
+  // part in the gathers it has not entered. Keys from a failed one on publish nothing: this
+  // worker's Bloom alone would drop rows another worker's build matches.
   std::size_t entered = 0;
   auto const give_up  = [&](std::size_t from) {
     for (auto j = from; j < membership.size(); ++j) {
@@ -99,30 +99,31 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
       }
       std::vector<std::shared_ptr<cucascade::data_batch>> all;
       try {
-        // all_gather sends and closes to every rank before it waits: once called, this rank has
+        // all_gather sends and closes to every worker before it waits: once called, this worker has
         // taken its part in key k, even if it throws.
         entered = k + 1;
         all     = exchange::all_gather(
           *_service, _first_stream + k, std::move(mine), *_gpu, stream.get(), _timeout);
       } catch (std::exception const& e) {
         SIRIUS_LOG_WARN(
-          "[publish_dynamic_filters] key {}: filters not merged across ranks: {}", k, e.what());
-        // A rank missing from this gather is missing from the later ones too.
+          "[publish_dynamic_filters] key {}: filters not merged across workers: {}", k, e.what());
+        // A worker missing from this gather is missing from the later ones too.
         give_up(k);
         return;
       }
       if (!bloom) { continue; }
-      // Each rank sized its Bloom from its own rows (scaled_bloom_keys), so the sizes may differ
-      // by powers of two; every rank folds them all onto the smallest, the same on every rank
-      // since every rank reads every header.
+      // Each worker sized its Bloom from its own rows (scaled_bloom_keys), so the sizes may differ
+      // by powers of two; every worker folds them all onto the smallest, the same on every worker
+      // since every worker reads every header.
       std::vector<std::pair<std::uint32_t const*, std::size_t>> others;
       std::size_t smallest = head[3];
       bool mergeable =
         std::all_of(all.begin(), all.end(), [](auto const& t) { return t != nullptr; });
       if (mergeable) {
-        // Every rank's header in one copy-back, so the key costs one host sync, not one per rank.
+        // Every worker's header in one copy-back, so the key costs one host sync, not one per
+        // worker.
         std::vector<std::array<std::uint32_t, header>> heads(all.size());
-        for (exchange::rank_t r = 0; r < all.size(); ++r) {
+        for (exchange::worker_t r = 0; r < all.size(); ++r) {
           auto const* theirs = sirius::get_cudf_table_view(*all[r]).column(0).data<std::uint32_t>();
           RMM_CUDA_TRY(cudaMemcpyAsync(
             heads[r].data(), theirs, sizeof(heads[r]), cudaMemcpyDeviceToHost, stream.get()));
@@ -137,8 +138,8 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
         mergeable = std::all_of(heads.begin(), heads.end(), [&](auto const& h) {
           return h[0] == head[0] && h[1] == head[1] && h[2] == head[2] && foldable(h[3]);
         });
-        for (exchange::rank_t r = 0; r < all.size(); ++r) {
-          if (r == _service->rank()) { continue; }
+        for (exchange::worker_t r = 0; r < all.size(); ++r) {
+          if (r == _service->worker()) { continue; }
           others.emplace_back(
             sirius::get_cudf_table_view(*all[r]).column(0).data<std::uint32_t>() + header,
             heads[r][3]);
@@ -146,7 +147,7 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
       }
       if (!mergeable) {
         SIRIUS_LOG_DEBUG(
-          "[publish_dynamic_filters] key {}: a rank sent no filter, another kind, or a size that "
+          "[publish_dynamic_filters] key {}: a worker sent no filter, another kind, or a size that "
           "does not fold; nothing published for it.",
           k);
         membership[k].reset();
@@ -155,8 +156,8 @@ void bloom_all_gather_merge::merge(std::span<std::shared_ptr<sirius_dynamic_filt
       try {
         if (bloom->storage_bytes() != smallest) {
           SIRIUS_LOG_INFO(
-            "[publish_dynamic_filters] key {}: folding this rank's {}-byte Bloom onto the "
-            "smallest rank's {} bytes.",
+            "[publish_dynamic_filters] key {}: folding this worker's {}-byte Bloom onto the "
+            "smallest worker's {} bytes.",
             k,
             bloom->storage_bytes(),
             smallest);
@@ -197,13 +198,13 @@ void bloom_all_gather_merge::leave_merges(std::size_t first, std::size_t count) 
 }
 
 dynamic_filter_publication_policy merged_bloom_policy(dynamic_filter_publication_policy policy,
-                                                      std::size_t ranks,
+                                                      std::size_t workers,
                                                       std::size_t min_keys,
                                                       std::size_t max_keys) noexcept
 {
   policy.emit_zone_map_filters         = false;
   policy.bloom_only                    = true;
-  policy.bloom_rows_scale              = std::max<std::size_t>(ranks, 1);
+  policy.bloom_rows_scale              = std::max<std::size_t>(workers, 1);
   policy.scaled_bloom_min_keys         = min_keys;
   policy.scaled_bloom_max_keys         = max_keys;
   policy.publish_when_empty_or_drained = true;

@@ -310,9 +310,9 @@ TEST_CASE("a scaled Bloom is sized from the build's rows times the scale, in pow
   // Small builds take the floor.
   CHECK(scaled_bloom_keys(0, 4, min, max) == min);
   CHECK(scaled_bloom_keys(100, 4, min, max) == min);
-  // 300 M rows on each of 4 ranks: 1.2 B keys, more than the cap.
+  // 300 M rows on each of 4 workers: 1.2 B keys, more than the cap.
   CHECK(scaled_bloom_keys(300'000'000, 4, min, max) == max);
-  // 50 M rows on each of 4 ranks: 200 M keys, rounded up to 2^28.
+  // 50 M rows on each of 4 workers: 200 M keys, rounded up to 2^28.
   CHECK(scaled_bloom_keys(50'000'000, 4, min, max) == std::size_t{1} << 28);
   CHECK(scaled_bloom_keys(50'000'000, 4, min, max) >= 200'000'000);
   // Exactly a power of two of blocks stays.
@@ -331,6 +331,6 @@ TEST_CASE("a scaled Bloom is sized from the build's rows times the scale, in pow
       CHECK(keys <= max);
     }
   }
-  // Ranks with nearby row counts agree unless a power of two lies between them.
+  // Workers with nearby row counts agree unless a power of two lies between them.
   CHECK(scaled_bloom_keys(26'000'000, 4, min, max) == scaled_bloom_keys(26'010'000, 4, min, max));
 }

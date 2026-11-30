@@ -31,16 +31,16 @@ REFERENCE = {
 BAR = ("uni_1pair_1G", 0.78)
 
 PHASE = re.compile(
-    r"PAIRS (\S+)\s+rank (\d+) <- (\d+): (\d+) bytes in ([\d.]+) s: ([\d.]+) GB/s"
+    r"PAIRS (\S+)\s+worker (\d+) <- (\d+): (\d+) bytes in ([\d.]+) s: ([\d.]+) GB/s"
 )
-VERIFY = re.compile(r"PAIRS verify rank (\d+) <- (\d+): .* (\d+) bad values")
-PATH = re.compile(r"PAIRS rank (\d+) peer (\d+): (.*)")
+VERIFY = re.compile(r"PAIRS verify worker (\d+) <- (\d+): .* (\d+) bad values")
+PATH = re.compile(r"PAIRS worker (\d+) peer (\d+): (.*)")
 
 
 def main():
     out = pathlib.Path(sys.argv[1])
     phases, order, verify, paths, ucx, failed = {}, [], {}, {}, set(), []
-    logs = sorted(out.glob("rank*.log"))
+    logs = sorted(out.glob("worker*.log"))
     for log in logs:
         text = log.read_text(errors="replace")
         if "All tests passed" not in text:
@@ -72,11 +72,11 @@ def main():
         total = sum(per.values())
         ref = REFERENCE.get(tag)
         share = f"{100 * total / ref:.0f}%" if ref else ""
-        ranks = " ".join(f"r{r}={g:.0f}" for r, g in sorted(per.items()))
-        print(f"| {tag} | {total:.1f} | {ranks} | {ref or ''} | {share} |")
+        workers = " ".join(f"r{r}={g:.0f}" for r, g in sorted(per.items()))
+        print(f"| {tag} | {total:.1f} | {workers} | {ref or ''} | {share} |")
     print()
     for r, p in sorted(paths.items()):
-        print(f"- rank {r}: {p}")
+        print(f"- worker {r}: {p}")
     bad = sum(verify.values())
     print(f"\nverify: {bad} bad values across {len(verify)} receivers")
     print("\nUCX lines for puts between GPUs:")
@@ -89,10 +89,10 @@ def main():
     fast = got >= share * REFERENCE[tag] or not fabric
     passed = fast and bad == 0 and not failed and verify
     if failed:
-        print(f"\nfailed ranks: {', '.join(failed)}")
+        print(f"\nfailed workers: {', '.join(failed)}")
     if not logs:
         print(
-            f"\nno rank logs in {out}: no rank started, or the nodes do not share this folder"
+            f"\nno worker logs in {out}: no worker started, or the nodes do not share this folder"
         )
     bar = f"bar {share * REFERENCE[tag]:.0f} = {share:.0%} of {REFERENCE[tag]}"
     print(

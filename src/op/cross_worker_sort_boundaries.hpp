@@ -42,9 +42,9 @@ struct sort_boundaries {
  * With one set, the operator's boundary task runs even with no input, since the other processes
  * wait for this one's part.
  */
-class cross_rank_sort_boundaries {
+class cross_worker_sort_boundaries {
  public:
-  virtual ~cross_rank_sort_boundaries() = default;
+  virtual ~cross_worker_sort_boundaries() = default;
 
   struct request {
     //! This process's sample, sorted, key columns only; no columns when it had no input.

@@ -34,12 +34,12 @@ namespace sirius::exchange {
 class inbound {
  public:
   virtual ~inbound() = default;
-  /// Batch @p batch (numbered per sender, from 0) of the stream, from rank @p from.
-  virtual void on_batch(rank_t from,
+  /// Batch @p batch (numbered per sender, from 0) of the stream, from worker @p from.
+  virtual void on_batch(worker_t from,
                         std::uint64_t batch,
                         std::shared_ptr<cucascade::data_batch> data) = 0;
-  /// Rank @p from will send no more.
-  virtual void on_end(rank_t from) = 0;
+  /// Worker @p from will send no more.
+  virtual void on_end(worker_t from) = 0;
   /// The exchange failed. A batch callback already selected for delivery may still run
   /// concurrently or afterward.
   virtual void on_error(std::exception_ptr error) = 0;
@@ -52,7 +52,7 @@ class inbound {
  * before this process has planned the query, so what arrives for a stream not yet attached is held
  * and replayed on attach. A transport error reaches every attached receiver, and any attached
  * later. An aborted query's error reaches its streams' receivers, attached now or later, on
- * every rank, and its later arrivals are dropped.
+ * every worker, and its later arrivals are dropped.
  */
 class exchange_service {
  public:
@@ -71,16 +71,16 @@ class exchange_service {
   {
   }
 
-  [[nodiscard]] rank_t rank() const noexcept { return _rank; }
-  [[nodiscard]] rank_t world_size() const noexcept { return _world_size; }
+  [[nodiscard]] worker_t worker() const noexcept { return _worker; }
+  [[nodiscard]] worker_t world_size() const noexcept { return _world_size; }
 
   /// @throws the exchange's error once it has failed, or the query's once it was aborted.
   void send(stream_id stream,
-            rank_t to,
+            worker_t to,
             std::shared_ptr<cucascade::data_batch> batch,
             bool wait_for_room = true);
   /// @throws the exchange's error once it has failed.
-  void close(stream_id stream, rank_t to);
+  void close(stream_id stream, worker_t to);
 
   /// See transport::wait_sent. True once shut down: the transport freed what it held.
   [[nodiscard]] bool wait_sent(distributed_query_id query, std::chrono::milliseconds timeout);
@@ -92,8 +92,8 @@ class exchange_service {
   /// Stops routing @p stream; later arrivals for it are dropped.
   void detach(stream_id stream);
 
-  /// This rank's run of @p query failed with @p what: fails its streams here and on every peer,
-  /// so no rank waits for the others. Once per query; a query a peer aborted is not re-sent.
+  /// This worker's run of @p query failed with @p what: fails its streams here and on every peer,
+  /// so no worker waits for the others. Once per query; a query a peer aborted is not re-sent.
   void abort(distributed_query_id query, std::string const& what);
 
   /// Stops the transport, joining its engine thread and freeing the batches it and this service
@@ -101,18 +101,18 @@ class exchange_service {
   /// past that point; their later send() and close() throw.
   void shutdown();
 
-  /// This rank has retired @p query: drops what is kept for it, and what arrives for it from now
+  /// This worker has retired @p query: drops what is kept for it, and what arrives for it from now
   /// on. Queries are numbered when planned, so one run later (a prepared statement) can retire
   /// after higher-numbered ones.
   void forget(distributed_query_id query);
-  /// Retires every query from @p first to @p last, as forget() does each: numbers this rank
+  /// Retires every query from @p first to @p last, as forget() does each: numbers this worker
   /// skipped (a gateway numbers each statement, and not every one runs here), so they never hold
   /// the retired watermark back. Cost does not grow with the range's length.
   void forget_range(distributed_query_id first, distributed_query_id last);
 
  private:
   struct held {
-    rank_t from;
+    worker_t from;
     std::uint64_t batch;
     std::shared_ptr<cucascade::data_batch> data;  // null: the end of `from`
   };
@@ -125,8 +125,8 @@ class exchange_service {
   bool end_query(distributed_query_id query, std::exception_ptr error);
   [[nodiscard]] bool retired(distributed_query_id query) const;
 
-  rank_t _rank;
-  rank_t _world_size;
+  worker_t _worker;
+  worker_t _world_size;
   std::mutex _mutex;
   std::map<stream_id, std::shared_ptr<inbound>> _receivers;
   /// TODO(#2376): held batches sit outside any repository, so they cannot spill.

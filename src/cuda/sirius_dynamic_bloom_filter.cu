@@ -506,7 +506,7 @@ void sirius_dynamic_bloom_filter::merge_from(void const* words,
     throw std::invalid_argument(
       "[sirius_dynamic_bloom_filter] folding needs a power-of-two number of blocks");
   }
-  // Distributed ranks run on one GPU each, so a merged filter has no other replica to update.
+  // Distributed workers run on one GPU each, so a merged filter has no other replica to update.
   if (replica_count() > 1) {
     throw std::logic_error("[sirius_dynamic_bloom_filter] merge_from on a filter on several GPUs");
   }

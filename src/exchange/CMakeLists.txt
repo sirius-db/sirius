@@ -10,6 +10,6 @@ target_sources(
           messages.cpp
           nixl_fabric.cpp
           path_choice.cpp
-          rank_control.cpp
+          worker_control.cpp
           transport.cpp
           wire.cpp)

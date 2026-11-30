@@ -40,10 +40,10 @@ namespace sirius::test::exchange_utils {
 using sirius::exchange::fabric;
 using sirius::exchange::fabric_notification;
 using sirius::exchange::frame_ring;
-using sirius::exchange::rank_t;
+using sirius::exchange::worker_t;
 
 /**
- * @brief The ranks of an exchange in one process: a write is a device-to-device copy between
+ * @brief The workers of an exchange in one process: a write is a device-to-device copy between
  * their rings, and a notification goes in the peer's inbox once the copy is done.
  */
 class loopback_hub {
@@ -59,24 +59,26 @@ class loopback_hub {
     std::optional<std::size_t> max_write_bytes;
   };
 
-  loopback_hub(rank_t world, options opts) : _opts(opts), _inboxes(world), _recv(world, nullptr) {}
-  explicit loopback_hub(rank_t world) : loopback_hub(world, options{}) {}
+  loopback_hub(worker_t world, options opts) : _opts(opts), _inboxes(world), _recv(world, nullptr)
+  {
+  }
+  explicit loopback_hub(worker_t world) : loopback_hub(world, options{}) {}
 
   /// The most bytes one write has carried.
   [[nodiscard]] std::size_t largest_write() const noexcept { return _largest_write.load(); }
 
-  std::unique_ptr<fabric> attach(rank_t rank, frame_ring& send, frame_ring& recv)
+  std::unique_ptr<fabric> attach(worker_t worker, frame_ring& send, frame_ring& recv)
   {
     std::lock_guard lock{_mutex};
-    _recv[rank] = &recv;
-    return std::make_unique<endpoint>(*this, rank, send);
+    _recv[worker] = &recv;
+    return std::make_unique<endpoint>(*this, worker, send);
   }
 
  private:
   class endpoint : public fabric {
    public:
-    endpoint(loopback_hub& hub, rank_t rank, frame_ring& send)
-      : _hub(hub), _rank(rank), _send(send), _rng(rank)
+    endpoint(loopback_hub& hub, worker_t worker, frame_ring& send)
+      : _hub(hub), _worker(worker), _send(send), _rng(worker)
     {
     }
     ~endpoint() override
@@ -88,13 +90,13 @@ class loopback_hub {
       }
     }
 
-    rank_t rank() const noexcept override { return _rank; }
-    rank_t world_size() const noexcept override
+    worker_t worker() const noexcept override { return _worker; }
+    worker_t world_size() const noexcept override
     {
-      return static_cast<rank_t>(_hub._inboxes.size());
+      return static_cast<worker_t>(_hub._inboxes.size());
     }
 
-    std::uint64_t write(rank_t peer,
+    std::uint64_t write(worker_t peer,
                         std::size_t src,
                         std::size_t dst,
                         std::size_t bytes,
@@ -108,7 +110,7 @@ class loopback_hub {
       if (src + bytes > _send.bytes() || dst + bytes > recv->bytes() ||
           bytes > max_write_bytes(peer)) {
         throw sirius::invalid_input_exception(
-          "loopback: a {}-byte write from {} to {} of rank {} is out of bounds",
+          "loopback: a {}-byte write from {} to {} of worker {} is out of bounds",
           bytes,
           src,
           dst,
@@ -133,7 +135,7 @@ class loopback_hub {
       return _next++;
     }
 
-    std::size_t max_write_bytes(rank_t peer) const override
+    std::size_t max_write_bytes(worker_t peer) const override
     {
       return _hub._opts.max_write_bytes.value_or(fabric::max_write_bytes(peer));
     }
@@ -150,14 +152,14 @@ class loopback_hub {
       }
       if (cudaEventQuery(it->second.done) == cudaErrorNotReady) { return write_status::pending; }
       RMM_CUDA_TRY(cudaEventDestroy(it->second.done));
-      _hub.deliver(it->second.peer, {_rank, std::move(it->second.notification)});
+      _hub.deliver(it->second.peer, {_worker, std::move(it->second.notification)});
       _writes.erase(it);
       return write_status::done;
     }
 
-    void notify(rank_t peer, std::string notification) override
+    void notify(worker_t peer, std::string notification) override
     {
-      _hub.deliver(peer, {_rank, std::move(notification)});
+      _hub.deliver(peer, {_worker, std::move(notification)});
     }
 
     void poll(std::vector<fabric_notification>& out) override
@@ -166,7 +168,7 @@ class loopback_hub {
       std::vector<fabric_notification> taken;
       {
         std::lock_guard lock{_hub._mutex};
-        taken.swap(_hub._inboxes[_rank]);
+        taken.swap(_hub._inboxes[_worker]);
       }
       if (_hub._opts.shuffle) { std::shuffle(taken.begin(), taken.end(), _rng); }
       std::move(taken.begin(), taken.end(), std::back_inserter(out));
@@ -174,14 +176,14 @@ class loopback_hub {
 
    private:
     struct pending {
-      rank_t peer;
+      worker_t peer;
       std::string notification;
       cudaEvent_t done;
       bool failed;
     };
 
     loopback_hub& _hub;
-    rank_t _rank;
+    worker_t _worker;
     frame_ring& _send;
     rmm::cuda_stream _stream;
     std::mt19937 _rng;
@@ -191,7 +193,7 @@ class loopback_hub {
     std::uint64_t _polls{0};
   };
 
-  void deliver(rank_t to, fabric_notification n)
+  void deliver(worker_t to, fabric_notification n)
   {
     std::lock_guard lock{_mutex};
     _inboxes.at(to).push_back(std::move(n));

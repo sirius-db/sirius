@@ -45,37 +45,37 @@ enum class path { nixl, nvlink_fabric, shared_memory, tcp_lanes };
 
 [[nodiscard]] char const* describe(path p) noexcept;
 
-/// What a rank tells its peers about itself in its hello, as far as the path depends on it.
+/// What a worker tells its peers about itself in its hello, as far as the path depends on it.
 struct endpoint {
-  rank_t rank{0};
+  worker_t worker{0};
   std::string pci_bus_id;
   bool fabric_ring{false};
   nvlink_domain domain;
-  /// The host's kernel boot id: two ranks are on one host when theirs are equal.
+  /// The host's kernel boot id: two workers are on one host when theirs are equal.
   std::string boot_id;
-  /// Whether it keeps a named receive mirror in shared memory (its hello says so), which a rank
+  /// Whether it keeps a named receive mirror in shared memory (its hello says so), which a worker
   /// on its host can stage into.
   bool mirror{false};
 };
 
-/// Whether a host has enough ranks that automatic staging keeps GPUs joined only by PCIe off each
+/// Whether a host has enough workers that automatic staging keeps GPUs joined only by PCIe off each
 /// other. Direct writes among 8 such GPUs share the PCIe links (6 GB/s per GPU against 24 through
 /// the mirrors), and among 4 they stalled storage that reaches the host through NICs on the GPUs'
 /// PCIe switches. The bound is the stall's: 4 GPUs of one socket are a third faster direct.
-[[nodiscard]] constexpr bool crowded_host(std::size_t ranks_on_host) noexcept
+[[nodiscard]] constexpr bool crowded_host(std::size_t workers_on_host) noexcept
 {
-  return ranks_on_host > 2;
+  return workers_on_host > 2;
 }
 
-/// What a rank knows of its own host, for the crowded-host rule of choose_path().
+/// What a worker knows of its own host, for the crowded-host rule of choose_path().
 struct host_view {
-  /// Ranks listed under this rank's host name, itself included.
-  std::size_t ranks{1};
-  /// This rank's GPU has an active NVLink link.
+  /// Workers listed under this worker's host name, itself included.
+  std::size_t workers{1};
+  /// This worker's GPU has an active NVLink link.
   bool nvlink{false};
 };
 
-/// Whether a rank of @p world ranks keeps a named receive mirror, which its hello then says:
+/// Whether a worker of @p world workers keeps a named receive mirror, which its hello then says:
 /// when every same-host peer stages to it (always), and in automatic mode where a same-host GPU
 /// has no peer access to this one (@p lacks_peer_access) or the host is crowded with GPUs
 /// without NVLink, where this GPU having none stands for its peers'.
@@ -87,12 +87,12 @@ struct host_view {
   if (world < 2) { return false; }
   if (staging == host_staging::always) { return true; }
   return staging == host_staging::automatic &&
-         ((crowded_host(host.ranks) && !host.nvlink) || lacks_peer_access);
+         ((crowded_host(host.workers) && !host.nvlink) || lacks_peer_access);
 }
 
 /**
- * @brief The path from @p me to @p peer. Both ranks see the same two endpoints, so they agree,
- * but for the crowded-host rule, which each rank applies to its own writes: a rank takes direct
+ * @brief The path from @p me to @p peer. Both workers see the same two endpoints, so they agree,
+ * but for the crowded-host rule, which each worker applies to its own writes: a worker takes direct
  * and staged writes alike.
  *
  * remote → tcp_lanes. always → shared_memory on this host, tcp_lanes to another. Otherwise a peer

@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Prints the CPUs one Sirius rank runs on: how many, and the list for taskset -c.
+"""Prints the CPUs one Sirius worker runs on: how many, and the list for taskset -c.
 
-  sirius_rank_cpus.py auto|all <the rank's GPU, as nvidia-smi -i takes it>
+  sirius_worker_cpus.py auto|all <the worker's GPU, as nvidia-smi -i takes it>
 
-all: every CPU the rank was started with. auto: a rank started with fewer CPUs than the host has
+all: every CPU the worker was started with. auto: a worker started with fewer CPUs than the host has
 (Slurm bound its task, taskset, a container) keeps them: whoever started it chose its CPUs, and
-ranks started together inside one such set share it. Otherwise the rank takes its GPU's share of
+workers started together inside one such set share it. Otherwise the worker takes its GPU's share of
 the cores next to that GPU (sysfs local_cpulist of the PCI device), divided in order among the
-NVIDIA GPUs with the same local CPUs. Ranks that have the whole host then never share a core,
-whoever starts them and whichever GPUs get a rank.
+NVIDIA GPUs with the same local CPUs. Workers that have the whole host then never share a core,
+whoever starts them and whichever GPUs get a worker.
 """
 
 import glob
@@ -16,7 +16,7 @@ import os
 import subprocess
 import sys
 
-HINT = "; cpus=all (SIRIUS_NODE_CPUS) runs the rank on every CPU it was started with"
+HINT = "; cpus=all (SIRIUS_NODE_CPUS) runs the worker on every CPU it was started with"
 
 
 def cpulist(text):

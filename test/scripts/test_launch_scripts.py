@@ -13,7 +13,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import compare_answers  # noqa: E402
-import sirius_rank_cpus  # noqa: E402
+import sirius_worker_cpus  # noqa: E402
 
 TIME = "Run Time (s): real 0.5 user 0.1 sys 0.1"
 
@@ -260,7 +260,7 @@ class RailDevices(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (1, ""))
 
 
-class RankCpus(unittest.TestCase):
+class WorkerCpus(unittest.TestCase):
     # Socket 0: cores 0-3 with hyperthreads 8-11, two GPUs. Socket 1: cores 4-7 and 12-15, one.
     GPUS = {
         "0000:03:00.0": "0-3,8-11",
@@ -281,10 +281,10 @@ class RankCpus(unittest.TestCase):
 
         smi = subprocess.CompletedProcess([], 0, f"0000{bus_id.upper()}\n", "")
         devices = ["/sys/bus/pci/devices/" + gpu for gpu in self.GPUS]
-        with mock.patch.object(sirius_rank_cpus, "read", read), mock.patch.object(
-            sirius_rank_cpus.glob, "glob", return_value=devices
-        ), mock.patch.object(sirius_rank_cpus.subprocess, "run", return_value=smi):
-            return sirius_rank_cpus.gpu_share("0", set(range(16)))
+        with mock.patch.object(sirius_worker_cpus, "read", read), mock.patch.object(
+            sirius_worker_cpus.glob, "glob", return_value=devices
+        ), mock.patch.object(sirius_worker_cpus.subprocess, "run", return_value=smi):
+            return sirius_worker_cpus.gpu_share("0", set(range(16)))
 
     def test_gpus_on_one_socket_split_its_cores(self):
         self.assertEqual(self.share("0000:03:00.0"), [0, 8, 1, 9])
@@ -295,22 +295,22 @@ class RankCpus(unittest.TestCase):
             sorted(self.share("0000:83:00.0")), [4, 5, 6, 7, 12, 13, 14, 15]
         )
 
-    def test_a_rank_started_with_fewer_cpus_keeps_them(self):
+    def test_a_worker_started_with_fewer_cpus_keeps_them(self):
         with mock.patch.object(
-            sirius_rank_cpus.os, "sched_getaffinity", return_value={2, 3, 8}
+            sirius_worker_cpus.os, "sched_getaffinity", return_value={2, 3, 8}
         ), mock.patch.object(
-            sirius_rank_cpus.os, "cpu_count", return_value=16
+            sirius_worker_cpus.os, "cpu_count", return_value=16
         ), mock.patch.object(
-            sirius_rank_cpus.sys, "argv", ["sirius_rank_cpus.py", "auto", "0"]
+            sirius_worker_cpus.sys, "argv", ["sirius_worker_cpus.py", "auto", "0"]
         ), mock.patch(
             "builtins.print"
         ) as printed:
-            sirius_rank_cpus.main()
+            sirius_worker_cpus.main()
         printed.assert_called_once_with(3, "2-3,8")
 
     def test_ranges(self):
-        self.assertEqual(sirius_rank_cpus.ranges({0, 1, 8, 9, 12}), "0-1,8-9,12")
-        self.assertEqual(sirius_rank_cpus.cpulist("0-1,8-9,12\n"), [0, 1, 8, 9, 12])
+        self.assertEqual(sirius_worker_cpus.ranges({0, 1, 8, 9, 12}), "0-1,8-9,12")
+        self.assertEqual(sirius_worker_cpus.cpulist("0-1,8-9,12\n"), [0, 1, 8, 9, 12])
 
 
 if __name__ == "__main__":
