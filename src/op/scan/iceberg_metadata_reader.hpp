@@ -137,6 +137,8 @@ inline constexpr int64_t kMaxEqualityDeleteRowsPerStatement  = 64LL * 1024 * 102
 inline constexpr int64_t kMaxEqualityDeleteBytesPerStatement = 1024LL * 1024 * 1024;
 /// Not a memory bound: every batch is probed once per applicable delete group.
 inline constexpr std::size_t kMaxEqualityDeleteFilesPerDataFile = 64;
+/// Position-delete files of one scan that are read and held decoded at the same time.
+inline constexpr std::size_t kPositionDeleteFilesReadAtOnce = 16;
 /// What one plan may spend on key bounds: the `iceberg_equality_key_*` operator parameters.
 struct equality_key_bounds_limits {
   std::size_t max_bytes        = config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES;
