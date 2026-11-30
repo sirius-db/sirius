@@ -79,9 +79,8 @@ if [ "$QUENT" = "1" ]; then
 fi
 
 # The same engine settings as run.sh (see its comments), minus parquet_metadata_cache, which
-# only applies to Parquet input. Pin compression is enabled here rather than with the runner's
-# --pin-compression flag, as in run.sh: the runner sets pin_table_compression before it runs
-# SIRIUS_PRE_SQL, so this SET wins.
+# only applies to Parquet input. pin_table_compression is already the engine default; the runner
+# leaves it alone, so replacing this keeps compression on unless the replacement turns it off.
 # Overridable from the environment (diagnosis runs append e.g. a log-level SET).
 export SIRIUS_PRE_SQL="${SIRIUS_PRE_SQL:-SET pin_table_compression = true; \
 SET expression_evaluator_strategy = 'ast_jit'; \

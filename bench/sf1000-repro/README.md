@@ -55,7 +55,7 @@ are forwarded to `tpch_power_throughput.py` verbatim (e.g. `--scratch-db`, `--up
 | `PROBE_TRIES` | `20` | Attempts (60 s apart) of the GPU-pool probe before giving up. On a shared box the pool reservation fails for minutes after another workload exits (lazy driver reclaim) — the failing LOAD itself is the only reliable gate; nvidia-smi lies. |
 | `SF`, `DB`, `REFRESH` | SF1000 paths | Scale factor, native `.duckdb` input, refresh-set directory. |
 | `CUDF_SO`, `LAYOUT`, `CFG` | repro-kit paths | Optional patched libcudf to `LD_PRELOAD` (unset = pixi-provided, like `run.sh`), pin-layout JSON, Sirius config YAML. |
-| `SIRIUS_PRE_SQL` | pin compression, `ast_jit`, dictionary carrier SETs (as `run.sh`) | SQL run after `LOAD`, before any pin; override for diagnosis runs (e.g. append a log-level SET). Replacing it drops pin compression too, since `run-power.sh` no longer passes `--pin-compression`. |
+| `SIRIUS_PRE_SQL` | pin compression, `ast_jit`, dictionary carrier SETs (as `run.sh`) | SQL run after `LOAD`, before any pin; override for diagnosis runs (e.g. append a log-level SET). Pin compression is the engine default, so replacing it keeps compression on unless the replacement sets `pin_table_compression = false`. |
 
 ### Diagnostics: sanitizer sweeps and concurrency gates
 

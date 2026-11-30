@@ -563,16 +563,17 @@ predicates — the runner rejects `--validation`.
 Each query runs as its own `READ ONLY` transaction. q15 is a CTE in the 3.0.1 templates, so no
 query creates a view and nothing is shared between concurrent streams.
 
-`--pin-compression` pins the tables Simpatico-compressed (either tier): the runner sets
-`pin_table_compression`, and each table's plans are selected automatically (see
+The runner sets no compression state of its own, like `performance_test.py`: pins compress under
+the engine's `pin_table_compression` setting (on by default; turn it off in the `--config` YAML or
+with `SIRIUS_PRE_SQL`), and each table's plans are selected automatically (see
 [Compressed Pinning](../../docs/super-sirius/compressed-pinning.md)). `--compression-plan-dir`
 points `pin_table_input_compression_plan_dir` at a directory of per-table plan overrides, such as
 the explore-generated TPC-H plans under `src/compression/simpatico_codegen/plans/tpch_sf1000`.
-Compression happens at pin time, so the flag requires a pinned tier.
+Plans apply at pin time, so the flag requires a pinned tier.
 A table whose plan file does not cover the pinned columns degrades to uncompressed with
-a `[pin_table]` WARN in the log; the runner counts pins with compressed chunks from the final
-compression coverage records. If none compressed, it continues only when every expected pin
-has both an automatic table-size skip record and a completed, uncompressed coverage record.
+a `[pin_table]` WARN in the log. After pinning, the runner counts pins with compressed chunks
+from the final compression coverage records, logs the result and records it as `pins_compressed`
+in `metrics.json`; it does not stop the run when none compressed.
 It reports that the run uses uncompressed pins; other zero-compression outcomes still abort.
 Refreshed rows live in the uncompressed insert delta / delete mask on top of
 the compressed base, which is exactly the recurring cost the post-RF passes measure.
@@ -616,10 +617,8 @@ sqrt(Power · Throughput)`.
   second entry stays on the GPU instead of falling back to DuckDB CPU. After any layout change,
   grep the run's `log_dir` for `Transparent execution fallback` — a scored run must have zero.
 - `SIRIUS_PRE_SQL` (same contract as `performance_test.py`) is executed after `LOAD` and before
-  any pin — e.g. `SET expression_evaluator_strategy = 'ast_jit'`. It runs after the runner's own
-  `SET pin_table_compression`, so a `pin_table_compression` SET here wins over
-  `--pin-compression`/`--no-pin-compression`; the post-pin compression check and the
-  `pin_compression` field in `metrics.json` follow the flag only.
+  any pin — e.g. `SET expression_evaluator_strategy = 'ast_jit'`, or
+  `SET pin_table_compression = false` to pin uncompressed.
 - **Quent telemetry structure**: the runner labels every query (`CALL sirius_set_query_label`,
   zero-padded `q01`..`q22`) and buckets each phase into its own telemetry query group
   (`CALL sirius_set_session_label` — sticky per connection): groups `warmup`,
@@ -782,8 +781,8 @@ Key flags: `--config <yaml>` (**required** unless `SIRIUS_CONFIG_FILE` is set �
 to start without an explicit config; there is no default path), `--mode power|throughput|both`,
 `--streams N`, `--pin gpu|host|none` (`none` disables pinning and thereby GPU serving of refreshed
 tables — debug only), `--pin-layout <json>` (mixed-tier pin entries; see above),
-`--pin-compression/--no-pin-compression` (Simpatico-compressed pins; needs
-a pinned tier), `--compression-plan-dir <dir>`, `--vary-predicates/--no-vary-predicates`
+`--compression-plan-dir <dir>` (per-table plan files for compressed pins; needs a pinned tier),
+`--vary-predicates/--no-vary-predicates`
 (per-stream qgen parameters; rejects `--validation`), `--query-dir <dir>`,
 `--validation/--no-validation` (fixed predicates only; covers the throughput streams too in
 `--mode both`), `--save-reference <dir>` / `--reference <dir>` (store the CPU validation results

@@ -983,7 +983,6 @@ def open_benchmark_db(
     compression_plan_dir=None,
     pin_layout=None,
     duckdb_memory_limit="32GB",
-    pin_compression=None,
 ):
     """Connect writable, LOAD Sirius, CHECKPOINT, pin the TPC-H tables.
 
@@ -1004,16 +1003,11 @@ def open_benchmark_db(
     log(f"Loading Sirius extension from {EXTENSION_PATH}")
     sql(con, f"LOAD '{EXTENSION_PATH}'")
     sql(con, "CHECKPOINT")
-    if pin_compression is None:
-        pin_compression = bool(compression_plan_dir)
-    sql(
-        con,
-        f"SET pin_table_compression = {'true' if pin_compression else 'false'}",
-    )
-    if pin_compression and not compression_plan_dir:
-        log("Enabling Simpatico pin compression (automatic plans)")
+    # Whether pins are compressed at all is the engine's setting
+    # (pin_table_compression, on by default; the --config YAML or SIRIUS_PRE_SQL
+    # can turn it off). The runner only points pin_table at plan files.
     if compression_plan_dir:
-        log(f"Enabling Simpatico pin compression (plans: {compression_plan_dir})")
+        log(f"Simpatico pin compression plans: {compression_plan_dir}")
         sql(
             con,
             f"SET pin_table_input_compression_plan_dir = '{compression_plan_dir}'",
@@ -1183,10 +1177,9 @@ def benchmark_db(args, run_dir, filename):
     con = open_benchmark_db(
         scratch,
         args.pin,
-        args.compression_plan_dir if args.pin_compression else None,
+        args.compression_plan_dir,
         args.pin_layout_entries,
         args.duckdb_memory_limit,
-        pin_compression=args.pin_compression,
     )
     if args.rollback_scratch:
         # Keep every refresh mutation out of the base file so deleting the .wal
@@ -1205,25 +1198,21 @@ def benchmark_db(args, run_dir, filename):
         _ROLLBACK_SCRATCH = scratch
         log("Rollback scratch armed: WAL-only mutations, restore = delete .wal")
     try:
-        if args.pin_compression:
+        if args.pin != "none":
+            # Reported, not enforced: compression is the engine's choice.
             compressed, skipped = pin_compression_counts(os.environ["SIRIUS_LOG_DIR"])
-            expected = (
-                len(args.pin_layout_entries)
-                if args.pin_layout_entries is not None
-                else len(union_columns_by_table())
-            )
+            args.pins_compressed = compressed
             if compressed:
                 log(f"Simpatico engaged: {compressed} pinned table(s) compressed")
-            elif skipped == expected and expected > 0:
+            elif skipped:
                 log(
-                    f"Simpatico: all {skipped} pins skipped by the automatic table-size gate; "
-                    "continuing with uncompressed pins"
+                    f"Simpatico: no pinned table compressed ({skipped} skipped by the "
+                    "automatic table-size gate)"
                 )
             else:
-                raise SystemExit(
-                    "--pin-compression was requested but no pinned table was "
-                    "compressed; the run would silently measure uncompressed "
-                    "data. Check the sirius log for '[pin_table]' warnings."
+                log(
+                    "Simpatico: no pinned table compressed (pin_table_compression "
+                    "off, or see the sirius log for '[pin_table]' warnings)"
                 )
         yield con
     finally:
@@ -1579,7 +1568,7 @@ def write_summary(run_dir, args, streams, power, throughput, qphh):
     out("=" * 72)
     predicates = "qgen" if args.vary_predicates else "fixed"
     pin_label = ("layout" if args.pin_layout_entries else args.pin) + (
-        "+simpatico" if args.pin_compression else ""
+        "+simpatico" if args.pins_compressed else ""
     )
     refresh_label = "staged" if args.staged_refresh else "legacy"
     out(
@@ -1677,9 +1666,7 @@ def write_run_info(run_dir, args, streams):
         f"pin: {args.pin}",
         f"update_set_offset: {args.update_set_offset}",
         f"pin_layout: {args.pin_layout or '(uniform)'}",
-        f"pin_compression: {args.pin_compression}",
-        f"compression_plan_dir: "
-        f"{args.compression_plan_dir if args.pin_compression else '(off)'}",
+        f"compression_plan_dir: {args.compression_plan_dir or '(automatic)'}",
         f"mode: {args.mode}",
         f"staged_refresh: {args.staged_refresh}",
         f"refresh_write_config: {args.refresh_write_config}",
@@ -1752,18 +1739,13 @@ def parse_args():
         "Must cover every column the 22 queries read.",
     )
     p.add_argument(
-        "--pin-compression",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Compress the pinned tables with Simpatico; needs a pinned tier. "
-        "Plans are selected automatically unless --compression-plan-dir is given",
-    )
-    p.add_argument(
         "--compression-plan-dir",
         type=str,
         default=None,
         help="Directory of per-table Simpatico plan files (<table>.<ext>) for "
-        "--pin-compression; tables without one get automatic plans",
+        "compressed pins; needs a pinned tier. Without it, pins compressed under "
+        "the engine's pin_table_compression setting (on by default) select plans "
+        "automatically",
     )
     p.add_argument(
         "--staged-refresh",
@@ -1996,13 +1978,15 @@ def main():
             "baseline (--mode both)"
         )
 
-    # Simpatico compression happens at pin time, so it needs a pinned tier. A plan
-    # directory must name at least one TPC-H table, or it would change nothing.
+    # Plan files apply at pin time, so they need a pinned tier, and a directory
+    # naming no TPC-H table would change nothing.
     compression_tables = []
-    if args.pin_compression:
+    args.pins_compressed = None
+    if args.compression_plan_dir:
         if args.pin == "none":
-            raise SystemExit("--pin-compression needs a pinned tier (--pin gpu|host)")
-    if args.pin_compression and args.compression_plan_dir is not None:
+            raise SystemExit(
+                "--compression-plan-dir needs a pinned tier (--pin gpu|host)"
+            )
         args.compression_plan_dir = os.path.abspath(args.compression_plan_dir)
         if not os.path.isdir(args.compression_plan_dir):
             raise SystemExit(
@@ -2067,13 +2051,11 @@ def main():
     log(f"Predicates:    {'qgen per stream' if args.vary_predicates else 'fixed'}")
     if args.vary_predicates:
         log(f"Query dir:     {args.query_dir}")
-    if args.pin_compression and compression_tables:
+    if compression_tables:
         log(
-            f"Compression:   simpatico ({len(compression_tables)} table plans: "
-            f"{', '.join(compression_tables)})"
+            f"Compression plans: {len(compression_tables)} tables "
+            f"({', '.join(compression_tables)})"
         )
-    elif args.pin_compression:
-        log("Compression:   simpatico (automatic plans)")
 
     power = throughput = None
     # A failing throughput run must not discard a power run that already
@@ -2139,10 +2121,8 @@ def main():
         "update_set_offset": args.update_set_offset,
         "pin_layout": args.pin_layout,
         "pin_layout_entries": args.pin_layout_entries,
-        "pin_compression": args.pin_compression,
-        "compression_plan_dir": (
-            args.compression_plan_dir if args.pin_compression else None
-        ),
+        "pins_compressed": args.pins_compressed,
+        "compression_plan_dir": args.compression_plan_dir,
         "staged_refresh": args.staged_refresh,
         "refresh_write_config": args.refresh_write_config,
         "vary_predicates": args.vary_predicates,
