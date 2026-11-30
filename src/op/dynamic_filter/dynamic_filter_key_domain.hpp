@@ -183,6 +183,34 @@ struct membership_key_domain {
 [[nodiscard]] std::size_t membership_rep_bytes(membership_key_rep rep) noexcept;
 
 /**
+ * @brief The smallest and largest key a membership filter holds, readable without GPU work
+ *
+ * A consumer that knows the bounds of a block of probe values before reading it (a Parquet row
+ * group's footer statistics) can skip the block when the two ranges do not meet: no value in it is
+ * a key. `family` says what the bounds count, plain signed integers or days since the epoch; the
+ * other key families have no range.
+ */
+struct dynamic_filter_key_range {
+  std::int64_t min = 0;
+  std::int64_t max = 0;
+  membership_key_family family{membership_key_family::signed_int};
+
+  [[nodiscard]] bool operator==(dynamic_filter_key_range const&) const = default;
+};
+
+/**
+ * @brief The smallest and largest non-null value of @p keys, read back to the host
+ *
+ * Only for the `signed_int` and `date_days` families, whose values are the integers a Parquet
+ * footer stores for the same column, so the range can be compared with file statistics as it is.
+ * Runs one min/max reduction on @p stream and reads both results (synchronizing).
+ *
+ * @return nullopt for another family, an unsupported type, or a column without a non-null value
+ */
+[[nodiscard]] std::optional<dynamic_filter_key_range> membership_key_range_of(
+  cudf::column_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+
+/**
  * @brief A build column validated and compacted for one of the membership filters
  *
  * `keys` holds the rows the filter stores: the input column when it has no nulls, otherwise a view

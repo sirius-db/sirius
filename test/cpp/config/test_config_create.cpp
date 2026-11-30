@@ -247,8 +247,9 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.distinct", o.enable_runtime_distinct_build_probe)("op.df", o.enable_dynamic_filter)(
     "op.df_multi", o.enable_dynamic_filter_multi_partition)("op.peers", o.exchange_peers)(
     "op.rank", o.exchange_rank)("op.staging", o.exchange_host_staging)(
-    "op.df_zone", o.enable_dynamic_zone_map_filter)("op.df_cover",
-                                                    o.dynamic_filter_domain_coverage_threshold)(
+    "op.df_zone", o.enable_dynamic_zone_map_filter)("op.df_rg_prune",
+                                                    o.enable_dynamic_filter_row_group_pruning)(
+    "op.df_cover", o.dynamic_filter_domain_coverage_threshold)(
     "op.df_l2", o.dynamic_filter_inlist_max_l2_fraction)(
     "op.df_keep", o.dynamic_filter_keep_threshold)("op.size_est", o.enable_runtime_size_estimation)(
     "op.sum_bound", o.enable_decimal_sum_stats_bound)(
@@ -603,6 +604,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK_FALSE(o.enable_dynamic_filter);
   CHECK_FALSE(o.enable_dynamic_filter_multi_partition);
   CHECK(o.enable_dynamic_zone_map_filter);
+  CHECK_FALSE(o.enable_dynamic_filter_row_group_pruning);
   CHECK(o.dynamic_filter_domain_coverage_threshold == 0.8);
   CHECK(o.dynamic_filter_inlist_max_l2_fraction == 0.25);
   CHECK(o.dynamic_filter_keep_threshold == 0.8);

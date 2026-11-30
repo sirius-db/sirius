@@ -681,6 +681,7 @@ try {
   ops.enable_dynamic_filter                    = op.enable_dynamic_filter.get();
   ops.enable_dynamic_filter_multi_partition    = op.enable_dynamic_filter_multi_partition.get();
   ops.enable_dynamic_zone_map_filter           = op.enable_dynamic_zone_map_filter.get();
+  ops.enable_dynamic_filter_row_group_pruning  = op.enable_dynamic_filter_row_group_pruning.get();
   ops.dynamic_filter_domain_coverage_threshold = op.dynamic_filter_domain_coverage_threshold.get();
   ops.dynamic_filter_inlist_max_l2_fraction    = op.dynamic_filter_inlist_max_l2_fraction.get();
   ops.dynamic_filter_keep_threshold            = op.dynamic_filter_keep_threshold.get();

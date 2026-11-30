@@ -3284,6 +3284,16 @@ static void SetEnableDynamicZoneMapFilter(ClientContext& context, SetScope scope
                    params->enable_dynamic_zone_map_filter);
 }
 
+static void SetEnableDynamicFilterRowGroupPruning(ClientContext& context,
+                                                  SetScope scope,
+                                                  Value& parameter)
+{
+  auto* params                                    = get_operator_params(context, scope);
+  params->enable_dynamic_filter_row_group_pruning = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_DYNAMIC_FILTER_ROW_GROUP_PRUNING to {}",
+                   params->enable_dynamic_filter_row_group_pruning);
+}
+
 static void SetEnableDynamicFilterMultiPartition(ClientContext& context,
                                                  SetScope scope,
                                                  Value& parameter)
@@ -3826,6 +3836,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_dynamic_zone_map_filter),
                     SetEnableDynamicZoneMapFilter);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_dynamic_filter_row_group_pruning",
+                    "disable skipping Parquet row groups outside a dynamic filter's key range",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_dynamic_filter_row_group_pruning),
+                    SetEnableDynamicFilterRowGroupPruning);
   add_sirius_option(config,
                     option_visibility::internal,
                     "scan_task_batch_size",

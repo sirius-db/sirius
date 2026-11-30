@@ -2339,3 +2339,107 @@ TEST_CASE("a session closed before any build leaves its cross-rank merge once",
     CHECK(merge->merges == 0);
   }
 }
+
+// A Parquet scan skips the row groups whose footer statistics lie outside the build's keys, so a
+// whole-build membership filter carries the smallest and largest key it holds, as host integers.
+// The range must cover every key of the filter and is published only where a scan can use it.
+TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its key range",
+          "[dynamic_filter][publisher][key_range]")
+{
+  using sirius::op::dynamic_filter_key_range;
+  using family = sirius::op::membership_key_family;
+
+  struct shape {
+    bool emit                        = true;
+    bool preserve_nulls              = false;
+    dynamic_filter_route_class route = dynamic_filter_route_class::scan;
+    cudf::data_type storage          = kInt64;
+    std::shared_ptr<recording_merge> merge;
+  };
+  publisher_fixture fixture;
+  auto const publish = [&fixture](shape const& s) -> std::optional<dynamic_filter_key_range> {
+    auto channel = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+    std::vector<dynamic_filter_publish_plan::probe_target> targets;
+    targets.push_back({.filter_set               = channel,
+                       .route_class              = s.route,
+                       .accepts_zone_map_filters = s.route == dynamic_filter_route_class::scan,
+                       .key_bindings             = {{.admitted_key_index   = 0,
+                                                     .channel_push_ordinal = kProbeColumnIndex,
+                                                     .probe_storage_type   = s.storage}}});
+    auto key           = make_int64_key(0, 0);
+    key.storage_type   = s.storage;
+    key.preserve_nulls = s.preserve_nulls;
+    dynamic_filter_publish_plan plan{
+      {key}, std::move(targets), std::move(fixture.replica_spaces), {.emit_key_ranges = s.emit}};
+    if (s.merge) {
+      auto policy            = merged_policy(4096);
+      policy.emit_key_ranges = s.emit;
+      plan.set_cross_rank_merge(s.merge, policy);
+    }
+    auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
+    REQUIRE(outcome.membership_filters_built == 1);
+    REQUIRE(outcome.zone_map_filters_built == 0);
+    auto const published = filters_on_column(*channel, kProbeColumnIndex);
+    REQUIRE(published.size() == 1);
+    return published.front()->key_range();
+  };
+
+  SECTION("the bounds of the non-null keys")
+  {
+    // Keys 100..119 with the first five nulled: 105..119 remain.
+    fixture.add_key_column(20, /*first=*/100);
+    fixture.null_last_key_rows(0, 5);
+    auto const range = publish({});
+    REQUIRE(range.has_value());
+    CHECK(*range == dynamic_filter_key_range{105, 119, family::signed_int});
+  }
+
+  SECTION("nulls at the upper end are left out as well")
+  {
+    fixture.add_key_column(20, /*first=*/-7);
+    fixture.null_last_key_rows(15, 20);
+    auto const range = publish({});
+    REQUIRE(range.has_value());
+    CHECK(*range == dynamic_filter_key_range{-7, 7, family::signed_int});
+  }
+
+  SECTION("a narrowed build carrier gives the same integers")
+  {
+    fixture.add_key_column_as(3, cudf::data_type{cudf::type_id::INT16}, /*first=*/10);
+    auto const range = publish({});
+    REQUIRE(range.has_value());
+    CHECK(*range == dynamic_filter_key_range{10, 12, family::signed_int});
+  }
+
+  SECTION("a DATE key counts days since the epoch")
+  {
+    fixture.add_date_key_column(3, /*first_day=*/10957);
+    auto const range = publish({.storage = kDays});
+    REQUIRE(range.has_value());
+    CHECK(*range == dynamic_filter_key_range{10957, 10959, family::date_days});
+  }
+
+  SECTION("no range unless the policy asks for one")
+  {
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.emit = false}).has_value());
+  }
+
+  SECTION("no range for a key that keeps NULL probe rows")
+  {
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.preserve_nulls = true}).has_value());
+  }
+
+  SECTION("no range when only a join edge reads the key")
+  {
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.route = dynamic_filter_route_class::direct}).has_value());
+  }
+
+  SECTION("no range under a cross-rank merge, which adds the other ranks' keys")
+  {
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.merge = std::make_shared<recording_merge>()}).has_value());
+  }
+}

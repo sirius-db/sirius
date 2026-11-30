@@ -170,6 +170,26 @@ std::size_t membership_rep_bytes(membership_key_rep rep) noexcept
   return sizeof(std::int64_t);
 }
 
+std::optional<dynamic_filter_key_range> membership_key_range_of(cudf::column_view const& keys,
+                                                                ::cuda::stream_ref stream,
+                                                                rmm::device_async_resource_ref mr)
+{
+  auto const domain = classify_membership_key(keys.type());
+  if (!domain.has_value() || (domain->family != membership_key_family::signed_int &&
+                              domain->family != membership_key_family::date_days)) {
+    return std::nullopt;
+  }
+  // Both families reduce over signed integer storage; DATE bounds come back as epoch days.
+  auto const bounds = sirius::compute_exact_numeric_range(keys, stream, mr);
+  if (!bounds.has_value() || bounds->domain != numeric_range_domain::SIGNED_INTEGER ||
+      bounds->minimum > bounds->maximum) {
+    return std::nullopt;
+  }
+  return dynamic_filter_key_range{.min    = static_cast<std::int64_t>(bounds->minimum),
+                                  .max    = static_cast<std::int64_t>(bounds->maximum),
+                                  .family = domain->family};
+}
+
 membership_build_keys prepare_membership_build(std::string_view filter_name,
                                                cudf::column_view const& keys,
                                                ::cuda::stream_ref stream,

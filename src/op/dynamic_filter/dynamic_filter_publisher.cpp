@@ -1185,6 +1185,23 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   auto const l2_bytes      = device_l2_cache_bytes(plan.replica_spaces());
   auto const bloom_keys    = policy.fixed_bloom_keys;
 
+  // A key range is worth its reduction only where a scan reads the key: a scan is the one consumer
+  // that knows the bounds of a block of values before it reads the block. A cross-rank merge adds
+  // the other ranks' keys to the filter, which this rank's bounds would not cover.
+  std::vector<bool> key_range_wanted(admitted_keys.size(), false);
+  if (policy.emit_key_ranges && plan.cross_rank_merge() == nullptr) {
+    for (auto const& target : probe_targets) {
+      if (target.route_class != dynamic_filter_route_class::scan ||
+          !target_accepts_filters(target)) {
+        continue;
+      }
+      for (auto const& binding : target.key_bindings) {
+        key_range_wanted[binding.admitted_key_index] =
+          !admitted_keys[binding.admitted_key_index].preserve_nulls;
+      }
+    }
+  }
+
   std::vector<key_filters> per_key(admitted_keys.size());
   // Build columns restored from a narrowed carrier; filters copy from them asynchronously on
   // `stream`, so they must outlive the synchronize below.
@@ -1359,6 +1376,17 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
         ++outcome.membership_filters_built;
         if (auto const selectivity = estimated_selectivity_of(admitted_key, valid_rows)) {
           filters.membership->set_estimated_selectivity(*selectivity);
+        }
+        // `col` is the complete build, so its bounds cover every key the filter holds.
+        if (key_range_wanted[admitted_key_index]) {
+          nvtx_scoped_range vr{"dynfilter::key_range"};
+          if (auto const range = membership_key_range_of(col, stream, allocator_ref)) {
+            filters.membership->set_key_range(*range);
+            SIRIUS_LOG_DEBUG("[publish_dynamic_filters] dynamic filter key {}: key range [{}, {}]",
+                             admitted_key_index,
+                             range->min,
+                             range->max);
+          }
         }
       }
       if (filters.zone_map) { ++outcome.zone_map_filters_built; }
