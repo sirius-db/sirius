@@ -184,18 +184,28 @@ class accumulated_bloom_builder final {
    *
    * Each GPU's arrays are allocated under their own lease, attached to a new exclusive stream of
    * that GPU and sized to the exact allocation charge. The calling thread must hold no allocation
-   * tracker for those GPUs; a tracked caller is refused like missing capacity.
+   * tracker for those GPUs; a tracked caller is refused like missing capacity. The GPUs are grouped
+   * into islands of mutual pool access (`sirius::memory::peer_islands`) once, here; `finish` copies
+   * device to device inside an island. The host OR helper threads of the GPUs'
+   * `sirius_memory_reservation_manager`, if it created any, are borrowed for `finish`.
    *
+   * @throw cucascade::cuda_error if a pool access query fails
+   * @throw accumulation_invariant_error if @p islands does not hold one id per distinct GPU or
+   * joins GPUs without mutual pool access
    * @param keys The active keys, in publication order
    * @param geometry The shared array geometry
    * @param targets The replica GPUs; each distinct GPU receives one partial
+   * @param islands One island id per distinct GPU of @p targets, in their order, that divides the
+   * islands of mutual pool access further; empty keeps those islands. Tests pass single-GPU islands
+   * to publish as a machine without peer access does
    * @return The builder, or nullopt iff a lease was refused, after releasing everything built so
    * far
    */
   [[nodiscard]] static std::optional<accumulated_bloom_builder> try_create(
     std::vector<key> keys,
     accumulated_bloom_geometry geometry,
-    std::span<dynamic_filter_replica_space const> targets);
+    std::span<dynamic_filter_replica_space const> targets,
+    std::span<std::uint8_t const> islands = {});
 
   ~accumulated_bloom_builder();
   accumulated_bloom_builder(accumulated_bloom_builder const&)            = delete;
@@ -226,32 +236,34 @@ class accumulated_bloom_builder final {
                                  ::cuda::stream_ref stream);
 
   /**
-   * @brief How `finish` moved partials and the union between GPUs.
-   */
-  enum class publication_transport : std::uint8_t {
-    PEER_COPY,   ///< `cudaMemcpyPeerAsync`; every replica pool grants every other replica GPU
-    HOST_STAGED  ///< Bounded pinned HOST staging, when a grant is unavailable or direct scratch
-                 ///< is refused
-  };
-
-  /**
    * @brief A completed publication.
    */
   struct publication {
-    /// One ready filter per key; borrows owners the builder retains until its destruction
+    /**
+     * @brief One ready filter per key; borrows owners the builder retains until its destruction.
+     */
     std::span<std::shared_ptr<sirius_dynamic_bloom_filter> const> filters;
-    publication_transport transport;  ///< The transport that produced every replica
+    /**
+     * @brief Whether the arrays crossed pinned HOST memory, which GPUs in different islands
+     * require.
+     */
+    bool crossed_host;
+    /**
+     * @brief Whether refused workspace made `finish` use the host where it would have copied
+     * between devices, or fewer chunks in flight.
+     */
+    bool degraded;
   };
 
   /**
-   * @brief Reduces every contributed partial into @p root's, overwrites every other partial with
-   * the union, and waits for every replica on the host.
+   * @brief Makes every partial the union of all partials (`unite`) and waits for every replica on
+   * the host.
    *
-   * Uses peer copies when every replica pool grants every other replica GPU and direct scratch is
-   * admitted; otherwise stages through the root's HOST space. The transport is chosen before any
-   * transfer is submitted and never changes afterwards. The builder retains every completed filter
-   * owner; channels may share them. Scratch uses @p scratch_mr only during this call and is freed
-   * after every submitted transfer has retired.
+   * Copies device to device inside every island, and between islands through pinned memory of the
+   * root's HOST space, where the host ORs the islands' chunks. Refused device scratch moves an
+   * island to the host instead of failing. The builder retains every completed filter owner;
+   * channels may share them. Scratch uses @p scratch_mr only during this call and is freed after
+   * every submitted transfer has retired.
    *
    * @pre Every `enqueue_add` returned; this is the only `finish` call; the caller is the only user
    *      of the builder
@@ -260,8 +272,8 @@ class accumulated_bloom_builder final {
    * @param root The reducing GPU, current on the calling thread
    * @param stream The publication stream of @p root
    * @param scratch_mr Resource borrowing the task's reservation
-   * @return The published filters, or no value when @p root holds no partial or publication
-   *         workspace allocation is refused
+   * @return The published filters, or no value when @p root holds no partial, the pinned HOST
+   * workspace is refused, or another allocation fails while the transfer is prepared
    */
   [[nodiscard]] std::optional<publication> finish(rmm::cuda_device_id root,
                                                   ::cuda::stream_ref stream,
@@ -325,27 +337,6 @@ class accumulated_bloom_builder final {
     sirius_dynamic_bloom_filter const& filter, rmm::cuda_device_id device);
 
  private:
-  /**
-   * @brief Successfully acquired workspace charges for one finish attempt, retained after cleanup.
-   */
-  struct workspace_observation {
-    std::size_t device_scratch_bytes{};  ///< Aligned device allocation charge
-    std::size_t host_staging_bytes{};    ///< Physical fixed-block HOST allocation charge
-  };
-
-  friend struct accumulated_bloom_test_access;
-
-  /**
-   * @brief `finish`, optionally forcing HOST staging and reporting the workspace it acquired.
-   *
-   * Tests reach it through `accumulated_bloom_test_access`; production calls `finish`.
-   */
-  [[nodiscard]] std::optional<publication> finish_impl(rmm::cuda_device_id root,
-                                                       ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref scratch_mr,
-                                                       bool force_host,
-                                                       workspace_observation* observation);
-
   struct impl;
   explicit accumulated_bloom_builder(std::unique_ptr<impl> state) noexcept;
 

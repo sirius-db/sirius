@@ -46,6 +46,8 @@ This document contains definitions of key terms and concepts used throughout the
 
 **Island** - A set of GPUs whose memory pools all grant each other direct access, so that data can be copied from any GPU of the set to any other without passing through host memory. GPUs in different Islands exchange data through pinned host memory. A machine whose GPUs all reach each other is one Island; a GPU that reaches no other is an Island by itself. Computed by `sirius::memory::peer_islands`.
 
+**Island Leader** - The one GPU of an Island that collects the Island's arrays when accumulated dynamic filters are combined across GPUs, and the only GPU of the Island that exchanges data with host memory. Assigned by `sirius::op::detail::union_plan`.
+
 ## J
 
 ## K
