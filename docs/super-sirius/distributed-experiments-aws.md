@@ -8,13 +8,13 @@ the checks are those of
 [Distributed Quick Start](distributed-quickstart.md) first for the commands and the
 `sirius.distributed` settings.
 
-Nothing below hard-codes a GPU count, core count or memory size. One rank runs per GPU, on one
+Nothing below hard-codes a GPU count, core count or memory size. One worker runs per GPU, on one
 GPU as on eight, so the numbers compare.
 
 **Tested:** `g7e.24xlarge` only (4 x RTX PRO 6000 Blackwell 96 GB, 96 vCPUs, 999 GiB RAM,
-2 x 3.5 TB instance-store NVMe, x86_64, driver 595.91.07), TPC-H SF3000 with 1, 2 and 4 ranks,
+2 x 3.5 TB instance-store NVMe, x86_64, driver 595.91.07), TPC-H SF3000 with 1, 2 and 4 workers,
 at commit `e11487d2` of `experimental/distributed-sirius`, a later state of this code. That
-commit started the gateway and the ranks by hand. The launch script and
+commit started the gateway and the workers by hand. The launch script and
 `scripts/compare_answers.py` are newer: steps 5 to 7 were run as written here on a GB200 machine
 at SF100, not on an instance. Other `g7e` sizes were not run: check step 1 on yours.
 
@@ -30,7 +30,7 @@ at SF100, not on an instance. Other `g7e` sizes were not run: check step 1 on yo
    for the same disks and cores. A benchmark timed next to either is not a result.
 4. **Start narrow:** Q1, Q6 and Q12, cold and warm, checked. Run all 22 only after those match.
 5. **Keep the default scan backend.** Do not set `scan_manager.backend: kvikio`.
-6. **Leave no rank behind.** After each run
+6. **Leave no worker behind.** After each run
    `nvidia-smi --query-compute-apps=pid --format=csv,noheader` must print nothing. If it does
    not, [stop what is left](distributed-experiments-no-slurm.md#stop-what-a-killed-run-left).
 
@@ -118,7 +118,7 @@ tmux new-session -d -s build "pixi run build-distributed > $WORK/logs/build.log 
 - The build took **905 s** on 96 vCPUs (NIXL, Sirius, gateway), with no change needed on x86_64.
   That run cloned every submodule (`--recursive`), which the 120 GB above includes; the five
   named here are the ones the build uses.
-- The rank and the client use `gateway/build/release/duckdb`. The plain DuckDB without Sirius,
+- The worker and the client use `gateway/build/release/duckdb`. The plain DuckDB without Sirius,
   for reference answers, is `sirius-duckdb/build/release/duckdb` (`build/release/duckdb` is a
   directory).
 
@@ -164,20 +164,20 @@ FROM parquet_metadata('<DATA>/lineitem/*.parquet') GROUP BY ALL;
 
 ## 5. Config and queries
 
-`$OUT/config.yaml` configures every rank. Use a new `$OUT` for every run.
+`$OUT/config.yaml` configures every worker. Use a new `$OUT` for every run.
 
 ```bash
 . /opt/dlami/nvme/work/env.sh
 export CHECKOUT=$WORK/sirius DATA=$WORK/tpch_sf3000 OUT=$WORK/runs/<name>
-ranks=$(nvidia-smi -L | wc -l)                                        # one per GPU
-host=$(($(free -g | awk '/^Mem/ { print $2 }') * 6 / 10 / ranks))     # GiB of host memory per rank
+workers=$(nvidia-smi -L | wc -l)                                      # one per GPU
+host=$(($(free -g | awk '/^Mem/ { print $2 }') * 6 / 10 / workers))   # GiB of host memory per worker
 mkdir -p "$OUT" && cat > "$OUT/config.yaml" << EOF
 sirius:
   memory:
     host: { capacity_bytes: ${host}Gi }
     disk: { disk_id: 0, capacity_bytes: 1000000000000, downgrade_root_dirs: "$WORK/spill" }
   executor:
-    pipeline: { num_threads: $(( ranks <= 2 ? 16 : 4 )) }
+    pipeline: { num_threads: $(( workers <= 2 ? 16 : 4 )) }
     scan_manager: { num_threads: 32, uring_n_reactors: 4, cache: { mode: none } }
   operator_params:
     max_build_probe_resident_bytes: 32Gi
@@ -187,10 +187,10 @@ EOF
 
 | Key | How to choose | Tested |
 |---|---|---|
-| `host.capacity_bytes` | Per rank: `0.6 x RAM / ranks`, which leaves room for the OS and the page cache. Too large gets ranks killed by the kernel | 150Gi with 4 ranks on 999 GiB |
-| `pipeline.num_threads` | A rank runs this many scan tasks at once. With 1 or 2 ranks, 4 threads per rank cannot keep the disks busy: use 16. With 4 ranks, 4 already saturate the disks | 4, 8, 16 |
-| `scan_manager.num_threads` | 32 per rank, as on NVL nodes. That is 128 threads for 4 ranks on 96 vCPUs; it worked, and fewer was not tested | 32 |
-| `scan_manager.cache.mode` | `none` reads with `O_DIRECT` and is bound by the disks. `os` uses the page cache: much faster once the columns are cached, and it scales with ranks. See [What we learned](#what-we-learned) | `none`, `os` |
+| `host.capacity_bytes` | Per worker: `0.6 x RAM / workers`, which leaves room for the OS and the page cache. Too large gets workers killed by the kernel | 150Gi with 4 workers on 999 GiB |
+| `pipeline.num_threads` | A worker runs this many scan tasks at once. With 1 or 2 workers, 4 threads per worker cannot keep the disks busy: use 16. With 4 workers, 4 already saturate the disks | 4, 8, 16 |
+| `scan_manager.num_threads` | 32 per worker, as on NVL nodes. That is 128 threads for 4 workers on 96 vCPUs; it worked, and fewer was not tested | 32 |
+| `scan_manager.cache.mode` | `none` reads with `O_DIRECT` and is bound by the disks. `os` uses the page cache: much faster once the columns are cached, and it scales with workers. See [What we learned](#what-we-learned) | `none`, `os` |
 | Build/probe, hash table | 32Gi: half the values used on NVL nodes, for 96 GB GPUs | all 22 queries at SF3000 |
 
 Change the config only if a run fails, one change at a time, and record each change and why.
@@ -204,11 +204,11 @@ SF10000, and its query list to `1 6 12` for the first run.
 ## 6. Run
 
 Save the script of [step 5](distributed-experiments-no-slurm.md#5-run) of the other document as
-`$OUT/run.sh`. One run of it is one arm, with a fresh gateway and fresh ranks. Then, in the
+`$OUT/run.sh`. One run of it is one arm, with a fresh gateway and fresh workers. Then, in the
 shell of step 5 here:
 
 ```bash
-sed -i "s/MIN_RANKS=4 /MIN_RANKS=$ranks /" "$OUT/run.sh"
+sed -i "s/MIN_WORKERS=4 /MIN_WORKERS=$workers /" "$OUT/run.sh"
 tmux new-session -d -s run ". $WORK/env.sh; export CHECKOUT=$CHECKOUT DATA=$DATA OUT=$OUT
   cd $CHECKOUT && pixi run bash $OUT/run.sh > $OUT/run.out 2>&1; echo \$? > $OUT/run.rc"
 ```
@@ -217,10 +217,10 @@ The run is over when `$OUT/run.rc` exists; it holds 0 unless the script stopped 
 client failed, and `run.out` says why. What the script writes to `$OUT` is listed in the other document.
 
 - **Fewer GPUs**, to compare GPU counts on one machine: see
-  [Variations](distributed-experiments-no-slurm.md#variations), and set `ranks` to match before
+  [Variations](distributed-experiments-no-slurm.md#variations), and set `workers` to match before
   step 5. For 2 GPUs use two that share a PCIe bridge (`0,1` on `g7e.24xlarge`).
-- A one-GPU instance runs the same way with one rank.
-- Telemetry (`telemetry_data/` in the checkout, one folder per rank) is on by default and holds
+- A one-GPU instance runs the same way with one worker.
+- Telemetry (`telemetry_data/` in the checkout, one folder per worker) is on by default and holds
   per-task timings. Sessions of 26 to 75 s that were killed left their telemetry files empty;
   sessions of 150 s and more had them.
 
@@ -230,18 +230,18 @@ A time without a checked answer is not a result. Run the checks of
 [step 6](distributed-experiments-no-slurm.md#6-check-the-result) of the other document, with two
 differences.
 
-**The exchange path.** Each rank logs a line per peer. The ranks share one log,
-`$CHECKOUT/log/sirius_<date>.log`, which appends, so the last `ranks x (ranks - 1)` such lines
-are this run's. This prints how many rank pairs use each path:
+**The exchange path.** Each worker logs a line per peer. The workers share one log,
+`$CHECKOUT/log/sirius_<date>.log`, which appends, so the last `workers x (workers - 1)` such lines
+are this run's. This prints how many worker pairs use each path:
 
 ```bash
-grep -ah "exchange: rank .* -> rank" "$CHECKOUT"/log/sirius_*.log | tail -n $((ranks * (ranks - 1))) |
+grep -ah "exchange: worker .* -> worker" "$CHECKOUT"/log/sirius_*.log | tail -n $((workers * (workers - 1))) |
   sed 's/.*): //' | sort | uniq -c
 ```
 
 ```text
-exchange: rank 0 (GPU 0000:52:00.0) -> rank 1 (GPU 0000:53:00.0): NIXL
-exchange: rank 0 (GPU 0000:52:00.0) -> rank 2 (GPU 0000:63:00.0): host-staged through pinned shared memory
+exchange: worker 0 (GPU 0000:52:00.0) -> worker 1 (GPU 0000:53:00.0): NIXL
+exchange: worker 0 (GPU 0000:52:00.0) -> worker 2 (GPU 0000:63:00.0): host-staged through pinned shared memory
 ```
 
 `NIXL` is a peer-to-peer pair (UCX `cuda_ipc`); `host-staged through pinned shared memory` is a
@@ -249,7 +249,7 @@ pair that cannot copy directly. UCX's defaults here are `UCX_TLS=cuda_copy,cuda_
 the instance's network interface.
 
 **Reference answers.** They come from the plain DuckDB on the CPU, same data and query texts,
-while no rank is running. Compute them once per dataset, one process per query, so that one
+while no worker is running. Compute them once per dataset, one process per query, so that one
 failure does not lose the rest. A query that fails leaves no CSV file:
 
 ```bash
@@ -284,7 +284,7 @@ differing rows have the order-column values of the last row.
 ```bash
 GPUS=0,1 TEST='[nixl_bandwidth]' pixi run bash scripts/distributed_test_nixl.sh 2    # one pair
 TEST='[nixl_bandwidth]' pixi run bash scripts/distributed_test_nixl.sh 4             # all to all
-grep BANDWIDTH /tmp/distributed_nixl_rank_*.log
+grep BANDWIDTH /tmp/distributed_nixl_worker_*.log
 ```
 
 Expect about 40 to 55 GB/s per pair on PCIe Gen5, against about 700 GB/s for an NVLink pair.
@@ -293,16 +293,16 @@ Each reading moves under 4 GB, so repeat it; single readings as low as 12 GB/s w
 ## Reference numbers
 
 `g7e.24xlarge`, TPC-H SF3000, lineitem in 180 files with row groups of about 1.06 million rows,
-the config above with `cache.mode: none` and `pipeline.num_threads: 4` in every row, the 2-rank
+the config above with `cache.mode: none` and `pipeline.num_threads: 4` in every row, the 2-worker
 one too, one run each, every answer checked against DuckDB.
 
-| Ranks | Queries | Cold s | Warm s |
+| Workers | Queries | Cold s | Warm s |
 |---|---|---|---|
 | 4 | all 22 | 270.9 | 269.7 |
 | 4 | Q1 - Q7 | 72.0 | 71.8 |
 | 2 | Q1 - Q7 | 74.9 | 74.5 |
 
-Slowest queries on 4 ranks (warm): Q21 28.9, Q9 22.4, Q8 20.1, Q17 19.8 s. Nothing spilled to
+Slowest queries on 4 workers (warm): Q21 28.9, Q9 22.4, Q8 20.1, Q17 19.8 s. Nothing spilled to
 disk.
 
 Raw GPU copy speeds on this machine: pinned host to GPU 55.6 GB/s, GPU to host 57.2, GPU to GPU
@@ -311,10 +311,10 @@ inside a pair 53 (peer access on), across pairs 43.
 ## What we learned
 
 **At SF3000 on this machine the benchmark measures the disks, not the GPUs.** Going from 2 to 4
-ranks made Q1 - Q7 4% faster. The cause, with the evidence:
+workers made Q1 - Q7 4% faster. The cause, with the evidence:
 
 1. **The queries are scan-bound.** In the task telemetry, scan pipelines hold all but 0.5 s of
-   each query's compute time, and each query ends within 0.1 s of the slowest rank's scan.
+   each query's compute time, and each query ends within 0.1 s of the slowest worker's scan.
 2. **The disks have a fixed ceiling of about 13.5 GB/s** (two instance-store NVMe, striped;
    `dd` with `O_DIRECT`, the same with 16 and with 64 parallel readers).
 3. **`cache.mode: none` reads with `O_DIRECT`, so every scan hits that ceiling.** Disk read rate
@@ -322,28 +322,28 @@ ranks made Q1 - Q7 4% faster. The cause, with the evidence:
 
    | Setup | Disk read rate (median) | Q6 warm s | Q1 warm s |
    |---|---|---|---|
-   | 1 rank, 4 pipeline threads | 10.3 GB/s | 10.25 | 14.88 |
-   | 1 rank, 16 pipeline threads | 14.0 GB/s | 9.26 | 11.01 |
-   | 2 ranks | 13.1 GB/s | 9.80 | 12.19 |
-   | 4 ranks | 13.0 GB/s | 9.52 | 11.44 |
+   | 1 worker, 4 pipeline threads | 10.3 GB/s | 10.25 | 14.88 |
+   | 1 worker, 16 pipeline threads | 14.0 GB/s | 9.26 | 11.01 |
+   | 2 workers | 13.1 GB/s | 9.80 | 12.19 |
+   | 4 workers | 13.0 GB/s | 9.52 | 11.44 |
 
-   One rank with enough threads reads as fast as four. Q6 needs 105 GB of column data: at
+   One worker with enough threads reads as fast as four. Q6 needs 105 GB of column data: at
    13.5 GB/s that is 7.8 s before any GPU work.
-4. **With the disks out of the way, ranks scale.** The same queries with `cache.mode: os`, after
+4. **With the disks out of the way, workers scale.** The same queries with `cache.mode: os`, after
    the columns are in the page cache (the disks read nothing):
 
-   | Ranks | Q6 warm s | Q1 warm s |
+   | Workers | Q6 warm s | Q1 warm s |
    |---|---|---|
    | 1 | 16.89 | 19.68 |
    | 2 | 8.22 | 10.04 |
    | 4 | 4.69 | 5.66 |
 
-5. **One rank is starved.** With several ranks reading, one of them gets about a quarter of the
-   others' share of the disk (about 1 GB/s against 4 GB/s each on 4 ranks) until they finish,
+5. **One worker is starved.** With several workers reading, one of them gets about a quarter of the
+   others' share of the disk (about 1 GB/s against 4 GB/s each on 4 workers) until they finish,
    and the query waits for it. Not diagnosed.
 6. **A second ceiling sits behind the first.** With the page cache and 16 pipeline threads, one
-   rank ran Q6 in 4.66 s and four ranks in 4.49 s. Serving lineitem from a `tmpfs` copy gave
-   uneven results (Q6: 5.2 s on 1 rank, 9.5 s on 2, 5.6 s on 4). Not diagnosed; CPU use stayed
+   worker ran Q6 in 4.66 s and four workers in 4.49 s. Serving lineitem from a `tmpfs` copy gave
+   uneven results (Q6: 5.2 s on 1 worker, 9.5 s on 2, 5.6 s on 4). Not diagnosed; CPU use stayed
    under 20% of the cores, and GPU utilisation under 50%.
 
 What to do about it:
@@ -359,10 +359,10 @@ What to do about it:
   ```
 
 - **To measure GPU scaling, take the disks out**: `cache.mode: os` with a warm-up run, on a
-  dataset whose scanned columns fit in RAM beside the ranks' host memory. Otherwise use a scale
+  dataset whose scanned columns fit in RAM beside the workers' host memory. Otherwise use a scale
   factor or storage where the query's column bytes divided by the read ceiling is small.
-- **With 1 or 2 ranks, raise `pipeline.num_threads` to 16**, or the ranks cannot reach the disk
-  ceiling (Q1 on 1 rank: 14.9 s with 4 threads, 11.0 s with 16).
+- **With 1 or 2 workers, raise `pipeline.num_threads` to 16**, or the workers cannot reach the disk
+  ceiling (Q1 on 1 worker: 14.9 s with 4 threads, 11.0 s with 16).
 - **DuckDB on the CPU is not a like-for-like baseline here**: it reads through the page cache,
   which is why it ran Q6 in 4.3 s against 9.4 s for Sirius with `O_DIRECT`.
 
@@ -377,10 +377,10 @@ document. On an instance, also:
 | `InsufficientInstanceCapacity` at launch | No free `g7e` in that zone: try another zone or region |
 | `pixi: command not found` over `ssh host '...'` | Non-interactive shells skip `~/.bashrc`: source `env.sh` first |
 | `build/release/duckdb: Is a directory` | The plain DuckDB binary is `sirius-duckdb/build/release/duckdb` |
-| Adding ranks does not make scans faster | The disks are the limit: see [What we learned](#what-we-learned) |
+| Adding workers does not make scans faster | The disks are the limit: see [What we learned](#what-we-learned) |
 | Q3 or Q18 differ from the reference | LIMIT tie: pass `--ties` |
 | Q11 returns no or too few rows | Fraction must be `0.0001 / SF` |
-| Ranks killed mid-query | Host tier too large for the RAM: lower `host.capacity_bytes` |
+| Workers killed mid-query | Host tier too large for the RAM: lower `host.capacity_bytes` |
 | Telemetry folders are empty | Seen for sessions under about 75 s that were killed; the cause was not confirmed |
 
 ## Report

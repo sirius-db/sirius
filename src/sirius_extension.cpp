@@ -19,7 +19,7 @@
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/main/database.hpp"
 #include "exchange/exchange_runtime.hpp"
-#include "exchange/rank_control.hpp"
+#include "exchange/worker_control.hpp"
 #include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -2642,8 +2642,8 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   CreateTableFunctionInfo set_session_label_info(set_session_label);
   catalog.CreateTableFunction(transaction, set_session_label_info);
 
-  // Lets a distributed gateway restart this rank to join a new set of peers.
-  sirius::exchange::register_rank_control_functions(instance);
+  // Lets a distributed gateway restart this worker to join a new set of peers.
+  sirius::exchange::register_worker_control_functions(instance);
 
   // Profiler control functions for nsys --capture-range=cudaProfilerApi
   TableFunction profiler_start(
@@ -2869,28 +2869,28 @@ static void SetExchangeHostStaging(ClientContext& context, SetScope scope, Value
     sirius::exchange::parse_host_staging(StringValue::Get(parameter));
 }
 
-static void SetExchangeRank(ClientContext& context, SetScope scope, Value& parameter)
+static void SetExchangeWorker(ClientContext& context, SetScope scope, Value& parameter)
 {
-  auto const rank = UBigIntValue::Get(parameter);
-  if (rank > std::numeric_limits<uint32_t>::max()) {
-    throw InvalidInputException("sirius_exchange_rank %llu does not fit 32 bits", rank);
+  auto const worker = UBigIntValue::Get(parameter);
+  if (worker > std::numeric_limits<uint32_t>::max()) {
+    throw InvalidInputException("sirius_exchange_worker %llu does not fit 32 bits", worker);
   }
-  auto* params       = get_operator_params(context, scope);
-  auto next          = *params;
-  next.exchange_rank = static_cast<uint32_t>(rank);
+  auto* params         = get_operator_params(context, scope);
+  auto next            = *params;
+  next.exchange_worker = static_cast<uint32_t>(worker);
   // Peers set first: connect now, during session setup, rather than inside the first
-  // distributed query, which would otherwise wait for every peer's process to reach it. The rank
+  // distributed query, which would otherwise wait for every peer's process to reach it. The worker
   // is kept only once that succeeds.
   if (next.distributed()) {
     if (auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
       static_cast<void>(sirius_ctx->get_exchange_service(next));
     }
   } else if (next.exchange_peers.size() == 1) {
-    // A gateway's only rank connects to no peer, but it has served that gateway: it restarts
-    // before it serves another set of ranks, so that their DDL log replays into an empty catalog.
+    // A gateway's only worker connects to no peer, but it has served that gateway: it restarts
+    // before it serves another set of workers, so that their DDL log replays into an empty catalog.
     sirius::exchange::note_exchange_joined();
   }
-  params->exchange_rank = next.exchange_rank;
+  params->exchange_worker = next.exchange_worker;
 }
 
 static void SetDistributedQueryId(ClientContext& context, SetScope scope, Value& parameter)
@@ -3989,21 +3989,22 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             SetLogFlushSeconds);
 
   config.AddExtensionOption("sirius_exchange_peers",
-                            "Distributed execution: host:port of every rank's exchange listener, "
-                            "comma-separated in rank order; empty runs in one process",
+                            "Distributed execution: host:port of every worker's exchange listener, "
+                            "comma-separated in worker order; empty runs in one process",
                             LogicalType::VARCHAR,
                             Value(""),
                             SetExchangePeers);
-  config.AddExtensionOption("sirius_exchange_rank",
-                            "Distributed execution: this process's rank in sirius_exchange_peers",
-                            LogicalType::UBIGINT,
-                            Value::UBIGINT(0),
-                            SetExchangeRank);
+  config.AddExtensionOption(
+    "sirius_exchange_worker",
+    "Distributed execution: this process's position in sirius_exchange_peers",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(0),
+    SetExchangeWorker);
   config.AddExtensionOption(
     "sirius_exchange_host_staging",
     "Distributed execution: auto, always or never send the exchange's writes to a peer through "
     "its pinned host mirror instead of NIXL; auto does so where GPUs lack peer access. Set "
-    "before sirius_exchange_rank, which connects",
+    "before sirius_exchange_worker, which connects",
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeHostStaging);
