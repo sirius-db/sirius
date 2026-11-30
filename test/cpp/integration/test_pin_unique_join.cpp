@@ -39,6 +39,7 @@
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/planner.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/pinned_entry_census.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -242,7 +243,7 @@ void generate_overlapping_named_dim(fs::path const& dir)
 /// What the string `id` of generate_big_named_dim holds.
 enum class big_dim_id {
   distinct,              ///< No value twice.
-  repeats_across_files,  ///< No value twice within a file, and one value in both files.
+  repeats_across_files,  ///< No value twice within a file; one in both, under the same label.
   has_null,              ///< No value twice, and one NULL.
 };
 
@@ -263,8 +264,10 @@ void generate_big_named_dim(fs::path const& dim_dir, fs::path const& fact, big_d
   switch (id) {
     case big_dim_id::distinct: break;
     case big_dim_id::repeats_across_files:
-      // The last row, in the second file, takes the id of the first row, in the first.
-      id_of_row = "CASE WHEN range = " + rows + " - 1 THEN 'id_0000000' ELSE " + id_of_row + " END";
+      // A row of the second file takes the id of the first row of the first. Its number is a
+      // multiple of 100, so the two also share the label and make one group of two rows.
+      id_of_row =
+        "CASE WHEN range = " + rows + " - 100 THEN 'id_0000000' ELSE " + id_of_row + " END";
       break;
     case big_dim_id::has_null:
       id_of_row = "CASE WHEN range = 7 THEN NULL ELSE " + id_of_row + " END";
@@ -681,6 +684,8 @@ TEST_CASE("a big dimension's string id is proven at pin time and fixes the key o
   set_option(con, "SET enable_duckdb_fallback = false;");
 
   pin(con, dim_glob, "pin_unique_join_big_named_dim");
+  // With one chunk the id would be proven by that chunk's own check, not by the exact stage.
+  REQUIRE(sirius::test::census_entry(con, "pin_unique_join_big_named_dim").chunks > 1);
   // The key and the id are proven. The label and the tier repeat.
   CHECK(proven_columns_of(con, "pin_unique_join_big_named_dim") ==
         std::vector<bool>{true, true, false, false});
@@ -757,12 +762,15 @@ TEST_CASE("a big dimension's string id that repeats or holds a NULL proves nothi
   set_option(con, "SET enable_duckdb_fallback = false;");
 
   pin(con, dim_glob, "pin_unique_join_big_unproven_dim");
+  // With one chunk the repeat would be within a chunk, and the exact stage would not be tested.
+  REQUIRE(sirius::test::census_entry(con, "pin_unique_join_big_unproven_dim").chunks > 1);
   // Only the key is proven.
   CHECK(proven_columns_of(con, "pin_unique_join_big_unproven_dim") ==
         std::vector<bool>{true, false, false, false});
 
-  // Grouped by the id, the aggregate stays above the join, and the two rows that share an id,
-  // or the row without one, are grouped as DuckDB groups them.
+  // Grouped by the id, the aggregate stays above the join: the counter is what shows it. The
+  // answer also holds the number of groups, where the two rows that share an id and a label make
+  // one group, and the row without an id makes its own.
   auto const sql = per_group_of_big_dim(fact, dim_glob, "d.id, d.label");
   auto const before =
     sirius::test::get_transparent_execution_stats(con).partial_aggregate_pushdowns;
