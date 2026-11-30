@@ -1826,6 +1826,17 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
   return result;
 }
 
+std::vector<int64_t>& position_delete_run_builder::positions_of(uint64_t row_group,
+                                                                std::string data_file)
+{
+  bool const same_group = !runs.empty() && runs.back().row_group == row_group;
+  if (same_group && runs.back().data_file == data_file) return runs.back().positions;
+  if (!same_group) current_.clear();
+  auto const [entry, added] = current_.try_emplace(data_file, runs.size());
+  if (added) runs.push_back({row_group, std::move(data_file), {}});
+  return runs[entry->second].positions;
+}
+
 void append_position_delete_runs(
   std::vector<position_delete_run> runs,
   std::unordered_map<std::string, std::vector<int64_t>>& positions_by_data_file)
@@ -1861,16 +1872,18 @@ namespace {
 
 /// Decodes one positional-delete file into runs, for the data files @p applies_to accepts;
 /// every data file when it is empty. Schema must be { file_path VARCHAR, pos BIGINT }.
+/// @p check_stop throws to abandon the read.
 std::vector<position_delete_run> read_positional_delete_file(
   duckdb::ClientContext& context,
   std::string const& delete_file_path,
-  std::function<bool(std::string const&)> const& applies_to)
+  std::function<bool(std::string const&)> const& applies_to,
+  std::function<void()> const& check_stop)
 {
-  std::deque<std::vector<position_delete_run>> partials;
+  std::deque<position_delete_run_builder> partials;
   read_parquet_delete_batches(
     context,
     duckdb::OpenFileInfo(delete_file_path),
-    {},
+    {.check_stop = check_stop},
     [](auto const& columns, uint64_t) {
       std::vector<uint64_t> projection;
       for (auto const& required : {std::string("file_path"), std::string("pos")}) {
@@ -1890,8 +1903,8 @@ std::vector<position_delete_run> read_positional_delete_file(
       return projection;
     },
     [&] {
-      auto& runs = partials.emplace_back();
-      return [&runs](duckdb::DataChunk& chunk, uint64_t row_group) {
+      auto& worker = partials.emplace_back();
+      return [&worker](duckdb::DataChunk& chunk, uint64_t row_group) {
         duckdb::UnifiedVectorFormat paths;
         duckdb::UnifiedVectorFormat offsets;
         chunk.data[0].ToUnifiedFormat(paths);
@@ -1907,11 +1920,7 @@ std::vector<position_delete_run> read_positional_delete_file(
             throw std::runtime_error("[iceberg] Invalid null position delete");
           auto const& key = path_data[path_idx];
           if (target == nullptr || !(key == target_key)) {
-            auto data_file = key.GetString();
-            if (runs.empty() || runs.back().row_group != row_group ||
-                runs.back().data_file != data_file)
-              runs.push_back({row_group, std::move(data_file), {}});
-            target     = &runs.back().positions;
+            target     = &worker.positions_of(row_group, key.GetString());
             target_key = key;
           }
           // Preserve signed legacy positions; visibility filtering excludes out-of-range values.
@@ -1921,42 +1930,37 @@ std::vector<position_delete_run> read_positional_delete_file(
     });
   std::vector<position_delete_run> runs;
   for (auto& partial : partials) {
-    for (auto& run : partial) {
+    for (auto& run : partial.runs) {
       if (!applies_to || applies_to(run.data_file)) runs.push_back(std::move(run));
     }
   }
   return runs;
 }
 
-class indexed_task : public duckdb::BaseExecutorTask {
- public:
-  indexed_task(duckdb::TaskExecutor& executor, std::function<void()> run)
-    : BaseExecutorTask(executor), run_(std::move(run))
-  {
-  }
-  void ExecuteTask() override
-  {
-    auto execute = std::move(run_);
-    execute();
-  }
-  void Cancel() override { run_ = nullptr; }
-
- private:
-  std::function<void()> run_;
-};
-
-/// Calls @p work(i) for every i in [0, count) on the caller and DuckDB's scheduler threads, and
-/// rethrows the failure of the lowest index, the one a one-by-one loop would report.
-void for_each_index_concurrently(duckdb::ClientContext& context,
-                                 std::size_t count,
-                                 std::function<void(std::size_t)> const& work)
+/// Calls @p work(i, check_stop) for every i in [0, count) on the caller and DuckDB's scheduler
+/// threads, and rethrows the failure of the lowest index, the one a one-by-one loop would report.
+/// @p check_stop throws once a lower index has failed, so work that calls it ends early.
+void for_each_index_concurrently(
+  duckdb::ClientContext& context,
+  std::size_t count,
+  std::function<void(std::size_t, std::function<void()> const&)> const& work)
 {
   std::vector<std::exception_ptr> errors(count);
+  std::atomic<std::size_t> lowest_failed{count};
   auto run = [&](std::size_t index) {
+    // Only the indexes after a failure stop: an earlier one may yet fail and be the one to report.
+    std::function<void()> const check_stop = [&lowest_failed, index] {
+      if (lowest_failed.load(std::memory_order_relaxed) < index)
+        throw std::runtime_error("[iceberg] Stopped after an earlier position-delete file failed");
+    };
     try {
-      work(index);
+      check_stop();
+      work(index, check_stop);
     } catch (...) {
       errors[index] = std::current_exception();
+      auto lowest   = lowest_failed.load(std::memory_order_relaxed);
+      while (index < lowest &&
+             !lowest_failed.compare_exchange_weak(lowest, index, std::memory_order_relaxed)) {}
     }
   };
   if (count == 1) {
@@ -1966,7 +1970,8 @@ void for_each_index_concurrently(duckdb::ClientContext& context,
     try {
       duckdb::vector<duckdb::unique_ptr<duckdb::BaseExecutorTask>> tasks;
       for (std::size_t index = 0; index < count; ++index)
-        tasks.push_back(duckdb::make_uniq<indexed_task>(executor, [&run, index] { run(index); }));
+        tasks.push_back(
+          duckdb::make_uniq<delete_scan_task>(executor, [&run, index] { run(index); }));
       executor.ScheduleTasks(std::move(tasks));
       executor.WorkOnTasks();
     } catch (...) {
@@ -2099,17 +2104,19 @@ std::unique_ptr<cudf::table> read_equality_delete_file(
   return table;
 }
 
-/// Merges V2 positional deletes and V3 deletion vectors into one per-data-file map.
-void materialize_positional_deletes(duckdb::ClientContext& context,
-                                    iceberg_delete_discovery const& files,
-                                    std::unordered_map<std::string, std::vector<int64_t>>& out_map)
+/// Merges V2 positional deletes and V3 deletion vectors into one per-data-file map. Returns the
+/// number of data files whose positions it had to sort.
+std::size_t materialize_positional_deletes(
+  duckdb::ClientContext& context,
+  iceberg_delete_discovery const& files,
+  std::unordered_map<std::string, std::vector<int64_t>>& out_map)
 {
   if (!files.positional_delete_files.empty()) {
     SIRIUS_LOG_INFO("[iceberg] Loading {} positional-delete file(s).",
                     files.positional_delete_files.size());
-    // Files are small objects whose reads mostly wait on storage, so a window of them is read at
-    // once. Each window is appended in list order, which builds the map a one-by-one read builds
-    // and holds at most a window of decoded files beside it.
+    // A remote read mostly waits on storage, so a window of files is read at once. Each window
+    // is appended in list order, which builds the map a one-by-one read builds and holds at most
+    // a window of decoded files beside it.
     auto const& paths = files.positional_delete_files;
     // A delete file's positions are kept for the data files it applies to.
     std::optional<delete_reach> reach;
@@ -2120,21 +2127,23 @@ void materialize_positional_deletes(duckdb::ClientContext& context,
     for (std::size_t begin = 0; begin < paths.size(); begin += width) {
       auto const window = std::min(width, paths.size() - begin);
       std::vector<std::vector<position_delete_run>> decoded(window);
-      for_each_index_concurrently(context, window, [&](std::size_t index) {
-        auto const file = begin + index;
-        if (auto counters = iceberg_counters(context)) ++counters->iceberg_delete_payload_loads;
-        SIRIUS_LOG_DEBUG("[iceberg] Reading positional-delete file: {}", paths[file]);
-        std::function<bool(std::string const&)> applies_to;
-        if (reach) {
-          auto const& order = *files.position_order;
-          applies_to        = [&reach,
-                        partition = order.delete_partitions.at(file),
-                        sequence  = order.delete_files.at(file)](std::string const& data_file) {
-            return reach->applies(data_file, sequence, partition);
-          };
-        }
-        decoded[index] = read_positional_delete_file(context, paths[file], applies_to);
-      });
+      for_each_index_concurrently(
+        context, window, [&](std::size_t index, std::function<void()> const& check_stop) {
+          auto const file = begin + index;
+          if (auto counters = iceberg_counters(context)) ++counters->iceberg_delete_payload_loads;
+          SIRIUS_LOG_DEBUG("[iceberg] Reading positional-delete file: {}", paths[file]);
+          std::function<bool(std::string const&)> applies_to;
+          if (reach) {
+            auto const& order = *files.position_order;
+            applies_to        = [&reach,
+                          partition = order.delete_partitions.at(file),
+                          sequence  = order.delete_files.at(file)](std::string const& data_file) {
+              return reach->applies(data_file, sequence, partition);
+            };
+          }
+          decoded[index] =
+            read_positional_delete_file(context, paths[file], applies_to, check_stop);
+        });
       for (auto& runs : decoded)
         append_position_delete_runs(std::move(runs), out_map);
     }
@@ -2219,6 +2228,7 @@ void materialize_positional_deletes(duckdb::ClientContext& context,
   if (!out_map.empty()) {
     SIRIUS_LOG_INFO("[iceberg] Loaded positional deletes for {} data file(s).", out_map.size());
   }
+  return sorted;
 }
 
 /// Indexes a group's distinct @p keys for the probe.
@@ -2505,7 +2515,8 @@ std::shared_ptr<const IcebergDeleteData> read_iceberg_delete_data_uncached(
 
   data->exact_data_files = discovery.exact_data_files;
   if (has_pos_deletes) {
-    materialize_positional_deletes(context, discovery, data->positional_deletes);
+    data->position_sets_sorted =
+      materialize_positional_deletes(context, discovery, data->positional_deletes);
   }
   if (has_eq_deletes) {
     if (!discovery.equality_plan)
