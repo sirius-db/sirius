@@ -21,6 +21,7 @@
 #include "helper/numeric_narrowing.hpp"
 #include "op/aggregate/aggregate_op_util.hpp"
 #include "op/key_preparation.hpp"
+#include "op/merge/gpu_merge_impl.hpp"
 
 #include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
@@ -30,6 +31,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -38,7 +40,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace sirius {
@@ -162,18 +168,21 @@ std::unique_ptr<cudf::table> decode_costly_carriers(std::unique_ptr<cudf::table>
   return std::make_unique<cudf::table>(std::move(columns));
 }
 
-}  // namespace
+/// One input batch reordered by partition: the table that owns the rows, and each partition's
+/// rows as a view of its original columns.
+struct partitioned_table {
+  std::unique_ptr<cudf::table> table;
+  std::vector<cudf::table_view> partitions;
+};
 
-std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_partition(
-  const cucascade::read_only_data_batch& input,
-  const std::vector<int>& partition_key_idx,
-  const std::vector<cudf::data_type>& partition_key_cast_types,
-  int num_partitions,
-  ::cuda::stream_ref stream,
-  cucascade::memory::memory_space& memory_space,
-  const telemetry::batch_telemetry_info& telemetry_info,
-  uint32_t seed,
-  bool preserve_input_order)
+partitioned_table partition_rows(const cucascade::read_only_data_batch& input,
+                                 const std::vector<int>& partition_key_idx,
+                                 const std::vector<cudf::data_type>& partition_key_cast_types,
+                                 int num_partitions,
+                                 ::cuda::stream_ref stream,
+                                 cucascade::memory::memory_space& memory_space,
+                                 uint32_t seed,
+                                 bool preserve_input_order)
 {
   // Sanity check.
   if (num_partitions < 2) {
@@ -265,9 +274,6 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
     orig_col_indices.push_back(i);
   }
 
-  // Slice from the reordered table to create separate table partitions.
-  std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
-  output_batches.reserve(num_partitions);
   std::vector<cudf::size_type> slice_indices;
   slice_indices.reserve(num_partitions * 2);
   for (int i = 0; i < num_partitions; ++i) {
@@ -275,17 +281,177 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
     slice_indices.push_back(i == num_partitions - 1 ? input_table.num_rows()
                                                     : partition_result.second[i + 1]);
   }
-  auto sliced_partition_views = cudf::slice(partition_result.first->view(), slice_indices, stream);
-  for (int i = 0; i < num_partitions; ++i) {
-    // Drop any appended cast columns from the output.
+  partitioned_table result;
+  result.table = std::move(partition_result.first);
+  result.partitions.reserve(num_partitions);
+  // Drop any appended cast columns from the output.
+  for (auto const& partition : cudf::slice(result.table->view(), slice_indices, stream)) {
+    result.partitions.push_back(partition.select(orig_col_indices));
+  }
+  return result;
+}
+
+/// The column types of @p view that decide whether tables can be concatenated: a dictionary
+/// carrier counts as the STRING it stands for, since concatenate_carriers() reconciles the two.
+std::vector<cudf::data_type> concatenation_schema(cudf::table_view const& view)
+{
+  std::vector<cudf::data_type> schema;
+  schema.reserve(view.num_columns());
+  for (auto const& column : view) {
+    schema.push_back(column.type().id() == cudf::type_id::DICTIONARY32
+                       ? cudf::data_type{cudf::type_id::STRING}
+                       : column.type());
+  }
+  return schema;
+}
+
+/// Whether a concatenation of rows of @p tables may pass @p limit characters in one strings
+/// column, so that it must go through gpu_merge_impl::concat_tables(). The inputs' bytes bound the
+/// characters unless a column is decoded on the way: a dictionary carrier may be, by any amount.
+/// Otherwise the characters of each reordered column are read, one value per column and table.
+bool may_exceed_string_limit(std::vector<partitioned_table> const& tables,
+                             std::size_t input_bytes,
+                             std::size_t limit,
+                             ::cuda::stream_ref stream)
+{
+  bool strings = false;
+  for (auto const& table : tables) {
+    for (auto const& column : table.partitions.front()) {
+      if (column.type().id() == cudf::type_id::DICTIONARY32) { return true; }
+      strings = strings || column.type().id() == cudf::type_id::STRING;
+    }
+  }
+  if (!strings || input_bytes <= limit) { return false; }
+  auto const num_columns = tables.front().partitions.front().num_columns();
+  for (cudf::size_type column = 0; column < num_columns; ++column) {
+    std::size_t chars = 0;
+    for (auto const& table : tables) {
+      auto const view = table.table->view().column(column);
+      if (view.type().id() != cudf::type_id::STRING) { continue; }
+      chars += static_cast<std::size_t>(cudf::strings_column_view(view).chars_size(stream));
+    }
+    if (chars > limit) { return true; }
+  }
+  return false;
+}
+
+}  // namespace
+
+std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_partition(
+  const cucascade::read_only_data_batch& input,
+  const std::vector<int>& partition_key_idx,
+  const std::vector<cudf::data_type>& partition_key_cast_types,
+  int num_partitions,
+  ::cuda::stream_ref stream,
+  cucascade::memory::memory_space& memory_space,
+  const telemetry::batch_telemetry_info& telemetry_info,
+  uint32_t seed,
+  bool preserve_input_order)
+{
+  auto const partitioned = partition_rows(input,
+                                          partition_key_idx,
+                                          partition_key_cast_types,
+                                          num_partitions,
+                                          stream,
+                                          memory_space,
+                                          seed,
+                                          preserve_input_order);
+  std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
+  output_batches.reserve(num_partitions);
+  for (auto const& partition : partitioned.partitions) {
     auto output_partition =
-      std::make_unique<cudf::table>(sliced_partition_views[i].select(orig_col_indices),
-                                    stream,
-                                    memory_space.get_default_allocator());
+      std::make_unique<cudf::table>(partition, stream, memory_space.get_default_allocator());
     output_batches.push_back(
       make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
   }
+  return output_batches;
+}
 
+std::vector<partitioned_batch> gpu_partition_impl::hash_partition(
+  std::span<const cucascade::read_only_data_batch> inputs,
+  const std::vector<int>& partition_key_idx,
+  const std::vector<cudf::data_type>& partition_key_cast_types,
+  int num_partitions,
+  ::cuda::stream_ref stream,
+  cucascade::memory::memory_space& memory_space,
+  const telemetry::batch_telemetry_info& telemetry_info,
+  uint32_t seed)
+{
+  if (inputs.empty()) { throw std::runtime_error("`hash_partition()` needs an input batch"); }
+  auto const mr = memory_space.get_default_allocator();
+  std::vector<partitioned_table> partitioned;
+  partitioned.reserve(inputs.size());
+  std::size_t input_bytes = 0;
+  for (auto const& input : inputs) {
+    partitioned.push_back(partition_rows(input,
+                                         partition_key_idx,
+                                         partition_key_cast_types,
+                                         num_partitions,
+                                         stream,
+                                         memory_space,
+                                         seed,
+                                         /*preserve_input_order=*/false));
+    input_bytes += input.get_data()->get_size_in_bytes();
+  }
+
+  constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+  bool const large_strings = may_exceed_string_limit(partitioned, input_bytes, row_limit, stream);
+  std::vector<partitioned_batch> output_batches;
+  output_batches.reserve(num_partitions);
+  for (int partition = 0; partition < num_partitions; ++partition) {
+    // The rows gathered for one output batch. Inputs whose column types differ (a wide integer
+    // SUM's partials are INT64 or DECIMAL128, batch by batch) cannot be concatenated and leave
+    // a batch each.
+    struct pending_output {
+      std::vector<cudf::data_type> schema;
+      std::vector<cudf::table_view> rows;
+      std::size_t num_rows = 0;
+    };
+    std::vector<pending_output> pending;
+    bool emitted = false;
+    // A copy of a single view, as for one input, or the concatenation that takes that copy's place.
+    auto const emit = [&](pending_output& output) {
+      auto table =
+        output.rows.size() == 1 ? std::make_unique<cudf::table>(output.rows.front(), stream, mr)
+        : large_strings
+          ? concatenate_carriers(std::move(output.rows),
+                                 stream,
+                                 mr,
+                                 [&](std::vector<cudf::table_view> const& tables) {
+                                   return gpu_merge_impl::concat_tables(tables, stream, mr);
+                                 })
+          : concatenate_carriers(std::move(output.rows), stream, mr);
+      output_batches.push_back(
+        {static_cast<std::size_t>(partition),
+         make_data_batch(std::move(table), memory_space, stream, telemetry_info)});
+      output.rows.clear();
+      output.num_rows = 0;
+      emitted         = true;
+    };
+    for (auto const& input : partitioned) {
+      auto const& view = input.partitions[partition];
+      if (view.num_rows() == 0) { continue; }
+      auto schema = concatenation_schema(view);
+      auto match  = std::ranges::find(pending, schema, &pending_output::schema);
+      if (match == pending.end()) {
+        pending.push_back({std::move(schema), {}, 0});
+        match = std::prev(pending.end());
+      }
+      auto const view_rows = static_cast<std::size_t>(view.num_rows());
+      // A destination with more rows than one cuDF column holds gets them in several batches.
+      if (!match->rows.empty() && view_rows > row_limit - match->num_rows) { emit(*match); }
+      match->rows.push_back(view);
+      match->num_rows += view_rows;
+    }
+    for (auto& output : pending) {
+      if (!output.rows.empty()) { emit(output); }
+    }
+    // A destination no input has rows for still gets its (empty) batch, as with one input.
+    if (!emitted) {
+      pending_output empty{{}, {partitioned.front().partitions[partition]}, 0};
+      emit(empty);
+    }
+  }
   return output_batches;
 }
 

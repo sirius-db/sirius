@@ -1373,6 +1373,102 @@ TEST_CASE("partition sizing counts decoded compressed payload and exact host row
           std::vector<std::optional<uint64_t>>{f.received_bytes + 4000});
 }
 
+namespace {
+
+/// A hash PARTITION over one INTEGER key with @p partitions destinations, its input port on
+/// @p input and its output on @p consumer.
+struct grouped_partition_fixture {
+  duckdb::vector<sirius::logical_type> types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_partition router;
+  sirius::op::test_physical_operator consumer{SiriusPhysicalOperatorType::WINDOW, types, 6};
+  cucascade::shared_data_repository input;
+  cucascade::shared_data_repository consumer_repo;
+
+  explicit grouped_partition_fixture(partition_spec spec, std::size_t partitions = 4)
+    : router(types, 6, std::move(spec))
+  {
+    auto in  = std::make_unique<sirius_physical_operator::port>();
+    in->type = MemoryBarrierType::PARTIAL;
+    in->repo = &input;
+    router.add_port("default", std::move(in));
+    auto out  = std::make_unique<sirius_physical_operator::port>();
+    out->type = MemoryBarrierType::FULL;
+    out->repo = &consumer_repo;
+    consumer.add_port("default", std::move(out));
+    router.add_next_port_after_sink({&consumer, "default"});
+    router.set_fixed_layout({partition_mode::hash, partition_placement::unpinned(partitions)});
+  }
+};
+
+}  // namespace
+
+TEST_CASE("a hash PARTITION takes its waiting input batches in one task",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  grouped_partition_fixture f(partition_spec{{0}});
+  // Five small batches, as five pieces of one batch that an exchange cut by rank.
+  std::vector<int32_t> sent;
+  for (auto const& values :
+       std::vector<std::vector<int32_t>>{{1, 2, 1}, {2, 3, 1}, {7}, {4, 4, 5, 6}, {3, 9}}) {
+    f.input.add_data_batch(make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32));
+    sent.insert(sent.end(), values.begin(), values.end());
+  }
+
+  auto input = f.router.get_next_task_input_data();
+  REQUIRE(input);
+  auto& claimed = dynamic_cast<pipelineable_operator_data&>(*input);
+  CHECK(claimed.get_data_batches().size() == 5);
+  CHECK(f.input.total_size() == 0);
+  CHECK_FALSE(f.router.get_next_task_input_data());
+
+  auto output = f.router.execute(*input, default_stream());
+  f.router.sink(*output, default_stream());
+  // One batch per partition, not one per input batch and partition.
+  REQUIRE(f.consumer_repo.num_partitions() == 4);
+  CHECK(f.consumer_repo.total_size() == 4);
+  std::vector<int32_t> received;
+  std::unordered_map<int32_t, std::size_t> destinations;
+  for (std::size_t partition = 0; partition < 4; ++partition) {
+    while (auto batch = f.consumer_repo.pop_next_data_batch(partition)) {
+      for (auto key : copy_column_to_host<int32_t>(sirius::get_cudf_table_view(*batch).column(0))) {
+        // A key keeps to one partition.
+        CHECK(destinations.emplace(key, partition).first->second == partition);
+        received.push_back(key);
+      }
+    }
+  }
+  std::sort(sent.begin(), sent.end());
+  std::sort(received.begin(), received.end());
+  CHECK(received == sent);
+}
+
+TEST_CASE("a PARTITION that keeps a single key's order takes one batch per task",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  partition_spec spec{{0}};
+  spec.preserve_input_order = true;
+  grouped_partition_fixture f(std::move(spec));
+  for (auto const& values : std::vector<std::vector<int32_t>>{{1, 2}, {3, 4}, {5}}) {
+    f.input.add_data_batch(make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32));
+  }
+  std::size_t tasks = 0;
+  while (auto input = f.router.get_next_task_input_data()) {
+    CHECK(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size() == 1);
+    auto output = f.router.execute(*input, default_stream());
+    f.router.sink(*output, default_stream());
+    ++tasks;
+  }
+  CHECK(tasks == 3);
+  CHECK(f.consumer_repo.total_size() == 12);
+}
+
 TEST_CASE("fixed hash routing and concat-all assemble fragmented input for an opaque consumer",
           "[physical_partition][physical_concat]")
 {
