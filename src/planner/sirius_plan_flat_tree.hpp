@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -106,5 +107,22 @@ bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
 /// `x = y` between two plain columns.
 std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_equality(
   duckdb::Expression const& predicate);
+
+/// Whether @p a and @p b hold the same rows over their leaf columns. Returns, for each leaf of
+/// @p b, the leaf of @p a that reads the same rows, or nullopt when sameness is not proven.
+///
+/// Both trees must have only scan leaves, and each leaf must read the same rows as exactly one leaf
+/// of the other (so a tree reading one source twice never matches). Their plain `x = y`
+/// predicates must put the same leaf columns into the same equality classes, and their other
+/// predicates must be equal multisets under `same_predicate`. Neither the join order nor the form
+/// of the equalities matters: `a = b AND b = c` matches `a = c AND b = a`.
+[[nodiscard]] std::optional<std::vector<std::size_t>> same_relation(duckdb::ClientContext& context,
+                                                                    flat_tree const& a,
+                                                                    flat_tree const& b);
+
+/// A copy of @p expression, an expression over the canonical leaf columns of one tree, with each
+/// column `(leaf, c)` renamed `(leaf_of[leaf], c)`.
+[[nodiscard]] duckdb::unique_ptr<duckdb::Expression> remap_leaves(
+  duckdb::Expression const& expression, std::span<std::size_t const> leaf_of);
 
 }  // namespace sirius::planner::flat

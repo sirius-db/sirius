@@ -80,6 +80,7 @@
 #include "op/sirius_physical_window.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
+#include "planner/equal_join_sharing.hpp"
 #include "planner/gpu_admission.hpp"
 #include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
@@ -2449,6 +2450,23 @@ bool has_delim_join(duckdb::LogicalOperator const& op)
   return false;
 }
 
+/// On without a Sirius context, as in planner tests that build a plan without the extension.
+bool equal_join_sharing_enabled(duckdb::ClientContext& context)
+{
+  auto const state = context.registered_state
+                       ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                       : nullptr;
+  return !state || duckdb::query_operator_options(context)->enable_equal_join_sharing;
+}
+
+void record_equal_join_shares(duckdb::ClientContext& context, std::size_t count)
+{
+  if (count == 0 || !context.registered_state) { return; }
+  if (auto const state = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
+    state->record_equal_join_shares(count);
+  }
+}
+
 }  // namespace
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
@@ -2475,6 +2493,18 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   // its outer side (RIGHT_SEMI, RIGHT_ANTI) when that side is the small, filtered one, so that its
   // keys are published into the subquery.
   sirius::planner::convert_mark_joins(context, op);
+
+  // Before binding resolution: compute equal joins once, as a materialized CTE read in both places.
+  std::size_t shared_joins = 0;
+  if (equal_join_sharing_enabled(context)) {
+    auto const removed = sirius::planner::share_equal_joins(
+      context, op, cte_reader_proofs ? cte_reader_proofs->table_index_bound() : 0);
+    for (auto const& region : removed) {
+      read_views->record_skipped_scans(
+        sirius::op::scan::capture_bound_read_views(*region, context));
+    }
+    shared_joins = removed.size();
+  }
 
   {
     auto timer = profiler.StartTimer<duckdb::MetricPhysicalPlannerResolveTypes>();
@@ -2576,6 +2606,8 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
     byte_ranges->assert_all_consumed();
   }
 
+  // Counted once the GPU plan is complete, so a plan Sirius declines while building it is not.
+  record_equal_join_shares(context, shared_joins);
   return plan;
 }
 

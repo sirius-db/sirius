@@ -21,6 +21,7 @@
 #include <duckdb/common/common.hpp>
 #include <duckdb/planner/logical_operator.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <unordered_map>
@@ -68,6 +69,18 @@ struct delim_cte_proofs {
   {
     auto const found = reader_roles.find(cte_ref_table_index);
     return found == reader_roles.end() ? sirius::op::cte_reader_role::unknown : found->second;
+  }
+
+  /// One past the largest key, or 0 when there is none. A plan rewrite that adds a CTE read after
+  /// the proofs were collected gives it a table index at least this large, so that the new read
+  /// cannot take over a stale key: DuckDB's optimizers may drop the reads the keys name.
+  [[nodiscard]] duckdb::idx_t table_index_bound() const noexcept
+  {
+    duckdb::idx_t bound = 0;
+    for (auto const& [index, role] : reader_roles) {
+      bound = std::max(bound, index + 1);
+    }
+    return bound;
   }
 };
 

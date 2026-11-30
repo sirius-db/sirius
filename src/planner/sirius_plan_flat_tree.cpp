@@ -28,8 +28,10 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -379,6 +381,155 @@ std::optional<std::pair<ColumnBinding, ColumnBinding>> column_equality(Expressio
   auto const& rhs        = BoundComparisonExpression::Right(comparison);
   if (!is_column(lhs) || !is_column(rhs)) { return std::nullopt; }
   return std::pair{binding_of(lhs), binding_of(rhs)};
+}
+
+namespace {
+
+/// Leaf columns joined by `=` predicates into classes of columns that must all be equal.
+class equality_classes {
+ public:
+  void join(ColumnBinding a, ColumnBinding b) { parent_[find(a)] = find(b); }
+
+  [[nodiscard]] bool same(ColumnBinding a, ColumnBinding b) { return find(a) == find(b); }
+
+ private:
+  ColumnBinding find(ColumnBinding column)
+  {
+    parent_.emplace(column, column);
+    // Path halving: each column visited on the way up is pointed at its grandparent.
+    for (auto* parent = &parent_.at(column); !(*parent == column); parent = &parent_.at(column)) {
+      *parent = parent_.at(*parent);
+      column  = *parent;
+    }
+    return column;
+  }
+
+  duckdb::column_binding_map_t<ColumnBinding> parent_;
+};
+
+/// A tree's predicates split into its equalities between two different columns and the rest.
+struct split_predicates {
+  std::vector<std::pair<ColumnBinding, ColumnBinding>> equalities;
+  std::vector<Expression const*> others;
+};
+
+split_predicates split(std::span<unique_ptr<Expression> const> predicates)
+{
+  split_predicates result;
+  for (auto const& predicate : predicates) {
+    // `x = x` is no edge between classes: it only rejects a NULL `x`, so it compares as a filter.
+    if (auto const equality = column_equality(*predicate);
+        equality && !(equality->first == equality->second)) {
+      result.equalities.push_back(*equality);
+    } else {
+      result.others.push_back(predicate.get());
+    }
+  }
+  return result;
+}
+
+/// Whether every edge of @p edges joins two columns that @p classes already holds as equal.
+bool implied_by(std::span<std::pair<ColumnBinding, ColumnBinding> const> edges,
+                equality_classes& classes)
+{
+  return std::ranges::all_of(
+    edges, [&](auto const& edge) { return classes.same(edge.first, edge.second); });
+}
+
+equality_classes classes_of(std::span<std::pair<ColumnBinding, ColumnBinding> const> edges)
+{
+  equality_classes classes;
+  for (auto const& [x, y] : edges) {
+    classes.join(x, y);
+  }
+  return classes;
+}
+
+/// Whether @p a and @p b pair up one to one under `same_predicate`. A predicate repeated in one
+/// list must be repeated as often in the other, which is stricter than needed but never wrong.
+bool same_multiset(std::span<Expression const* const> a, std::span<Expression const* const> b)
+{
+  if (a.size() != b.size()) { return false; }
+  std::vector<bool> used(b.size(), false);
+  return std::ranges::all_of(a, [&](Expression const* predicate) {
+    for (std::size_t i = 0; i < b.size(); ++i) {
+      if (!used[i] && same_predicate(*predicate, *b[i])) {
+        used[i] = true;
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+/// For each leaf of @p b, the one leaf of @p a reading the same rows, when that is a bijection of
+/// scans.
+std::optional<std::vector<std::size_t>> match_leaves(duckdb::ClientContext& context,
+                                                     flat_tree const& a,
+                                                     flat_tree const& b)
+{
+  auto const is_scan = [](leaf const& l) { return l.kind == leaf_kind::scan; };
+  if (a.leaves.size() != b.leaves.size() || !std::ranges::all_of(a.leaves, is_scan) ||
+      !std::ranges::all_of(b.leaves, is_scan)) {
+    return std::nullopt;
+  }
+  std::vector<std::size_t> leaf_of(b.leaves.size());
+  std::vector<bool> taken(a.leaves.size(), false);
+  for (std::size_t i = 0; i < b.leaves.size(); ++i) {
+    std::optional<std::size_t> match;
+    for (std::size_t j = 0; j < a.leaves.size(); ++j) {
+      if (!same_rows(context, a.leaves[j], b.leaves[i])) { continue; }
+      if (match) { return std::nullopt; }
+      match = j;
+    }
+    if (!match || taken[*match]) { return std::nullopt; }
+    taken[*match] = true;
+    leaf_of[i]    = *match;
+  }
+  return leaf_of;
+}
+
+}  // namespace
+
+/// Each tree is the product of its leaves filtered by the conjunction of its predicates. Matched
+/// leaves read the same rows, so the products are equal, and the conjunctions are equivalent:
+/// a filter keeps a row only when its predicate is TRUE, and a conjunction of `=` between plain
+/// columns is TRUE exactly when every column of each class is non-NULL and equal to the others,
+/// whichever spanning set of equalities states it. The other predicates are matched one to one.
+std::optional<std::vector<std::size_t>> same_relation(duckdb::ClientContext& context,
+                                                      flat_tree const& a,
+                                                      flat_tree const& b)
+{
+  auto leaf_of = match_leaves(context, a, b);
+  if (!leaf_of) { return std::nullopt; }
+  std::vector<unique_ptr<Expression>> b_predicates;
+  b_predicates.reserve(b.predicates.size());
+  for (auto const& predicate : b.predicates) {
+    b_predicates.push_back(remap_leaves(*predicate, *leaf_of));
+  }
+  auto const split_a = split(a.predicates);
+  auto const split_b = split(b_predicates);
+  auto classes_a     = classes_of(split_a.equalities);
+  auto classes_b     = classes_of(split_b.equalities);
+  if (!implied_by(split_a.equalities, classes_b) || !implied_by(split_b.equalities, classes_a) ||
+      !same_multiset(split_a.others, split_b.others)) {
+    return std::nullopt;
+  }
+  return leaf_of;
+}
+
+unique_ptr<Expression> remap_leaves(Expression const& expression,
+                                    std::span<std::size_t const> leaf_of)
+{
+  auto copy = expression.Copy();
+  duckdb::ExpressionIterator::VisitExpressionClassMutable(
+    copy, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& ref) {
+      auto& column       = ref->Cast<duckdb::BoundColumnRefExpression>();
+      auto const binding = column.Binding();
+      column.BindingMutable() =
+        ColumnBinding(TableIndex(leaf_of[binding.table_index.index]), binding.column_index);
+    });
+  return copy;
 }
 
 }  // namespace sirius::planner::flat

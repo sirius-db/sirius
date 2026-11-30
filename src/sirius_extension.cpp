@@ -3186,6 +3186,14 @@ static void SetEnableDelimAggregateReuse(ClientContext& context, SetScope scope,
                    params->enable_delim_aggregate_reuse);
 }
 
+static void SetEnableEqualJoinSharing(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                      = get_operator_params(context, scope);
+  params->enable_equal_join_sharing = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_EQUAL_JOIN_SHARING to {}",
+                   params->enable_equal_join_sharing);
+}
+
 static void SetEnableExistsMinmaxRewrite(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto* params                         = get_operator_params(context, scope);
@@ -3861,6 +3869,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_delim_aggregate_reuse),
                     SetEnableDelimAggregateReuse);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_equal_join_sharing",
+                    "compute two equal joins under one operator once, as a materialized CTE",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_equal_join_sharing),
+                    SetEnableEqualJoinSharing);
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_exists_minmax_rewrite",
