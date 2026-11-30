@@ -48,6 +48,8 @@ using sirius::test::execution_path;
  * In `pairs`, `CAST(p AS INTEGER)` and `i + j` overflow on row 2 only. In `signed_values`, `abs(x)`
  * overflows on row 0. In `doubles`, `CAST(d AS HUGEINT)` overflows on rows 5 and 6. In `grouped`,
  * `CAST(p AS INTEGER)` overflows on every row of the first row group, which holds no `'Zeta'`.
+ * `pairs` also exists as a parquet file and as a hive-partitioned parquet dataset with the single
+ * partition `part = 0`.
  */
 class NvrtcFilterSetFixture : public sirius::test::GpuExecutionFixture {
  public:
@@ -74,6 +76,8 @@ class NvrtcFilterSetFixture : public sirius::test::GpuExecutionFixture {
       " CASE WHEN range < 122880 THEN 'Alpha' ELSE 'Zeta' END AS s FROM range(245760);");
     run_ok("COPY (SELECT * FROM pairs) TO " + _dir.file_literal("pairs.parquet") +
            " (FORMAT PARQUET);");
+    run_ok("COPY (SELECT *, 0 AS part FROM pairs) TO " + _dir.file_literal("pairs_by_part") +
+           " (FORMAT PARQUET, PARTITION_BY (part));");
     run_ok("CHECKPOINT;");
     run_ok("SET gpu_execution = true;");
     _strategy.emplace(*con, sirius::expression_evaluator_strategy::NVRTC_JIT);
@@ -83,6 +87,13 @@ class NvrtcFilterSetFixture : public sirius::test::GpuExecutionFixture {
   [[nodiscard]] std::string parquet_pairs() const
   {
     return "read_parquet(" + _dir.file_literal("pairs.parquet") + ")";
+  }
+
+  /// The SQL that scans the hive-partitioned parquet copy of `pairs`.
+  [[nodiscard]] std::string partitioned_pairs() const
+  {
+    return "read_parquet(" + _dir.file_literal("pairs_by_part/*/*.parquet") +
+           ", hive_partitioning = true)";
   }
 
   /// Runs @p query on DuckDB's CPU execution and returns its result, which may hold an error.
@@ -146,6 +157,10 @@ TEST_CASE_METHOD(NvrtcFilterSetFixture,
                               "CAST(p AS INTEGER) = 100 AND r = 1"}) {
     queries.push_back("SELECT id FROM " + parquet_pairs() + " WHERE " + filters + ";");
   }
+  // A filter on the partition column makes the scan apply the others while it assembles the
+  // partition's columns.
+  queries.push_back("SELECT id, part FROM " + partitioned_pairs() +
+                    " WHERE CAST(p AS INTEGER) = 100 AND id < 2 AND part = 0;");
 
   for (auto const& query : queries) {
     expect_result_matches_cpu(query, execution_path::gpu);
