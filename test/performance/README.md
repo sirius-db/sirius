@@ -6,7 +6,7 @@ This directory contains benchmarking, profiling, and performance testing tools f
 
 The primary Python runner also supports `--benchmark scale_bench`. Omitting
 `--benchmark` keeps the existing TPC-H behavior (see [TPC-DS](#tpc-ds) for
-`--benchmark tpcds`); the legacy shell scripts in this directory remain
+`--benchmark tpcds`); the legacy runner shell scripts in this directory remain
 TPC-H-specific.
 
 ```bash
@@ -130,11 +130,28 @@ For iterative workloads that JSON profile describes the final result SELECT;
 `--benchmark tpcds` runs the 99 queries from DuckDB's `tpcds` extension
 (`--queries 1-10,14` selects a subset) with the DuckDB fallback disabled. The
 input is a parquet directory with `<table>.parquet` or `<table>/*.parquet` per
-table (e.g. from `test/tpcds_performance/generate_tpcds_data.sh` or DuckDB's
-`EXPORT DATABASE`), or a `.duckdb` file with `--data-source duckdb`. Profiles
+table (e.g. from `generate_tpcds_data.sh` or DuckDB's `EXPORT DATABASE`), or a
+`.duckdb` file with `--data-source duckdb`. Profiles
 and `--pin gpu|host|parquet` work as for TPC-H; pins cover the columns each
 query references. `--keep-going` records a failing query as `NaN` with
 `<engine>/q<N>/error.txt` instead of aborting the run (also useful for TPC-H).
+
+Generate data with DuckDB's `dsdgen()` (`--format duckdb` is the default;
+`--row-group-size` applies to parquet):
+
+```bash
+pixi run bash test/performance/generate_tpcds_data.sh 1 --format parquet
+pixi run bash test/performance/generate_tpcds_data.sh 100 --format parquet \
+  --output /data/tpcds_sf100_rg1m --row-group-size 1048576
+```
+
+CI runs SF1 with both engines and validation:
+
+```bash
+pixi run python test/performance/performance_test.py --benchmark tpcds \
+  --input test_datasets/tpcds_parquet_sf1 --config test/cpp/integration/integration.yaml \
+  --engine both --validation --iterations 2 --keep-going
+```
 
 `run_tpcds.sh` wraps this with the `bench/sf1000-repro` settings
 (`tpcds_sirius.yaml`, compressed pinning, `ast_jit`):
@@ -365,6 +382,13 @@ sirius,TOTAL,0,1.062193
 A query that failed or timed out records `nan` and is left out of the total rather than
 poisoning it; the run log says how many queries a short total covers.
 
+#### `comparison.txt`
+
+Every serial run ends by writing `comparison.txt`: each engine's first and last iteration per
+query, the DuckDB/Sirius speedup on the last iteration, and the `validation.csv` status when the
+run validated. Regenerate it for an existing run with
+`python test/performance/comparison_report.py <bench>`.
+
 #### `--pin parquet`
 
 A fourth pin tier alongside `gpu` / `host`. Instead of decoding and materialising columns, it
@@ -533,6 +557,8 @@ export SIRIUS_CONFIG_FILE=$(pwd)/test/cpp/integration/integration.yaml
   metadata.json                       # commit, branch, scale_factor, profile, precmd, engine, queries, pin
   queries/q<N>.sql                    # effective SQL after scale-aware rendering
   csv/runtimes.csv                    # engine,query,iteration,runtime_s
+  validation.csv                      # query,status (validated runs only)
+  comparison.txt                      # first/last iteration per engine, speedup, validation
   log_dir/sirius_<YYYY-MM-DD>.log     # combined Sirius spdlog (non-profile mode)
   <engine>/q<N>/result.txt            # fetched rows, one repr(row) per line (last iter wins)
   sirius/q<N>/sirius.log              # per-query log split (non-profile mode)

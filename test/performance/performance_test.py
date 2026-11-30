@@ -30,6 +30,7 @@ from decimal import Decimal
 from urllib.parse import urlsplit
 
 import duckdb
+from comparison_report import write_comparison
 from parquet_output import copy_statements, export_metadata, compare_exports
 from queries import (
     queries_for_scale_factor,
@@ -2923,15 +2924,17 @@ def _main(args, workload=None):
                 )
         log(f"Wrote {validation_csv}")
         log("Validation complete")
-        if workload is not None and any(
-            r["status"] != "success" for r in results.values()
-        ):
-            print_runtime_summary(runtime_csv)
-            raise SystemExit(
-                f"{args.benchmark} validation failed; inspect {validation_csv}"
-            )
 
     print_runtime_summary(runtime_csv)
+    log(f"Wrote {write_comparison(benchmark_dir)}")
+    if (
+        do_validate
+        and workload is not None
+        and any(r["status"] != "success" for r in results.values())
+    ):
+        raise SystemExit(
+            f"{args.benchmark} validation failed; inspect {validation_csv}"
+        )
 
 
 def main():

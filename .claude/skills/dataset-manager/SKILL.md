@@ -66,7 +66,7 @@ Notes:
 
 | Field | Value |
 |-------|-------|
-| Script | `test/tpcds_performance/generate_tpcds_data.sh` |
+| Script | `test/performance/generate_tpcds_data.sh` |
 | Default format | `duckdb` |
 | Formats | `duckdb`, `parquet` |
 | Default output (duckdb) | `test_datasets/tpcds_sf<SF>.duckdb` |
@@ -74,11 +74,13 @@ Notes:
 | Prerequisites | `sirius-duckdb/build/release/duckdb` |
 
 ```bash
-cd test/tpcds_performance && bash generate_tpcds_data.sh <SF> --format <FORMAT> [--output <path>]
+cd test/performance && bash generate_tpcds_data.sh <SF> --format <FORMAT> [--output <path>] [--row-group-size <rows>]
 ```
 
 Notes:
-- Also extracts TPC-DS query files to `test/tpcds_performance/queries/q{1..99}.sql`
+- Uses DuckDB's `tpcds` extension `dsdgen()`; parquet output is one `<table>.parquet` per table
+- `--row-group-size` (parquet only) sets rows per row group; DuckDB rounds it up to a multiple of 2048
+- No query files are written: `performance_test.py --benchmark tpcds` reads the 99 queries from the extension
 
 ## Prerequisites
 

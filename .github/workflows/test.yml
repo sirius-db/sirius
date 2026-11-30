@@ -72,6 +72,8 @@ jobs:
             -s test/performance -p 'test_throughput_validation.py'
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
             -s test/performance -p 'test_performance_test_s3.py'
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/performance -p 'test_comparison_report.py'
 
       - name: Test Simpatico cache identity without a GPU
         run: |
@@ -397,7 +399,7 @@ jobs:
           chmod -R a+r test_datasets/
           mkdir -p test_datasets/tpch_parquet_sf1
           ./sirius-duckdb/build/release/duckdb -f scripts/tpch_to_parquet.sql
-          ./test/tpcds_performance/generate_tpcds_data.sh 1 --format parquet
+          ./test/performance/generate_tpcds_data.sh 1 --format parquet
 
       - name: TPC-H performance snapshot
         id: tpch
@@ -436,8 +438,10 @@ jobs:
           SIRIUS_CONFIG_FILE: ${{ github.workspace }}/test/cpp/integration/integration.yaml
           PARQUET_DIR: ${{ github.workspace }}/test_datasets/tpcds_parquet_sf1
         run: |
-          ./test/tpcds_performance/benchmark_and_validate.sh 1
-          RUN_DIR=$(ls -td runs/*/ | head -1)
+          python test/performance/performance_test.py --benchmark tpcds \
+            --input test_datasets/tpcds_parquet_sf1 --config "$SIRIUS_CONFIG_FILE" \
+            --engine both --validation --iterations 2 --keep-going --output runs/tpcds || true
+          RUN_DIR=$(ls -td runs/tpcds/tpcds_*/ | head -1)
           echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
           {
             echo "## TPC-DS Performance (SF1)"
