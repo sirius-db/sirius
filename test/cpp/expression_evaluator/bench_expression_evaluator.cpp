@@ -27,6 +27,8 @@
 //                (LA/LN/LD/LF chain depth, LW output count, LC/LO conjunct count, LK CASE arms,
 //                LX filter selectivity, LG operand cost behind a selective AND operand,
 //                LI IN list length)
+//   FS           the AND of a scan's Filter Set (`_set`) beside the same AND as the predicate of a
+//                FILTER operator (`_filter`)
 //   H            TPC-H projection lists and predicates, named H<query>_...
 //   DS           TPC-DS projection lists and predicates over nullable columns, named DS<query>_...
 //
@@ -1167,6 +1169,8 @@ struct bench_case {
   std::function<std::vector<node_ptr>()> build;
   // The input columns a filter case gathers for the surviving rows.
   std::vector<cudf::size_type> gather;
+  // Whether the predicate is the AND of a scan's Filter Set rather than that of a FILTER operator.
+  bool filter_set{false};
 };
 
 // Collects cases as they are declared.
@@ -1204,6 +1208,15 @@ class case_list {
                       case_kind::filter_cols,
                       [build = std::move(build)]() { return list(build()); },
                       std::move(indices)});
+  }
+
+  // The predicate of `build` twice, gathering column 0: as the AND of a scan's Filter Set
+  // (`<name>_set`) and as the predicate of a FILTER operator (`<name>_filter`).
+  void filter_set_and_twin(std::string const& name, std::function<node_ptr()> const& build)
+  {
+    filter(name + "_set", build);
+    _cases.back().filter_set = true;
+    filter(name + "_filter", build);
   }
 
   [[nodiscard]] std::vector<bench_case> release() { return std::move(_cases); }
@@ -1533,6 +1546,28 @@ void add_ladder_cases(case_list& cases)
   });
   cases.filter("LG_rare_and_costly", [] {
     return conj_and(list(cmp(ct::lt, ref(col::key(0)), make_int_const(10)),
+                         cmp(ct::ge, year_of(col::o_orderdate), make_bigint_const(1993)),
+                         cmp(ct::gt, double_chain(8), make_double_const(0.0)),
+                         cmp(ct::gt, ref(col::sum_sales), ref(col::sum_sales2))));
+  });
+
+  // The AND of a Filter Set drops Overflow Poison where another filter excludes the row, which
+  // changes the kernel only after a filter that can overflow: the checked addition of F09 before
+  // and after a cheap comparison, and before the costly operands of LG_rare_and_costly. Each has
+  // the same AND in a FILTER operator as its twin.
+  auto checked_sum = [] {
+    return cmp(
+      ct::gt, bin(fid::add, ref_int32_nullable(), ref_int32(), t_int), make_int_const(1'000'000));
+  };
+  cases.filter_set_and_twin("FS01_checked_first", [checked_sum] {
+    return conj_and(list(checked_sum(), cmp(ct::lt, ref(col::key(1)), make_int_const(930))));
+  });
+  cases.filter_set_and_twin("FS02_checked_last", [checked_sum] {
+    return conj_and(list(cmp(ct::lt, ref(col::key(1)), make_int_const(930)), checked_sum()));
+  });
+  cases.filter_set_and_twin("FS03_checked_then_costly", [checked_sum] {
+    return conj_and(list(checked_sum(),
+                         cmp(ct::lt, ref(col::key(0)), make_int_const(10)),
                          cmp(ct::ge, year_of(col::o_orderdate), make_bigint_const(1993)),
                          cmp(ct::gt, double_chain(8), make_double_const(0.0)),
                          cmp(ct::gt, ref(col::sum_sales), ref(col::sum_sales2))));
@@ -2367,14 +2402,18 @@ measurement run_case(bench_case const& bc,
     owned.push_back(std::move(e));
   }
   auto make_evaluator = [&] {
-    return std::make_unique<sirius::expression_evaluator>(
-      owned,
-      mr,
-      ::cuda::stream_ref{stream.value()},
-      sirius::expression_query_policy{.strategy                    = strategy,
-                                      .nvrtc_jit_fuse_multiply_add = config.fuse_multiply_add},
-      sirius::expression_evaluator::default_min_ast_size,
-      /*like_swar_fastpath=*/true);
+    auto const construct = [&](auto const& expressions) {
+      return std::make_unique<sirius::expression_evaluator>(
+        expressions,
+        mr,
+        ::cuda::stream_ref{stream.value()},
+        sirius::expression_query_policy{.strategy                    = strategy,
+                                        .nvrtc_jit_fuse_multiply_add = config.fuse_multiply_add},
+        sirius::expression_evaluator::default_min_ast_size,
+        /*like_swar_fastpath=*/true);
+    };
+    return bc.filter_set ? construct(sirius::filter_set_predicate{owned.front().get()})
+                         : construct(owned);
   };
   auto evaluate = [&](sirius::expression_evaluator& exec) -> std::unique_ptr<cudf::table> {
     return bc.kind == case_kind::project ? exec.evaluate(in.view) : exec.select(in.view, bc.gather);
