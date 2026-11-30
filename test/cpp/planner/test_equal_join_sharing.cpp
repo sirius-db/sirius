@@ -442,3 +442,33 @@ TEST_CASE_METHOD(equal_join_fixture,
       "FROM nation");
   }
 }
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal join sharing tells a floating-point zero from its negation",
+                 "[planner][equal_join_sharing]")
+{
+  // `-0.0` and `0.0` compare equal as values, but `atan2` and division see the sign: these sides
+  // keep different rows.
+  auto const side = [](std::string const& zero) {
+    return "SELECT ps_partkey FROM partsupp, supplier, nation WHERE " + q11_where + " AND atan2(" +
+           zero + ", -ps_availqty) < 0";
+  };
+  SECTION("in a predicate")
+  {
+    check_declined(side("'-0.0'::DOUBLE") + " UNION ALL " + side("CAST(0 AS DOUBLE)"));
+    check_declined(side("CAST(0 AS DOUBLE)") + " UNION ALL " + side("'-0.0'::DOUBLE"));
+  }
+  SECTION("in an output column computed below the join")
+  {
+    auto const output = [](std::string const& zero) {
+      return "SELECT ps_partkey, v FROM (SELECT ps_partkey, ps_suppkey, 1 / (" + zero +
+             " * ps_availqty) AS v FROM partsupp) p, supplier, nation WHERE " + q11_where;
+    };
+    check_declined(output("'-0.0'::DOUBLE") + " UNION ALL " + output("CAST(0 AS DOUBLE)"));
+  }
+  SECTION("but matches other floating-point constants, and a zero that is only compared")
+  {
+    // `< 0` compares with a DOUBLE zero, whose sign a comparison ignores.
+    CHECK(share(side("0.5::DOUBLE") + " UNION ALL " + side("0.5::DOUBLE")).removed == 1);
+  }
+}

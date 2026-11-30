@@ -101,7 +101,12 @@ bool same_rows(duckdb::ClientContext& context, leaf const& a, leaf const& b);
 
 std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expression);
 
-/// Equal, or the same comparison with its operands swapped.
+/// Whether @p a and @p b are the same expression. Unlike `Expression::Equals`, a floating-point
+/// zero is not taken for its negation: an expression that reads a floating-point zero constant
+/// other than as an operand of a comparison (where `-0.0 = 0.0`) is never proven the same.
+[[nodiscard]] bool same_expression(duckdb::Expression const& a, duckdb::Expression const& b);
+
+/// The same expression (`same_expression`), or the same comparison with its operands swapped.
 bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
 
 /// `x = y` between two plain columns.

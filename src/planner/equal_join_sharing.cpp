@@ -141,7 +141,8 @@ std::optional<sharing> orient(region const& kept,
     auto const wanted = flat::remap_leaves(*value->second, leaf_of);
     std::optional<idx_t> source;
     for (std::size_t j = 0; j < kept_values.size() && !source; ++j) {
-      if (edit.kept_types[j] == edit.dropped_types[i] && kept_values[j]->Equals(*wanted)) {
+      if (edit.kept_types[j] == edit.dropped_types[i] &&
+          flat::same_expression(*kept_values[j], *wanted)) {
         source = j;
       }
     }

@@ -16,9 +16,11 @@
 
 #include "planner/sirius_plan_flat_tree.hpp"
 
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -353,19 +355,64 @@ std::vector<ColumnBinding> columns_read(Expression const& expression)
   return read;
 }
 
+namespace {
+
+/// Whether @p constant is a value `Expression::Equals` holds equal to a different one: a
+/// floating-point zero, equal as a value to its negation although `atan2` and division tell them
+/// apart, or a nested value that may hold one.
+bool may_be_signed_zero(duckdb::BoundConstantExpression const& constant)
+{
+  auto const& value = constant.GetValue();
+  auto const& type  = value.type();
+  if (type.id() == duckdb::LogicalTypeId::FLOAT || type.id() == duckdb::LogicalTypeId::DOUBLE) {
+    return !value.IsNull() && value.GetValue<double>() == 0.0;
+  }
+  return type.IsNested() && (duckdb::TypeVisitor::Contains(type, duckdb::LogicalTypeId::FLOAT) ||
+                             duckdb::TypeVisitor::Contains(type, duckdb::LogicalTypeId::DOUBLE));
+}
+
+/// Whether @p expression reads a constant `may_be_signed_zero` where its sign can show. A
+/// comparison holds `-0.0` equal to `0.0`, so a constant compared directly is no such read.
+bool has_signed_zero(Expression const& expression)
+{
+  if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+    return may_be_signed_zero(expression.Cast<duckdb::BoundConstantExpression>());
+  }
+  bool const compared = duckdb::BoundComparisonExpression::IsComparison(expression);
+  bool found          = false;
+  duckdb::ExpressionIterator::EnumerateChildren(expression, [&](Expression const& child) {
+    if (found || (compared && child.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT)) {
+      return;
+    }
+    found = has_signed_zero(child);
+  });
+  return found;
+}
+
+}  // namespace
+
+/// `Expression::Equals` compares constants as values, which holds `-0.0` equal to `0.0`. When it
+/// finds @p a and @p b equal, a zero constant in @p a has its counterpart in @p b, whose sign may
+/// differ, so such expressions are not proven the same unless the zero is only compared.
+bool same_expression(Expression const& a, Expression const& b)
+{
+  return a.Equals(b) && !has_signed_zero(a);
+}
+
 /// Equal, or the same comparison with its operands swapped.
 bool same_predicate(Expression const& a, Expression const& b)
 {
   using duckdb::BoundComparisonExpression;
-  if (a.Equals(b)) { return true; }
+  if (same_expression(a, b)) { return true; }
   if (!BoundComparisonExpression::IsComparison(a) || !BoundComparisonExpression::IsComparison(b) ||
       b.GetExpressionType() != duckdb::FlipComparisonExpression(a.GetExpressionType())) {
     return false;
   }
   auto const& fa = a.Cast<duckdb::BoundFunctionExpression>();
   auto const& fb = b.Cast<duckdb::BoundFunctionExpression>();
-  return BoundComparisonExpression::Left(fa).Equals(BoundComparisonExpression::Right(fb)) &&
-         BoundComparisonExpression::Right(fa).Equals(BoundComparisonExpression::Left(fb));
+  return same_expression(BoundComparisonExpression::Left(fa),
+                         BoundComparisonExpression::Right(fb)) &&
+         same_expression(BoundComparisonExpression::Right(fa), BoundComparisonExpression::Left(fb));
 }
 
 /// `x = y` between two plain columns.
