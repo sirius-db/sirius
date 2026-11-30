@@ -88,6 +88,17 @@ jobs:
           sdk_source="$PAIMON_CI_ROOT/source"
           sdk_build="$PAIMON_CI_ROOT/sdk-build"
           sdk_prefix="$PAIMON_CI_ROOT/install"
+          # Paimon's bundled dependency patch checks run lsdiff during configure.
+          sdk_tools="$PAIMON_CI_ROOT/tools"
+          patchutils="$PAIMON_CI_ROOT/patchutils.deb"
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            https://archive.ubuntu.com/ubuntu/pool/main/p/patchutils/patchutils_0.4.2-1build3_amd64.deb \
+            --output "$patchutils"
+          printf '%s  %s\n' 412c012d534db9c654bca7858f28962c58e9e8210062dfd0e429ea6f66b61339 "$patchutils" \
+            | sha256sum --check -
+          dpkg-deb --extract "$patchutils" "$sdk_tools"
+          export PATH="$sdk_tools/usr/bin:$PATH"
+          lsdiff --version | tee "$REPORT_DIR/lsdiff-version.txt"
           git init "$sdk_source"
           git -C "$sdk_source" fetch --depth=1 https://github.com/apache/paimon-cpp.git "$PAIMON_REVISION"
           git -C "$sdk_source" checkout --detach FETCH_HEAD
