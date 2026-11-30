@@ -19,10 +19,15 @@ CONDA_OVERRIDE_CUDA=13 pixi exec --spec rattler-build -- rattler-build build \
   --output-dir output
 ```
 
-Use `cuda_version=12` for the CUDA 12 packages. The static package builds RAPIDS
-and the other dependencies from source with vcpkg, which takes hours; dependency
-builds can be cached across runs by setting `VCPKG_BINARY_SOURCES` in the
-environment, for example `clear;files,$HOME/.cache/vcpkg,readwrite`.
+Use `cuda_version=12` for the CUDA 12 packages. `rapids_version` (see
+`variants.yaml`) selects the RAPIDS release; for a nightly build, add
+`--variant rapids_version=26.12 --channel rapidsai-nightly --channel rapidsai --channel conda-forge`.
+The `rapidsai` channel is required: conda-forge does not carry libcudf or libcuvs.
+
+The static package builds RAPIDS and the other dependencies from source with
+vcpkg, which takes hours; dependency builds can be cached across runs by setting
+`VCPKG_BINARY_SOURCES` in the environment, for example
+`clear;files,$HOME/.cache/vcpkg,readwrite`.
 
 The recipe pins the glibc sysroot to 2.28, the floor shared with the RAPIDS
 packages.
