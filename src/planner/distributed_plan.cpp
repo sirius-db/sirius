@@ -34,6 +34,7 @@
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
+#include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
@@ -437,8 +438,14 @@ struct rewriter {
         install_sort_boundaries(sample, sink, service, stream(), *gpu);
         // SORT_PARTITION splits what arrives on this rank's boundaries, which its SORT_SAMPLE
         // stores after the all-gather: a rank that has stored its own may send before then.
-        partition.children[0]->Cast<op::sirius_physical_exchange_source>().hold_until(
-          [&sample] { return sample.boundaries_computed(); });
+        auto& source = partition.children[0]->Cast<op::sirius_physical_exchange_source>();
+        source.hold_until([&sample] { return sample.boundaries_computed(); });
+        // The exchange cut every run of every rank into one piece per rank. SORT_PARTITION takes
+        // the pieces a local run's worth at a time, and leaves each range one run of them.
+        if (auto const& local = order.Cast<op::sirius_physical_order>();
+            local.run_coalescing_enabled()) {
+          source.group_batches(local.run_limits().max_run_bytes);
+        }
         return done(placement::ranged);
       }
 

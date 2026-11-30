@@ -21,6 +21,7 @@
 #include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
@@ -30,6 +31,8 @@
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
 
+#include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -61,6 +64,8 @@ struct sirius_physical_exchange_source::state {
   cucascade::memory::memory_space* gpu = nullptr;
   /// Whether a task has taken any batch from this source.
   bool delivered = false;
+  /// Decoded bytes of the batches one task takes (see group_batches()); 0: one batch per task.
+  std::size_t group_bytes = 0;
 
   state(std::set<exchange::rank_t> sender_ranks, bool is_ordered)
     : senders(std::move(sender_ranks)), ordered(is_ordered)
@@ -74,6 +79,42 @@ struct sirius_physical_exchange_source::state {
   [[nodiscard]] bool unordered_empty() const
   {
     return queue.empty() && (repo == nullptr || repo->total_size() == 0);
+  }
+
+  /// Under mutex. Whether a task takes a group of the repository's batches.
+  [[nodiscard]] bool grouped() const
+  {
+    return group_bytes != 0 && repo != nullptr && queue.empty() && repo->total_size() != 0;
+  }
+
+  /// Under mutex, with grouped(). The ids of the next task's batches: the queued ones in arrival
+  /// order up to group_bytes, the first whatever its size. Empty while they are fewer than a
+  /// group and a sender is still running.
+  [[nodiscard]] std::vector<std::uint64_t> next_group() const
+  {
+    std::vector<std::uint64_t> ids;
+    std::size_t bytes = 0;
+    bool full         = false;
+    for (auto const id : repo->get_batch_ids()) {
+      auto const batch = repo->get_data_batch_by_id(id);
+      if (!batch) { continue; }
+      // The decoded size needs the batch's read lock, which a spill in flight holds. Such a
+      // batch is not waited for under the mutex: it counts as a whole group, so it ends the
+      // group before it or is a task of its own.
+      std::size_t size = group_bytes;
+      if (auto const read_only = batch->try_to_read_only();
+          read_only && read_only->get_data() != nullptr) {
+        size = read_only->get_data()->get_uncompressed_data_size_in_bytes();
+      }
+      if (!ids.empty() && size > group_bytes - std::min(bytes, group_bytes)) {
+        full = true;
+        break;
+      }
+      ids.push_back(id);
+      bytes = memory::saturating_add(bytes, size);
+    }
+    if (bytes < group_bytes && !full && !all_ended()) { ids.clear(); }
+    return ids;
   }
 
   /// Under mutex. The stream ended having brought nothing: one empty batch is still owed, as a
@@ -209,6 +250,12 @@ void sirius_physical_exchange_source::hold_until(std::function<bool()> ready)
   _ready = std::move(ready);
 }
 
+void sirius_physical_exchange_source::group_batches(std::size_t bytes)
+{
+  std::lock_guard lock{_state->mutex};
+  _state->group_bytes = bytes;
+}
+
 void sirius_physical_exchange_source::set_pipeline(
   std::shared_ptr<pipeline::sirius_pipeline> pipeline)
 {
@@ -266,9 +313,10 @@ std::optional<task_creation_hint> sirius_physical_exchange_source::get_next_task
   {
     std::lock_guard lock{_state->mutex};
     bind_repository();
-    bool const has_batch = !_state->unordered_empty() ||
-                           (_state->all_ended() && !_state->held.empty()) ||
-                           _state->owes_empty_batch();
+    bool const queued =
+      _state->grouped() ? !_state->next_group().empty() : !_state->unordered_empty();
+    bool const has_batch =
+      queued || (_state->all_ended() && !_state->held.empty()) || _state->owes_empty_batch();
     if (_state->error || (released && has_batch)) {
       return task_creation_hint{TaskCreationHint::READY, this};
     }
@@ -306,6 +354,12 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_in
     if (!_state->queue.empty()) {
       batches.push_back(std::move(_state->queue.front()));
       _state->queue.pop_front();
+    } else if (_state->grouped()) {
+      for (auto const id : _state->next_group()) {
+        if (auto batch = _state->repo->pop_data_batch_by_id(id)) {
+          batches.push_back(std::move(batch));
+        }
+      }
     } else if (auto batch = _state->repo ? _state->repo->pop_next_data_batch() : nullptr) {
       batches.push_back(std::move(batch));
     } else if (_state->all_ended() && !_state->held.empty()) {
