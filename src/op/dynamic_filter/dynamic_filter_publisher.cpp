@@ -276,9 +276,9 @@ fanout_counts fan_out(dynamic_filter_publish_plan const& plan,
   return counts;
 }
 
-void merge_across_ranks(cross_rank_filter_merge& merge,
-                        std::vector<key_filters>& per_key,
-                        ::cuda::stream_ref stream);
+void merge_across_workers(cross_worker_filter_merge& merge,
+                          std::vector<key_filters>& per_key,
+                          ::cuda::stream_ref stream);
 void merge_without_filters(dynamic_filter_publish_plan const& plan) noexcept;
 
 }  // namespace
@@ -423,10 +423,10 @@ struct dynamic_filter_publication_session::state {
         settled = accumulation_result;
         record(outcome);
         complete(*settled, true);
-        leave_merge = plan.cross_rank_merge() != nullptr && !std::exchange(merge_started, true);
+        leave_merge = plan.cross_worker_merge() != nullptr && !std::exchange(merge_started, true);
       }
     }
-    // The other ranks wait on this rank's share of each key's merge, which it ended without.
+    // The other workers wait on this worker's share of each key's merge, which it ended without.
     if (leave_merge) { merge_without_filters(plan); }
     if (settled) {
       sirius::log::log_noexcept([&] {
@@ -505,12 +505,12 @@ struct dynamic_filter_publication_session::state {
           filter->set_estimated_selectivity(*estimated_selectivity[index]);
         }
       }
-      if (auto* merge = plan.cross_rank_merge()) {
+      if (auto* merge = plan.cross_worker_merge()) {
         {
           std::scoped_lock lock(mutex);
           merge_started = true;
         }
-        merge_across_ranks(*merge, per_key, stream);
+        merge_across_workers(*merge, per_key, stream);
       }
       std::optional<std::chrono::steady_clock::duration> latency;
       auto const counts = fan_out(plan, producers, per_key, [&] {
@@ -587,7 +587,7 @@ struct dynamic_filter_publication_session::state {
   // owed and has not run.
   std::optional<std::uint64_t> pending_publication;
   phase current = phase::OPEN;
-  /// Distributed: this rank has started its part in every key's merge, with filters or without.
+  /// Distributed: this worker has started its part in every key's merge, with filters or without.
   bool merge_started  = false;
   bool sealed         = false;
   bool input_closed   = false;
@@ -667,16 +667,16 @@ void dynamic_filter_publication_session::restrict_replicas_to(
   if (!operation.plan.enabled()) { operation.complete(completion::SKIPPED); }
 }
 
-void dynamic_filter_publication_session::set_cross_rank_merge(
-  std::shared_ptr<cross_rank_filter_merge> merge, dynamic_filter_publication_policy policy)
+void dynamic_filter_publication_session::set_cross_worker_merge(
+  std::shared_ptr<cross_worker_filter_merge> merge, dynamic_filter_publication_policy policy)
 {
   std::scoped_lock lock(_state->mutex);
   if (_state->sealed) {
     throw std::logic_error(
-      "[dynamic_filter_publication_session::set_cross_rank_merge] the plan cannot change during "
+      "[dynamic_filter_publication_session::set_cross_worker_merge] the plan cannot change during "
       "execution");
   }
-  _state->plan.set_cross_rank_merge(std::move(merge), policy);
+  _state->plan.set_cross_worker_merge(std::move(merge), policy);
 }
 
 void dynamic_filter_publication_session::seal_plan() noexcept
@@ -1095,9 +1095,9 @@ namespace {
 /**
  * @brief Hands every admitted key's membership filter to @p merge and takes back the merged ones.
  */
-void merge_across_ranks(cross_rank_filter_merge& merge,
-                        std::vector<key_filters>& per_key,
-                        ::cuda::stream_ref stream)
+void merge_across_workers(cross_worker_filter_merge& merge,
+                          std::vector<key_filters>& per_key,
+                          ::cuda::stream_ref stream)
 {
   std::vector<std::shared_ptr<sirius_dynamic_filter>> membership;
   membership.reserve(per_key.size());
@@ -1110,15 +1110,15 @@ void merge_across_ranks(cross_rank_filter_merge& merge,
   }
 }
 
-/// Distributed: this rank's share of every key's merge when it publishes nothing, so the other
-/// ranks drop each key's filter at once instead of at the merge timeout.
+/// Distributed: this worker's share of every key's merge when it publishes nothing, so the other
+/// workers drop each key's filter at once instead of at the merge timeout.
 ///
-/// Without waiting for the other ranks, since this rank keeps nothing from the merge: the caller
-/// finalizes a pipeline, and may be the exchange's engine thread delivering an end of stream, which
-/// a waiting merge would itself need to move its messages.
+/// Without waiting for the other workers, since this worker keeps nothing from the merge: the
+/// caller finalizes a pipeline, and may be the exchange's engine thread delivering an end of
+/// stream, which a waiting merge would itself need to move its messages.
 void merge_without_filters(dynamic_filter_publish_plan const& plan) noexcept
 {
-  if (auto* merge = plan.cross_rank_merge()) { merge->leave(); }
+  if (auto* merge = plan.cross_worker_merge()) { merge->leave(); }
 }
 
 }  // namespace
@@ -1140,7 +1140,7 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   }
   dynamic_filter_publication_outcome outcome;
 
-  // With publish_when_empty_or_drained neither shortcut applies: a cross-rank merge waits on this
+  // With publish_when_empty_or_drained neither shortcut applies: a cross-worker merge waits on this
   // process's part, so an empty build contributes an empty Bloom and still publishes the others'.
   auto const& policy = plan.policy();
   if (build_view.num_rows() == 0 && !policy.publish_when_empty_or_drained) {
@@ -1186,10 +1186,10 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   auto const bloom_keys    = policy.fixed_bloom_keys;
 
   // A key range is worth its reduction only where a consumer asked for one: a scan of Parquet
-  // files, which knows the bounds of a block of values before it reads the block. A cross-rank
-  // merge adds the other ranks' keys to the filter, which this rank's bounds would not cover.
+  // files, which knows the bounds of a block of values before it reads the block. A cross-worker
+  // merge adds the other workers' keys to the filter, which this worker's bounds would not cover.
   std::vector<bool> key_range_wanted(admitted_keys.size(), false);
-  if (policy.emit_key_ranges && plan.cross_rank_merge() == nullptr) {
+  if (policy.emit_key_ranges && plan.cross_worker_merge() == nullptr) {
     for (auto const& target : probe_targets) {
       if (!target_accepts_filters(target) || !target.filter_set->key_ranges_requested()) {
         continue;
@@ -1205,7 +1205,7 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   // Build columns restored from a narrowed carrier; filters copy from them asynchronously on
   // `stream`, so they must outlive the synchronize below.
   std::vector<std::unique_ptr<cudf::column>> restored_build_columns;
-  // Distributed: a failure before the merge must still take this rank's part in it.
+  // Distributed: a failure before the merge must still take this worker's part in it.
   bool merge_started = false;
 
   try {
@@ -1421,9 +1421,9 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
         choice);
     }
 
-    if (auto* merge = plan.cross_rank_merge()) {
+    if (auto* merge = plan.cross_worker_merge()) {
       merge_started = true;
-      merge_across_ranks(*merge, per_key, stream);
+      merge_across_workers(*merge, per_key, stream);
     }
 
     // Finish construction and replication before publishing to independent consumer streams.
@@ -1489,7 +1489,7 @@ void dynamic_filter_publication_session::finish_input() noexcept
     operation.seal();
     operation.input_closed = true;
     if (operation.current == state::phase::OPEN) {
-      merge = operation.plan.enabled() && operation.plan.cross_rank_merge() != nullptr;
+      merge = operation.plan.enabled() && operation.plan.cross_worker_merge() != nullptr;
       if (merge) {
         operation.current = state::phase::PUBLISHING;
       } else {
@@ -1502,8 +1502,8 @@ void dynamic_filter_publication_session::finish_input() noexcept
     operation.abandon_pending_publication();
   }
   if (merge) {
-    // Every other rank waits on this rank's share of each key's merge. This rank never saw a whole
-    // build, so it may hold keys: it sends no filter, never an empty one.
+    // Every other worker waits on this worker's share of each key's merge. This worker never saw a
+    // whole build, so it may hold keys: it sends no filter, never an empty one.
     merge_without_filters(operation.plan);
     std::scoped_lock lock(operation.mutex);
     operation.complete(completion::SKIPPED);

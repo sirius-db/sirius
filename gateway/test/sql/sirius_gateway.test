@@ -1,5 +1,5 @@
 # name: test/sql/sirius_gateway.test
-# description: the gateway over CPU ranks: plain DuckDB with quack_serve, no Sirius
+# description: the gateway over CPU workers: plain DuckDB with quack_serve, no Sirius
 # group: [sirius_gateway]
 
 require sirius_gateway
@@ -12,24 +12,24 @@ set ignore_error_messages
 statement ok
 SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
 
-# CPU ranks have no sirius_distributed_query_id; a variable shows the number each rank got.
+# CPU workers have no sirius_distributed_query_id; a variable shows the number each worker got.
 statement ok
 SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
 
 statement ok
 SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway';
 
-# With no ranks, a statement waits sirius_gateway_join_wait seconds for some to register.
+# With no workers, a statement waits sirius_gateway_join_wait seconds for some to register.
 statement ok
 SET GLOBAL sirius_gateway_join_wait = 0;
 
 statement error
 FROM sirius_gateway_run('SELECT 1');
 ----
-no ranks
+no workers
 
-# With no ranks, a catalog read is answered from the gateway's own catalog; repeated column
-# names are renamed there as Quack renames them on the way from a rank.
+# With no workers, a catalog read is answered from the gateway's own catalog; repeated column
+# names are renamed there as Quack renames them on the way from a worker.
 query II
 FROM sirius_gateway_run('SELECT 1 AS a, 2 AS a FROM duckdb_settings() LIMIT 1');
 ----
@@ -40,7 +40,7 @@ SELECT count(*) FROM sirius_gateway_start(2, quack_base_port := 19500) WHERE sta
 ----
 2
 
-# Every rank runs every statement, numbered in order; rank 0's result comes back.
+# Every worker runs every statement, numbered in order; worker 0's result comes back.
 statement ok
 FROM sirius_gateway_run('CREATE VIEW v AS SELECT 42 AS x');
 
@@ -49,7 +49,7 @@ FROM sirius_gateway_run('SELECT getvariable(''sirius_query_id''), (FROM v)');
 ----
 2	42
 
-# Every rank got the same number, not only rank 0: a rank with another one fails alone.
+# Every worker got the same number, not only worker 0: a worker with another one fails alone.
 statement ok
 FROM sirius_gateway_run('SELECT CASE WHEN getvariable(''sirius_query_id'') = 3 THEN 1 ELSE error(''query id '' || getvariable(''sirius_query_id'')) END');
 
@@ -58,7 +58,7 @@ FROM sirius_gateway_log();
 ----
 1	CREATE VIEW v AS SELECT 42 AS x
 
-# Failing on every rank is an ordinary error, and the ranks keep serving.
+# Failing on every worker is an ordinary error, and the workers keep serving.
 statement error
 FROM sirius_gateway_run('FROM missing_table');
 ----
@@ -89,12 +89,12 @@ FROM sirius_gateway_run('SELECT count(*), count(DISTINCT k) FROM t');
 ----
 20	20
 
-# A statement that succeeds on some ranks only leaves them out of step: the gateway reports it,
-# then restarts the ranks and replays the DDL log before the next statement.
+# A statement that succeeds on some workers only leaves them out of step: the gateway reports it,
+# then restarts the workers and replays the DDL log before the next statement.
 statement error
-FROM sirius_gateway_run('SELECT CASE WHEN (SELECT port FROM quack_server_list()) = 19501 THEN error(''only rank 1'') ELSE 1 END');
+FROM sirius_gateway_run('SELECT CASE WHEN (SELECT port FROM quack_server_list()) = 19501 THEN error(''only worker 1'') ELSE 1 END');
 ----
-ranks disagree
+workers disagree
 
 query II
 FROM sirius_gateway_run('SELECT (FROM v), (SELECT count(*) FROM t)');
@@ -109,7 +109,7 @@ FROM sirius_gateway_run('FROM v');
 ----
 42
 
-# A statement past the timeout is cancelled on every rank; the ranks keep serving.
+# A statement past the timeout is cancelled on every worker; the workers keep serving.
 statement ok
 SET sirius_gateway_statement_timeout = 1;
 
@@ -135,7 +135,7 @@ SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up';
 ----
 2
 
-# Clients reach the gateway over Quack; the router sends their statements to every rank.
+# Clients reach the gateway over Quack; the router sends their statements to every worker.
 statement ok
 SET GLOBAL quack_authorization_function = 'sirius_gateway_route';
 
@@ -159,31 +159,31 @@ SELECT count(*) FROM sirius_gateway_status();
 2
 
 statement error con2
-SET sirius_exchange_rank = 1;
+SET sirius_exchange_worker = 1;
 ----
-set on every rank by the gateway
+set on every worker by the gateway
 
 statement error con2
 SET gpu_execution = false;
 ----
-set on every rank by the gateway
+set on every worker by the gateway
 
 statement error con2
 SET sirius_exchange_host_staging = 'always';
 ----
-set on every rank by the gateway
+set on every worker by the gateway
 
 statement error con2
 SET sirius_distributed_query_id = 5;
 ----
-set on every rank by the gateway
+set on every worker by the gateway
 
 statement error con2
-SET sirius_gateway_min_ranks = 5;
+SET sirius_gateway_min_workers = 5;
 ----
 can only be set on the gateway's console
 
-# A client's transaction stays in its own gateway session; the shared rank sessions never see it.
+# A client's transaction stays in its own gateway session; the shared worker sessions never see it.
 query I
 SELECT sirius_gateway_route('', 'BEGIN TRANSACTION; SELECT 1; COMMIT') = 'BEGIN TRANSACTION' || chr(10) || ';' || chr(10) || 'FROM sirius_gateway_run(''SELECT 1'');' || chr(10) || 'COMMIT' || chr(10) || ';' || chr(10);
 ----
@@ -198,7 +198,7 @@ true
 # Text that does not parse is refused whole: run as written, the client's gateway session would
 # execute the statements before the bad one, unrouted.
 statement error
-SELECT sirius_gateway_route('', 'SET GLOBAL sirius_gateway_min_ranks = 7; THIS IS NOT SQL');
+SELECT sirius_gateway_route('', 'SET GLOBAL sirius_gateway_min_workers = 7; THIS IS NOT SQL');
 ----
 syntax error
 
@@ -229,7 +229,7 @@ FROM quack_query('quack:127.0.0.1:19500', 'SELECT 1');
 gateway's console
 
 statement error con2
-CALL sirius_rank_exit();
+CALL sirius_worker_exit();
 ----
 gateway's console
 
@@ -244,24 +244,24 @@ WITH s AS (FROM sirius_gateway_stop()) SELECT count(*) FROM sirius_gateway_statu
 ----
 gateway's console
 
-# Nor in a statement that is neither a SELECT nor a CALL: the ranks would run it.
+# Nor in a statement that is neither a SELECT nor a CALL: the workers would run it.
 statement error con2
-CREATE TABLE t_exit AS FROM sirius_rank_exit();
+CREATE TABLE t_exit AS FROM sirius_worker_exit();
 ----
 gateway's console
 
 statement error con2
-INSERT INTO t FROM sirius_rank_exit();
+INSERT INTO t FROM sirius_worker_exit();
 ----
 gateway's console
 
 statement error con2
-COPY (FROM sirius_rank_exit()) TO '/dev/null';
+COPY (FROM sirius_worker_exit()) TO '/dev/null';
 ----
 gateway's console
 
 statement error con2
-CREATE VIEW v_exit AS FROM "sirius_rank_exit" /* quoted */ ();
+CREATE VIEW v_exit AS FROM "sirius_worker_exit" /* quoted */ ();
 ----
 gateway's console
 
@@ -276,7 +276,7 @@ EXPLAIN ANALYZE FROM sirius_gateway_stop();
 gateway's console
 
 statement error con2
-SET VARIABLE n = (SELECT count(*) FROM sirius_rank_exit());
+SET VARIABLE n = (SELECT count(*) FROM sirius_worker_exit());
 ----
 gateway's console
 
@@ -288,12 +288,12 @@ only be called in a SELECT or a CALL
 
 # Such a name that is not called passes: here in a string and as a column.
 statement ok con2
-CREATE TABLE t_names AS SELECT 'sirius_rank_exit()' AS quack_note;
+CREATE TABLE t_names AS SELECT 'sirius_worker_exit()' AS quack_note;
 
 query T con2
 SELECT quack_note FROM t_names;
 ----
-sirius_rank_exit()
+sirius_worker_exit()
 
 # A statement that runs on the gateway reads nothing there but the gateway's own functions.
 statement error con2
@@ -318,7 +318,7 @@ WITH c AS (COPY (SELECT 1) TO '{TEST_DIR}/sirius_gateway_cte.csv') SELECT count(
 ----
 cannot write tables or files
 
-# On the ranks, a SELECT with a CTE that writes changes state like any DML: it is logged for replay.
+# On the workers, a SELECT with a CTE that writes changes state like any DML: it is logged for replay.
 statement ok con2
 WITH x AS (INSERT INTO t VALUES (-1) RETURNING k) SELECT * FROM x;
 
@@ -334,7 +334,7 @@ SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up';
 
 # A plain SET on the console reaches the clients' sessions.
 statement error con2
-FROM sirius_gateway_drop_rank('nope');
+FROM sirius_gateway_drop_worker('nope');
 ----
 can only be called on the gateway's console
 
@@ -342,9 +342,9 @@ statement ok
 SET sirius_gateway_allow_join = true;
 
 statement error con2
-FROM sirius_gateway_drop_rank('nope');
+FROM sirius_gateway_drop_worker('nope');
 ----
-no rank named nope was added
+no worker named nope was added
 
 statement ok
 SET sirius_gateway_allow_join = false;
@@ -352,11 +352,11 @@ SET sirius_gateway_allow_join = false;
 statement ok con2
 DISCONNECT;
 
-# A start that its arguments refuse changes nothing: the ranks, their catalog and the log stay.
+# A start that its arguments refuse changes nothing: the workers, their catalog and the log stay.
 statement error
 FROM sirius_gateway_start(2, gpus := '0', quack_base_port := 19500);
 ----
-gpus lists 1 GPUs for 2 ranks
+gpus lists 1 GPUs for 2 workers
 
 query I
 SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
@@ -373,14 +373,14 @@ SELECT count(*) > 0 FROM sirius_gateway_log();
 ----
 true
 
-# Nor the options that the next recovery starts the ranks with.
+# Nor the options that the next recovery starts the workers with.
 statement error
 FROM sirius_gateway_start(2, gpus := '0', quack_base_port := 19500, replay_saved := true);
 ----
-gpus lists 1 GPUs for 2 ranks
+gpus lists 1 GPUs for 2 workers
 
 query T
-SELECT state FROM sirius_gateway_test_signal(1, 9) WHERE rank = 1;
+SELECT state FROM sirius_gateway_test_signal(1, 9) WHERE worker = 1;
 ----
 exited
 
@@ -403,25 +403,25 @@ exchange_base_port must be a port, 1 to 65535
 statement error
 FROM sirius_gateway_start(2, quack_base_port := 65535);
 ----
-the base ports of 2 ranks must stay within 1 to 65535
+the base ports of 2 workers must stay within 1 to 65535
 
 statement error
-FROM sirius_gateway_add_rank('127.0.0.1:95oo', exchange_port := 27000, token := 't');
+FROM sirius_gateway_add_worker('127.0.0.1:95oo', exchange_port := 27000, token := 't');
 ----
 is not host:port
 
 statement error
-FROM sirius_gateway_add_rank('127.0.0.1:70000', exchange_port := 27000, token := 't');
+FROM sirius_gateway_add_worker('127.0.0.1:70000', exchange_port := 27000, token := 't');
 ----
 is not host:port
 
 statement error
-FROM sirius_gateway_add_rank('127.0.0.1:9500', exchange_port := 70000, token := 't');
+FROM sirius_gateway_add_worker('127.0.0.1:9500', exchange_port := 70000, token := 't');
 ----
 exchange_port must be a port, 1 to 65535
 
 statement error
-FROM sirius_gateway_add_rank('127.0.0.1:9500', exchange_port := 27000, token := NULL);
+FROM sirius_gateway_add_worker('127.0.0.1:9500', exchange_port := 27000, token := NULL);
 ----
 token cannot be NULL
 
@@ -430,8 +430,8 @@ SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'r
 ----
 2
 
-# One statement per call: the ranks would commit the table before the second statement fails,
-# and nothing would log it. The text is refused before it reaches a rank.
+# One statement per call: the workers would commit the table before the second statement fails,
+# and nothing would log it. The text is refused before it reaches a worker.
 statement error
 FROM sirius_gateway_run('CREATE TABLE two AS SELECT 1 AS i; SELECT error(''later statement'')');
 ----

@@ -389,7 +389,7 @@ TEST_CASE("a join expects to filter the scan its probe key comes from",
     add_key(*join, 0);
     join->ResolveOperatorTypes();
     auto distributed           = params;
-    distributed.exchange_peers = {"rank0", "rank1"};
+    distributed.exchange_peers = {"worker0", "worker1"};
     REQUIRE(distributed.distributed());
     CHECK(expected_probe_targets(*join, distributed).empty());
   }

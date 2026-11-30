@@ -143,7 +143,7 @@ sirius_physical_sort_sample::sirius_physical_sort_sample(
 
 bool sirius_physical_sort_sample::all_ports_empty()
 {
-  if (_cross_rank_boundaries && boundary_state() == BoundaryState::NOT_DONE) { return false; }
+  if (_cross_worker_boundaries && boundary_state() == BoundaryState::NOT_DONE) { return false; }
   return sirius_physical_operator::all_ports_empty();
 }
 
@@ -244,8 +244,8 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
 
   if (valid_batches.empty() || !space) {
     auto made =
-      _cross_rank_boundaries
-        ? _cross_rank_boundaries->make({{}, 0, _sort_sample_bytes, 1, batch_telemetry()}, stream)
+      _cross_worker_boundaries
+        ? _cross_worker_boundaries->make({{}, 0, _sort_sample_bytes, 1, batch_telemetry()}, stream)
         : sort_boundaries{};
     _num_partitions       = made.num_partitions;
     _partition_boundaries = std::move(made.table);
@@ -360,8 +360,8 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
     }
     cudf::table_view const sort_keys_view(sort_key_cols);
     auto made =
-      _cross_rank_boundaries
-        ? _cross_rank_boundaries->make(
+      _cross_worker_boundaries
+        ? _cross_worker_boundaries->make(
             {sort_keys_view, total_sample_bytes, _sort_sample_bytes, num_parts, batch_telemetry()},
             stream)
         : local_boundaries(sort_keys_view, num_parts, space, stream);

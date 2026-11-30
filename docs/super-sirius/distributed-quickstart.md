@@ -2,14 +2,14 @@
 
 Three commands put the GPUs of several machines behind one SQL endpoint: a gateway, one node
 per GPU machine, and a client. The client runs plain SQL. The gateway sends each statement to
-every rank (one process per GPU), and rank 0 returns the result. How the gateway works is in
-[Distributed Gateway](distributed-gateway.md); how a query runs across ranks is in
+every worker (one process per GPU), and worker 0 returns the result. How the gateway works is in
+[Distributed Gateway](distributed-gateway.md); how a query runs across workers is in
 [Distributed Execution](distributed-sirius.md).
 
 One machine does not need any of this, even with several GPUs: `pixi run duckdb` uses every
 visible GPU in one process.
 
-Through the gateway, CPU fallback is off on every rank: a query that Sirius cannot run on the GPU
+Through the gateway, CPU fallback is off on every worker: a query that Sirius cannot run on the GPU
 fails instead of running on the CPU.
 
 ```bash
@@ -32,10 +32,10 @@ pixi run sirius-client            # a DuckDB shell whose statements go to the ga
 
 | What | Why |
 |---|---|
-| The same Sirius checkout at the same path on every machine, built there with `pixi run build-distributed` | Every rank runs the same build. A checkout on a shared file system is built once. The Slurm script starts every node from the submit directory |
-| The data at the same path on every machine | Every rank runs the same SQL, so `read_parquet('/data/...')` must resolve on each |
+| The same Sirius checkout at the same path on every machine, built there with `pixi run build-distributed` | Every worker runs the same build. A checkout on a shared file system is built once. The Slurm script starts every node from the submit directory |
+| The data at the same path on every machine | Every worker runs the same SQL, so `read_parquet('/data/...')` must resolve on each |
 | A shared `$HOME`, or `pixi run sirius-node --gateway HOST:PORT --token-file FILE --fingerprint F` on a node without it (or export `SIRIUS_GATEWAY_TOKEN` instead of `--token-file`) | Nodes and clients read the gateway's address, token and TLS fingerprint from `~/.sirius/gateways/<cluster>/gateway.conf`. For a node without it, `FILE` holds that file's `gateway_token` and `F` is its `gateway_fingerprint` |
-| Free TCP ports, open between the machines | The gateway listens on 9494. The rank on a node's i-th GPU listens on 9500 + i (Quack) and 27000 + i (exchange) |
+| Free TCP ports, open between the machines | The gateway listens on 9494. The worker on a node's i-th GPU listens on 9500 + i (Quack) and 27000 + i (exchange) |
 
 `pixi run build-distributed` builds Sirius, which includes NIXL, and the gateway
 (`make -C gateway release`). See [Settings and build](distributed-sirius.md#settings-and-build).
@@ -44,7 +44,7 @@ pixi run sirius-client            # a DuckDB shell whose statements go to the ga
 
 One file, `~/.sirius/sirius.yaml`, configures every machine when `$HOME` is shared. The launch
 scripts read its `sirius.distributed` section; Sirius ignores that section, and the rest of the
-file configures Sirius on each rank as usual. The scripts look for the file where Sirius does:
+file configures Sirius on each worker as usual. The scripts look for the file where Sirius does:
 `$SIRIUS_CONFIG_FILE` when it is set, and a missing file there is an error; otherwise
 `./sirius.yaml`, then `~/.sirius/sirius.yaml`. Every key is optional.
 
@@ -54,40 +54,40 @@ sirius:
     cluster: tpch               # the gateway's name
     gateway:
       port: 9494
-      min_ranks: 8              # the first statement waits for this many ranks
+      min_workers: 8            # the first statement waits for this many workers
       join_wait: 600            # for at most this many seconds
       networks: 10.87.140.0/24  # listen on this host's first address in these CIDRs
       # host: 10.87.140.52      # or on this address; wins over networks
     node:
       gpus: all                 # all, a list such as [0, 1], or slurm
-      networks: 10.87.140.0/24  # each rank's listen and exchange address
-      quack_port: 9500          # rank i: 9500 + i
-      exchange_port: 27000      # rank i: 27000 + i
+      networks: 10.87.140.0/24  # each worker's listen and exchange address
+      quack_port: 9500          # worker i: 9500 + i
+      exchange_port: 27000      # worker i: 27000 + i
     ucx:
       tls: cuda_copy,cuda_ipc,tcp,self
-      # net_devices: bond0      # default: the interface that holds the rank's address
+      # net_devices: bond0      # default: the interface that holds the worker's address
 ```
 
 Each key sets an environment variable that the scripts read. A variable you export wins over
 the file. Any error in the section, such as an unknown key or a value that is not a string,
-number or list, stops the scripts before they apply any of it. `gateway.min_ranks`,
+number or list, stops the scripts before they apply any of it. `gateway.min_workers`,
 `gateway.join_wait` and `gateway.statement_timeout` must be whole numbers.
 
 | Key | Variable | Default | What |
 |---|---|---|---|
 | `cluster` | `SIRIUS_CLUSTER` | `default` | Names the gateway and its state directory. One gateway per name runs at a time |
 | `gateway.port` | `SIRIUS_GATEWAY_PORT` | 9494 | The gateway's client port. The gateway script's second argument wins over it |
-| `gateway.min_ranks` | `SIRIUS_GATEWAY_MIN_RANKS` | 1 | `sirius_gateway_min_ranks`: registered ranks the first statement waits for |
+| `gateway.min_workers` | `SIRIUS_GATEWAY_MIN_WORKERS` | 1 | `sirius_gateway_min_workers`: registered workers the first statement waits for |
 | `gateway.join_wait` | `SIRIUS_GATEWAY_JOIN_WAIT` | 600 | `sirius_gateway_join_wait`: seconds a statement waits for them before it fails, at most a year |
-| `gateway.statement_timeout` | `SIRIUS_GATEWAY_STATEMENT_TIMEOUT` | 3600 | `sirius_gateway_statement_timeout`: seconds a statement runs before the gateway cancels it on every rank; 0 is none. Clients cannot set it |
+| `gateway.statement_timeout` | `SIRIUS_GATEWAY_STATEMENT_TIMEOUT` | 3600 | `sirius_gateway_statement_timeout`: seconds a statement runs before the gateway cancels it on every worker; 0 is none. Clients cannot set it |
 | `gateway.host` | `SIRIUS_GATEWAY_HOST` | | The address the gateway listens on |
-| `gateway.networks` | `SIRIUS_GATEWAY_PRIORITY_NETWORKS` | | Or this host's first address in these CIDRs (`;` or `,` between them). Without either, the address of the default route's interface; with ranks spawned on this host, 127.0.0.1 |
-| `node.gpus` | `SIRIUS_NODE_GPUS` | `all` | The GPUs that get a rank: `all` (the entries of `CUDA_VISIBLE_DEVICES` when that is set), a list, or `slurm` (the GPU Slurm gave the task) |
-| `node.networks` | `SIRIUS_NODE_NETWORKS` | the gateway's subnet | Each rank listens on this node's first address in these CIDRs, and UCX uses that address's interface |
-| `node.quack_port` | `SIRIUS_NODE_QUACK_PORT` | 9500 | First rank's Quack port |
-| `node.exchange_port` | `SIRIUS_NODE_EXCHANGE_PORT` | 27000 | First rank's exchange port |
+| `gateway.networks` | `SIRIUS_GATEWAY_PRIORITY_NETWORKS` | | Or this host's first address in these CIDRs (`;` or `,` between them). Without either, the address of the default route's interface; with workers spawned on this host, 127.0.0.1 |
+| `node.gpus` | `SIRIUS_NODE_GPUS` | `all` | The GPUs that get a worker: `all` (the entries of `CUDA_VISIBLE_DEVICES` when that is set), a list, or `slurm` (the GPU Slurm gave the task) |
+| `node.networks` | `SIRIUS_NODE_NETWORKS` | the gateway's subnet | Each worker listens on this node's first address in these CIDRs, and UCX uses that address's interface |
+| `node.quack_port` | `SIRIUS_NODE_QUACK_PORT` | 9500 | First worker's Quack port |
+| `node.exchange_port` | `SIRIUS_NODE_EXCHANGE_PORT` | 27000 | First worker's exchange port |
 | `ucx.tls` | `UCX_TLS` | `cuda_copy,cuda_ipc,tcp,self` | UCX transports; the default is `scripts/launcher_env.sh`'s |
-| `ucx.net_devices` | `UCX_NET_DEVICES` | the interface of the rank's address | UCX devices, for example `mlx5_0:1` |
+| `ucx.net_devices` | `UCX_NET_DEVICES` | the interface of the worker's address | UCX devices, for example `mlx5_0:1` |
 
 A gateway on an address other than loopback serves TLS. It writes the subnet of its address to
 `gateway.conf`, and nodes without `node.networks` pick their address in that subnet.
@@ -101,33 +101,33 @@ pixi run sirius-gateway
 ```
 
 It prints its address and what to run next, then opens its console, a DuckDB shell where
-`FROM sirius_gateway_status()` shows the ranks. It serves until the console's stdin closes
+`FROM sirius_gateway_status()` shows the workers. It serves until the console's stdin closes
 (Ctrl-D). `pixi run sirius-gateway --serve` has no console and serves until it is killed.
-`pixi run sirius-gateway N` instead starts N ranks on this machine, rank i on GPU i, or on
+`pixi run sirius-gateway N` instead starts N workers on this machine, worker i on GPU i, or on
 entry i of the gateway's `CUDA_VISIBLE_DEVICES` when that is set; it also replays the saved DDL
 log when it restarts.
 
-**2. Nodes.** On each GPU machine, check it, then start its ranks:
+**2. Nodes.** On each GPU machine, check it, then start its workers:
 
 ```bash
 pixi run sirius-node --check                      # the build, the GPUs, the gateway
-pixi run sirius-node --check --data /data/tpch    # also a path every rank reads
+pixi run sirius-node --check --data /data/tpch    # also a path every worker reads
 pixi run sirius-node
 ```
 
 `--check` prints one `ok` or `FAIL` line per check, each failure with a fix, and ends with
-`node ready for gateway <cluster>`. `sirius-node` starts one rank per GPU, each under
-`scripts/sirius_rank_node.sh`, which starts the rank again whenever it exits and registers it
-with the gateway. Ranks started before the gateway wait for its `gateway.conf`. Logs are in
-`/tmp/sirius_node_<user>_<cluster>/rank_<port>/rank.log` and `register.log`. Ctrl-C stops the
-node's ranks. If one rank's script exits on an error it cannot retry, the node stops all its
-ranks.
+`node ready for gateway <cluster>`. `sirius-node` starts one worker per GPU, each under
+`scripts/sirius_worker_node.sh`, which starts the worker again whenever it exits and registers it
+with the gateway. Workers started before the gateway wait for its `gateway.conf`. Logs are in
+`/tmp/sirius_node_<user>_<cluster>/worker_<port>/worker.log` and `register.log`. Ctrl-C stops the
+node's workers. If one worker's script exits on an error it cannot retry, the node stops all its
+workers.
 
-Each rank sizes its host memory on its own. By default it takes 0.9 of the RAM of its GPU's NUMA
-node (`memory.host.capacity_fraction`), so several ranks on one machine together ask for more
-than the machine has, and the kernel can kill ranks. With N ranks on a machine, set
+Each worker sizes its host memory on its own. By default it takes 0.9 of the RAM of its GPU's NUMA
+node (`memory.host.capacity_fraction`), so several workers on one machine together ask for more
+than the machine has, and the kernel can kill workers. With N workers on a machine, set
 `memory.host.capacity_bytes` to about `0.6 x RAM / N` in `sirius.yaml`. Do not divide by the
-machine's NUMA nodes as well: a rank has a host memory space only for the NUMA node of its own
+machine's NUMA nodes as well: a worker has a host memory space only for the NUMA node of its own
 GPU.
 
 **3. Client**, on any machine with the build and the shared `$HOME`:
@@ -138,13 +138,13 @@ pixi run sirius-client
 
 ```sql
 CREATE VIEW lineitem AS FROM read_parquet('/data/tpch/lineitem/*.parquet');
-SELECT l_shipmode, count(*) FROM lineitem GROUP BY ALL;   -- every rank runs it; rank 0 answers
-FROM sirius_gateway_status();                             -- one row per rank, on the gateway
+SELECT l_shipmode, count(*) FROM lineitem GROUP BY ALL;   -- every worker runs it; worker 0 answers
+FROM sirius_gateway_status();                             -- one row per worker, on the gateway
 ```
 
-The first statement waits until `gateway.min_ranks` ranks are registered, for at most
+The first statement waits until `gateway.min_workers` workers are registered, for at most
 `gateway.join_wait` seconds, then starts them. While it waits, `sirius_gateway_status()` says
-`waiting for N ranks (sirius_gateway_min_ranks); M are registered`. Other arguments go to
+`waiting for N workers (sirius_gateway_min_workers); M are registered`. Other arguments go to
 DuckDB: `pixi run sirius-client -c 'FROM sirius_gateway_status()'` runs one statement and exits.
 A pixi task parses its extra arguments again and drops quotes inside them, so for SQL with
 string literals call the script itself, `pixi run scripts/sirius_client.sh -c "..."`, or pass a
@@ -165,32 +165,32 @@ To run another cluster, set `SIRIUS_CLUSTER=<name>` for the gateway, and pass
 | `gateway.conf` | `gateway=<host>:<port>`, `gateway_token`, `gateway_fingerprint` (with TLS), `gateway_id` (new at each start), `networks` (the subnet of the gateway's address). Rewritten at each start; nodes read it again every 10 s |
 | `token` | The client token, made once and kept, so it stays valid across restarts. `SIRIUS_GATEWAY_TOKEN` overrides it |
 | `tls/` | The gateway's TLS key pair, kept, so its fingerprint stays valid |
-| `ddl.sql` | The DDL log, mode 600, replayed on every start of the ranks. Statements that carry credentials are not saved |
+| `ddl.sql` | The DDL log, mode 600, replayed on every start of the workers. Statements that carry credentials are not saved |
 | `client.init.sql` | Mode 600: the `ATTACH` with the token that `sirius-client` passes to DuckDB with `-init` |
 | `lock` | Held by the running gateway, so a second one with the same name refuses to start |
 
 The gateway also holds `~/.sirius/gateways/port_<hostname>_<port>.lock`, so a second gateway of
 yours on the same machine and port refuses to start, whatever its name.
 
-Rank init files and the logs of spawned ranks are in `/tmp/sirius_gateway_<user>_<cluster>`,
+Worker init files and the logs of spawned workers are in `/tmp/sirius_gateway_<user>_<cluster>`,
 mode 700, or the gateway script's third argument, whose mode the script leaves as it is. Each
-node keeps its rank configs and state in
-`/tmp/sirius_node_<user>_<cluster>/`, mode 700. Each rank's directory, `rank_<port>/`, holds
-`rank.log`, `register.log`, the rank's token, and `register.sql` (mode 600): the
-`sirius_gateway_add_rank` call that registers the rank, which `sirius_rank_node.sh` feeds to
-DuckDB on stdin so that no token is on a command line. Its `lock` is held by the rank's
-`sirius_rank_node.sh`, so a second one on the same directory refuses to start.
+node keeps its worker configs and state in
+`/tmp/sirius_node_<user>_<cluster>/`, mode 700. Each worker's directory, `worker_<port>/`, holds
+`worker.log`, `register.log`, the worker's token, and `register.sql` (mode 600): the
+`sirius_gateway_add_worker` call that registers the worker, which `sirius_worker_node.sh` feeds to
+DuckDB on stdin so that no token is on a command line. Its `lock` is held by the worker's
+`sirius_worker_node.sh`, so a second one on the same directory refuses to start.
 
 ## Recovery
 
 | Event | What happens |
 |---|---|
-| A rank dies between statements | Its node starts it again, after 1 s, doubling up to 30 s. Before the next statement the gateway probes each registered rank's Quack port for 2 s. If the rank is still down, the gateway restarts every rank, replays the DDL log, then runs the statement. The probe does not catch a rank that is already back ([Limits](distributed-gateway.md#limits)) |
-| A rank dies during a statement | The statement fails and the cluster is `failed`. The next statement restarts every rank and replays the DDL log |
-| The gateway restarts | Start it again with `pixi run sirius-gateway`. Its new `gateway_id` tells the nodes to register their ranks again, within 10 s. The first statement waits for `gateway.min_ranks`, restarts every rank (each rank process that joined the old gateway's ranks exits, and its node starts it again), and replays `ddl.sql`. A saved entry that now fails on every rank is skipped and dropped from `ddl.sql`; the status `error` column says `skipped saved DDL entry N: ...`. Statements with credentials, such as `CREATE SECRET`, are not saved: run them again, or put them in `sirius_gateway_rank_init` (`SET GLOBAL` on the gateway's console). A saved view that needs a missing secret is skipped, so create it again after the secret |
+| A worker dies between statements | Its node starts it again, after 1 s, doubling up to 30 s. Before the next statement the gateway probes each registered worker's Quack port for 2 s. If the worker is still down, the gateway restarts every worker, replays the DDL log, then runs the statement. The probe does not catch a worker that is already back ([Limits](distributed-gateway.md#limits)) |
+| A worker dies during a statement | The statement fails and the cluster is `failed`. The next statement restarts every worker and replays the DDL log |
+| The gateway restarts | Start it again with `pixi run sirius-gateway`. Its new `gateway_id` tells the nodes to register their workers again, within 10 s. The first statement waits for `gateway.min_workers`, restarts every worker (each worker process that joined the old gateway's workers exits, and its node starts it again), and replays `ddl.sql`. A saved entry that now fails on every worker is skipped and dropped from `ddl.sql`; the status `error` column says `skipped saved DDL entry N: ...`. Statements with credentials, such as `CREATE SECRET`, are not saved: run them again, or put them in `sirius_gateway_worker_init` (`SET GLOBAL` on the gateway's console). A saved view that needs a missing secret is skipped, so create it again after the secret |
 | `ddl.sql` cannot be written | The statement still succeeds. The status `error` column says `cannot save the DDL log: ...`, while the cluster stays `ready` |
-| A node is added | Start `sirius-node` on it. Its ranks register, and every rank restarts at the next statement |
-| A node is removed | Stopping it leaves its ranks registered, and every restart fails until they are dropped: `CALL sirius_gateway_drop_rank('<host>:<port>')` on the gateway's console |
+| A node is added | Start `sirius-node` on it. Its workers register, and every worker restarts at the next statement |
+| A node is removed | Stopping it leaves its workers registered, and every restart fails until they are dropped: `CALL sirius_gateway_drop_worker('<host>:<port>')` on the gateway's console |
 
 A node started with `--gateway` has no `gateway.conf` to watch: after the gateway restarts,
 restart `sirius-node` there.
@@ -203,11 +203,11 @@ SIRIUS_CLUSTER=<job id> pixi run sirius-client
 ```
 
 The job runs the gateway on its first node, without a GPU, named after the job id, with
-`min_ranks` equal to the job's task count. Each task is one rank on one GPU
+`min_workers` equal to the job's task count. Each task is one worker on one GPU
 (`--gpus-per-task=1`): `sirius_node.sh --gpus slurm`, with Quack port 9500 + `SLURM_LOCALID` and
 exchange port 27000 + `SLURM_LOCALID`. The script asks for 4 tasks per node;
 `sbatch -N2 --ntasks-per-node=2 scripts/sirius_slurm.sbatch` uses 2 GPUs per node. The gateway
-serves until the job ends. If either the gateway's step or the ranks' step exits, the job stops
+serves until the job ends. If either the gateway's step or the workers' step exits, the job stops
 the other and ends with exit code 1. At exit the script removes `~/.sirius/gateways/<job id>/`,
 so the job's token, keys and DDL log go with it. It needs a shared `$HOME`.
 
@@ -223,22 +223,22 @@ and TPC-H Q12 were correct, and cancelling the gateway's step ended the job with
 | `FAIL --gpus slurm, but Slurm gave this task no GPU` | Ask Slurm for `--gpus-per-task=1` |
 | `FAIL no ~/.sirius/gateways/<cluster>/gateway.conf`, `no ... gateway.conf: start the gateway first` | Start the gateway on a host that shares `$HOME`, with the same cluster name; or pass `--gateway`, `--token-file` and `--fingerprint` to `sirius-node` |
 | `--token would show the token to every user in ps` | `sirius-node` has no `--token`: use `--token-file FILE`, or export `SIRIUS_GATEWAY_TOKEN` |
-| `bad --gateway HOST:PORT, token ...`, `bad gateway token`, `bad rank token` | Tokens are letters, digits, `_` and `-` only |
-| `SIRIUS_GATEWAY_MIN_RANKS, SIRIUS_GATEWAY_JOIN_WAIT and SIRIUS_GATEWAY_STATEMENT_TIMEOUT take a number` | Give whole numbers for `gateway.min_ranks`, `gateway.join_wait` and `gateway.statement_timeout` |
+| `bad --gateway HOST:PORT, token ...`, `bad gateway token`, `bad worker token` | Tokens are letters, digits, `_` and `-` only |
+| `SIRIUS_GATEWAY_MIN_WORKERS, SIRIUS_GATEWAY_JOIN_WAIT and SIRIUS_GATEWAY_STATEMENT_TIMEOUT take a number` | Give whole numbers for `gateway.min_workers`, `gateway.join_wait` and `gateway.statement_timeout` |
 | `FAIL cannot reach the gateway at <host>:<port>` | Start the gateway, or open its TCP port between the two machines |
 | `FAIL no address of this node is in <CIDRs>`, `no address of this host is in priority_networks <CIDRs>` | The node has no address in the gateway's subnet, or in `node.networks`. Set `node.networks` (or `--networks`) to the CIDR of the address the other machines reach |
 | `gateway <cluster> already runs (lock ...)` | One gateway per name: stop the other one, or set another `SIRIUS_CLUSTER` |
 | `no gateway build at ...` | `pixi run build-distributed`, or `pixi run make -C gateway release` |
-| `the gateway starts once N ranks are registered (sirius_gateway_min_ranks); M are` | Fewer ranks registered within `gateway.join_wait`. Check the nodes' `register.log` and `rank.log`, or lower `gateway.min_ranks` |
-| `registering with the gateway at ... failed (see .../register.log)` | The rank cannot reach the gateway, or holds an old token or fingerprint. The script retries; `register.log` has the gateway's answer |
-| `sirius_gateway_add_rank can only be called on the gateway's console` in `register.log` | The gateway does not let ranks register: it was started with ranks of its own. Set `SIRIUS_GATEWAY_ALLOW_JOIN=1` |
-| `rank N (<name>) did not answer at quack:...` | The gateway cannot reach that rank's Quack port, or the rank did not come up within 10 minutes. See its `rank.log`; drop it if its node is gone |
-| `rank N (<name>) still runs the process the gateway asked to exit` | The rank was asked to exit to join the new set of ranks, and did not within 10 minutes. See its `rank.log` |
-| `rank <name>'s exchange address 127.x.x.x is a loopback address, which the other ranks cannot reach` | The node's name resolves to a loopback address, which happens with `--gateway` and no networks. Pass `--networks` (or set `node.networks`) to pick a routable address |
-| `rank N failed its session setup: ...` | Usually the exchange: the ranks could not connect to each other. Check that the exchange ports are open, and `ucx.tls` and `ucx.net_devices` |
-| `Endpoint timeout` in a rank's log | UCX picked an InfiniBand port that the ranks cannot connect through. Keep the default `ucx.tls`, or set `ucx.net_devices` |
+| `the gateway starts once N workers are registered (sirius_gateway_min_workers); M are` | Fewer workers registered within `gateway.join_wait`. Check the nodes' `register.log` and `worker.log`, or lower `gateway.min_workers` |
+| `registering with the gateway at ... failed (see .../register.log)` | The worker cannot reach the gateway, or holds an old token or fingerprint. The script retries; `register.log` has the gateway's answer |
+| `sirius_gateway_add_worker can only be called on the gateway's console` in `register.log` | The gateway does not let workers register: it was started with workers of its own. Set `SIRIUS_GATEWAY_ALLOW_JOIN=1` |
+| `worker N (<name>) did not answer at quack:...` | The gateway cannot reach that worker's Quack port, or the worker did not come up within 10 minutes. See its `worker.log`; drop it if its node is gone |
+| `worker N (<name>) still runs the process the gateway asked to exit` | The worker was asked to exit to join the new set of workers, and did not within 10 minutes. See its `worker.log` |
+| `worker <name>'s exchange address 127.x.x.x is a loopback address, which the other workers cannot reach` | The node's name resolves to a loopback address, which happens with `--gateway` and no networks. Pass `--networks` (or set `node.networks`) to pick a routable address |
+| `worker N failed its session setup: ...` | Usually the exchange: the workers could not connect to each other. Check that the exchange ports are open, and `ucx.tls` and `ucx.net_devices` |
+| `Endpoint timeout` in a worker's log | UCX picked an InfiniBand port that the workers cannot connect through. Keep the default `ucx.tls`, or set `ucx.net_devices` |
 | `unknown key sirius.distributed.<key>`, `sirius.distributed.<key> must be a string, a number or a list of them` | Fix that key in `sirius.yaml`; the scripts apply none of the section until it is right. The first message lists the known keys |
 | `'sirius.topology.num_gpus': must be all or a positive count` | `num_gpus: 0` is an error; use `num_gpus: all` or leave the key out |
 
-`sirius_gateway_status()` has a `last_error` column with each rank's last failure to join, to
+`sirius_gateway_status()` has a `last_error` column with each worker's last failure to join, to
 answer, or to keep running.

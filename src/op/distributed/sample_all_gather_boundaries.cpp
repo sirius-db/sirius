@@ -66,11 +66,11 @@ sort_boundaries sample_all_gather_boundaries::make(request const& request,
     if (_gather_entered) {
       throw sirius::internal_exception("[sort_sample] the boundary all-gather cannot run again");
     }
-    // 1. This rank's summary: evenly spaced rows of its sample, enough to give each of num_parts
-    // partitions summary_rows_per_partition rows of the global sample in this rank's range. Fewer
-    // when the sample fell short of sort_sample_bytes, so a rank with little input has little say
-    // in where the ranges fall. Not the local sample alone: it describes the rows this rank sends,
-    // not the ones it receives.
+    // 1. This worker's summary: evenly spaced rows of its sample, enough to give each of num_parts
+    // partitions summary_rows_per_partition rows of the global sample in this worker's range. Fewer
+    // when the sample fell short of sort_sample_bytes, so a worker with little input has little say
+    // in where the ranges fall. Not the local sample alone: it describes the rows this worker
+    // sends, not the ones it receives.
     std::shared_ptr<::cucascade::data_batch> summary;
     if (auto const rows = sample_keys.num_rows(); rows > 0) {
       auto const full  = std::max(distributed_summary_rows, summary_rows_per_partition * num_parts);
@@ -96,8 +96,8 @@ sort_boundaries sample_all_gather_boundaries::make(request const& request,
         request.telemetry);
     }
 
-    // 2. Every rank's summary, merged in rank order: the same global sample on every rank.
-    // TODO(#2375): all_gather blocks this GPU worker thread until every rank's summary arrives.
+    // 2. Every worker's summary, merged in worker order: the same global sample on every worker.
+    // TODO(#2375): all_gather blocks this GPU worker thread until every worker's summary arrives.
     _gather_entered = true;
     _gathered = exchange::all_gather(*_service, _stream, summary, gpu, stream.get(), _timeout);
   }
@@ -120,7 +120,7 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   auto& gpu                   = *_gpu;
   auto const mr               = gpu.get_default_allocator();
   auto const world            = _service->world_size();
-  auto const rank             = _service->rank();
+  auto const worker           = _service->worker();
 
   std::vector<::cucascade::read_only_data_batch> parts;
   for (auto const& g : gathered) {
@@ -144,7 +144,7 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   if (world > 1) {
     std::shared_ptr<cudf::table const> exchange_boundaries =
       sirius_physical_sort_sample::evenly_spaced(global, 0, total, world, stream, mr);
-    // This rank's range of the global sample: from the first row not below its lower boundary
+    // This worker's range of the global sample: from the first row not below its lower boundary
     // to the first not below its upper one, as the exchange routes rows.
     auto const starts = cudf::lower_bound(
       global, exchange_boundaries->view(), column_order, null_precedence, stream, mr);
@@ -155,12 +155,12 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
     CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
-    if (rank > 0) { lo = at[rank - 1]; }
-    if (rank + 1 < world) { hi = at[rank]; }
+    if (worker > 0) { lo = at[worker - 1]; }
+    if (worker + 1 < world) { hi = at[worker]; }
     _set_exchange_boundaries(std::move(exchange_boundaries));
   }
 
-  // 4. This rank's partition boundaries, from the part of the global sample inside its range.
+  // 4. This worker's partition boundaries, from the part of the global sample inside its range.
   auto const parts_here = std::min<std::size_t>(num_parts, std::max<cudf::size_type>(1, hi - lo));
   if (parts_here <= 1) { return {}; }
   return {parts_here,

@@ -1,22 +1,22 @@
 # Distributed Sirius: running one query across GPUs
 
 Sirius can run one SQL query across several processes, one per GPU, on one host or several.
-Every rank runs the same SQL. Each scans its own share of each table, and the plan moves rows
-between ranks with two operators, `EXCHANGE_SINK` and `EXCHANGE_SOURCE`, over
-[NIXL](https://github.com/ai-dynamo/nixl). Rank 0 returns the query's result.
+Every worker runs the same SQL. Each scans its own share of each table, and the plan moves rows
+between workers with two operators, `EXCHANGE_SINK` and `EXCHANGE_SOURCE`, over
+[NIXL](https://github.com/ai-dynamo/nixl). Worker 0 returns the query's result.
 
 ```sql
 LOAD 'sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension';
 SET enable_duckdb_fallback = false;
 SET sirius_exchange_peers = '10.0.0.1:27000,10.0.0.2:27000,10.0.0.3:27000,10.0.0.4:27000';
-SET sirius_exchange_rank = 2;            -- this process's position in the list
+SET sirius_exchange_worker = 2;          -- this process's position in the list
 CREATE VIEW lineitem AS SELECT * FROM read_parquet('/data/tpch_sf1000/lineitem/*.parquet');
-SELECT ...;                               -- the same statement on every rank
+SELECT ...;                               -- the same statement on every worker
 ```
 
 Without `sirius_exchange_peers`, nothing here applies and queries run in one process as before.
 
-To set up the ranks, the [gateway](distributed-gateway.md) and a client on several machines, see
+To set up the workers, the [gateway](distributed-gateway.md) and a client on several machines, see
 the [distributed quick start](distributed-quickstart.md).
 
 ## Contents
@@ -24,7 +24,7 @@ the [distributed quick start](distributed-quickstart.md).
 - [How a query runs](#how-a-query-runs)
 - [Layers](#layers)
 - [The plan rewrite](#the-plan-rewrite)
-- [Dynamic filters across ranks](#dynamic-filters-across-ranks)
+- [Dynamic filters across workers](#dynamic-filters-across-workers)
 - [Settings and build](#settings-and-build)
 - [Running TPC-H Q12 on 4 GPUs](#running-tpc-h-q12-on-4-gpus)
 - [Limits](#limits)
@@ -33,25 +33,25 @@ the [distributed quick start](distributed-quickstart.md).
 
 ## How a query runs
 
-TPC-H Q12 on 4 ranks: a join of `orders` and `lineitem`, a group-by on `l_shipmode`, and an
+TPC-H Q12 on 4 workers: a join of `orders` and `lineitem`, a group-by on `l_shipmode`, and an
 `ORDER BY`.
 
 ```mermaid
 flowchart BT
-    LS["GPU_SCAN lineitem<br/>(rank's files) → FILTER"] --> LX["EXCHANGE hash(l_orderkey)"]
+    LS["GPU_SCAN lineitem<br/>(worker's files) → FILTER"] --> LX["EXCHANGE hash(l_orderkey)"]
     LX --> LB["PARTITION → CONCAT (build)"]
-    OS["GPU_SCAN orders<br/>(rank's files) → DYNAMIC_FILTER"] --> OX["EXCHANGE hash(o_orderkey)"]
+    OS["GPU_SCAN orders<br/>(worker's files) → DYNAMIC_FILTER"] --> OX["EXCHANGE hash(o_orderkey)"]
     OX --> OP["PARTITION → CONCAT (probe)"]
     LB --> J["HASH_JOIN → PROJECTION → HASH_GROUP_BY"]
     OP --> J
-    LB -. "Bloom, ORed across ranks" .-> OS
+    LB -. "Bloom, ORed across workers" .-> OS
     J --> GX["EXCHANGE hash(l_shipmode)"]
     GX --> M["PARTITION → MERGE_GROUP_BY → ORDER_BY"]
     M --> SS["SORT_SAMPLE<br/>(samples gathered: same boundaries everywhere)"]
     SS --> RX["EXCHANGE range"]
     RX --> SP["SORT_PARTITION → MERGE_SORT"]
-    SP --> FX["EXCHANGE gather → rank 0, ordered by rank"]
-    FX --> RC["RESULT_COLLECTOR (rank 0)"]
+    SP --> FX["EXCHANGE gather → worker 0, ordered by worker"]
+    FX --> RC["RESULT_COLLECTOR (worker 0)"]
 ```
 
 Each `EXCHANGE` box is an `EXCHANGE_SOURCE` whose child is an `EXCHANGE_SINK` of the same stream.
@@ -77,7 +77,7 @@ fixed-width or `STRING`.
 
 ### Transport (`src/exchange/transport.*`, `messages.*`, `fabric.hpp`)
 
-Each rank has a send ring and a receive ring. Both are fixed-size frames in one plain `cudaMalloc`
+Each worker has a send ring and a receive ring. Both are fixed-size frames in one plain `cudaMalloc`
 region, and they are the only memory NIXL registers. They are not pool memory: UCX `cuda_ipc`
 cannot export stream-ordered allocations, and a pool block could be reused while a peer's write
 into it is still landing.
@@ -92,7 +92,7 @@ into it is still landing.
 - **Fail-stop.** A failed write, a malformed notification, a peer's error or a stall past the
   timeout calls `on_error` once and tells every peer.
 - **Threading.** One engine thread owns the fabric, the rings' free lists and every landing. It
-  polls CUDA events instead of synchronizing. A batch sent to the rank itself is handed over
+  polls CUDA events instead of synchronizing. A batch sent to the worker itself is handed over
   without a copy.
 
 A `fabric` is what the transport needs from NIXL: one-sided writes into a peer's receive ring,
@@ -102,8 +102,8 @@ writes.
 
 ### NIXL fabric (`src/exchange/nixl_fabric.*`)
 
-Each rank's NIXL agent serves its metadata from a listener thread on the rank's port. At start a
-rank:
+Each worker's NIXL agent serves its metadata from a listener thread on the worker's port. At start a
+worker:
 
 1. registers both rings with the UCX backend;
 2. fetches every peer's metadata;
@@ -116,20 +116,20 @@ host, UCX picks `cuda_ipc` zero-copy.
 
 **Host staging.** `cuda_ipc` needs peer access between the two GPUs. Where there is none (GPUs
 under different PCIe switches, which `nvidia-smi topo -p2p r` shows as `NS`), UCX falls back to
-staging through the host over TCP, at about 1 GB/s. So a rank also keeps a pinned mirror of its
-receive ring in POSIX shared memory (`/dev/shm/sirius-exchange-<pid>-<rank>`) when NVML reports a
+staging through the host over TCP, at about 1 GB/s. So a worker also keeps a pinned mirror of its
+receive ring in POSIX shared memory (`/dev/shm/sirius-exchange-<pid>-<worker>`) when NVML reports a
 GPU on its host without peer access to its own, and its hello carries its PID (0 without a
 mirror) and its GPU's PCI bus id. If `auto` cannot create the mirror (a small `/dev/shm`), the
-rank logs a warning and goes on without one; a peer that must stage to it then fails to connect,
+worker logs a warning and goes on without one; a peer that must stage to it then fails to connect,
 saying so. For a peer whose GPU NVML reports without peer read and
 write access, a write is one device-to-host copy into that peer's mirror, then a notification
 naming the offset and size; the peer copies the bytes host-to-device into its receive ring and
 only then passes the write's own notification to the transport. Credits are unchanged: a mirror
 frame is reused only after the transport has copied its receive frame out.
-`SET sirius_exchange_host_staging = 'always'` (or `'never'`) overrides the choice (default `auto`). Each rank logs
+`SET sirius_exchange_host_staging = 'always'` (or `'never'`) overrides the choice (default `auto`). Each worker logs
 its path to every peer at start. Staging maps the peer's mirror from this host's `/dev/shm`, so it
-works only between ranks on one host that share `/dev/shm`; ranks on several hosts, or in separate
-IPC namespaces, need `never` until #2372. A rank that crashes leaves its mirror in `/dev/shm`;
+works only between workers on one host that share `/dev/shm`; workers on several hosts, or in separate
+IPC namespaces, need `never` until #2372. A worker that crashes leaves its mirror in `/dev/shm`;
 the launchers in `scripts/` remove mirrors whose process is gone before they start.
 
 ### Operators (`src/op/sirius_physical_exchange_{sink,source}.*`)
@@ -138,26 +138,26 @@ the launchers in `scripts/` remove mirrors whose process is gone before they sta
 
 | Mode | Routes | Notes |
 |---|---|---|
-| `hash` | by a hash of the key columns | PARTITION's key casts; its own seed, so PARTITION's split of each rank's share stays even. With `null_keys_to_every_rank`, a row with a NULL in a key column goes to every rank |
-| `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each rank's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
-| `broadcast` | every row to every rank | |
-| `gather` | every row to one rank | |
+| `hash` | by a hash of the key columns | PARTITION's key casts; its own seed, so PARTITION's split of each worker's share stays even. With `null_keys_to_every_worker`, a row with a NULL in a key column goes to every worker |
+| `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each worker's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
+| `broadcast` | every row to every worker | |
+| `gather` | every row to one worker | |
 
-Finalizing the sink ends the stream to every rank that may receive it. A batch with no rows is
-neither routed nor sent, so a range exchange needs no boundaries when no rank has rows.
+Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
+neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
 
 `EXCHANGE_SOURCE` starts a pipeline with what every expected sender sent:
 
 - **Hint chaining.** Its child sink's pipeline wires a port into it that carries no data. While
   the source waits, its hint names that pipeline's head, so the task creator's walk reaches this
-  rank's own scans.
+  worker's own scans.
 - **Unordered,** each batch is a task on arrival.
 - **Ordered,** nothing is released until every sender has ended. Then everything goes out as one
-  task, by rank and then send order.
+  task, by worker and then send order.
 - **Under `MERGE_AGGREGATE` or `MERGE_TOP_N`** the source ends its own pipeline, as a partial
-  aggregate would, so the merge runs once over every rank's partials.
+  aggregate would, so the merge runs once over every worker's partials.
 - **A stream that brings nothing** still hands on one empty batch, shaped like the stream's
-  batches, as a local producer would: a hash join, for one, waits for a batch on each side. A rank
+  batches, as a local producer would: a hash join, for one, waits for a batch on each side. A worker
   that a gather does not target hands on none, since an aggregate there would make a row of
   nothing.
 - A failed exchange is the exception of the source's next task.
@@ -167,30 +167,30 @@ before the stream's source is planned, and replays it when the source attaches.
 
 ### Collectives (`src/exchange/all_gather.*`)
 
-`all_gather()` sends one small table from every rank to every rank and blocks until all have
+`all_gather()` sends one small table from every worker to every worker and blocks until all have
 arrived. It is used three ways:
 
-- **`SORT_SAMPLE` in distributed mode.** Each rank shares up to 1024 evenly spaced rows of its
-  sorted sample, and every rank merges them all in rank order. From the same global sample each
-  rank derives the same world − 1 range boundaries for the exchange after it, and its own
-  `SORT_PARTITION` boundaries from inside its range. A rank with no input still runs its boundary
+- **`SORT_SAMPLE` in distributed mode.** Each worker shares up to 1024 evenly spaced rows of its
+  sorted sample, and every worker merges them all in worker order. From the same global sample each
+  worker derives the same world − 1 range boundaries for the exchange after it, and its own
+  `SORT_PARTITION` boundaries from inside its range. A worker with no input still runs its boundary
   task (`runs_without_input()`), since the others wait for it. `distribute_plan()` sets a
-  `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE` (`set_cross_rank_boundaries()`),
+  `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE` (`set_cross_worker_boundaries()`),
   which the operator asks for its boundaries instead of cutting its own sample. It cannot be set
-  again once the boundary task is claimed. It waits up to 10 minutes for the other ranks' samples,
+  again once the boundary task is claimed. It waits up to 10 minutes for the other workers' samples,
   keeps what it gathered for a retry of the task, and frees it once the boundaries are made.
 - **The plan-shape check** (below).
 - **The Bloom merge** (below).
 
 `leave_all_gather()` takes part in an all-gather with nothing and returns at once, dropping what
-the others send. A rank that would ignore the gathered tables uses it, so it never waits on a peer
+the others send. A worker that would ignore the gathered tables uses it, so it never waits on a peer
 that may be waiting on it.
 
 ## The plan rewrite
 
 `distribute_plan()` (`src/planner/distributed_plan.cpp`) runs after
 `insert_gpu_pipeline_operators()`. It walks the wrapped plan, tracks whether each subtree's rows
-are spread across ranks, range-partitioned, or on rank 0, and puts an exchange where the
+are spread across workers, range-partitioned, or on worker 0, and puts an exchange where the
 single-process plan already partitions:
 
 | Plan shape | Exchange |
@@ -201,57 +201,57 @@ single-process plan already partitions:
 | `DENSE_COUNT_JOIN`, each side `PARTITION → input` | `hash` on the join key, both sides |
 | `MERGE_GROUP_BY → PARTITION → HASH_GROUP_BY` | `hash` on the group keys, between `PARTITION` and `HASH_GROUP_BY` |
 | the same, with `COUNT(DISTINCT)` | `hash` on the group keys, below `HASH_GROUP_BY`: partial distinct sets are LIST columns, which the wire does not carry |
-| `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to rank 0, between them |
-| `MERGE_TOP_N → TOP_N` | `gather` to rank 0, between them; a row outside its rank's top N is outside the overall top N |
+| `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them |
+| `MERGE_TOP_N → TOP_N` | `gather` to worker 0, between them; a row outside its worker's top N is outside the overall top N |
 | `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
-| the result | `gather` to rank 0, ordered after a distributed sort |
+| the result | `gather` to worker 0, ordered after a distributed sort |
 
 `GPU_SCAN`, `FILTER`, `PROJECTION` and `DYNAMIC_FILTER` keep their input's placement. A `CTE`
-places nothing itself: each rank materializes its share, and the `CTE_SCAN`s under the consumer side
-take the materialization's placement. A hash exchange may start from an input on rank 0 alone (a
-gathered scalar): rank 0 sends its rows by key, and the other ranks' copies of it hold none.
+places nothing itself: each worker materializes its share, and the `CTE_SCAN`s under the consumer side
+take the materialization's placement. A hash exchange may start from an input on worker 0 alone (a
+gathered scalar): worker 0 sends its rows by key, and the other workers' copies of it hold none.
 A `GPU_VALUES` (a `VALUES` list, or a `count(*)` DuckDB answered from Parquet metadata) is on
-rank 0 the same way: every rank planned the same rows, so the other ranks' copies emit none.
+worker 0 the same way: every worker planned the same rows, so the other workers' copies emit none.
 
 A hash join's build side is broadcast when its estimated size is at most 1 GiB and at most the
-probe side's divided by ranks − 1, and when its join type emits build rows only with a probe match.
-A hashed `MARK` join (`IN`, `NOT IN`, `ANY`) sends build rows with a NULL key to every rank: one
-NULL build key makes an unmatched probe row's mark NULL rather than false, on whichever rank that
-row is. Each rank also sends one row of its build input to every rank, so a rank's share is empty
+probe side's divided by workers − 1, and when its join type emits build rows only with a probe match.
+A hashed `MARK` join (`IN`, `NOT IN`, `ANY`) sends build rows with a NULL key to every worker: one
+NULL build key makes an unmatched probe row's mark NULL rather than false, on whichever worker that
+row is. Each worker also sends one row of its build input to every worker, so a worker's share is empty
 only when the whole build is: a NULL probe key's mark is NULL against any non-empty build. That
-row matches nothing off its home rank, since every probe row with its key hashes there.
+row matches nothing off its home worker, since every probe row with its key hashes there.
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
-`RIGHT_SEMI`, `RIGHT_ANTI`), since every rank holds the whole build.
+`RIGHT_SEMI`, `RIGHT_ANTI`), since every worker holds the whole build.
 
 Refused with `not_implemented_exception`: `COUNT(DISTINCT)` with grouping sets, `ORDER BY` on an expression, a DuckDB table (#2374), a
 `read_parquet` of one remote URI (#2377), `filename` or `file_index` of a split table, byte
 ranges carried by the plan itself, a nested column crossing an exchange (grouped `STDDEV_SAMP`
 and ungrouped `COUNT(DISTINCT)` partials), and any other operator. Only Parquet tables read through
-`read_parquet`'s file list are split across ranks.
-Running such an operator on each rank's share would return a wrong answer.
+`read_parquet`'s file list are split across workers.
+Running such an operator on each worker's share would return a wrong answer.
 
 - **Scan shares.** A table's local parquet files are laid end to end and cut into equal byte
-  spans, one per rank (`byte_ranges_for_rank`). A rank reads the row groups whose start offset
+  spans, one per worker (`byte_ranges_for_worker`). A worker reads the row groups whose start offset
   falls in its span ([`parquet_byte_range`](../../src/op/scan/parquet_byte_range.hpp)), so every
   row group is read once, and a one-file table still splits. A table of one row group lands on
-  one rank. Remote files take no byte ranges: each rank keeps files `rank, rank + world, …`.
-  Every rank binds every file, so DuckDB plans every rank from the same statistics.
-- **Stream ids** come from the connection's distributed-query count, the same on every rank
-  because every rank runs the same statements.
-- **Plan-shape check.** Before running, every rank all-gathers a hash of its plan's shape, and
-  every rank fails the query if any differs.
+  one worker. Remote files take no byte ranges: each worker keeps files `worker, worker + world, …`.
+  Every worker binds every file, so DuckDB plans every worker from the same statistics.
+- **Stream ids** come from the connection's distributed-query count, the same on every worker
+  because every worker runs the same statements.
+- **Plan-shape check.** Before running, every worker all-gathers a hash of its plan's shape, and
+  every worker fails the query if any differs.
 
 ### Adding a distributed behaviour
 
 A distributed plan holds the single-process operators and the two exchange operators, and nothing
-else. Where an operator needs the other ranks in the middle of its work, it asks an interface:
+else. Where an operator needs the other workers in the middle of its work, it asks an interface:
 
-| Operator | Interface (no `exchange/` include) | Across ranks (`src/op/distributed/`) |
+| Operator | Interface (no `exchange/` include) | Across workers (`src/op/distributed/`) |
 |---|---|---|
-| `SORT_SAMPLE` | `cross_rank_sort_boundaries` | `sample_all_gather_boundaries` |
-| `HASH_JOIN`'s filter publisher | `cross_rank_filter_merge` | `bloom_all_gather_merge` |
+| `SORT_SAMPLE` | `cross_worker_sort_boundaries` | `sample_all_gather_boundaries` |
+| `HASH_JOIN`'s filter publisher | `cross_worker_filter_merge` | `bloom_all_gather_merge` |
 
-- The interface sits beside its operator and speaks of samples, filters and processes, not ranks
+- The interface sits beside its operator and speaks of samples, filters and processes, not workers
   or streams. With none set, the operator runs as in one process.
 - The implementation holds the `exchange_service` and its stream ids.
 - Only `distribute_plan()` builds one and sets it, through one call per hook
@@ -262,38 +262,38 @@ else. Where an operator needs the other ranks in the middle of its work, it asks
 A new behaviour adds an implementation, an interface if its operator has none that fits, and a
 case in `distribute_plan()`: not an operator class.
 
-## Dynamic filters across ranks
+## Dynamic filters across workers
 
-After a join's exchange, a rank's build holds only its share of the keys, so a filter from it
-alone would drop rows another rank's build matches. In distributed mode a publishing join
-carries a `cross_rank_filter_merge` (`bloom_all_gather_merge` in `src/op/distributed/`) and a
-publication policy every rank shares (`merged_bloom_policy`). Every rank then:
+After a join's exchange, a worker's build holds only its share of the keys, so a filter from it
+alone would drop rows another worker's build matches. In distributed mode a publishing join
+carries a `cross_worker_filter_merge` (`bloom_all_gather_merge` in `src/op/distributed/`) and a
+publication policy every worker shares (`merged_bloom_policy`). Every worker then:
 
 1. builds a Bloom of one size for each key, from the plan's build estimate clamped to
    [2^16, 2^30] keys;
 2. all-gathers it with a header (key rep, family, scale, size);
 3. ORs the others into its own, and publishes it.
 
-A key whose filters cannot all be merged publishes nothing: a rank sent none, a header differs,
-or a rank missed the 2-minute wait. IN-lists and zone maps are not published in distributed mode.
+A key whose filters cannot all be merged publishes nothing: a worker sent none, a header differs,
+or a worker missed the 2-minute wait. IN-lists and zone maps are not published in distributed mode.
 
 A build split into several partitions accumulates its Bloom from every batch instead, and merges
-it the same way, at the same size, so a rank on either path merges with the others.
+it the same way, at the same size, so a worker on either path merges with the others.
 `max_dynamic_filter_bloom_bytes_per_gpu` does not cut a distributed Bloom: the merged filter holds
-every rank's keys, and one cut far below them passes almost every probe row. Right semi and anti joins plan no
+every worker's keys, and one cut far below them passes almost every probe row. Right semi and anti joins plan no
 BUILD_FILTER stage in distributed mode (`distribute_plan()` removes it), so they publish nothing.
 
-A rank with an empty build still merges, contributing an empty Bloom. A rank
+A worker with an empty build still merges, contributing an empty Bloom. A worker
 that never saw a whole build joins each key's all-gather without a filter, so the others drop
 that key at once instead of waiting out the timeout. It does so as soon as its build side ends
 (a finalize listener on the build `CONCAT` closes the join's publication), before its probe side runs, and without
-waiting (`leave_all_gather`): a rank holding build rows holds its probe side until the merge
-completes, and that probe side may be what the other rank's probe waits on.
+waiting (`leave_all_gather`): a worker holding build rows holds its probe side until the merge
+completes, and that probe side may be what the other worker's probe waits on.
 
 These rules are the publication policy that `merged_bloom_policy()` gives a merged join:
-`bloom_only` (no IN-lists), `fixed_bloom_keys` (every rank's Bloom has the same size, uncapped) and
+`bloom_only` (no IN-lists), `fixed_bloom_keys` (every worker's Bloom has the same size, uncapped) and
 `publish_when_empty_or_drained` (an empty build or drained targets still take part). With one
-rank, all three keep their defaults and the publisher behaves as on one GPU.
+worker, all three keep their defaults and the publisher behaves as on one GPU.
 
 A join whose build is broadcast publishes from its whole build, as on one GPU, with nothing to
 merge. A join that hashes both sides and whose estimated build is under 2^14 rows publishes no
@@ -304,10 +304,10 @@ correctness.
 ## Settings and build
 
 The settings are in [Distributed Execution](configuration.md#distributed-execution). The exchange
-belongs to the process: with `sirius_exchange_peers` already set, `SET sirius_exchange_rank`
+belongs to the process: with `sirius_exchange_peers` already set, `SET sirius_exchange_worker`
 connects it and waits for every peer; set the other way round, the first distributed query
 connects it. Once it is connected, none of the settings can change, on any connection. Set
-`enable_duckdb_fallback = false` on every rank: one rank falling back to the CPU alone would
+`enable_duckdb_fallback = false` on every worker: one worker falling back to the CPU alone would
 return a wrong answer.
 
 Every Sirius build includes the NIXL fabric (NIXL with its UCX backend, built with Sirius), so a
@@ -322,15 +322,15 @@ pixi run build-distributed
 
 | Variable | Default | Why |
 |---|---|---|
-| `UCX_TLS` | `cuda_copy,cuda_ipc,tcp,self` | The transports tested on one host and on two. Left to itself, UCX also picks the host's InfiniBand ports, and on multi-rail GB200 hosts the ranks then fail to connect ("Endpoint timeout"). |
-| `DUCKDB_AGENT_MODE` | 0 | DuckDB changes its output when an AI coding tool runs it; the ranks and the scripts parse that output |
+| `UCX_TLS` | `cuda_copy,cuda_ipc,tcp,self` | The transports tested on one host and on two. Left to itself, UCX also picks the host's InfiniBand ports, and on multi-rail GB200 hosts the workers then fail to connect ("Endpoint timeout"). |
+| `DUCKDB_AGENT_MODE` | 0 | DuckDB changes its output when an AI coding tool runs it; the workers and the scripts parse that output |
 
 ## Running TPC-H Q12 on 4 GPUs
 
-`scripts/distributed_run_sql.sh <ranks> <file.sql> [base port] [log dir]` runs a SQL file on N
-local GPUs, rank i on GPU i, and prints rank 0's output. It prepends loading the extension,
+`scripts/distributed_run_sql.sh <workers> <file.sql> [base port] [log dir]` runs a SQL file on N
+local GPUs, worker i on GPU i, and prints worker 0's output. It prepends loading the extension,
 `enable_duckdb_fallback = false` and the two exchange settings. It runs on one host only and
-refuses more ranks than the host has GPUs.
+refuses more workers than the host has GPUs.
 
 ```bash
 cat > /tmp/q12.sql <<'SQL'
@@ -358,51 +358,51 @@ Expected at SF1000: `MAIL 6233248 9344850` and `SHIP 6235412 9349394`, DuckDB's 
 | One GB200, one process | | 6.4 s |
 
 The first run includes connecting NIXL to every peer. Q12 here is bound by the `lineitem` scan,
-which every rank reads from the same shared storage, so 4 GPUs are no faster than one.
+which every worker reads from the same shared storage, so 4 GPUs are no faster than one.
 
 ## Limits
 
 - **Joins:** a nested-loop join that emits unmatched build rows is refused rather than run per
-  rank.
-- **Remote files:** an S3 table needs at least as many files as there are ranks; local files
+  worker.
+- **Remote files:** an S3 table needs at least as many files as there are workers; local files
   split by byte range have no such limit (#2377).
-- **Query start:** every rank must run the same statements in the same order, which is what
+- **Query start:** every worker must run the same statements in the same order, which is what
   numbers the exchanges' streams. So one connection per process runs distributed queries; another
   connection's distributed query is refused until that one closes. With `max_concurrent_queries`
   above 1, other connections can run local queries alongside it (#2378).
 - **Unspillable buffers:** an unordered `EXCHANGE_SOURCE` queues arrivals in its port's
   repository, where they spill like any port's batches. Arrivals before the port is wired, an
   ordered gather's batches, and batches held for a stream not yet attached stay outside any
-  repository and cannot spill. Sends block once a rank's queued sends exceed 1 GiB
+  repository and cannot spill. Sends block once a worker's queued sends exceed 1 GiB
   (`transport::options::max_queued_bytes`; #2376).
 - **Blocking collectives:** `SORT_SAMPLE` and Bloom merges block a GPU worker thread until every
-  rank's contribution arrives (#2375).
-- **Failures:** a query that fails on one rank (an error, an exhausted retry) is aborted on every
-  rank: the rank tells its peers (`exchange_service::abort`), and each fails that query's sources
+  worker's contribution arrives (#2375).
+- **Failures:** a query that fails on one worker (an error, an exhausted retry) is aborted on every
+  worker: the worker tells its peers (`exchange_service::abort`), and each fails that query's sources
   and all-gathers at once instead of waiting; the next query runs normally. A query whose
   execution window fails in `begin_execution_window()` is aborted the same way and retired on
-  that rank (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
+  that worker (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
   throws after the query was numbered. A failure before the query is numbered tells no peer.
   A statement that fails after it was planned and before its window is tied to its query is
   not aborted either, and its peers wait out their timeouts: one cancelled
   or refused while it waits for admission, or a prepared statement whose window fails to begin.
   A lost peer or a failed transport is fail-stop: every later distributed query fails, saying
-  the transport failed earlier, and nothing reconnects. To recover, restart every rank: a
-  restarted rank alone cannot reconnect to peers whose transport failed, and its
-  `SET sirius_exchange_rank` fails after the 2-minute connect timeout (#2373). The
+  the transport failed earlier, and nothing reconnects. To recover, restart every worker: a
+  restarted worker alone cannot reconnect to peers whose transport failed, and its
+  `SET sirius_exchange_worker` fails after the 2-minute connect timeout (#2373). The
   [gateway](distributed-gateway.md) does this restart.
 - **Hosts:** two hosts, one GPU each, ran TPC-H Q12 at SF100 through the gateway, with UCX on
   TCP (`UCX_TLS` with `tcp`, `UCX_NET_DEVICES` set to the hosts' shared interface). The launch
   scripts set both by default: `UCX_TLS` in `launcher_env.sh`, and `UCX_NET_DEVICES` from the
-  rank's address ([quick start](distributed-quickstart.md)).
+  worker's address ([quick start](distributed-quickstart.md)).
   More than two hosts, and RDMA between hosts, are untested (#2372).
 - **Credits:** each peer gets a fixed share of the receive ring (8 frames of 8 MiB by default).
-  Clusters much larger than 8 ranks would need credits granted on demand (#2371).
-- **Ring memory:** the rings take (16 + 8 x (ranks - 1)) x 8 MiB per GPU (192 MiB at 2 ranks,
+  Clusters much larger than 8 workers would need credits granted on demand (#2371).
+- **Ring memory:** the rings take (16 + 8 x (workers - 1)) x 8 MiB per GPU (192 MiB at 2 workers,
   576 MiB at 8), allocated outside the GPU memory space's budget, which does not shrink for
   them. Reserving them from the space instead stalls any task whose request is clamped to the
   space's whole budget, so charging them waits for the budget to shrink with them (#2371).
-- **CI:** the one-rank-per-process tests (`[nixl_multiprocess]`) need several GPUs and run only on
+- **CI:** the one-worker-per-process tests (`[nixl_multiprocess]`) need several GPUs and run only on
   developer machines (#2480).
 
 ## Tests
@@ -410,16 +410,16 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
 | Tag | Covers |
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
-| `[exchange][transport]` | All-to-all on 3 and 4 ranks over the loopback fabric; one credit per peer; shuffled notifications; no room; failed writes |
-| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every rank; `VALUES` on rank 0 |
-| `[exchange][byte_range]` | Byte spans tile every file exactly once across ranks; one file split in two; balance by bytes |
+| `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; shuffled notifications; no room; failed writes |
+| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
+| `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
-| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a rank whose planning fails |
+| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
-| `[planner][one_rank_parity]` | One configured peer plans and runs like none |
+| `[planner][one_worker_parity]` | One configured peer plans and runs like none |
 | `[pipeline][finalize_listener]` | The callbacks run when an operator's pipeline ends |
-| `[exchange][nixl]` | Two ranks in one process over NIXL |
-| `[nixl_multiprocess]` (hidden) | One rank per process and GPU: `pixi run scripts/distributed_test_nixl.sh 4` |
+| `[exchange][nixl]` | Two workers in one process over NIXL |
+| `[nixl_multiprocess]` (hidden) | One worker per process and GPU: `pixi run scripts/distributed_test_nixl.sh 4` |
 | `[dynamic_filter][probe]` | Merging two Blooms of one capacity |
 
 ## Files
@@ -432,8 +432,8 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
 | `src/exchange/exchange_service.*`, `exchange_runtime.*`, `all_gather.*` | A process's exchange; collectives |
 | `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, abort and retire. `SiriusContext` creates it at the first distributed use; a process that runs none has none |
 | `src/op/sirius_physical_exchange_{sink,source}.*` | The operators |
-| `src/op/cross_rank_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every rank's sample |
-| `src/planner/distributed_plan.*` | The plan rewrite and plan-shape check; each rank's share of a table's files, and the scans no rank can split |
-| `src/op/dynamic_filter/cross_rank_filter_merge.hpp`, `src/op/distributed/bloom_all_gather_merge.*` | The publisher's merge interface; the Bloom merge across ranks |
+| `src/op/cross_worker_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every worker's sample |
+| `src/planner/distributed_plan.*` | The plan rewrite and plan-shape check; each worker's share of a table's files, and the scans no worker can split |
+| `src/op/dynamic_filter/cross_worker_filter_merge.hpp`, `src/op/distributed/bloom_all_gather_merge.*` | The publisher's merge interface; the Bloom merge across workers |
 | `scripts/distributed_run_sql.sh`, `distributed_test_nixl.sh` | Launchers on one host |
 | `scripts/launcher_env.sh` | Defaults every launcher sources: `UCX_TLS`, `DUCKDB_AGENT_MODE` |

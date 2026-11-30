@@ -30,7 +30,7 @@
 #include "exchange/distributed_session.hpp"
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/exchange_service.hpp"
-#include "exchange/rank_control.hpp"
+#include "exchange/worker_control.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/thread_util.hpp"
 #include "helper/transaction_utils.hpp"
@@ -648,7 +648,7 @@ void SiriusContext::retire_query_work(sirius::query_id_t query_id, query_retirem
   }
   // The sole query-wide work barrier: includes manager-held tasks, callbacks and spill victims.
   query_lifecycle_.wait_for_work(query_id);
-  // The exchange may still hold batches this rank sent, until their last frame is staged; they
+  // The exchange may still hold batches this worker sent, until their last frame is staged; they
   // must be freed before the query's memory is released.
   if (auto* session = distributed()) { session->retire(sirius::value_of(query_id)); }
 }
@@ -1424,9 +1424,9 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
 {
   return distributed_session_for_use().service(
     sirius::exchange::distributed_session::settings::from(params), [&] {
-      if (params.exchange_rank >= params.exchange_peers.size()) {
-        throw sirius::invalid_input_exception("sirius_exchange_rank {} of {} peers",
-                                              params.exchange_rank,
+      if (params.exchange_worker >= params.exchange_peers.size()) {
+        throw sirius::invalid_input_exception("sirius_exchange_worker {} of {} peers",
+                                              params.exchange_worker,
                                               params.exchange_peers.size());
       }
       auto& memory = get_memory_manager();
@@ -1441,14 +1441,14 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
         static_cast<void>(downgrade.request_downgrade(
           [gpu, bytes] { return gpu->get_available_memory() >= bytes; }));
       };
-      // SET sirius_exchange_rank can run on a DuckDB worker pinned to one CPU, and the threads
+      // SET sirius_exchange_worker can run on a DuckDB worker pinned to one CPU, and the threads
       // made here inherit its CPU set. The transport's engine thread and NIXL's listener
       // busy-poll: pinned there, they starve the DuckDB workers pinned to that CPU, and a query
       // waits forever on a task one of those workers holds.
       cucascade::exec::thread_util::scoped_thread_affinity startup_affinity(
         config_.get_worker_startup_cpus());
       auto exchange = sirius::exchange::make_nixl_exchange(
-        params.exchange_rank, params.exchange_peers, *gpu, host, opts);
+        params.exchange_worker, params.exchange_peers, *gpu, host, opts);
       sirius::exchange::note_exchange_joined();
       return exchange;
     });
