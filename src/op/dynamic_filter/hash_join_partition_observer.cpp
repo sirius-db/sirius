@@ -88,6 +88,7 @@ bool hash_join_partition_observer::before_claim()
 
 std::optional<uint64_t> hash_join_partition_observer::before_transform(
   pipelineable_operator_data const& input,
+  std::size_t index,
   cucascade::read_only_data_batch const& batch,
   ::cuda::stream_ref stream)
 {
@@ -96,12 +97,14 @@ std::optional<uint64_t> hash_join_partition_observer::before_transform(
   if (!_accumulating.load(std::memory_order_acquire)) { return std::nullopt; }
   auto& session  = _join.dynamic_filter_session();
   auto const ids = input.original_batch_ids();
-  if (!_input.port_directive().empty() || input.get_data_batches().size() != 1 || ids.size() != 1) {
+  // A null batch has no ID, and then an index no longer names the same batch in both lists.
+  if (!_input.port_directive().empty() || ids.size() != input.get_data_batches().size() ||
+      index >= ids.size()) {
     session.decline_accumulation();
     return std::nullopt;
   }
-  session.contribute(ids.front(), batch, stream);
-  return ids.front();
+  session.contribute(ids[index], batch, stream);
+  return ids[index];
 }
 
 void hash_join_partition_observer::after_transform(uint64_t id,

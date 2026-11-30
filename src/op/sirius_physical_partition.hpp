@@ -131,8 +131,8 @@ class sirius_physical_partition : public sirius_physical_operator {
   partition_input_stats compute_input_totals();
   /// The next task's input when it may hold several batches: the waiting batches, in arrival
   /// order, up to operator_params::concat_batch_bytes. nullptr when the port is empty or this
-  /// partition takes one batch per task: it does not hash, an input observer follows each batch,
-  /// or the input order matters. The batches of a group are in one memory space.
+  /// partition takes one batch per task: it does not hash or the input order matters. The batches
+  /// of a group are in one memory space; an input observer is told of each of them.
   std::unique_ptr<operator_data> claim_input_group();
   /// Whether the producer has finished and still holds state no task has claimed.
   [[nodiscard]] bool pending_state_claimable() const;
