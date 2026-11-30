@@ -499,16 +499,20 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     return evaluate_result(std::move(result));
   }
   if (resolved_id == function_id::list_transform) {
-    auto input = evaluate_as_column(*args[0]);
+    auto input     = evaluate_as_column(*args[0]);
+    auto list_view = input.get_column_view();
     // Materializing a sliced LIST rebases its offsets and child, which the new
     // output LIST needs when it reuses those offsets with transformed values.
     std::unique_ptr<cudf::column> normalized;
-    if (input.get_column_view().offset() != 0) {
-      normalized = std::make_unique<cudf::column>(input.get_column_view(), _stream, _mr);
+    if (!list_view.is_empty() &&
+        (list_view.offset() != 0 ||
+         cudf::lists_column_view{list_view}.offsets().size() - 1 != list_view.size())) {
+      normalized = std::make_unique<cudf::column>(list_view, _stream, _mr);
+      list_view  = normalized->view();
     }
-    auto const list_view = normalized ? normalized->view() : input.get_column_view();
-    auto const lists     = cudf::lists_column_view{list_view};
-    auto const child     = lists.size() == 0 ? lists.parent().child(1) : lists.child();
+    auto const lists       = cudf::lists_column_view{list_view};
+    auto const empty_child = list_view.is_empty() ? cudf::empty_like(list_view.child(1)) : nullptr;
+    auto const child       = empty_child ? empty_child->view() : lists.child();
     expression_evaluator lambda{*args[1], _mr, _stream, _policy};
     auto result_table = lambda.evaluate(cudf::table_view{{child}});
     auto output       = result_table->release();

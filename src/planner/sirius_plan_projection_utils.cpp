@@ -145,15 +145,11 @@ void mark_conditional_uses(sirius::ast::node const& expr,
         if constexpr (std::is_same_v<T, sirius::ast::function_call>) {
           if (alt.function() == function_id::list_transform) {
             descend(alt.arguments()[0], false);
-          } else {
-            for (auto const& argument : alt.arguments()) {
-              descend(argument, false);
-            }
+            return;
           }
-        } else {
-          for (auto const& argument : alt.arguments()) {
-            descend(argument, false);
-          }
+        }
+        for (auto const& argument : alt.arguments()) {
+          descend(argument, false);
         }
       } else {
         static_assert(sizeof(T) == 0,
