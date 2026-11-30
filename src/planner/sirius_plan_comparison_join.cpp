@@ -490,10 +490,14 @@ static bool narrow_to_range(duckdb::Expression const& condition, double& low, do
 }
 
 /// The rows of a join side that is one Parquet scan, under projections and filters, whose only
-/// scan filter holds an integer or DATE column between constants: the footers' row count times
-/// the range's share of the column's footer min to max. DuckDB estimates every such range at a
+/// scan filter holds an integer or DATE column between constants: the scan's row count times
+/// the range's share of the column's min to max. DuckDB estimates every such range at a
 /// fifth of the scan, whatever its width. Nullopt for any other side.
-static std::optional<std::size_t> range_filtered_scan_rows(duckdb::LogicalOperator const& side)
+///
+/// The row count is the footers'. A scan whose caller supplied column_statistics has its footers
+/// left unread, so there the count is DuckDB's estimate of the unfiltered scan.
+static std::optional<std::size_t> range_filtered_scan_rows(duckdb::ClientContext& context,
+                                                           duckdb::LogicalOperator const& side)
 {
   auto const* node = &side;
   while (node->type == duckdb::LogicalOperatorType::LOGICAL_PROJECTION ||
@@ -502,10 +506,17 @@ static std::optional<std::size_t> range_filtered_scan_rows(duckdb::LogicalOperat
     node = node->children[0].get();
   }
   if (node->type != duckdb::LogicalOperatorType::LOGICAL_GET) { return std::nullopt; }
-  auto const& get      = node->Cast<duckdb::LogicalGet>();
-  auto const* bind     = dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get());
-  auto const scan_rows = transparent::parquet_scan_row_count(get);
-  if (!bind || !scan_rows || get.table_filters.HasMultiColumnFilters()) { return std::nullopt; }
+  auto const& get  = node->Cast<duckdb::LogicalGet>();
+  auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get());
+  if (!bind || get.table_filters.HasMultiColumnFilters()) { return std::nullopt; }
+  auto scan_rows = transparent::parquet_scan_row_count(get);
+  if (!scan_rows && !bind->file_options.column_statistics.IsNull() && get.function.cardinality) {
+    auto const estimate = get.function.cardinality(context, get.bind_data.get());
+    if (estimate && estimate->has_estimated_cardinality) {
+      scan_rows = static_cast<std::size_t>(estimate->estimated_cardinality);
+    }
+  }
+  if (!scan_rows) { return std::nullopt; }
   std::optional<std::size_t> rows;
   for (auto const& entry : get.table_filters) {
     if (rows) { return std::nullopt; }
@@ -669,7 +680,7 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
   // Read before create_plan() takes the scan's filters.
   auto const kept_scan_rows =
     op.join_type == duckdb::JoinType::RIGHT_SEMI || op.join_type == duckdb::JoinType::RIGHT_ANTI
-      ? range_filtered_scan_rows(*op.children[1])
+      ? range_filtered_scan_rows(context, *op.children[1])
       : std::nullopt;
 
   auto sirius_context = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");

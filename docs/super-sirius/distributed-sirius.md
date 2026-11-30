@@ -349,7 +349,9 @@ collecting it, when one rank's share of the kept side fits that rank's `max_buil
 budget: the estimate of the whole kept side divided by the ranks.
 Where the kept side is one Parquet scan under a constant range on an integer or `DATE` column, its
 rows are the footers' row count times the range's share of the column's min to max, when that is
-below DuckDB's estimate (a fifth of the scan for any range).
+below DuckDB's estimate (a fifth of the scan for any range). A scan with supplied
+`column_statistics` has its footers left unread, so there the row count is DuckDB's estimate of the
+unfiltered scan and the min and max are the supplied ones.
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every rank holds the whole build.
 
