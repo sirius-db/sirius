@@ -3735,6 +3735,12 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     Value::BOOLEAN(false));
   add_sirius_option(config,
                     option_visibility::internal,
+                    "sirius_test_inject_scalar_subquery_scan_sharing_failure",
+                    "Test-only failure of scalar subquery scan sharing after it rewrote the plan",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(false));
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "sirius_test_inject_pin_registry_change",
                     "simulate a pin or unpin landing between the finalize and execution windows",
                     LogicalType::BOOLEAN,
