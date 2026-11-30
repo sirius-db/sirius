@@ -36,8 +36,9 @@ namespace sirius::test {
 // failure on that thread, and whether a later synchronization of that stream succeeded.
 class scoped_cuda_status_fault {
  public:
-  // acquire_stream targets the next pool acquisition on any thread, allowing
-  // a prefetch worker to observe a typed failure without poisoning the device.
+  // acquire_stream targets the next pool acquisition on any thread, after @p skip acquisitions
+  // that succeed, allowing a prefetch worker to observe a typed failure without poisoning the
+  // device.
   // synchronize_stream reports its failure after the stream's work retires, while
   // synchronize_stream_unjoined fails without waiting and leaves that work pending. copy_batch
   // targets `cudaMemcpyBatchAsync` calls made by Sirius and submits a real one-entry prefix before
