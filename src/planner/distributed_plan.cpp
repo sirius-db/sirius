@@ -516,7 +516,8 @@ std::vector<file_byte_range> byte_ranges_for_rank(std::span<std::uint64_t const>
 
 void assign_files_to_rank(op::scan::parquet_ingestible_table_info& info,
                           std::vector<std::string> files,
-                          operator_params const& op_params)
+                          operator_params const& op_params,
+                          std::vector<std::optional<std::uint64_t>> const& listed_bytes)
 {
   if (!op_params.distributed()) {
     info.resolved_file_paths = std::move(files);
@@ -558,9 +559,17 @@ void assign_files_to_rank(op::scan::parquet_ingestible_table_info& info,
   }
   std::vector<std::uint64_t> bytes;
   bytes.reserve(files.size());
-  for (auto const& f : files) {
-    bytes.push_back(std::filesystem::file_size(f));
+  std::size_t listed = 0;
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    if (i < listed_bytes.size() && listed_bytes[i]) {
+      bytes.push_back(*listed_bytes[i]);
+      ++listed;
+    } else {
+      bytes.push_back(std::filesystem::file_size(files[i]));
+    }
   }
+  SIRIUS_LOG_INFO(
+    "distributed scan: {} files, the size of {} from their listing", files.size(), listed);
   for (auto const& r : byte_ranges_for_rank(bytes, rank, world)) {
     info.resolved_file_paths.push_back(std::move(files[r.file]));
     info.resolved_file_ranges.push_back({{r.start, r.length}});
