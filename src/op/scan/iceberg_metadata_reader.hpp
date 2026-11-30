@@ -249,6 +249,8 @@ struct equality_grouping {
 struct IcebergDeleteData {
   /// V2 positional deletes and V3 deletion vectors merged: data_file_path -> sorted positions.
   std::unordered_map<std::string, std::vector<int64_t>> positional_deletes;
+  /// Data files whose positions the load had to sort because they did not already ascend.
+  std::size_t position_sets_sorted = 0;
 
   /// One per GPU the query can be admitted to, none when no group applies to a data file. Each
   /// is released with its device current. Mutable: admission releases the ones it leaves out
@@ -311,6 +313,21 @@ struct position_delete_run {
   uint64_t row_group;
   std::string data_file;
   std::vector<int64_t> positions;
+};
+
+/// The runs one worker reads: one per data file per row group, also when the rows of a row group
+/// are not grouped by data file.
+class position_delete_run_builder {
+ public:
+  /// The positions of @p data_file in @p row_group. A worker finishes a row group before it
+  /// starts the next.
+  std::vector<int64_t>& positions_of(uint64_t row_group, std::string data_file);
+
+  std::vector<position_delete_run> runs;
+
+ private:
+  /// The runs of the row group being read, by data file.
+  std::unordered_map<std::string, std::size_t> current_;
 };
 
 /// Appends @p runs to @p positions_by_data_file in row-group order, the order the delete file

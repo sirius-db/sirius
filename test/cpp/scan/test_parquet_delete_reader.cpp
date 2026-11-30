@@ -355,6 +355,8 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
   std::vector<int64_t> ascending(10000);
   std::iota(ascending.begin(), ascending.end(), 0);
   REQUIRE(result->positional_deletes.at("data.parquet") == ascending);
+  // The row groups came back in the file's order, whichever worker read them: nothing to sort.
+  REQUIRE(result->position_sets_sorted == 0);
 
   // A file that is not sorted by position, which the Iceberg rule forbids, is still applied in
   // order.
@@ -367,6 +369,7 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
                   ->HasError());
   result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
   REQUIRE(result->positional_deletes.at("data.parquet") == ascending);
+  REQUIRE(result->position_sets_sorted == 1);
 
   for (auto expression : {"NULL::BIGINT", "'bad'::VARCHAR"}) {
     std::filesystem::remove(f.path);
@@ -394,6 +397,18 @@ TEST_CASE("Iceberg position deletes keep the file's order and sort only unordere
   REQUIRE(positions.at("b.parquet") == std::vector<int64_t>{7, 9, 40, 41});
   REQUIRE_FALSE(sort_delete_positions_if_unordered(positions.at("a.parquet")));
 
+  // A data file whose rows come back after another's reuses its run of that row group. A run
+  // for every switch would cost a file that alternates between data files one run per row.
+  position_delete_run_builder worker;
+  worker.positions_of(0, "a.parquet").push_back(1);
+  worker.positions_of(0, "b.parquet").push_back(2);
+  worker.positions_of(0, "a.parquet").push_back(3);
+  worker.positions_of(1, "a.parquet").push_back(4);
+  REQUIRE(worker.runs.size() == 3);
+  REQUIRE(worker.runs[0].positions == std::vector<int64_t>{1, 3});
+  REQUIRE(worker.runs[2].row_group == 1);
+  REQUIRE(worker.runs[2].positions == std::vector<int64_t>{4});
+
   // Repeated and negative legacy positions are kept.
   std::vector<int64_t> unordered{5, -1, 5, 2};
   REQUIRE(sort_delete_positions_if_unordered(unordered));
@@ -419,8 +434,9 @@ class delete_remote_fs : public duckdb::FileSystem {
   std::function<void()> before_read;
   std::string bytes;
   duckdb::timestamp_t last_modified{0};
-  uint64_t generation                     = 1;
-  int live_handles                        = 0;
+  uint64_t generation = 1;
+  // Files of one scan are opened and closed on several threads.
+  std::atomic<int> live_handles{0};
   bool versioned                          = true;
   duckdb::ClientContext* expected_context = nullptr;
   explicit delete_remote_fs(std::string const& path)
@@ -732,10 +748,87 @@ TEST_CASE("Iceberg position-delete files of one scan are read at the same time",
   REQUIRE(probe.live_handles == 0);
 }
 
+namespace {
+// Once armed: fails the open of `first.parquet` after another file has been read from, holds
+// that file's later reads until the failure, and slows them down after it.
+class stop_probe_fs final : public delete_remote_fs {
+ public:
+  using delete_remote_fs::delete_remote_fs;
+  duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
+    std::string const& path,
+    duckdb::FileOpenFlags flags,
+    duckdb::optional_ptr<duckdb::FileOpener> opener) override
+  {
+    if (armed && path.ends_with("first.parquet")) {
+      std::unique_lock lock(mutex);
+      cv.wait_for(lock, std::chrono::seconds(5), [&] { return reads > 0; });
+      failed = true;
+      cv.notify_all();
+      throw duckdb::IOException("first file is missing");
+    }
+    return delete_remote_fs::OpenFile(path, flags, opener);
+  }
+  void Read(duckdb::FileHandle& h, void* buffer, int64_t count, duckdb::idx_t offset) override
+  {
+    bool slow = false;
+    {
+      std::unique_lock lock(mutex);
+      ++reads;
+      cv.notify_all();
+      if (armed && reads > 1) {
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return failed; });
+        slow = true;
+      }
+    }
+    if (slow) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    delete_remote_fs::Read(h, buffer, count, offset);
+  }
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::size_t reads = 0;
+  bool armed        = false;
+  bool failed       = false;
+};
+}  // namespace
+
+TEST_CASE("A failing Iceberg position-delete file stops the files listed after it",
+          "[parquet_delete_reader][iceberg][remote]")
+{
+  delete_fixture f;
+  REQUIRE_FALSE(f.connection.Query("SET threads=2")->HasError());
+  // Every row group is read from the file system, so the reads count how far a file got.
+  REQUIRE_FALSE(f.connection.Query("SET enable_external_file_cache=false")->HasError());
+  f.write(200000);
+  auto fs                = duckdb::make_uniq<stop_probe_fs>(f.path);
+  auto& probe            = *fs;
+  probe.expected_context = f.connection.context.get();
+  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
+  auto io = sirius::test::make_test_local_ioctx();
+
+  iceberg_delete_discovery whole;
+  whole.positional_delete_files.push_back("delete-remote://bucket/whole.parquet");
+  load_delete_payload(*f.connection.context, "remote-table", io, whole);
+  auto const whole_file_reads = probe.reads;
+  REQUIRE(whole_file_reads > 20);
+
+  probe.reads = 0;
+  probe.armed = true;
+  iceberg_delete_discovery discovery;
+  discovery.positional_delete_files.push_back("delete-remote://bucket/first.parquet");
+  discovery.positional_delete_files.push_back("delete-remote://bucket/second.parquet");
+  REQUIRE_THROWS_WITH(load_delete_payload(*f.connection.context, "remote-table", io, discovery),
+                      Catch::Matchers::ContainsSubstring("first file is missing"));
+  // A second file that is not stopped reads all of itself, 20 ms a read, before the load fails.
+  REQUIRE(probe.reads < whole_file_reads / 2);
+  REQUIRE(probe.live_handles == 0);
+}
+
 TEST_CASE("Iceberg position-delete files merge and fail as a one-by-one read would",
           "[parquet_delete_reader][iceberg]")
 {
   delete_fixture f;
+  // A window is as wide as the thread count: files are only read at once on several threads.
+  REQUIRE_FALSE(f.connection.Query("SET threads=4")->HasError());
   auto io    = sirius::test::make_test_local_ioctx();
   auto write = [&](std::string const& name, std::string const& select) {
     auto file    = (f.directory / name).string();
