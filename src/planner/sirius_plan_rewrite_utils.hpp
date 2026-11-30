@@ -57,13 +57,24 @@ std::optional<duckdb::ColumnBinding> see_through(
  * @brief A subquery's scan with its filters peeled off, as `peel_scan` finds it
  */
 struct peeled_scan {
-  duckdb::LogicalGet* get = nullptr;  ///< The scan
-  duckdb::unique_ptr<duckdb::LogicalOperator>* get_owner =
-    nullptr;  ///< The slot of the plan that holds `get`
-  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>>
-    predicates;  ///< The conditions on the scan's rows
-  std::vector<duckdb::LogicalProjection const*>
-    projections;  ///< The projections above the scan, outermost first
+  /**
+   * @brief The scan
+   */
+  duckdb::LogicalGet* get = nullptr;
+  /**
+   * @brief The slot of the plan that holds `get`
+   */
+  duckdb::unique_ptr<duckdb::LogicalOperator>* get_owner = nullptr;
+  /**
+   * @brief Every condition on the scan's rows, over the scan's own columns
+   *
+   * The conditions come from the filters above the scan and from its pushed-down table filters.
+   */
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> predicates;
+  /**
+   * @brief The projections above the scan, outermost first
+   */
+  std::vector<duckdb::LogicalProjection const*> projections;
 };
 
 /**
@@ -104,7 +115,7 @@ bool reads_only(duckdb::Expression const& expression, duckdb::LogicalGet const& 
  * @param[in]     expression Expression that satisfies `reads_only` for @p from
  * @param[in]     from       Scan @p expression reads
  * @param[in,out] to         Scan to read instead, widened with any base-table column it does not
- *                           read yet
+ * read yet
  * @return The re-addressed expression
  */
 duckdb::unique_ptr<duckdb::Expression> move_onto(duckdb::unique_ptr<duckdb::Expression> expression,
