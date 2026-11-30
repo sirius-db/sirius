@@ -36,7 +36,7 @@ class E2ERunnerTests(unittest.TestCase):
             f"#!{sys.executable}\n"
             "import os, pathlib, signal, sys, time\n"
             "assert sys.argv[1] == '[paimon_e2e]'\n"
-            "assert sys.argv[2:4] == ['--reporter', 'xml']\n"
+            "assert sys.argv[2:6] == ['--warn', 'NoAssertions', '--reporter', 'xml']\n"
             "pathlib.Path('launched').write_text('yes')\n"
             + (
                 f"pathlib.Path(sys.argv[sys.argv.index('--out')+1]).write_text({xml!r})\n"

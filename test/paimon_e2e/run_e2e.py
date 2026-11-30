@@ -306,6 +306,8 @@ def main(argv=None):
         command = [
             str(binary),
             "[paimon_e2e]",
+            "--warn",
+            "NoAssertions",
             "--reporter",
             "xml",
             "--out",
