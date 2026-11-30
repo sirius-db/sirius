@@ -341,6 +341,19 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
   REQUIRE(positions.front() == 0);
   REQUIRE(positions.back() == 9999);
 
+  // With an order, this delete file at sequence 2 skips the data file it names when that file
+  // is newer. A newer file whose path only may be the one named leaves the answer open.
+  auto const ordered = [&](std::string const& newer_file, int64_t sequence) {
+    discovery.position_order = position_delete_order{{2}, {{newer_file, sequence}}};
+    return load_delete_payload(*f.connection.context, "test-table", io, discovery);
+  };
+  CHECK(ordered("data.parquet", 3)->positional_deletes.empty());
+  CHECK(ordered("data.parquet", 2)->positional_deletes.at("data.parquet").size() == 10000);
+  CHECK(ordered("other.parquet", 3)->positional_deletes.at("data.parquet").size() == 10000);
+  CHECK(ordered("/t/data.parquet", 2)->positional_deletes.at("data.parquet").size() == 10000);
+  CHECK_THROWS_AS(ordered("/t/data.parquet", 3), position_order_error);
+  discovery.position_order.reset();
+
   for (auto expression : {"NULL::BIGINT", "'bad'::VARCHAR"}) {
     std::filesystem::remove(f.path);
     auto escaped = duckdb::StringUtil::Replace(f.path, "'", "''");

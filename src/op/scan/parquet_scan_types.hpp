@@ -68,13 +68,6 @@ class dynamic_filter_snapshot;
 
 namespace sirius::op::scan {
 
-/// What an Iceberg V3 data file's manifest entry gives rows that store no lineage of their own.
-struct file_row_lineage {
-  int64_t first_row_id;     ///< `_row_id` of the file's first row
-  int64_t sequence_number;  ///< the file's data sequence number
-  bool operator==(file_row_lineage const&) const = default;
-};
-
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
@@ -115,7 +108,7 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// its ranges: the bound read view requires one entry per bound file.
   std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> resolved_file_ranges;
   /// Parallel to @ref resolved_file_paths when the scan reads a row-lineage column, else empty.
-  /// A file without an entry has no row ids: its rows read NULL unless they store a value.
+  /// A file without an entry has no first row id: its rows read NULL, whatever it stores.
   std::vector<std::optional<file_row_lineage>> resolved_file_lineage;
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
@@ -398,6 +391,9 @@ class parquet_file_scan_info : public scan_info {
   /// Adapter-owned identity of a value-based visibility rule (for Iceberg: the equality-delete
   /// groups that apply). The coalescer keeps files whose values differ out of one batch.
   std::shared_ptr<void const> visibility_class;
+  /// The scan reads a row-lineage column this file stores. The reader takes such a file by
+  /// column index and alone, so the coalescer gives it batches of its own.
+  bool stores_row_lineage = false;
   // Set by the core only for a qualified Iceberg virtual-column route/expression.
   bool position_filter_eligible   = false;
   bool requires_row_positions     = false;

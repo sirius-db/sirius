@@ -3099,7 +3099,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergRetiredFixture,
 }
 
 //===----------------------------------------------------------------------===//
-// A position delete and the data sequence numbers of the data files it names.
+// Position deletes and the data sequence numbers of the data files they name.
 // See data/generate_position_delete_sequence_fixture.py.
 //===----------------------------------------------------------------------===//
 
@@ -3107,13 +3107,14 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                  "gpu_execution iceberg - a position delete skips a data file added after it",
                  "[integration][gpu_execution][iceberg]")
 {
-  auto const table =
-    (get_project_root() / "test/cpp/integration/data/iceberg_v2_pos_delete_sequence").string();
+  auto const data  = get_project_root() / "test/cpp/integration/data";
+  auto const table = (data / "iceberg_v2_pos_delete_sequence").string();
+  auto const stats = [&] { return sirius::test::get_transparent_execution_stats(*con); };
   require_delete_files(table, 1);
   // One delete file at sequence 2 names rows of three data files. a.parquet, at sequence 3,
   // keeps its rows: matching by path alone returns 11 rows. c.parquet, at sequence 2, loses its
   // row: asking for an older data file returns 14.
-  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  auto before = stats();
   expect_iceberg_rows("SELECT fruit, count FROM " + pinned_scan(table) + " ORDER BY count;",
                       gpu_route::gpu,
                       {{"apple", "1"},
@@ -3129,35 +3130,98 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                        {"nectarine", "12"},
                        {"orange", "13"},
                        {"papaya", "14"}});
-  auto const after = sirius::test::get_transparent_execution_stats(*con);
-  CHECK(after.iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 1);
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 1);
 
-  // A file without a data sequence number cannot be ordered, nor can a path listed at two.
+  // A deletion vector is ordered the same way. This one is older than the data file it names:
+  // it is not loaded, and matching by `referenced_data_file` alone returns 3 rows.
+  auto const vector = (data / "iceberg_v3_dv_sequence").string();
+  require_delete_files(vector, 1);
+  before = stats();
+  expect_iceberg_rows(
+    "SELECT fruit, count FROM " + pinned_scan(vector) + " ORDER BY count;",
+    gpu_route::gpu,
+    {{"apple", "1"}, {"banana", "2"}, {"cherry", "3"}, {"date", "4"}, {"elderberry", "5"}});
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads);
+
+  // a.parquet listed a second time at sequence 1: the delete applies to that entry and not to
+  // the one at 3, which deletes kept by path cannot serve. The plan declines, and DuckDB reads
+  // the file once with the delete and once without.
+  auto const twice = (data / "iceberg_v2_pos_delete_two_sequences").string();
+  auto const reason =
+    static_cast<std::size_t>(sirius::op::scan::verdict_reason::iceberg_position_order);
+  before = stats();
+  expect_iceberg_rows("SELECT fruit, count FROM " + pinned_scan(twice) + " ORDER BY count;",
+                      gpu_route::plan_fallback,
+                      {{"apple", "1"},
+                       {"apple", "1"},
+                       {"banana", "2"},
+                       {"cherry", "3"},
+                       {"cherry", "3"},
+                       {"date", "4"},
+                       {"elderberry", "5"},
+                       {"elderberry", "5"},
+                       {"grape", "7"},
+                       {"honeydew", "8"},
+                       {"kiwi", "9"},
+                       {"lemon", "10"},
+                       {"mango", "11"},
+                       {"nectarine", "12"},
+                       {"orange", "13"},
+                       {"papaya", "14"}});
+  CHECK(stats().semantic_declines[reason] == before.semantic_declines[reason] + 1);
+
   using entries       = std::vector<sirius::op::scan::iceberg_delete_inventory::entry>;
-  auto const discover = [&](std::function<void(entries&)> const& change) {
+  auto const discover = [&](std::string const& path, std::function<void(entries&)> const& change) {
     auto inventory =
-      sirius::op::scan::read_delete_inventory(*con->context, table, current_snapshot_id(table));
+      sirius::op::scan::read_delete_inventory(*con->context, path, current_snapshot_id(path));
     REQUIRE(inventory.inventory);
     change(inventory.inventory->entries);
     return sirius::op::scan::discover_from_manifests(
-      *con->context, table, std::move(*inventory.inventory));
+      *con->context, path, std::move(*inventory.inventory));
   };
   auto const first = [](entries& all, std::string_view content) -> auto& {
     return *std::find_if(
       all.begin(), all.end(), [&](auto const& entry) { return entry.content == content; });
   };
+  // Only a data file newer than the oldest delete can be out of a delete's reach, and only
+  // those are kept: a.parquet.
+  auto const ordered = discover(table, [](entries&) {});
+  REQUIRE(ordered.position_order);
+  CHECK(ordered.position_order->delete_files == std::vector<int64_t>{2});
+  REQUIRE(ordered.position_order->newer_data_files.size() == 1);
+  CHECK(ordered.position_order->newer_data_files.begin()->first.ends_with("/a.parquet"));
+  CHECK(ordered.position_order->newer_data_files.begin()->second == 3);
+  // A file without a data sequence number cannot be ordered.
   for (auto const* content : {"POSITION_DELETES", "DATA"}) {
     CAPTURE(content);
     REQUIRE_THROWS_WITH(
-      discover([&](entries& all) { first(all, content).data_sequence_number = -1; }),
+      discover(table, [&](entries& all) { first(all, content).data_sequence_number = -1; }),
       Catch::Matchers::ContainsSubstring("has no data sequence number"));
   }
-  REQUIRE_THROWS_WITH(discover([&](entries& all) {
-                        auto twin = first(all, "DATA");
-                        ++twin.data_sequence_number;
-                        all.push_back(std::move(twin));
-                      }),
+  // Nor can a path listed at two, whether its other entry is newer than the delete or not, or
+  // the vectors of one Puffin file.
+  for (int64_t const sequence : {1, 4}) {
+    CAPTURE(sequence);
+    REQUIRE_THROWS_WITH(discover(table,
+                                 [&](entries& all) {
+                                   auto twin =
+                                     *std::find_if(all.begin(), all.end(), [](auto const& entry) {
+                                       return entry.file_path.ends_with("/a.parquet");
+                                     });
+                                   twin.data_sequence_number = sequence;
+                                   all.push_back(std::move(twin));
+                                 }),
+                        Catch::Matchers::ContainsSubstring("at two data sequence numbers"));
+  }
+  REQUIRE_THROWS_WITH(discover(vector,
+                               [&](entries& all) {
+                                 auto twin = first(all, "POSITION_DELETES");
+                                 ++twin.data_sequence_number;
+                                 all.push_back(std::move(twin));
+                               }),
                       Catch::Matchers::ContainsSubstring("at two data sequence numbers"));
+  // Only the load of Parquet position-delete files needs the order after discovery.
+  CHECK_FALSE(discover(vector, [](entries&) {}).position_order);
 }
 
 //===----------------------------------------------------------------------===//
@@ -3168,9 +3232,8 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                  "gpu_execution iceberg - row lineage is a row's stored value or its file's",
                  "[integration][gpu_execution][iceberg][virtual_columns]")
 {
-  auto const table =
-    (get_project_root() / "test/cpp/integration/data/iceberg_v3_row_lineage").string();
-  auto const scan = pinned_scan(table);
+  auto const data = get_project_root() / "test/cpp/integration/data";
+  auto const scan = pinned_scan((data / "iceberg_v3_row_lineage").string());
   auto const reason =
     static_cast<std::size_t>(sirius::op::scan::verdict_reason::iceberg_row_lineage);
   auto const declines = [&] {
@@ -3182,74 +3245,79 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   // position alone reads 0..4. b.parquet inherits 200.. at sequence 2 and stores both columns
   // out of the table's column order: `_row_id` 7, null, 9 and the sequence number null, 1,
   // null. Ignoring the stored values reads 200, 201, 202 and 2, 2, 2; reading the file's
-  // columns in their own order hands out `count`.
+  // columns in their own order hands out `count`. b2.parquet has the same physical schema and
+  // follows it, inheriting 203..: `_row_id` null, 12 and the sequence number 1, null.
+  // c0.parquet and c.parquet have no first row id, so they have no row lineage. c0.parquet
+  // holds a.parquet's rows and shares a batch with files that have lineage: its rows read
+  // NULL and not a neighbour's ids. c.parquet reads NULL and not the 50 and 1 it stores.
   expect_iceberg_rows(
     "SELECT _row_id, _last_updated_sequence_number, count FROM " + scan + " ORDER BY 1;",
     gpu_route::gpu,
-    {{"7", "2", "6"},
-     {"9", "2", "8"},
-     {"100", "1", "1"},
-     {"101", "1", "2"},
-     {"102", "1", "3"},
-     {"103", "1", "4"},
-     {"104", "1", "5"},
-     {"105", "1", "1"},
-     {"106", "1", "2"},
-     {"107", "1", "3"},
-     {"108", "1", "4"},
-     {"109", "1", "5"},
-     {"201", "1", "7"}});
+    {{"7", "2", "6"},        {"9", "2", "8"},       {"12", "2", "10"},     {"100", "1", "1"},
+     {"101", "1", "2"},      {"102", "1", "3"},     {"103", "1", "4"},     {"104", "1", "5"},
+     {"105", "1", "1"},      {"106", "1", "2"},     {"107", "1", "3"},     {"108", "1", "4"},
+     {"109", "1", "5"},      {"201", "1", "7"},     {"203", "1", "9"},     {"NULL", "NULL", "1"},
+     {"NULL", "NULL", "2"},  {"NULL", "NULL", "3"}, {"NULL", "NULL", "4"}, {"NULL", "NULL", "5"},
+     {"NULL", "NULL", "11"}, {"NULL", "NULL", "12"}});
   // The column is the scan's only one, follows a column the scan reads for a pushed filter,
   // and is read by a pushed filter only; the last reads the sequence number without `_row_id`.
   std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> const reads{
     {"SELECT _row_id FROM " + scan + " WHERE _row_id < 102 ORDER BY 1;",
-     {{"7"}, {"9"}, {"100"}, {"101"}}},
+     {{"7"}, {"9"}, {"12"}, {"100"}, {"101"}}},
     {"SELECT _row_id FROM " + scan + " WHERE count > 4 ORDER BY 1;",
-     {{"7"}, {"9"}, {"104"}, {"109"}, {"201"}}},
-    {"SELECT count(*) FROM " + scan + " WHERE _row_id > 101;", {{"9"}}},
+     {{"7"}, {"9"}, {"12"}, {"104"}, {"109"}, {"201"}, {"203"}, {"NULL"}, {"NULL"}, {"NULL"}}},
+    {"SELECT count(*) FROM " + scan + " WHERE _row_id > 101;", {{"10"}}},
     {"SELECT count FROM " + scan + " WHERE _last_updated_sequence_number = 2 ORDER BY 1;",
-     {{"6"}, {"8"}}}};
+     {{"6"}, {"8"}, {"10"}}}};
   for (auto const& [query, expected] : reads) {
     expect_iceberg_rows(query, gpu_route::gpu, expected);
   }
-  // A data file without a first row id has no row ids: both columns read NULL.
-  auto const unassigned =
-    (get_project_root() / "test/cpp/integration/data/iceberg_v3_deletion_vector").string();
+  // Under a live deletion vector: this table's one data file has no first row id.
+  auto const unassigned = pinned_scan((data / "iceberg_v3_deletion_vector").string());
   expect_iceberg_rows(
-    "SELECT count(*), count(_row_id), count(_last_updated_sequence_number) FROM " +
-      pinned_scan(unassigned) + ";",
+    "SELECT count(*), count(_row_id), count(_last_updated_sequence_number) FROM " + unassigned +
+      ";",
     gpu_route::gpu,
     {{"3", "0", "0"}});
   // A query that needs no column scans the extension's empty column, not the row-id column.
   expect_iceberg_rows("SELECT 1 FROM " + scan + " LIMIT 1;", gpu_route::gpu, {{"1"}});
   CHECK(declines() == before);
 
+  // a.parquet listed by two manifests, with first row ids 100 and 300: a lineage kept by path
+  // cannot serve both entries. A scan that reads lineage declines at plan time, and one that
+  // does not runs on the GPU.
+  auto const twice = pinned_scan((data / "iceberg_v3_row_lineage_twice").string());
+  expect_iceberg_rows(
+    "SELECT _row_id FROM " + twice + " ORDER BY 1;",
+    gpu_route::plan_fallback,
+    {{"100"}, {"101"}, {"102"}, {"103"}, {"104"}, {"300"}, {"301"}, {"302"}, {"303"}, {"304"}});
+  CHECK(declines() == before + 1);
+  expect_iceberg_rows("SELECT count(*) FROM " + twice + ";", gpu_route::gpu, {{"10"}});
+  CHECK(declines() == before + 1);
+
   // What the extension attached to each bound file decides the plan-time verdict.
   using properties = std::vector<std::pair<std::string, duckdb::Value>>;
   auto const big   = [](int64_t value) { return duckdb::Value::BIGINT(value); };
   auto const bound = [](std::vector<std::pair<std::string, properties>> const& files) {
     duckdb::vector<duckdb::OpenFileInfo> list;
-    std::vector<std::string> paths;
     for (auto const& [path, options] : files) {
       duckdb::OpenFileInfo file(path);
       file.extended_info = duckdb::make_shared_ptr<duckdb::ExtendedOpenFileInfo>();
       for (auto const& [key, value] : options)
         file.extended_info->options.emplace(key, value);
       list.push_back(std::move(file));
-      paths.push_back(path);
     }
     duckdb::MultiFileBindData bind;
     bind.file_list = duckdb::make_shared_ptr<duckdb::SimpleMultiFileList>(std::move(list));
-    return sirius::planner::bound_file_row_lineage(&bind, paths);
+    return sirius::planner::bound_file_row_lineage(&bind);
   };
   properties const committed{
     {"row_lineage_mode", big(0)}, {"first_row_id", big(40)}, {"sequence_number", big(3)}};
   auto const proved =
     bound({{"a", committed}, {"b", {{"row_lineage_mode", big(0)}}}, {"a", committed}});
-  REQUIRE(proved.size() == 3);
-  CHECK(proved[0] == sirius::op::scan::file_row_lineage{40, 3});
-  CHECK_FALSE(proved[1].has_value());
-  CHECK(proved[2] == proved[0]);
+  REQUIRE(proved.size() == 2);
+  CHECK(proved.at("a") == sirius::op::scan::file_row_lineage{40, 3});
+  CHECK_FALSE(proved.at("b").has_value());
   std::vector<std::pair<std::vector<std::pair<std::string, properties>>, std::string>> const
     unproved{
       {{{"a", {{"first_row_id", big(40)}, {"sequence_number", big(3)}}}},

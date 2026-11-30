@@ -87,20 +87,12 @@ struct IcebergDeleteFileEntry {
   [[nodiscard]] bool has_decodable_record_count() const;
 };
 
-/// Data sequence numbers that order Parquet position-delete files against data files: a delete
-/// applies to the data files it names whose number is not greater than its own.
-struct position_delete_sequences {
-  /// One per entry of iceberg_delete_discovery::positional_delete_files, in that order.
-  std::vector<int64_t> delete_files;
-  /// Every live data file, by its manifest path without a `file://` scheme.
-  std::unordered_map<std::string, int64_t> data_files;
-};
-
 struct iceberg_delete_discovery {
   std::vector<std::string> positional_delete_files;
-  /// Set by discover_from_manifests() for a table with @ref positional_delete_files. Without
-  /// it, as in a discovery a test assembles, those files apply by path alone.
-  std::optional<position_delete_sequences> position_sequences;
+  /// Set by discover_from_manifests() for a table with position deletes; its `delete_files`
+  /// are parallel to @ref positional_delete_files. Without it, as in a discovery a test
+  /// assembles, those files apply by path alone.
+  std::optional<position_delete_order> position_order;
   /// Live equality-delete entries of the snapshot. Non-empty selects eager loading.
   std::vector<IcebergDeleteFileEntry> equality_delete_entries;
   std::vector<IcebergDeleteFileEntry> deletion_vector_entries;
@@ -213,6 +205,26 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext&,
                                          std::size_t max_files_per_data_file,
                                          equality_key_types const& key_types      = {},
                                          equality_key_bounds_limits const& limits = {});
+
+/// A position delete that cannot be ordered against the data files it may apply to.
+struct position_order_error : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+/// The order of the position deletes of @p inventory against its data files, or nullopt when it
+/// has none. Throws @ref position_order_error when a position delete or a data file has no data
+/// sequence number, or when a data-file path, or the vectors of one Puffin file, are listed at
+/// two and the answer depends on which.
+[[nodiscard]] std::optional<position_delete_order> order_position_deletes(
+  iceberg_delete_inventory const& inventory);
+
+/// Whether two spellings name one data file: equal, or one a suffix of the other on a path
+/// component boundary. The path a manifest wrote and the one a scan resolved differ this way.
+[[nodiscard]] bool same_data_file(std::string_view a, std::string_view b);
+
+/// Takes the position order the plan gate left in @p inventory, or orders the deletes itself.
+/// A deletion vector that does not apply to its data file by sequence number is left out. The
+/// order is returned only with Parquet position-delete files, whose load needs it.
 iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext&,
                                                  std::string const&,
                                                  iceberg_delete_inventory&&);

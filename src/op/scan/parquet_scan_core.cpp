@@ -600,6 +600,9 @@ class parquet_batch_coalescer : public batch_coalescer {
          _disable_pushdown != file->disable_filter_pushdown ||
          _requires_row_positions != file->requires_row_positions ||
          _run_visibility_class != file->visibility_class ||
+         // The reader takes a file that stores row lineage alone. A control quantum continues
+         // the same file, so only a new input cuts here.
+         (cursor == 0 && (_run_stores_row_lineage || file->stores_row_lineage)) ||
          (_run_reader_options != file->reader_options && !same_virtual_projection) ||
          mapping_changed)) {
       auto batch = emit_current();
@@ -617,6 +620,7 @@ class parquet_batch_coalescer : public batch_coalescer {
     _disable_pushdown       = file->disable_filter_pushdown;
     _requires_row_positions = file->requires_row_positions;
     _run_visibility_class   = file->visibility_class;
+    _run_stores_row_lineage = file->stores_row_lineage;
 
     std::vector<cudf::size_type> cur_rgs;
     std::size_t cur_output             = 0;
@@ -853,6 +857,7 @@ class parquet_batch_coalescer : public batch_coalescer {
   bool _contains_position_deletes = false;
   /// Visibility class of the current run; a file with another one starts a new batch.
   std::shared_ptr<void const> _run_visibility_class;
+  bool _run_stores_row_lineage = false;
   /// Reader options of the current run. Projected and natural reads cannot share
   /// a split.
   std::shared_ptr<cudf::io::parquet_reader_options> _run_reader_options;
@@ -922,7 +927,7 @@ struct stored_lineage {
 };
 
 /// The stored columns of @p footer for the lineage kinds @p plan reads. Throws
-/// std::invalid_argument for one that is not a top-level INT64.
+/// std::invalid_argument for one that is not a top-level signed INT64.
 stored_lineage find_stored_lineage(scan_plan const& plan,
                                    cudf::io::parquet::FileMetaData const& footer)
 {
@@ -941,12 +946,11 @@ stored_lineage find_stored_lineage(scan_plan const& plan,
     auto const roots = io::parquet_helpers::top_level_schema_indices(footer);
     auto const root  = std::find(
       roots.begin(), roots.end(), static_cast<std::size_t>(stored - footer.schema.begin()));
-    if (root == roots.end() || stored->num_children != 0 || stored->type != pq::Type::INT64 ||
+    if (root == roots.end() || stored->num_children != 0 ||
         stored->repetition_type == pq::FieldRepetitionType::REPEATED ||
-        (stored->converted_type && *stored->converted_type != pq::ConvertedType::INT_64) ||
-        (stored->logical_type && stored->logical_type->type != pq::LogicalType::INTEGER))
+        !io::parquet_helpers::is_signed_int64(*stored))
       throw std::invalid_argument("stored row-lineage column '" + stored->name +
-                                  "' is not a top-level 64-bit integer");
+                                  "' is not a top-level signed 64-bit integer");
     return static_cast<cudf::size_type>(root - roots.begin());
   };
   return {find(kind::ROW_ID, stored_row_id_field),
@@ -1629,17 +1633,27 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
         "adapter-owned field mapping was not usable: " + std::string(error.what()));
     }
   }
+  bool stores_row_lineage = false;
   if (!_info->resolved_file_lineage.empty()) {
-    // The decoder adds positions to the file's first row id, and reads a stored lineage column
-    // by index beside the mapped ones.
+    // A file without a first row id has no row lineage, whatever it stores. For any other the
+    // decoder adds positions to the first row id, and reads a stored lineage column by index
+    // beside the mapped ones.
     try {
-      auto const stored = find_stored_lineage(*_plan, metadata);
-      if ((stored.row_id || stored.sequence_number) && !mapping)
-        throw std::invalid_argument("a file read by column name stores row lineage");
-      auto const& inherited = _info->resolved_file_lineage.at(file_index);
-      if (inherited &&
-          inherited->first_row_id > std::numeric_limits<int64_t>::max() - metadata.num_rows)
-        throw std::invalid_argument("the file's row ids exceed 64 bits");
+      if (auto const& inherited = _info->resolved_file_lineage.at(file_index)) {
+        auto const stored  = find_stored_lineage(*_plan, metadata);
+        stores_row_lineage = stored.row_id || stored.sequence_number;
+        if (stores_row_lineage && !mapping)
+          throw std::invalid_argument("a file read by column name stores row lineage");
+        // cuDF returns a column once however often it is selected, so a stored column the
+        // mapping already reads, as its row-count carrier, cannot be taken beside it.
+        for (auto const& index : {stored.row_id, stored.sequence_number})
+          if (index && std::ranges::count(mapping->read_indices(), *index) != 0)
+            throw std::invalid_argument(
+              "a stored row-lineage column is the file's row-count carrier");
+        if (metadata.num_rows > 0 &&
+            inherited->first_row_id > std::numeric_limits<int64_t>::max() - (metadata.num_rows - 1))
+          throw std::invalid_argument("the file's row ids exceed 64 bits");
+      }
     } catch (std::invalid_argument const& error) {
       if (_info->profiles->counters)
         _info->profiles->counters->record(verdict_reason::iceberg_row_lineage);
@@ -2236,6 +2250,7 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   out->reader_options  = std::move(file_options);
   if (mapping) out->reader_options = std::move(mapped_reader_options);
   out->field_mapping           = mapping;
+  out->stores_row_lineage      = stores_row_lineage;
   out->carrier_unavailable     = carrier_unavailable;
   out->disable_filter_pushdown = disable_filter_pushdown;
   // Only virtual-column scans use reader positions for deletion. Other Iceberg
@@ -3033,7 +3048,10 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     // A file an UPDATE or a compaction wrote stores lineage for the rows it carried over.
     // Such a file is read through its field mapping, one file a batch, by column index.
     stored_lineage stored;
+    auto const& lineage = _info->resolved_file_lineage;
     for (auto const* binding : bindings) {
+      // A file without a first row id has no row lineage, whatever it stores.
+      if (binding->file_index >= lineage.size() || !lineage[binding->file_index]) continue;
       auto const found = find_stored_lineage(*_plan, *binding->file_metadata);
       if (!found.row_id && !found.sequence_number) continue;
       if (bindings.size() != 1 || !split.field_mapping || !opts.get_column_indices())
@@ -3065,7 +3083,7 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
                                  mr_ref,
                                  positions.get(),
                                  split.field_mapping.get(),
-                                 _info->resolved_file_lineage,
+                                 lineage,
                                  stored);
     if (_info->profiles->counters)
       for (auto const* slice : bindings)

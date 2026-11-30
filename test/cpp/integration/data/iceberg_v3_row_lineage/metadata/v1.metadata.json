@@ -10,7 +10,7 @@
   "last-updated-ms": 1700000000000,
   "location": "test/cpp/integration/data/iceberg_v3_row_lineage",
   "metadata-log": [],
-  "next-row-id": 203,
+  "next-row-id": 205,
   "partition-specs": [
     {
       "fields": [],
@@ -51,14 +51,14 @@
   ],
   "snapshots": [
     {
-      "added-rows": 3,
+      "added-rows": 5,
       "first-row-id": 200,
       "manifest-list": "test/cpp/integration/data/iceberg_v3_row_lineage/metadata/snap-9000000000000000002.avro",
       "schema-id": 0,
       "sequence-number": 2,
       "snapshot-id": 9000000000000000002,
       "summary": {
-        "added-data-files": "1",
+        "added-data-files": "2",
         "operation": "append"
       },
       "timestamp-ms": 1700000000000
