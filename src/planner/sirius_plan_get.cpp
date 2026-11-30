@@ -273,6 +273,7 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
   duckdb::ClientContext& context,
   uint64_t& delete_time_us,
   std::optional<op::scan::iceberg_delete_inventory>& inventory,
+  std::optional<op::scan::bound_row_lineage>& row_lineage,
   std::string_view injection)
 {
   // The Iceberg extension scans its empty column when a query needs none, so the row-id column
@@ -292,7 +293,7 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
   }
   if (reads_row_lineage) {
     try {
-      (void)bound_file_row_lineage(op.bind_data.get(), {});
+      row_lineage = bound_file_row_lineage(op.bind_data.get());
     } catch (std::exception const& error) {
       return iceberg_decline(scan_reason::iceberg_row_lineage,
                              std::string("the query reads row lineage and ") + error.what());
@@ -502,6 +503,14 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
       }
       if (auto decline = plan_equality_deletes(op, context, *sirius_ctx, *result.inventory)) {
         return decline;
+      }
+    }
+    // Position deletes are ordered here, where a table that cannot be ordered still declines.
+    if (result.inventory) {
+      try {
+        result.inventory->position_order = op::scan::order_position_deletes(*result.inventory);
+      } catch (op::scan::position_order_error const& e) {
+        return iceberg_decline(scan_reason::iceberg_position_order, e.what());
       }
     }
     timer.stop();
@@ -775,6 +784,7 @@ op::scan::pre_capture_result registered_iceberg_decline_reason(duckdb::LogicalGe
                                                    context,
                                                    result.cost.delete_preparation_time_us,
                                                    result.inventory,
+                                                   result.row_lineage,
                                                    provenance.injections.iceberg_discovery);
   return result;
 }
@@ -1370,6 +1380,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     node->delete_preparation_time_us   = pre_capture.cost.delete_preparation_time_us;
     node->pre_declined                 = marked_decline;
     node->delete_inventory             = std::move(pre_capture.inventory);
+    node->row_lineage                  = std::move(pre_capture.row_lineage);
     // first check if an additional projection is necessary
     if (column_ids.size() == op.returned_types.size()) {
       bool projection_necessary = false;
@@ -1457,6 +1468,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
   node->delete_preparation_time_us   = pre_capture.cost.delete_preparation_time_us;
   node->pre_declined                 = marked_decline;
   node->delete_inventory             = std::move(pre_capture.inventory);
+  node->row_lineage                  = std::move(pre_capture.row_lineage);
   if (filter) {
     filter->children.push_back(std::move(node));
     return filter;

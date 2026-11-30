@@ -162,16 +162,14 @@ bool is_iceberg_row_lineage_column(duckdb::column_t id, duckdb::TableColumn cons
            (id == duckdb::COLUMN_IDENTIFIER_ROW_ID ? "_row_id" : "_last_updated_sequence_number");
 }
 
-std::vector<std::optional<op::scan::file_row_lineage>> bound_file_row_lineage(
-  duckdb::FunctionData const* bind_data, std::span<std::string const> paths)
+op::scan::bound_row_lineage bound_file_row_lineage(duckdb::FunctionData const* bind_data)
 {
   using lineage     = std::optional<op::scan::file_row_lineage>;
   auto const* bound = dynamic_cast<duckdb::MultiFileBindData const*>(bind_data);
   if (bound == nullptr || !bound->file_list)
     throw std::invalid_argument("the scan has no bound file list");
-  auto const files = bound->file_list->GetAllFiles();
-  std::unordered_map<std::string_view, lineage> by_path;
-  for (auto const& file : files) {
+  op::scan::bound_row_lineage by_path;
+  for (auto const& file : bound->file_list->GetAllFiles()) {
     auto const fail = [&](char const* what) {
       throw std::invalid_argument("data file '" + file.path + "' " + what);
     };
@@ -199,15 +197,7 @@ std::vector<std::optional<op::scan::file_row_lineage>> bound_file_row_lineage(
         !inserted && seen->second != entry)
       fail("is listed with two row lineages");
   }
-  std::vector<lineage> result;
-  result.reserve(paths.size());
-  for (auto const& path : paths) {
-    auto const found = by_path.find(path);
-    if (found == by_path.end())
-      throw std::invalid_argument("data file '" + path + "' is not in the bound file list");
-    result.push_back(found->second);
-  }
-  return result;
+  return by_path;
 }
 
 namespace {
@@ -628,9 +618,22 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
                         sirius::op::scan::scan_plan::is_row_lineage(*v.kind);
                });
     });
-  if (reads_row_lineage)
-    info->resolved_file_lineage =
-      bound_file_row_lineage(scan_op.bind_data.get(), info->resolved_file_paths);
+  if (reads_row_lineage) {
+    // The plan gate read the lineage of every bound file; this scan takes its own files'.
+    if (!scan_op.row_lineage) {
+      throw duckdb::InternalException(
+        "iceberg_scan reached lowering without the row lineage it reads");
+    }
+    auto const lineage = std::move(*scan_op.row_lineage);
+    scan_op.row_lineage.reset();
+    info->resolved_file_lineage.reserve(info->resolved_file_paths.size());
+    for (auto const& path : info->resolved_file_paths) {
+      auto const found = lineage.find(path);
+      if (found == lineage.end())
+        throw std::invalid_argument("data file '" + path + "' is not in the bound file list");
+      info->resolved_file_lineage.push_back(found->second);
+    }
+  }
   if (iceberg_table_schema_has_field_ids(scan_op.bind_data.get())) {
     auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(scan_op.bind_data.get());
     D_ASSERT(bind != nullptr);

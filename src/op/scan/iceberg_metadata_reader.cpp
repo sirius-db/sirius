@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -1083,6 +1084,130 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
   return plan;
 }
 
+bool same_data_file(std::string_view a, std::string_view b)
+{
+  if (a == b) { return true; }
+  std::string_view longer  = a.size() >= b.size() ? a : b;
+  std::string_view shorter = a.size() >= b.size() ? b : a;
+  if (shorter.empty() || !longer.ends_with(shorter)) { return false; }
+  return longer[longer.size() - shorter.size() - 1] == '/';
+}
+
+std::optional<position_delete_order> order_position_deletes(
+  iceberg_delete_inventory const& inventory)
+{
+  auto const fail = [](std::string const& what) {
+    return position_order_error("[iceberg] position deletes: " + what);
+  };
+  // Without the number a file cannot be ordered, and a delete applied by path alone could remove
+  // rows a newer file holds.
+  auto const sequence_of = [&](iceberg_delete_inventory::entry const& entry) {
+    if (entry.data_sequence_number < 0)
+      throw fail("'" + entry.file_path +
+                 "' has no data sequence number, so which data files a position delete applies "
+                 "to is unknown");
+    return entry.data_sequence_number;
+  };
+  auto const twice = [&](std::string const& path) {
+    return fail("the inventory lists data file '" + path +
+                "' at two data sequence numbers, so which position deletes apply to it is "
+                "unknown");
+  };
+  auto const is_data = [](auto const& entry) { return entry.content == "DATA"; };
+
+  std::optional<position_delete_order> order;
+  auto oldest = std::numeric_limits<int64_t>::max();
+  for (auto const& entry : inventory.entries) {
+    if (entry.content != "POSITION_DELETES") continue;
+    if (!order) order.emplace();
+    auto const sequence = sequence_of(entry);
+    oldest              = std::min(oldest, sequence);
+    if (!duckdb::StringUtil::CIEquals(entry.file_format, "PUFFIN"))
+      order->delete_files.push_back(sequence);
+  }
+  if (!order) return order;
+
+  // Only a data file newer than the oldest delete can be newer than a delete that names it.
+  for (auto const& entry : inventory.entries) {
+    if (!is_data(entry) || sequence_of(entry) <= oldest) continue;
+    auto const [listed, fresh] = order->newer_data_files.emplace(
+      sirius::io::strip_file_scheme(entry.file_path), entry.data_sequence_number);
+    if (!fresh && listed->second != entry.data_sequence_number) throw twice(entry.file_path);
+  }
+  if (order->newer_data_files.empty()) return order;
+  // The same path at an older number is a second entry of the file, which the delete reaches.
+  // A vector takes the number the inventory gives its (manifest, Puffin file): one commit
+  // writes a Puffin file, so the vectors it holds share one.
+  std::map<std::pair<std::string_view, std::string>, int64_t> vectors;
+  for (auto const& entry : inventory.entries) {
+    if (is_data(entry)) {
+      if (entry.data_sequence_number <= oldest &&
+          order->newer_data_files.contains(sirius::io::strip_file_scheme(entry.file_path)))
+        throw twice(entry.file_path);
+    } else if (entry.content == "POSITION_DELETES" &&
+               duckdb::StringUtil::CIEquals(entry.file_format, "PUFFIN")) {
+      auto const [listed, fresh] =
+        vectors.emplace(std::pair{std::string_view(entry.manifest_path),
+                                  sirius::io::strip_file_scheme(entry.file_path)},
+                        entry.data_sequence_number);
+      if (!fresh && listed->second != entry.data_sequence_number)
+        throw fail("the deletion vectors at '" + entry.file_path + "' in manifest '" +
+                   entry.manifest_path +
+                   "' are listed at two data sequence numbers, so which data files they apply "
+                   "to is unknown");
+    }
+  }
+  return order;
+}
+
+namespace {
+
+/// Decides whether a position delete applies to the data file it names.
+class delete_reach {
+ public:
+  explicit delete_reach(position_delete_order const& order) : _files(order.newer_data_files) {}
+
+  /// False when @p data_file is newer than a delete at data sequence number @p sequence. A name
+  /// that is not the path of a kept file is matched to them as a delete key is matched to a
+  /// scanned file, by path suffix. When a file it may name is newer than the delete, which file
+  /// it names decides the answer, and this throws @ref position_order_error.
+  bool applies(std::string const& data_file, int64_t sequence)
+  {
+    auto const name = sirius::io::strip_file_scheme(data_file);
+    if (auto const listed = _files.find(name); listed != _files.end())
+      return listed->second <= sequence;
+    if (!_by_basename) {
+      _by_basename.emplace();
+      for (auto const& file : _files)
+        (*_by_basename)[basename(file.first)].push_back(&file);
+    }
+    auto const named = _by_basename->find(basename(name));
+    if (named == _by_basename->end()) return true;
+    for (auto const* file : named->second) {
+      if (file->second > sequence && same_data_file(name, file->first))
+        throw position_order_error("[iceberg] position deletes: '" + data_file + "' may name '" +
+                                   file->first +
+                                   "' by path suffix, a data file newer than the delete, so "
+                                   "whether the delete applies is unknown");
+    }
+    return true;
+  }
+
+ private:
+  static std::string_view basename(std::string_view path)
+  {
+    auto const slash = path.find_last_of('/');
+    return slash == std::string_view::npos ? path : path.substr(slash + 1);
+  }
+
+  std::unordered_map<std::string, int64_t> const& _files;
+  std::optional<
+    std::unordered_map<std::string_view, std::vector<std::pair<std::string const, int64_t> const*>>>
+    _by_basename;
+};
+
+}  // namespace
+
 iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
                                                  std::string const& table_path,
                                                  iceberg_delete_inventory&& inventory)
@@ -1125,24 +1250,13 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
   std::map<std::pair<std::string, std::string>, size_t> puffin_rows_from_metadata;
   std::map<std::pair<std::string, std::string>, size_t> expanded_vectors;
 
-  // A Parquet position delete applies to the data files that are not newer than it, so a table
-  // with one keeps the data sequence number of every live file.
-  if (std::any_of(inventory.entries.begin(), inventory.entries.end(), [](auto const& entry) {
-        return entry.content == kPositionDeletes &&
-               !duckdb::StringUtil::CIEquals(entry.file_format, kFormatPuffin);
-      })) {
-    result.position_sequences.emplace();
-  }
-  // Without the number a file cannot be ordered, and a delete applied by path alone could remove
-  // rows a newer file holds.
-  auto const sequence_of = [&](int64_t sequence, std::string const& path) {
-    if (sequence < 0) {
-      throw std::runtime_error("[iceberg] '" + path + "' in table '" + table_path +
-                               "' has no data sequence number, so which data files a position "
-                               "delete applies to is unknown");
-    }
-    return sequence;
-  };
+  // The plan gate orders the position deletes; a caller that skipped it gets the same answer.
+  result.position_order = inventory.position_order ? std::move(inventory.position_order)
+                                                   : order_position_deletes(inventory);
+  // The (manifest, path) of each expanded vector, and the data sequence number the inventory
+  // gives that pair: what orders a vector against the data file it names.
+  std::vector<std::pair<std::string, std::string>> vector_keys;
+  std::map<std::pair<std::string, std::string>, int64_t> vector_sequences;
 
   for (auto& row : inventory.entries) {
     auto const& content = row.content;
@@ -1154,19 +1268,20 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
       if (duckdb::StringUtil::CIEquals(file_format, kFormatPuffin)) {
         // iceberg_metadata() omits the V3 fields, so re-read the manifest via read_avro.
         auto const& manifest_path = row.manifest_path;
-        ++puffin_rows_from_metadata[{manifest_path, sirius::io::strip_file_scheme(filepath)}];
+        auto const key = std::pair{manifest_path, sirius::io::strip_file_scheme(filepath)};
+        ++puffin_rows_from_metadata[key];
+        vector_sequences.emplace(key, row.data_sequence_number);
         if (expanded_manifests.insert(manifest_path).second) {
           if (auto counters = iceberg_counters(context)) ++counters->iceberg_dv_manifest_reads;
           for (auto& dv : read_deletion_vectors_from_manifest(conn, manifest_path)) {
             if (dv.is_deletion_vector()) {
-              ++expanded_vectors[{manifest_path, sirius::io::strip_file_scheme(dv.file_path)}];
+              vector_keys.emplace_back(manifest_path, sirius::io::strip_file_scheme(dv.file_path));
+              ++expanded_vectors[vector_keys.back()];
               result.deletion_vector_entries.push_back(std::move(dv));
             }
           }
         }
       } else {
-        result.position_sequences->delete_files.push_back(
-          sequence_of(row.data_sequence_number, filepath));
         result.positional_delete_files.push_back(std::move(filepath));
       }
     } else if (content == kEqualityDeletes) {
@@ -1176,17 +1291,6 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
       result.equality_delete_entries.push_back(std::move(entry));
     } else if (content == kContentDataFile) {
       ++data_files;
-      if (result.position_sequences) {
-        auto const sequence        = sequence_of(row.data_sequence_number, filepath);
-        auto const [listed, fresh] = result.position_sequences->data_files.emplace(
-          sirius::io::strip_file_scheme(filepath), sequence);
-        if (!fresh && listed->second != sequence) {
-          throw std::runtime_error("[iceberg] The inventory of table '" + table_path +
-                                   "' lists data file '" + filepath +
-                                   "' at two data sequence numbers, so which position deletes "
-                                   "apply to it is unknown");
-        }
-      }
     } else {
       // Unknown content could omit data-file sequence numbers or a new delete class.
       // Decline rather than risk applying or skipping deletes incorrectly.
@@ -1224,6 +1328,22 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
     if (puffin_rows_from_metadata.count(key) == 0) { reconcile(key, 0, expanded); }
   }
 
+  // A deletion vector applies as any position delete does: not to a data file newer than it.
+  if (result.position_order && !result.position_order->newer_data_files.empty()) {
+    delete_reach newer(*result.position_order);
+    auto& vectors    = result.deletion_vector_entries;
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < vectors.size(); ++i) {
+      if (!newer.applies(vectors[i].referenced_data_file, vector_sequences.at(vector_keys[i])))
+        continue;
+      if (kept != i) vectors[kept] = std::move(vectors[i]);
+      ++kept;
+    }
+    vectors.resize(kept);
+  }
+  // Only the load of Parquet position-delete files reads the order after this.
+  if (result.positional_delete_files.empty()) result.position_order.reset();
+
   SIRIUS_LOG_INFO(
     "[iceberg] '{}': {} positional-delete, {} equality-delete, "
     "{} deletion-vector, {} data file(s).",
@@ -1248,8 +1368,8 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
 namespace {
 
 /// Appends one positional-delete file's records to @p out_map, for the data files @p applies_to
-/// accepts. Schema must be { file_path VARCHAR, pos BIGINT }. CPU read: these files are tiny
-/// metadata.
+/// accepts; every data file when it is empty. Schema must be { file_path VARCHAR, pos BIGINT }.
+/// CPU read: these files are tiny metadata.
 void read_positional_delete_file(duckdb::ClientContext& context,
                                  std::string const& delete_file_path,
                                  std::function<bool(std::string const&)> const& applies_to,
@@ -1305,8 +1425,9 @@ void read_positional_delete_file(duckdb::ClientContext& context,
         }
       };
     });
-  for (auto& partial : partials) {
-    std::erase_if(partial, [&](auto const& entry) { return !applies_to(entry.first); });
+  if (applies_to) {
+    for (auto& partial : partials)
+      std::erase_if(partial, [&](auto const& entry) { return !applies_to(entry.first); });
   }
   std::unordered_map<std::string_view, size_t> remaining;
   for (auto& partial : partials) {
@@ -1456,19 +1577,21 @@ void materialize_positional_deletes(duckdb::ClientContext& context,
   if (!files.positional_delete_files.empty()) {
     SIRIUS_LOG_INFO("[iceberg] Loading {} positional-delete file(s).",
                     files.positional_delete_files.size());
-    auto const* sequences = files.position_sequences ? &*files.position_sequences : nullptr;
+    // Only a data file newer than the table's oldest position delete is out of a delete's reach.
+    std::optional<delete_reach> newer;
+    if (files.position_order && !files.position_order->newer_data_files.empty())
+      newer.emplace(*files.position_order);
     for (std::size_t file = 0; file < files.positional_delete_files.size(); ++file) {
       auto const& del_path = files.positional_delete_files[file];
       if (auto counters = iceberg_counters(context)) ++counters->iceberg_delete_payload_loads;
       SIRIUS_LOG_DEBUG("[iceberg] Reading positional-delete file: {}", del_path);
-      // A path the inventory does not list as written names no live data file there, and its
-      // positions stay under their key.
-      auto const applies_to = [&](std::string const& data_file) {
-        if (sequences == nullptr) { return true; }
-        auto const listed = sequences->data_files.find(sirius::io::strip_file_scheme(data_file));
-        return listed == sequences->data_files.end() ||
-               listed->second <= sequences->delete_files.at(file);
-      };
+      std::function<bool(std::string const&)> applies_to;
+      if (newer) {
+        applies_to = [&, sequence = files.position_order->delete_files.at(file)](
+                       std::string const& data_file) {
+          return newer->applies(data_file, sequence);
+        };
+      }
       read_positional_delete_file(context, del_path, applies_to, out_map);
     }
   }

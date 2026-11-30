@@ -501,15 +501,8 @@ void iceberg_gpu_ingestible::build_delete_key_map(
   // The delete map is keyed on the path the manifest wrote; the scan reads the path DuckDB's
   // binder resolved. A key that fails to match finds no deletes and returns deleted rows while
   // looking healthy, so the correspondence is established once here and ambiguity declines the
-  // scan. Two paths name one file when one is a suffix of the other on a component boundary.
-  auto same_file = [](std::string_view a, std::string_view b) {
-    if (a == b) { return true; }
-    std::string_view longer  = a.size() >= b.size() ? a : b;
-    std::string_view shorter = a.size() >= b.size() ? b : a;
-    if (shorter.empty() || !longer.ends_with(shorter)) { return false; }
-    return longer[longer.size() - shorter.size() - 1] == '/';
-  };
-
+  // scan. Two paths name one file when one is a suffix of the other on a component boundary
+  // (same_data_file).
   auto basename = [](std::string_view path) {
     auto const slash = path.find_last_of('/');
     return slash == std::string_view::npos ? path : path.substr(slash + 1);
@@ -565,7 +558,7 @@ void iceberg_gpu_ingestible::build_delete_key_map(
     if (auto const bucket = scanned_by_basename.find(basename(key_stripped));
         bucket != scanned_by_basename.end()) {
       for (auto const index : bucket->second) {
-        if (!same_file(key_stripped, stripped[index])) { continue; }
+        if (!same_data_file(key_stripped, stripped[index])) { continue; }
         if (match != nullptr) {
           throw duckdb::NotImplementedException(
             "iceberg table '{}': delete file entry '{}' matches more than one scanned data file, "

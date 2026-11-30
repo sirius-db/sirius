@@ -161,6 +161,33 @@ TEST_CASE("parquet_helpers extract_schema maps flat parquet leaves", "[parquet_h
   }
 }
 
+TEST_CASE("parquet_helpers is_signed_int64 reads both annotations of an INT64 leaf",
+          "[parquet_helpers][schema]")
+{
+  namespace pq = cudf::io::parquet;
+  // physical type, converted type, logical type -> signed 64-bit
+  auto const leaf = [](pq::Type type,
+                       std::optional<pq::ConvertedType> converted,
+                       std::optional<pq::LogicalType> logical) {
+    pq::SchemaElement element;
+    element.type = type;
+    if (converted) element.converted_type = *converted;
+    if (logical) element.logical_type = *logical;
+    return sirius::io::parquet_helpers::is_signed_int64(element);
+  };
+  auto const integer = [](int8_t bits, bool is_signed) {
+    return pq::LogicalType{pq::IntType{bits, is_signed}};
+  };
+  CHECK(leaf(pq::Type::INT64, std::nullopt, std::nullopt));
+  CHECK(leaf(pq::Type::INT64, pq::ConvertedType::INT_64, integer(64, true)));
+  CHECK_FALSE(leaf(pq::Type::INT32, std::nullopt, std::nullopt));
+  // An unsigned column is refused by either annotation alone, as a writer may set only one.
+  CHECK_FALSE(leaf(pq::Type::INT64, pq::ConvertedType::UINT_64, std::nullopt));
+  CHECK_FALSE(leaf(pq::Type::INT64, std::nullopt, integer(64, false)));
+  CHECK_FALSE(leaf(pq::Type::INT64, std::nullopt, integer(32, true)));
+  CHECK_FALSE(leaf(pq::Type::INT64, std::nullopt, pq::LogicalType{pq::LogicalType::TIMESTAMP}));
+}
+
 TEST_CASE("parquet_helpers extract_schema maps decimal date and timestamp annotations",
           "[parquet_helpers][schema]")
 {
