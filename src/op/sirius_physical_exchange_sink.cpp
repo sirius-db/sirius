@@ -20,7 +20,9 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/wire.hpp"
 #include "log/logging.hpp"
+#include "op/input_free_operator_data.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -38,6 +40,13 @@
 
 namespace sirius::op {
 namespace {
+
+/// Output of a task that drained producer state (pending_state_source): batches that sink()
+/// publishes to this sink's own input port instead of sending them.
+class requeued_operator_data final : public pipelineable_operator_data {
+ public:
+  using pipelineable_operator_data::pipelineable_operator_data;
+};
 
 struct null_key_split {
   std::shared_ptr<cucascade::data_batch> null_keys;  ///< Rows with a NULL in a key column.
@@ -141,9 +150,44 @@ void sirius_physical_exchange_sink::set_range_boundaries(
   _boundaries = std::move(boundaries);
 }
 
+bool sirius_physical_exchange_sink::pending_state_claimable() const
+{
+  return _pending_state && _pending_state->has_unclaimed() &&
+         std::all_of(get_ports().begin(), get_ports().end(), [](auto const& p) {
+           return !p->src_pipeline || p->src_pipeline->is_pipeline_finished();
+         });
+}
+
+bool sirius_physical_exchange_sink::all_ports_empty()
+{
+  // Unclaimed producer state keeps this pipeline open the way a waiting batch does.
+  return !pending_state_claimable() && sirius_physical_operator::all_ports_empty();
+}
+
+std::optional<task_creation_hint> sirius_physical_exchange_sink::get_next_task_hint()
+{
+  if (pending_state_claimable()) { return task_creation_hint{TaskCreationHint::READY, this}; }
+  return sirius_physical_operator::get_next_task_hint();
+}
+
+std::unique_ptr<operator_data> sirius_physical_exchange_sink::get_next_task_input_data()
+{
+  if (pending_state_claimable()) {
+    // One input-free task per unit of producer state, pinned to the GPU that holds the unit.
+    if (auto unit = _pending_state->claim()) { return unit; }
+  }
+  return sirius_physical_operator::get_next_task_input_data();
+}
+
 std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
+  if (_pending_state && dynamic_cast<input_free_operator_data const*>(&input_data) != nullptr) {
+    // A unit of the producer's state, claimed in get_next_task_input_data(). Its rows become
+    // input batches of this sink; sink() publishes them.
+    return std::make_unique<requeued_operator_data>(
+      _pending_state->emit(input_data, stream, batch_telemetry()));
+  }
   auto const& input   = dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto const& handles = input.get_data_batches();
   auto const batches  = input.get_read_only_batches();
@@ -305,6 +349,14 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
 void sirius_physical_exchange_sink::sink(const operator_data& input_data,
                                          ::cuda::stream_ref /*stream*/)
 {
+  if (auto const* requeued = dynamic_cast<requeued_operator_data const*>(&input_data)) {
+    // The task that produced these is still counted as running, so this pipeline cannot finish
+    // between the push and the tasks that claim the batches.
+    for (auto const& batch : requeued->get_data_batches()) {
+      push_data_batch("default", batch);
+    }
+    return;
+  }
   auto const& routed  = dynamic_cast<const routed_operator_data&>(input_data);
   auto const& batches = routed.get_data_batches();
   auto const self     = _service->rank();

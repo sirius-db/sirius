@@ -24,6 +24,7 @@
 #include "exchange/loopback_fabric.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/input_free_operator_data.hpp"
 #include "op/merge/merge_chunk_position.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
@@ -1334,6 +1335,97 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
   sirius_physical_exchange_sink unbounded(key_value_types(), 0, c.all[0].service, 13, range);
   CHECK_THROWS_WITH(sink_batch(unbounded, key_value_batch(0, 0)),
                     Catch::Matchers::ContainsSubstring("before its boundaries are set"));
+}
+
+TEST_CASE("an exchange sink sends what its producer still holds when its input ends",
+          "[exchange][operators]")
+{
+  struct producer_pipeline : sirius::pipeline::sirius_pipeline {
+    using sirius_pipeline::sirius_pipeline;
+    bool finished = false;
+    bool is_pipeline_finished() const override { return finished; }
+  };
+  /// One unit of state: one batch.
+  struct held_batch final : sirius::op::pending_state_source {
+    std::shared_ptr<cucascade::data_batch> batch;
+    bool claimed = false;
+    [[nodiscard]] bool has_unclaimed() const noexcept override { return !claimed; }
+    [[nodiscard]] totals unclaimed_totals() const override { return {}; }
+    [[nodiscard]] std::unique_ptr<sirius::op::operator_data> claim() override
+    {
+      if (claimed) { return nullptr; }
+      claimed = true;
+      return std::make_unique<sirius::op::input_free_operator_data>(0);
+    }
+    [[nodiscard]] std::vector<std::shared_ptr<cucascade::data_batch>> emit(
+      const sirius::op::operator_data&,
+      ::cuda::stream_ref,
+      const sirius::telemetry::batch_telemetry_info&) override
+    {
+      return {batch};
+    }
+  };
+
+  ranks c(2);
+  constexpr stream_id stream = 15;
+  std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
+  for (rank_t r = 0; r < c.world(); ++r) {
+    sources.push_back(std::make_unique<sirius_physical_exchange_source>(
+      key_value_types(), 0, c.all[r].service, stream, std::set<rank_t>{0, 1}, false));
+  }
+  exchange_spec spec;
+  spec.key_columns = {0};
+  sirius_physical_exchange_sink idle(key_value_types(), 0, c.all[1].service, stream, spec);
+  idle.finalize_operator();
+
+  sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[0].service, stream, spec);
+  auto held   = std::make_shared<held_batch>();
+  held->batch = key_value_batch(0, 0);
+  sink.set_pending_state_source(held);
+  auto producer =
+    std::make_shared<producer_pipeline>(sirius::pipeline::pipeline_build_context{nullptr, true});
+  cucascade::shared_data_repository repo;
+  auto port          = std::make_unique<sirius::op::sirius_physical_operator::port>();
+  port->type         = sirius::op::MemoryBarrierType::FULL;
+  port->repo         = &repo;
+  port->src_pipeline = producer;
+  sink.add_port("default", std::move(port));
+
+  // While the producer runs, its state is not this sink's to take.
+  CHECK(sink.all_ports_empty());
+  CHECK(sink.get_next_task_input_data() == nullptr);
+  CHECK_FALSE(held->claimed);
+
+  producer->finished = true;
+  CHECK_FALSE(sink.all_ports_empty());
+  auto hint = sink.get_next_task_hint();
+  REQUIRE(hint.has_value());
+  CHECK(hint->hint == sirius::op::TaskCreationHint::READY);
+
+  // The drain task puts the held rows on the sink's own port; an ordinary task then sends them.
+  auto unit = sink.get_next_task_input_data();
+  REQUIRE(unit != nullptr);
+  CHECK(held->claimed);
+  auto drained = sink.execute(*unit, utils::default_stream());
+  sink.sink(*drained, utils::default_stream());
+  CHECK_FALSE(sink.all_ports_empty());
+  auto input = sink.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  auto routed = sink.execute(*input, utils::default_stream());
+  sink.sink(*routed, utils::default_stream());
+  CHECK(sink.all_ports_empty());
+  sink.finalize_operator();
+
+  std::vector<std::int64_t> got;
+  for (auto& source : sources) {
+    auto keys = flat(drain(*source));
+    CHECK(!keys.empty());
+    got.insert(got.end(), keys.begin(), keys.end());
+  }
+  auto want = keys_of(*key_value_batch(0, 0));
+  std::sort(got.begin(), got.end());
+  std::sort(want.begin(), want.end());
+  CHECK(got == want);
 }
 
 TEST_CASE("a waiting exchange source walks on to this rank's unfinished producer",
