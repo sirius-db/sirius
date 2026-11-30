@@ -75,6 +75,7 @@ std::vector<std::int32_t> kept(sort_key_sample const& sample,
   return values;
 }
 
+//! The smallest stride whose rows fit @p max_key_rows, or at which every batch keeps one row.
 std::size_t smallest_stride(std::vector<run> const& runs, std::size_t max_key_rows)
 {
   std::size_t stride = 1;
@@ -85,7 +86,9 @@ std::size_t smallest_stride(std::vector<run> const& runs, std::size_t max_key_ro
     }
     return rows;
   };
-  while (total() > max_key_rows) {
+  auto const batches = static_cast<std::size_t>(
+    std::count_if(runs.begin(), runs.end(), [](run const& r) { return r.rows != 0; }));
+  while (total() > max_key_rows && total() > batches) {
     stride *= 2;
   }
   return stride;
@@ -95,7 +98,7 @@ std::vector<std::int32_t> rows_at(std::vector<run> const& runs, std::size_t stri
 {
   std::vector<std::int32_t> values;
   for (auto const& r : runs) {
-    for (auto row = sort_key_sample::first_row(stride); row < r.rows; row += stride) {
+    for (auto row = sort_key_sample::first_kept_row(r.rows, stride); row < r.rows; row += stride) {
       values.push_back(r.first + static_cast<std::int32_t>(row));
     }
   }
@@ -145,13 +148,33 @@ TEST_CASE("Sort key rows kept at a stride are among those kept at smaller stride
     CHECK(first < stride);
     CHECK(sort_key_sample::first_row(stride * 2) % stride == first);
     CHECK(sort_key_sample::key_row_count(0, stride) == 0);
-    CHECK(sort_key_sample::key_row_count(first, stride) == 0);
     CHECK(sort_key_sample::key_row_count(first + 1, stride) == 1);
+    CHECK(sort_key_sample::first_kept_row(first + 1, stride) == first);
     CHECK(sort_key_sample::key_row_count(first + stride, stride) == 1);
     CHECK(sort_key_sample::key_row_count(first + stride + 1, stride) == 2);
   }
   CHECK_THROWS_AS(sort_key_sample(0), std::invalid_argument);
   CHECK_THROWS_AS(sort_key_sample(1024, 0), std::invalid_argument);
+}
+
+TEST_CASE("A batch shorter than the stride keeps one row, among those of every smaller stride",
+          "[sort_key_sample]")
+{
+  for (auto const rows : std::vector<std::size_t>{1, 2, 3, 5, 6, 21, 22, 100}) {
+    for (std::size_t stride = 1; stride <= 4096; stride *= 2) {
+      auto const row = sort_key_sample::first_kept_row(rows, stride);
+      CHECK(row < rows);
+      CHECK(sort_key_sample::key_row_count(rows, stride) >= 1);
+      if (rows <= sort_key_sample::first_row(stride)) {
+        CHECK(sort_key_sample::key_row_count(rows, stride) == 1);
+      }
+      if (stride > 1) {
+        auto const below = sort_key_sample::first_kept_row(rows, stride / 2);
+        CHECK(row >= below);
+        CHECK((row - below) % (stride / 2) == 0);
+      }
+    }
+  }
 }
 
 TEST_CASE("Sort key sample keeps every key row of a small input", "[sort_key_sample]")
@@ -268,6 +291,93 @@ TEST_CASE("Sort key sample thins long keys until their bytes fit, whatever the o
   CHECK(backward.stride() == stride);
   CHECK(kept_long_keys(forward, *space) == expected);
   CHECK(kept_long_keys(backward, *space) == expected);
+}
+
+TEST_CASE("Sort key sample keeps a row of every batch shorter than the stride, whatever the order",
+          "[sort_key_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  constexpr std::size_t max_key_rows = 16;
+  std::vector<run> const runs{{0, 1000}, {5000, 1}, {6000, 3}, {7000, 1}, {9000, 2}};
+  auto const stride = smallest_stride(runs, max_key_rows);
+  // None of the short batches reaches the first row of the stride.
+  REQUIRE(sort_key_sample::first_row(stride) >= 3);
+
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  for (auto const& r : runs) {
+    batches.push_back(sorted_batch(*space, r));
+  }
+  sort_key_sample forward(max_key_rows);
+  for (auto const& batch : batches) {
+    add(forward, *batch, *space);
+  }
+  sort_key_sample backward(max_key_rows);
+  for (auto it = batches.rbegin(); it != batches.rend(); ++it) {
+    add(backward, **it, *space);
+  }
+
+  auto const expected = rows_at(runs, stride);
+  CHECK(expected.size() <= max_key_rows);
+  for (std::int32_t const value : {5000, 6001, 7000, 9001}) {
+    CHECK(std::count(expected.begin(), expected.end(), value) == 1);
+  }
+  CHECK(forward.stride() == stride);
+  CHECK(backward.stride() == stride);
+  CHECK(kept(forward, *space) == expected);
+  CHECK(kept(backward, *space) == expected);
+}
+
+TEST_CASE("Sort key sample keeps one row a batch when there are more batches than its cap",
+          "[sort_key_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  constexpr std::size_t max_key_rows = 4;
+  std::vector<run> runs;
+  for (std::int32_t i = 0; i < 8; ++i) {
+    runs.push_back({i * 100, 2});
+  }
+
+  sort_key_sample sample(max_key_rows);
+  for (auto const& r : runs) {
+    auto batch = sorted_batch(*space, r);
+    add(sample, *batch, *space);
+  }
+
+  // The stride stops doubling at one row a batch: the store is never left without key rows.
+  CHECK(sample.stride() == 2);
+  CHECK(sample.host_key_rows() == runs.size());
+  CHECK(kept(sample, *space) == rows_at(runs, 2));
+  CHECK(kept(sample, *space) == std::vector<std::int32_t>{1, 101, 201, 301, 401, 501, 601, 701});
+}
+
+TEST_CASE("Sort key sample keeps one row a batch when their keys alone pass its byte cap",
+          "[sort_key_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  constexpr std::size_t key_bytes     = 1024;
+  constexpr std::size_t max_key_bytes = 4 * key_bytes;
+  std::vector<run> runs;
+  for (std::int32_t i = 0; i < 8; ++i) {
+    runs.push_back({i * 100, 2});
+  }
+
+  sort_key_sample sample(1024, max_key_bytes);
+  for (auto const& r : runs) {
+    auto batch = sorted_long_key_batch(*space, r, key_bytes);
+    add(sample, *batch, *space);
+  }
+
+  std::vector<std::string> expected;
+  for (auto const value : rows_at(runs, 2)) {
+    expected.push_back(long_key(value, key_bytes));
+  }
+  CHECK(sample.stride() == 2);
+  CHECK(sample.host_key_rows() == runs.size());
+  CHECK(sample.host_key_bytes() > max_key_bytes);
+  CHECK(kept_long_keys(sample, *space) == expected);
 }
 
 TEST_CASE("Sort key sample holds its cap when several threads add batches", "[sort_key_sample]")

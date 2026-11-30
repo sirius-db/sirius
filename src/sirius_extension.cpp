@@ -4034,7 +4034,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption("sort_sample_bytes",
                             "Bytes of sorted input to see before choosing sort range boundaries "
-                            "(0 = all input)",
+                            "(0 = all input; one scan batch for a sort whose rows are exchanged "
+                            "between ranks)",
                             LogicalType::UBIGINT,
                             Value::UBIGINT(operator_defaults.sort_sample_bytes),
                             SetSortSampleBytes);

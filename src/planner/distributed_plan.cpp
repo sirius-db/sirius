@@ -119,6 +119,8 @@ struct rewriter {
   cucascade::memory::memory_space* gpu;
   std::uint64_t query;
   exec::query_lifecycle_registry* lifecycle;
+  /// What a range-exchanged sort left at all input sees before its boundaries; 0 changes nothing.
+  std::uint64_t sort_sample_bytes;
   std::uint32_t next_stream{1};
   /// The plan's shape, compared across ranks.
   std::string shape;
@@ -391,7 +393,7 @@ struct rewriter {
         // Its own statement: the exchange takes its stream id before the all-gather takes one.
         auto& sink = insert(partition.children[0], std::move(spec), false);
         // The sample, now below the sink, takes its boundaries from every rank's sample.
-        install_sort_boundaries(sample, sink, service, stream(), *gpu);
+        install_sort_boundaries(sample, sink, service, stream(), *gpu, sort_sample_bytes);
         return done(placement::ranged);
       }
 
@@ -460,9 +462,10 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::shared_ptr<exchange::exchange_service> service,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
-                     exec::query_lifecycle_registry& lifecycle)
+                     exec::query_lifecycle_registry& lifecycle,
+                     std::uint64_t sort_sample_bytes)
 {
-  rewriter r{service, &gpu, query, &lifecycle};
+  rewriter r{service, &gpu, query, &lifecycle, sort_sample_bytes};
   try {
     auto const where = r.visit(plan);
     if (where != placement::rank0) {
@@ -606,14 +609,17 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              op::sirius_physical_exchange_sink& sink,
                              std::shared_ptr<exchange::exchange_service> service,
                              exchange::stream_id stream,
-                             cucascade::memory::memory_space& gpu)
+                             cucascade::memory::memory_space& gpu,
+                             std::uint64_t sort_sample_bytes)
 {
-  sample.set_cross_rank_boundaries(std::make_shared<op::sample_all_gather_boundaries>(
-    std::move(service),
-    stream,
-    gpu,
-    sink.spec().column_order,
-    sink.spec().null_precedence,
-    [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }));
+  sample.set_cross_rank_boundaries(
+    std::make_shared<op::sample_all_gather_boundaries>(
+      std::move(service),
+      stream,
+      gpu,
+      sink.spec().column_order,
+      sink.spec().null_precedence,
+      [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }),
+    sort_sample_bytes);
 }
 }  // namespace sirius::planner

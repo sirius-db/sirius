@@ -395,13 +395,15 @@ TEST_CASE("Sort ranges are no more than the sampled key rows", "[sort_range_layo
   }
 }
 
-TEST_CASE("Sort ranges retain rows in a batch too short to give a key row", "[sort_range_layout]")
+TEST_CASE("Sort ranges retain rows in a batch shorter than the key-row stride",
+          "[sort_range_layout]")
 {
   std::vector<std::int32_t> large(40000);
   std::iota(large.begin(), large.end(), 0);
   auto result =
     run_checked(int_batches({large, {10, 11, 12}}), one_order(), 1000000, 20000, true, 4096);
-  // The first key row of a batch is past its third row at this stride.
-  REQUIRE(result.sample.sample_stride > 6);
-  CHECK(result.sample.sample_key_rows < result.sample.sample_rows);
+  // The first key row of a batch is past its third row at this stride: the short batch gives
+  // its one row, the large one every 16th.
+  REQUIRE(result.sample.sample_stride == 16);
+  CHECK(result.sample.sample_key_rows == 2501);
 }

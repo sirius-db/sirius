@@ -289,11 +289,12 @@ struct operator_params {
   /// More than one rank: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
 
-  /// sort_sample_bytes as SORT_SAMPLE takes it. Ranks weight their samples by this budget, so a
-  /// distributed sort left at 0 takes one scan batch.
-  [[nodiscard]] uint64_t effective_sort_sample_bytes() const noexcept
+  /// sort_sample_bytes as a sort whose rows are exchanged between ranks takes it. Ranks weight
+  /// their samples by this budget, so such a sort left at 0 takes one scan batch. A sort that
+  /// stays on one rank takes sort_sample_bytes as it is.
+  [[nodiscard]] uint64_t distributed_sort_sample_bytes() const noexcept
   {
-    return sort_sample_bytes == 0 && distributed() ? scan_task_batch_size : sort_sample_bytes;
+    return sort_sample_bytes == 0 ? scan_task_batch_size : sort_sample_bytes;
   }
 
   /// Emit build-key min/max filters in addition to membership filters.

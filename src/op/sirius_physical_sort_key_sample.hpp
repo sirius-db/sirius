@@ -62,12 +62,12 @@ class sirius_physical_sort_key_sample : public sirius_physical_operator {
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
-  //! The key rows are a small part of a batch that ORDER_BY has already sized the task for.
+  //! The batch, which passes through, and the key rows beside it on the GPU: this batch's,
+  //! gathered and packed, and held rows of earlier batches brought back to be thinned. Those
+  //! are at most the batch again plus twice the held bytes, and within twice the store's byte
+  //! cap.
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
-    const input_stats& /*stats*/) const override
-  {
-    return 0;
-  }
+    const input_stats& stats) const override;
 
   [[nodiscard]] std::shared_ptr<sort_key_sample> const& key_sample() const noexcept
   {

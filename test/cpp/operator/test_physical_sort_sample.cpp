@@ -542,6 +542,35 @@ TEST_CASE("sirius_physical_sort_sample waits for all its input when sort_sample_
   CHECK(sample_op.get_range_sample_stats().sample_batches == static_cast<std::size_t>(num_batches));
 }
 
+TEST_CASE(
+  "sirius_physical_sort_sample left at all input samples early once other processes share "
+  "its boundaries",
+  "[physical_sort_sample]")
+{
+  constexpr uint64_t early_bytes = 4096;
+
+  SECTION("left at all input")
+  {
+    auto sample_op = make_sort_sample(/*sort_sample_bytes=*/0);
+    sample_op.set_cross_rank_boundaries(std::make_shared<recording_boundaries>(), early_bytes);
+    CHECK(sample_op.sort_sample_bytes() == early_bytes);
+  }
+
+  SECTION("set to a number of bytes")
+  {
+    auto sample_op = make_sort_sample(/*sort_sample_bytes=*/512);
+    sample_op.set_cross_rank_boundaries(std::make_shared<recording_boundaries>(), early_bytes);
+    CHECK(sample_op.sort_sample_bytes() == 512);
+  }
+
+  SECTION("no bytes given")
+  {
+    auto sample_op = make_sort_sample(/*sort_sample_bytes=*/0);
+    sample_op.set_cross_rank_boundaries(std::make_shared<recording_boundaries>());
+    CHECK(sample_op.sort_sample_bytes() == 0);
+  }
+}
+
 TEST_CASE("sirius_physical_sort_sample merges pre-sorted batches for partition boundaries",
           "[physical_sort_sample]")
 {

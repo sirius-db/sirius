@@ -18,12 +18,14 @@
 
 #include "data/data_batch_utils.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/column/column_view.hpp>
 #include <cudf/table/table_view.hpp>
 
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -98,6 +100,15 @@ std::unique_ptr<operator_data> sirius_physical_sort_key_sample::execute(
   }
 
   return std::make_unique<pipelineable_operator_data>(input.get_data_batches());
+}
+
+std::size_t sirius_physical_sort_key_sample::no_history_peak_memory_estimate(
+  const input_stats& stats) const
+{
+  auto const key_rows = std::min(
+    memory::saturating_add(stats.bytes, memory::saturating_mul(_key_sample->host_key_bytes(), 2)),
+    memory::saturating_mul(_key_sample->max_key_bytes(), 2));
+  return memory::saturating_add(stats.bytes, key_rows);
 }
 
 }  // namespace op

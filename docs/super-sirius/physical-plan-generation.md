@@ -410,7 +410,7 @@ Eligibility is decided at plan time by `mark_fusable_merge_pipelines` (`sirius_p
 - **Partition sinks** (`PARTITION`, `SORT_PARTITION`) — require complete upstream input in one task.
 - **`MERGE_AGGREGATE`** (ungrouped aggregate) — uses a different partial-result handoff.
 
-Total-input structural sinks such as `SORT_KEY_SAMPLE` (which ends ORDER_BY's pipeline), `TOP_N`, and an outer `GROUP BY` **are** fusable: they already buffer their full input, so folding the merge in does not change when they observe complete data.
+Total-input structural sinks such as `TOP_N` and an outer `GROUP BY` **are** fusable: they already buffer their full input, so folding the merge in does not change when they observe complete data. So is `SORT_KEY_SAMPLE`, which ends ORDER_BY's pipeline: it passes each batch through and needs no complete input.
 
 ## Part 4: Port Wiring
 

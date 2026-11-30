@@ -137,7 +137,7 @@ struct operator_options : block_base<operator_options> {
       .mark_production()
       .describe("target output size of each cross product task")
       .build();
-  /// 0 = all the sorted input.
+  /// 0 = all the sorted input; one scan batch for a sort whose rows are exchanged between ranks.
   config_option<ubytes> sort_sample_bytes =
     option<ubytes>("sort_sample_bytes")
       .fallback(ubytes(defaults().sort_sample_bytes))

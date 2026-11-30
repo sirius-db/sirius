@@ -144,6 +144,33 @@ TEST_CASE("sirius_physical_sort_key_sample passes batches through once the store
   CHECK(keys->seen().batches == 0);
 }
 
+TEST_CASE("sirius_physical_sort_key_sample sizes a task for its batch and the key rows beside it",
+          "[physical_sort_key_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space);
+  constexpr std::size_t max_key_bytes = 1 << 20;
+
+  auto keys =
+    std::make_shared<sort_key_sample>(sort_key_sample::default_max_key_rows, max_key_bytes);
+  sirius_physical_sort_key_sample op(bigint_types(1), order_on(0), 0, keys);
+
+  // No key rows are held yet: the batch, and its key rows gathered and packed.
+  input_stats const small{.num_batches = 1, .bytes = 4096};
+  CHECK(op.no_history_peak_memory_estimate(small) == 2 * small.bytes);
+
+  // Held rows are brought back to the GPU when the stride doubles.
+  auto batch = sorted_batch(*space, {1, 2, 3});
+  (void)op.execute(pipelineable_operator_data({batch}), cudf::get_default_stream());
+  auto const held = keys->host_key_bytes();
+  REQUIRE(held > 0);
+  CHECK(op.no_history_peak_memory_estimate(small) == 2 * small.bytes + 2 * held);
+
+  // The key rows on the GPU stay within twice the store's byte cap.
+  input_stats const large{.num_batches = 1, .bytes = 16 * max_key_bytes};
+  CHECK(op.no_history_peak_memory_estimate(large) == large.bytes + 2 * max_key_bytes);
+}
+
 TEST_CASE("sirius_physical_sort_key_sample rejects a key that is not a column",
           "[physical_sort_key_sample]")
 {

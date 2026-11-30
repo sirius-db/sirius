@@ -1686,7 +1686,7 @@ void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slo
 
     auto sample = duckdb::make_uniq<sirius::op::sirius_physical_sort_sample>(
       order_ptr,
-      op_params.effective_sort_sample_bytes(),
+      op_params.sort_sample_bytes,
       op_params.max_sort_partition_bytes,
       op_params.max_sort_partition_memory_fraction);
     auto* sample_ptr = sample.get();
@@ -2305,11 +2305,12 @@ namespace {
 
 //! Whether a sink's input semantics permit merge fusion.
 //!
-//! Only sinks with special multi-input wiring are excluded. Everything else -- including
-//! total-input structural sinks such as TOP_N, an outer GROUP BY, and SORT_KEY_SAMPLE, the sink
-//! of an ORDER BY's first pipeline -- is fusable: their full input is buffered anyway, so
-//! folding the merge into their pipeline does not change when they observe complete data, it
-//! only removes a task launch and a repository round-trip.
+//! Only sinks with special multi-input wiring are excluded. Everything else is fusable.
+//! Total-input structural sinks such as TOP_N and an outer GROUP BY buffer their full input
+//! anyway, so folding the merge into their pipeline does not change when they observe complete
+//! data. SORT_KEY_SAMPLE, the sink of an ORDER BY's first pipeline, passes each batch through
+//! and needs no complete input. In both cases fusion only removes a task launch and a
+//! repository round-trip.
 bool terminal_sink_supports_fusion(const sirius::op::sirius_physical_operator& sink)
 {
   using T = sirius::op::SiriusPhysicalOperatorType;
@@ -2439,7 +2440,8 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
                                      sirius_ctx->get_exchange_service(op_params),
                                      *gpu,
                                      sirius_ctx->next_distributed_query(context),
-                                     sirius_ctx->get_query_lifecycle_registry());
+                                     sirius_ctx->get_query_lifecycle_registry(),
+                                     op_params.distributed_sort_sample_bytes());
   }
 }
 

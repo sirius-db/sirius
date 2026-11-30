@@ -21,7 +21,10 @@
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/strings/strings_column_view.hpp>
+#include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <rmm/resource_ref.hpp>
 
@@ -64,9 +67,11 @@ std::unique_ptr<cudf::column> row_indices(std::size_t first,
   return cudf::sequence(static_cast<cudf::size_type>(count), init, increment, stream, mr);
 }
 
-//! Of key rows taken at stride @p from, those kept at the larger stride @p to.
+//! Of the key rows a batch of @p rows rows keeps at stride @p from, those it keeps at the larger
+//! stride @p to.
 //! @throws std::logic_error unless both are powers of two and @p to is not the smaller.
 std::unique_ptr<cudf::table> thin(cudf::table_view keys,
+                                  std::size_t rows,
                                   std::size_t from,
                                   std::size_t to,
                                   ::cuda::stream_ref stream,
@@ -76,11 +81,30 @@ std::unique_ptr<cudf::table> thin(cudf::table_view keys,
     throw std::logic_error(
       std::format("[sort_key_sample] cannot thin key rows of stride {} to stride {}", from, to));
   }
-  // Kept row i is input row first_row(from) + i * from.
-  auto const step  = to / from;
-  auto const first = (sort_key_sample::first_row(to) - sort_key_sample::first_row(from)) / from;
+  // Kept row i is input row first_kept_row(rows, from) + i * from.
+  auto const step = to / from;
+  auto const first =
+    (sort_key_sample::first_kept_row(rows, to) - sort_key_sample::first_kept_row(rows, from)) /
+    from;
   auto index = row_indices(first, step, static_cast<std::size_t>(keys.num_rows()), stream, mr);
   return cudf::gather(keys, index->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+}
+
+//! Bytes of the values of @p keys: fixed-width values, and the characters and offsets of strings.
+//! At most what cudf::pack() writes for them; columns of other types count as nothing.
+std::size_t value_bytes(cudf::table_view keys, ::cuda::stream_ref stream)
+{
+  auto const rows   = static_cast<std::size_t>(keys.num_rows());
+  std::size_t bytes = 0;
+  for (auto const& column : keys) {
+    if (cudf::is_fixed_width(column.type())) {
+      bytes += rows * cudf::size_of(column.type());
+    } else if (column.type().id() == cudf::type_id::STRING && rows != 0) {
+      bytes += static_cast<std::size_t>(cudf::strings_column_view{column}.chars_size(stream)) +
+               rows * sizeof(cudf::size_type);
+    }
+  }
+  return bytes;
 }
 
 //! The data of @p packed copied to @p data. Returns its metadata.
@@ -139,6 +163,27 @@ std::size_t sort_key_sample::kept_at(std::size_t stride, std::uint64_t const* sk
   return kept;
 }
 
+void sort_key_sample::replace(std::shared_ptr<piece const>& slot, std::shared_ptr<piece const> with)
+{
+  if (slot) {
+    _held_rows -= slot->key_rows;
+    _held_bytes -= slot->data.size();
+    _rows_at_stride -= key_row_count(slot->rows, _stride);
+    if (slot->rows != 0) { --_batches_with_rows; }
+  }
+  _held_rows += with->key_rows;
+  _held_bytes += with->data.size();
+  _rows_at_stride += key_row_count(with->rows, _stride);
+  if (with->rows != 0) { ++_batches_with_rows; }
+  slot = std::move(with);
+}
+
+void sort_key_sample::set_stride(std::size_t stride)
+{
+  _stride         = stride;
+  _rows_at_stride = kept_at(stride, nullptr);
+}
+
 void sort_key_sample::add(std::uint64_t batch_id,
                           cudf::table_view sorted_keys,
                           std::size_t batch_bytes,
@@ -154,27 +199,46 @@ void sort_key_sample::add(std::uint64_t batch_id,
   made->bytes    = batch_bytes;
   {
     std::lock_guard lock(_mutex);
-    // Never past the final stride: the rows counted here are a part of the final input.
+    auto const old      = _pieces.find(batch_id);
+    auto const old_rows = old != _pieces.end() ? old->second->rows : std::size_t{0};
+    auto const batches  = _batches_with_rows - (old_rows != 0 ? 1 : 0) + (rows != 0 ? 1 : 0);
+    auto kept = _rows_at_stride - key_row_count(old_rows, _stride) + key_row_count(rows, _stride);
+    // Never past the final stride: the rows counted here are a part of the final input. One row
+    // a batch is the least kept. The other batches are walked only once the cap is passed.
     made->stride = _stride;
-    while (kept_at(made->stride, &batch_id) + key_row_count(rows, made->stride) > _max_key_rows) {
+    while (kept > _max_key_rows && kept > batches) {
       made->stride *= 2;
+      kept = kept_at(made->stride, &batch_id) + key_row_count(rows, made->stride);
     }
   }
   made->key_rows = key_row_count(rows, made->stride);
 
-  // The rows are packed on the GPU and reach the host only once they fit the byte cap. The final
-  // stride is not passed: at a stride where this batch alone is over the cap, all the input is.
+  // Wide keys start at the stride their size gives, so a batch over the byte cap is not gathered
+  // and packed whole first. The size counts all the batch's rows, so the stride is an estimate
+  // for the rows kept: the packed bytes below decide.
+  if (made->key_rows > 1) {
+    auto const bytes  = static_cast<double>(value_bytes(sorted_keys, stream));
+    auto const fits   = static_cast<double>(_max_key_bytes) * static_cast<double>(rows);
+    auto const exceed = [&] { return bytes * static_cast<double>(made->key_rows) > fits; };
+    while (made->key_rows > 1 && exceed()) {
+      made->stride *= 2;
+      made->key_rows = key_row_count(rows, made->stride);
+    }
+  }
+
+  // The rows are packed on the GPU and reach the host only once they fit the byte cap, or are
+  // down to the one row a batch keeps whatever its bytes.
   auto const mr = space.get_default_allocator();
   while (made->key_rows != 0) {
     // Stride 1 keeps every row: the batch's columns are packed as they are.
     std::unique_ptr<cudf::table> taken;
     if (made->stride != 1) {
-      auto index = row_indices(first_row(made->stride), made->stride, rows, stream, mr);
+      auto index = row_indices(first_kept_row(rows, made->stride), made->stride, rows, stream, mr);
       taken      = cudf::gather(
         sorted_keys, index->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
     }
     auto packed = cudf::pack(taken ? taken->view() : sorted_keys, stream, mr);
-    if (packed.gpu_data->size() <= _max_key_bytes) {
+    if (packed.gpu_data->size() <= _max_key_bytes || made->key_rows == 1) {
       made->metadata = to_host(std::move(packed), made->data, stream);
       break;
     }
@@ -194,33 +258,16 @@ void sort_key_sample::add(std::uint64_t batch_id,
     ++_seen.batches;
     _seen.rows += rows;
     _seen.bytes += batch_bytes;
-    slot = std::move(made);
+    auto const stride = made->stride;
+    replace(slot, std::move(made));
     // A piece thinned for its bytes is past the common stride. So would be one whose stride was
     // chosen before pieces were dropped or replaced by smaller ones.
-    _stride = std::max(_stride, slot->stride);
-    while (kept_at(_stride, nullptr) > _max_key_rows) {
-      _stride *= 2;
+    if (stride > _stride) { set_stride(stride); }
+    while (_rows_at_stride > _max_key_rows && _rows_at_stride > _batches_with_rows) {
+      set_stride(_stride * 2);
     }
   }
   thin_held_rows(space, stream);
-}
-
-std::size_t sort_key_sample::held_key_rows() const
-{
-  std::size_t held = 0;
-  for (auto const& [id, entry] : _pieces) {
-    held += entry->key_rows;
-  }
-  return held;
-}
-
-std::size_t sort_key_sample::held_key_bytes() const
-{
-  std::size_t held = 0;
-  for (auto const& [id, entry] : _pieces) {
-    held += entry->data.size();
-  }
-  return held;
 }
 
 void sort_key_sample::thin_held_rows(cucascade::memory::memory_space& space,
@@ -240,14 +287,15 @@ void sort_key_sample::thin_held_rows(cucascade::memory::memory_space& space,
       {
         std::lock_guard lock(_mutex);
         if (!_closed.load(std::memory_order_acquire) &&
-            (held_key_rows() > _max_key_rows || held_key_bytes() > _max_key_bytes)) {
+            (_held_rows > _max_key_rows || _held_bytes > _max_key_bytes)) {
           for (auto const& [id, entry] : _pieces) {
             if (entry->stride < _stride) { dense.push_back(entry); }
           }
           // At the current stride the rows fit. The bytes are known only once the rows are taken,
           // so the stride doubles for them when every piece is at it and they still do not fit.
-          if (dense.empty()) {
-            _stride *= 2;
+          // It stops at one row a batch, which stays whatever the caps.
+          if (dense.empty() && _held_rows > _batches_with_rows) {
+            set_stride(_stride * 2);
             for (auto const& [id, entry] : _pieces) {
               dense.push_back(entry);
             }
@@ -268,17 +316,23 @@ void sort_key_sample::thin_held_rows(cucascade::memory::memory_space& space,
         thinned->bytes    = old->bytes;
         thinned->stride   = stride;
         thinned->key_rows = key_row_count(old->rows, stride);
-        if (thinned->key_rows != 0) {
+        if (thinned->key_rows == old->key_rows) {
+          // As many rows are the same rows: a batch down to its one row. No GPU work for it.
+          if (old->metadata) {
+            thinned->metadata = std::make_unique<std::vector<std::uint8_t>>(*old->metadata);
+          }
+          thinned->data = old->data;
+        } else if (thinned->key_rows != 0) {
           auto copied = to_device(old->data, stream, mr);
           auto view =
             cudf::unpack(old->metadata->data(), static_cast<std::uint8_t const*>(copied->data()));
-          auto keys         = thin(view, old->stride, stride, stream, mr);
+          auto keys         = thin(view, old->rows, old->stride, stride, stream, mr);
           thinned->metadata = pack_to_host(keys->view(), thinned->data, stream, mr);
         }
         std::lock_guard lock(_mutex);
         // A retried task may have replaced the piece meanwhile.
         if (auto slot = _pieces.find(old->batch_id); slot != _pieces.end() && slot->second == old) {
-          slot->second = std::move(thinned);
+          replace(slot->second, std::move(thinned));
         }
       }
     }
@@ -304,13 +358,13 @@ std::size_t sort_key_sample::stride() const
 std::size_t sort_key_sample::host_key_rows() const
 {
   std::lock_guard lock(_mutex);
-  return held_key_rows();
+  return _held_rows;
 }
 
 std::size_t sort_key_sample::host_key_bytes() const
 {
   std::lock_guard lock(_mutex);
-  return held_key_bytes();
+  return _held_bytes;
 }
 
 void sort_key_sample::clear()
@@ -319,6 +373,10 @@ void sort_key_sample::clear()
   {
     std::lock_guard lock(_mutex);
     dropped.swap(_pieces);
+    _held_rows         = 0;
+    _held_bytes        = 0;
+    _rows_at_stride    = 0;
+    _batches_with_rows = 0;
   }
 }
 
@@ -347,7 +405,7 @@ sort_key_sample::device_keys sort_key_sample::on_device(cucascade::memory::memor
     auto view =
       cudf::unpack(entry->metadata->data(), static_cast<std::uint8_t const*>(copied->data()));
     if (entry->stride != out.stride) {
-      auto thinned = thin(view, entry->stride, out.stride, stream, mr);
+      auto thinned = thin(view, entry->rows, entry->stride, out.stride, stream, mr);
       view         = thinned->view();
       out.thinned.push_back(std::move(thinned));
       // Only the thinned rows stay on the GPU, so the copies never add up to more than the cap.

@@ -486,7 +486,9 @@ batch in the `sort_key_sample` store (`src/op/sort_key_sample.hpp`) that the pla
 reads, and passes the batches on unchanged.
 
 - The store keeps the rows in host memory: one stride for all batches, a power of two that doubles until at most about 1M rows and 256 MiB are kept. Only wide keys, such as long strings, reach the byte limit.
-- The rows of a batch are packed on the GPU and copied to the host once. At stride 1 the key columns are packed as they are, and rows that alone are over the byte limit are thinned before the copy.
+- A batch with rows keeps at least one, however large the stride, so an input never ends up with no key rows. The limits give way to that: more batches than the row limit, or keys wider than their share of the byte limit, keep one row a batch.
+- The rows of a batch are packed on the GPU and copied to the host once. At stride 1 the key columns are packed as they are. A batch whose key columns are over the byte limit starts at the stride their size gives, so it is not packed whole first.
+- `no_history_peak_memory_estimate()` is the batch plus the key rows beside it on the GPU: this batch's, gathered and packed, and held rows of earlier batches brought back to be thinned. Those are within twice the byte limit.
 - A batch is named by its original ID, so a retried task replaces its earlier rows, also when the retry runs on another GPU and gets clones of its input.
 - It keeps nothing once SORT_SAMPLE has chosen the boundaries and closed the store.
 
@@ -643,8 +645,10 @@ The SORT_KEY_SAMPLE that ends the producing pipeline adds the key rows of each b
 store this operator shares with it (`key_sample()`) before the batch reaches the input port.
 
 `sort_sample_bytes` is the input to see before the boundaries are chosen. The default, 0, waits
-for all of it. Input that ends before a nonzero value is reached is used whole. A distributed
-sort left at 0 takes one scan batch, because ranks weight their samples by this budget.
+for all of it. Input that ends before a nonzero value is reached is used whole. In a distributed
+plan, a sort whose rows are exchanged between ranks and that is left at 0 takes one scan batch,
+because ranks weight their samples by this budget (`set_cross_rank_boundaries()`). A sort that
+stays on rank 0 still waits for all its input.
 
 Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`.
 - `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.

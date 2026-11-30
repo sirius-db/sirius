@@ -175,8 +175,11 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   void clear_partition_boundaries() { _partition_boundaries.reset(); }
 
   //! Boundaries come from @p hook instead of this operator's sample alone. Set while planning.
+  //! The processes weight their samples by sort_sample_bytes(), so a sort left at 0 takes
+  //! @p sample_bytes of input instead, unless that is 0 too.
   //! @throws std::logic_error once the boundary task has been claimed.
-  void set_cross_rank_boundaries(std::shared_ptr<cross_rank_sort_boundaries> hook)
+  void set_cross_rank_boundaries(std::shared_ptr<cross_rank_sort_boundaries> hook,
+                                 uint64_t sample_bytes = 0)
   {
     if (boundary_state() != BoundaryState::NOT_DONE) {
       throw std::logic_error(
@@ -184,6 +187,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
         "execution");
     }
     _cross_rank_boundaries = std::move(hook);
+    if (_sort_sample_bytes == 0) { _sort_sample_bytes = sample_bytes; }
   }
   //! The hook set by set_cross_rank_boundaries(), or null when this operator's sample stands alone.
   [[nodiscard]] cross_rank_sort_boundaries* cross_rank_boundaries() const noexcept

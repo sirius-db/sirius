@@ -204,7 +204,8 @@ struct ranks {
 std::vector<std::string> distribute(std::vector<plan>& plans,
                                     ranks& c,
                                     fixture& f,
-                                    std::uint64_t query = 7)
+                                    std::uint64_t query             = 7,
+                                    std::uint64_t sort_sample_bytes = 0)
 {
   auto const world = static_cast<rank_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -212,7 +213,8 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
   for (rank_t r = 0; r < world; ++r) {
     threads.emplace_back([&, r] {
       try {
-        sirius::planner::distribute_plan(plans[r], c.all[r].service, f.gpu(), query, c.lifecycle);
+        sirius::planner::distribute_plan(
+          plans[r], c.all[r].service, f.gpu(), query, c.lifecycle, sort_sample_bytes);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -477,6 +479,25 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   REQUIRE(distributed->children.size() == 1);
   // The key rows are still taken where the rank sorts, before the exchange.
   CHECK(distributed->children[0]->type == T::SORT_KEY_SAMPLE);
+}
+
+TEST_CASE("distribute_plan has a range-exchanged sort left at all input sample early",
+          "[exchange][planner]")
+{
+  fixture f;
+  ranks c(2, f.gpu());
+  constexpr std::uint64_t early_bytes = 4096;
+  auto plans = plan_on_every_rank(f, "SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k", 2);
+  auto const sample_bytes = [&] {
+    auto* sample = find(*plans[0], T::SORT_SAMPLE);
+    REQUIRE(sample);
+    return sample->Cast<sirius::op::sirius_physical_sort_sample>().sort_sample_bytes();
+  };
+  // As one process plans it, the sort waits for all its input.
+  REQUIRE(sample_bytes() == 0);
+  REQUIRE(distribute(plans, c, f, 7, early_bytes) == std::vector<std::string>(2));
+  // The ranks weight their samples by this budget.
+  CHECK(sample_bytes() == early_bytes);
 }
 
 TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
