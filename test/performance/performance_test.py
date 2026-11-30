@@ -2101,6 +2101,18 @@ def validate(sirius_dir, duckdb_dir, queries, workload=None):
             except (OSError, ValueError, KeyError) as exc:
                 results[qnum] = {"status": "validation", "detail": str(exc)}
             continue
+        # Under --keep-going a later iteration can fail after an earlier one wrote
+        # result.txt, so that result says nothing about the failed run.
+        failed_in = [
+            engine
+            for engine, directory in (("duckdb", duckdb_dir), ("sirius", sirius_dir))
+            if os.path.exists(os.path.join(directory, qname, "error.txt"))
+        ]
+        if failed_in:
+            detail = f"run failed on {', '.join(failed_in)} (see error.txt)"
+            print(f"❌ {qname}: {detail}")
+            results[qnum] = {"status": "error", "detail": detail}
+            continue
         duck_path = os.path.join(duckdb_dir, qname, "result.txt")
         sir_path = os.path.join(sirius_dir, qname, "result.txt")
         if not os.path.exists(duck_path) or not os.path.exists(sir_path):

@@ -62,10 +62,17 @@ def check_arguments(args):
     return parse_queries(args.queries)
 
 
+def _load_tpcds(con):
+    # INSTALL is a no-op once the extension is in this DuckDB version's cache;
+    # the first run on a fresh machine downloads it.
+    con.execute("INSTALL tpcds")
+    con.execute("LOAD tpcds")
+
+
 def tpcds_schema():
     """{table: [columns]} from the tpcds extension's empty (sf=0) tables."""
     with duckdb.connect() as con:
-        con.execute("LOAD tpcds")
+        _load_tpcds(con)
         con.execute("CALL dsdgen(sf=0)")
         rows = con.execute(
             "SELECT table_name, column_name FROM duckdb_columns() "
@@ -80,7 +87,7 @@ def tpcds_schema():
 
 def tpcds_query_texts():
     with duckdb.connect() as con:
-        con.execute("LOAD tpcds")
+        _load_tpcds(con)
         return dict(
             con.execute("SELECT query_nr, query FROM tpcds_queries()").fetchall()
         )
