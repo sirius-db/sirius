@@ -106,7 +106,7 @@ void attach_port(sirius_physical_sort_sample& sample_op,
 }
 
 /// Records each request and returns one partition.
-class recording_boundaries final : public cross_rank_sort_boundaries {
+class recording_boundaries final : public cross_worker_sort_boundaries {
  public:
   sort_boundaries make(request const& request, ::cuda::stream_ref) override
   {
@@ -234,11 +234,11 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     CHECK_FALSE(sample_op.runs_without_input());
   }
 
-  SECTION("with a cross-rank hook: a boundary task with no input, which asks the hook")
+  SECTION("with a cross-worker hook: a boundary task with no input, which asks the hook")
   {
     auto hook = std::make_shared<recording_boundaries>();
-    sample_op.set_cross_rank_boundaries(hook);
-    CHECK(sample_op.cross_rank_boundaries() == hook.get());
+    sample_op.set_cross_worker_boundaries(hook);
+    CHECK(sample_op.cross_worker_boundaries() == hook.get());
 
     // The boundary task is owed before upstream finishes, but cannot run yet.
     CHECK_FALSE(sample_op.all_ports_empty());
@@ -256,17 +256,17 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     CHECK(sample_op.get_next_task_input_data() == nullptr);
 
     // The boundary task is claimed: the hook can no longer change.
-    CHECK_THROWS_AS(sample_op.set_cross_rank_boundaries(std::make_shared<recording_boundaries>()),
+    CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>()),
                     std::logic_error);
-    CHECK_THROWS_AS(sample_op.set_cross_rank_boundaries(nullptr), std::logic_error);
-    CHECK(sample_op.cross_rank_boundaries() == hook.get());
+    CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(nullptr), std::logic_error);
+    CHECK(sample_op.cross_worker_boundaries() == hook.get());
 
     (void)sample_op.execute(*input, cudf::get_default_stream());
     CHECK(sample_op.boundaries_computed());
     CHECK(sample_op.get_num_partitions() == 1);
     CHECK_FALSE(sample_op.runs_without_input());
-    CHECK_THROWS_AS(sample_op.set_cross_rank_boundaries(nullptr), std::logic_error);
-    CHECK(sample_op.cross_rank_boundaries() == hook.get());
+    CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(nullptr), std::logic_error);
+    CHECK(sample_op.cross_worker_boundaries() == hook.get());
     REQUIRE(hook->key_columns.size() == 1);
     CHECK(hook->key_columns[0] == 0);
     CHECK(hook->num_parts[0] == 1);

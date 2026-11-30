@@ -15,7 +15,7 @@
  */
 
 // A plan built in one statement and run in another (a prepared statement's validated plan), and
-// a failed window's abort reaching the other ranks.
+// a failed window's abort reaching the other workers.
 
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
@@ -66,7 +66,7 @@ TEST_CASE("a distributed query planned in an earlier statement", "[exchange][que
   }
 }
 
-TEST_CASE("a failed distributed window aborts its query on the other ranks",
+TEST_CASE("a failed distributed window aborts its query on the other workers",
           "[exchange][query_windows]")
 {
   using namespace sirius::test::exchange_utils;
@@ -77,12 +77,12 @@ TEST_CASE("a failed distributed window aborts its query on the other ranks",
   REQUIRE(ctx);
   auto& gpu = *ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
 
-  // This process is rank 0 of a loopback exchange; the test plays rank 1.
+  // This process is worker 0 of a loopback exchange; the test plays worker 1.
   loopback_hub hub(2);
   std::vector<std::unique_ptr<frame_ring>> rings;
   std::vector<std::unique_ptr<fabric>> fabrics;
   std::vector<std::shared_ptr<sirius::exchange::exchange_service>> services;
-  for (rank_t r = 0; r < 2; ++r) {
+  for (worker_t r = 0; r < 2; ++r) {
     rings.push_back(std::make_unique<frame_ring>(4, 64 << 10));
     rings.push_back(std::make_unique<frame_ring>(8, 64 << 10));
     fabrics.push_back(hub.attach(r, *rings[2 * r], *rings[2 * r + 1]));
@@ -95,9 +95,9 @@ TEST_CASE("a failed distributed window aborts its query on the other ranks",
   {
     window w(*ctx, *con.context, "fails");
     ctx->abort_distributed_query(w.query_id(),
-                                 std::make_exception_ptr(std::runtime_error("rank 0 failed")));
+                                 std::make_exception_ptr(std::runtime_error("worker 0 failed")));
   }
-  // Rank 1 waits on rank 0 in this query's all-gather; the abort ends the wait at once.
+  // Worker 1 waits on worker 0 in this query's all-gather; the abort ends the wait at once.
   auto const started = std::chrono::steady_clock::now();
   CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
                                                  sirius::exchange::make_stream_id(query, 1),
@@ -105,7 +105,7 @@ TEST_CASE("a failed distributed window aborts its query on the other ranks",
                                                  gpu,
                                                  ::cuda::stream_ref{cudaStream_t{}},
                                                  std::chrono::seconds{60}),
-                    Catch::Matchers::ContainsSubstring("rank 0 failed"));
+                    Catch::Matchers::ContainsSubstring("worker 0 failed"));
   CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
 
   ctx->set_exchange_service_for_testing(nullptr);
@@ -119,12 +119,12 @@ struct counting_inbound : sirius::exchange::inbound {
   std::mutex mutex;
   std::condition_variable ended;
   int ends = 0;
-  void on_batch(sirius::exchange::rank_t,
+  void on_batch(sirius::exchange::worker_t,
                 std::uint64_t,
                 std::shared_ptr<cucascade::data_batch>) override
   {
   }
-  void on_end(sirius::exchange::rank_t) override
+  void on_end(sirius::exchange::worker_t) override
   {
     std::lock_guard lock{mutex};
     ++ends;
@@ -145,7 +145,7 @@ struct counting_inbound : sirius::exchange::inbound {
 
 }  // namespace
 
-TEST_CASE("numbers a gateway skips retire on this rank; a prepared query's number does not",
+TEST_CASE("numbers a gateway skips retire on this worker; a prepared query's number does not",
           "[exchange][query_windows]")
 {
   using namespace sirius::test::exchange_utils;
@@ -165,7 +165,7 @@ TEST_CASE("numbers a gateway skips retire on this rank; a prepared query's numbe
   std::vector<std::unique_ptr<frame_ring>> rings;
   std::vector<std::unique_ptr<fabric>> fabrics;
   std::vector<std::shared_ptr<sirius::exchange::exchange_service>> services;
-  for (rank_t r = 0; r < 2; ++r) {
+  for (worker_t r = 0; r < 2; ++r) {
     rings.push_back(std::make_unique<frame_ring>(4, 64 << 10));
     rings.push_back(std::make_unique<frame_ring>(8, 64 << 10));
     fabrics.push_back(hub.attach(r, *rings[2 * r], *rings[2 * r + 1]));
@@ -179,7 +179,7 @@ TEST_CASE("numbers a gateway skips retire on this rank; a prepared query's numbe
   auto const skipped = prepared + 4;
   auto const later   = ctx->next_distributed_query(*con.context, prepared + 10);
 
-  // Rank 1 ends a stream of each; rank 0 attaches late, after they have all landed.
+  // Worker 1 ends a stream of each; worker 0 attaches late, after they have all landed.
   for (auto query : {before_connect, skipped, prepared, later}) {
     services[1]->close(sirius::exchange::make_stream_id(query, 1), 0);
   }

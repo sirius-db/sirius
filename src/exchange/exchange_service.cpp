@@ -55,13 +55,13 @@ exchange_service::exchange_service(fabric& fabric,
                                    cucascade::memory::memory_space& gpu,
                                    cucascade::memory::memory_space* host,
                                    transport::options opts)
-  : _rank{fabric.rank()}, _world_size{fabric.world_size()}
+  : _worker{fabric.worker()}, _world_size{fabric.world_size()}
 {
   transport::callbacks cb{[this](stream_id stream,
-                                 rank_t from,
+                                 worker_t from,
                                  std::uint64_t batch,
                                  std::shared_ptr<cucascade::data_batch> data) {
-                            if (from != _rank && data) {
+                            if (from != _worker && data) {
                               auto const bytes = bytes_of(*data);
                               std::lock_guard lock{_mutex};
                               // A batch that arrives after its query retired would start a
@@ -76,7 +76,7 @@ exchange_service::exchange_service(fabric& fabric,
                               r->on_batch(from, batch, std::move(data));
                             }
                           },
-                          [this](stream_id stream, rank_t from) {
+                          [this](stream_id stream, worker_t from) {
                             if (auto r = receiver_of(stream, {from, 0, nullptr})) {
                               r->on_end(from);
                             }
@@ -87,8 +87,8 @@ exchange_service::exchange_service(fabric& fabric,
                               std::lock_guard lock{_mutex};
                               // Fail-stop: nothing reconnects, so later queries say how to recover.
                               _error    = std::make_exception_ptr(sirius::internal_exception(
-                                "exchange: the transport to the other ranks failed ({}); restart "
-                                   "every rank to run distributed queries again",
+                                "exchange: the transport to the other workers failed ({}); restart "
+                                   "every worker to run distributed queries again",
                                 what_of(error)));
                               receivers = _receivers;
                             }
@@ -96,11 +96,11 @@ exchange_service::exchange_service(fabric& fabric,
                               r->on_error(error);
                             }
                           },
-                          [this](distributed_query_id query, rank_t from, std::string what) {
+                          [this](distributed_query_id query, worker_t from, std::string what) {
                             end_query(
                               query,
                               std::make_exception_ptr(sirius::internal_exception(
-                                "exchange: query {} failed on rank {}: {}", query, from, what)));
+                                "exchange: query {} failed on worker {}: {}", query, from, what)));
                           }};
   auto started = std::make_unique<transport>(fabric, send, recv, gpu, host, std::move(cb), opts);
   // Under the lock: the engine thread may already be in a callback that reads _transport.
@@ -143,8 +143,8 @@ bool exchange_service::end_query(distributed_query_id query, std::exception_ptr 
 
 void exchange_service::abort(distributed_query_id query, std::string const& what)
 {
-  auto error = std::make_exception_ptr(
-    sirius::internal_exception("exchange: query {} failed on rank {}: {}", query, rank(), what));
+  auto error = std::make_exception_ptr(sirius::internal_exception(
+    "exchange: query {} failed on worker {}: {}", query, worker(), what));
   if (!end_query(query, std::move(error))) { return; }
   std::lock_guard lock{_mutex};
   if (_transport) { _transport->abort(query, what); }
@@ -208,11 +208,11 @@ void exchange_service::attach(stream_id stream, std::shared_ptr<inbound> receive
 }
 
 void exchange_service::send(stream_id stream,
-                            rank_t to,
+                            worker_t to,
                             std::shared_ptr<cucascade::data_batch> batch,
                             bool wait_for_room)
 {
-  auto const bytes = to != _rank && batch ? bytes_of(*batch) : 0;
+  auto const bytes = to != _worker && batch ? bytes_of(*batch) : 0;
   std::shared_ptr<transport> running;
   {
     std::lock_guard lock{_mutex};
@@ -240,7 +240,7 @@ void exchange_service::send(stream_id stream,
   }
 }
 
-void exchange_service::close(stream_id stream, rank_t to)
+void exchange_service::close(stream_id stream, worker_t to)
 {
   throw_if_failed();
   if (auto const running = running_transport()) { running->close(stream, to); }
@@ -312,10 +312,10 @@ void exchange_service::forget_range(distributed_query_id first, distributed_quer
   _aborted.erase(_aborted.lower_bound(first), _aborted.upper_bound(last));
   for (auto t = _traffic.lower_bound(first); t != _traffic.end() && t->first <= last;) {
     SIRIUS_LOG_INFO(
-      "exchange: query {} on rank {}: sent {:.3f} GB in {} batches, received {:.3f} GB in {} "
+      "exchange: query {} on worker {}: sent {:.3f} GB in {} batches, received {:.3f} GB in {} "
       "batches",
       t->first,
-      _rank,
+      _worker,
       static_cast<double>(t->second.sent_bytes) / 1e9,
       t->second.sent_batches,
       static_cast<double>(t->second.received_bytes) / 1e9,

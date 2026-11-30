@@ -868,7 +868,7 @@ void gds_ioctx::watchdog_loop()
     if (current == state::stalled && !fatal_reported) {
       // A stuck cuFile read cannot be cancelled and still owns its destination.
       // Failing its request would let the caller free that buffer under the
-      // read: on GPFS this crashed the rank inside cuFile, and the launcher then
+      // read: on GPFS this crashed the worker inside cuFile, and the launcher then
       // restarted it onto the same path. So the process ends here, before any
       // request is settled; the default handler does not return.
       fatal_reported = true;

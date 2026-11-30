@@ -66,18 +66,19 @@ constexpr std::size_t pci_bus_id_bytes    = NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE;
 // One of the sender's TCP lanes: kind | u32 lane | u32 lanes | u64 receive mirror base |
 // u64 receive mirror bytes | the lane agent's metadata.
 constexpr char lane_kind = '\x7d';
-// Lanes a host's ranks share by default: enough connections to fill a 200 Gb/s port.
+// Lanes a host's workers share by default: enough connections to fill a 200 Gb/s port.
 constexpr std::uint32_t host_lanes = 16;
 
 // The main agent's metadata, for the peer's writer: kind | the metadata.
 constexpr char metadata_kind = '\x7c';
 
-// kind | u32 rank | u32 device | u64 receive ring base | u64 receive ring bytes | u64 frame
+// kind | u32 worker | u32 device | u64 receive ring base | u64 receive ring bytes | u64 frame
 // bytes | u32 pid | PCI bus id of the GPU, NUL-padded (names the receive mirror and decides host
 // staging) | u32 receive ring in fabric memory | u32 NVLink clique id | 16-byte NVLink cluster UUID
-// (all zero: no NVLink domain) | the host's boot id, NUL-padded (tells ranks on other hosts apart)
+// (all zero: no NVLink domain) | the host's boot id, NUL-padded (tells workers on other hosts
+// apart)
 struct hello {
-  rank_t rank;
+  worker_t worker;
   std::uint32_t device;
   std::uint64_t base;
   std::uint64_t bytes;
@@ -97,9 +98,9 @@ struct lane_header {
   std::uint64_t mirror_bytes;
 };
 
-std::string mirror_name(std::uint32_t pid, rank_t rank)
+std::string mirror_name(std::uint32_t pid, worker_t worker)
 {
-  return "/sirius-exchange-" + std::to_string(pid) + "-" + std::to_string(rank);
+  return "/sirius-exchange-" + std::to_string(pid) + "-" + std::to_string(worker);
 }
 
 /// Whether the GPUs at PCI bus ids @p a and @p b can reach each other's memory directly, by
@@ -132,7 +133,7 @@ bool peer_access(std::string const& a, std::string const& b)
 }
 
 /// Whether some GPU on this host lacks peer access to the one at @p bus_id, either way, so that a
-/// rank on it would stage its writes to this rank through the host (see peer_access). True when
+/// worker on it would stage its writes to this worker through the host (see peer_access). True when
 /// NVML cannot tell.
 bool some_gpu_lacks_peer_access(std::string const& bus_id)
 {
@@ -159,7 +160,7 @@ bool some_gpu_lacks_peer_access(std::string const& bus_id)
   return false;
 }
 
-/// Whether the GPU at @p bus_id has an active NVLink link, by NVML's link states: a rank confined
+/// Whether the GPU at @p bus_id has an active NVLink link, by NVML's link states: a worker confined
 /// to its own GPU can read those, but nothing of a peer's GPU. True when NVML cannot tell, which
 /// keeps direct writes.
 bool has_nvlink(std::string const& bus_id)
@@ -246,13 +247,13 @@ std::string boot_id()
   return id;
 }
 
-std::string lane_name(rank_t rank, std::uint32_t lane)
+std::string lane_name(worker_t worker, std::uint32_t lane)
 {
-  return "sirius-exchange-" + std::to_string(rank) + "-lane-" + std::to_string(lane);
+  return "sirius-exchange-" + std::to_string(worker) + "-lane-" + std::to_string(lane);
 }
 
 /// The CPUs NVML places next to the GPU at @p bus_id, of those the calling thread may run on;
-/// empty when it cannot tell or there are none. taskset gives a rank its share of a host's CPUs,
+/// empty when it cannot tell or there are none. taskset gives a worker its share of a host's CPUs,
 /// and a thread that sets its affinity leaves that share: the kernel holds it only to the cgroup.
 std::vector<int> cpus_near(std::string const& bus_id)
 {
@@ -369,13 +370,13 @@ void require_free_port(std::uint16_t port)
   }
 }
 
-std::string agent_name(rank_t rank) { return "sirius-exchange-" + std::to_string(rank); }
-std::string writer_name(rank_t rank) { return agent_name(rank) + "-writer"; }
+std::string agent_name(worker_t worker) { return "sirius-exchange-" + std::to_string(worker); }
+std::string writer_name(worker_t worker) { return agent_name(worker) + "-writer"; }
 
 template <typename Peer>
-endpoint endpoint_of(Peer const& p, rank_t rank)
+endpoint endpoint_of(Peer const& p, worker_t worker)
 {
-  return endpoint{rank, p.pci_bus_id, p.fabric_ring, p.domain, p.boot_id, p.pid != 0};
+  return endpoint{worker, p.pci_bus_id, p.fabric_ring, p.domain, p.boot_id, p.pid != 0};
 }
 
 nixl_reg_dlist_t ring_descs(frame_ring const& ring, int device)
@@ -532,11 +533,11 @@ struct nixl_fabric::lane {
 };
 
 nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
-  : _rank(cfg.rank), _send(send), _recv(recv), _staging(cfg.staging), _mnnvl(cfg.mnnvl)
+  : _worker(cfg.worker), _send(send), _recv(recv), _staging(cfg.staging), _mnnvl(cfg.mnnvl)
 {
-  if (cfg.peers.empty() || cfg.rank >= cfg.peers.size()) {
+  if (cfg.peers.empty() || cfg.worker >= cfg.peers.size()) {
     throw sirius::invalid_input_exception(
-      "exchange NIXL: rank {} of {} peers", cfg.rank, cfg.peers.size());
+      "exchange NIXL: worker {} of {} peers", cfg.worker, cfg.peers.size());
   }
   if (cfg.lanes > max_tcp_lanes || cfg.slots_per_lane == 0) {
     throw sirius::invalid_input_exception(
@@ -544,7 +545,7 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
   }
   RMM_CUDA_TRY(cudaGetDevice(&_device));
   _peers.resize(cfg.peers.size());
-  for (rank_t r = 0; r < _peers.size(); ++r) {
+  for (worker_t r = 0; r < _peers.size(); ++r) {
     auto const& address   = cfg.peers[r];
     auto const colon      = address.rfind(':');
     auto& p               = _peers[r];
@@ -556,24 +557,24 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
       throw sirius::invalid_input_exception("exchange NIXL: peer address '{}' is not host:port",
                                             address);
     }
-    p.host                   = address.substr(0, colon);
-    p.agent                  = agent_name(r);
-    _rank_of[p.agent]        = r;
-    _rank_of[writer_name(r)] = r;
+    p.host                     = address.substr(0, colon);
+    p.agent                    = agent_name(r);
+    _worker_of[p.agent]        = r;
+    _worker_of[writer_name(r)] = r;
     for (std::uint32_t l = 0; l < max_tcp_lanes; ++l) {
-      _rank_of[lane_name(r, l)] = r;
+      _worker_of[lane_name(r, l)] = r;
     }
   }
-  auto const& my_host = _peers[_rank].host;
+  auto const& my_host = _peers[_worker].host;
   auto const on_my_host =
     std::count_if(_peers.begin(), _peers.end(), [&](peer const& p) { return p.host == my_host; });
-  _host.ranks     = static_cast<std::size_t>(on_my_host);
+  _host.workers   = static_cast<std::size_t>(on_my_host);
   _lane_count     = cfg.lanes != 0
                       ? cfg.lanes
                       : std::max<std::uint32_t>(2, host_lanes / static_cast<std::uint32_t>(on_my_host));
   _slots_per_lane = cfg.slots_per_lane;
 
-  require_free_port(_peers[_rank].port);
+  require_free_port(_peers[_worker].port);
   // A destructor does not run for a constructor that throws, and a peer starting late is enough
   // to throw: the mirror would stay in /dev/shm.
   absl::Cleanup release_on_throw = [this] { release(); };
@@ -581,34 +582,36 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
   RMM_CUDA_TRY(cudaStreamCreateWithFlags(&_h2d, cudaStreamNonBlocking));
   char bus_id[pci_bus_id_bytes] = {};
   RMM_CUDA_TRY(cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), _device));
-  _peers[_rank].pci_bus_id  = bus_id;
-  _peers[_rank].pid         = static_cast<std::uint32_t>(::getpid());
-  _peers[_rank].fabric_ring = recv.in_fabric_memory();
-  _peers[_rank].domain      = nvlink_domain_of(bus_id);
-  _peers[_rank].boot_id     = boot_id();
-  _near_cpus                = cpus_near(bus_id);
+  _peers[_worker].pci_bus_id  = bus_id;
+  _peers[_worker].pid         = static_cast<std::uint32_t>(::getpid());
+  _peers[_worker].fabric_ring = recv.in_fabric_memory();
+  _peers[_worker].domain      = nvlink_domain_of(bus_id);
+  _peers[_worker].boot_id     = boot_id();
+  _near_cpus                  = cpus_near(bus_id);
   // The mirror exists before the hello names it, so a peer that hears the hello can map it. A
   // peer that writes to it over TCP lanes learns its address with the lanes, so choose_route()
   // makes it then: boot ids and NVLink domains, which decide that path, come with the hellos.
-  _host.nvlink = has_nvlink(_peers[_rank].pci_bus_id);
-  if (keeps_mirror(
-        cfg.staging, _peers.size(), _host, some_gpu_lacks_peer_access(_peers[_rank].pci_bus_id))) {
+  _host.nvlink = has_nvlink(_peers[_worker].pci_bus_id);
+  if (keeps_mirror(cfg.staging,
+                   _peers.size(),
+                   _host,
+                   some_gpu_lacks_peer_access(_peers[_worker].pci_bus_id))) {
     try {
       make_mirror();
     } catch (std::exception const& e) {
       if (cfg.staging == host_staging::always) { throw; }
-      SIRIUS_LOG_WARN("exchange: no receive mirror ({}); a peer that must stage to rank {} fails",
+      SIRIUS_LOG_WARN("exchange: no receive mirror ({}); a peer that must stage to worker {} fails",
                       e.what(),
-                      _rank);
+                      _worker);
     }
   }
 
   std::unique_lock create_lock{creating_backends()};
   nixlAgentConfig agent_cfg(/*use_prog_thread=*/false,
                             /*use_listen_thread=*/true,
-                            _peers[_rank].port,
+                            _peers[_worker].port,
                             nixl_thread_sync_t::NIXL_THREAD_SYNC_RW);
-  _agent = std::make_unique<nixlAgent>(agent_name(_rank), agent_cfg);
+  _agent = std::make_unique<nixlAgent>(agent_name(_worker), agent_cfg);
   nixl_mem_list_t mems;
   nixl_b_params_t params;
   check(_agent->getPluginParams("UCX", mems, params), "getPluginParams(UCX)");
@@ -617,7 +620,7 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
                              /*use_listen_thread=*/false,
                              0,
                              nixl_thread_sync_t::NIXL_THREAD_SYNC_RW);
-  _writer = std::make_unique<nixlAgent>(writer_name(_rank), writer_cfg);
+  _writer = std::make_unique<nixlAgent>(writer_name(_worker), writer_cfg);
   nixl_b_params_t writer_params;
   check(_writer->getPluginParams("UCX", mems, writer_params), "getPluginParams(UCX)");
   check(_writer->createBackend("UCX", writer_params, _writer_backend), "createBackend(UCX)");
@@ -636,32 +639,32 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
   // from the agent's start, before its rings are registered, so a peer is ready only once the
   // metadata loaded here covers the receive ring its hello names; until then it is fetched again.
   auto const deadline = std::chrono::steady_clock::now() + cfg.connect_timeout;
-  hello mine{_rank,
+  hello mine{_worker,
              static_cast<std::uint32_t>(_device),
              reinterpret_cast<std::uint64_t>(_recv.base()),
              _recv.bytes(),
              _recv.frame_bytes(),
              // 0: no mirror, which map_mirror() on a peer reports.
-             _mirror != nullptr ? _peers[_rank].pid : 0u,
+             _mirror != nullptr ? _peers[_worker].pid : 0u,
              {},
-             _peers[_rank].fabric_ring ? 1u : 0u,
-             _peers[_rank].domain.clique_id,
+             _peers[_worker].fabric_ring ? 1u : 0u,
+             _peers[_worker].domain.clique_id,
              {},
              {}};
   std::memcpy(mine.pci_bus_id, bus_id, sizeof(mine.pci_bus_id));
-  std::memcpy(mine.cluster_uuid, _peers[_rank].domain.cluster_uuid.data(), 16);
-  std::strncpy(mine.boot_id, _peers[_rank].boot_id.c_str(), sizeof(mine.boot_id) - 1);
+  std::memcpy(mine.cluster_uuid, _peers[_worker].domain.cluster_uuid.data(), 16);
+  std::strncpy(mine.boot_id, _peers[_worker].boot_id.c_str(), sizeof(mine.boot_id) - 1);
   auto const me = encode_hello(mine);
   if (cfg.mnnvl != mnnvl_mode::off) {
-    SIRIUS_LOG_INFO("exchange: rank {} rings in {} memory, NVLink domain {}",
-                    _rank,
-                    _peers[_rank].fabric_ring ? "fabric" : "cudaMalloc",
-                    _peers[_rank].domain.to_string());
+    SIRIUS_LOG_INFO("exchange: worker {} rings in {} memory, NVLink domain {}",
+                    _worker,
+                    _peers[_worker].fabric_ring ? "fabric" : "cudaMalloc",
+                    _peers[_worker].domain.to_string());
   }
   std::vector<bool> greeted(_peers.size(), false);
   std::vector<bool> lanes_sent(_peers.size(), false);
   std::vector<bool> ready(_peers.size(), false);
-  ready[_rank]    = true;
+  ready[_worker]  = true;
   auto last_fetch = std::chrono::steady_clock::time_point{};
   while (true) {
     auto const now   = std::chrono::steady_clock::now();
@@ -669,7 +672,7 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
     if (fetch) { last_fetch = now; }
     receive();
     std::size_t waiting = 0;
-    for (rank_t r = 0; r < _peers.size(); ++r) {
+    for (worker_t r = 0; r < _peers.size(); ++r) {
       if (ready[r]) { continue; }
       auto& p = _peers[r];
       bool const known =
@@ -721,8 +724,8 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
     }
     if (waiting == 0) { break; }
     if (now > deadline) {
-      throw sirius::internal_exception("exchange NIXL: rank {} reached {} of {} peers in {} ms",
-                                       _rank,
+      throw sirius::internal_exception("exchange NIXL: worker {} reached {} of {} peers in {} ms",
+                                       _worker,
                                        _peers.size() - 1 - waiting,
                                        _peers.size() - 1,
                                        cfg.connect_timeout.count());
@@ -737,7 +740,7 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
 
 void nixl_fabric::make_mirror()
 {
-  _mirror_name = mirror_name(_peers[_rank].pid, _rank);
+  _mirror_name = mirror_name(_peers[_worker].pid, _worker);
   // Fault the mirror in near this GPU.
   pinned_scope near{_near_cpus};
   try {
@@ -749,15 +752,15 @@ void nixl_fabric::make_mirror()
   }
 }
 
-void nixl_fabric::choose_route(rank_t r)
+void nixl_fabric::choose_route(worker_t r)
 {
   auto& p              = _peers[r];
-  auto const& self     = _peers[_rank];
+  auto const& self     = _peers[_worker];
   bool const same_host = p.boot_id == self.boot_id;
   // NVML knows this host's GPUs only.
   bool const direct =
     _staging != host_staging::automatic || !same_host || peer_access(self.pci_bus_id, p.pci_bus_id);
-  auto me   = endpoint_of(self, _rank);
+  auto me   = endpoint_of(self, _worker);
   me.mirror = !_mirror_name.empty();
   p.route   = choose_path(me, endpoint_of(p, r), _staging, _mnnvl, direct, _host);
   if (p.route == path::shared_memory) {
@@ -766,15 +769,15 @@ void nixl_fabric::choose_route(rank_t r)
     } catch (std::exception const& e) {
       // Staged for speed on a crowded host: the peer is still reachable directly.
       if (_staging != host_staging::automatic || !direct) { throw; }
-      SIRIUS_LOG_WARN("exchange: rank {} cannot map rank {}'s mirror ({}); it writes directly",
-                      _rank,
+      SIRIUS_LOG_WARN("exchange: worker {} cannot map worker {}'s mirror ({}); it writes directly",
+                      _worker,
                       r,
                       e.what());
       p.route = path::nixl;
     }
   }
   if (p.route == path::tcp_lanes) {
-    // The peer's lanes write into the mirror, and this rank's lanes register it. Only this
+    // The peer's lanes write into the mirror, and this worker's lanes register it. Only this
     // process maps it, so it needs no name in /dev/shm.
     if (_mirror == nullptr) {
       pinned_scope near{_near_cpus};
@@ -782,8 +785,8 @@ void nixl_fabric::choose_route(rank_t r)
     }
     make_lanes();
   }
-  SIRIUS_LOG_INFO("exchange: rank {} (GPU {}) -> rank {} (GPU {}{}, NVLink domain {}): {}",
-                  _rank,
+  SIRIUS_LOG_INFO("exchange: worker {} (GPU {}) -> worker {} (GPU {}{}, NVLink domain {}): {}",
+                  _worker,
                   self.pci_bus_id,
                   r,
                   p.pci_bus_id,
@@ -804,7 +807,7 @@ void nixl_fabric::make_lanes()
                               /*use_listen_thread=*/false,
                               0,
                               nixl_thread_sync_t::NIXL_THREAD_SYNC_RW);
-    l->agent = std::make_unique<nixlAgent>(lane_name(_rank, i), agent_cfg);
+    l->agent = std::make_unique<nixlAgent>(lane_name(_worker, i), agent_cfg);
     {
       std::lock_guard create_lock{creating_backends()};
       nixl_mem_list_t mems;
@@ -825,8 +828,8 @@ void nixl_fabric::make_lanes()
     check(lane.agent->registerMem(host_descs(_mirror, _recv.bytes())),
           "registerMem(receive mirror)");
   }
-  SIRIUS_LOG_INFO("exchange: rank {} has {} TCP lanes of {} {}-byte send slots each",
-                  _rank,
+  SIRIUS_LOG_INFO("exchange: worker {} has {} TCP lanes of {} {}-byte send slots each",
+                  _worker,
                   _lane_count,
                   _slots_per_lane,
                   _send.frame_bytes());
@@ -887,11 +890,11 @@ bool nixl_fabric::start_lane_write(lane_write& w)
   return false;
 }
 
-void nixl_fabric::map_mirror(rank_t r)
+void nixl_fabric::map_mirror(worker_t r)
 {
   auto& p = _peers[r];
   if (p.pid == 0) {
-    throw sirius::internal_exception("exchange: rank {} has no receive mirror to stage into", r);
+    throw sirius::internal_exception("exchange: worker {} has no receive mirror to stage into", r);
   }
   p.mirror = map_shared(mirror_name(p.pid, r), p.recv_bytes, false);
 }
@@ -978,8 +981,8 @@ void nixl_fabric::receive()
   nixl_notifs_t notifs;
   check(_agent->getNotifs(notifs), "getNotifs");
   for (auto& [agent, bodies] : notifs) {
-    auto const it = _rank_of.find(agent);
-    if (it == _rank_of.end()) {
+    auto const it = _worker_of.find(agent);
+    if (it == _worker_of.end()) {
       throw sirius::internal_exception("exchange NIXL: a notification from unknown agent '{}'",
                                        agent);
     }
@@ -989,7 +992,7 @@ void nixl_fabric::receive()
   }
 }
 
-void nixl_fabric::take(rank_t from, std::string const& agent, std::string body)
+void nixl_fabric::take(worker_t from, std::string const& agent, std::string body)
 {
   if (!body.empty() && body.front() == hello_kind) {
     hello h{};
@@ -998,12 +1001,12 @@ void nixl_fabric::take(rank_t from, std::string const& agent, std::string body)
     }
     std::memcpy(&h, body.data() + 1, sizeof(h));
     auto& p = _peers[from];
-    if (h.rank != from || h.bytes != _recv.bytes() || h.frame_bytes != _recv.frame_bytes()) {
+    if (h.worker != from || h.bytes != _recv.bytes() || h.frame_bytes != _recv.frame_bytes()) {
       throw sirius::invalid_input_exception(
-        "exchange NIXL: {} says it is rank {} with a {}-byte receive ring of {}-byte frames; "
-        "expected rank {} with {} bytes of {}-byte frames",
+        "exchange NIXL: {} says it is worker {} with a {}-byte receive ring of {}-byte frames; "
+        "expected worker {} with {} bytes of {}-byte frames",
         agent,
-        h.rank,
+        h.worker,
         h.bytes,
         h.frame_bytes,
         from,
@@ -1046,11 +1049,11 @@ void nixl_fabric::take(rank_t from, std::string const& agent, std::string body)
       throw sirius::invalid_input_exception("exchange NIXL: a malformed lane from {}", agent);
     }
     std::memcpy(&h, body.data() + 1, sizeof(h));
-    // The hello came first on the same connection, so this rank has chosen its path.
+    // The hello came first on the same connection, so this worker has chosen its path.
     if (p.route != path::tcp_lanes || h.mirror_base == 0 || h.mirror_bytes != _recv.bytes()) {
       throw sirius::invalid_input_exception(
-        "exchange NIXL: {} offers TCP lanes, but this rank reaches it another way (set "
-        "sirius_exchange_host_staging and sirius_exchange_mnnvl alike on every rank)",
+        "exchange NIXL: {} offers TCP lanes, but this worker reaches it another way (set "
+        "sirius_exchange_host_staging and sirius_exchange_mnnvl alike on every worker)",
         agent);
     }
     p.mirror_base = h.mirror_base;
@@ -1072,7 +1075,7 @@ void nixl_fabric::take(rank_t from, std::string const& agent, std::string body)
     std::uint64_t bytes = 0;
     if (_mirror == nullptr || body.size() < staged_header_bytes) {
       throw sirius::invalid_input_exception(
-        "exchange NIXL: a host-staged write from {} that this rank cannot take", agent);
+        "exchange NIXL: a host-staged write from {} that this worker cannot take", agent);
     }
     std::memcpy(&at, body.data() + 1, sizeof(at));
     std::memcpy(&bytes, body.data() + 1 + sizeof(at), sizeof(bytes));
@@ -1093,14 +1096,14 @@ void nixl_fabric::take(rank_t from, std::string const& agent, std::string body)
   _backlog.push_back({from, std::move(body)});
 }
 
-std::size_t nixl_fabric::max_write_bytes(rank_t peer) const
+std::size_t nixl_fabric::max_write_bytes(worker_t peer) const
 {
   return _peers.at(peer).route == path::tcp_lanes ? _send.frame_bytes()
                                                   : fabric::max_write_bytes(peer);
 }
 
 std::uint64_t nixl_fabric::write(
-  rank_t peer, std::size_t src, std::size_t dst, std::size_t bytes, std::string notification)
+  worker_t peer, std::size_t src, std::size_t dst, std::size_t bytes, std::string notification)
 {
   auto const& p = _peers.at(peer);
   if (src + bytes > _send.bytes() || dst + bytes > p.recv_bytes) {
@@ -1154,12 +1157,12 @@ std::uint64_t nixl_fabric::write(
   return _next_write++;
 }
 
-std::optional<double> nixl_fabric::timed_write(rank_t peer, std::size_t dst, std::size_t bytes)
+std::optional<double> nixl_fabric::timed_write(worker_t peer, std::size_t dst, std::size_t bytes)
 {
   auto const& p = _peers.at(peer);
   if (host_staged(peer) || bytes > _send.bytes() || dst + bytes > p.recv_bytes) {
     throw sirius::invalid_input_exception(
-      "exchange NIXL: a timed {}-byte write to {} of rank {} is not possible", bytes, dst, peer);
+      "exchange NIXL: a timed {}-byte write to {} of worker {} is not possible", bytes, dst, peer);
   }
   nixl_xfer_dlist_t local(VRAM_SEG);
   local.addDesc(nixlBasicDesc(
@@ -1175,7 +1178,7 @@ std::optional<double> nixl_fabric::timed_write(rank_t peer, std::size_t dst, std
   auto const deadline       = start + std::chrono::seconds{10};
   auto s                    = _writer->postXferReq(req);
   while (s == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
-    // A peer probing this rank at the same time writes into this rank's main agent, whose
+    // A peer probing this worker at the same time writes into this worker's main agent, whose
     // worker must make progress for that write's endpoint to wire up.
     receive();
     s = _writer->getXferStatus(req);
@@ -1253,7 +1256,7 @@ fabric::write_status nixl_fabric::status(std::uint64_t id)
   return write_status::done;
 }
 
-void nixl_fabric::notify(rank_t peer, std::string notification)
+void nixl_fabric::notify(worker_t peer, std::string notification)
 {
   nixl_opt_args_t extra;
   extra.backends.push_back(_backend);
@@ -1271,8 +1274,8 @@ void nixl_fabric::poll(std::vector<fabric_notification>& out)
       heard.swap(l->inbox);
     }
     for (auto& [agent, body] : heard) {
-      auto const it = _rank_of.find(agent);
-      if (it == _rank_of.end()) {
+      auto const it = _worker_of.find(agent);
+      if (it == _worker_of.end()) {
         throw sirius::internal_exception(
           "exchange NIXL: lane {} heard from unknown agent '{}'", l->index, agent);
       }
@@ -1286,7 +1289,7 @@ void nixl_fabric::poll(std::vector<fabric_notification>& out)
     if (copied == cudaErrorNotReady) { return false; }
     if (copied != cudaSuccess) {
       throw sirius::internal_exception(
-        "exchange: copying a host-staged write from rank {} failed: {}",
+        "exchange: copying a host-staged write from worker {} failed: {}",
         l.from,
         cudaGetErrorString(copied));
     }

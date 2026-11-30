@@ -5,10 +5,10 @@
 # then go over RC, which an exchange over the NVLink fabric needs at full speed (4 GPU pairs on
 # two GB200 nodes, both ways: 5.8 TB/s against 4.9 to 5.2 with tcp on bond0). Never add bond0 to
 # them: UCX then tries to reach a peer's bond0 address from a rail NIC and hangs.
-# The gateway's ranks then also write GPU memory over NIXL to every peer the NVLink fabric does
-# not reach (host_staging never). auto reaches ranks on other hosts over lanes, which on these
-# NICs are RDMA too, but of host copies: 33 GB/s per rank against 65 when every rank sends to
-# every other (8 ranks on two GB200 nodes, fabric off).
+# The gateway's workers then also write GPU memory over NIXL to every peer the NVLink fabric does
+# not reach (host_staging never). auto reaches workers on other hosts over lanes, which on these
+# NICs are RDMA too, but of host copies: 33 GB/s per worker against 65 when every worker sends to
+# every other (8 workers on two GB200 nodes, fabric off).
 source "$(dirname "${BASH_SOURCE[0]}")/sirius_net.sh"
 case ${SIRIUS_UCX_RAILS:-0} in
   1 | true)
@@ -27,7 +27,7 @@ case ${SIRIUS_UCX_RAILS:-0} in
     ;;
 esac
 # Otherwise the transports tested on one host and on two. Left to itself, UCX also picks the
-# host's InfiniBand ports, and on multi-rail GB200 hosts the ranks then fail to connect ("Endpoint
+# host's InfiniBand ports, and on multi-rail GB200 hosts the workers then fail to connect ("Endpoint
 # timeout").
 export UCX_TLS=${UCX_TLS:-cuda_copy,cuda_ipc,tcp,self}
 # Without the InfiniBand transports nothing looks a buffer up in UCX's registration cache, so
@@ -43,5 +43,5 @@ sirius_sql_quote()
   local q="'"
   printf "'%s'" "${1//$q/$q$q}"
 }
-# DuckDB changes its output when an AI coding tool runs it; the ranks and the scripts parse it.
+# DuckDB changes its output when an AI coding tool runs it; the workers and the scripts parse it.
 export DUCKDB_AGENT_MODE=${DUCKDB_AGENT_MODE:-0}

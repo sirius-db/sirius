@@ -31,7 +31,7 @@ void refuse_null(Value const& parameter)
   }
 }
 
-/// Refuses a value no rank takes, at SET rather than when the ranks start.
+/// Refuses a value no worker takes, at SET rather than when the workers start.
 void check_host_staging(ClientContext&, SetScope, Value& parameter)
 {
   refuse_null(parameter);
@@ -96,7 +96,7 @@ struct rows_data : TableFunctionData {
 };
 
 struct run_data : TableFunctionData {
-  std::shared_ptr<sirius_gateway::rank_result> result;
+  std::shared_ptr<sirius_gateway::worker_result> result;
   unique_ptr<FunctionData> Copy() const override { return make_uniq<run_data>(*this); }
 };
 
@@ -126,7 +126,7 @@ unique_ptr<FunctionData> status_rows(gateway_state& gateway,
                                      vector<LogicalType>& types,
                                      vector<Identifier>& names)
 {
-  names              = {"rank",
+  names              = {"worker",
                         "name",
                         "registered",
                         "pid",
@@ -193,9 +193,9 @@ unique_ptr<FunctionData> start_bind(ClientContext& context,
 {
   sirius_gateway::start_options options;
   if (input.inputs[0].IsNull()) {
-    throw InvalidInputException("sirius_gateway_start needs a number of ranks");
+    throw InvalidInputException("sirius_gateway_start needs a number of workers");
   }
-  options.ranks     = input.inputs[0].GetValue<uint32_t>();
+  options.workers   = input.inputs[0].GetValue<uint32_t>();
   bool replay_saved = false;
   auto list         = [](Value const& value) {
     std::vector<std::string> items;
@@ -233,20 +233,20 @@ unique_ptr<FunctionData> stop_bind(ClientContext& context,
   return status_rows(gateway_of(input), types, names);
 }
 
-/// sirius_gateway_add_rank('host:port', exchange_port := P, token := T[, fingerprint := F,
-/// name := N, exchange_host := H]): the rank's Quack address, and where its peers reach its
+/// sirius_gateway_add_worker('host:port', exchange_port := P, token := T[, fingerprint := F,
+/// name := N, exchange_host := H]): the worker's Quack address, and where its peers reach its
 /// exchange (default: the Quack host).
-unique_ptr<FunctionData> add_rank_bind(ClientContext& context,
-                                       TableFunctionBindInput& input,
-                                       vector<LogicalType>& types,
-                                       vector<Identifier>& names)
+unique_ptr<FunctionData> add_worker_bind(ClientContext& context,
+                                         TableFunctionBindInput& input,
+                                         vector<LogicalType>& types,
+                                         vector<Identifier>& names)
 {
-  sirius_gateway::rank_spec spec;
+  sirius_gateway::worker_spec spec;
   auto address = input.inputs[0].ToString();
   if (StringUtil::StartsWith(address, "quack:")) { address = address.substr(6); }
   auto const colon = address.rfind(':');
   if (colon == std::string::npos) {
-    throw InvalidInputException("sirius_gateway_add_rank: '%s' is not host:port", address);
+    throw InvalidInputException("sirius_gateway_add_worker: '%s' is not host:port", address);
   }
   spec.quack_host   = address.substr(0, colon);
   auto const digits = address.substr(colon + 1);
@@ -254,12 +254,12 @@ unique_ptr<FunctionData> add_rank_bind(ClientContext& context,
     std::from_chars(digits.data(), digits.data() + digits.size(), spec.quack_port);
   if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size() ||
       spec.quack_port < 1 || spec.quack_port > 65535) {
-    throw InvalidInputException("sirius_gateway_add_rank: '%s' is not host:port", address);
+    throw InvalidInputException("sirius_gateway_add_worker: '%s' is not host:port", address);
   }
   for (auto const& [name, value] : input.named_parameters) {
     auto const key = StringUtil::Lower(name.GetIdentifierName());
     if (value.IsNull()) {
-      throw InvalidInputException("sirius_gateway_add_rank: %s cannot be NULL", key);
+      throw InvalidInputException("sirius_gateway_add_worker: %s cannot be NULL", key);
     }
     if (key == "exchange_port") {
       // 0 is the default, for "not given".
@@ -275,25 +275,25 @@ unique_ptr<FunctionData> add_rank_bind(ClientContext& context,
     }
   }
   if (spec.exchange_port == 0 || spec.token.empty()) {
-    throw InvalidInputException("sirius_gateway_add_rank needs exchange_port := and token :=");
+    throw InvalidInputException("sirius_gateway_add_worker needs exchange_port := and token :=");
   }
   if (spec.name.empty()) { spec.name = address; }
   if (spec.exchange_host.empty()) { spec.exchange_host = spec.quack_host; }
-  gateway_of(input).add_rank(context, std::move(spec));
+  gateway_of(input).add_worker(context, std::move(spec));
   return status_rows(gateway_of(input), types, names);
 }
 
-unique_ptr<FunctionData> drop_rank_bind(ClientContext& context,
-                                        TableFunctionBindInput& input,
-                                        vector<LogicalType>& types,
-                                        vector<Identifier>& names)
+unique_ptr<FunctionData> drop_worker_bind(ClientContext& context,
+                                          TableFunctionBindInput& input,
+                                          vector<LogicalType>& types,
+                                          vector<Identifier>& names)
 {
-  gateway_of(input).drop_rank(context, input.inputs[0].ToString());
+  gateway_of(input).drop_worker(context, input.inputs[0].ToString());
   return status_rows(gateway_of(input), types, names);
 }
 
 /// Test hook: sirius_gateway_test_serve(port, token, init_sql) starts a CPU DuckDB that runs
-/// init_sql and serves Quack, for tests to add as a rank. Console only.
+/// init_sql and serves Quack, for tests to add as a worker. Console only.
 unique_ptr<FunctionData> test_serve_bind(ClientContext& context,
                                          TableFunctionBindInput& input,
                                          vector<LogicalType>& types,
@@ -326,31 +326,31 @@ unique_ptr<FunctionData> status_bind(ClientContext&,
   return status_rows(gateway_of(input), types, names);
 }
 
-/// Test hook: sends a signal to one rank's process, to stand in for a crash (SIGKILL) or a rank
+/// Test hook: sends a signal to one worker's process, to stand in for a crash (SIGKILL) or a worker
 /// that stops answering (SIGSTOP). Console only, like every sirius_gateway_* function.
 unique_ptr<FunctionData> test_signal_bind(ClientContext&,
                                           TableFunctionBindInput& input,
                                           vector<LogicalType>& types,
                                           vector<Identifier>& names)
 {
-  gateway_of(input).signal_rank(input.inputs[0].GetValue<uint32_t>(),
-                                input.inputs[1].GetValue<int32_t>());
+  gateway_of(input).signal_worker(input.inputs[0].GetValue<uint32_t>(),
+                                  input.inputs[1].GetValue<int32_t>());
   return status_rows(gateway_of(input), types, names);
 }
 
-/// Test hook: sirius_gateway_test_rank_setup(peers, rank) returns the session setup SQL that
-/// sirius_gateway_start would give that rank under the current settings. Starts nothing.
-unique_ptr<FunctionData> test_rank_setup_bind(ClientContext& context,
-                                              TableFunctionBindInput& input,
-                                              vector<LogicalType>& types,
-                                              vector<Identifier>& names)
+/// Test hook: sirius_gateway_test_worker_setup(peers, worker) returns the session setup SQL that
+/// sirius_gateway_start would give that worker under the current settings. Starts nothing.
+unique_ptr<FunctionData> test_worker_setup_bind(ClientContext& context,
+                                                TableFunctionBindInput& input,
+                                                vector<LogicalType>& types,
+                                                vector<Identifier>& names)
 {
   sirius_gateway::start_options options;
   sirius_gateway::read_settings(context, options);
   names          = {"step", "sql"};
   types          = {LogicalType::UBIGINT, LogicalType::VARCHAR};
   auto data      = make_uniq<rows_data>();
-  auto const sql = sirius_gateway::rank_setup_sql(
+  auto const sql = sirius_gateway::worker_setup_sql(
     options, input.inputs[0].ToString(), input.inputs[1].GetValue<uint32_t>());
   for (idx_t i = 0; i < sql.size(); ++i) {
     data->rows.push_back({Value::UBIGINT(i + 1), Value(sql[i])});
@@ -375,8 +375,8 @@ unique_ptr<FunctionData> log_bind(ClientContext&,
   return std::move(data);
 }
 
-/// DuckDB needs the result's schema at bind time, and only rank 0's result has it, so the bind
-/// runs the statement on every rank.
+/// DuckDB needs the result's schema at bind time, and only worker 0's result has it, so the bind
+/// runs the statement on every worker.
 unique_ptr<FunctionData> run_bind(ClientContext& context,
                                   TableFunctionBindInput& input,
                                   vector<LogicalType>& types,
@@ -388,8 +388,8 @@ unique_ptr<FunctionData> run_bind(ClientContext& context,
   for (auto const& name : data->result->names) {
     names.emplace_back(name);
   }
-  // Quack renames repeated names on the way from a rank; the gateway's own catalog answer, with
-  // no ranks, has them as written.
+  // Quack renames repeated names on the way from a worker; the gateway's own catalog answer, with
+  // no workers, has them as written.
   QueryResult::DeduplicateColumns(names);
   if (types.empty()) {
     types = {LogicalType::BOOLEAN};
@@ -435,7 +435,7 @@ void LoadInternal(ExtensionLoader& loader)
     return function;
   };
   auto start = add("sirius_gateway_start", {}, scan_rows, start_bind);
-  start.GetSignature().AddParameter("ranks", LogicalType::INTEGER);
+  start.GetSignature().AddParameter("workers", LogicalType::INTEGER);
   start.GetSignature().AddKeywordOnly("gpus", LogicalType::VARCHAR, Value(""));
   start.GetSignature().AddKeywordOnly(
     "exchange_base_port", LogicalType::INTEGER, Value::INTEGER(27000));
@@ -444,15 +444,17 @@ void LoadInternal(ExtensionLoader& loader)
   // Replay the DDL log saved in sirius_gateway_state_dir instead of discarding it.
   start.GetSignature().AddKeywordOnly("replay_saved", LogicalType::BOOLEAN, Value::BOOLEAN(false));
   loader.RegisterFunction(start);
-  auto add_rank = add("sirius_gateway_add_rank", {LogicalType::VARCHAR}, scan_rows, add_rank_bind);
-  add_rank.GetSignature().AddKeywordOnly("exchange_port", LogicalType::INTEGER, Value::INTEGER(0));
-  add_rank.GetSignature().AddKeywordOnly("token", LogicalType::VARCHAR, Value(""));
-  add_rank.GetSignature().AddKeywordOnly("fingerprint", LogicalType::VARCHAR, Value(""));
-  add_rank.GetSignature().AddKeywordOnly("name", LogicalType::VARCHAR, Value(""));
-  add_rank.GetSignature().AddKeywordOnly("exchange_host", LogicalType::VARCHAR, Value(""));
-  loader.RegisterFunction(add_rank);
+  auto add_worker =
+    add("sirius_gateway_add_worker", {LogicalType::VARCHAR}, scan_rows, add_worker_bind);
+  add_worker.GetSignature().AddKeywordOnly(
+    "exchange_port", LogicalType::INTEGER, Value::INTEGER(0));
+  add_worker.GetSignature().AddKeywordOnly("token", LogicalType::VARCHAR, Value(""));
+  add_worker.GetSignature().AddKeywordOnly("fingerprint", LogicalType::VARCHAR, Value(""));
+  add_worker.GetSignature().AddKeywordOnly("name", LogicalType::VARCHAR, Value(""));
+  add_worker.GetSignature().AddKeywordOnly("exchange_host", LogicalType::VARCHAR, Value(""));
+  loader.RegisterFunction(add_worker);
   loader.RegisterFunction(
-    add("sirius_gateway_drop_rank", {LogicalType::VARCHAR}, scan_rows, drop_rank_bind));
+    add("sirius_gateway_drop_worker", {LogicalType::VARCHAR}, scan_rows, drop_worker_bind));
   loader.RegisterFunction(add("sirius_gateway_test_serve",
                               {LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR},
                               scan_rows,
@@ -465,10 +467,10 @@ void LoadInternal(ExtensionLoader& loader)
                               {LogicalType::INTEGER, LogicalType::INTEGER},
                               scan_rows,
                               test_signal_bind));
-  loader.RegisterFunction(add("sirius_gateway_test_rank_setup",
+  loader.RegisterFunction(add("sirius_gateway_test_worker_setup",
                               {LogicalType::VARCHAR, LogicalType::INTEGER},
                               scan_rows,
-                              test_rank_setup_bind));
+                              test_worker_setup_bind));
   loader.RegisterFunction(add("sirius_gateway_run", {LogicalType::VARCHAR}, scan_run, run_bind));
 
   // The Quack callback that routes each client statement:
@@ -493,75 +495,76 @@ void LoadInternal(ExtensionLoader& loader)
       name, description, std::move(type), fallback, check, SetScope::GLOBAL);
   };
   option("sirius_gateway_duckdb_binary",
-         "DuckDB binary that runs each rank",
+         "DuckDB binary that runs each worker",
          LogicalType::VARCHAR,
          Value(""));
   option("sirius_gateway_sirius_extension",
-         "Sirius extension each rank loads; empty runs CPU ranks without Sirius",
+         "Sirius extension each worker loads; empty runs CPU workers without Sirius",
          LogicalType::VARCHAR,
          Value(""));
-  option("sirius_gateway_rank_init",
-         "SQL each rank's session runs after the exchange settings",
+  option("sirius_gateway_worker_init",
+         "SQL each worker's session runs after the exchange settings",
          LogicalType::VARCHAR,
          Value(""));
   option("sirius_gateway_exchange_host_staging",
-         "sirius_exchange_host_staging for every rank: auto (the NVLink fabric where it "
+         "sirius_exchange_host_staging for every worker: auto (the NVLink fabric where it "
          "reaches, else TCP lanes to other hosts), always, never (the fabric, else NIXL "
          "to every peer) or remote",
          LogicalType::VARCHAR,
          Value("auto"),
          check_host_staging);
   option("sirius_gateway_exchange_tcp_lanes",
-         "sirius_exchange_tcp_lanes for every rank: TCP lanes per rank to "
-         "other hosts; 0 shares 16 among the ranks of a host",
+         "sirius_exchange_tcp_lanes for every worker: TCP lanes per worker to "
+         "other hosts; 0 shares 16 among the workers of a host",
          LogicalType::UBIGINT,
          Value::UBIGINT(0),
          check_tcp_lanes);
   option("sirius_gateway_exchange_mnnvl",
-         "sirius_exchange_mnnvl for every rank: auto, require or off put the "
+         "sirius_exchange_mnnvl for every worker: auto, require or off put the "
          "exchange's rings in fabric memory, for NVLink between nodes",
          LogicalType::VARCHAR,
          Value("auto"),
          check_mnnvl);
   option("sirius_gateway_exchange_frame_bytes",
-         "sirius_exchange_frame_bytes for every rank",
+         "sirius_exchange_frame_bytes for every worker",
          LogicalType::UBIGINT,
          Value::UBIGINT(8ull << 20),
          check_frame_bytes);
   option("sirius_gateway_exchange_send_frames",
-         "sirius_exchange_send_frames for every rank",
+         "sirius_exchange_send_frames for every worker",
          LogicalType::UBIGINT,
          Value::UBIGINT(16),
          check_frames);
   option("sirius_gateway_exchange_recv_frames_per_peer",
-         "sirius_exchange_recv_frames_per_peer for every rank; over TCP lanes, "
+         "sirius_exchange_recv_frames_per_peer for every worker; over TCP lanes, "
          "one frame in flight per lane",
          LogicalType::UBIGINT,
          Value::UBIGINT(8),
          check_frames);
   option("sirius_gateway_log_dir",
-         "Directory for rank init files and logs; empty uses a temporary one",
+         "Directory for worker init files and logs; empty uses a temporary one",
          LogicalType::VARCHAR,
          Value(""));
-  // A rank waiting on a peer that never ran the query has no bound of its own, so 0 can hold
+  // A worker waiting on a peer that never ran the query has no bound of its own, so 0 can hold
   // the gateway's one turn forever.
-  option("sirius_gateway_statement_timeout",
-         "Seconds one statement may run before it is cancelled on every rank; 0 is none. Raise it "
-         "for long queries",
-         LogicalType::UBIGINT,
-         Value::UBIGINT(3600));
+  option(
+    "sirius_gateway_statement_timeout",
+    "Seconds one statement may run before it is cancelled on every worker; 0 is none. Raise it "
+    "for long queries",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(3600));
   option("sirius_gateway_allow_join",
-         "Let clients call sirius_gateway_add_rank and sirius_gateway_drop_rank, "
-         "so that ranks register themselves",
+         "Let clients call sirius_gateway_add_worker and sirius_gateway_drop_worker, "
+         "so that workers register themselves",
          LogicalType::BOOLEAN,
          Value::BOOLEAN(false));
-  option("sirius_gateway_min_ranks",
-         "Registered ranks the gateway waits for before the first statement "
+  option("sirius_gateway_min_workers",
+         "Registered workers the gateway waits for before the first statement "
          "starts them",
          LogicalType::UBIGINT,
          Value::UBIGINT(1));
   option("sirius_gateway_join_wait",
-         "Seconds a statement waits for sirius_gateway_min_ranks ranks to "
+         "Seconds a statement waits for sirius_gateway_min_workers workers to "
          "register before it fails; 0 fails at once",
          LogicalType::UBIGINT,
          Value::UBIGINT(600));
@@ -571,27 +574,27 @@ void LoadInternal(ExtensionLoader& loader)
          LogicalType::VARCHAR,
          Value(""));
   option("sirius_gateway_cancel_grace",
-         "Seconds a cancelled statement may keep running on a rank before the "
-         "gateway kills the rank and restarts every rank",
+         "Seconds a cancelled statement may keep running on a worker before the "
+         "gateway kills the worker and restarts every worker",
          LogicalType::UBIGINT,
          Value::UBIGINT(30));
-  option("sirius_gateway_rank_boot_id_sql",
-         "Query that names a registered rank's process; it changes when the "
-         "rank restarts",
+  option("sirius_gateway_worker_boot_id_sql",
+         "Query that names a registered worker's process; it changes when the "
+         "worker restarts",
          LogicalType::VARCHAR,
-         Value("SELECT boot_id FROM sirius_rank_info()"));
-  option("sirius_gateway_rank_joined_sql",
-         "Query that says whether a registered rank's process has joined a set "
-         "of ranks, so must restart to join another; empty restarts every time",
+         Value("SELECT boot_id FROM sirius_worker_info()"));
+  option("sirius_gateway_worker_joined_sql",
+         "Query that says whether a registered worker's process has joined a set "
+         "of workers, so must restart to join another; empty restarts every time",
          LogicalType::VARCHAR,
-         Value("SELECT joined FROM sirius_rank_info()"));
-  option("sirius_gateway_rank_exit_sql",
-         "Statement that ends a registered rank's process, for its launcher to "
+         Value("SELECT joined FROM sirius_worker_info()"));
+  option("sirius_gateway_worker_exit_sql",
+         "Statement that ends a registered worker's process, for its launcher to "
          "start it again",
          LogicalType::VARCHAR,
-         Value("CALL sirius_rank_exit()"));
+         Value("CALL sirius_worker_exit()"));
   option("sirius_gateway_query_id_setting",
-         "Setting that carries the query number to each rank; empty sends none",
+         "Setting that carries the query number to each worker; empty sends none",
          LogicalType::VARCHAR,
          Value("sirius_distributed_query_id"));
 }
