@@ -86,6 +86,7 @@ target_sources(
           sirius_physical_concat.cpp
           sirius_physical_cte.cpp
           sirius_physical_dense_count_join.cpp
+          early_probe_activation.cpp
           sirius_physical_empty_result.cpp
           sirius_physical_filter.cpp
           sirius_physical_gpu_values.cpp

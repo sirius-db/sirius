@@ -268,6 +268,18 @@ Wire layout and terminal notifications explicitly; subscribe-and-recheck, coales
 requests, and notify after releasing caller/operator/session/channel locks. Preserve
 the ordinary progress path for unsupported graphs and probe-subtree dependencies.
 
+As delivered (see [Task Creator](task-creator.md#early-probe-activation)), three points differ
+from the two paragraphs above. The terminal condition covers the join's own Publication Session
+and the Channel of every Started Consumer, not all Relevant Producers: a join that publishes below
+a lower join of its own probe subtree could otherwise never be activated. There is no runtime
+subscription: the join re-evaluates the conditions in its task hint, and Closure Wakes registered
+before execution guarantee a request after Build Layout Completion and after each other Producer's
+Construction Site has finished. Memory Admission sets the Build-Progress Demand aside against each
+GPU's spill-stop threshold (see [Memory Management](memory-management.md#memory-admission-of-early-probe-activation));
+it is validated by unit tests and by one engine run that forces a refusal with a test-only memory
+configuration, not by a pressure run at benchmark scale, and it bounds the build only: early probe
+output and the joins of concurrent queries are left to the ordinary reservation and downgrade rules.
+
 Acceptance: both notification orders, unrelated and probe-subtree producers,
 zero-filter terminals, narrowing, teardown, missed-wakeup prevention, and memory
 pressure from buffered early probe output. Terminal does not imply profitable.

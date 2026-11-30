@@ -82,6 +82,8 @@ struct partitioned_join_options {
   sirius::op::dynamic_filter_stats* stats = nullptr;
   /** @brief Builds the build-side PARTITION; empty builds a plain `sirius_physical_partition`. */
   partition_factory make_build_partition = {};
+  /** @brief False leaves the join unbound: `bind_partition_inputs` does not run. */
+  bool bind_inputs = true;
 };
 
 /**
@@ -150,11 +152,13 @@ struct partitioned_join_options {
   };
   tree.probe_partition = wrap_side(0, false);
   tree.build_partition = wrap_side(1, true);
-  op::bind_partition_inputs(*tree.join,
-                            *tree.build_partition,
-                            *tree.probe_partition,
-                            &tree.join->children[1]->Cast<op::sirius_physical_concat>(),
-                            tree.join->is_right_family());
+  if (options.bind_inputs) {
+    op::bind_partition_inputs(*tree.join,
+                              *tree.build_partition,
+                              *tree.probe_partition,
+                              &tree.join->children[1]->Cast<op::sirius_physical_concat>(),
+                              tree.join->is_right_family());
+  }
   sirius::planner::sirius_physical_plan_generator::set_parent_ops(*tree.join, nullptr);
   return tree;
 }

@@ -218,10 +218,27 @@ partitions. Distinct from the earlier choice of the partition layout itself.
 _Avoid_: layout stable, layout resolved
 
 **Early Probe Activation**:
-Starting a hash join's probe-side work after Build Layout Completion, once all Relevant Producers
-are Terminal and its Memory Admission is granted, but before the build data is deposited. Hash
-probing itself still waits for each partition's built hash table.
-_Avoid_: early probe start, early production, subtrees-b
+Starting a hash join's probe-side work after Build Layout Completion, once the join's own
+Publication Session is Terminal, the Channel of every Started Consumer is Terminal or that
+Consumer's pipeline has finished, and its Memory Admission is granted, but before the build data is
+deposited. Hash probing itself still waits for
+each partition's built hash table.
+_Avoid_: early probe start, early production, early probe release, subtrees-b
+
+**Started Consumer**:
+A Consumer that a join's Early Probe Activation can start before any lower build-first hash join
+activates its own probe side. Consumers behind such a lower join's probe side are not among them.
+_Avoid_: started scan, relevant endpoint
+
+**Build-Progress Demand**:
+Per GPU, the memory a join's build still needs there until every hash table is built; the Memory
+Admission of Early Probe Activation sets it aside. It is computed from the bytes and rows the
+build-side PARTITION routed, wherever those bytes are now.
+
+**Closure Wake**:
+A task-creation request for a fixed operator that a pipeline posts when it finishes, after
+releasing its status lock.
+_Avoid_: finalize callback, completion subscription
 
 **Ordinary Probe Activation**:
 Starting a hash join's probe-side work only after its build data has been deposited; the rule that

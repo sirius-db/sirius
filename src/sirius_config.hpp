@@ -24,6 +24,7 @@
 #include "expression_evaluator/query_policy.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/dynamic_filter/config.hpp"
+#include "op/early_probe_mode.hpp"
 #include "output/parquet_spec.hpp"
 #include "scan_manager/config.hpp"
 
@@ -261,6 +262,10 @@ struct operator_params {
 
   /// Enable dynamic filters for eligible hash joins.
   bool enable_dynamic_filter = true;
+
+  /// Engine-owned: which hash joins may use Early Probe Activation. Not YAML-configurable; only
+  /// the test-only setting `sirius_test_early_probe_activation` changes it.
+  op::early_probe_mode early_probe = op::early_probe_mode::all_joins;
 
   /**
    * @brief Engine-owned per-GPU cap on the sum of one join's Bloom arrays: the larger of 4x this

@@ -21,6 +21,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/thread_context.hpp"
 #include "log/logging.hpp"
+#include "op/early_probe_activation.hpp"
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_cte.hpp"
@@ -287,6 +288,14 @@ void sirius_engine::execute()
                                           .query_id  = query_id_,
                                         },
                                         [&client = context] { return client.IsInterrupted(); });
+      // Early Probe Activation reads each operator's ports and pipeline, which exist from here on.
+      op::wire_early_probe_activation(
+        query_->get_pipelines(),
+        op::memory_admission_spaces(
+          sirius_ctx->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU),
+          sirius_ctx->get_config().get_memory_space_configs(),
+          sirius_ctx->get_task_creator().get_active_gpu_ids(query_id_)),
+        &sirius_ctx->get_dynamic_filter_stats());
       sirius_ctx->get_task_scheduler().start_query(*query_);
       sirius_ctx->get_scan_manager().start_preparation(query_id_);
     });

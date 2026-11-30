@@ -85,6 +85,20 @@ struct batch_rows_and_bytes {
 [[nodiscard]] batch_rows_and_bytes get_batch_rows_and_bytes(cucascade::data_batch const& batch);
 
 /**
+ * @brief The GPU bytes of a batch representation once it has been moved to host memory and back
+ *
+ * cuCascade's host-to-GPU and disk-to-GPU conversions give every STRING column 64-bit offsets. A
+ * STRING column that has 32-bit offsets now, in a GPU, host or disk table, is therefore counted
+ * with four more bytes per offset. Everything else is counted as
+ * `get_uncompressed_data_size_in_bytes()` counts it, so the result is never below the decoded size
+ * and equals it for a table without such a column.
+ *
+ * @param data The representation to inspect.
+ * @return The decoded size plus the bytes its 32-bit STRING offsets gain when widened, saturating.
+ */
+[[nodiscard]] std::size_t landed_size_in_bytes(cucascade::idata_representation const& data);
+
+/**
  * @brief Get a cudf::table_view from a read-only data_batch accessor.
  *
  * Assumes the underlying data_batch contains a gpu_table_representation.

@@ -32,6 +32,7 @@
 #include "utils/data_utils.hpp"
 #include "utils/log_test_utils.hpp"
 #include "utils/test_physical_operator.hpp"
+#include "utils/thread_race_test_utils.hpp"
 
 #include <rmm/error.hpp>
 
@@ -44,13 +45,19 @@
 #include <op/sirius_physical_hash_join.hpp>
 #include <op/sirius_physical_partition.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <future>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -1656,4 +1663,374 @@ TEST_CASE("fixed hash routing and concat-all assemble fragmented input for an op
   CHECK(tasks == 4);
   CHECK(consumer_repo.num_partitions() == 4);
   CHECK(consumer_repo.total_size() == 4);
+}
+
+//===----------------------------------------------------------------------===//
+// Routing record
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+/// A CONCAT that calls `before_deposit` when a batch is pushed to it, before the batch is added to
+/// its input repository.
+struct observed_concat final : sirius_physical_concat {
+  using sirius_physical_concat::sirius_physical_concat;
+  std::function<void()> before_deposit;
+
+ protected:
+  void on_input_batch_pushed(std::string_view port_id, data_batch& batch) override
+  {
+    if (before_deposit) { before_deposit(); }
+    sirius_physical_concat::on_input_batch_pushed(port_id, batch);
+  }
+};
+
+/// A plain router with an input port of its own that deposits into a `concat_all` CONCAT.
+struct routing_fixture {
+  using routed_total = sirius_physical_partition::routing_record::routed_total;
+
+  std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> manager =
+    sirius::test::operator_utils::initialize_memory_manager();
+  memory_space* gpu        = manager->get_memory_space(Tier::GPU, 0);
+  memory_space const* host = manager->get_memory_spaces_for_tier(Tier::HOST).front();
+  duckdb::vector<sirius::logical_type> types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER});
+  sirius_physical_partition router{types, 6, partition_spec{{0}}};
+  observed_concat concat{types, 6, true};
+  cucascade::shared_data_repository router_input;
+  cucascade::shared_data_repository concat_input;
+  std::shared_ptr<controllable_pipeline> producer = std::make_shared<controllable_pipeline>(false);
+
+  explicit routing_fixture(partition_layout layout)
+  {
+    auto router_port  = std::make_unique<sirius_physical_operator::port>();
+    router_port->type = MemoryBarrierType::PARTIAL;
+    router_port->repo = &router_input;
+    router.add_port("default", std::move(router_port));
+    auto concat_port          = std::make_unique<sirius_physical_operator::port>();
+    concat_port->type         = MemoryBarrierType::PARTIAL;
+    concat_port->repo         = &concat_input;
+    concat_port->src_pipeline = producer;
+    concat.add_port("default", std::move(concat_port));
+    router.add_next_port_after_sink({&concat, "default"});
+    router.set_fixed_layout(std::move(layout));
+  }
+
+  /// A router task is created for `batch`.
+  [[nodiscard]] std::unique_ptr<operator_data> claim(std::shared_ptr<data_batch> batch)
+  {
+    router.push_data_batch("default", std::move(batch));
+    auto input = router.get_next_task_input_data();
+    REQUIRE(input);
+    return input;
+  }
+
+  /// A router task is created for a new batch of `values`.
+  [[nodiscard]] std::unique_ptr<operator_data> claim(std::vector<std::int32_t> const& values)
+  {
+    return claim(make_numeric_batch<std::int32_t>(*gpu, values, cudf::type_id::INT32));
+  }
+};
+
+[[nodiscard]] std::size_t decoded_bytes(data_batch const& batch)
+{
+  return batch.to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
+}
+
+/// What the record holds for a GPU batch without a STRING column.
+[[nodiscard]] routing_fixture::routed_total fixed_width_total(data_batch const& batch)
+{
+  auto const reader = batch.to_read_only();
+  return {.bytes = reader.get_data()->get_uncompressed_data_size_in_bytes(),
+          .rows  = static_cast<std::size_t>(sirius::get_cudf_table_view(reader).num_rows())};
+}
+
+void add(routing_fixture::routed_total& total, routing_fixture::routed_total const& batch)
+{
+  total.bytes += batch.bytes;
+  total.rows += batch.rows;
+}
+
+}  // namespace
+
+TEST_CASE("the routing record holds the bytes and rows routed to each destination",
+          "[physical_partition][routing_record]")
+{
+  routing_fixture fixture{{partition_mode::hash, partition_placement::unpinned(4)}};
+  auto const empty = fixture.router.routing();
+  CHECK(empty.destinations.empty());
+  CHECK(empty.claimed_inputs == 0);
+  CHECK(empty.routed_inputs == 0);
+  CHECK(empty.input_routed());
+
+  std::vector<routing_fixture::routed_total> expected(4);
+  std::vector<std::shared_ptr<data_batch>> deposited;
+  for (auto const& values :
+       std::vector<std::vector<std::int32_t>>{{1, 2, 3, 4, 5, 6, 7, 8}, {2, 9, 10, 11, 12, 1}}) {
+    auto const input   = fixture.claim(values);
+    auto const output  = fixture.router.execute(*input, default_stream());
+    auto const& routed = dynamic_cast<routed_operator_data const&>(*output);
+    for (std::size_t i = 0; i < routed.destinations().size(); ++i) {
+      add(expected[routed.destinations()[i]], fixed_width_total(*routed.get_data_batches()[i]));
+      deposited.push_back(routed.get_data_batches()[i]);
+    }
+    fixture.router.sink(*output, default_stream());
+  }
+  REQUIRE(std::ranges::count_if(expected, [](auto const& total) { return total.bytes != 0; }) > 1);
+  REQUIRE(std::transform_reduce(
+            expected.begin(), expected.end(), std::size_t{0}, std::plus{}, [](auto const& total) {
+              return total.rows;
+            }) == 14);
+
+  auto const record = fixture.router.routing();
+  CHECK(record.destinations == expected);
+  CHECK(record.claimed_inputs == 2);
+  CHECK(record.routed_inputs == 2);
+  CHECK(record.input_routed());
+
+  SECTION("the consumer claiming the batches leaves the record as it is")
+  {
+    fixture.producer->finished = true;
+    std::vector<std::unique_ptr<operator_data>> claimed;
+    while (auto input = fixture.concat.get_next_task_input_data()) {
+      claimed.push_back(std::move(input));
+    }
+    REQUIRE(fixture.concat_input.total_size() == 0);
+    CHECK(fixture.router.routing().destinations == expected);
+  }
+
+  SECTION("a routed batch moving to host memory leaves the record as it is")
+  {
+    auto const stream = fixture.gpu->acquire_stream();
+    move_batch<host_data_representation>(*deposited.front(), *fixture.host, stream);
+    CHECK(fixture.router.routing().destinations == expected);
+  }
+}
+
+TEST_CASE("a batch routed to several destinations is recorded under each of them",
+          "[physical_partition][routing_record]")
+{
+  SECTION("a broadcast layout replicates the batch")
+  {
+    routing_fixture fixture{{partition_mode::broadcast, partition_placement::unpinned(3)}};
+    auto const input  = fixture.claim({1, 2, 3});
+    auto const output = fixture.router.execute(*input, default_stream());
+    auto const total  = fixed_width_total(
+      *dynamic_cast<routed_operator_data const&>(*output).get_data_batches().front());
+    fixture.router.sink(*output, default_stream());
+    CHECK(total.rows == 3);
+    CHECK(fixture.router.routing().destinations == std::vector{total, total, total});
+    CHECK(fixture.router.routing().routed_inputs == 1);
+  }
+
+  SECTION("a hash layout of one partition forwards the batch")
+  {
+    routing_fixture fixture{{partition_mode::hash, partition_placement::unpinned(1)}};
+    auto const input  = fixture.claim({1, 2, 3});
+    auto const output = fixture.router.execute(*input, default_stream());
+    auto const total  = fixed_width_total(
+      *dynamic_cast<routed_operator_data const&>(*output).get_data_batches().front());
+    fixture.router.sink(*output, default_stream());
+    CHECK(fixture.router.routing().destinations == std::vector{total});
+  }
+}
+
+TEST_CASE("the routing record counts a STRING column as it is after a move to host memory and back",
+          "[physical_partition][routing_record]")
+{
+  routing_fixture fixture{{partition_mode::hash, partition_placement::unpinned(1)}};
+  auto const batch   = make_string_batch(*fixture.gpu, {"early", "probe", "", "activation"});
+  auto const decoded = decoded_bytes(*batch);
+  // Five 32-bit offsets, each four bytes wider once the batch has come back from host memory.
+  auto const landed = decoded + 5 * 4;
+  REQUIRE(sirius::landed_size_in_bytes(*batch->to_read_only().get_data()) == landed);
+
+  auto const input = fixture.claim(batch);
+  fixture.router.sink(routed_operator_data{{batch}, {0}}, default_stream());
+  CHECK(fixture.router.routing().destinations ==
+        std::vector{routing_fixture::routed_total{.bytes = landed, .rows = 4}});
+
+  // The size the record anticipates is the size the batch really has after the move.
+  auto const stream = fixture.gpu->acquire_stream();
+  move_batch<host_data_representation>(*batch, *fixture.host, stream);
+  CHECK(sirius::landed_size_in_bytes(*batch->to_read_only().get_data()) >= landed);
+  move_batch<gpu_table_representation>(*batch, *fixture.gpu, stream);
+  CHECK(decoded_bytes(*batch) == landed);
+  CHECK(sirius::landed_size_in_bytes(*batch->to_read_only().get_data()) == landed);
+}
+
+TEST_CASE("a claimed input counts as routed only once its whole output is deposited",
+          "[physical_partition][routing_record]")
+{
+  routing_fixture fixture{{partition_mode::hash, partition_placement::unpinned(2)}};
+  // No input, no claim.
+  CHECK_FALSE(fixture.router.get_next_task_input_data());
+  CHECK(fixture.router.routing().claimed_inputs == 0);
+
+  auto const first  = fixture.claim({1, 2, 3});
+  auto const second = fixture.claim({4, 5, 6});
+  auto record       = fixture.router.routing();
+  CHECK(record.claimed_inputs == 2);
+  CHECK(record.routed_inputs == 0);
+  CHECK_FALSE(record.input_routed());
+  CHECK(record.destinations.empty());
+
+  fixture.router.sink(*fixture.router.execute(*first, default_stream()), default_stream());
+  record = fixture.router.routing();
+  CHECK(record.routed_inputs == 1);
+  CHECK_FALSE(record.input_routed());
+
+  SECTION("an output that cannot be deposited is not recorded")
+  {
+    auto const before    = record.destinations;
+    auto const deposited = fixture.concat_input.total_size();
+    auto const batch = make_numeric_batch<std::int32_t>(*fixture.gpu, {7}, cudf::type_id::INT32);
+    CHECK_THROWS_AS(
+      fixture.router.sink(routed_operator_data{{batch, batch}, {0, 2}}, default_stream()),
+      std::out_of_range);
+    record = fixture.router.routing();
+    CHECK(record.destinations == before);
+    CHECK(record.routed_inputs == 1);
+    CHECK_FALSE(record.input_routed());
+    CHECK(fixture.concat_input.total_size() == deposited);
+  }
+
+  SECTION("the last deposit completes the record")
+  {
+    fixture.router.sink(*fixture.router.execute(*second, default_stream()), default_stream());
+    record = fixture.router.routing();
+    CHECK(record.routed_inputs == 2);
+    CHECK(record.input_routed());
+  }
+}
+
+TEST_CASE("a batch's size is in the routing record before the batch is deposited, its input after",
+          "[physical_partition][routing_record]")
+{
+  routing_fixture fixture{{partition_mode::hash, partition_placement::unpinned(1)}};
+  auto const input  = fixture.claim({1, 2, 3});
+  auto const output = fixture.router.execute(*input, default_stream());
+  auto const total  = fixed_width_total(
+    *dynamic_cast<routed_operator_data const&>(*output).get_data_batches().front());
+
+  std::vector<sirius_physical_partition::routing_record> seen;
+  fixture.concat.before_deposit = [&] { seen.push_back(fixture.router.routing()); };
+  fixture.router.sink(*output, default_stream());
+
+  REQUIRE(seen.size() == 1);
+  CHECK(seen.front().destinations == std::vector{total});
+  CHECK(seen.front().routed_inputs == 0);
+  CHECK_FALSE(seen.front().input_routed());
+  CHECK(fixture.router.routing().input_routed());
+}
+
+TEST_CASE(
+  "a batch that cannot be sized is recorded as the largest size and its input stays unrouted",
+  "[physical_partition][routing_record]")
+{
+  routing_fixture fixture{{partition_mode::hash, partition_placement::unpinned(2)}};
+  auto const input = fixture.claim({1, 2});
+  auto const sized = make_numeric_batch<std::int32_t>(*fixture.gpu, {1, 2}, cudf::type_id::INT32);
+  // The repository refuses the batch that is not there; the record already counts it.
+  CHECK_THROWS_AS(
+    fixture.router.sink(routed_operator_data{{sized, nullptr}, {0, 1}}, default_stream()),
+    std::invalid_argument);
+  constexpr auto largest = std::numeric_limits<std::size_t>::max();
+  auto const record      = fixture.router.routing();
+  CHECK(record.destinations ==
+        std::vector{fixed_width_total(*sized),
+                    routing_fixture::routed_total{.bytes = largest, .rows = largest}});
+  CHECK_FALSE(record.input_routed());
+}
+
+TEST_CASE("concurrent deposits keep the routing record exact and never behind the repository",
+          "[physical_partition][routing_record][concurrent]")
+{
+  constexpr std::size_t partitions = 4;
+  constexpr std::size_t threads    = 8;
+  constexpr std::size_t rounds     = 40;
+  routing_fixture fixture{{partition_mode::hash, partition_placement::unpinned(partitions)}};
+
+  // Claims and `execute` are serialized, as the pipeline's task-creation lock serializes claims in
+  // the engine; the deposits race each other and a reader.
+  std::mutex creation;
+  std::vector<std::vector<routing_fixture::routed_total>> expected(
+    threads, std::vector<routing_fixture::routed_total>(partitions));
+  std::atomic<std::size_t> claim_failures{0};
+  std::atomic<std::size_t> done{0};
+  std::atomic<std::size_t> behind{0};
+  std::atomic<std::size_t> over_routed{0};
+  std::atomic<std::size_t> shrank{0};
+  std::atomic<std::size_t> reads{0};
+
+  sirius::test::racing_threads race;
+  for (std::size_t t = 0; t < threads; ++t) {
+    race.add([&, t] {
+      for (std::size_t r = 0; r < rounds; ++r) {
+        std::unique_ptr<operator_data> output;
+        {
+          std::scoped_lock guard(creation);
+          std::vector<std::int32_t> values(64 + 8 * t + r);
+          std::iota(values.begin(), values.end(), static_cast<std::int32_t>(1000 * t + r));
+          fixture.router.push_data_batch(
+            "default",
+            make_numeric_batch<std::int32_t>(*fixture.gpu, values, cudf::type_id::INT32));
+          auto const input = fixture.router.get_next_task_input_data();
+          if (!input) {
+            claim_failures.fetch_add(1);
+            continue;
+          }
+          output             = fixture.router.execute(*input, default_stream());
+          auto const& routed = dynamic_cast<routed_operator_data const&>(*output);
+          for (std::size_t i = 0; i < routed.destinations().size(); ++i) {
+            add(expected[t][routed.destinations()[i]],
+                fixed_width_total(*routed.get_data_batches()[i]));
+          }
+        }
+        fixture.router.sink(*output, default_stream());
+      }
+      done.fetch_add(1, std::memory_order_release);
+    });
+  }
+  race.add([&] {
+    std::vector<routing_fixture::routed_total> last(partitions);
+    while (done.load(std::memory_order_acquire) != threads) {
+      // Repository first, record second: the record must already cover what the repository shows.
+      std::vector<std::size_t> shown(partitions, 0);
+      for (std::size_t p = 0; p < fixture.concat_input.num_partitions() && p < partitions; ++p) {
+        for (auto const id : fixture.concat_input.get_batch_ids(p)) {
+          if (auto const batch = fixture.concat_input.get_data_batch_by_id(id, p)) {
+            shown[p] += decoded_bytes(*batch);
+          }
+        }
+      }
+      auto const record = fixture.router.routing();
+      if (record.routed_inputs > record.claimed_inputs) { over_routed.fetch_add(1); }
+      for (std::size_t p = 0; p < partitions; ++p) {
+        auto const recorded =
+          p < record.destinations.size() ? record.destinations[p] : routing_fixture::routed_total{};
+        if (recorded.bytes < shown[p]) { behind.fetch_add(1); }
+        if (recorded.bytes < last[p].bytes || recorded.rows < last[p].rows) { shrank.fetch_add(1); }
+        last[p] = recorded;
+      }
+      reads.fetch_add(1);
+    }
+  });
+  race.run();
+
+  std::vector<routing_fixture::routed_total> total(partitions);
+  for (auto const& per_thread : expected) {
+    for (std::size_t p = 0; p < partitions; ++p) {
+      add(total[p], per_thread[p]);
+    }
+  }
+  auto const record = fixture.router.routing();
+  CHECK(claim_failures.load() == 0);
+  CHECK(record.destinations == total);
+  CHECK(record.claimed_inputs == threads * rounds);
+  CHECK(record.routed_inputs == threads * rounds);
+  CHECK(behind.load() == 0);
+  CHECK(over_routed.load() == 0);
+  CHECK(shrank.load() == 0);
+  CHECK(reads.load() > 0);
 }

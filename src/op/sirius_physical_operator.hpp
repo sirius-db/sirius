@@ -32,6 +32,7 @@
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/data/data_repository.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -40,6 +41,7 @@
 #include <list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -823,6 +825,23 @@ class sirius_physical_operator {
     _finalize_listeners.push_back(std::move(listener));
   }
 
+  //! Registers a Closure Wake: once this operator's pipeline has finished, the pipeline requests
+  //! @p target through its task creator, after releasing its status lock. Unlike a finalize
+  //! listener this stores no code, and the request obeys the task creator's query-lifetime rules.
+  //! Register it before the query starts; registering the same target again changes nothing.
+  void request_on_pipeline_close(sirius_physical_operator& target)
+  {
+    if (std::ranges::find(_pipeline_close_requests, &target) == _pipeline_close_requests.end()) {
+      _pipeline_close_requests.push_back(&target);
+    }
+  }
+
+  //! The targets registered through request_on_pipeline_close().
+  [[nodiscard]] std::span<sirius_physical_operator* const> pipeline_close_requests() const noexcept
+  {
+    return _pipeline_close_requests;
+  }
+
   //! True after finalize_operator() has been called on this operator.
   std::atomic<bool> finalized = false;
 
@@ -999,6 +1018,8 @@ class sirius_physical_operator {
 
   //! See add_finalize_listener().
   std::vector<std::function<void()>> _finalize_listeners;
+  //! See request_on_pipeline_close().
+  std::vector<sirius_physical_operator*> _pipeline_close_requests;
 
   //! Restricted to the plan generator so parent pointers stay immutable post-plan-gen.
   void set_parent_op(sirius_physical_operator* parent_op) noexcept { _parent_op = parent_op; }

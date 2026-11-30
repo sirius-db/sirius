@@ -23,6 +23,7 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace sirius {
@@ -336,6 +337,25 @@ void sirius_pipeline::notify_downstream_pipelines(bool original_pipeline)
   }
 }
 
+void sirius_pipeline::post_closure_wakes(std::span<op::sirius_physical_operator* const> targets)
+{
+  auto* const creator = get_task_creator();
+  if (creator == nullptr || targets.empty()) { return; }
+  try {
+    for (auto* target : targets) {
+      // A finalized target has nothing left to schedule.
+      if (!target->finalized.load()) { creator->schedule(target); }
+    }
+  } catch (const std::exception& e) {
+    SIRIUS_LOG_ERROR("Pipeline {}: failed to post closure wakes: {}", pipeline_id, e.what());
+    creator->report_fatal_error(get_query_id(), std::current_exception());
+  } catch (...) {
+    // The closure must still notify the downstream pipelines and complete.
+    SIRIUS_LOG_ERROR("Pipeline {}: failed to post closure wakes", pipeline_id);
+    creator->report_fatal_error(get_query_id(), std::current_exception());
+  }
+}
+
 sirius_pipeline::task_creation_guard::task_creation_guard(sirius_pipeline& pipeline)
   : pipeline_(&pipeline), lock_(pipeline._task_creation_mutex)
 {
@@ -395,6 +415,8 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
   // Distinct from should_notify, which is also set on the already-finished path:
   // this marks the one-shot transition, so the closure is reported exactly once.
   bool just_closed = false;
+  // Closure Wake targets, collected at that transition and requested after the lock is released.
+  std::vector<op::sirius_physical_operator*> closure_wakes;
   {
     std::lock_guard<std::mutex> lock(_status_mutex);
     if (_task_creation_active) return;
@@ -448,6 +470,13 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
           // lock, and a downstream pipeline may finish the query as soon as it is set.
           pipeline_finished.store(true);
           just_closed = true;
+          for (auto const& op : operators) {
+            for (auto* target : op.get().pipeline_close_requests()) {
+              if (std::ranges::find(closure_wakes, target) == closure_wakes.end()) {
+                closure_wakes.push_back(target);
+              }
+            }
+          }
           end_nvtx_range_if_finished();
           should_notify = true;
         }
@@ -472,6 +501,9 @@ void sirius_pipeline::update_pipeline_status(bool original_pipeline)
                              : op::sirius_physical_operator::invalid_operator_id;
     creator->publish_pipeline_closure(get_query_id(), get_pipeline_id(), source_id);
   }
+
+  // Before the downstream notification, which can finish the query through a parent pipeline.
+  post_closure_wakes(closure_wakes);
 
   if (should_notify) { notify_downstream_pipelines(original_pipeline); }
 
