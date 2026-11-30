@@ -83,6 +83,12 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// source again. Set while planning; @p ready is called from the task creator's threads.
   void hold_until(std::function<bool()> ready);
 
+  /// Hands a task the queued batches, in arrival order, up to @p bytes of decoded data instead
+  /// of one, and none while fewer are queued and a sender is still running. For a consumer that
+  /// works on several batches at once (SORT_PARTITION). Only where arrivals land in the port's
+  /// repository; elsewhere a task takes one batch as before. Set while planning.
+  void group_batches(std::size_t bytes);
+
   /// Arrivals and the last sender's end schedule this pipeline's source, under a work lease of
   /// the query lifecycle when there is one.
   void set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline) override;

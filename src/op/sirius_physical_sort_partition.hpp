@@ -20,6 +20,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 
+#include <atomic>
 #include <mutex>
 
 namespace sirius {
@@ -45,8 +46,23 @@ class sort_partition_output : public pipelineable_operator_data {
 
 class sirius_physical_sort_sample;
 
+/**
+ * @brief Cuts the sorted batches of a task on the range boundaries of its SORT_SAMPLE.
+ *
+ * A task with one input batch leaves one slice of it per range. A task with several (behind a
+ * range exchange whose source hands out groups, see sirius_physical_exchange_source::
+ * group_batches()) leaves, per range, the rows of all its batches sorted as one run: a range then
+ * reaches MERGE_SORT as one run per group, not one per batch, and the runs are large enough to
+ * be compressed when they are spilled. A run is at most kMaxRunBytes, so a range that takes most
+ * of a group leaves several.
+ */
 class sirius_physical_sort_partition : public sirius_physical_operator {
  public:
+  /// Most decoded bytes, as estimated from the average row of each input batch, of one run built
+  /// from several batches. A quarter of what a cuDF string column with 32-bit offsets holds, so a
+  /// range whose strings are several times longer than its batch's average still fits one.
+  static constexpr std::size_t kMaxRunBytes = std::size_t{512} << 20;
+
   [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
   {
     return sirius::OrderPreservationType::NO_ORDER;
@@ -91,6 +107,10 @@ class sirius_physical_sort_partition : public sirius_physical_operator {
  private:
   sirius_physical_sort_sample* _sample_op = nullptr;
   std::once_flag _initialize_partitions;
+  /// Tasks that cut their input, and the batches they took and left; logged when the operator ends.
+  std::atomic<uint64_t> _tasks{0};
+  std::atomic<uint64_t> _input_batches{0};
+  std::atomic<uint64_t> _output_batches{0};
 };
 
 }  // namespace op
