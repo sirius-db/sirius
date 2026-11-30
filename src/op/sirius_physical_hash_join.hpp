@@ -37,13 +37,19 @@
 #include "sirius_config.hpp"
 
 #include <cudf/join/hash_join.hpp>
+#include <cudf/table/table.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+
+#include <rmm/device_uvector.hpp>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -65,7 +71,16 @@ class sirius_dynamic_filter_set;
 // for better pipelining with other operators, and allows reusing the hash table. MIXED_JOIN uses
 // cudf's mixed_join API for joins with both equality and inequality conditions.
 enum class HASH_JOIN_MODE { STANDARD, BUILD_PROBE, MIXED_JOIN };
-enum class BUILD_HASH_TABLE_STATE { NOT_BUILT, SCHEDULING, SCHEDULED, BUILT, DESTROYED };
+// EMIT_SCHEDULED is used only by kept-build joins: the slot's final task, which emits the kept rows
+// from the accumulated matched flags, has been issued.
+enum class BUILD_HASH_TABLE_STATE {
+  NOT_BUILT,
+  SCHEDULING,
+  SCHEDULED,
+  BUILT,
+  EMIT_SCHEDULED,
+  DESTROYED
+};
 
 //===----------------------------------------------------------------------===//
 // BUILD_PROBE scheduling helpers - BUILD_PROBE keeps one hash table per partition.
@@ -75,6 +90,7 @@ enum class BUILD_HASH_TABLE_STATE { NOT_BUILT, SCHEDULING, SCHEDULED, BUILT, DES
 enum class build_probe_action {
   schedule_build,  ///< Build the hash table for `partition` (and probe its first batch).
   schedule_probe,  ///< Probe an already-built `partition` with its next probe batch.
+  schedule_emit,   ///< Kept-build joins: emit `partition`'s kept rows; its probe stream is done.
   wait_for_build,  ///< No schedulable work; a partition is still awaiting its build batch.
   wait_for_probe,  ///< No schedulable work; awaiting probe batches (or the op is draining).
   none             ///< No partitions exist / all are destroyed.
@@ -85,6 +101,7 @@ struct build_probe_slot_view {
   BUILD_HASH_TABLE_STATE state = BUILD_HASH_TABLE_STATE::NOT_BUILT;
   bool has_build_batch         = false;  ///< The build repo holds this partition's build batch.
   bool has_probe_batch         = false;  ///< The probe repo holds >=1 batch for this partition.
+  bool probe_in_flight = false;  ///< Kept-build joins: a probe task for this slot has not finished.
 };
 
 struct build_probe_decision {
@@ -106,6 +123,14 @@ struct build_probe_decision {
 [[nodiscard]] build_probe_decision select_build_probe_action(
   std::vector<build_probe_slot_view> const& slots, bool probe_finished);
 
+/// Kept-build (RIGHT_SEMI / RIGHT_ANTI streaming) counterpart of select_build_probe_action. Builds
+/// and probes like BUILD_PROBE, but a slot's output is decided only after its whole probe stream:
+/// once @p probe_finished, a BUILT slot with no queued and no in-flight probe, or a NOT_BUILT slot
+/// that still holds its never-probed build, is scheduled to emit. Emitted slots are not complete
+/// until their task finishes (EMIT_SCHEDULED counts as in flight).
+[[nodiscard]] build_probe_decision select_kept_build_action(
+  std::vector<build_probe_slot_view> const& slots, bool probe_finished);
+
 /// Pure decision for how a PARTITION operator should partition its input for a hash join, folding
 /// the natural-count, broadcast-candidacy, and BUILD_PROBE-eligibility logic into one place.
 ///
@@ -114,7 +139,8 @@ struct build_probe_decision {
 ///
 /// MARK joins partition like SEMI joins. A null-propagating MARK's global build facts (any NULL
 /// key, any row) are observed while the build is hash-partitioned, before any probe task runs; see
-/// sirius_physical_hash_join::observe_partitioned_build_batch.
+/// sirius_physical_hash_join::observe_partitioned_build_batch. A correlated MARK needs none: see
+/// sirius_physical_hash_join::prepared_keys.
 ///
 /// BUILD_PROBE requires measured rows, a full build within cudf::size_type's row limit, and a
 /// build-side CONCAT. Two independent bounds charge each GPU for the estimated cuco table (rows x
@@ -134,6 +160,16 @@ struct build_probe_decision {
 /// query spread across GPUs; a single STANDARD partition is unpinned, and multiple partitions
 /// use `round_robin` over `active_gpu_ids`. An empty
 /// `active_gpu_ids` yields unpinned placements.
+///
+/// A kept-build join (@p kept_build_streaming) streams its probe, which only BUILD_PROBE does, so
+/// it always takes BUILD_PROBE, never broadcast (a replica would see only its GPU's probe rows),
+/// and uses the natural partition count when the build exceeds either BUILD_PROBE budget.
+///
+/// A correlated MARK slot (@p correlated_mark, see sirius_physical_hash_join::mark_is_correlated)
+/// can hold three tables over its build rows: the primary filter, the filter over the groups with
+/// a NULL IN key, and the filter over every group that the first probe with a NULL IN key builds.
+/// It also copies the correlation keys of the NULL-IN-key rows, at most the whole build. The
+/// BUILD_PROBE bounds charge three tables per row and the build twice.
 [[nodiscard]] partition_strategy compute_hash_join_partition_strategy(
   uint64_t total_bytes,
   std::optional<uint64_t> total_rows,
@@ -148,13 +184,31 @@ struct build_probe_decision {
   duckdb::JoinType join_type,
   HASH_JOIN_MODE join_mode,
   double estimated_probe_to_build_ratio,
-  std::optional<uint64_t> resident_bytes = std::nullopt);
+  std::optional<uint64_t> resident_bytes = std::nullopt,
+  bool kept_build_streaming              = false,
+  bool correlated_mark                   = false);
 
 /**
  * @brief Select never-probed build slots that can be reclaimed after the probe producer closes.
  */
 [[nodiscard]] std::vector<std::size_t> build_probe_slots_to_reclaim(
   std::vector<build_probe_slot_view> const& slots, bool probe_finished);
+
+/// Per-group NULL facts of one build of a correlated MARK join (see
+/// sirius_physical_hash_join::mark_is_correlated): a BUILD_PROBE slot's, or a STANDARD task's.
+/// The build's key columns must outlive it.
+struct correlated_mark_build {
+  /// The build's correlation key columns.
+  cudf::table_view group_keys;
+  /// Correlation keys of the build rows whose IN key is NULL, and the filter over them; null when
+  /// no IN key is NULL.
+  std::unique_ptr<cudf::table> null_in_key_group_keys;
+  std::unique_ptr<cudf::filtered_join> null_in_key_groups;
+  /// The filter over every group, built by the first probe batch with a NULL IN key. Guarded by
+  /// groups_mutex.
+  std::unique_ptr<cudf::filtered_join> groups;
+  std::mutex groups_mutex;
+};
 
 class sirius_physical_hash_join : public sirius_physical_partition_consumer_operator {
  public:
@@ -200,7 +254,7 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   //! The indices/types of the rhs columns that need to be output
   join_projection_columns rhs_output_columns;
 
-  //! Duplicate eliminated types; only used for delim_joins (i.e. correlated subqueries)
+  //! DuckDB's `mark_types` of a MARK join; empty for other join types
   duckdb::vector<sirius::logical_type> delim_types;
 
   mutable bool unique_build_keys = false;
@@ -256,17 +310,43 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
    * condition. For mixed joins (equality + inequality), also requires that no column referenced
    * by an equality condition appears in any inequality condition on the same side — cuDF's
    * mixed_join API requires disjoint equality and conditional table columns. A MARK join mixing
-   * null-safe and plain keys is rejected; see mark_join_mixes_null_safe_keys.
+   * null-safe keys with another key is supported only as a correlated quantified comparison (see
+   * mark_is_correlated).
    *
    * @param join_type Used to exclude MARK joins from null-safe routing.
+   * @param delim_key_count Number of correlated columns of a MARK join (DuckDB's `mark_types`),
+   * which identifies a correlated quantified comparison.
    */
   static bool are_conditions_supported(duckdb::vector<sirius::join_condition>& conditions,
-                                       duckdb::JoinType join_type);
+                                       duckdb::JoinType join_type,
+                                       std::size_t delim_key_count = 0);
+
+  /**
+   * @brief Whether a MARK join's conditions form a correlated IN / ANY / ALL (see
+   * mark_is_correlated): @p delim_key_count null-safe correlation keys, then the IN key under a
+   * null-propagating comparison, in DuckDB's positions.
+   *
+   * @param comparisons The comparison of each join condition, in condition order.
+   * @param delim_key_count Number of correlated columns (DuckDB's `mark_types`).
+   */
+  [[nodiscard]] static bool is_correlated_mark(std::span<sirius::comparison_type const> comparisons,
+                                               std::size_t delim_key_count);
 
   [[nodiscard]] bool is_right_family() const
   {
     return join_type == duckdb::JoinType::RIGHT || join_type == duckdb::JoinType::RIGHT_SEMI ||
            join_type == duckdb::JoinType::RIGHT_ANTI;
+  }
+
+  /// RIGHT_SEMI / RIGHT_ANTI keep build rows. A kept-build join builds one hash table per partition
+  /// on the build side, streams every probe batch through it while OR-ing per-build-row matched
+  /// flags, and emits the matched (SEMI) or unmatched (ANTI) build rows once its probe is done.
+  /// Otherwise the probe side is folded whole per partition. Set by the planner before wrapping.
+  void set_kept_build_streaming(bool enabled) noexcept { _kept_build_streaming = enabled; }
+  [[nodiscard]] bool kept_build_streaming() const noexcept
+  {
+    return _kept_build_streaming &&
+           (join_type == duckdb::JoinType::RIGHT_SEMI || join_type == duckdb::JoinType::RIGHT_ANTI);
   }
 
   /// SINGLE is a LEFT join that keeps one right match per probe row (DuckDB's join for
@@ -305,7 +385,8 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// @brief Called by the build-side PARTITION's observer for every build batch it hash-partitions
   /// (before scattering). For a MARK join with null-propagating keys this records, join-wide,
   /// whether the build has any row and whether any build key is NULL, so every partition's marks
-  /// follow the global three-valued rule. Idempotent, so OOM retries are harmless.
+  /// follow the global three-valued rule. A correlated MARK records nothing; its rule is per
+  /// group. Idempotent, so OOM retries are harmless.
   void observe_partitioned_build_batch(cucascade::read_only_data_batch const& batch);
 
   /// @brief Records that the build PARTITION carries this join's observer, so a hash-partitioned
@@ -320,6 +401,10 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
 
   std::unique_ptr<operator_data> get_next_task_input_data_for_build_probe();
   std::unique_ptr<operator_data> get_next_task_input_data() override;
+
+  /// A kept-build join holds each partition's build in its slot after the ports drain, so the
+  /// operator stays nonempty until every slot has issued its emit task.
+  [[nodiscard]] bool all_ports_empty() override;
 
   /// STANDARD / MIXED_JOIN only. Re-poll both input ports for newly-arrived batch IDs, extend
   /// `_cross`, enforce the non-INNER whole-side invariant (the must-be-whole side stays a single
@@ -443,12 +528,17 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// @p local_build_empty), which is the whole build unless the build is hash-partitioned.
   [[nodiscard]] mark_null_state resolve_mark_null_state(bool local_build_has_null,
                                                         bool local_build_empty) const;
+  /// A MARK join whose NULL rule is join-wide: a NULL build key anywhere makes every unmatched
+  /// mark NULL. Excludes all-null-safe (definite marks) and correlated (per-group rule) MARKs.
+  [[nodiscard]] bool mark_propagates_build_nulls() const
+  {
+    return join_type == duckdb::JoinType::MARK && !mark_is_null_safe() && !mark_is_correlated();
+  }
   /// A null-propagating MARK on a hash-partitioned build: no probe task may run until the whole
   /// build has been observed.
   [[nodiscard]] bool mark_waits_for_whole_build() const
   {
-    return join_type == duckdb::JoinType::MARK && !mark_is_null_safe() &&
-           _mark_build_partitioned.load(std::memory_order_acquire);
+    return mark_propagates_build_nulls() && _mark_build_partitioned.load(std::memory_order_acquire);
   }
 
   // Per-partition build/probe state for BUILD_PROBE mode. Each partition owns one cuco hash table
@@ -463,11 +553,22 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
       distinct_hash_table;  // used instead of hash_table when build keys are proven unique
     std::unique_ptr<cudf::filtered_join>
       filtered_table;  // reusable build-on-right object for MARK/SEMI/ANTI joins
+    std::unique_ptr<correlated_mark_build>
+      correlated_mark;  // per-group NULL facts of a correlated MARK's build
     std::optional<::cucascade::read_only_data_batch>
       build_table;  // owned build table, to materialize build-side results at probe time
     std::vector<std::unique_ptr<cudf::column>>
       built_table_cast_columns;  // scope holder for columns cast for the build table's lifetime
     int device_id = -1;          // GPU this slot's table was built on; guards teardown frees
+    // Kept-build joins: one byte per build row, set once any probe row matches it.
+    std::unique_ptr<rmm::device_uvector<std::uint8_t>> kept_matched;
+    // Kept-build joins: the prepared kept keys, over build_table and built_table_cast_columns.
+    cudf::table_view kept_keys;
+    // Kept-build joins: the folded build batch, handed to the emit task so it carries input.
+    std::shared_ptr<cucascade::data_batch> kept_build_batch;
+    // Kept-build joins: probe tasks issued for this slot whose execute() has not completed. The
+    // emit task waits for zero so it reads every probe batch's flags.
+    std::atomic<int> probes_in_flight{0};
   };
   // Sized to num_partitions when BUILD_PROBE is entered (see get_partition_strategy). Elements are
   // non-movable (atomic member), so the vector is default-constructed at the target size and only
@@ -482,11 +583,12 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// Null-matching flag for the equi-keys passed to cuDF joins, cached at
   /// construction (conditions and join_type are fixed thereafter). cuDF applies one
   /// flag to all key columns, so it is EQUAL (null-safe -- NULL matches NULL) only
-  /// when EVERY equi-key is IS NOT DISTINCT FROM; a plain `=` key (including mixed
-  /// joins such as delim joins) forces UNEQUAL. A MARK join follows the same rule:
+  /// when EVERY equi-key is IS NOT DISTINCT FROM; a plain `=` key (including a join
+  /// that mixes the two kinds) forces UNEQUAL. A MARK join follows the same rule:
   /// all-null-safe keys use EQUAL and emit definite marks (see mark_is_null_safe),
-  /// anything containing a plain key uses UNEQUAL and the IN/EXISTS three-valued
-  /// result logic. A MARK join *mixing* the two is rejected at plan time.
+  /// all-plain keys use UNEQUAL and the IN/EXISTS three-valued result logic. A MARK
+  /// join *mixing* the two runs only as a correlated quantified comparison, under
+  /// EQUAL (see mark_is_correlated); any other mixture is rejected at plan time.
   cudf::null_equality compare_nulls() const { return compare_nulls_; }
   cudf::null_equality compare_nulls_ = cudf::null_equality::UNEQUAL;
 
@@ -494,6 +596,14 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// so every mark is definite and the result carries no null mask.
   [[nodiscard]] bool mark_is_null_safe() const { return mark_is_null_safe_; }
   bool mark_is_null_safe_ = false;
+
+  /// A correlated IN / ANY / ALL: one null-safe correlation key per `delim_types` entry, then the
+  /// IN key under `=` or an inequality, as in DuckDB's PhysicalHashJoin::InitializeHashTable. The
+  /// build rows sharing a probe row's correlation keys are its group, and the quantifier's rule
+  /// applies within it: TRUE on a match, FALSE for an empty group, else NULL if the probe or a
+  /// group IN key is NULL. An `=` IN key is a hash key; an inequality one makes this a MIXED_JOIN.
+  [[nodiscard]] bool mark_is_correlated() const { return mark_is_correlated_; }
+  bool mark_is_correlated_ = false;
 
   /// SINGLE join: DuckDB's `scalar_subquery_error_on_multiple_rows`. When set, a probe row with
   /// more than one build match is an error, as in DuckDB's hash join; otherwise one match is kept.
@@ -514,7 +624,9 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     cudf::data_type type;
     bool hash_key;
   };
-  /// Includes routed NULL-safe equalities for the existing partition-routing contract.
+  /// The keys both inputs are hash-partitioned on. Includes routed NULL-safe equalities for the
+  /// existing partition-routing contract. A correlated MARK lists its correlation keys only, so a
+  /// group never spans partitions.
   [[nodiscard]] std::vector<prepared_key> const& prepared_keys() const { return _prepared_keys; }
 
  protected:
@@ -536,12 +648,6 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   }
 
  public:
-  //! True when this HJ is the internal `delim.join` of a RIGHT_DELIM_JOIN (set in its
-  //! constructor). The delim join owns its execution: `is_sink()` returns false and
-  //! `build_join_pipelines` skips build-side externalization.
-  [[nodiscard]] bool is_delim_join_inner() const noexcept { return _is_delim_join_inner; }
-  void set_delim_join_inner(bool value) noexcept { _is_delim_join_inner = value; }
-
   [[nodiscard]] bool single_join_error_on_multiple_rows() const
   {
     return single_join_error_on_multiple_rows_;
@@ -551,19 +657,21 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
     single_join_error_on_multiple_rows_ = value;
   }
 
-  // Sink Interface
-  //! The inner join of a RIGHT_DELIM_JOIN is never a sink; otherwise the base rule
-  //! applies (sink iff parent is PARTITION or RIGHT_DELIM_JOIN).
-  bool is_sink() const override
-  {
-    if (_is_delim_join_inner) { return false; }
-    return sirius_physical_operator::is_sink();
-  }
-
   void on_finalize_operator() override;
 
  protected:
-  bool _is_delim_join_inner = false;
+  bool _kept_build_streaming = false;
+
+  /// Kept-build BUILD_PROBE task for one slot: build (SCHEDULED) and probe, or emit
+  /// (EMIT_SCHEDULED).
+  std::unique_ptr<operator_data> execute_kept_build(
+    std::vector<cucascade::read_only_data_batch> const& input_batches,
+    per_partition_build_state& slot,
+    ::cuda::stream_ref stream);
+
+  /// Kept-build: issue the emit task for the first slot whose probe stream is complete. Must be
+  /// called with op_state_mutex held.
+  std::unique_ptr<operator_data> next_kept_build_emit_task();
 };
 
 }  // namespace op

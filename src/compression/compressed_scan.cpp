@@ -17,8 +17,12 @@
 #include "compressed_scan.hpp"
 
 #include "decompression_pushdown_policy.hpp"
+#include "helper/numeric_narrowing.hpp"
 
+#include <cudf/column/column.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <rmm/cuda_device.hpp>
 
@@ -32,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -329,6 +334,39 @@ std::size_t requested_membership_probes(pushdown_request const& request) noexcep
   return count;
 }
 
+/// The rows a filtered decode kept, as ascending chunk-local INT32 positions.
+///
+/// The selection wave already holds the answer: the tier-B route materialized
+/// the index list to gather by, and every other route left the counted mask it
+/// balloted. So this either wraps a buffer that exists or expands one, never
+/// re-derives the selection.
+///
+/// Returns null when the result cannot account for its survivors exactly — an
+/// uncounted mask, or a count the buffers do not cover. A caller that asked for
+/// the positions must treat that as a refusal rather than as "no rows dropped".
+[[nodiscard]] std::unique_ptr<cudf::column> survivor_positions(
+  sirius::codegen::scan_filter_result& result,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  if (result.survivor_count < 0) { return nullptr; }
+  auto const count = static_cast<cudf::size_type>(result.survivor_count);
+  auto column      = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT32}, count, cudf::mask_state::UNALLOCATED, stream, mr);
+  if (count == 0) { return column; }
+  auto* out       = column->mutable_view().data<std::int32_t>();
+  auto const need = static_cast<std::size_t>(count) * sizeof(std::int32_t);
+  if (result.row_indices.size() >= need) {
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      out, result.row_indices.data(), need, cudaMemcpyDeviceToDevice, stream.get()));
+    return column;
+  }
+  if (result.mask_words.size() == 0 || result.chunk_offsets.size() == 0) { return nullptr; }
+  auto mask = result.view();
+  sirius::codegen::mask_to_row_indices(mask, out, stream);
+  return column;
+}
+
 /// Decompress @p selected columns of @p chunk with @p request applied during
 /// the decode. Returns a null table when the attempt is declined here
 /// (nothing to configure, shape checks) or when the assembly refuses — the
@@ -465,6 +503,15 @@ std::unique_ptr<cudf::table> decompress_with_pushdown(simpatico::compressed_tabl
       expected_width,
       outcome.filter_only_columns_dropped);
   }
+  // Rows were dropped whenever the filtered decode applied, whether or not it
+  // carried the whole filter. A consumer that addresses the chunk by position
+  // needs that fact separately from row_filtered, and it must be reported even
+  // when the positions themselves were not asked for — otherwise "not asked"
+  // and "nothing dropped" look the same.
+  outcome.compacted = result.applied;
+  if (result.applied && request.report_survivors) {
+    outcome.survivor_rows = survivor_positions(result, stream, mr);
+  }
   // Every equality the request carried was ANDed into the batch mask before
   // wave 2 ran, so on an applied decode the surviving rows already satisfy
   // them. On any other outcome the equality answers come from the plain
@@ -522,6 +569,14 @@ std::unique_ptr<cudf::table> decompress_with_pushdown(simpatico::compressed_tabl
   return table;
 }
 
+/// Whether @p request asks the decode to return a column as a DICTIONARY32 carrier.
+bool requests_dictionary_output(pushdown_request const& request)
+{
+  return std::ranges::any_of(request.output_types, [](auto const& type) {
+    return type && type->id() == cudf::type_id::DICTIONARY32;
+  });
+}
+
 }  // namespace
 
 //===----------------------------------------------------------------------===//
@@ -538,10 +593,13 @@ decompression_pushdown_scan::without_row_selection() const
   for (auto const& column : _request.columns) {
     narrowed.columns.push_back({column.equals_any, std::nullopt, {}});
   }
-  if (narrowed.empty() && narrowed.enable_fused_scan_filter && !narrowed.fused_scan.diagnostics) {
+  narrowed.output_types = _request.output_types;
+  if (narrowed.empty() && narrowed.enable_fused_scan_filter && !narrowed.fused_scan.diagnostics &&
+      !requests_dictionary_output(narrowed)) {
     return nullptr;
   }
   narrowed.row_selection_disabled = true;
+  narrowed.report_survivors       = _request.report_survivors;
   return std::make_shared<const decompression_pushdown_scan>(std::move(narrowed));
 }
 
@@ -550,6 +608,14 @@ std::shared_ptr<const decompression_pushdown_scan> decompression_pushdown_scan::
 {
   auto refreshed         = _request;
   refreshed.output_types = std::move(output_types);
+  return std::make_shared<const decompression_pushdown_scan>(std::move(refreshed));
+}
+
+std::shared_ptr<const decompression_pushdown_scan>
+decompression_pushdown_scan::with_survivor_reporting() const
+{
+  auto refreshed             = _request;
+  refreshed.report_survivors = true;
   return std::make_shared<const decompression_pushdown_scan>(std::move(refreshed));
 }
 
@@ -585,7 +651,9 @@ std::shared_ptr<const decompression_pushdown_scan> decompression_pushdown_scan::
     }
     any_asked = any_asked || !column.empty();
   }
-  if (!any_asked && narrowed.enable_fused_scan_filter && !narrowed.fused_scan.diagnostics) {
+  // A dictionary output changes even a plain decode.
+  if (!any_asked && narrowed.enable_fused_scan_filter && !narrowed.fused_scan.diagnostics &&
+      !requests_dictionary_output(narrowed)) {
     return nullptr;
   }
   return std::make_shared<const decompression_pushdown_scan>(std::move(narrowed));
@@ -736,8 +804,26 @@ decompress_result decompress_chunk(
   if (!out.table) {
     // The plain decode below applies no join filter.
     out.outcome.membership_skipped = requested_membership_probes(request) > 0;
-    out.table = predicates.empty() ? simpatico::decompress(chunk, selected, lanes, mr)
-                                   : simpatico::decompress(chunk, selected, predicates, lanes, mr);
+    // Only a DICTIONARY32 entry changes a plain decode; widening targets apply to compacted ones.
+    auto const requested     = std::min(request.output_types.size(), selected.size());
+    auto const is_dictionary = [&](std::size_t i) {
+      return request.output_types[i] &&
+             request.output_types[i]->id() == cudf::type_id::DICTIONARY32;
+    };
+    static_assert(
+      simpatico::dictionary_output_max_keys_bytes == sirius::dictionary_carrier_max_keys_bytes,
+      "a pin plans the dictionary carriers its decode returns");
+    if (std::ranges::any_of(std::views::iota(std::size_t{0}, requested), is_dictionary)) {
+      std::vector<std::optional<cudf::data_type>> dictionary_outputs(selected.size());
+      for (std::size_t i = 0; i < requested; ++i) {
+        if (is_dictionary(i)) { dictionary_outputs[i] = request.output_types[i]; }
+      }
+      out.table = simpatico::decompress(chunk, selected, predicates, dictionary_outputs, lanes, mr);
+    } else {
+      out.table = predicates.empty()
+                    ? simpatico::decompress(chunk, selected, lanes, mr)
+                    : simpatico::decompress(chunk, selected, predicates, lanes, mr);
+    }
   }
   // An active equality directive yields BOOL8 on every path — the filtered decode and the plain
   // rerun alike — so the substituted positions are exactly the active entries the decoded table

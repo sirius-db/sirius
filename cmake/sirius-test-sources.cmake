@@ -1,5 +1,7 @@
 # cmake-format: off
 set(TEST_SOURCES
+    test/cpp/output/test_parquet_session.cpp
+    test/cpp/integration/test_parquet_output.cpp
     test/cpp/scan/test_parquet_delete_reader.cpp
     test/cpp/scan/bench_parquet_footer_cache.cpp
     test/cpp/io/test_parquet_metadata_retention.cpp
@@ -33,7 +35,18 @@ set(TEST_SOURCES
     test/cpp/compression/test_decode_reservation.cpp
     test/cpp/compression/test_spill_compression.cpp
     test/cpp/config/test_c_api_config.cpp
+    test/cpp/plan/test_c_api_plan.cpp
     test/cpp/config/test_config.cpp
+    test/cpp/config/test_config_block.cpp
+    test/cpp/config/test_config_create.cpp
+    test/cpp/config/test_config_executor_options.cpp
+    test/cpp/config/test_config_memory_options.cpp
+    test/cpp/config/test_config_operator_options.cpp
+    test/cpp/config/test_config_option.cpp
+    test/cpp/config/test_config_scan_manager_options.cpp
+    test/cpp/config/test_config_user_config.cpp
+    test/cpp/config/test_config_values.cpp
+    test/cpp/config/test_config_yaml.cpp
     test/cpp/config/test_context.cpp
     test/cpp/config/test_object_store_config.cpp
     test/cpp/config/test_scan_manager_config.cpp
@@ -83,6 +96,8 @@ set(TEST_SOURCES
     test/cpp/object_store_scope/test_registry.cpp
     test/cpp/object_store_scope/test_scope.cpp
     test/cpp/object_store_scope/test_validation.cpp
+    test/cpp/object_store_scope/test_c_object_store_config.cpp
+    test/cpp/object_store_scope/test_c_object_store_registry.cpp
     test/cpp/exec/test_stream_bind_catalog.cpp
     test/cpp/exec/test_cuda_event_completion_poll.cpp
     test/cpp/exec/test_stream_session.cpp
@@ -106,11 +121,13 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
     test/cpp/helper/test_cudf_utils.cpp
+    test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
     test/cpp/helper/test_numeric_narrowing.cpp
     test/cpp/helper/test_transaction_utils.cpp
     test/cpp/integration/test_compressed_materialization_gate.cpp
     test/cpp/integration/test_compressed_materialization_partition.cpp
+    test/cpp/integration/test_dictionary_carrier_sources.cpp
     test/cpp/integration/test_gpu_execution_aggregate_filter.cpp
     test/cpp/integration/test_gpu_execution_aggregate_nulls.cpp
     test/cpp/integration/test_gpu_execution_allnull_scan.cpp
@@ -143,6 +160,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_hugeint.cpp
     test/cpp/integration/test_gpu_execution_integer_sum_overflow.cpp
     test/cpp/integration/test_gpu_execution_join_nulls.cpp
+    test/cpp/integration/test_gpu_execution_semi_build_left.cpp
     test/cpp/integration/test_gpu_execution_single_join.cpp
     test/cpp/integration/test_gpu_execution_unsigned_narrowing.cpp
     test/cpp/integration/test_gpu_execution_locality.cpp
@@ -196,10 +214,12 @@ set(TEST_SOURCES
     test/cpp/late_mat/test_column_origin.cpp
     test/cpp/late_mat/test_prepared_selection.cpp
     test/cpp/late_mat/test_materialize.cpp
+    test/cpp/late_mat/test_materialize_compressed.cpp
     test/cpp/late_mat/test_port_materialize.cpp
     test/cpp/integration/test_late_mat_deferred_query.cpp
     test/cpp/integration/test_pin_unique_join.cpp
     test/cpp/integration/test_late_mat_native_filter.cpp
+    test/cpp/integration/test_late_mat_compressed_filter.cpp
     test/cpp/late_mat/test_defer_policy.cpp
     test/cpp/late_mat/test_defer_directive.cpp
     test/cpp/late_mat/test_late_mat_plan_pass.cpp
@@ -256,6 +276,7 @@ set(TEST_SOURCES
     test/cpp/operator/window/test_whole_partition.cpp
     test/cpp/operator/aggregate/test_average_as_double.cpp
     test/cpp/operator/aggregate/test_decimal_sum_widening.cpp
+    test/cpp/operator/aggregate/test_dictionary_carrier_groupby.cpp
     test/cpp/operator/aggregate/test_gpu_merge_impl.cpp
     test/cpp/operator/aggregate/test_sorted_keys.cpp
     test/cpp/operator/aggregate/test_group_key_labels.cpp
@@ -316,11 +337,14 @@ set(TEST_SOURCES
     test/cpp/planner/test_build_filter_evidence.cpp
     test/cpp/planner/test_copy_logical_plan.cpp
     test/cpp/planner/test_decimal_sum_input_bounds.cpp
+    test/cpp/planner/test_duckdb_host_reference_symbols.cpp
+    test/cpp/planner/test_duckdb_host_static_symbol.cpp
     test/cpp/planner/test_scan_column_origin.cpp
     test/cpp/planner/test_join_implied_filters.cpp
     test/cpp/planner/test_join_key_nullability.cpp
     test/cpp/planner/test_scan_filter_projection.cpp
     test/cpp/planner/test_scan_returned_types.cpp
+    test/cpp/planner/test_scan_source_names.cpp
     test/cpp/planner/test_dynamic_filter_discovery_parity.cpp
     test/cpp/planner/test_dynamic_filter_key_admission.cpp
     test/cpp/planner/test_dynamic_filter_target_discovery.cpp
@@ -377,6 +401,7 @@ set(TEST_SOURCES
     test/cpp/scan/test_fused_scan_filter_delivery.cpp
     test/cpp/scan/test_iceberg_batch_layout.cpp
     test/cpp/scan/test_iceberg_equality_delete.cpp
+    test/cpp/scan/test_block_span.cpp
     test/cpp/scan/test_puffin_reader.cpp
     test/cpp/scan/test_gpu_decode_alp.cpp
     test/cpp/scan/test_gpu_decode_bitpacking.cpp

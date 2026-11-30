@@ -72,12 +72,16 @@ class host_pin_placement;
  * it is the type passed to `compress_with_plan` and therefore reproduced by decompression.
  * `native` records the declared logical type's native cuDF mapping when available, otherwise the
  * decoded type. Planning uses it to validate narrow sidecars, and DuckDB cache serving uses it to
- * reject projected type drift.
+ * reject projected type drift. `dictionary_keys_bytes` marks a compressed column whose decode can
+ * return its codes and keys as a DICTIONARY32 carrier, with the bytes its keys take.
  */
 struct pinned_column_storage_meta {
   cudf::data_type carrier{cudf::type_id::EMPTY};  ///< actual stored / compress-input cuDF type
   bool narrowed{false};  ///< carrier is narrower than the pin-time native mapping
   cudf::data_type native{cudf::type_id::EMPTY};  ///< declared-native mapping or decoded fallback
+  /// Bytes (offsets plus chars) of the keys of a string `dictionary` value root; empty when the
+  /// column is compressed without one, or the compressor did not record them.
+  std::optional<std::size_t> dictionary_keys_bytes;
 };
 
 /// Chunk-major stored-column metadata: element [c][i] describes cached column i of chunk c.
@@ -214,6 +218,10 @@ struct compression_pin_config {
   /// compression_config::max_compressed_fraction.
   double max_compressed_fraction{0.95};
   std::vector<std::string> column_names;
+  /// Automatic plans only: pin uncompressed when the first chunk's bytes per row, times
+  /// table_rows, come to less than this. 0 (or an unknown table_rows of 0) disables the check.
+  std::size_t min_pin_bytes{0};
+  std::size_t table_rows{0};
 };
 
 #ifdef SIRIUS_TEST_PIN_STAGING_OVERRIDES

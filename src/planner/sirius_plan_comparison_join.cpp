@@ -24,7 +24,6 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
-#include "duckdb/planner/operator/logical_delim_get.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
@@ -49,8 +48,11 @@
 #include "planner/dynamic_filter/build_key_domain.hpp"
 #include "planner/dynamic_filter/dynamic_filter_key_admission.hpp"
 #include "planner/dynamic_filter/dynamic_filter_target_discovery.hpp"
+#include "planner/gpu_admission.hpp"
 #include "planner/join_implied_filters.hpp"
 #include "planner/join_key_nullability.hpp"
+#include "planner/proven_unique_scan_columns.hpp"
+#include "planner/scan_source_names.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_join_utils.hpp"
 #include "sirius_context.hpp"
@@ -196,6 +198,7 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
   auto const& column_ids  = get.GetColumnIds();
   auto const& proj_ids    = get.projection_ids;
   auto const output_count = proj_ids.empty() ? column_ids.size() : proj_ids.size();
+  auto const source_names = scan_source_names(get);
   unique_keys keys;
   for (duckdb::idx_t output_idx = 0; output_idx < output_count; ++output_idx) {
     auto const column_idx           = proj_ids.empty() ? output_idx : proj_ids[output_idx];
@@ -203,7 +206,7 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
     // Virtual columns (row ids and the like) have no pinned counterpart.
     if (primary_column_index >= get.names.size()) { continue; }
     if (hive_partition_columns.contains(primary_column_index)) { continue; }
-    auto const& column_name = get.names[primary_column_index].GetIdentifierName();
+    auto const& column_name = source_names[primary_column_index];
     if (proven_unique(column_name)) {
       SIRIUS_LOG_DEBUG("[join] column '{}' proven distinct by the pinned table", column_name);
       keys.push_back({output_idx});
@@ -273,22 +276,6 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
       if (aggr.grouping_sets.size() > 1 || aggr.groups.empty()) { return {}; }
       std::unordered_set<duckdb::idx_t> unique_set;
       for (duckdb::idx_t i = 0; i < aggr.groups.size(); i++) {
-        unique_set.insert(i);
-      }
-      return {std::move(unique_set)};
-    }
-
-    case duckdb::LogicalOperatorType::LOGICAL_DELIM_GET: {
-      // A delim scan replays the enclosing delim join's duplicate-eliminated chunk, which
-      // Sirius materializes with a grouped aggregate over ALL delim columns
-      // (plan_delim_join builds the DISTINCT; wrap_delim_distinct globalizes it via
-      // PARTITION_DISTINCT → DISTINCT_MERGE), so the full row set is unique by
-      // construction — under EQUAL null semantics too, since GROUP BY collapses NULL keys
-      // into one group. Only the complete column set is a key; a subset can repeat.
-      auto& delim_get = op.Cast<duckdb::LogicalDelimGet>();
-      if (delim_get.chunk_types.empty()) { return {}; }
-      std::unordered_set<duckdb::idx_t> unique_set;
-      for (duckdb::idx_t i = 0; i < delim_get.chunk_types.size(); i++) {
         unique_set.insert(i);
       }
       return {std::move(unique_set)};
@@ -430,6 +417,41 @@ static unique_keys prove_unique_columns(duckdb::SiriusContext* sirius_context,
   }
 }
 
+/// The context whose pin-time uniqueness facts count as proofs, which they do only with
+/// pin_table_prove_unique_keys. Without one, prove_unique_columns considers declared PRIMARY KEYs
+/// alone.
+static duckdb::shared_ptr<duckdb::SiriusContext> pin_facts_of(duckdb::ClientContext& context)
+{
+  auto sirius_context = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  if (sirius_context && !duckdb::query_operator_options(context)->prove_unique_keys) {
+    sirius_context.reset();
+  }
+  return sirius_context;
+}
+
+std::vector<duckdb::idx_t> proven_unique_scan_outputs(duckdb::ClientContext& context,
+                                                      duckdb::LogicalGet& get)
+{
+  std::vector<duckdb::idx_t> outputs;
+  for (auto const& key : prove_unique_columns(pin_facts_of(context).get(), get)) {
+    if (key.size() == 1) { outputs.push_back(*key.begin()); }
+  }
+  return outputs;
+}
+
+// A correlated IN / ANY / ALL (see sirius_physical_hash_join::is_correlated_mark). DuckDB sends
+// `=` or `<>` here; it plans an ordered comparison as a min/max aggregate under a SINGLE join.
+static bool is_correlated_any_mark(duckdb::LogicalComparisonJoin const& op)
+{
+  std::vector<sirius::comparison_type> comparisons;
+  comparisons.reserve(op.conditions.size());
+  for (auto const& condition : op.conditions) {
+    comparisons.push_back(sirius::from_duckdb(condition.GetComparisonType()));
+  }
+  return sirius::op::sirius_physical_hash_join::is_correlated_mark(comparisons,
+                                                                   op.mark_types.size());
+}
+
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
 sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJoin& op)
 {
@@ -438,12 +460,11 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
 
   // Inner-join residuals use the unprojected left/right schema in DuckDB v2.
   // Evaluate them before applying the join's output projection. Outer/semi/anti joins
-  // must evaluate residuals while matching rows. DELIM planning requires a bare join.
+  // must evaluate residuals while matching rows.
   if (std::any_of(op.conditions.begin(), op.conditions.end(), [](auto const& condition) {
         return !condition.IsComparison();
       })) {
-    if (op.type != duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-        op.join_type != duckdb::JoinType::INNER) {
+    if (op.join_type != duckdb::JoinType::INNER) {
       throw duckdb::NotImplementedException(
         "Sirius does not support arbitrary join conditions for this join type");
     }
@@ -499,11 +520,14 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
     reject_nested_column_operation(*condition.RightReference(), "a join condition");
   }
 
-  // A MARK join mixing null-safe (IS NOT DISTINCT FROM) and plain keys has no correct GPU
-  // encoding (see mark_join_mixes_null_safe_keys in sirius_physical_hash_join.cpp), and the NLJ
-  // is no escape hatch: its MARK arm models the mixture but evaluates each (left batch x right
-  // batch) pair independently, so a left side spread over several right batches emits one partial
-  // mark per pair. Reject here so both routes are closed and DuckDB's CPU mark join answers.
+  // A MARK join mixing null-safe (IS NOT DISTINCT FROM) keys with another key runs on the GPU
+  // only as a correlated IN / ANY / ALL, and only in the hash join. Any other mixture has no
+  // correct GPU encoding (see mark_join_mixes_null_safe_keys in sirius_physical_hash_join.cpp),
+  // and the NLJ is no escape hatch: its MARK arm models the mixture but evaluates each (left
+  // batch x right batch) pair independently, so a left side spread over several right batches
+  // emits one partial mark per pair. Reject so both routes are closed and DuckDB's CPU mark join
+  // answers.
+  bool mark_mixes_null_safe_keys = false;
   if (op.join_type == duckdb::JoinType::MARK) {
     bool has_null_safe = false;
     bool all_null_safe = !op.conditions.empty();
@@ -514,10 +538,33 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
         all_null_safe = false;
       }
     }
-    if (has_null_safe && !all_null_safe) {
+    mark_mixes_null_safe_keys = has_null_safe && !all_null_safe;
+    bool const is_correlated  = is_correlated_any_mark(op);
+    if (mark_mixes_null_safe_keys && !is_correlated) {
       throw duckdb::NotImplementedException(
         "MARK join mixing a null-safe (IS NOT DISTINCT FROM) key with a plain key not supported "
         "in GPU");
+    }
+    // DuckDB's hash join applies the per-group rule to any MARK with one condition more than
+    // `mark_types` (PhysicalHashJoin::InitializeHashTable), whatever the comparisons are. A shape
+    // is_correlated_mark does not accept, such as an explicit MARK whose keys are all
+    // IS NOT DISTINCT FROM, would get the join-wide rule here and differ from DuckDB.
+    if (!op.mark_types.empty() && op.mark_types.size() + 1 == op.conditions.size() &&
+        !is_correlated) {
+      throw duckdb::NotImplementedException(
+        "MARK join with a per-group NULL rule that is not a correlated IN / ANY / ALL not "
+        "supported in GPU");
+    }
+    // cuDF's AST has no comparison on nested values, and the per-group NULL rule is not built for
+    // them.
+    if (is_correlated) {
+      auto const& in_key = op.conditions.back();
+      if (in_key.GetLHS().GetReturnType().IsNested() ||
+          in_key.GetRHS().GetReturnType().IsNested()) {
+        throw duckdb::NotImplementedException(
+          "Correlated IN / ANY / ALL on a nested (STRUCT, LIST, MAP or ARRAY) value not supported "
+          "in GPU");
+      }
     }
   }
 
@@ -553,13 +600,7 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
                        origin_policy::value_preserving)
                    : std::vector<std::size_t>{};
 
-  // Pin-time uniqueness facts count as proofs only with pin_table_prove_unique_keys; without a
-  // context, prove_unique_columns considers declared PRIMARY KEYs alone.
-  auto* const pin_facts_context =
-    sirius_context && duckdb::query_operator_options(context)->prove_unique_keys
-      ? sirius_context.get()
-      : nullptr;
-  auto build_side_unique_keys  = prove_unique_columns(pin_facts_context, *op.children[1]);
+  auto build_side_unique_keys  = prove_unique_columns(pin_facts_of(context).get(), *op.children[1]);
   auto left                    = create_plan(*op.children[0]);
   auto right                   = create_plan(*op.children[1]);
   left->estimated_cardinality  = lhs_cardinality;
@@ -599,7 +640,7 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
   std::size_t has_range              = 0;
   [[maybe_unused]] bool has_equality = op.HasEquality(has_range);
   bool can_merge                     = has_range > 0;
-  bool can_iejoin                    = has_range >= 2 && recursive_cte_tables.empty();
+  bool can_iejoin                    = has_range >= 2;
   switch (op.join_type) {
     case duckdb::JoinType::SEMI:
     case duckdb::JoinType::ANTI:
@@ -638,8 +679,15 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
   sirius::op::sirius_physical_hash_join::materialize_expression_join_keys(
     conditions, left, right, left_projection_map, right_projection_map);
 
-  bool is_supported_by_hash_join =
-    sirius::op::sirius_physical_hash_join::are_conditions_supported(conditions, op.join_type);
+  bool is_supported_by_hash_join = sirius::op::sirius_physical_hash_join::are_conditions_supported(
+    conditions, op.join_type, op.mark_types.size());
+  // Only the hash join has the per-group rule, so a correlated MARK it declines falls back to the
+  // CPU. One such case is an inequality IN key that shares a column with a correlation key.
+  if (mark_mixes_null_safe_keys && !is_supported_by_hash_join) {
+    throw duckdb::NotImplementedException(
+      "Correlated IN / ANY / ALL whose conditions the GPU hash join cannot run not supported in "
+      "GPU");
+  }
   if (is_supported_by_hash_join && !prefer_range_joins) {
     auto options               = duckdb::query_operator_options(context);
     const auto& op_params      = *options;
@@ -674,8 +722,7 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
     bool const needs_early_publication =
       op.join_type == duckdb::JoinType::RIGHT_SEMI || op.join_type == duckdb::JoinType::RIGHT_ANTI;
     bool const discovery_runs =
-      build_evidence && op.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-      !gpu_spaces.empty() && !host_spaces.empty() &&
+      build_evidence && !gpu_spaces.empty() && !host_spaces.empty() &&
       (!needs_early_publication || right_family_publication_enabled(op_params));
     if (discovery_runs) {
       bool const scan_bind_armed = probe_filter_join_type_admissible(op.join_type);
@@ -798,14 +845,12 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
         targets.size() - scan_target_count,
         evidence,
         rhs_cardinality);
-    } else if (build_evidence && op.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-               !admitted_keys.empty() && (gpu_spaces.empty() || host_spaces.empty())) {
+    } else if (build_evidence && !admitted_keys.empty() &&
+               (gpu_spaces.empty() || host_spaces.empty())) {
       SIRIUS_LOG_INFO(
         "[sirius_plan_comparison_join] Not wiring dynamic filter(s): a GPU and HOST "
         "memory space are required for device-local replicas.");
-    } else if (dynamic_filter_enabled && !build_evidence &&
-               op.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-               !admitted_keys.empty()) {
+    } else if (dynamic_filter_enabled && !build_evidence && !admitted_keys.empty()) {
       SIRIUS_LOG_INFO(
         "[sirius_plan_comparison_join] Not wiring dynamic filter(s): build side carries "
         "no filter, opaque-build or semi-join evidence (build est {} rows).",
@@ -862,6 +907,37 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
                                 .dynamic_filter_plan       = std::move(filter_plan),
                                 .dynamic_filter_stats_sink = stats});
     auto& hj  = *join;
+    if (op.join_type == duckdb::JoinType::RIGHT_SEMI ||
+        op.join_type == duckdb::JoinType::RIGHT_ANTI) {
+      // Every partition keeps its build rows resident until the whole probe is read, and that
+      // state cannot be spilled, so partitioning does not bound it. Build on the kept side only
+      // when all of it fits the per-GPU BUILD_PROBE residency budget across the GPUs.
+      auto const num_gpus   = std::max<std::size_t>(1, gpu_spaces.size());
+      auto const kept_bytes = sirius::memory::saturating_mul(
+        rhs_cardinality,
+        sirius::planner::estimate_bytes_per_row(hj.children[1]->types,
+                                                op_params.avg_variable_column_bytes));
+      auto const budget =
+        sirius::memory::saturating_mul(num_gpus, op_params.max_build_probe_resident_bytes);
+      if (kept_bytes < budget) {
+        hj.set_kept_build_streaming(true);
+        SIRIUS_LOG_DEBUG(
+          "[sirius_plan_comparison_join] {} builds on its kept side and streams the probe (probe "
+          "est {} rows, build est {} rows, {} bytes).",
+          duckdb::JoinTypeToString(op.join_type),
+          lhs_cardinality,
+          rhs_cardinality,
+          kept_bytes);
+      } else {
+        SIRIUS_LOG_DEBUG(
+          "[sirius_plan_comparison_join] {} keeps the STANDARD build: its kept side, est {} "
+          "bytes, exceeds the {} GPU(s)' residency budget of {} bytes.",
+          duckdb::JoinTypeToString(op.join_type),
+          kept_bytes,
+          num_gpus,
+          budget);
+      }
+    }
     hj.set_single_join_error_on_multiple_rows(
       duckdb::Settings::Get<duckdb::ScalarSubqueryErrorOnMultipleRowsSetting>(context));
 
@@ -966,15 +1042,11 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
 duckdb::unique_ptr<sirius::op::sirius_physical_operator>
 sirius_physical_plan_generator::create_plan(duckdb::LogicalComparisonJoin& op)
 {
-  switch (op.type) {
-    case duckdb::LogicalOperatorType::LOGICAL_ASOF_JOIN:
-      // return plan_asof_join(op);
-      throw duckdb::NotImplementedException("Asof join not supported in GPU");
-    case duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN: return plan_comparison_join(op);
-    case duckdb::LogicalOperatorType::LOGICAL_DELIM_JOIN: return plan_delim_join(op);
-    default:
-      throw duckdb::InternalException("Unrecognized operator type for LogicalComparisonJoin");
+  // The dispatcher sends only plain comparison joins here; it turns ASOF joins away itself.
+  if (op.type != duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+    throw duckdb::InternalException("Unrecognized operator type for LogicalComparisonJoin");
   }
+  return plan_comparison_join(op);
 }
 
 }  // namespace sirius::planner

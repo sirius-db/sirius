@@ -137,10 +137,9 @@ for task creation; hints do not select a consumer algorithm. Consumer-specific b
 routing modes, placement, and any concat-all requirement. The decision is serialized once for all
 bound inputs; the routers do not acquire each other's operator locks.
 
-Hash-join bindings normally size from build; right-family joins size from probe except inside a
-right-delim join. Dense-count bindings wait for both producers before measuring the combined
-input. Grouped-merge bindings may use a projected size. A completed empty sizing input preserves
-the one-partition fallback. After resolution, normal port barriers determine readiness.
+Hash-join bindings normally size from build; right-family joins size from probe. Dense-count
+bindings wait for both producers before measuring the combined input. Grouped-merge bindings may
+use a projected size. A completed empty sizing input preserves the one-partition fallback. After resolution, normal port barriers determine readiness.
 
 The build-input observer certifies dynamic-filter inventory before the first claim, contributes
 before scatter, and publishes after successful scatter. That lifecycle belongs to the hash-join
@@ -205,13 +204,6 @@ Same pattern as MERGE_SORT: drains all batches from one partition per call, adva
 
 Same pattern as MERGE_SORT: drains all batches from one partition per call.
 
-### DELIM_JOIN
-
-| Method | Behavior |
-|--------|----------|
-| `get_next_task_input_data()` | Delegates to internal `partition_join` operator |
-| Why custom | Wrapper pattern — the actual task creation is handled by the embedded join |
-
 ## Override Summary Table
 
 | Operator | `get_next_task_hint()` | `get_next_task_input_data()` | Why Custom |
@@ -226,7 +218,6 @@ Same pattern as MERGE_SORT: drains all batches from one partition per call.
 | GROUPED_AGGREGATE_MERGE | Base class | Drain all from one partition | Per-partition merge |
 | MERGE_AGGREGATE | Claim one task after upstream completion | Drain all partials or create input-free descriptor | Final SQL row even with zero input batches |
 | TOP_N_MERGE | Base class | Drain all from one partition | Per-partition merge |
-| DELIM_JOIN | N/A | Delegates to partition_join | Wrapper pattern |
 
 ## Task Creator Manager Loop
 
@@ -280,7 +271,7 @@ The task creator does not choose that device. The partition's consumer chooses a
 
 Placements are drawn from the query's admitted set: `sirius_engine::initialize_internal` computes the admitted subset, installs it on the task creator via `set_active_gpu_ids()`, and builds `pipeline_build_context` from the same list, which the pipeline converter hands to every partition consumer. Consumer input policy rejects a placement that names a device outside it. See [configuration.md](configuration.md) for `topology.gpus_per_query`.
 
-The other device preferences the task creator computes — the operator's own hint, GPU-resident byte counts, NUMA locality via `gpus_of()`, and a cached chunk's home device — are all derived from where data already lives and can name a device outside the admitted subset. They are clamped back into `_active_gpu_ids` at the point the preference is written to the task's local state. The clamp applies to stamped preferences too, as a backstop.
+The other device preferences the task creator computes — the operator's own hint, GPU-resident byte counts, NUMA locality via `gpus_of()`, and a cached chunk's home device — are all derived from where data already lives and can name a device outside the admitted subset. They are clamped back into `_active_gpu_ids` at the point the preference is written to the task's local state. The clamp applies to stamped preferences too, as a backstop. NUMA locality filters before it picks: for host data it walks only the admitted GPUs of the data's NUMA node (`admitted_local_gpus()`), because the clamp draws its replacement from a separate counter and would put a moved chunk on a GPU that already took its own. When no admitted GPU is on that node, the task is left without a preference.
 
 A task with no preference at all is confined the same way, but only when the query was admitted onto a strict subset. The scheduler hands an unpreferred task to whichever executor asks first, excluded ones included (a GPU_VALUES task carries no device-bound state and so sets no preference), so on a subset those tasks are pinned round-robin over `_active_gpu_ids`. Pinning costs the scheduler's freedom to place the task on whatever device frees up first, so it is skipped when nothing was narrowed away and there is nothing to confine.
 

@@ -21,6 +21,7 @@
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "expression/ast/order_modifier.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "planner/delim_cte_proof.hpp"
@@ -47,14 +48,13 @@ class Expression;
 class FunctionData;
 class LogicalType;
 class Value;
-class ColumnDataCollection;
 class LogicalOperator;
 class LogicalAggregate;
 class LogicalAnyJoin;
 class LogicalColumnDataGet;
 class LogicalComparisonJoin;
 class LogicalCrossProduct;
-class LogicalDelimGet;
+class LogicalCopyToFile;
 class LogicalDistinct;
 class LogicalDummyScan;
 class LogicalEmptyResult;
@@ -79,10 +79,9 @@ namespace sirius::planner {
 /// subqueries over the same table in the optimized, unresolved plan into one scan of `t`: the outer
 /// rows become a CTE, LEFT JOINed against `MIN(t.x), MAX(t.x) GROUP BY k` per subquery over `t`
 /// restricted to the CTE's distinct keys, plus a filter. Operators above that read the outer rows'
-/// columns are repointed to the CTE's scan. Subqueries DuckDB left as plain SEMI
-/// or ANTI joins (`delim_join_as_cte`) over a table pinned in GPU memory are merged only when those
-/// joins are estimated to exceed @p gpu_memory_budget bytes; 0 merges them regardless. Returns the
-/// number of subqueries rewritten.
+/// columns are repointed to the CTE's scan. Subqueries over a table pinned in GPU memory are merged
+/// only when their SEMI or ANTI joins are estimated to exceed @p gpu_memory_budget bytes; 0 merges
+/// them regardless. Returns the number of subqueries rewritten.
 std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
                                                  duckdb::Binder& binder,
                                                  duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
@@ -129,15 +128,11 @@ class sirius_physical_plan_generator {
                                  scan_contract_provenance provenance);
   ~sirius_physical_plan_generator();
 
+  // Original frontend SQL for validating COPY options consumed by DuckDB binding.
+  std::string copy_statement_sql;
+
   duckdb::LogicalDependencyList dependencies;
-  //! Recursive CTEs require at least one ChunkScan, referencing the working_table.
-  //! This data structure is used to establish it.
-  duckdb::unordered_map<duckdb::TableIndex, duckdb::shared_ptr<duckdb::ColumnDataCollection>>
-    recursive_cte_tables;
-  //! Used to reference the recurring tables
-  duckdb::unordered_map<duckdb::TableIndex, duckdb::shared_ptr<duckdb::ColumnDataCollection>>
-    recurring_cte_tables;
-  //! Materialized CTE ids must be collected.
+  //! The CTE_SCANs planned so far for each materialized CTE, keyed by the CTE's table index.
   duckdb::unordered_map<
     duckdb::TableIndex,
     duckdb::vector<duckdb::const_reference<sirius::op::sirius_physical_operator>>>
@@ -172,6 +167,8 @@ class sirius_physical_plan_generator {
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(
     duckdb::LogicalComparisonJoin& op);
   // duckdb::unique_ptr<sirius::op::sirius_physical_operator>
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(
+    duckdb::LogicalCopyToFile& op);
   // create_plan(duckdb::LogicalCopyDatabase &op);
   // duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(duckdb::LogicalCreate
   // &op); duckdb::unique_ptr<sirius::op::sirius_physical_operator>
@@ -195,7 +192,6 @@ class sirius_physical_plan_generator {
     duckdb::vector<std::size_t> right_projection_map);
   // duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(duckdb::LogicalDelete
   // &op);
-  duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(duckdb::LogicalDelimGet& op);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(duckdb::LogicalDistinct& op);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> create_plan(
     duckdb::LogicalDummyScan& expr);
@@ -256,8 +252,6 @@ class sirius_physical_plan_generator {
   // plan_asof_join(duckdb::LogicalComparisonJoin &op);
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_comparison_join(
     duckdb::LogicalComparisonJoin& op);
-  duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_delim_join(
-    duckdb::LogicalComparisonJoin& op);
   //! Lowers distinct EXCEPT / INTERSECT to full-row deduplication over a null-safe ANTI / SEMI hash
   //! join, and their ALL forms to tag, UNION ALL, per-group tag sums, and
   //! `sirius_physical_replicate`.
@@ -267,12 +261,21 @@ class sirius_physical_plan_generator {
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_union(
     duckdb::LogicalSetOperation& op);
 
+  //! One key of the row order under which `plan_dedup` carries each group's row.
+  struct dedup_order_key {
+    duckdb::idx_t column;                  //!< Child column of the key
+    sirius::ast::order_modifier modifier;  //!< Direction and NULL placement
+  };
+
   //! A grouped aggregate over @p child keyed on its @p key_columns, in that order, carrying each of
-  //! @p carried_columns through a FIRST; its output is the keys, then the carried columns.
+  //! @p carried_columns through a FIRST; its output is the keys, then the carried columns. Every
+  //! carried column comes from each group's first row under @p order, or from any row when it is
+  //! empty.
   static duckdb::unique_ptr<sirius::op::sirius_physical_operator> plan_dedup(
     duckdb::unique_ptr<sirius::op::sirius_physical_operator> child,
     std::span<duckdb::idx_t const> key_columns,
     std::span<duckdb::idx_t const> carried_columns,
+    std::span<dedup_order_key const> order,
     duckdb::idx_t estimated_cardinality);
 
   //! `plan_dedup` keyed on every column of @p child, in order, with nothing carried: the
@@ -300,6 +303,11 @@ class sirius_physical_plan_generator {
   static void reject_nested_column_operation(duckdb::Expression const& expr,
                                              std::string_view operation);
 
+  // Whether @p expression calls a GPU lower() or upper(), directly or through a column of the
+  // projections below @p child, where DuckDB can move it. NOCASE collates a key as lower(key).
+  static bool reads_case_mapping(duckdb::Expression const& expression,
+                                 duckdb::LogicalOperator const& child);
+
   // Same check when only a column type + name are available (e.g. a predicate
   // pushed into LogicalGet::table_filters).
   static void reject_nested_column_type(duckdb::LogicalType const& type,
@@ -313,7 +321,6 @@ class sirius_physical_plan_generator {
   //! plan was not captured with proofs; then no read is treated as restrictable.
   std::shared_ptr<delim_cte_proofs const> cte_reader_proofs;
 
-  std::size_t delim_index = 0;
   std::shared_ptr<sirius::transparent::read_view_registry> read_views;
   uint64_t next_scan_node_id = 0;
   scan_contract_provenance contract_provenance;

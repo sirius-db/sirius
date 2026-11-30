@@ -114,15 +114,19 @@ After `initialize()`, the engine has per-GPU memory pools, the default backend's
 Tables that benefit from being resident in GPU memory get **pinned** via the SQL surface:
 
 ```sql
-CALL pin_table('lineitem');                    -- distribute chunks across GPU memory spaces (default)
-CALL pin_table('lineitem', tier => 'host');    -- pin into host memory only
+-- distribute chunks across GPU memory spaces
+CALL pin_table('/data/lineitem/*.parquet', name => 'lineitem', tier => 'gpu');
+-- pin into host memory only
+CALL pin_table('/data/lineitem/*.parquet', name => 'lineitem', tier => 'host');
 ```
+
+`tier` and `name` are required. The format is inferred from a `.parquet`, `.db` or `.duckdb` path, or given with `format =>`. A DuckDB table is named by `name` and resolved from the catalog of an attached database, typically with `format => 'duckdb'` and no path; see [Pinned Tables](scan.md#pinned-tables).
 
 The pin pipeline (`src/pin_table.cpp`, `src/scan_manager/`):
 
 1. **Open the parquet files.** `PinTableFunction` reads every file of the pin through the scan manager's ioctx.
 2. **Enumerate and coalesce.** Parquet metadata yields row groups. The coalescer bundles them into batches sized to `scan_task_batch_size`. A large file spans several batches; small files share one.
-3. **Distribute round-robin per batch.** `round_robin_strategy` assigns each batch the next GPU memory space from an atomic cursor. The unit is a batch, so one file's row groups can land on different GPUs. Each pin call starts the round-robin cursor at 0. Identical batch sequences therefore produce the same device sequence. Batch boundaries depend on the projected column set, so pinning the same table with different columns can slice it differently. The merge path rejects different batch layouts.
+3. **Distribute round-robin per batch.** The unit is a batch, so one file's row groups can land on different GPUs. GPU-tier pins build a fresh `round_robin_strategy` for each call, starting at 0, so identical batch sequences produce the same device sequence. Host-tier pins instead use the scan manager's persistent `host_pin_placement` cursor, which interleaves GPUs across NUMA host spaces and continues across calls and tables. Batch boundaries depend on the projected column set, so pinning the same table with different columns can slice it differently. The merge path rejects different batch layouts.
 4. **Materialize each batch into its target space.** The pin path makes the target GPU current (`cuda_set_device_raii`), takes a stream from that GPU's memory space, and passes the space's allocator to `read_parquet`. The decoded columns land on the owning GPU.
 5. **Record the pinned entry.** Raw column-major GPU entries store `data_batches_by_column` and `chunk_memory_spaces`; `chunk_memory_spaces[i]` is the owning space for chunk `i` across columns. Compression-enabled entries can instead store raw and compressed batches in `device_chunks`, with each chunk recording where it is stored.
 
@@ -183,6 +187,8 @@ The pin also survives OOM reschedule. When a partitioned task OOMs and is rebuil
 ## Cross-GPU Data Movement
 
 When an operator must consume data on GPU A that lives on GPU B (e.g., a hash join's probe side has chunks scattered across all GPUs), `lock_or_prepare_batch` (`src/pipeline/batch_lock_utils.hpp`) **clones the batch into the consumer's memory space under a shared (read) lock** via `read_only_data_batch::clone_to`. The source batch is never exclusively locked and never mutated: it stays resident on GPU B for consumers local to that device, concurrent readers proceed during the transfer, and the source drops back to the idle state as soon as the prepare completes — making it immediately downgrade-eligible. Source lifetime is ownership-driven: repositories and other tasks holding the batch keep it alive, and the consuming task releases its own pin on the original right after prepare, so a single-consumer source is freed as soon as its clone exists. The clone's allocation is charged to the consuming task's memory reservation, and the reservation estimator counts GPU inputs residing in a different memory space in `bytes_to_materialize_input`.
+
+A Simpatico-compressed GPU-tier pinned chunk takes a different route, because its cached table is views into the owner GPU's memory and has no uncompressed form to clone: the `compressed_device_representation` → `gpu_table_representation` converter copies the projected columns' compressed buffers to the consumer's GPU with `memory::enqueue_device_copy` and decodes them there. See [Compressed Pinning](compressed-pinning.md).
 
 Host- and disk-resident inputs intentionally keep **move semantics**: `lock_or_prepare_batch` upgrades them to the GPU in place, freeing the spilled copy — the common case is a single consumer re-materializing a downgraded batch.
 

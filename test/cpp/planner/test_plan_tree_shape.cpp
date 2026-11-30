@@ -18,8 +18,7 @@
  * @file test_plan_tree_shape.cpp
  * @brief Invariants of the physical plan tree after `create_plan` runs
  *        `insert_gpu_pipeline_operators` + `set_parent_ops`: scan leaves are replaced by
- *        GPU_SCAN, joins/aggregates/sorts carry their CONCAT/PARTITION/MERGE wrap chains,
- *        DELIM JOIN internal subtrees (`join`/`distinct_root`) are rewritten and tagged, and
+ *        GPU_SCAN, joins/aggregates/sorts carry their CONCAT/PARTITION/MERGE wrap chains, and
  *        every operator's `_parent_op` matches its position in the final tree.
  */
 
@@ -40,7 +39,6 @@
 #include "op/sirius_physical_column_data_scan.hpp"
 #include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_cte.hpp"
-#include "op/sirius_physical_delim_join.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_hash_join.hpp"
@@ -63,11 +61,15 @@
 #include <cudf/types.hpp>
 
 #include <catch.hpp>
+#include <duckdb/catalog/catalog.hpp>
+#include <duckdb/common/vector_operations/unary_executor.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/optimizer/cte_filter_pusher.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
+#include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 #include <duckdb/parser/parser.hpp>
+#include <duckdb/planner/expression/bound_aggregate_expression.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
@@ -91,6 +93,7 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -142,21 +145,23 @@ class scoped_temp_db_path {
 /// rolling back and restoring the optimizer settings) so a planner regression fails the
 /// test instead of silently skipping it. `also_disabled` adds case-specific optimizer exclusions.
 /// As in production, the generator gets the CTE reader proofs that Sirius's optimizer hooks
-/// captured with the plan, unless `with_cte_reader_proofs` is false.
+/// captured with the plan, unless `with_cte_reader_proofs` is false. `inspect_logical`, when set,
+/// sees the optimized logical plan the generator receives.
 duckdb::unique_ptr<sirius_physical_operator> generate_sirius_plan(
   Connection& con,
   const std::string& query,
-  const std::vector<OptimizerType>& also_disabled = {},
-  bool pre_resolve                                = true,
-  std::string* logical_plan_text                  = nullptr,
-  bool with_cte_reader_proofs                     = true)
+  const std::vector<OptimizerType>& also_disabled                    = {},
+  bool pre_resolve                                                   = true,
+  std::string* logical_plan_text                                     = nullptr,
+  bool with_cte_reader_proofs                                        = true,
+  std::function<void(LogicalOperator const&)> const& inspect_logical = {})
 {
   auto& context = *con.context;
 
   auto original_disabled = DBConfig::GetConfig(context).options.disabled_optimizers;
   auto& disabled         = DBConfig::GetConfig(context).options.disabled_optimizers;
-  // Keep STATISTICS_PROPAGATION disabled only for this shape-sensitive suite:
-  // disabling it lets the deliminator retain the DELIM_JOINs asserted below.
+  // STATISTICS_PROPAGATION is disabled only for this shape-sensitive suite: on these toy tables it
+  // changes plans asserted below (the SIP and shared-CTE cases lose their dynamic-filter wiring).
   disabled.insert(OptimizerType::IN_CLAUSE);
   disabled.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
   disabled.insert(OptimizerType::STATISTICS_PROPAGATION);
@@ -199,6 +204,7 @@ duckdb::unique_ptr<sirius_physical_operator> generate_sirius_plan(
     }
 
     if (logical_plan_text) { *logical_plan_text = plan->ToString(); }
+    if (inspect_logical) { inspect_logical(*plan); }
     sirius::planner::sirius_physical_plan_generator gen(context);
     if (with_cte_reader_proofs) { gen.cte_reader_proofs = std::move(cte_reader_proofs); }
     result = gen.create_plan(std::move(plan));
@@ -213,8 +219,7 @@ duckdb::unique_ptr<sirius_physical_operator> generate_sirius_plan(
   return result;
 }
 
-/// Visit every operator in the tree, including DELIM JOIN internal `join`/`distinct_root`
-/// subtrees (owned outside `children[]`).
+/// Visit every operator in the tree.
 template <typename Fn>
 void for_each_operator(sirius_physical_operator* root, const Fn& fn)
 {
@@ -222,12 +227,6 @@ void for_each_operator(sirius_physical_operator* root, const Fn& fn)
   fn(root);
   for (auto& child : root->children) {
     for_each_operator(child.get(), fn);
-  }
-  if (root->type == SiriusPhysicalOperatorType::LEFT_DELIM_JOIN ||
-      root->type == SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN) {
-    auto& delim = root->Cast<sirius::op::sirius_physical_delim_join>();
-    for_each_operator(delim.join.get(), fn);
-    for_each_operator(delim.distinct_root.get(), fn);
   }
 }
 
@@ -257,7 +256,7 @@ bool contains(sirius_physical_operator* root, const sirius_physical_operator* ta
   return found;
 }
 
-/// Render the tree (including delim-join internals) for failure diagnostics.
+/// Render the tree for failure diagnostics.
 void tree_to_string(sirius_physical_operator* root, int depth, std::ostringstream& out)
 {
   if (!root) { return; }
@@ -265,14 +264,6 @@ void tree_to_string(sirius_physical_operator* root, int depth, std::ostringstrea
       << sirius::op::SiriusPhysicalOperatorToString(root->type) << "\n";
   for (auto& child : root->children) {
     tree_to_string(child.get(), depth + 1, out);
-  }
-  if (root->type == SiriusPhysicalOperatorType::LEFT_DELIM_JOIN ||
-      root->type == SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN) {
-    auto& delim = root->Cast<sirius::op::sirius_physical_delim_join>();
-    out << std::string(static_cast<size_t>(depth + 1) * 2, ' ') << "(join)\n";
-    tree_to_string(delim.join.get(), depth + 2, out);
-    out << std::string(static_cast<size_t>(depth + 1) * 2, ' ') << "(distinct_root)\n";
-    tree_to_string(delim.distinct_root.get(), depth + 2, out);
   }
 }
 
@@ -297,8 +288,7 @@ duckdb::unique_ptr<duckdb::Expression> untranslatable_table_filter_expression()
   return expression;
 }
 
-/// Every operator's `_parent_op` must equal its position in the final tree; delim joins
-/// stamp their internal `join`/`distinct_root` subtrees with themselves as parent. A CTE's consumer
+/// Every operator's `_parent_op` must equal its position in the final tree. A CTE's consumer
 /// child (`children[1]`) inherits the CTE's parent because that child produces the CTE's output.
 void require_parent_links(sirius_physical_operator* op, sirius_physical_operator* expected_parent)
 {
@@ -313,12 +303,6 @@ void require_parent_links(sirius_physical_operator* op, sirius_physical_operator
   }
   for (auto& child : op->children) {
     require_parent_links(child.get(), op);
-  }
-  if (op->type == SiriusPhysicalOperatorType::LEFT_DELIM_JOIN ||
-      op->type == SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN) {
-    auto& delim = op->Cast<sirius::op::sirius_physical_delim_join>();
-    if (delim.join) { require_parent_links(delim.join.get(), op); }
-    if (delim.distinct_root) { require_parent_links(delim.distinct_root.get(), op); }
   }
 }
 
@@ -341,36 +325,6 @@ sirius_physical_operator* require_join_child_wrap(sirius_physical_operator* op,
 
   REQUIRE(partition->children.size() == 1);
   return partition->children[0].get();
-}
-
-/// Assert the delim-join invariants shared by both variants: the distinct chain is
-/// `MERGE_GROUP_BY -> PARTITION -> HASH_GROUP_BY` with the chain top tagged as owned by the
-/// delim join and `distinct` borrowing the chain bottom, and the internal join carries the
-/// standard CONCAT/PARTITION wrap on both children.
-void require_delim_join_common(sirius::op::sirius_physical_delim_join& delim)
-{
-  REQUIRE(delim.distinct_root);
-  auto* merge = delim.distinct_root.get();
-  REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_GROUP_BY);
-  CHECK(merge->owning_delim_join() == &delim);
-
-  REQUIRE(merge->children.size() == 1);
-  auto* partition = merge->children[0].get();
-  REQUIRE(partition->type == SiriusPhysicalOperatorType::PARTITION);
-  CHECK(partition->Cast<sirius::op::sirius_physical_partition>().exchange() != nullptr);
-
-  REQUIRE(partition->children.size() == 1);
-  auto* hgb = partition->children[0].get();
-  REQUIRE(hgb->type == SiriusPhysicalOperatorType::HASH_GROUP_BY);
-
-  // `distinct` always borrows the subtree bottom (the bare DISTINCT).
-  REQUIRE(delim.distinct != nullptr);
-  CHECK(static_cast<sirius_physical_operator*>(delim.distinct) == hgb);
-
-  REQUIRE(delim.join);
-  REQUIRE(delim.join->children.size() == 2);
-  require_join_child_wrap(delim.join->children[0].get(), delim.join.get(), /*is_build=*/false);
-  require_join_child_wrap(delim.join->children[1].get(), delim.join.get(), /*is_build=*/true);
 }
 
 /// The chain every DISTINCT shape without a carried column shares: one HASH_GROUP_BY with an empty
@@ -431,8 +385,6 @@ struct plan_tree_shape_fixture {
                "minimal.yaml";
     db  = sirius::test::open_sirius_db(_db_path.path().c_str(), cfg);
     con = std::make_unique<Connection>(*db);
-    // This suite checks the explicit DELIM_JOIN operator's wiring.
-    REQUIRE_FALSE(con->Query("SET delim_join_as_cte=false")->HasError());
 
     // big_left is larger so the optimizer keeps small_right as the build side.
     con->Query("CREATE TABLE big_left (id INTEGER, val INTEGER)");
@@ -448,11 +400,9 @@ struct plan_tree_shape_fixture {
     con->Query("CREATE TABLE small_c (ckey INTEGER, cother INTEGER)");
     con->Query("INSERT INTO small_c VALUES (0, 0), (1, 1)");
 
-    // parts/items reproduce TPC-H q17's RIGHT_DELIM_JOIN: the filter on the correlated
-    // table keeps the deliminator from rewriting the correlated aggregate into a plain
-    // join + group-by, and the items-side fan-out (20 rows per fk) plus the cardinality
-    // skew make the physical planner pick the RIGHT variant (tiny symmetric tables get
-    // a LEFT_DELIM_JOIN instead).
+    // parts/items carry TPC-H q17's shape: a correlated aggregate over the fact side of a
+    // filtered join, with 20 items per part. The filter on the outer rows keeps DuckDB's delim
+    // CTE in the plan.
     con->Query("CREATE TABLE parts (pk INTEGER, pname VARCHAR)");
     con->Query("INSERT INTO parts SELECT range, concat('p', range % 3) FROM range(500)");
     con->Query("CREATE TABLE items (fk INTEGER, qty INTEGER)");
@@ -983,68 +933,12 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
     CHECK(collect(plan.get(), SiriusPhysicalOperatorType::DYNAMIC_FILTER).empty());
   }
-
-  // This reproduces q17's delim shape: the correlated side builds from a DELIM_GET and wires only
-  // through opaque-build evidence, while the flat side wires an ordinary scan-route endpoint.
-  const std::string delim_query =
-    "SELECT SUM(i.qty) FROM items i, parts p WHERE p.pk = i.fk AND p.pname = 'p1' "
-    "AND i.qty < (SELECT 2 * AVG(i2.qty) FROM items i2 WHERE i2.fk = p.pk)";
-
-  SECTION("delim-scan build, filter on: the scan route binds inside the delim internals")
-  {
-    dynamic_filter_switch_guard switch_on(*con, /*enabled=*/true);
-    auto plan = generate_sirius_plan(*con, delim_query);
-    INFO(tree_to_string(plan.get()));
-
-    auto* node = find_first(plan.get(), SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN);
-    REQUIRE(node != nullptr);
-    auto& delim = node->Cast<sirius::op::sirius_physical_right_delim_join>();
-
-    auto endpoints = collect(plan.get(), SiriusPhysicalOperatorType::DYNAMIC_FILTER);
-    REQUIRE(endpoints.size() == 2);
-    auto const inside =
-      std::count_if(endpoints.begin(), endpoints.end(), [&](sirius_physical_operator* endpoint) {
-        return contains(delim.join.get(), endpoint);
-      });
-    CHECK(inside == 1);
-    for (auto* endpoint : endpoints) {
-      REQUIRE(endpoint->children.size() == 1);
-      CHECK(endpoint->children[0]->type == SiriusPhysicalOperatorType::GPU_SCAN);
-    }
-
-    std::vector<sirius::op::sirius_physical_hash_join*> armed_internal_joins;
-    for (auto* join_node : collect(delim.join.get(), SiriusPhysicalOperatorType::HASH_JOIN)) {
-      auto& internal_join = join_node->Cast<sirius::op::sirius_physical_hash_join>();
-      if (!internal_join.dynamic_filter_plan().probe_targets().empty()) {
-        armed_internal_joins.push_back(&internal_join);
-      }
-    }
-    REQUIRE(armed_internal_joins.size() == 1);
-    auto const& internal_targets =
-      armed_internal_joins.front()->dynamic_filter_plan().probe_targets();
-    REQUIRE(internal_targets.size() == 1);
-    CHECK(internal_targets[0].route_class == sirius::op::dynamic_filter_route_class::scan);
-    CHECK(internal_targets[0].accepts_zone_map_filters);
-
-    require_parent_links(plan.get(), /*expected_parent=*/nullptr);
-  }
-
-  SECTION("delim-scan build, filter off: no endpoint anywhere")
-  {
-    dynamic_filter_switch_guard switch_off(*con, /*enabled=*/false);
-    auto plan = generate_sirius_plan(*con, delim_query);
-    INFO(tree_to_string(plan.get()));
-
-    REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN) != nullptr);
-    CHECK(collect(plan.get(), SiriusPhysicalOperatorType::DYNAMIC_FILTER).empty());
-  }
 }
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - native CTE deduplication preserves build-filter evidence",
                  "[plan_tree_shape][isolated_context][dynamic_filter][cte_dedup]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   bool const enable_filter = GENERATE(false, true);
   // A per-connection SET: plans read the connection's operator-options snapshot, so writing the
   // shared config (dynamic_filter_switch_guard) no longer turns the filter off.
@@ -1056,8 +950,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   INFO(tree_to_string(plan.get()));
 
   REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::CTE) != nullptr);
-  REQUIRE(collect(plan.get(), SiriusPhysicalOperatorType::LEFT_DELIM_JOIN).empty());
-  REQUIRE(collect(plan.get(), SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN).empty());
 
   auto skip_projections = [](sirius_physical_operator* op) {
     while (op->type == SiriusPhysicalOperatorType::PROJECTION) {
@@ -1108,7 +1000,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - an IN subquery under a delim CTE plans as a SEMI join",
                  "[plan_tree_shape][isolated_context][dynamic_filter][mark_conversion]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   // TPC-H Q20 shape: an IN predicate inside the body of a correlated subquery's delim CTE.
   std::string logical_plan;
   auto plan = generate_sirius_plan(
@@ -1135,7 +1026,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - a NOT EXISTS subquery under a delim CTE plans as an ANTI join",
                  "[plan_tree_shape][isolated_context][dynamic_filter][mark_conversion]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   // A NOT EXISTS predicate (null-safe keys) inside the body of a correlated subquery's delim CTE.
   std::string logical_plan;
   auto plan = generate_sirius_plan(
@@ -1167,7 +1057,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - an EXISTS under a delim CTE builds on its small outer side",
                  "[plan_tree_shape][isolated_context][dynamic_filter][mark_conversion]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   bool const enable_filter = GENERATE(true, false);
   INFO("dynamic filters: " << enable_filter);
   sirius::test::scoped_sirius_setting filter_switch(*con, "enable_dynamic_filter", enable_filter);
@@ -1223,7 +1112,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - a join above a proven delim CTE filters the scans in its body",
                  "[plan_tree_shape][isolated_context][dynamic_filter][cte_body]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   dynamic_filter_switch_guard switch_on(*con, /*enabled=*/true);
   auto const with_proofs = GENERATE(true, false);
   INFO("with proofs: " << with_proofs);
@@ -1290,7 +1178,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - MARK joins DuckDB keeps are not converted under a delim CTE",
                  "[plan_tree_shape][isolated_context][mark_conversion]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   // Each query has a MARK join whose mark is not a bare filter: it is projected, sits inside an
   // OR, or is negated over keys that are not null-safe (NOT IN, <> ALL).
   auto const sql =
@@ -1403,7 +1290,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "mark conversion - a positional consumer of the mark filter keeps the join MARK",
                  "[plan_tree_shape][isolated_context][mark_conversion]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   auto const shape = GENERATE(as<std::string>{},
                               "projection above",
                               "identity projection map",
@@ -1451,7 +1337,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "mark conversion - a converted join builds on a small filtered outer side",
                  "[plan_tree_shape][isolated_context][dynamic_filter][mark_conversion]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   auto const shape = GENERATE(as<std::string>{},
                               "SEMI",
                               "ANTI",
@@ -1698,7 +1583,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - on native tables it matches DuckDB's own filter dependency",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   create_domain_filter_tables(*con);
   auto const sql = GENERATE(from_range(native_delim_cte_queries()));
   INFO(sql);
@@ -1727,7 +1611,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - Parquet scans are proven although DuckDB records nothing",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   scoped_file_removal const parquet{_db_path.path() + ".items.parquet"};
   REQUIRE_FALSE(con->Query("COPY items TO '" + parquet.path + "' (FORMAT parquet)")->HasError());
   auto plan = bind_unoptimized(*con,
@@ -1764,7 +1647,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - user CTEs named like DuckDB's delim CTEs are not proven",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   REQUIRE_FALSE(con
                   ->Query("CREATE TABLE t1 AS SELECT (i % 1000)::INTEGER AS b, i::INTEGER AS x "
                           "FROM range(20000) t(i)")
@@ -1794,7 +1676,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - a delim CTE named off its own table index is not proven",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   create_domain_filter_tables(*con);
   bool const rename_dedup = GENERATE(false, true);
   INFO((rename_dedup ? "dedup CTE renamed" : "delim CTE renamed"));
@@ -1814,7 +1695,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - DuckDB gets back exactly its own filter dependency",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   create_domain_filter_tables(*con);
   auto const sql = GENERATE(from_range(native_delim_cte_queries()));
   INFO(sql);
@@ -1857,7 +1737,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - DuckDB's pushes into delim CTEs survive loading Sirius",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   create_domain_filter_tables(*con);
   auto const gpu_execution = GENERATE(true, false);
   INFO("gpu_execution: " << gpu_execution);
@@ -1882,7 +1761,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - a subquery DuckDB cannot restrict is not proven",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   auto const sql = GENERATE(
     // A volatile expression in the subquery.
     std::string("SELECT p.pk FROM parts p WHERE p.pk IN (SELECT i.fk FROM items i WHERE i.qty > "
@@ -1911,7 +1789,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - the optimizer hooks' proofs mark the delim CTE's two reads",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   auto const with_proofs = GENERATE(true, false);
   INFO("with proofs: " << with_proofs);
   auto plan = generate_sirius_plan(
@@ -2596,7 +2473,7 @@ TEST_CASE_METHOD(
       actual_inputs.push_back(first->input_idx);
     }
     CHECK(actual_inputs == first_inputs);
-    CHECK(sirius::op::carried_inputs(aggregate.aggregate_slots) == first_inputs);
+    CHECK(sirius::op::make_carried_block_layout(aggregate.aggregate_slots).inputs == first_inputs);
     return &aggregate;
   };
 
@@ -2711,7 +2588,8 @@ TEST_CASE_METHOD(
     auto const* sum = std::get_if<sirius::op::plain_slot>(&aggregate.aggregate_slots[1]);
     REQUIRE(sum != nullptr);
     CHECK(sum->partial_idx == 0);
-    CHECK(sirius::op::carried_inputs(aggregate.aggregate_slots) == std::vector<int>{1});
+    CHECK(sirius::op::make_carried_block_layout(aggregate.aggregate_slots).inputs ==
+          std::vector<int>{1});
     // The local and PARTITION schemas are the partial layout, not the declared one.
     CHECK(hgb->get_types() == aggregate.local_types);
     auto* partition = find_first(plan.get(), SiriusPhysicalOperatorType::PARTITION);
@@ -2788,7 +2666,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - unsupported DISTINCT shapes are rejected at plan time",
-                 "[plan_tree_shape][isolated_context]")
+                 "[plan_tree_shape][isolated_context][distinct]")
 {
   // The builder's own guards throw duckdb::NotImplementedException specifically: SiriusContext
   // reports that type as an unsupported shape and logs the message, where a plain std::exception
@@ -2821,18 +2699,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     }
     FAIL("expected an exception containing: " << message_fragment);
   };
-
-  SECTION("DISTINCT ON under an ORDER BY names a specific row per group")
-  {
-    require_rejected("SELECT DISTINCT ON (id) id, val FROM big_left ORDER BY val",
-                     "DISTINCT ON with ORDER BY");
-  }
-
-  SECTION("a key term ahead of a carried column's term does not lift the ORDER BY refusal")
-  {
-    require_rejected("SELECT DISTINCT ON (id) id, val FROM big_left ORDER BY id, val",
-                     "DISTINCT ON with ORDER BY");
-  }
 
   SECTION("a collated distinct target is not a plain reference to any output column")
   {
@@ -2903,15 +2769,524 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                      "grouped FIRST is not supported over several grouping sets");
   }
 
-  SECTION("an ordered FIRST is refused when both aggregate rewriters leave it in place")
+  SECTION("an exported ordered FIRST state is refused")
   {
-    // EXPRESSION_REWRITER and AGGREGATE_FUNCTION_REWRITER each turn this into arg_min_null, which
-    // Sirius does not translate. With both off, the aggregate stays `first` with one bare-reference
-    // child.
+    // DuckDB rewrites neither to arg_min_null / arg_max_null when the state is exported.
+    require_rejected("SELECT id, first(val ORDER BY val) EXPORT_STATE FROM big_left GROUP BY id",
+                     "first() with an ORDER BY and EXPORT_STATE");
+    require_rejected("SELECT id, last(val ORDER BY val) EXPORT_STATE FROM big_left GROUP BY id",
+                     "An ORDER BY on an aggregate other than first()");
+  }
+
+  // DuckDB keeps the ORDER BY of an aggregate not marked order-insensitive, such as avg.
+  SECTION("an ORDER BY that can change a non-FIRST aggregate's result is refused")
+  {
+    auto const* query =
+      GENERATE("SELECT id, avg(val::DOUBLE ORDER BY val DESC) FROM big_left GROUP BY id",
+               "SELECT avg(val::DOUBLE ORDER BY id) FROM big_left",
+               "SELECT id, stddev_samp(val ORDER BY val DESC) FROM big_left GROUP BY id",
+               "SELECT id, sum(val::DOUBLE ORDER BY val DESC) FROM big_left GROUP BY id");
+    require_rejected(query, "An ORDER BY on an aggregate other than first()");
+  }
+
+  SECTION("an ORDER BY that cannot change a non-FIRST aggregate's result is dropped")
+  {
+    auto const* query =
+      GENERATE("SELECT id, avg(val ORDER BY val DESC) FROM big_left GROUP BY id",
+               "SELECT avg(val ORDER BY id) FROM big_left",
+               "SELECT id, avg(val::DECIMAL(10, 2) ORDER BY val DESC) FROM big_left GROUP BY id",
+               "SELECT id, avg(val::DOUBLE ORDER BY id) FROM big_left GROUP BY id");
+    INFO(query);
+    REQUIRE_NOTHROW(generate_sirius_plan(*con, query));
+  }
+
+  SECTION("a DISTINCT ON ORDER BY key over NOCASE, lower() or upper() is refused")
+  {
+    // DuckDB projects an explicit lower() or upper() key below the Distinct.
+    auto const* query =
+      GENERATE("SELECT DISTINCT ON (pk) pk, pname FROM parts ORDER BY pk, pname COLLATE NOCASE",
+               "SELECT DISTINCT ON (pk) pk, pname FROM parts ORDER BY pk, lower(pname)",
+               "SELECT DISTINCT ON (pk) pk, pname FROM parts ORDER BY pk, upper(pname) DESC");
+    require_rejected(query, "DISTINCT ON with a NOCASE-collated, lower() or upper() ORDER BY key");
+  }
+
+  SECTION("an ordered FIRST over a NOCASE, lower() or upper() key is refused")
+  {
+    auto const* query =
+      GENERATE("SELECT pk, first(pk ORDER BY pname COLLATE NOCASE) FROM parts GROUP BY pk",
+               "SELECT pk, last(pk ORDER BY lower(pname)) FROM parts GROUP BY pk",
+               "SELECT pk, first(pk ORDER BY upper(pname)) FROM parts GROUP BY pk",
+               "SELECT pk, first(pk ORDER BY pname COLLATE NOCASE), max(lower(pname)) FROM parts "
+               "GROUP BY pk");
+    require_rejected(query, "NOCASE-collated, lower() or upper() ORDER BY key");
+  }
+
+  // An overload registered under create_sort_key joins the built-in's catalog set, and DuckDB's
+  // rewrite then binds it for an INTEGER key. Decoded as the built-in, it would keep the smallest
+  // `val` where the overload ranks by -val.
+  SECTION("an ordered FIRST over a registered create_sort_key overload is refused")
+  {
+    con->context->RunFunctionInTransaction([&]() {
+      ScalarFunction negated_key(
+        "create_sort_key",
+        {LogicalType::INTEGER, LogicalType::VARCHAR},
+        LogicalType::BIGINT,
+        [](DataChunk& args, ExpressionState&, Vector& result) {
+          UnaryExecutor::Execute<int32_t, int64_t>(
+            args.data[0], result, args.size(), [](int32_t x) { return -int64_t{x}; });
+        });
+      CreateScalarFunctionInfo info(negated_key);
+      info.on_conflict = OnCreateConflict::ALTER_ON_CONFLICT;
+      Catalog::GetSystemCatalog(*con->context).CreateFunction(*con->context, info);
+    });
+    require_rejected("SELECT id, first(val ORDER BY val) FROM big_left GROUP BY id",
+                     "Unsupported expression in aggregate (falling back to CPU): create_sort_key");
+  }
+
+  SECTION("an ungrouped ordered FIRST is refused")
+  {
+    // The ungrouped operator takes the first row of each batch, which no ORDER BY steers.
+    require_rejected("SELECT first(val ORDER BY val) FROM big_left",
+                     "first() with an ORDER BY clause");
+  }
+
+  SECTION("two FIRSTs with different ORDER BYs are refused")
+  {
     require_rejected(
+      "SELECT id, first(val ORDER BY val), first(id ORDER BY val DESC) FROM big_left "
+      "GROUP BY id",
+      "first() with different ORDER BYs");
+  }
+
+  SECTION("an ordered FIRST over several grouping sets is refused")
+  {
+    require_rejected("SELECT id, first(val ORDER BY val) FROM big_left GROUP BY ROLLUP (id)",
+                     "grouped FIRST is not supported over several grouping sets");
+  }
+
+  SECTION("an ordered FIRST with a FILTER is refused")
+  {
+    // The decode keeps the FILTER, so the FIRST meets the same gate as an unordered one.
+    require_rejected(
+      "SELECT id, first(val ORDER BY val) FILTER (WHERE val > 0) FROM big_left GROUP BY id",
+      "Aggregate FILTER not supported on GPU");
+  }
+
+  SECTION("a nested aggregate ORDER BY key is refused")
+  {
+    auto create = con->Query("CREATE TABLE nested_order (id INTEGER, s STRUCT(x INTEGER))");
+    REQUIRE(create);
+    REQUIRE_FALSE(create->HasError());
+    require_rejected_any("SELECT id, first(id ORDER BY s) FROM nested_order GROUP BY id",
+                         "is unsupported in an aggregate ORDER BY");
+  }
+
+  SECTION("a sort key DuckDB moved below the aggregate falls back when another aggregate reads it")
+  {
+    // The shared create_sort_key is also max()'s input, so it cannot become the FIRSTs' key
+    // columns.
+    require_rejected(
+      "SELECT id, first(val ORDER BY val), first(id ORDER BY val), "
+      "max(create_sort_key(val, 'ASC NULLS LAST')) FROM big_left GROUP BY id",
+      "create_sort_key");
+  }
+
+  SECTION("an arg_min_null with its own ORDER BY is not decoded")
+  {
+    // That ORDER BY breaks ties on the sort key, which a decoded FIRST would drop.
+    require_rejected(
+      "SELECT id % 2 AS g, arg_min_null(val, create_sort_key(val, 'ASC NULLS LAST') ORDER BY id) "
+      "FROM big_left GROUP BY id % 2",
+      "create_sort_key");
+  }
+
+  SECTION("an arg_max_null with its own ORDER BY is not decoded")
+  {
+    require_rejected(
+      "SELECT id % 2 AS g, arg_max_null(val, create_sort_key(val, 'ASC NULLS LAST') ORDER BY id) "
+      "FROM big_left GROUP BY id % 2",
+      "create_sort_key");
+  }
+
+  SECTION("a FIRST and a LAST over one ORDER BY are two orders")
+  {
+    // Both rewrites read one shared sort key; once inlined and decoded, LAST's order is reversed.
+    require_rejected(
+      "SELECT id, first(val ORDER BY val), last(val ORDER BY val) FROM big_left GROUP BY id",
+      "first() with different ORDER BYs");
+  }
+
+  SECTION("an ungrouped ordered LAST is refused")
+  {
+    require_rejected("SELECT last(val ORDER BY val) FROM big_left",
+                     "first() with an ORDER BY clause");
+  }
+
+  SECTION("an unordered LAST still falls back")
+  {
+    require_rejected("SELECT id, last(val) FROM big_left GROUP BY id", "last");
+  }
+}
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - an ordered FIRST carries its ORDER BY keys",
+                 "[plan_tree_shape][isolated_context][distinct]")
+{
+  using sirius::op::order_key;
+  constexpr auto ascending  = cudf::order::ASCENDING;
+  constexpr auto descending = cudf::order::DESCENDING;
+  // DuckDB sorts NULLs last by default; cuDF's frame reverses a descending key's null order.
+  constexpr auto nulls_last_ascending  = cudf::null_order::AFTER;
+  constexpr auto nulls_last_descending = cudf::null_order::BEFORE;
+
+  // The local aggregate's FIRST slots, the merge above it, and the carried block they share.
+  struct ordered_chain {
+    sirius::op::sirius_physical_grouped_aggregate const* local;
+    sirius::op::carried_block_layout block;
+    std::vector<sirius::op::first_slot> firsts;
+  };
+  auto require_ordered_chain = [](sirius_physical_operator* plan) {
+    auto* merge = find_first(plan, SiriusPhysicalOperatorType::MERGE_GROUP_BY);
+    REQUIRE(merge != nullptr);
+    auto const& merge_op = merge->Cast<sirius::op::sirius_physical_grouped_aggregate_merge>();
+    // The order keys trail the FIRST columns, so the merge must drop them.
+    CHECK_FALSE(merge_op.partials_are_output());
+    auto* hgb = find_first(plan, SiriusPhysicalOperatorType::HASH_GROUP_BY);
+    REQUIRE(hgb != nullptr);
+    auto const& local = hgb->Cast<sirius::op::sirius_physical_grouped_aggregate>();
+    ordered_chain chain{&local, sirius::op::make_carried_block_layout(local.aggregate_slots), {}};
+    for (auto const& slot : local.aggregate_slots) {
+      if (auto const* first = std::get_if<sirius::op::first_slot>(&slot)) {
+        chain.firsts.push_back(*first);
+      }
+    }
+    CHECK(merge_op.partial_layout().num_carried() == chain.block.inputs.size());
+    CHECK(hgb->get_types() == local.local_types);
+    CHECK(local.local_types.size() == local.partial_layout().num_columns());
+    return chain;
+  };
+
+  SECTION("the GROUP BY form is decoded from arg_min_null")
+  {
+    // Columns: id 0, the FIRST's value 1, its ORDER BY key 2.
+    auto plan = generate_sirius_plan(
+      *con, "SELECT id, first(val ORDER BY val DESC) FROM big_left GROUP BY id");
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    CHECK(chain.local->cudf_aggregates.empty());
+    REQUIRE(chain.firsts.size() == 1);
+    CHECK(chain.firsts[0].input_idx == 1);
+    CHECK(
+      chain.firsts[0].order ==
+      std::vector<order_key>{
+        {.input_idx = 2, .column_order = descending, .null_precedence = nulls_last_descending}});
+    CHECK(chain.block.inputs == std::vector<int>{1, 2});
+    CHECK(chain.block.order.positions == std::vector<cudf::size_type>{1});
+  }
+
+  SECTION("with both aggregate rewriters off the ORDER BY arrives on the FIRST")
+  {
+    auto plan = generate_sirius_plan(
+      *con,
       "SELECT id, first(val ORDER BY val DESC) FROM big_left GROUP BY id",
-      "first() with an ORDER BY clause",
       {OptimizerType::EXPRESSION_REWRITER, OptimizerType::AGGREGATE_FUNCTION_REWRITER});
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 1);
+    CHECK(
+      chain.firsts[0].order ==
+      std::vector<order_key>{
+        {.input_idx = 2, .column_order = descending, .null_precedence = nulls_last_descending}});
+  }
+
+  SECTION("with both aggregate rewriters off a FIRST ordered by its group key is unordered")
+  {
+    // Only the hoist's own Simplify removes the key here; without it the list loses the shortcut.
+    auto plan = generate_sirius_plan(
+      *con,
+      "SELECT id, first(val ORDER BY id) FROM big_left GROUP BY id",
+      {OptimizerType::EXPRESSION_REWRITER, OptimizerType::AGGREGATE_FUNCTION_REWRITER});
+    INFO(tree_to_string(plan.get()));
+    auto* merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_GROUP_BY);
+    REQUIRE(merge != nullptr);
+    CHECK(merge->Cast<sirius::op::sirius_physical_grouped_aggregate_merge>().partials_are_output());
+    auto* hgb = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY);
+    REQUIRE(hgb != nullptr);
+    CHECK(sirius::op::make_carried_block_layout(
+            hgb->Cast<sirius::op::sirius_physical_grouped_aggregate>().aggregate_slots)
+            .order.empty());
+  }
+
+  SECTION("with both aggregate rewriters off FIRSTs sharing an ORDER BY project its key once")
+  {
+    // Columns: id 0, the first FIRST's value 1, the shared key 2, the second FIRST's value 3.
+    auto plan = generate_sirius_plan(
+      *con,
+      "SELECT id, first(val ORDER BY val), first(id ORDER BY val) FROM big_left GROUP BY id",
+      {OptimizerType::EXPRESSION_REWRITER, OptimizerType::AGGREGATE_FUNCTION_REWRITER});
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 2);
+    CHECK(chain.firsts[0].order == chain.firsts[1].order);
+    CHECK(chain.block.inputs == std::vector<int>{1, 3, 2});
+    CHECK(chain.block.order.positions == std::vector<cudf::size_type>{2});
+  }
+
+  SECTION("a user-written arg_min_null over create_sort_key is decoded")
+  {
+    // Columns: id 0, the value 1, the key 2. DESC NULLS FIRST maps to cuDF's AFTER.
+    auto plan =
+      generate_sirius_plan(*con,
+                           "SELECT id, arg_min_null(val, create_sort_key(val, 'DESC NULLS "
+                           "FIRST')) FROM big_left GROUP BY id");
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 1);
+    CHECK(
+      chain.firsts[0].order ==
+      std::vector<order_key>{
+        {.input_idx = 2, .column_order = descending, .null_precedence = cudf::null_order::AFTER}});
+  }
+
+  SECTION("an ordered LAST is a FIRST under the reversed direction and NULL placement")
+  {
+    auto const require_last = [&](std::string const& modifiers,
+                                  cudf::order column_order,
+                                  cudf::null_order null_precedence) {
+      auto const query =
+        "SELECT id, last(val ORDER BY val " + modifiers + ") FROM big_left GROUP BY id";
+      INFO(query);
+      auto plan = generate_sirius_plan(*con, query);
+      INFO(tree_to_string(plan.get()));
+      auto const chain = require_ordered_chain(plan.get());
+      REQUIRE(chain.firsts.size() == 1);
+      CHECK(chain.firsts[0].order ==
+            std::vector<order_key>{
+              {.input_idx = 2, .column_order = column_order, .null_precedence = null_precedence}});
+    };
+    // ASC NULLS LAST -> DESC NULLS FIRST, and so on; cuDF's AFTER is DuckDB's NULLS FIRST under
+    // DESC.
+    require_last("", descending, cudf::null_order::AFTER);
+    require_last("DESC", ascending, cudf::null_order::BEFORE);
+    require_last("NULLS FIRST", descending, nulls_last_descending);
+    require_last("DESC NULLS FIRST", ascending, nulls_last_ascending);
+  }
+
+  SECTION("LASTs sharing an ORDER BY get the key DuckDB moved below the aggregate")
+  {
+    bool key_below_aggregate = false;
+    auto const inspect       = [&](LogicalOperator const& root) {
+      auto const* node = &root;
+      while (node->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+             !node->children.empty()) {
+        node = node->children[0].get();
+      }
+      REQUIRE(node->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+      REQUIRE(node->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION);
+      for (auto const& expression : node->children[0]->expressions) {
+        if (expression->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+            expression->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+              "create_sort_key") {
+          key_below_aggregate = true;
+        }
+      }
+      for (auto const& expression : node->expressions) {
+        auto const& aggregate = expression->Cast<BoundAggregateExpression>();
+        CHECK(aggregate.Function().GetName().GetIdentifierName() == "arg_max_null");
+        CHECK(aggregate.GetChildren()[1]->GetExpressionClass() == ExpressionClass::BOUND_REF);
+      }
+    };
+    auto plan = generate_sirius_plan(
+      *con,
+      "SELECT id, last(val ORDER BY val), last(id ORDER BY val) FROM big_left GROUP BY id",
+      {},
+      true,
+      nullptr,
+      true,
+      inspect);
+    CHECK(key_below_aggregate);
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 2);
+    CHECK(chain.firsts[0].order == chain.firsts[1].order);
+    CHECK(
+      chain.firsts[0].order ==
+      std::vector<order_key>{
+        {.input_idx = 2, .column_order = descending, .null_precedence = cudf::null_order::AFTER}});
+  }
+
+  SECTION("a LAST and a FIRST under the reversed order share one row")
+  {
+    auto plan =
+      generate_sirius_plan(*con,
+                           "SELECT id, last(val ORDER BY val), first(id ORDER BY val DESC "
+                           "NULLS FIRST) FROM big_left GROUP BY id");
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 2);
+    CHECK(chain.firsts[0].order == chain.firsts[1].order);
+  }
+
+  // The LASTs' shared sort key is inlined over `val`, which the FIRST's own key already projects.
+  SECTION("LASTs sharing an ORDER BY and a FIRST under the reversed order share one row")
+  {
+    auto const require_one_order = [&](std::string const& query) {
+      INFO(query);
+      auto plan = generate_sirius_plan(*con, query);
+      INFO(tree_to_string(plan.get()));
+      auto const chain = require_ordered_chain(plan.get());
+      REQUIRE(chain.firsts.size() == 3);
+      CHECK(chain.firsts[0].order == chain.firsts[1].order);
+      CHECK(chain.firsts[0].order == chain.firsts[2].order);
+    };
+    require_one_order(
+      "SELECT id, last(val ORDER BY val), last(id ORDER BY val), first(id ORDER BY val DESC NULLS "
+      "FIRST) FROM big_left GROUP BY id");
+    require_one_order(
+      "SELECT id, first(val ORDER BY val), first(id ORDER BY val), last(id ORDER BY val DESC NULLS "
+      "FIRST) FROM big_left GROUP BY id");
+  }
+
+  SECTION("an ordered FIRST or LAST with DISTINCT is decoded without it")
+  {
+    // DuckDB passes DISTINCT through its rewrite, which the GPU refuses on anything but COUNT.
+    auto const require_decoded = [&](std::string const& query, cudf::null_order null_precedence) {
+      INFO(query);
+      auto plan = generate_sirius_plan(*con, query);
+      INFO(tree_to_string(plan.get()));
+      auto const chain = require_ordered_chain(plan.get());
+      REQUIRE(chain.firsts.size() == 1);
+      CHECK(chain.firsts[0].order ==
+            std::vector<order_key>{
+              {.input_idx = 2, .column_order = descending, .null_precedence = null_precedence}});
+    };
+    require_decoded("SELECT id, first(DISTINCT val ORDER BY val DESC) FROM big_left GROUP BY id",
+                    nulls_last_descending);
+    require_decoded("SELECT id, last(DISTINCT val ORDER BY val) FROM big_left GROUP BY id",
+                    cudf::null_order::AFTER);
+  }
+
+  SECTION("an ordered FIRST beside a SUM carries its key after the FIRST")
+  {
+    // Columns: id 0, the FIRST's value 1, its key 2, the SUM's input 3.
+    auto plan = generate_sirius_plan(
+      *con, "SELECT id, first(val ORDER BY val), sum(val) FROM big_left GROUP BY id");
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    CHECK(chain.local->cudf_aggregates ==
+          std::vector<cudf::aggregation::Kind>{cudf::aggregation::Kind::SUM});
+    CHECK(chain.block.inputs == std::vector<int>{1, 2});
+    CHECK(chain.block.order.positions == std::vector<cudf::size_type>{1});
+    CHECK(chain.block.order.column_order == std::vector<cudf::order>{ascending});
+    CHECK(chain.block.order.null_precedence == std::vector<cudf::null_order>{nulls_last_ascending});
+  }
+
+  SECTION("FIRSTs sharing an ORDER BY get the key DuckDB moved below the aggregate")
+  {
+    // The common-subexpression pass projects the one create_sort_key both rewrites share, so the
+    // planner must inline it; the logical check fails if DuckDB stops producing that shape.
+    bool key_below_aggregate = false;
+    auto const inspect       = [&](LogicalOperator const& root) {
+      auto const* node = &root;
+      while (node->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY &&
+             !node->children.empty()) {
+        node = node->children[0].get();
+      }
+      REQUIRE(node->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+      REQUIRE(node->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION);
+      for (auto const& expression : node->children[0]->expressions) {
+        if (expression->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+            expression->Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() ==
+              "create_sort_key") {
+          key_below_aggregate = true;
+        }
+      }
+      for (auto const& expression : node->expressions) {
+        auto const& aggregate = expression->Cast<BoundAggregateExpression>();
+        CHECK(aggregate.Function().GetName().GetIdentifierName() == "arg_min_null");
+        CHECK(aggregate.GetChildren()[1]->GetExpressionClass() == ExpressionClass::BOUND_REF);
+      }
+    };
+    auto plan = generate_sirius_plan(
+      *con,
+      "SELECT id, first(val ORDER BY val), first(id ORDER BY val) FROM big_left GROUP BY id",
+      {},
+      true,
+      nullptr,
+      true,
+      inspect);
+    CHECK(key_below_aggregate);
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 2);
+    CHECK(chain.firsts[0].order.size() == 1);
+    CHECK(chain.firsts[0].order == chain.firsts[1].order);
+    CHECK(chain.firsts[0].order[0].column_order == ascending);
+    CHECK(chain.block.order.positions == std::vector<cudf::size_type>{2});
+  }
+
+  SECTION("FIRSTs sharing a two-key ORDER BY keep both keys")
+  {
+    auto plan =
+      generate_sirius_plan(*con,
+                           "SELECT id % 2 AS g, first(val ORDER BY val, id DESC), "
+                           "first(id ORDER BY val, id DESC) FROM big_left GROUP BY id % 2");
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 2);
+    REQUIRE(chain.firsts[0].order.size() == 2);
+    CHECK(chain.firsts[0].order == chain.firsts[1].order);
+    CHECK(chain.firsts[0].order[0].column_order == ascending);
+    CHECK(chain.firsts[0].order[1].column_order == descending);
+    CHECK(chain.firsts[0].order[1].null_precedence == nulls_last_descending);
+    CHECK(chain.block.order.positions == std::vector<cudf::size_type>{2, 3});
+  }
+
+  SECTION("an unordered FIRST rides the ordered FIRST's row")
+  {
+    // Columns: id 0, the ordered FIRST's value 1, its key 2, the unordered FIRST's value 3.
+    auto plan = generate_sirius_plan(
+      *con, "SELECT id, first(val ORDER BY val), first(id) FROM big_left GROUP BY id");
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 2);
+    CHECK(chain.firsts[1].order.empty());
+    CHECK(chain.block.inputs == std::vector<int>{1, 3, 2});
+    CHECK(chain.block.order.positions == std::vector<cudf::size_type>{2});
+  }
+
+  SECTION("a GROUP BY FIRST ordered by its key is unordered")
+  {
+    // The optimizer drops an ORDER BY term that is a group key before it rewrites the FIRST.
+    auto plan =
+      generate_sirius_plan(*con, "SELECT id, first(val ORDER BY id) FROM big_left GROUP BY id");
+    INFO(tree_to_string(plan.get()));
+    auto* merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_GROUP_BY);
+    REQUIRE(merge != nullptr);
+    CHECK(merge->Cast<sirius::op::sirius_physical_grouped_aggregate_merge>().partials_are_output());
+    auto* hgb = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY);
+    REQUIRE(hgb != nullptr);
+    CHECK(sirius::op::make_carried_block_layout(
+            hgb->Cast<sirius::op::sirius_physical_grouped_aggregate>().aggregate_slots)
+            .order.empty());
+  }
+
+  SECTION("DISTINCT ON orders its carried column")
+  {
+    // `ORDER BY id, val` simplifies to `val`: a key term is constant within its group.
+    auto const* query = GENERATE("SELECT DISTINCT ON (id) id, val FROM big_left ORDER BY val",
+                                 "SELECT DISTINCT ON (id) id, val FROM big_left ORDER BY id, val");
+    CAPTURE(query);
+    auto plan = generate_sirius_plan(*con, query);
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    CHECK(chain.local->group_idx == std::vector<int>{0});
+    REQUIRE(chain.firsts.size() == 1);
+    CHECK(chain.firsts[0].input_idx == 1);
+    CHECK(chain.firsts[0].order ==
+          std::vector<order_key>{
+            {.input_idx = 1, .column_order = ascending, .null_precedence = nulls_last_ascending}});
+    CHECK(chain.block.inputs == std::vector<int>{1, 1});
   }
 }
 
@@ -2986,78 +3361,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(probe == MemoryBarrierType::FULL);
     CHECK(build == MemoryBarrierType::FULL);
   }
-
-  SECTION("RIGHT_DELIM_JOIN: the inner join is sized from its build side")
-  {
-    auto plan = generate_sirius_plan(
-      *con,
-      "SELECT SUM(i.qty) FROM items i, parts p WHERE p.pk = i.fk AND p.pname = 'p1' "
-      "AND i.qty < (SELECT 2 * AVG(i2.qty) FROM items i2 WHERE i2.fk = p.pk)");
-    INFO(tree_to_string(plan.get()));
-    auto* node = find_first(plan.get(), SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN);
-    REQUIRE(node != nullptr);
-    auto& delim = node->Cast<sirius::op::sirius_physical_right_delim_join>();
-    REQUIRE(delim.join);
-    auto const [probe, build] = barriers(delim.join.get());
-    CHECK(probe == MemoryBarrierType::PARTIAL);
-    CHECK(build == MemoryBarrierType::FULL);
-  }
-}
-
-TEST_CASE_METHOD(plan_tree_shape_fixture,
-                 "plan tree shape - delim join internal subtrees are rewritten and tagged",
-                 "[plan_tree_shape][isolated_context]")
-{
-  SECTION("RIGHT_DELIM_JOIN: partition_join points at the build-side PARTITION")
-  {
-    // TPC-H q17 shape: correlated aggregate whose outer is a filtered join.
-    auto plan = generate_sirius_plan(
-      *con,
-      "SELECT SUM(i.qty) FROM items i, parts p WHERE p.pk = i.fk AND p.pname = 'p1' "
-      "AND i.qty < (SELECT 2 * AVG(i2.qty) FROM items i2 WHERE i2.fk = p.pk)");
-    INFO(tree_to_string(plan.get()));
-
-    auto* node = find_first(plan.get(), SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN);
-    REQUIRE(node != nullptr);
-    auto& delim = node->Cast<sirius::op::sirius_physical_right_delim_join>();
-    require_delim_join_common(delim);
-
-    // partition_join is the build-side PARTITION freshly planted by wrap_join.
-    auto* build_concat = delim.join->children[1].get();
-    REQUIRE(build_concat->type == SiriusPhysicalOperatorType::CONCAT);
-    REQUIRE(!build_concat->children.empty());
-    auto* build_partition = build_concat->children[0].get();
-    REQUIRE(build_partition->type == SiriusPhysicalOperatorType::PARTITION);
-    CHECK(static_cast<sirius_physical_operator*>(delim.partition_join) == build_partition);
-
-    // The build-side placeholder DUMMY_SCAN carries no runtime data and stays un-wrapped.
-    auto* dummy = find_first(delim.join.get(), SiriusPhysicalOperatorType::DUMMY_SCAN);
-    REQUIRE(dummy != nullptr);
-    CHECK(dummy->children.empty());
-  }
-
-  SECTION("LEFT_DELIM_JOIN: the cached chunk scan sits under the probe-side wrap")
-  {
-    // TPC-H q21 shape: the mixed-comparison EXISTS keeps the deliminator away and its
-    // semi-join decorrelation is a join type the GPU wrap chain supports (a `<` scalar
-    // correlation would decorrelate to a SINGLE join, which sirius_physical_concat
-    // rejects and production falls back to CPU for).
-    auto plan = generate_sirius_plan(
-      *con,
-      "SELECT l.id FROM big_left l "
-      "WHERE EXISTS (SELECT 1 FROM small_right r WHERE r.rid = l.id AND r.other < l.val)");
-    INFO(tree_to_string(plan.get()));
-
-    auto* node = find_first(plan.get(), SiriusPhysicalOperatorType::LEFT_DELIM_JOIN);
-    REQUIRE(node != nullptr);
-    auto& delim = node->Cast<sirius::op::sirius_physical_left_delim_join>();
-    require_delim_join_common(delim);
-
-    // The cached chunk scan (filled at runtime by the delim join's fan-out) is buried under
-    // the internal join's probe-side CONCAT/PARTITION chain.
-    REQUIRE(delim.column_data_scan != nullptr);
-    CHECK(contains(delim.join->children[0].get(), delim.column_data_scan));
-  }
 }
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
@@ -3067,12 +3370,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   const std::string queries[] = {
     "SELECT * FROM big_left l JOIN small_right r ON l.id = r.rid",
     "SELECT val, count(*) FROM big_left GROUP BY val ORDER BY val",
-    // RIGHT and LEFT delim joins: parent stamping must descend into the internal
-    // `join`/`distinct_root` subtrees.
-    "SELECT SUM(i.qty) FROM items i, parts p WHERE p.pk = i.fk AND p.pname = 'p1' "
-    "AND i.qty < (SELECT 2 * AVG(i2.qty) FROM items i2 WHERE i2.fk = p.pk)",
-    "SELECT l.id FROM big_left l "
-    "WHERE EXISTS (SELECT 1 FROM small_right r WHERE r.rid = l.id AND r.other < l.val)",
   };
 
   for (const auto& query : queries) {
@@ -3081,8 +3378,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
       auto plan = generate_sirius_plan(*con, query);
       INFO(tree_to_string(plan.get()));
 
-      // Root has no parent; every other operator's parent is its tree position, including
-      // the delim-join internal subtrees.
+      // Root has no parent; every other operator's parent is its tree position.
       require_parent_links(plan.get(), /*expected_parent=*/nullptr);
 
       // The sink contract PARTITION's build_pipelines relies on: its tree child terminates
@@ -3219,7 +3515,8 @@ duckdb::unique_ptr<sirius::op::sirius_physical_grouped_aggregate> make_wrap_grou
     sirius::ast::aggregate{sirius::aggregate_id::sum,
                            std::move(sum_arguments),
                            sirius::logical_type::make(sirius::type_id::BIGINT),
-                           /*distinct=*/false}));
+                           /*distinct=*/false,
+                           /*order=*/{}}));
   auto aggregate =
     duckdb::make_uniq<sirius::op::sirius_physical_grouped_aggregate>(std::move(output_types),
                                                                      std::move(expressions),
@@ -3321,37 +3618,6 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto* partition = plan->children[0].get();
     REQUIRE(partition->type == SiriusPhysicalOperatorType::PARTITION);
     CHECK(!partition->has_physical_overrides());
-  }
-
-  SECTION("delim-distinct partitions stay sidecar-free")
-  {
-    // The propagation delim case restores `distinct_root` in place, so the distinct chain never
-    // carries a sidecar; the wrap must not invent one.
-    auto delim = duckdb::make_uniq<sirius::op::test_delim_join>(
-      SiriusPhysicalOperatorType::LEFT_DELIM_JOIN,
-      wrap_integer_types(1),
-      make_projection_leaf(1),
-      duckdb::vector<duckdb::const_reference<sirius_physical_operator>>{},
-      /*estimated_cardinality=*/1,
-      duckdb::optional_idx());
-    delim->distinct_root = make_wrap_grouped_aggregate(make_projection_leaf(2));
-    delim->children.push_back(make_projection_leaf(1));
-    duckdb::unique_ptr<sirius_physical_operator> plan = std::move(delim);
-
-    gen.insert_gpu_pipeline_operators(plan);
-
-    auto& delim_ref = plan->Cast<sirius::op::sirius_physical_delim_join>();
-    CHECK_FALSE(delim_ref.declared_output_schema_is_runtime_schema());
-    REQUIRE(delim_ref.distinct_root);
-    auto* merge = delim_ref.distinct_root.get();
-    REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_GROUP_BY);
-    CHECK(!merge->has_physical_overrides());
-    REQUIRE(merge->children.size() == 1);
-    auto* partition = merge->children[0].get();
-    REQUIRE(partition->type == SiriusPhysicalOperatorType::PARTITION);
-    CHECK(!partition->has_physical_overrides());
-    REQUIRE(partition->children.size() == 1);
-    CHECK(partition->children[0]->type == SiriusPhysicalOperatorType::HASH_GROUP_BY);
   }
 }
 
@@ -3457,42 +3723,13 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 }
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
-                 "plan tree shape - admission scan walk reaches delim join subtrees",
-                 "[plan_tree_shape][gpu_admission][isolated_context]")
-{
-  // GPU admission sizes a query from its scans' estimated_cardinality, so a scan it cannot
-  // see is a scan whose bytes are not counted — under-estimating the query and admitting it
-  // onto too few GPUs. DELIM JOIN owns `join`/`distinct_root` outside `children[]`, so a walk
-  // over `children` alone misses everything inside them.
-  //
-  // Cross-check planner::collect_gpu_scans against this suite's independently written
-  // for_each_operator: the two descend the tree separately and must agree.
-  auto plan = generate_sirius_plan(
-    *con,
-    "SELECT SUM(i.qty) FROM items i, parts p WHERE p.pk = i.fk AND p.pname = 'p1' "
-    "AND i.qty < (SELECT 2 * AVG(i2.qty) FROM items i2 WHERE i2.fk = p.pk)");
-  INFO(tree_to_string(plan.get()));
-
-  REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN) != nullptr);
-
-  auto const expected = collect(plan.get(), SiriusPhysicalOperatorType::GPU_SCAN);
-  REQUIRE_FALSE(expected.empty());
-
-  std::vector<const sirius_physical_operator*> found;
-  sirius::planner::collect_gpu_scans(*plan, found);
-
-  CHECK(found.size() == expected.size());
-  for (auto const* op : expected) {
-    CHECK(std::find(found.begin(), found.end(), op) != found.end());
-  }
-}
-
-TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "plan tree shape - admission scan walk agrees on a plain join",
                  "[plan_tree_shape][gpu_admission][isolated_context]")
 {
-  // Baseline: with no operator holding subtrees outside children[], both walks agree
-  // trivially. Guards against a descent that double-counts.
+  // GPU admission sizes a query from its scans' estimated_cardinality. Cross-check
+  // planner::collect_gpu_scans against this suite's independently written for_each_operator:
+  // the two descend the tree separately and must agree. Guards against a descent that
+  // double-counts.
   auto plan =
     generate_sirius_plan(*con, "SELECT b.val FROM big_left b, small_right s WHERE b.id = s.rid");
   INFO(tree_to_string(plan.get()));
