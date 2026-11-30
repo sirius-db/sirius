@@ -23,19 +23,13 @@
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
-#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_operator_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/operator/logical_materialized_cte.hpp"
-#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb_table_identity.hpp"
 #include "helper/type_conversions.hpp"
@@ -45,6 +39,7 @@
 #include "planner/scan_source_names.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
+#include "planner/sirius_plan_rewrite_utils.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 
@@ -53,7 +48,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <string>
+#include <string_view>
 #include <vector>
 
 namespace sirius::planner {
@@ -69,21 +64,11 @@ using duckdb::LogicalOperatorType;
 using duckdb::LogicalType;
 using duckdb::ProjectionIndex;
 using duckdb::unique_ptr;
+using namespace sirius::planner::flat;     // NOLINT(google-build-using-namespace)
+using namespace sirius::planner::rewrite;  // NOLINT(google-build-using-namespace)
 
-unique_ptr<Expression> column(LogicalType const& type, ColumnBinding binding)
-{
-  return duckdb::make_uniq<duckdb::BoundColumnRefExpression>(type, binding);
-}
-
-bool is_column(Expression const& expression)
-{
-  return expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
-}
-
-ColumnBinding binding_of(Expression const& expression)
-{
-  return expression.Cast<duckdb::BoundColumnRefExpression>().Binding();
-}
+/// Column names of the outer rows' CTE, and the CTE's own name, are this followed by a number.
+constexpr std::string_view rows_prefix = "__sirius_exists_rows_";
 
 /// The pieces of a correlated `EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)` as DuckDB
 /// decorrelated it. Either comparison may also be its null-safe form (`IS [NOT] DISTINCT FROM`).
@@ -117,21 +102,6 @@ correlation classify(ExpressionType comparison, exists_match& match)
       return correlation::value;
     default: return correlation::other;
   }
-}
-
-/// @p binding followed down through plain-column @p projections (outermost first).
-std::optional<ColumnBinding> see_through(
-  std::vector<duckdb::LogicalProjection const*> const& projections, ColumnBinding binding)
-{
-  for (auto const* projection : projections) {
-    if (!(binding.table_index == projection->table_index)) { continue; }
-    if (binding.column_index >= projection->expressions.size() ||
-        !is_column(*projection->expressions[binding.column_index])) {
-      return std::nullopt;
-    }
-    binding = binding_of(*projection->expressions[binding.column_index]);
-  }
-  return binding;
 }
 
 /// Integer keys, and a value whose MIN/MAX order agrees with `<>`: integers, fixed-point and
@@ -223,38 +193,11 @@ struct subquery {
   bool value_null_safe = false;
 };
 
-unique_ptr<Expression> unary(ExpressionType type, unique_ptr<Expression> operand)
-{
-  auto result = duckdb::make_uniq<duckdb::BoundOperatorExpression>(type, LogicalType::BOOLEAN);
-  result->GetChildrenMutable().push_back(std::move(operand));
-  return result;
-}
-
-unique_ptr<Expression> both(ExpressionType type, unique_ptr<Expression> a, unique_ptr<Expression> b)
-{
-  if (!a) { return b; }
-  return duckdb::make_uniq<duckdb::BoundConjunctionExpression>(type, std::move(a), std::move(b));
-}
-
 unique_ptr<Expression> compare(ExpressionType type,
                                unique_ptr<Expression> a,
                                unique_ptr<Expression> b)
 {
   return duckdb::BoundComparisonExpression::Create(type, std::move(a), std::move(b));
-}
-
-/// A read of the CTE @p cte_index, which holds the rows of @p outer.
-unique_ptr<duckdb::LogicalCTERef> read_rows(duckdb::TableIndex scan_index,
-                                            duckdb::TableIndex cte_index,
-                                            LogicalOperator const& outer)
-{
-  duckdb::vector<duckdb::Identifier> names;
-  for (std::size_t i = 0; i < outer.types.size(); ++i) {
-    names.emplace_back("__sirius_exists_rows_" + std::to_string(i));
-  }
-  auto scan = duckdb::make_uniq<duckdb::LogicalCTERef>(scan_index, cte_index, outer.types, names);
-  scan->SetEstimatedCardinality(outer.estimated_cardinality);
-  return scan;
 }
 
 /// The replacement of the matched nodes, and the bindings it gives the outer rows' columns.
@@ -321,7 +264,7 @@ rewritten build(duckdb::ClientContext& context,
   distinct->group_stats.resize(1);
   distinct->distinct_validity = duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES;
   distinct->SetEstimatedCardinality(outer_estimate);
-  distinct->children.push_back(read_rows(keys_index, cte_index, *outer));
+  distinct->children.push_back(cte_scan(keys_index, cte_index, *outer, rows_prefix));
 
   auto joined = duckdb::make_uniq<duckdb::LogicalComparisonJoin>(duckdb::JoinType::SEMI);
   joined->conditions.emplace_back(
@@ -372,7 +315,7 @@ rewritten build(duckdb::ClientContext& context,
                                 column(key_type, ColumnBinding(group_index, ProjectionIndex(0))),
                                 ExpressionType::COMPARE_NOT_DISTINCT_FROM);
   left->SetEstimatedCardinality(outer_estimate);
-  left->children.push_back(read_rows(rows_index, cte_index, *outer));
+  left->children.push_back(cte_scan(rows_index, cte_index, *outer, rows_prefix));
   left->children.push_back(std::move(grouped));
 
   unique_ptr<Expression> predicate;
@@ -413,17 +356,7 @@ rewritten build(duckdb::ClientContext& context,
   filter->SetEstimatedCardinality(output_estimate);
   filter->children.push_back(std::move(left));
 
-  auto const column_count = outer->types.size();
-  auto cte                = duckdb::make_uniq<duckdb::LogicalMaterializedCTE>(
-    duckdb::Identifier("__sirius_exists_rows_" + std::to_string(cte_index.index)),
-    cte_index,
-    column_count,
-    std::move(outer),
-    std::move(filter),
-    duckdb::CTEMaterialize::CTE_MATERIALIZE_ALWAYS);
-  cte->SetEstimatedCardinality(output_estimate);
-  result.node = std::move(cte);
-  result.node->ResolveOperatorTypes();
+  result.node = materialize(rows_prefix, cte_index, std::move(outer), std::move(filter));
   return result;
 }
 
@@ -435,88 +368,6 @@ rewritten build(duckdb::ClientContext& context,
 // the same source, one scan serves both: each subquery's own filter turns into a CASE inside its
 // MIN/MAX, so a single aggregate keyed by the shared correlation key answers every subquery.
 // ---------------------------------------------------------------------------------------------
-
-/// One subquery's scan with its filters peeled off.
-struct peeled_scan {
-  duckdb::LogicalGet* get                = nullptr;
-  unique_ptr<LogicalOperator>* get_owner = nullptr;
-  /// Every condition on the scan's rows, from filter nodes or pushed-down table filters, over the
-  /// scan's own columns.
-  duckdb::vector<unique_ptr<Expression>> predicates;
-  std::vector<duckdb::LogicalProjection const*> projections;  ///< Above the scan, outermost first
-};
-
-/// The plain base-table column behind slot @p slot of @p gets column ids.
-std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot)
-{
-  auto const& ids = get.GetColumnIds();
-  if (slot >= ids.size() || !ids[slot].HasPrimaryIndex() || ids[slot].HasChildren() ||
-      ids[slot].IsVirtualColumn() || ids[slot].GetPrimaryIndex() >= get.returned_types.size()) {
-    return std::nullopt;
-  }
-  return ids[slot].GetPrimaryIndex();
-}
-
-/// Peel filters and plain-column projections down to a GET. Anything else between the
-/// subquery's join and its scan declines.
-std::optional<peeled_scan> peel_scan(unique_ptr<LogicalOperator>& root)
-{
-  peeled_scan scan;
-  auto* owner = &root;
-  for (;; owner = &(*owner)->children[0]) {
-    if ((*owner)->type == LogicalOperatorType::LOGICAL_FILTER && (*owner)->children.size() == 1) {
-      for (auto const& expression : (*owner)->expressions) {
-        scan.predicates.push_back(expression->Copy());
-      }
-    } else if ((*owner)->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-      scan.projections.push_back(&(*owner)->Cast<duckdb::LogicalProjection>());
-    } else {
-      break;
-    }
-  }
-  bool resolved = true;
-  for (auto& predicate : scan.predicates) {
-    duckdb::ExpressionIterator::VisitExpressionClassMutable(
-      predicate, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& leaf) {
-        auto const below = see_through(scan.projections, binding_of(*leaf));
-        resolved         = resolved && below;
-        if (below) { leaf = column(leaf->GetReturnType(), *below); }
-      });
-  }
-  if (!resolved) { return std::nullopt; }
-  if ((*owner)->type != LogicalOperatorType::LOGICAL_GET || !(*owner)->children.empty()) {
-    return std::nullopt;
-  }
-  scan.get       = &(*owner)->Cast<duckdb::LogicalGet>();
-  scan.get_owner = owner;
-  if (scan.get->table_filters.HasMultiColumnFilters()) { return std::nullopt; }
-  for (auto const& entry : scan.get->table_filters) {
-    auto const slot = entry.GetIndex().GetIndex();
-    auto const base = base_column(*scan.get, slot);
-    if (!base) { return std::nullopt; }
-    auto const tested = column(scan.get->returned_types[*base],
-                               ColumnBinding(scan.get->table_index, ProjectionIndex(slot)));
-    scan.predicates.push_back(entry.Filter().ToExpression(*tested));
-  }
-  return scan;
-}
-
-/// The slot of @p get that outputs base column @p base, reading it if the scan does not already.
-duckdb::idx_t widen(duckdb::LogicalGet& get, duckdb::idx_t base)
-{
-  auto& ids          = get.GetMutableColumnIds();
-  duckdb::idx_t slot = 0;
-  while (slot < ids.size() && base_column(get, slot) != base) {
-    ++slot;
-  }
-  if (slot == ids.size()) { ids.push_back(duckdb::ColumnIndex(base)); }
-  auto& projected = get.projection_ids;
-  if (!projected.empty() &&
-      std::find(projected.begin(), projected.end(), ProjectionIndex(slot)) == projected.end()) {
-    projected.push_back(ProjectionIndex(slot));
-  }
-  return slot;
-}
 
 /// Whether @p get is served from a table pinned in GPU memory that holds every column it reads.
 bool served_from_gpu_pin(duckdb::ClientContext& context, duckdb::LogicalGet const& get)
@@ -548,32 +399,6 @@ bool served_from_gpu_pin(duckdb::ClientContext& context, duckdb::LogicalGet cons
   return entry && entry->tier == cucascade::memory::Tier::GPU &&
          !entry->cache_info.column_projection_for(get.GetColumnIds(), scan_source_names(get))
             .empty();
-}
-
-/// Whether every column @p expression reads is a plain base column of @p get.
-bool reads_only(Expression const& expression, duckdb::LogicalGet const& get)
-{
-  bool ok = true;
-  duckdb::ExpressionIterator::VisitExpressionClass(
-    expression, ExpressionClass::BOUND_COLUMN_REF, [&](Expression const& leaf) {
-      auto const binding = binding_of(leaf);
-      ok = ok && binding.table_index == get.table_index && base_column(get, binding.column_index);
-    });
-  return ok;
-}
-
-/// Re-address @p expression from @p from's columns onto the same base columns of @p to.
-unique_ptr<Expression> move_onto(unique_ptr<Expression> expression,
-                                 duckdb::LogicalGet const& from,
-                                 duckdb::LogicalGet& to)
-{
-  duckdb::ExpressionIterator::VisitExpressionClassMutable(
-    expression, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& leaf) {
-      auto const base = *base_column(from, binding_of(*leaf).column_index);
-      leaf            = column(leaf->GetReturnType(),
-                    ColumnBinding(to.table_index, ProjectionIndex(widen(to, base))));
-    });
-  return expression;
 }
 
 /// Rewrite a chain of two or more matched joins (innermost first) over the same scan, one level

@@ -85,9 +85,6 @@ unique_ptr<Expression> resolve(Expression const& expression, flat_tree const& tr
   return resolved ? std::move(copy) : nullptr;
 }
 
-namespace {
-
-/// The plain base-table column behind slot @p slot of @p gets column ids.
 std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot)
 {
   auto const& ids = get.GetColumnIds();
@@ -97,6 +94,8 @@ std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::
   }
   return ids[slot].GetPrimaryIndex();
 }
+
+namespace {
 
 bool add_opaque(LogicalOperator& op, flat_tree& tree)
 {
@@ -379,6 +378,56 @@ std::optional<std::pair<ColumnBinding, ColumnBinding>> column_equality(Expressio
   auto const& rhs        = BoundComparisonExpression::Right(comparison);
   if (!is_column(lhs) || !is_column(rhs)) { return std::nullopt; }
   return std::pair{binding_of(lhs), binding_of(rhs)};
+}
+
+std::optional<leaf_image> image_of(duckdb::ClientContext& context,
+                                   flat_tree const& from,
+                                   flat_tree const& onto,
+                                   std::optional<std::size_t> skip)
+{
+  leaf_image map{std::vector<std::optional<std::size_t>>(from.leaves.size()),
+                 std::vector<bool>(onto.leaves.size(), false)};
+  for (std::size_t i = 0; i < from.leaves.size(); ++i) {
+    if (i == skip) { continue; }
+    if (from.leaves[i].kind != leaf_kind::scan && from.leaves[i].kind != leaf_kind::cte_ref) {
+      return std::nullopt;
+    }
+    for (std::size_t j = 0; j < onto.leaves.size(); ++j) {
+      if (!same_rows(context, from.leaves[i], onto.leaves[j])) { continue; }
+      if (map.image[i] || map.in_image[j]) { return std::nullopt; }
+      map.image[i]    = j;
+      map.in_image[j] = true;
+    }
+    if (!map.image[i]) { return std::nullopt; }
+  }
+  return map;
+}
+
+unique_ptr<Expression> onto_image(unique_ptr<Expression> expression, leaf_image const& map)
+{
+  bool mapped = true;
+  duckdb::ExpressionIterator::VisitExpressionClassMutable(
+    expression, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& ref) {
+      auto const binding = binding_of(*ref);
+      auto const target  = map.image[binding.table_index.index];
+      mapped             = mapped && target;
+      if (target) { ref = column(ref->GetReturnType(), canonical(*target, binding.column_index)); }
+    });
+  return mapped ? std::move(expression) : nullptr;
+}
+
+std::optional<std::vector<bool>> match_predicates(std::span<unique_ptr<Expression> const> subset,
+                                                  std::span<unique_ptr<Expression> const> superset)
+{
+  std::vector<bool> paired(superset.size(), false);
+  for (auto const& predicate : subset) {
+    bool found = false;
+    for (std::size_t i = 0; i < superset.size() && !found; ++i) {
+      if (!paired[i] && same_predicate(*predicate, *superset[i])) { paired[i] = found = true; }
+    }
+    if (!found) { return std::nullopt; }
+  }
+  return paired;
 }
 
 }  // namespace sirius::planner::flat
