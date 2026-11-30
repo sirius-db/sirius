@@ -152,6 +152,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
     test/cpp/integration/test_gpu_execution_negate.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_in_list.cpp
     test/cpp/integration/test_gpu_execution_sql_errors.cpp
     test/cpp/integration/test_gpu_execution_round.cpp

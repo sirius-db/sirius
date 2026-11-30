@@ -189,7 +189,7 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
     cucascade::read_only_data_batch ro_single_batch = single_batch->to_read_only();
     if (not ro_single_batch.get_data()) { return std::make_unique<pipelineable_operator_data>(); }
 
-    expression_evaluator evaluator(*local_filter_expr,
+    expression_evaluator evaluator(filter_set_predicate{local_filter_expr.get()},
                                    cudf::get_current_device_resource_ref(),
                                    stream,
                                    expression_policy(),

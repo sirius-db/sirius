@@ -948,7 +948,7 @@ void apply_cached(application_result_state& result,
   auto const projected = input.select(program.projected_columns);
   if (program.residual) {
     result.evaluator = std::make_unique<sirius::expression_evaluator>(
-      program.residual.get(),
+      sirius::filter_set_predicate{program.residual.get()},
       mr,
       stream,
       result.policy,

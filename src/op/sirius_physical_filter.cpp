@@ -62,13 +62,17 @@ std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_da
   const auto& input         = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
 
-  sirius::expression_evaluator evaluator(*expression,
-                                         cudf::get_current_device_resource_ref(),
-                                         stream,
-                                         expression_policy(),
-                                         expression_evaluator::default_min_ast_size,
-                                         like_swar_fastpath_enabled(),
-                                         expression_caches());
+  auto const make_evaluator = [&](auto predicate) {
+    return sirius::expression_evaluator(predicate,
+                                        cudf::get_current_device_resource_ref(),
+                                        stream,
+                                        expression_policy(),
+                                        expression_evaluator::default_min_ast_size,
+                                        like_swar_fastpath_enabled(),
+                                        expression_caches());
+  };
+  auto evaluator = is_filter_set ? make_evaluator(sirius::filter_set_predicate{expression.get()})
+                                 : make_evaluator(expression.get());
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(input_batches.size());

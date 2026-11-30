@@ -2683,7 +2683,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
       sirius_filter_ast = residual_against({});
     }
     if (sirius_filter_ast) {
-      sirius::expression_evaluator exec(sirius_filter_ast.get(),
+      sirius::expression_evaluator exec(sirius::filter_set_predicate{sirius_filter_ast.get()},
                                         mr_ref,
                                         stream,
                                         policy,
@@ -2952,7 +2952,7 @@ std::unique_ptr<cudf::table> parquet_scan_core::post_filter_and_project(
       state->residual = residual_against(batch.predicates);
       if (state->residual) {
         state->evaluator = std::make_unique<sirius::expression_evaluator>(
-          state->residual.get(),
+          sirius::filter_set_predicate{state->residual.get()},
           mr_ref,
           stream,
           policy,
