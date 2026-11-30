@@ -32,24 +32,24 @@
 namespace sirius::exchange {
 namespace {
 
-/// Collects one table and an end from every rank.
+/// Collects one table and an end from every worker.
 struct collector : inbound {
   std::mutex mutex;
   std::condition_variable changed;
   std::vector<std::shared_ptr<cucascade::data_batch>> tables;
-  std::set<rank_t> ended;
+  std::set<worker_t> ended;
   std::exception_ptr error;
 
-  explicit collector(rank_t world) : tables(world) {}
+  explicit collector(worker_t world) : tables(world) {}
 
-  void on_batch(rank_t from,
+  void on_batch(worker_t from,
                 std::uint64_t /*batch*/,
                 std::shared_ptr<cucascade::data_batch> data) override
   {
     std::lock_guard lock{mutex};
     tables.at(from) = std::move(data);
   }
-  void on_end(rank_t from) override
+  void on_end(worker_t from) override
   {
     std::lock_guard lock{mutex};
     ended.insert(from);
@@ -83,7 +83,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> all_gather(
   } const detach{service, stream};
 
   bool const contributes = mine && get_cudf_table_view(*mine).num_rows() > 0;
-  for (rank_t r = 0; r < world; ++r) {
+  for (worker_t r = 0; r < world; ++r) {
     if (contributes) { service.send(stream, r, mine); }
     service.close(stream, r);
   }
@@ -92,11 +92,12 @@ std::vector<std::shared_ptr<cucascade::data_batch>> all_gather(
   {
     std::unique_lock lock{c->mutex};
     if (!c->changed.wait_for(lock, timeout, [&] { return c->error || c->ended.size() == world; })) {
-      throw sirius::internal_exception("exchange all-gather on stream {}: {} of {} ranks in {} ms",
-                                       stream,
-                                       c->ended.size(),
-                                       world,
-                                       timeout.count());
+      throw sirius::internal_exception(
+        "exchange all-gather on stream {}: {} of {} workers in {} ms",
+        stream,
+        c->ended.size(),
+        world,
+        timeout.count());
     }
     if (c->error) { std::rethrow_exception(c->error); }
     tables = std::move(c->tables);
@@ -118,7 +119,7 @@ std::vector<std::shared_ptr<cucascade::data_batch>> all_gather(
 void leave_all_gather(exchange_service& service, stream_id stream)
 {
   service.detach(stream);
-  for (rank_t r = 0; r < service.world_size(); ++r) {
+  for (worker_t r = 0; r < service.world_size(); ++r) {
     service.close(stream, r);
   }
 }

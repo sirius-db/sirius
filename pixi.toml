@@ -130,7 +130,7 @@ make -C "$PIXI_PROJECT_ROOT/gateway" release
 """
 
 [tasks.test-gateway]
-description = "Run the gateway's SQL tests on CPU ranks; needs the gateway build."
+description = "Run the gateway's SQL tests on CPU workers; needs the gateway build."
 cmd = 'cd "$PIXI_PROJECT_ROOT/gateway" && ./build/release/test/unittest "test/*"'
 
 [tasks.test-scripts]
@@ -142,7 +142,7 @@ description = "Start the distributed gateway (scripts/sirius_gateway.sh; --help 
 cmd = '"$PIXI_PROJECT_ROOT/scripts/sirius_gateway.sh"'
 
 [tasks.sirius-node]
-description = "Start one rank per GPU on this host and register them with the gateway (scripts/sirius_node.sh)."
+description = "Start one worker per GPU on this host and register them with the gateway (scripts/sirius_node.sh)."
 cmd = '"$PIXI_PROJECT_ROOT/scripts/sirius_node.sh"'
 
 [tasks.sirius-client]

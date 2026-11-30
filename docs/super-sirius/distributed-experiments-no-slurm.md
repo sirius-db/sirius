@@ -7,9 +7,9 @@ outside Slurm there can get the node drained. On an AWS instance, start from
 [Distributed experiments on AWS g7e instances](distributed-experiments-aws.md), which sets the
 machine up and then uses the script below.
 
-One script starts a gateway and one rank per GPU, on one machine or on several, sends the SQL
+One script starts a gateway and one worker per GPU, on one machine or on several, sends the SQL
 through the client, and stops everything. CPU fallback is off: a query Sirius cannot run on the
-GPU fails. Steps 3 to 6 were run on 2026-11-10 at SF100, on one machine and on two (8 ranks).
+GPU fails. Steps 3 to 6 were run on 2026-11-10 at SF100, on one machine and on two (8 workers).
 
 ## 1. Requirements
 
@@ -42,12 +42,12 @@ ss -ltn | grep -E ':(9494|950[0-9]|2700[0-9]) '                     # prints not
 ```
 
 The last two show that no process holds a GPU and that the ports are free: the gateway takes
-9494, and rank i takes 9500 + i and 27000 + i. If they print something, see
+9494, and worker i takes 9500 + i and 27000 + i. If they print something, see
 [When it goes wrong](#when-it-goes-wrong). With several machines, run the four checks on each.
 
 ## 4. Config and queries
 
-Use a new `$OUT` for every run: the rank logs append, the other files are overwritten.
+Use a new `$OUT` for every run: the worker logs append, the other files are overwritten.
 
 ```bash
 mkdir -p "$OUT/spill"
@@ -58,7 +58,7 @@ sirius:
       usage_limit_fraction: 0.8841
       downgrade_trigger_fraction: 0.9089
       downgrade_stop_fraction: 0.6786
-    host: { capacity_bytes: 200Gi }    # per rank: about 0.6 x RAM / the machine's ranks
+    host: { capacity_bytes: 200Gi }    # per worker: about 0.6 x RAM / the machine's workers
     disk: { disk_id: 0, capacity_bytes: 1000000000000, downgrade_root_dirs: "$OUT/spill" }
   executor:
     pipeline: { num_threads: 7 }
@@ -79,7 +79,7 @@ sirius:
 EOF
 ```
 
-The config was tuned at SF10000 on GB200 nodes with 4 ranks each, and runs SF100 unchanged;
+The config was tuned at SF10000 on GB200 nodes with 4 workers each, and runs SF100 unchanged;
 [Configuration](configuration.md) explains the keys.
 
 `run.sql` creates a view per table and runs each query twice, here five queries:
@@ -98,7 +98,7 @@ q=$CHECKOUT/test/tpch_performance/tpch_queries/orig
       sed "s/\* 0\.00001$/* $frac/" "$q/q$n.sql"        # only Q11 has that line
     done
   done
-  echo "FROM sirius_gateway_status();"                  # every rank up, no last_error
+  echo "FROM sirius_gateway_status();"                  # every worker up, no last_error
 } > "$OUT/run.sql"
 ```
 
@@ -108,16 +108,16 @@ runs. On a machine other people use, repeat a run before quoting it.
 
 ## 5. Run
 
-Save this script as `$OUT/run.sh`. One run of it is one arm, with fresh ranks.
+Save this script as `$OUT/run.sh`. One run of it is one arm, with fresh workers.
 
 ```bash
 : "${CHECKOUT:?} ${DATA:?} ${OUT:?}"                      # exported, absolute paths
 NODES=""                                                  # other machines, as "node2 node3": see More machines
-export SIRIUS_CLUSTER=bench SIRIUS_GATEWAY_MIN_RANKS=4    # the ranks of all machines together
+export SIRIUS_CLUSTER=bench SIRIUS_GATEWAY_MIN_WORKERS=4  # the workers of all machines together
 export SIRIUS_CONFIG_FILE=$OUT/config.yaml
-export SIRIUS_GATEWAY_JOIN_WAIT=120                       # seconds the first statement waits for the ranks
+export SIRIUS_GATEWAY_JOIN_WAIT=120                       # seconds the first statement waits for the workers
 state=$HOME/.sirius/gateways/$SIRIUS_CLUSTER
-if ss -ltn | grep -E ':(9494|950[0-9]|2700[0-9]) '; then   # an old gateway or rank, or another user's
+if ss -ltn | grep -E ':(9494|950[0-9]|2700[0-9]) '; then   # an old gateway or worker, or another user's
   echo "ports in use"; exit 1
 fi
 cd "$CHECKOUT" && git log -1 --oneline > "$OUT/env.txt"
@@ -142,11 +142,11 @@ until (. "$state/gateway.conf" && exec 3<> "/dev/tcp/${gateway%:*}/${gateway##*:
 done
 scripts/sirius_node.sh --check --data "$DATA" || exit 1
 for n in $NODES; do ssh "$n" "$on_node --check --data $DATA" || exit 1; done
-scripts/sirius_node.sh > "$OUT/node.out" 2>&1 &           # one rank per GPU
+scripts/sirius_node.sh > "$OUT/node.out" 2>&1 &           # one worker per GPU
 for n in $NODES; do ssh "$n" "$on_node" > "$OUT/node-$n.out" 2>&1 & done
 scripts/sirius_client.sh -bail < "$OUT/run.sql" > "$OUT/client.txt" 2>&1 &
 wait $!; rc=$?                                            # waited for, so that Ctrl-C stops the script at once
-sleep 5                                                   # the ranks flush their logs every 3 s
+sleep 5                                                   # the workers flush their logs every 3 s
 [ $rc -eq 0 ] || { echo "the client failed: see $OUT/client.txt"; exit 1; }
 ```
 
@@ -157,17 +157,17 @@ cd "$CHECKOUT" && pixi run bash "$OUT/run.sh"
 ```
 
 The script prints the node check (`ok` lines, then `node ready for gateway bench`) and returns
-when the client is done; the ranks need about 10 s to start. `-bail` stops the client at the
+when the client is done; the workers need about 10 s to start. `-bail` stops the client at the
 first failed statement, and the script then exits 1. Ctrl-C, or `kill` of the script, stops the
-gateway and every rank within seconds.
+gateway and every worker within seconds.
 
 | File in `$OUT` | What |
 |---|---|
 | `client.txt` | For each run: the marker, the answer, then the query's `Run Time` (the second after the marker). Lines end in CR. Large when a query returns many rows |
-| `node.out`, `node-<machine>.out`, `gateway.out` | Launch output: `registered with the gateway`, `rank exited` |
+| `node.out`, `node-<machine>.out`, `gateway.out` | Launch output: `registered with the gateway`, `worker exited` |
 | `env.txt` | The commit |
 
-Each rank's output is in `/tmp/sirius_node_<user>_bench/rank_<port>/rank.log` on its machine.
+Each worker's output is in `/tmp/sirius_node_<user>_bench/worker_<port>/worker.log` on its machine.
 That folder and `/tmp/sirius_gateway_<user>_bench` hold the gateway's token: delete them when
 done.
 
@@ -175,8 +175,8 @@ done.
 
 ```bash
 grep -c "Error" "$OUT/client.txt"                                   # 0
-grep -c ",up,ready," "$OUT/client.txt"                              # the number of ranks
-nvidia-smi --query-compute-apps=pid --format=csv,noheader           # nothing: every rank is gone
+grep -c ",up,ready," "$OUT/client.txt"                              # the number of workers
+nvidia-smi --query-compute-apps=pid --format=csv,noheader           # nothing: every worker is gone
 tr -d '\r' < "$OUT/client.txt" |                                    # seconds per run
   awk '/^Q[0-9]+ run [12]$/ { q = $0; n = 0 } /^Run Time/ && q != "" && ++n == 2 { print q, $5; q = "" }'
 ```
@@ -213,15 +213,15 @@ FROM (SELECT DISTINCT file_name, row_group_id, row_group_num_rows
 
 ## Variations
 
-- **Fewer GPUs:** in `run.sh`, set `SIRIUS_GATEWAY_MIN_RANKS=2` and add `--gpus 0,1` to both
+- **Fewer GPUs:** in `run.sh`, set `SIRIUS_GATEWAY_MIN_WORKERS=2` and add `--gpus 0,1` to both
   `scripts/sirius_node.sh` lines.
 - **Other ports**, when someone else holds the defaults: add
   `export SIRIUS_GATEWAY_PORT=19494 SIRIUS_NODE_QUACK_PORT=19500 SIRIUS_NODE_EXCHANGE_PORT=37000`
-  to the top of `run.sh` (rank i adds i to the last two), and use
+  to the top of `run.sh` (worker i adds i to the last two), and use
   `':(19494|1950[0-9]|3700[0-9]) '` in its `ss` line and in step 3.
 - **More machines:** in `run.sh`, set `NODES` to the other machines and
-  `SIRIUS_GATEWAY_MIN_RANKS` to the ranks of all machines together (8 for two machines with 4
-  GPUs each). The script then checks each machine, starts its ranks over `ssh`, and stops them
+  `SIRIUS_GATEWAY_MIN_WORKERS` to the workers of all machines together (8 for two machines with 4
+  GPUs each). The script then checks each machine, starts its workers over `ssh`, and stops them
   at the end. It needs `ssh` without a password, and on every machine the same `$HOME`, and the
   checkout, the data, `$OUT` and Pixi at the same paths. A machine with another `$HOME` takes
   `--gateway`, `--token-file` and `--fingerprint` instead
@@ -231,12 +231,12 @@ FROM (SELECT DISTINCT file_name, row_group_id, row_group_num_rows
 
 | Symptom | Cause and fix |
 |---|---|
-| `ports in use`, after `LISTEN` lines | A gateway or rank of an earlier run that was killed, or another user. Yours: [stop them](#stop-what-a-killed-run-left). Another user's: other ports |
+| `ports in use`, after `LISTEN` lines | A gateway or worker of an earlier run that was killed, or another user. Yours: [stop them](#stop-what-a-killed-run-left). Another user's: other ports |
 | `a gateway still runs` | A gateway named `bench` holds `~/.sirius/gateways/bench/lock`: [stop it](#stop-what-a-killed-run-left) |
 | `no gateway: see .../gateway.out` | That file says why: `config.yaml` is not valid YAML, `gateway bench already runs`, `another gateway of yours is starting or serving on port 9494`, or `port 9494 on ... is in use` (another user's gateway or another program holds it) |
 | A `FAIL` line from the node check | The line under it names the fix |
-| `client.txt`: `the gateway starts once 4 ranks are registered ...; 3 are` | Fewer ranks than `SIRIUS_GATEWAY_MIN_RANKS` joined within `SIRIUS_GATEWAY_JOIN_WAIT`. `rank exited` in `node.out` means a rank dies at start (usually the config): read `/tmp/sirius_node_<user>_bench/rank_<port>/rank.log` |
-| The script was killed with `kill -9` | Its gateway and ranks still run and hold the GPUs: [stop them](#stop-what-a-killed-run-left) |
+| `client.txt`: `the gateway starts once 4 workers are registered ...; 3 are` | Fewer workers than `SIRIUS_GATEWAY_MIN_WORKERS` joined within `SIRIUS_GATEWAY_JOIN_WAIT`. `worker exited` in `node.out` means a worker dies at start (usually the config): read `/tmp/sirius_node_<user>_bench/worker_<port>/worker.log` |
+| The script was killed with `kill -9` | Its gateway and workers still run and hold the GPUs: [stop them](#stop-what-a-killed-run-left) |
 | Q3 or Q18 differ from the reference | A LIMIT tie: name the query's order columns with `--ties` |
 | Q11 returns no or too few rows | `frac` in step 4 must be `0.0001 / SF` |
 
@@ -244,12 +244,12 @@ FROM (SELECT DISTINCT file_name, row_group_id, row_group_num_rows
 
 ```bash
 mine="sirius_(gateway|node)_${USER}_bench/|[.]sirius/gateways/bench/"
-pkill -u "$USER" -f "$mine"; sleep 5                     # the gateway, the client, every rank
+pkill -u "$USER" -f "$mine"; sleep 5                     # the gateway, the client, every worker
 pkill -9 -u "$USER" -f "$mine"                           # whatever did not stop
 ```
 
 Then repeat the last two checks of step 3; with several machines, do both on each. The pattern
 names the cluster's own folders, which the command line of its gateway, of its client and of
-every rank holds: `/tmp/sirius_gateway_<user>_bench/`, `/tmp/sirius_node_<user>_bench/` and
+every worker holds: `/tmp/sirius_gateway_<user>_bench/`, `/tmp/sirius_node_<user>_bench/` and
 `~/.sirius/gateways/bench/`. The launcher scripts themselves exit once those are gone. Another
 cluster of yours, from this checkout or not, keeps running.
