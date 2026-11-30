@@ -18,10 +18,12 @@
 
 #include <duckdb/common/open_file_info.hpp>
 #include <duckdb/common/types.hpp>
+#include <duckdb/parallel/task_executor.hpp>
 
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -79,5 +81,23 @@ void read_parquet_delete_batches(duckdb::ClientContext& context,
                                  parquet_delete_read_options const& options,
                                  parquet_delete_bind const& bind,
                                  std::function<parquet_delete_consumer()> const& make_consumer);
+
+/// A TaskExecutor task that runs one callable. A cancelled task drops it without running it.
+class delete_scan_task : public duckdb::BaseExecutorTask {
+ public:
+  delete_scan_task(duckdb::TaskExecutor& executor, std::function<void()> run)
+    : BaseExecutorTask(executor), run(std::move(run))
+  {
+  }
+  void ExecuteTask() override
+  {
+    auto execute = std::move(run);
+    execute();
+  }
+  void Cancel() override { run = nullptr; }
+
+ private:
+  std::function<void()> run;
+};
 
 }  // namespace sirius::op::scan
