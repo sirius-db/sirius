@@ -31,6 +31,7 @@
 #include "transparent/push_narrowing_expressions.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
+#include <duckdb/common/multi_file/multi_file_states.hpp>
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/config.hpp>
@@ -220,6 +221,9 @@ void preserve_parquet_bindings(duckdb::LogicalOperator const& from,
       // Serialization rebinds the wildcard and loses Hive pruning. Copy the verified
       // bind data instead; DuckDB gives the copy its own materialized file list.
       copied.bind_data = original.bind_data->Copy();
+      // The copy may have bound the scan's first file alone (scoped_first_file_rebind).
+      copied.parameters     = original.parameters;
+      copied.returned_types = original.returned_types;
       copy_parquet_scan_row_count(original, copied);
     }
   }
@@ -392,6 +396,53 @@ class scoped_parquet_metadata_cache {
   bool _active  = false;
 };
 
+// A plan copy binds every Parquet scan again, and the bind of a wildcard lists its directory and
+// asks the file system about every entry: 14 s for a table of 112,253 files, per scan and per
+// copy. `preserve_parquet_bindings` replaces the bind data of the copy, so the copy only has to
+// bind to the same schema. While the plan is copied each such scan names its first bound file in
+// place of the wildcard: without union_by_name that file is where the original bind read the
+// schema. The original plan has its parameters back when this goes out of scope.
+class scoped_first_file_rebind {
+ public:
+  scoped_first_file_rebind(duckdb::LogicalOperator const& plan, duckdb::ClientContext& context)
+  {
+    // The plan is this connection's own and no other thread reads it during the copy.
+    visit(const_cast<duckdb::LogicalOperator&>(plan), context);
+  }
+  ~scoped_first_file_rebind()
+  {
+    for (auto& [get, parameters] : _swapped) {
+      get->parameters = std::move(parameters);
+    }
+  }
+  scoped_first_file_rebind(scoped_first_file_rebind const&)            = delete;
+  scoped_first_file_rebind& operator=(scoped_first_file_rebind const&) = delete;
+
+  [[nodiscard]] bool active() const noexcept { return !_swapped.empty(); }
+
+ private:
+  void visit(duckdb::LogicalOperator& op, duckdb::ClientContext& context)
+  {
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+      auto& get          = op.Cast<duckdb::LogicalGet>();
+      auto const* source = sirius::planner::lookup_connector(get, context);
+      auto const* bind   = dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get());
+      if (source != nullptr &&
+          (source->function_name == "read_parquet" || source->function_name == "parquet_scan") &&
+          bind != nullptr && bind->file_list && !bind->file_options.union_by_name &&
+          get.parameters.size() == 1 && bind->file_list->GetTotalFileCount() > 1) {
+        _swapped.emplace_back(&get, get.parameters);
+        get.parameters = {duckdb::Value(bind->file_list->GetFirstFile().path)};
+      }
+    }
+    for (auto& child : op.children) {
+      visit(*child, context);
+    }
+  }
+
+  std::vector<std::pair<duckdb::LogicalGet*, duckdb::vector<duckdb::Value>>> _swapped;
+};
+
 }  // namespace
 
 duckdb::unique_ptr<duckdb::LogicalOperator> copy_logical_plan(duckdb::LogicalOperator const& plan,
@@ -399,6 +450,19 @@ duckdb::unique_ptr<duckdb::LogicalOperator> copy_logical_plan(duckdb::LogicalOpe
 {
   auto copy = [&] {
     scoped_parquet_metadata_cache const cache{context};
+    {
+      scoped_first_file_rebind const first_file{plan, context};
+      if (first_file.active()) {
+        try {
+          return plan.Copy(context);
+        } catch (std::exception& e) {
+          // The first file did not bind as the wildcard had (its name reads as a pattern, or a
+          // schema that is not the first file's): copy with the wildcard, as before.
+          SIRIUS_LOG_INFO("Transparent execution: plan copy binds the wildcard again: {}",
+                          sirius::sanitized_message(e));
+        }
+      }
+    }
     return plan.Copy(context);
   }();
   preserve_parquet_bindings(plan, *copy, context);
