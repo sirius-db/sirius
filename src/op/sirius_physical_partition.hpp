@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <optional>
+#include <utility>
 
 namespace duckdb {
 class SiriusContext;
@@ -77,6 +78,12 @@ class sirius_physical_partition : public sirius_physical_operator {
   void set_pending_state_source(std::shared_ptr<pending_state_source> source)
   {
     _pending_state = std::move(source);
+  }
+  /// Hands the producer state this partition would drain to the operator that now takes the
+  /// producer's output (an EXCHANGE_SINK placed between the two); null when it has none.
+  [[nodiscard]] std::shared_ptr<pending_state_source> take_pending_state_source()
+  {
+    return std::exchange(_pending_state, nullptr);
   }
   void set_input_barrier(MemoryBarrierType barrier) { _input_barrier = barrier; }
   [[nodiscard]] MemoryBarrierType input_barrier() const { return _input_barrier; }
