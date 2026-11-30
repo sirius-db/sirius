@@ -64,6 +64,10 @@ class cross_rank_sort_boundaries {
    * (an OOM): a retry must not take part a second time.
    */
   virtual sort_boundaries make(request const& request, ::cuda::stream_ref stream) = 0;
+
+  //! The processes that run the sort. The plan's row estimate counts the rows of all of them;
+  //! each sorts its share.
+  [[nodiscard]] virtual std::size_t processes() const { return 1; }
 };
 
 }  // namespace sirius::op
