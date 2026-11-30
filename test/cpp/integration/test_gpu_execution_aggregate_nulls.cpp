@@ -165,6 +165,34 @@ TEST_CASE_METHOD(AggNullFixture,
 }
 
 TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list reductions preserve wide integer and decimal values",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("CREATE TABLE list_wide(v BIGINT, x BIGINT, d DECIMAL(18,0))");
+  run_ok(
+    "INSERT INTO list_wide VALUES "
+    "(9223372036854775807, 9007199254740993, 9007199254740993), "
+    "(9223372036854775807, -9007199254740992, -9007199254740992), "
+    "(NULL, NULL, NULL)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu("SELECT list_sum(list(v)) FROM list_wide");
+  compare_gpu_vs_cpu("SELECT list_avg(list(x)), list_avg(list(d)) FROM list_wide");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list averages match DuckDB at a rounding boundary",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok(
+    "CREATE TABLE list_midpoint AS "
+    "SELECT 4611686018427388416::BIGINT + (i = 4)::BIGINT AS v FROM range(5) t(i)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu(
+    "SELECT list_avg(list(v))::BIGINT, list_avg(list(-v::DECIMAL(20,1)))::BIGINT "
+    "FROM list_midpoint");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
                  "gpu_execution list zip transform and sum",
                  "[integration][gpu_execution][aggregate][list]")
 {
@@ -232,6 +260,7 @@ TEST_CASE_METHOD(AggNullFixture,
   expect_plan_fallback_matches_cpu("SELECT list(DISTINCT allnull) FROM agg_n");
   expect_plan_fallback_matches_cpu("SELECT list(allnull) FILTER (WHERE v < 20) FROM agg_n");
   expect_plan_fallback_matches_cpu("SELECT list([v]) FROM agg_n WHERE g = 3");
+  expect_plan_fallback_matches_cpu("SELECT list_avg(list(v::DECIMAL(29,0))) FROM agg_n");
   expect_plan_fallback_matches_cpu("SELECT g, list(v) FROM agg_n GROUP BY ROLLUP(g)");
 }
 

@@ -29,6 +29,7 @@
 #include <helper/logical_type.hpp>
 #include <helper/numeric_narrowing.hpp>
 #include <helper/timestamp_semantics.hpp>
+#include <op/aggregate/average.hpp>
 #include <sirius/exception.hpp>
 
 // duckdb
@@ -459,32 +460,39 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     auto const& operation  = std::get<std::string>(args[1]->get<sirius::ast::constant>().payload);
     auto const result_type = sirius::require_cudf_type(alt.return_type());
     if (lists.size() == 0) { return evaluate_result(cudf::make_empty_column(result_type)); }
-    auto values = lists.child();
+    auto values           = lists.child();
+    auto const input_type = values.type();
+    bool const exact_avg =
+      operation == "avg" && (cudf::is_integral(input_type) || cudf::is_fixed_point(input_type));
+    auto const reduction_type =
+      exact_avg ? cudf::data_type{cudf::type_id::DECIMAL128, input_type.scale()} : result_type;
     std::unique_ptr<cudf::column> promoted;
-    // cuDF's segmented decimal reduction requires the input and output physical
-    // types to match. DuckDB widens decimal SUM and returns DOUBLE for AVG.
-    if (cudf::is_fixed_point(values.type()) && values.type() != result_type) {
-      promoted = cudf::cast(values, result_type, _stream, _mr);
+    // Widen before summing: a wide output type alone can still accumulate in INT64.
+    if (cudf::is_fixed_point(reduction_type) && input_type != reduction_type) {
+      promoted = cudf::cast(values, reduction_type, _stream, _mr);
       values   = promoted->view();
     }
     auto const offsets = cudf::device_span<cudf::size_type const>{
       lists.offsets_begin(), static_cast<std::size_t>(lists.size()) + 1};
-    auto result =
-      operation == "sum"
-        ? cudf::segmented_reduce(values,
-                                 offsets,
-                                 *cudf::make_sum_aggregation<cudf::segmented_reduce_aggregation>(),
-                                 result_type,
-                                 cudf::null_policy::EXCLUDE,
-                                 _stream,
-                                 _mr)
-        : cudf::segmented_reduce(values,
-                                 offsets,
-                                 *cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>(),
-                                 result_type,
-                                 cudf::null_policy::EXCLUDE,
-                                 _stream,
-                                 _mr);
+    auto const aggregation = exact_avg || operation == "sum"
+                               ? cudf::make_sum_aggregation<cudf::segmented_reduce_aggregation>()
+                               : cudf::make_mean_aggregation<cudf::segmented_reduce_aggregation>();
+    auto result            = cudf::segmented_reduce(
+      values, offsets, *aggregation, reduction_type, cudf::null_policy::EXCLUDE, _stream, _mr);
+    if (exact_avg) {
+      // Count valid elements in each list and divide the exact sum before rounding to DOUBLE.
+      auto const valid = cudf::is_valid(values, _stream, _mr);
+      auto const count = cudf::segmented_reduce(valid->view(),
+                                                offsets,
+                                                *aggregation,
+                                                cudf::data_type{cudf::type_id::INT64},
+                                                cudf::null_policy::EXCLUDE,
+                                                _stream,
+                                                _mr);
+      // DuckDB's SMALLINT AVG uses DOUBLE for the division.
+      bool const use_double = input_type.id() == cudf::type_id::INT16;
+      result = op::list_average_as_double(result->view(), count->view(), use_double, _stream, _mr);
+    }
     auto [mask, null_count] =
       cudf::bitmask_and(cudf::table_view{{input.get_column_view(), result->view()}}, _stream, _mr);
     result->set_null_mask(std::move(mask), null_count);

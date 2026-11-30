@@ -313,10 +313,9 @@ bool gpu_supports_list_aggr(duckdb::BoundFunctionExpression const& expr)
     return false;
   }
   auto const& name = duckdb::StringValue::Get(operation);
-  if (name == "avg") { return true; }
-  if (name != "sum") { return false; }
-  // A LIST can contain up to 2^31 elements. Wider inputs can overflow the
-  // fixed-width segmented SUM before DuckDB's decimal overflow check.
+  if (name != "sum" && name != "avg") { return false; }
+  // SUM and AVG accumulate exact values in DECIMAL128. Wider elements can
+  // overflow that sum with up to 2^31 elements in a LIST.
   return element_type.id() != duckdb::LogicalTypeId::HUGEINT &&
          element_type.id() != duckdb::LogicalTypeId::UHUGEINT &&
          (element_type.id() != duckdb::LogicalTypeId::DECIMAL ||
