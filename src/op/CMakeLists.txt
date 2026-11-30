@@ -26,6 +26,7 @@ target_sources(
           scan/dynamic_filter_merge.cpp
           scan/sirius_physical_dynamic_filter.cpp
           scan/host_keep_mask.cpp
+          scan/key_range_pruning.cpp
           scan/owning_table_view.cpp
           scan/parquet_batch_layout.cpp
           scan/parquet_byte_range.cpp

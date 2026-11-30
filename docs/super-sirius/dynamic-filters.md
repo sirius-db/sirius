@@ -157,16 +157,40 @@ DuckDB static filters remain on their existing, authoritative path. Dynamic filt
 
 | Consumer | Zone map | Membership filter |
 |---|---|---|
-| Parquet scan | Reader AST via `reader_options::set_filter`; may prune row groups and rows during decode | Post-decode mask |
+| Parquet scan | Reader AST via `reader_options::set_filter`; may prune row groups and rows during decode | Post-decode mask; its key range skips row groups before the read (see [Key ranges](#key-ranges)) |
 | DuckDB-native scan | Post-decode AST row mask | Post-decode mask |
 | Join-edge endpoint | Not used | Post-decode mask |
 | Cached compressed scan, with filtered decode enabled | Existing static decode predicates remain separate | Consumer-selected membership probes during decode, followed by the endpoint mask; no decode probes on a scan with an installed late-materialization deferral |
 
-Membership filtering reduces downstream work. Filtered decode can additionally avoid materializing rejected payload rows in cached compressed chunks; membership filters do not prune scan I/O. The shared `dynamic_filter_gate` measures combined usefulness, from a clean endpoint batch or from a decode that applied the filters, and can disable ineffective filtering; it also stops individual membership filters whose marginal keep ratio is weak.
+Membership filtering reduces downstream work. Filtered decode can additionally avoid materializing rejected payload rows in cached compressed chunks. The membership mask itself does not prune scan I/O; the key range a whole-build membership filter carries does, on a Parquet file stored in order of the join column. The shared `dynamic_filter_gate` measures combined usefulness, from a clean endpoint batch or from a decode that applied the filters, and can disable ineffective filtering; it also stops individual membership filters whose marginal keep ratio is weak.
 
 Post-decode application uses three internal compaction strategies. Cascade applies each mask to the surviving full table. Deferred keys carries stable original-row IDs and one aligned probe key through same-column or cross-column filter sequences, then gathers the remaining columns once. Gather once computes every mask against the original input, folds the masks with logical AND, and materializes the full table once. Every strategy preserves row and column order, nullable and nested values, sliced inputs, and the null pass-through signal when no mask contributes.
 
 The production policy requires at least two candidate mask steps and a valid reported input size. The batch representation reports allocation bytes for owned tables and may report estimated bytes for views. Average row width is this size divided by the input row count. Rows at least 64 bytes wide use deferred keys while any membership marginal is unknown or stale, or while any current marginal keeps at most 35% of its input; otherwise they use gather once. Narrower rows use gather once only when every current membership marginal keeps at least 40%; they use cascade for unknown, stale, or more selective marginals. One-step and zero-row cases use cascade, as do missing or invalid input sizes. A measured membership filter that keeps more than 50% of its input is skipped on narrower rows, but rows at least 64 bytes wide keep applying it up to 60%, because gather once removes those rows for about the cost per removed row that cascade pays at 50%. Gather once never fabricates or refreshes per-filter marginals: it becomes eligible only after cascade or deferred keys has trained every applicable membership filter for the current channel generation. Combined observations require input whose dynamic-filter history permits an unbiased measurement.
+
+### Key ranges
+
+A membership filter built from a whole build side also carries the smallest and largest non-null build key as two host integers (`dynamic_filter_key_range`). A Parquet row group whose footer statistics put every value of the probe column outside that range holds no row the filter keeps, so the scan leaves it out of the read: its bytes are neither fetched nor decoded.
+
+| Step | Where | What happens |
+|---|---|---|
+| Publish | `publish_dynamic_filters` | One min/max reduction over the complete build column, read back to the host and set on the membership filter before the fan-out |
+| Skip | `parquet_scan_core::decode_metadata_to_table` | Each scan task takes the channel snapshot and drops, per file, the row groups that `row_groups_within_key_ranges` rules out; a file with none left is not read, and a split with none left returns a schema-correct empty table from the footers alone |
+
+Unlike a zone map, a key range adds no row filter to the reader. A zone map makes the reader evaluate `min <= key <= max` on every decoded row, which costs time on a file where no row group can be skipped; the key range costs one host comparison per row group. The rows inside the range are still filtered by the membership mask.
+
+A range is published only where it is exact and usable:
+
+- The key is a signed integer (`INT8`..`INT64`) or a `DATE`: the families whose values are the integers a Parquet footer stores. Unsigned, decimal, timestamp and string keys publish none.
+- The filter holds every key: whole-build publication only. An accumulated (multi-partition) filter carries none, and neither does a filter that a cross-rank merge widens with other processes' keys.
+- The key is not NULL-safe (`IS NOT DISTINCT FROM`): such a filter keeps NULL probe rows, which a value range cannot account for.
+- A scan reads the key. A join-edge target has no use for it.
+
+A row group is dropped only when the footer proves it. The probe column must be a top-level `INT32` or `INT64` leaf holding signed integers or a `DATE`, stored as the type the scan reads it as, with both bounds present. A missing or malformed statistic, an unsigned or decimal annotation, a nested or repeated column, or a file whose column type differs from the scan's keeps the row group. Iceberg scans, splits read through a field mapping, scans with virtual columns, pinned tables and DuckDB-native tables do not use key ranges.
+
+The range is read when the scan task runs, with the same snapshot the reader filter uses, so it follows the [publication timing](#transitive-scan-targets-and-publication-timing) of every other filter: a task that runs before the filter is published reads all its row groups. Under `cache.mode: cucs` a readahead worker may already have fetched a split's bytes; the skip then saves the decode, not the read.
+
+`transparent_execution_stats` counts the row groups tested and skipped (`key_range_row_groups_tested`, `key_range_row_groups_skipped`), and each split that skips any logs `[parquet_gpu_ingestible] dynamic filter key range: N -> M row group(s)` at DEBUG level.
 
 ### Scan receipts and decode history
 
@@ -334,6 +358,7 @@ The settings live under `sirius.operator_params`:
 | `enable_dynamic_filter` | `true` | Enable key discovery, membership publication, scan targets, and join-edge endpoints |
 | `enable_dynamic_filter_multi_partition` | `true` | Enable PARTITION accumulation and early BUILD_FILTER publication for right semi/anti joins |
 | `enable_dynamic_zone_map_filter` | `false` | Also emit a global min/max filter; requires dynamic filters |
+| `enable_dynamic_filter_row_group_pruning` | `true` | Publish each whole-build membership filter's key range, with which Parquet scans skip row groups; requires dynamic filters |
 | `dynamic_filter_domain_coverage_threshold` | `0.9` | Skip an eligible key at or above this known row-domain coverage; values above `1.0` disable the gate |
 | `dynamic_filter_inlist_max_l2_fraction` | `0.125` | Maximum fraction of the smallest probe-GPU L2 used by the hash IN-list estimate |
 | `dynamic_filter_keep_threshold` | `0.9` | Disable dynamic filtering when the measured keep ratio is higher |
@@ -351,6 +376,7 @@ The settings live under `sirius.operator_params`:
 - The fused (filtered) decode cannot yet carry a nullable *key chunk* to a membership probe: the compression planner fails closed on nullable input to the integer codecs and the filtered-decode assembly refuses null-masked columns, so nullable probe columns reach the membership filters only through the post-decode cascade today. The probe side is null-ready for when that lifts.
 - The join-edge (direct) route additionally requires identical build and probe storage types (including decimal scale).
 - The publisher emits one global zone map per key; multi-zone publication is not implemented.
+- A key range is one `[min,max]` pair of a signed integer or `DATE` key from a whole build. It skips row groups, not pages: the Parquet page index is not read. A build whose keys fall in several clusters far apart skips nothing between them, and a scan task that readahead served, or that ran before publication, reads its row groups as before.
 - Accumulation publishes only a Bloom filter (no IN-list or zone map), and only from a closed FULL input. A single-partition multi-batch build needs one folded delivery unless it has an eligible BUILD_FILTER stage.
 - Accumulation accepts only `INT32` and `INT64` keys; other admitted key types are counted in `keys_skipped_bloom_unsupported` and publish only from a whole build. An accumulated filter is probed through the same per-carrier adapter as every other membership filter, so it serves every probe carrier its key family accepts. Accumulation applies the fan-out's probe-type rule too: a key none of whose bindings it could serve is skipped before any array is allocated, and each binding the accumulated fan-out cannot serve gets no filter; both are counted as `bindings_skipped_incompatible_probe`.
 - Accumulated publication keeps the elected PARTITION or BUILD_FILTER task's worker slot and reservation through reduction and its host wait, then permits that task's deposit. It delays work requiring that deposit or build completion; it adds no barrier to already-runnable CONCAT, probe, or scan work.
@@ -368,6 +394,7 @@ The settings live under `sirius.operator_params`:
 - Early build publication: `src/op/dynamic_filter/sirius_physical_build_filter.cpp`
 - Filter capabilities and channel: `src/op/dynamic_filter/sirius_dynamic_filter.hpp`
 - Consumer application: `src/op/scan/dynamic_filter_merge.cpp`, `src/op/scan/sirius_physical_dynamic_filter.cpp`, and `src/op/scan/parquet_gpu_ingestible.cpp`
+- Key-range row-group skipping: `src/op/scan/key_range_pruning.cpp`, called from `src/op/scan/parquet_scan_core.cpp`
 - GPU membership implementations: `src/cuda/sirius_dynamic_small_in_list_filter.cu`, `src/cuda/sirius_dynamic_in_list_filter.cu`, and `src/cuda/sirius_dynamic_bloom_filter.cu`
 - Focused validation: dynamic-filter tests under `test/cpp/planner/`, `test/cpp/operator/`, `test/cpp/scan/`, `test/cpp/pipeline/`, and `test/cpp/integration/`
 

@@ -486,6 +486,8 @@ class SiriusContext : public ClientContextState {
     uint64_t discarded_speculative_work = 0;
     uint64_t window_tasks_started       = 0;
     std::map<std::string, uint64_t> parquet_reader_calls, native_decoder_calls;
+    uint64_t key_range_row_groups_tested  = 0;
+    uint64_t key_range_row_groups_skipped = 0;
     std::map<std::string, uint64_t> readahead_registrations;
     uint64_t prefetcher_conversions = 0;
     std::map<uint64_t, sirius::op::scan::scan_publication_observation> publications_by_query;

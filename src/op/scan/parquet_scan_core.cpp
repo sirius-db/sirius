@@ -33,6 +33,7 @@
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
 #include <op/scan/detail/read_retirement.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
+#include <op/scan/key_range_pruning.hpp>
 #include <op/scan/parquet_batch_layout.hpp>
 #include <op/scan/parquet_byte_range.hpp>
 #include <op/scan/parquet_materialize.hpp>
@@ -2763,36 +2764,108 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     // The all-pruned split is left to read_parquet: it has no row groups to
     // enumerate, and set_num_rows(0) already builds the schema-correct empty
     // table without touching a data page.
-    std::vector<parquet_source> sources;
-    sources.reserve(split.rg_slices.size());
-    for (auto const& slice : split.rg_slices) {
-      sources.push_back(
-        parquet_source{slice.datasource, slice.file_metadata, slice.row_group_indices});
+    //
+    // A membership filter's key range drops row groups first. A row group whose footer puts
+    // every value of the probe column outside the range holds no row the filter keeps, so it is
+    // left out of the read on either route: nothing of it is fetched or decoded. Only a plain
+    // split qualifies; a mapped one reads its columns under other names and types.
+    std::vector<key_range_column> range_columns;
+    if (!dynamic_snapshot.empty() && !split.requires_row_positions && !split.field_mapping &&
+        split.source_kind == parquet_source_kind::PLAIN_PARQUET) {
+      range_columns =
+        key_range_columns(dynamic_snapshot,
+                          *split.plan,
+                          std::span<sirius::logical_type const>(_info->returned_types.data(),
+                                                                _info->returned_types.size()));
     }
-    if (!all_slices_pruned && _info->profiles->counters)
-      for (auto const& slice : split.rg_slices)
-        _info->profiles->counters->reader_call(slice.file_path);
+    std::vector<parquet_source> sources;
+    std::vector<row_group_slice const*> source_slices;
+    sources.reserve(split.rg_slices.size());
+    source_slices.reserve(split.rg_slices.size());
+    std::size_t tested_row_groups  = 0;
+    std::size_t skipped_row_groups = 0;
+    for (auto const& slice : split.rg_slices) {
+      auto row_groups = slice.row_group_indices;
+      if (!range_columns.empty() && !row_groups.empty() && slice.file_metadata) {
+        row_groups = row_groups_within_key_ranges(*slice.file_metadata, row_groups, range_columns);
+        tested_row_groups += slice.row_group_indices.size();
+        skipped_row_groups += slice.row_group_indices.size() - row_groups.size();
+        // A file with no row group left is not read at all.
+        if (row_groups.empty()) { continue; }
+      }
+      sources.push_back(
+        parquet_source{slice.datasource, slice.file_metadata, std::move(row_groups)});
+      source_slices.push_back(&slice);
+    }
+    bool read_rows = !all_slices_pruned;
+    if (skipped_row_groups != 0) {
+      _key_range_row_groups_skipped.fetch_add(skipped_row_groups, std::memory_order_relaxed);
+      SIRIUS_LOG_DEBUG(
+        "[parquet_gpu_ingestible] dynamic filter key range: {} -> {} row group(s) in {} file(s)",
+        tested_row_groups,
+        tested_row_groups - skipped_row_groups,
+        split.rg_slices.size());
+      if (sources.empty()) {
+        // Nothing left to read. As for the all-pruned split, build the schema-correct empty table
+        // from the footers alone: zero rows of every file, with no filter to evaluate.
+        read_rows = false;
+        opts      = *split.reader_options;
+        opts.set_num_rows(0);
+        for (auto const& slice : split.rg_slices) {
+          sources.push_back(parquet_source{slice.datasource, slice.file_metadata, {}});
+          source_slices.push_back(&slice);
+        }
+      }
+    }
+    _key_range_row_groups_tested.fetch_add(tested_row_groups, std::memory_order_relaxed);
+    if (tested_row_groups != 0 && _info->profiles->counters) {
+      auto& counters = *_info->profiles->counters;
+      counters.key_range_row_groups_tested.fetch_add(tested_row_groups, std::memory_order_relaxed);
+      counters.key_range_row_groups_skipped.fetch_add(skipped_row_groups,
+                                                      std::memory_order_relaxed);
+    }
+    if (read_rows && _info->profiles->counters)
+      for (auto const* slice : source_slices)
+        _info->profiles->counters->reader_call(slice->file_path);
     _reader_calls.fetch_add(1, std::memory_order_relaxed);
-    bool const bulk = !all_slices_pruned && prefers_bulk_materialize(sources, opts);
+    bool const bulk = read_rows && prefers_bulk_materialize(sources, opts);
     if (bulk) {
-      table = materialize_parquet(sources, opts, split.column_chunk_byte_ranges(), stream, mr_ref);
+      // The split's byte ranges were computed for the row groups it was planned with, one vector
+      // per slice. After a skip a file keeps its vector only if it kept every row group; the
+      // others get an empty one, which has the ranges derived for the row groups left.
+      std::vector<std::vector<cudf::io::text::byte_range_info>> kept_ranges;
+      auto ranges = split.column_chunk_byte_ranges();
+      if (skipped_row_groups != 0) {
+        kept_ranges.resize(sources.size());
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+          auto const slice_index =
+            static_cast<std::size_t>(source_slices[i] - split.rg_slices.data());
+          if (slice_index < ranges.size() &&
+              sources[i].row_group_indices.size() == source_slices[i]->row_group_indices.size()) {
+            kept_ranges[i] = ranges[slice_index];
+          }
+        }
+        ranges = kept_ranges;
+      }
+      table = materialize_parquet(sources, opts, ranges, stream, mr_ref);
     } else {
       std::vector<std::unique_ptr<cudf::io::datasource>> cudf_sources;
       std::vector<cudf::io::parquet::FileMetaData> metadatas;
       std::vector<std::vector<cudf::size_type>> rg_per_src;
-      cudf_sources.reserve(split.rg_slices.size());
-      metadatas.reserve(split.rg_slices.size());
-      rg_per_src.reserve(split.rg_slices.size());
-      for (auto const& slice : split.rg_slices) {
+      cudf_sources.reserve(sources.size());
+      metadatas.reserve(sources.size());
+      rg_per_src.reserve(sources.size());
+      for (std::size_t i = 0; i < sources.size(); ++i) {
+        auto const& slice = *source_slices[i];
         cudf_sources.push_back(slice.datasource
                                  ? cudf::io::datasource::create(slice.datasource.get())
                                  : cudf::io::datasource::create(slice.file_path));
         metadatas.push_back(*slice.file_metadata);
-        rg_per_src.push_back(slice.row_group_indices);
+        rg_per_src.push_back(std::move(sources[i].row_group_indices));
       }
       // The general route reads as it decodes, so it needs the row-group selection
       // on the options; the hybrid readers take it as a call argument instead.
-      if (!all_slices_pruned) { opts.set_row_groups(std::move(rg_per_src)); }
+      if (read_rows) { opts.set_row_groups(std::move(rg_per_src)); }
       table = std::move(
         cudf::io::read_parquet(std::move(cudf_sources), std::move(metadatas), opts, stream, mr_ref)
           .tbl);
@@ -2802,9 +2875,9 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
       table = split.field_mapping->apply(owning_table_view(std::move(table)), rows, stream, mr_ref)
                 .table.release(stream, mr_ref);
     }
-    if (!all_slices_pruned && _info->profiles->counters)
-      for (auto const& slice : split.rg_slices)
-        _info->profiles->counters->parquet_phase(slice.file_path, false);
+    if (read_rows && _info->profiles->counters)
+      for (auto const* slice : source_slices)
+        _info->profiles->counters->parquet_phase(slice->file_path, false);
   }
 
   if (auto const& counters = _info->profiles->counters;
