@@ -844,21 +844,8 @@ void task_creator::manager_loop()
                 // escapes too: the scheduler gives those to whichever executor asks first. Pin
                 // those as well, but only on a real subset, since a pin costs the scheduler's
                 // freedom to place them wherever frees up first.
-                if (!query_state->active_gpu_ids.empty()) {
-                  bool const names_excluded_device =
-                    preferred_device_id.has_value() &&
-                    std::find(query_state->active_gpu_ids.begin(),
-                              query_state->active_gpu_ids.end(),
-                              *preferred_device_id) == query_state->active_gpu_ids.end();
-                  bool const unpinned_on_a_subset =
-                    !preferred_device_id.has_value() &&
-                    query_state->active_gpu_ids.size() < query_state->full_gpu_count;
-                  if (names_excluded_device || unpinned_on_a_subset) {
-                    auto const idx =
-                      _admission_rr.fetch_add(1) % query_state->active_gpu_ids.size();
-                    preferred_device_id = query_state->active_gpu_ids[idx];
-                  }
-                }
+                preferred_device_id = _admission_clamp.confine(
+                  preferred_device_id, query_state->active_gpu_ids, query_state->full_gpu_count);
                 if (preferred_device_id.has_value()) {
                   local_state->set_preferred_device_id(preferred_device_id.value());
                 }

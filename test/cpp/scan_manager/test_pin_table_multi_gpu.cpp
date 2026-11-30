@@ -454,6 +454,9 @@ TEST_CASE("pin_table - GPU-tier cached scan spreads an excluded GPU's chunks und
     };
 
     run_ok("SET enable_duckdb_fallback = false;");
+    // The owners below are read from chunk_memory_spaces, the layout of an uncompressed pin:
+    // do not depend on the compression default.
+    run_ok("SET pin_table_compression = false;");
     auto const glob = parquet_glob(tmp);
     run_ok("CALL pin_table('" + glob + "', tier='gpu', name='gpu_dispatch_admission');");
 

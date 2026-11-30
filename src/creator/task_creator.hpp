@@ -17,6 +17,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "creator/admission_clamp.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "event/query_event_publisher.hpp"
 #include "exec/bounded_thread_pool.hpp"
@@ -435,10 +436,10 @@ class task_creator {
   sirius::memory::numa_affinity _numa_affinity;
   /// Keeps tasks with GPU-resident input on the query's admitted GPUs.
   sirius::memory::resident_gpu_placement _resident_placement;
-  /// Separate from NUMA affinity. A task can take a NUMA pick and then be clamped, so
-  /// sharing one counter advances it twice per task: against an even subset size the stride
-  /// never changes parity and every clamped task lands on the same GPU.
-  std::atomic<uint64_t> _admission_rr{0};
+  /// Its counter is separate from NUMA affinity. A task can take a NUMA pick and then be
+  /// clamped, so sharing one counter advances it twice per task: against an even subset size
+  /// the stride never changes parity and every clamped task lands on the same GPU.
+  admission_clamp _admission_clamp;
 };
 
 }  // namespace sirius::creator

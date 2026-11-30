@@ -110,10 +110,6 @@ TEST_CASE("the most-bytes pick counts only the admitted GPUs", "[resident_gpu_pl
   REQUIRE(placement.gpu_for_bytes(map, admitted) == 1);
   REQUIRE(placement.gpu_for_bytes(map, {}) == 3);
 
-  // No data gives no GPU, with or without a subset.
-  REQUIRE_FALSE(placement.gpu_for_bytes(bytes_list{}, admitted).has_value());
-  REQUIRE_FALSE(placement.gpu_for_bytes(bytes_list{}, {}).has_value());
-
   // None of those picks advanced the walk.
   REQUIRE(placement.gpu_for_home(3, admitted) == 0);
 }
@@ -129,6 +125,53 @@ TEST_CASE("data held only by excluded GPUs walks the admitted GPUs", "[resident_
   REQUIRE(placement.gpu_for_home(2, admitted) == 1);
   REQUIRE(placement.gpu_for_bytes(excluded_only, admitted) == 0);
   REQUIRE(placement.gpu_for_home(3, admitted) == 1);
+}
+
+TEST_CASE("an admitted GPU that holds no bytes does not keep data that excluded GPUs hold",
+          "[resident_gpu_placement]")
+{
+  // The task creator records zero-byte batches, so an admitted GPU can have an entry and no data.
+  resident_gpu_placement placement;
+  std::array<int, 2> const admitted{0, 1};
+
+  // All the bytes are on excluded GPU 2: the task moves, and GPU 1 gets its turn.
+  bytes_list const empty_admitted{{0, 0}, {2, 4096}};
+  REQUIRE(placement.gpu_for_bytes(empty_admitted, admitted) == 0);
+  REQUIRE(placement.gpu_for_bytes(empty_admitted, admitted) == 1);
+  REQUIRE(placement.gpu_for_bytes(empty_admitted, admitted) == 0);
+
+  // An admitted GPU with bytes still wins, however few.
+  bytes_list const some_admitted{{0, 0}, {1, 1}, {2, 4096}};
+  REQUIRE(placement.gpu_for_bytes(some_admitted, admitted) == 1);
+
+  // No bytes anywhere: nothing has to move, and the admitted GPU with an entry keeps the task.
+  bytes_list const no_bytes{{2, 0}, {1, 0}};
+  REQUIRE(placement.gpu_for_bytes(no_bytes, admitted) == 1);
+
+  // A query on every GPU keeps the first entry on a tie, zero bytes included.
+  bytes_list const all_zero{{2, 0}, {0, 0}};
+  std::array<int, 3> const all{0, 1, 2};
+  REQUIRE(placement.gpu_for_bytes(all_zero, {}) == 2);
+  REQUIRE(placement.gpu_for_bytes(all_zero, all) == 2);
+
+  // Only the three moved picks advanced the walk.
+  REQUIRE(placement.gpu_for_home(2, admitted) == 1);
+}
+
+TEST_CASE("the walk balances the moved chunks as a whole, not each excluded GPU's",
+          "[resident_gpu_placement]")
+{
+  // Excluded owners alternate 2, 3, 2, 3 over two admitted GPUs: the admitted GPUs get two
+  // chunks each, but GPU 2's chunks all go to GPU 0 and GPU 3's all go to GPU 1.
+  resident_gpu_placement placement;
+  std::array<int, 2> const admitted{0, 1};
+  std::map<int, std::vector<int>> destinations;
+  for (int chunk = 0; chunk < 4; ++chunk) {
+    int const owner = 2 + chunk % 2;
+    destinations[owner].push_back(placement.gpu_for_home(owner, admitted));
+  }
+  REQUIRE(destinations[2] == std::vector<int>{0, 0});
+  REQUIRE(destinations[3] == std::vector<int>{1, 1});
 }
 
 TEST_CASE("queries admitted to different sets walk independently", "[resident_gpu_placement]")

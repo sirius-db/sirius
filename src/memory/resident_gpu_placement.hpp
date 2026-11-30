@@ -16,70 +16,64 @@
 
 #pragma once
 
-#include <algorithm>
+#include "memory/admitted_gpu_set.hpp"
+#include "memory/gpu_rotation.hpp"
+
 #include <cstddef>
-#include <cstdint>
-#include <map>
-#include <mutex>
 #include <optional>
-#include <span>
-#include <vector>
 
 namespace sirius::memory {
 
 /// Picks the GPU for a task whose input is already in GPU memory, when the query may be admitted
-/// to only some of the GPUs. Data on an admitted GPU stays there. Data on an excluded GPU takes
-/// the next GPU of a round-robin walk over the admitted set, so the moved tasks spread evenly.
-/// The walk is not narrowed to the excluded GPU's NUMA node: that would put the excluded GPU's
-/// whole share on the one admitted GPU beside it. An empty `admitted` admits every GPU.
+/// to only some of the GPUs. Data on an admitted GPU stays there. Data on an excluded GPU has to
+/// move, and each such task takes the next GPU of one round-robin walk over the admitted set.
+///
+/// The walk balances the moved tasks as a whole. It does not balance each excluded GPU's tasks,
+/// and it does not balance each query: queries admitted to the same set share the cursor. The
+/// walk is not narrowed to the excluded GPU's NUMA node either. The cost of the copy is not
+/// modelled, and an even spread is preferred to a shorter copy.
 class resident_gpu_placement {
  public:
   /// For data on one GPU, such as a GPU-tier pinned chunk.
-  [[nodiscard]] int gpu_for_home(int home, std::span<int const> admitted)
+  [[nodiscard]] int gpu_for_home(int home, admitted_gpu_set admitted)
   {
-    if (admitted.empty() || is_admitted(home, admitted)) { return home; }
-    return next_admitted(admitted);
+    return admitted.contains(home) ? home : next_admitted(admitted);
   }
 
   /// For data spread over GPUs, given as (GPU, bytes) pairs: the admitted GPU with the most
-  /// bytes, the first one in range order on a tie. An empty range gives no GPU.
+  /// bytes, the first one in range order on a tie. An admitted GPU that holds no bytes does not
+  /// keep the task when an excluded GPU holds some: the task then moves like any other whose data
+  /// is on excluded GPUs. `bytes_per_gpu` is not empty.
   template <typename BytesPerGpu>
-  [[nodiscard]] std::optional<int> gpu_for_bytes(BytesPerGpu const& bytes_per_gpu,
-                                                 std::span<int const> admitted)
+  [[nodiscard]] int gpu_for_bytes(BytesPerGpu const& bytes_per_gpu, admitted_gpu_set admitted)
   {
     std::optional<int> best;
     std::size_t best_bytes = 0;
-    bool any_data          = false;
+    bool excluded_bytes    = false;
     for (auto const& [gpu, bytes] : bytes_per_gpu) {
-      any_data = true;
-      if (!admitted.empty() && !is_admitted(gpu, admitted)) { continue; }
+      if (!admitted.contains(gpu)) {
+        excluded_bytes = excluded_bytes || bytes > 0;
+        continue;
+      }
       if (!best.has_value() || bytes > best_bytes) {
         best       = gpu;
         best_bytes = bytes;
       }
     }
-    if (best.has_value() || !any_data) { return best; }
+    if (best.has_value() && (best_bytes > 0 || !excluded_bytes)) { return *best; }
     return next_admitted(admitted);
   }
 
  private:
-  [[nodiscard]] static bool is_admitted(int gpu, std::span<int const> admitted)
+  /// `admitted` names at least one GPU.
+  [[nodiscard]] int next_admitted(admitted_gpu_set admitted)
   {
-    return std::find(admitted.begin(), admitted.end(), gpu) != admitted.end();
+    return _moved.next(admitted.gpus()).value();
   }
 
-  /// `admitted` is not empty.
-  [[nodiscard]] int next_admitted(std::span<int const> admitted)
-  {
-    std::vector<int> key(admitted.begin(), admitted.end());
-    std::lock_guard lock(_mutex);
-    auto& cursor = _cursors.try_emplace(std::move(key), 0).first->second;
-    return admitted[cursor++ % admitted.size()];
-  }
-
-  std::mutex _mutex;
   /// One cursor per admitted set, so queries on different sets do not disturb each other.
-  std::map<std::vector<int>, std::uint64_t> _cursors;
+  /// Admission keeps a prefix of the sorted GPU list, so there are at most as many sets as GPUs.
+  gpu_rotation<> _moved;
 };
 
 }  // namespace sirius::memory
