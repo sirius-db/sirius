@@ -65,18 +65,20 @@ std::optional<std::size_t> count_repeated_boundaries(cudf::table const* boundari
 }
 
 //! The boundary task's input. That task's peak is set by the key rows of the whole input, not by
-//! its one batch, so this input reports no size for the pipeline's memory history to scale a
-//! peak from: SORT_SAMPLE sizes the task, and the task leaves no record for the later ones.
+//! its one batch, so it stays out of the pipeline's memory history: SORT_SAMPLE sizes the task,
+//! and the task leaves no record for the later ones.
 class boundary_task_input final : public pipelineable_operator_data {
  public:
   using pipelineable_operator_data::pipelineable_operator_data;
 
-  [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override { return 0; }
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
 
-  //! The size of its batch, which the task also cuts into ranges.
-  [[nodiscard]] std::size_t batch_bytes() const
+  [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
+    std::vector<std::shared_ptr<::cucascade::data_batch>> batches) const override
   {
-    return pipelineable_operator_data::get_estimated_size_in_bytes();
+    auto replacement = std::make_unique<boundary_task_input>(std::move(batches));
+    replacement->adopt_row_identity(*this);
+    return replacement;
   }
 };
 
@@ -231,10 +233,8 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::get_next_task_input_
     if (!runs_without_input() || !upstream_finished) { return nullptr; }
   }
 
-  auto input = std::make_unique<boundary_task_input>(std::move(input_batch));
-  _boundary_input_bytes.store(input->batch_bytes(), std::memory_order_relaxed);
   _boundary_state.store(BoundaryState::SCHEDULED, std::memory_order_release);
-  return input;
+  return std::make_unique<boundary_task_input>(std::move(input_batch));
 }
 
 std::size_t sirius_physical_sort_sample::no_history_peak_memory_estimate(
@@ -242,12 +242,8 @@ std::size_t sirius_physical_sort_sample::no_history_peak_memory_estimate(
 {
   auto const ordinary = sirius_physical_operator::no_history_peak_memory_estimate(stats);
   if (boundary_state() != BoundaryState::SCHEDULED) { return ordinary; }
-  // The boundary task: its batch, as a later task takes it, and the kept key rows on the GPU
-  // twice, copied and merged.
-  auto const batch =
-    memory::saturating_mul(_boundary_input_bytes.load(std::memory_order_relaxed), 2);
-  auto const keys = memory::saturating_mul(_key_sample->host_key_bytes(), 2);
-  return std::max(ordinary, memory::saturating_add(batch, keys));
+  // The boundary task also holds the kept key rows on the GPU twice, copied and merged.
+  return memory::saturating_add(ordinary, memory::saturating_mul(_key_sample->host_key_bytes(), 2));
 }
 
 sirius_physical_sort_sample::key_order sirius_physical_sort_sample::sort_key_order() const

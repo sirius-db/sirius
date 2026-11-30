@@ -485,22 +485,22 @@ TEST_CASE("sirius_physical_sort_sample sizes the boundary task for the kept key 
   auto boundary = sample_op.get_next_task_input_data();
   REQUIRE(boundary != nullptr);
   REQUIRE(batch_count(*boundary) == 1);
-  // No size for the pipeline's memory history to scale a peak from, or to record one under.
-  CHECK(boundary->get_estimated_size_in_bytes() == 0);
+  // Its peak is not that of a task on one batch, so it stays out of the pipeline's memory history.
+  CHECK(boundary->exclude_from_memory_history());
+  CHECK(boundary->get_estimated_size_in_bytes() > 0);
   auto const key_bytes = sample_op.key_sample()->host_key_bytes();
   REQUIRE(key_bytes > 0);
-  auto const estimate = sample_op.no_history_peak_memory_estimate(
-    {.num_batches = 1, .bytes = 0, .type = boundary->get_type()});
+  // The batch as any task takes it, and the kept key rows on the GPU twice.
+  CHECK(sample_op.no_history_peak_memory_estimate(one_batch) ==
+        2 * one_batch.bytes + 2 * key_bytes);
 
   (void)sample_op.execute(*boundary, cudf::get_default_stream());
   REQUIRE(sample_op.boundaries_computed());
 
-  // Every batch has the size of the one the boundary task took.
+  // The later tasks are ordinary again.
   auto next = sample_op.get_next_task_input_data();
   REQUIRE(next != nullptr);
-  auto const batch_bytes = next->get_estimated_size_in_bytes();
-  REQUIRE(batch_bytes > 0);
-  CHECK(estimate == 2 * batch_bytes + 2 * key_bytes);
+  CHECK_FALSE(next->exclude_from_memory_history());
   CHECK(sample_op.no_history_peak_memory_estimate(one_batch) == 2 * one_batch.bytes);
 }
 

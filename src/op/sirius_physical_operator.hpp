@@ -230,6 +230,16 @@ class operator_data {
   }
 
   /**
+   * @brief Whether a task on this data stays out of the pipeline's memory history.
+   *
+   * The history predicts a task's peak memory from the size of its input. A task whose peak is
+   * set by something else says true: its operators size it with
+   * no_history_peak_memory_estimate() each time it runs, and its peak is not recorded for the
+   * tasks that follow. Its output still counts toward the pipeline's totals.
+   */
+  [[nodiscard]] virtual bool exclude_from_memory_history() const noexcept { return false; }
+
+  /**
    * @brief Record the GPU this data should be processed on.
    *
    * Set upstream of task creation when the producer of this data has already

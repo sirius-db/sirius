@@ -204,6 +204,10 @@ Each GPU pipeline maintains a `pipeline_memory_history` — a thread-safe ring b
 
 `estimate_peak_memory(estimated_bytes)` computes a weighted average of historical `peak/estimated` ratios. Records with similar estimation bases are weighted higher using a log-ratio distance function: `weight = 1 / (1 + |log(rec_est / new_est)|)`.
 
+### Exclusion
+
+The history assumes a task's peak scales with the size of its input. A task for which that does not hold stays out of it: its input returns true from `operator_data::exclude_from_memory_history()`. Such a task is sized by its operators' `no_history_peak_memory_estimate()` each time it runs, its peak is recorded with `peak_eligible = false` and so is left out of later estimates, and a failed attempt records nothing (the retry floor still raises the next reservation). Its output still counts in the pipeline's totals. SORT_SAMPLE's boundary task is the one user: it holds the key rows of the whole input on the GPU while its input is one batch.
+
 ### Integration
 
 `gpu_pipeline_task::get_estimated_reservation_size_info(target_space)` uses `estimate_peak_memory()` for the reservation, adding `_bytes_to_materialize_input` — the bytes needed to materialize inputs into the task's target memory space (HOST/disk upgrades plus cross-GPU clones) — and subtracting it from recorded peak to keep operator history clean of materialization overhead.
