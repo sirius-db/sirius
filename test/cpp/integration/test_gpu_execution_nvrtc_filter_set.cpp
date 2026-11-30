@@ -49,7 +49,7 @@ using sirius::test::execution_path;
  * overflows on row 0. In `doubles`, `CAST(d AS HUGEINT)` overflows on rows 5 and 6. In `grouped`,
  * `CAST(p AS INTEGER)` overflows on every row of the first row group, which holds no `'Zeta'`.
  * `pairs` also exists as a parquet file and as a hive-partitioned parquet dataset with the single
- * partition `part = 0`.
+ * partition `part = 0`. `tags` holds one row per `id` of `pairs`.
  */
 class NvrtcFilterSetFixture : public sirius::test::GpuExecutionFixture {
  public:
@@ -58,10 +58,13 @@ class NvrtcFilterSetFixture : public sirius::test::GpuExecutionFixture {
     run_ok("SET gpu_execution = false;");
     run_ok(
       "CREATE TABLE pairs (id INTEGER, p BIGINT, q INTEGER, r INTEGER, s VARCHAR, i INTEGER,"
-      " j INTEGER);");
+      " j INTEGER, e DOUBLE);");
     run_ok(
-      "INSERT INTO pairs VALUES (1, 100, 1, 1, 'Alpha', 12, 5),"
-      " (2, 1099511627776, 5, 5, 'Bravo', 2147483647, 2147483647), (3, 7, 3, 1, 'Charlie', 1, 1);");
+      "INSERT INTO pairs VALUES (1, 100, 1, 1, 'Alpha', 12, 5, 0.5),"
+      " (2, 1099511627776, 5, 5, 'Bravo', 2147483647, 2147483647, 9.5),"
+      " (3, 7, 3, 1, 'Charlie', 1, 1, 0.25);");
+    run_ok("CREATE TABLE tags (uid INTEGER, tag VARCHAR);");
+    run_ok("INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c');");
     run_ok("CREATE TABLE signed_values (id INTEGER, x INTEGER, y INTEGER);");
     run_ok(
       "INSERT INTO signed_values VALUES (0, -2147483648, 1), (1, 3, -1), (2, -2, 0),"
@@ -147,6 +150,9 @@ TEST_CASE_METHOD(NvrtcFilterSetFixture,
     "SELECT id FROM pairs WHERE id < 2 AND i + j = 17;",
     // The filter that can overflow is a string function's input, which no kernel computes.
     "SELECT id FROM pairs WHERE upper(CAST(i + 1 AS VARCHAR)) <> 'X' AND r < 2;",
+    // DuckDB pushes a function filter written after the cast into the scan and keeps the cast in
+    // a FILTER operator above it.
+    "SELECT id FROM pairs WHERE CAST(p AS INTEGER) = 100 AND upper(s) = 'ALPHA';",
     // In one FILTER operator DuckDB stops at the first operand that is not TRUE.
     "SELECT id FROM pairs WHERE CAST(q AS TINYINT) = 1 AND CAST(p AS INTEGER) = 100;",
     "SELECT id FROM pairs WHERE r + id = 2 AND i + j = 17;",
@@ -172,13 +178,24 @@ TEST_CASE_METHOD(NvrtcFilterSetFixture,
                  "runs a scan's filters in",
                  "[integration][gpu_execution][nvrtc_jit][sql_errors][filter_set]")
 {
-  // DuckDB runs the filters of a scan cheapest first by a static estimate, in which a VARCHAR
-  // comparison costs more than the cast: it casts row 2 before `s = 'Alpha'` can exclude it, and
-  // raises in both written orders. Sirius does not reproduce that order (rule 3 of "SQL errors" in
-  // docs/super-sirius/expression-executor.md) and returns the row both filters pass.
+  // DuckDB runs the filters of a scan cheapest first by a static estimate, in which each of these
+  // second filters costs more than the cast: it casts row 2 before the second filter can exclude
+  // it, and raises. Sirius does not reproduce that order (rule 3 of "SQL errors" in
+  // docs/super-sirius/expression-executor.md) and returns the row both filters pass. A query that
+  // stops raising in DuckDB here means its estimate or its pushdown changed, and rule 3 with it.
   for (std::string const query :
-       {"SELECT id FROM pairs WHERE CAST(p AS INTEGER) = 100 AND s = 'Alpha';",
-        "SELECT id FROM pairs WHERE s = 'Alpha' AND CAST(p AS INTEGER) = 100;"}) {
+       {// A VARCHAR comparison, in both written orders.
+        "SELECT id FROM pairs WHERE CAST(p AS INTEGER) = 100 AND s = 'Alpha';",
+        "SELECT id FROM pairs WHERE s = 'Alpha' AND CAST(p AS INTEGER) = 100;",
+        // A DOUBLE comparison.
+        "SELECT id FROM pairs WHERE CAST(p AS INTEGER) = 100 AND e < 1.0;",
+        "SELECT id FROM pairs WHERE e < 1.0 AND CAST(p AS INTEGER) = 100;",
+        // Two comparisons on one column, which DuckDB runs as one filter.
+        "SELECT id FROM pairs WHERE CAST(p AS INTEGER) = 100 AND r <> 3 AND r < 5;",
+        "SELECT id FROM pairs WHERE r <> 3 AND r < 5 AND CAST(p AS INTEGER) = 100;",
+        // A function filter. DuckDB pushes both into the scan only when the function is written
+        // first.
+        "SELECT id FROM pairs WHERE upper(s) = 'ALPHA' AND CAST(p AS INTEGER) = 100;"}) {
     CAPTURE(query);
     CHECK(run_on_cpu(query)->HasError());
     auto result = run_on_path(query, execution_path::gpu);
@@ -228,5 +245,34 @@ TEST_CASE_METHOD(NvrtcFilterSetFixture,
       CHECK_THAT(result->GetError(),
                  Catch::Matchers::ContainsSubstring("Overflow in NVRTC evaluation"));
     }
+  }
+}
+
+TEST_CASE_METHOD(NvrtcFilterSetFixture,
+                 "nvrtc_jit leaves to CPU Replay an overflow on a row that only DuckDB's join "
+                 "filter excludes",
+                 "[integration][gpu_execution][nvrtc_jit][sql_errors][filter_set]")
+{
+  // DuckDB pushes the join's keys into the scan of `pairs` as a filter of its own and runs it
+  // first, so the cast never sees row 2. That filter is not part of the Filter Set Sirius
+  // receives: the scan casts every row.
+  std::string const query =
+    "SELECT pairs.id FROM pairs JOIN tags ON pairs.id = tags.uid"
+    " WHERE CAST(pairs.p AS INTEGER) = 100 AND tags.tag = 'a';";
+
+  SECTION("with CPU Replay, DuckDB's rows")
+  {
+    expect_result_matches_cpu(query, execution_path::cpu_replay);
+  }
+
+  SECTION("without CPU Replay, the GPU's error")
+  {
+    REQUIRE_FALSE(run_on_cpu(query)->HasError());
+    sirius::test::scoped_sirius_setting no_replay{*con, "enable_duckdb_fallback", false};
+    auto const result = con->Query(query);
+    REQUIRE(result);
+    REQUIRE(result->HasError());
+    CHECK_THAT(result->GetError(),
+               Catch::Matchers::ContainsSubstring("Overflow in NVRTC evaluation"));
   }
 }
