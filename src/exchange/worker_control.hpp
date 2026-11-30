@@ -22,18 +22,18 @@ class DatabaseInstance;
 
 namespace sirius::exchange {
 
-/// Registers the functions a distributed gateway uses to restart a rank it did not start:
-/// - `sirius_rank_info()`: this process's pid; its boot id, a random id made once per process, so
-///   the gateway can tell a restarted rank from the one it asked to exit; and whether it joined
-///   a set of ranks (note_exchange_joined), since only a process that has must restart to join
+/// Registers the functions a distributed gateway uses to restart a worker it did not start:
+/// - `sirius_worker_info()`: this process's pid; its boot id, a random id made once per process, so
+///   the gateway can tell a restarted worker from the one it asked to exit; and whether it joined
+///   a set of workers (note_exchange_joined), since only a process that has must restart to join
 ///   another;
-/// - `CALL sirius_rank_exit()`: replies, then shuts Sirius down and ends the process, for the
-///   rank's launcher to start it again. The exchange's peers are fixed once it connects, so
-///   joining a new set of ranks takes a new process. Refused in a process that has not joined.
-void register_rank_control_functions(duckdb::DatabaseInstance& instance);
+/// - `CALL sirius_worker_exit()`: replies, then shuts Sirius down and ends the process, for the
+///   worker's launcher to start it again. The exchange's peers are fixed once it connects, so
+///   joining a new set of workers takes a new process. Refused in a process that has not joined.
+void register_worker_control_functions(duckdb::DatabaseInstance& instance);
 
 /// Records that this process's exchange connected to its peers, or that it was set up as a
-/// gateway's only rank: it cannot serve another set of ranks after.
+/// gateway's only worker: it cannot serve another set of workers after.
 void note_exchange_joined() noexcept;
 
 }  // namespace sirius::exchange

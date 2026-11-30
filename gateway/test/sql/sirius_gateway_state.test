@@ -22,16 +22,16 @@ statement ok
 SET GLOBAL sirius_gateway_state_dir = '{TEST_DIR}/sirius_gateway_state/state';
 
 statement ok
-SET GLOBAL sirius_gateway_rank_boot_id_sql = 'SELECT 1';
+SET GLOBAL sirius_gateway_worker_boot_id_sql = 'SELECT 1';
 
 statement ok
-SET GLOBAL sirius_gateway_rank_joined_sql = 'SELECT false';
+SET GLOBAL sirius_gateway_worker_joined_sql = 'SELECT false';
 
 statement ok
 FROM sirius_gateway_test_serve(19950, 'statetoken', '');
 
 statement ok
-FROM sirius_gateway_add_rank('127.0.0.1:19950', exchange_port := 27250, token := 'statetoken', name := 'a');
+FROM sirius_gateway_add_worker('127.0.0.1:19950', exchange_port := 27250, token := 'statetoken', name := 'a');
 
 statement ok
 FROM sirius_gateway_run('CREATE VIEW v AS SELECT 42 AS x');
@@ -47,7 +47,7 @@ FROM sirius_gateway_run('CREATE SECRET s (TYPE s3, KEY_ID ''key'', SECRET ''hidd
 statement ok
 FROM sirius_gateway_run('SET s3_secret_access_key = ''hidden''');
 
-# An ATTACH with a token carries credentials too. The rank attaches to its own server here.
+# An ATTACH with a token carries credentials too. The worker attaches to its own server here.
 statement ok
 FROM sirius_gateway_run('ATTACH ''quack:127.0.0.1:19950'' AS other (TOKEN ''statetoken'')');
 
@@ -73,7 +73,7 @@ SELECT content LIKE '%hidden%' OR content LIKE '%statetoken%' FROM read_text('{T
 ----
 false
 
-# A new gateway, its ranks registered again and new processes: they replay the saved log.
+# A new gateway, its workers registered again and new processes: they replay the saved log.
 restart
 
 statement ok
@@ -89,16 +89,16 @@ statement ok
 SET GLOBAL sirius_gateway_state_dir = '{TEST_DIR}/sirius_gateway_state/state';
 
 statement ok
-SET GLOBAL sirius_gateway_rank_boot_id_sql = 'SELECT 1';
+SET GLOBAL sirius_gateway_worker_boot_id_sql = 'SELECT 1';
 
 statement ok
-SET GLOBAL sirius_gateway_rank_joined_sql = 'SELECT false';
+SET GLOBAL sirius_gateway_worker_joined_sql = 'SELECT false';
 
 statement ok
 FROM sirius_gateway_test_serve(19951, 'statetoken', '');
 
 statement ok
-FROM sirius_gateway_add_rank('127.0.0.1:19951', exchange_port := 27251, token := 'statetoken', name := 'a');
+FROM sirius_gateway_add_worker('127.0.0.1:19951', exchange_port := 27251, token := 'statetoken', name := 'a');
 
 query II
 FROM sirius_gateway_run('SELECT (FROM v), (FROM w)');
@@ -120,7 +120,7 @@ SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_state/state/*');
 ----
 0
 
-# A fresh start that fails does not bring the saved log back: the next statement starts the ranks
+# A fresh start that fails does not bring the saved log back: the next statement starts the workers
 # with an empty one.
 statement ok
 FROM sirius_gateway_run('CREATE VIEW saved AS SELECT 1');
@@ -131,7 +131,7 @@ SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_state/state/*');
 1
 
 statement ok
-SET GLOBAL sirius_gateway_rank_init = 'CREATE TABLE IF NOT EXISTS tries (i INT); INSERT INTO tries VALUES (1); SELECT CASE WHEN (SELECT count(*) FROM tries) < 2 THEN error(''first try'') END';
+SET GLOBAL sirius_gateway_worker_init = 'CREATE TABLE IF NOT EXISTS tries (i INT); INSERT INTO tries VALUES (1); SELECT CASE WHEN (SELECT count(*) FROM tries) < 2 THEN error(''first try'') END';
 
 statement error
 FROM sirius_gateway_start(0);

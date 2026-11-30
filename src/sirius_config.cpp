@@ -1235,13 +1235,14 @@ void sirius_config::reserve_rest_reactor_cpus()
   if (_scan_manager_config.startup_cpus.empty())
     _scan_manager_config.startup_cpus = cucascade::memory::discover_cpu_constraints().allowed_cpus;
   auto const& allowed = _scan_manager_config.startup_cpus;
-  // Explicit pool affinity may narrow the rank boundary, never expand it.
+  // Explicit pool affinity may narrow the process boundary, never expand it.
   for (auto* pool : pools) {
     auto cpus = pool->cpu_affinity_list.empty()
                   ? allowed
                   : cucascade::memory::intersect_cpu_affinity(pool->cpu_affinity_list, allowed);
     if (cpus.empty())
-      throw configuration_input_error("thread pool affinity has no CPUs within the rank boundary");
+      throw configuration_input_error(
+        "thread pool affinity has no CPUs within the process boundary");
     pool->cpu_affinity_list = std::move(cpus);
   }
   if (!_scan_manager_config.reserve_rest_reactor_cpus) {

@@ -47,8 +47,8 @@ constexpr int nvlink_probe_tries = 8;
  * path, until one reaches the bar. UCX takes another transport without a word when `cuda_ipc`
  * cannot map the peer's memory; this says so at connect instead of in a slow query.
  *
- * Runs before the transport starts: each write lands in this rank's own credit frames on the
- * peer, which no other rank writes, and carries no notification. Does nothing when the
+ * Runs before the transport starts: each write lands in this worker's own credit frames on the
+ * peer, which no other worker writes, and carries no notification. Does nothing when the
  * transport's largest write is under 32 MiB.
  * @throws sirius::internal_exception on a slow peer when opts.mnnvl is require, or when a write
  *         fails.
@@ -62,16 +62,16 @@ void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
   auto const gbps_of = [bytes](std::optional<double> seconds) {
     return seconds ? static_cast<double>(bytes) / *seconds / 1e9 : 0.0;
   };
-  // Each rank starts at its next neighbour, so the ranks do not all write rank 0 first.
-  for (rank_t step = 1; step < fab.world_size(); ++step) {
-    auto const peer = (fab.rank() + step) % fab.world_size();
+  // Each worker starts at its next neighbour, so the workers do not all write worker 0 first.
+  for (worker_t step = 1; step < fab.world_size(); ++step) {
+    auto const peer = (fab.worker() + step) % fab.world_size();
     if (fab.path_to(peer) != path::nvlink_fabric) { continue; }
-    auto const slot = fab.rank() < peer ? fab.rank() : fab.rank() - 1;
+    auto const slot = fab.worker() < peer ? fab.worker() : fab.worker() - 1;
     auto const dst  = std::size_t{slot} * opts.recv_frames_per_peer * opts.frame_bytes;
     double gbps     = 0;
     // The first write also maps the peer's memory.
     if (fab.timed_write(peer, dst, bytes)) {
-      // Every rank connects to its peers and maps their rings at the same time, and a write
+      // Every worker connects to its peers and maps their rings at the same time, and a write
       // timed meanwhile can read 2 to 60 ms in place of 0.2. That only makes it read slow: no
       // other path reaches the bar, so the first write at it settles the peer.
       for (int t = 0; t < nvlink_probe_tries && gbps < nvlink_probe_min_gbps; ++t) {
@@ -84,20 +84,21 @@ void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
       }
     }
     if (gbps >= nvlink_probe_min_gbps) {
-      SIRIUS_LOG_INFO("exchange: probe to rank {}: {} MiB at {:.0f} GB/s", peer, bytes >> 20, gbps);
+      SIRIUS_LOG_INFO(
+        "exchange: probe to worker {}: {} MiB at {:.0f} GB/s", peer, bytes >> 20, gbps);
       continue;
     }
     auto const speed =
       gbps > 0 ? std::format("ran at {:.0f} GB/s", gbps) : std::string{"took over ten seconds"};
     if (opts.mnnvl == mnnvl_mode::require) {
       throw sirius::internal_exception(
-        "exchange: a write to rank {} over the NVLink fabric {}; UCX did not take cuda_ipc "
+        "exchange: a write to worker {} over the NVLink fabric {}; UCX did not take cuda_ipc "
         "(check UCX_TLS and UCX_CUDA_IPC_ENABLE_MNNVL)",
         peer,
         speed);
     }
     SIRIUS_LOG_WARN(
-      "exchange: a write to rank {} over the NVLink fabric {}; UCX did not take cuda_ipc (check "
+      "exchange: a write to worker {} over the NVLink fabric {}; UCX did not take cuda_ipc (check "
       "UCX_TLS and UCX_CUDA_IPC_ENABLE_MNNVL)",
       peer,
       speed);
@@ -106,7 +107,7 @@ void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
 
 }  // namespace
 
-std::shared_ptr<exchange_service> make_nixl_exchange(rank_t rank,
+std::shared_ptr<exchange_service> make_nixl_exchange(worker_t worker,
                                                      std::vector<std::string> peers,
                                                      cucascade::memory::memory_space& gpu,
                                                      cucascade::memory::memory_space* host,
@@ -127,7 +128,8 @@ std::shared_ptr<exchange_service> make_nixl_exchange(rank_t rank,
   // The rings, the fabric's registrations and streams, and the transport's streams and engine
   // thread all take the current device.
   rmm::cuda_set_device_raii const device{rmm::cuda_device_id{gpu.get_device_id()}};
-  // A one-rank world has no peers; still give the receive ring frames, since frame_ring needs one.
+  // A one-worker world has no peers; still give the receive ring frames, since frame_ring needs
+  // one.
   auto const peer_count = static_cast<std::uint32_t>(peers.size() > 1 ? peers.size() - 1 : 1);
   auto b                = std::make_shared<bundle>();
   auto const memory     = ring_memory_for(opts.mnnvl);
@@ -136,12 +138,12 @@ std::shared_ptr<exchange_service> make_nixl_exchange(rank_t rank,
     std::make_unique<frame_ring>(opts.recv_frames_per_peer * peer_count, opts.frame_bytes, memory);
   if (opts.mnnvl != mnnvl_mode::off && !b->recv->in_fabric_memory()) {
     SIRIUS_LOG_WARN(
-      "exchange: rank {} has no fabric memory ({}); its rings use cudaMalloc, and peers on other "
+      "exchange: worker {} has no fabric memory ({}); its rings use cudaMalloc, and peers on other "
       "nodes reach it over the network",
-      rank,
+      worker,
       b->recv->why_not_fabric());
   }
-  nixl_fabric::config cfg{rank, std::move(peers)};
+  nixl_fabric::config cfg{worker, std::move(peers)};
   cfg.staging = opts.staging;
   cfg.mnnvl   = opts.mnnvl;
   cfg.lanes   = opts.tcp_lanes;

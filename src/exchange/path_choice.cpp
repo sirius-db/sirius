@@ -71,10 +71,10 @@ path choose_path(endpoint const& me,
                       me.domain.same_as(peer.domain);
   if (mnnvl == mnnvl_mode::require && !fabric) {
     throw sirius::invalid_input_exception(
-      "exchange: sirius_exchange_mnnvl is require, but rank {} cannot write rank {} over the "
+      "exchange: sirius_exchange_mnnvl is require, but worker {} cannot write worker {} over the "
       "NVLink fabric (fabric rings: {} and {}; NVLink domains: {} and {})",
-      me.rank,
-      peer.rank,
+      me.worker,
+      peer.worker,
       me.fabric_ring,
       peer.fabric_ring,
       me.domain.to_string(),
@@ -96,7 +96,7 @@ path choose_path(endpoint const& me,
   // NVLink, or one GPU, is no PCIe link to share. A peer with peer access and no mirror is
   // written directly.
   bool const stage_crowded =
-    crowded_host(host.ranks) && !host.nvlink && peer.mirror && me.pci_bus_id != peer.pci_bus_id;
+    crowded_host(host.workers) && !host.nvlink && peer.mirror && me.pci_bus_id != peer.pci_bus_id;
   return peer_access && !stage_crowded ? path::nixl : path::shared_memory;
 }
 

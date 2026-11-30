@@ -330,7 +330,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_delim_cte_rewrites.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
-    test/cpp/planner/test_one_rank_parity.cpp
+    test/cpp/planner/test_one_worker_parity.cpp
     test/cpp/planner/test_partial_aggregate_pushdown.cpp
     test/cpp/planner/test_gpu_admission.cpp
     test/cpp/planner/test_distinct_hash_join_detection.cpp

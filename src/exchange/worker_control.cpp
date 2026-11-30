@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "exchange/rank_control.hpp"
+#include "exchange/worker_control.hpp"
 
 #include "log/logging.hpp"
 #include "sirius_context.hpp"
@@ -36,7 +36,7 @@ namespace {
 
 using namespace duckdb;
 
-/// Set once this process's exchange connects, or once it is set up as a gateway's only rank:
+/// Set once this process's exchange connects, or once it is set up as a gateway's only worker:
 /// its peers are then fixed for its life.
 std::atomic<bool> exchange_joined{false};
 
@@ -91,11 +91,11 @@ unique_ptr<FunctionData> exit_bind(ClientContext&,
                                    vector<LogicalType>& types,
                                    vector<Identifier>& names)
 {
-  // The function exists in every Sirius process. Only one that joined a set of ranks has a
+  // The function exists in every Sirius process. Only one that joined a set of workers has a
   // reason to restart, so no client can end a process that runs alone.
   if (!exchange_joined.load()) {
     throw InvalidInputException(
-      "sirius_rank_exit: this process has not joined an exchange, so it does not restart");
+      "sirius_worker_exit: this process has not joined an exchange, so it does not restart");
   }
   types = {LogicalType::BIGINT, LogicalType::BOOLEAN};
   names = {"pid", "exiting"};
@@ -112,7 +112,7 @@ void exit_soon(shared_ptr<SiriusContext> context)
     std::this_thread::sleep_for(std::chrono::seconds{30});
     _exit(1);
   }).detach();
-  SIRIUS_LOG_INFO("sirius_rank_exit: shutting down for a restart");
+  SIRIUS_LOG_INFO("sirius_worker_exit: shutting down for a restart");
   if (context && context->is_initialized()) {
     try {
       context->shutdown_exchange();
@@ -144,14 +144,14 @@ void exit_scan(ClientContext& context, TableFunctionInput& input, DataChunk& out
 
 void note_exchange_joined() noexcept { exchange_joined = true; }
 
-void register_rank_control_functions(DatabaseInstance& instance)
+void register_worker_control_functions(DatabaseInstance& instance)
 {
   auto transaction = CatalogTransaction::GetSystemTransaction(instance);
   auto& catalog    = Catalog::GetSystemCatalog(instance);
-  TableFunction info("sirius_rank_info", {}, info_scan, info_bind, one_row_init);
+  TableFunction info("sirius_worker_info", {}, info_scan, info_bind, one_row_init);
   CreateTableFunctionInfo info_info(info);
   catalog.CreateTableFunction(transaction, info_info);
-  TableFunction exit("sirius_rank_exit", {}, exit_scan, exit_bind, one_row_init);
+  TableFunction exit("sirius_worker_exit", {}, exit_scan, exit_bind, one_row_init);
   CreateTableFunctionInfo exit_info(exit);
   catalog.CreateTableFunction(transaction, exit_info);
 }

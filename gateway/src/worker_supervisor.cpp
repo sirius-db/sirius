@@ -29,15 +29,15 @@ using duckdb::KeywordHelper;
 
 std::string log_path(start_options const& options, uint32_t index)
 {
-  return options.log_dir + "/rank_" + std::to_string(index) + ".log";
+  return options.log_dir + "/worker_" + std::to_string(index) + ".log";
 }
 
-void spawn_rank(start_options const& options,
-                std::string const& token,
-                rank& r,
-                std::string const& init_sql)
+void spawn_worker(start_options const& options,
+                  std::string const& token,
+                  worker& r,
+                  std::string const& init_sql)
 {
-  auto const init = options.log_dir + "/rank_" + std::to_string(r.index) + ".init.sql";
+  auto const init = options.log_dir + "/worker_" + std::to_string(r.index) + ".init.sql";
   {
     std::ofstream out(init, std::ios::trunc);
     if (!options.sirius_extension.empty()) {
@@ -63,11 +63,11 @@ void spawn_rank(start_options const& options,
   posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
   posix_spawn_file_actions_adddup2(&actions, log, STDOUT_FILENO);
   posix_spawn_file_actions_adddup2(&actions, log, STDERR_FILENO);
-  // The rank keeps none of the gateway's other open files: a launch script's lock (fd 9 in
-  // sirius_gateway.sh) held by a rank that outlives the gateway would block the next gateway.
+  // The worker keeps none of the gateway's other open files: a launch script's lock (fd 9 in
+  // sirius_gateway.sh) held by a worker that outlives the gateway would block the next gateway.
   // The sysroot's glibc predates posix_spawn_file_actions_addclosefrom_np; a close action on an
   // fd that is closed by the time of the spawn is ignored.
-  std::error_code no_proc;  // without /proc, the rank inherits them
+  std::error_code no_proc;  // without /proc, the worker inherits them
   for (auto const& entry : std::filesystem::directory_iterator("/proc/self/fd", no_proc)) {
     int fd          = -1;
     auto const name = entry.path().filename().string();
@@ -101,7 +101,8 @@ void spawn_rank(start_options const& options,
   if (rc != 0) {
     close(in[1]);
     r.pid = -1;
-    throw IOException("cannot start rank %d with %s: %s", r.index, args.front(), std::strerror(rc));
+    throw IOException(
+      "cannot start worker %d with %s: %s", r.index, args.front(), std::strerror(rc));
   }
   r.stdin_fd = in[1];
 }
@@ -159,9 +160,9 @@ bool accepts_connections(std::string const& host, uint32_t port, std::chrono::mi
 
 namespace {
 
-/// A rank that crashed or was killed never unlinked its exchange's receive mirror (nixl_fabric's
-/// shared memory /sirius-exchange-<pid>-<rank>). Called once waitpid has reaped that process.
-/// By its path, as sirius_rank_node.sh does: shm_unlink needs librt with the sysroot's glibc.
+/// A worker that crashed or was killed never unlinked its exchange's receive mirror (nixl_fabric's
+/// shared memory /sirius-exchange-<pid>-<worker>). Called once waitpid has reaped that process.
+/// By its path, as sirius_worker_node.sh does: shm_unlink needs librt with the sysroot's glibc.
 void unlink_mirror(pid_t pid, uint32_t index)
 {
   unlink(("/dev/shm/sirius-exchange-" + std::to_string(pid) + "-" + std::to_string(index)).c_str());
@@ -169,7 +170,7 @@ void unlink_mirror(pid_t pid, uint32_t index)
 
 }  // namespace
 
-bool rank_exited(rank& r)
+bool worker_exited(worker& r)
 {
   if (r.registered) { return false; }
   if (r.pid < 0) { return true; }
@@ -181,14 +182,14 @@ bool rank_exited(rank& r)
   return true;
 }
 
-void end_rank(rank& r)
+void end_worker(worker& r)
 {
   if (r.registered) { return; }  // its launcher owns its process
   if (r.stdin_fd >= 0) {
     close(r.stdin_fd);
     r.stdin_fd = -1;
   }
-  for (int i = 0; i < 50 && !rank_exited(r); ++i) {
+  for (int i = 0; i < 50 && !worker_exited(r); ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   if (r.pid >= 0) {

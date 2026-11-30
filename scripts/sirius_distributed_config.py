@@ -18,7 +18,7 @@ KEYS = {
     ("gateway", "port"): "SIRIUS_GATEWAY_PORT",
     ("gateway", "host"): "SIRIUS_GATEWAY_HOST",
     ("gateway", "networks"): "SIRIUS_GATEWAY_PRIORITY_NETWORKS",
-    ("gateway", "min_ranks"): "SIRIUS_GATEWAY_MIN_RANKS",
+    ("gateway", "min_workers"): "SIRIUS_GATEWAY_MIN_WORKERS",
     ("gateway", "join_wait"): "SIRIUS_GATEWAY_JOIN_WAIT",
     ("gateway", "statement_timeout"): "SIRIUS_GATEWAY_STATEMENT_TIMEOUT",
     ("node", "gpus"): "SIRIUS_NODE_GPUS",

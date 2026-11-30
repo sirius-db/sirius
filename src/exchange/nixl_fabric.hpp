@@ -39,18 +39,18 @@ namespace sirius::exchange {
 /**
  * @brief The fabric over NIXL's UCX backend.
  *
- * Each rank runs a NIXL agent whose listener thread serves its metadata on its own port. The
+ * Each worker runs a NIXL agent whose listener thread serves its metadata on its own port. The
  * constructor registers both rings, fetches every peer's metadata from that peer's listener, and
  * trades a hello notification with each peer giving its receive ring's address, size and device.
  * It returns once every peer has answered, so the transport starts with every peer reachable.
  *
  * There is no other control channel: everything after the hello is a NIXL write or notification.
- * Writes come from a second agent, the writer, which has no listener: each rank sends its main
+ * Writes come from a second agent, the writer, which has no listener: each worker sends its main
  * agent's metadata to every peer after its hello, and the peer's writer loads it.
  *
  * **Host staging.** UCX moves GPU memory between processes with `cuda_ipc`, which needs peer
  * access between the two GPUs. Without it (GPUs under different PCIe switches on many hosts) UCX
- * falls back to a far slower path. A rank therefore also keeps a pinned host mirror of its
+ * falls back to a far slower path. A worker therefore also keeps a pinned host mirror of its
  * receive ring in POSIX shared memory, when NVML reports a GPU on its host without peer access to
  * its own, when its host is crowded (crowded_host()) and its GPU has no active NVLink link, or
  * when staging is always. A write to a peer whose GPU this GPU cannot reach directly, or to a
@@ -73,7 +73,7 @@ namespace sirius::exchange {
  * same number, and not through the writer. Each lane owns pinned send slots of a frame each, so a
  * write to such a peer is at most a frame (max_write_bytes()). A write is a device-to-host copy
  * into a free slot, after which the send-ring bytes are free again; the lane then writes the slot
- * into the peer's receive mirror, and the peer lands it as a host-staged write. A rank with such
+ * into the peer's receive mirror, and the peer lands it as a host-staged write. A worker with such
  * a peer makes its receive mirror when it first chooses that path.
  */
 class nixl_fabric : public fabric {
@@ -81,8 +81,8 @@ class nixl_fabric : public fabric {
   using host_staging = exchange::host_staging;
 
   struct config {
-    rank_t rank{0};
-    /// "host:port" of every rank's listener, indexed by rank; its size is the world size.
+    worker_t worker{0};
+    /// "host:port" of every worker's listener, indexed by worker; its size is the world size.
     std::vector<std::string> peers;
     std::chrono::milliseconds connect_timeout{std::chrono::minutes{2}};
     /// automatic: TCP lanes to peers on other hosts; on this host, host-stage writes to peers
@@ -91,8 +91,8 @@ class nixl_fabric : public fabric {
     host_staging staging{host_staging::automatic};
     /// require: fail unless every peer is reached over the NVLink fabric.
     mnnvl_mode mnnvl{mnnvl_mode::automatic};
-    /// TCP lanes per rank, at most max_tcp_lanes; 0 shares 16 among the ranks whose listener host
-    /// is this one's (at least 2 each).
+    /// TCP lanes per worker, at most max_tcp_lanes; 0 shares 16 among the workers whose listener
+    /// host is this one's (at least 2 each).
     std::uint32_t lanes{0};
     /// Pinned send slots of a frame each, per lane.
     std::uint32_t slots_per_lane{2};
@@ -108,41 +108,43 @@ class nixl_fabric : public fabric {
   nixl_fabric(nixl_fabric const&)            = delete;
   nixl_fabric& operator=(nixl_fabric const&) = delete;
 
-  [[nodiscard]] rank_t rank() const noexcept override { return _rank; }
-  [[nodiscard]] rank_t world_size() const noexcept override
+  [[nodiscard]] worker_t worker() const noexcept override { return _worker; }
+  [[nodiscard]] worker_t world_size() const noexcept override
   {
-    return static_cast<rank_t>(_peers.size());
+    return static_cast<worker_t>(_peers.size());
   }
 
-  [[nodiscard]] std::uint64_t write(rank_t peer,
+  [[nodiscard]] std::uint64_t write(worker_t peer,
                                     std::size_t src,
                                     std::size_t dst,
                                     std::size_t bytes,
                                     std::string notification) override;
   /// A frame to a peer over TCP lanes, whose send slots hold one; unbounded otherwise.
-  [[nodiscard]] std::size_t max_write_bytes(rank_t peer) const override;
+  [[nodiscard]] std::size_t max_write_bytes(worker_t peer) const override;
   [[nodiscard]] write_status status(std::uint64_t id) override;
-  void notify(rank_t peer, std::string notification) override;
+  void notify(worker_t peer, std::string notification) override;
   void poll(std::vector<fabric_notification>& out) override;
 
   /// Whether writes to @p peer go through its host mirror (mapped here, or over TCP lanes)
   /// rather than straight into its receive ring.
-  [[nodiscard]] bool host_staged(rank_t peer) const
+  [[nodiscard]] bool host_staged(worker_t peer) const
   {
     auto const route = _peers.at(peer).route;
     return route == path::shared_memory || route == path::tcp_lanes;
   }
   /// How writes reach @p peer.
-  [[nodiscard]] path path_to(rank_t peer) const { return _peers.at(peer).route; }
+  [[nodiscard]] path path_to(worker_t peer) const { return _peers.at(peer).route; }
   /// The TCP lanes to @p peer (0 unless its path is tcp_lanes).
-  [[nodiscard]] std::uint32_t lanes_to(rank_t peer) const { return _peers.at(peer).lanes; }
+  [[nodiscard]] std::uint32_t lanes_to(worker_t peer) const { return _peers.at(peer).lanes; }
 
   /// Writes @p bytes from the start of the send ring to offset @p dst of @p peer's receive ring,
   /// with no notification, and waits until it is done. Not for a host-staged peer, nor while a
   /// transport uses the fabric.
   /// @return the seconds the write took; empty when it is not done after ten seconds.
   /// @throws sirius::internal_exception when the write fails.
-  [[nodiscard]] std::optional<double> timed_write(rank_t peer, std::size_t dst, std::size_t bytes);
+  [[nodiscard]] std::optional<double> timed_write(worker_t peer,
+                                                  std::size_t dst,
+                                                  std::size_t bytes);
 
  private:
   struct lane;
@@ -165,7 +167,7 @@ class nixl_fabric : public fabric {
     path route{path::nixl};
     /// shared_memory: the peer's receive mirror, mapped here.
     std::byte* mirror{nullptr};
-    /// tcp_lanes: the lanes both ranks have, the peer's lanes whose metadata is loaded, and its
+    /// tcp_lanes: the lanes both workers have, the peer's lanes whose metadata is loaded, and its
     /// receive mirror's address in its process.
     std::uint32_t lanes{0};
     std::uint32_t lanes_loaded{0};
@@ -175,7 +177,7 @@ class nixl_fabric : public fabric {
 
   /// A write over TCP lanes: waits for a free send slot, then for its device-to-host copy.
   struct lane_write {
-    rank_t peer;
+    worker_t peer;
     std::size_t src;
     std::size_t dst;
     std::size_t bytes;
@@ -188,30 +190,30 @@ class nixl_fabric : public fabric {
   /// A host-staged write: its device-to-host copy, then the notification that says it landed.
   struct staged_write {
     CUevent_st* copied;
-    rank_t peer;
+    worker_t peer;
     std::string notification;
   };
 
   /// A peer's host-staged write being copied into the receive ring; its notification waits.
   struct landing {
     CUevent_st* copied;
-    rank_t from;
+    worker_t from;
     std::string notification;
   };
 
-  /// Maps rank @p r's receive mirror and registers it with CUDA.
-  void map_mirror(rank_t r);
+  /// Maps worker @p r's receive mirror and registers it with CUDA.
+  void map_mirror(worker_t r);
   CUevent_st* take_event();
   /// Frees what the constructor acquired so far: for the destructor, and a constructor that
   /// throws.
   void release() noexcept;
 
-  /// Creates this rank's receive mirror in shared memory, near this GPU.
+  /// Creates this worker's receive mirror in shared memory, near this GPU.
   void make_mirror();
-  /// Picks @p r's path once its hello is in (choose_path()); for TCP lanes, creates this rank's
+  /// Picks @p r's path once its hello is in (choose_path()); for TCP lanes, creates this worker's
   /// mirror and lanes.
-  void choose_route(rank_t r);
-  /// Creates this rank's lanes (their agents; threads start with start_lanes).
+  void choose_route(worker_t r);
+  /// Creates this worker's lanes (their agents; threads start with start_lanes).
   void make_lanes();
   void start_lanes();
   void stop_lanes() noexcept;
@@ -222,17 +224,17 @@ class nixl_fabric : public fabric {
 
   /// Receives the main agent's notifications; see take().
   void receive();
-  /// Handles one notification from rank @p from's agent @p sender (lane notifications come here
+  /// Handles one notification from worker @p from's agent @p sender (lane notifications come here
   /// too): takes hellos and agent metadata out, starts each host-staged write's copy into the
   /// receive ring (its notification waits in _landings), and queues the rest in _backlog.
-  void take(rank_t from, std::string const& sender, std::string body);
+  void take(worker_t from, std::string const& sender, std::string body);
 
-  rank_t _rank;
+  worker_t _worker;
   frame_ring& _send;
   frame_ring& _recv;
   int _device{0};
   std::vector<peer> _peers;
-  std::unordered_map<std::string, rank_t> _rank_of;
+  std::unordered_map<std::string, worker_t> _worker_of;
   /// Registers the receive ring, serves its metadata on the listen port, and carries every
   /// notification; never initiates a write.
   std::unique_ptr<nixlAgent> _agent;
@@ -247,7 +249,7 @@ class nixl_fabric : public fabric {
   std::uint64_t _next_write{1};
   std::vector<fabric_notification> _backlog;
 
-  /// This rank's receive mirror (null with host_staging::never, or when no peer could stage or
+  /// This worker's receive mirror (null with host_staging::never, or when no peer could stage or
   /// write over lanes to it) and its shared-memory name (empty when only lanes write it).
   std::byte* _mirror{nullptr};
   std::string _mirror_name;
@@ -261,7 +263,7 @@ class nixl_fabric : public fabric {
   mnnvl_mode _mnnvl{mnnvl_mode::automatic};
   /// CPUs near this GPU (empty when NVML cannot tell): lane threads and pinned memory use them.
   std::vector<int> _near_cpus;
-  /// Ranks whose address names this rank's host, and whether this GPU has NVLink.
+  /// Workers whose address names this worker's host, and whether this GPU has NVLink.
   host_view _host;
   std::uint32_t _lane_count{0};
   std::uint32_t _slots_per_lane{2};

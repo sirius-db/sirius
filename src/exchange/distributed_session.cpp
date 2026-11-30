@@ -29,7 +29,7 @@ namespace sirius::exchange {
 distributed_session::settings distributed_session::settings::from(operator_params const& params)
 {
   return {.peers                = params.exchange_peers,
-          .rank                 = params.exchange_rank,
+          .worker               = params.exchange_worker,
           .host_staging         = params.exchange_host_staging,
           .mnnvl                = params.exchange_mnnvl,
           .frame_bytes          = params.exchange_frame_bytes,
@@ -100,7 +100,7 @@ std::uint64_t distributed_session::next_query(std::uint64_t connection, std::uin
   }
   if (assigned != 0 && assigned == _queries) {
     throw sirius::invalid_input_exception(
-      "distributed query {} was already planned on this rank, and its plan must be rebuilt; "
+      "distributed query {} was already planned on this worker, and its plan must be rebuilt; "
       "retry the statement, which numbers it again",
       assigned);
   }
@@ -115,7 +115,7 @@ std::uint64_t distributed_session::next_query(std::uint64_t connection, std::uin
     throw sirius::invalid_input_exception(
       "distributed query {} is not below {}", query, distributed_query_limit);
   }
-  // This rank never hands out the numbers between the last one and this one.
+  // This worker never hands out the numbers between the last one and this one.
   auto const skipped_first = _queries + 1;
   std::shared_ptr<exchange_service> service;
   if (query > skipped_first) {
@@ -170,12 +170,12 @@ void distributed_session::abort(std::uint64_t window, std::exception_ptr const& 
       what = e.what();
     } catch (...) {
     }
-    SIRIUS_LOG_WARN("Distributed query {} failed; aborting it on every rank: {}", query, what);
+    SIRIUS_LOG_WARN("Distributed query {} failed; aborting it on every worker: {}", query, what);
     service->abort(query, what);
   } catch (std::exception const& e) {  // best effort: the peers' own timeouts remain
     try {
       SIRIUS_LOG_WARN(
-        "Aborting distributed window {} on the other ranks failed: {}", window, e.what());
+        "Aborting distributed window {} on the other workers failed: {}", window, e.what());
     } catch (...) {
     }
   } catch (...) {
@@ -205,7 +205,7 @@ void distributed_session::fail_window_begin(std::uint64_t window,
 
 void distributed_session::retire(std::uint64_t window)
 {
-  // The exchange may still hold batches this rank sent, until their last frame is staged; they
+  // The exchange may still hold batches this worker sent, until their last frame is staged; they
   // must be freed before the query's memory is released.
   auto const query = query_of(window);
   if (query == 0) { return; }
