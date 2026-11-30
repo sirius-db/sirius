@@ -616,8 +616,10 @@ sqrt(Power · Throughput)`.
   second entry stays on the GPU instead of falling back to DuckDB CPU. After any layout change,
   grep the run's `log_dir` for `Transparent execution fallback` — a scored run must have zero.
 - `SIRIUS_PRE_SQL` (same contract as `performance_test.py`) is executed after `LOAD` and before
-  any pin — e.g. `SET expression_evaluator_strategy = 'ast_jit'`. Compression settings should ride
-  the runner's own `--pin-compression`/`--compression-plan-dir` flags instead.
+  any pin — e.g. `SET expression_evaluator_strategy = 'ast_jit'`. It runs after the runner's own
+  `SET pin_table_compression`, so a `pin_table_compression` SET here wins over
+  `--pin-compression`/`--no-pin-compression`; the post-pin compression check and the
+  `pin_compression` field in `metrics.json` follow the flag only.
 - **Quent telemetry structure**: the runner labels every query (`CALL sirius_set_query_label`,
   zero-padded `q01`..`q22`) and buckets each phase into its own telemetry query group
   (`CALL sirius_set_session_label` — sticky per connection): groups `warmup`,
@@ -637,9 +639,10 @@ sqrt(Power · Throughput)`.
   `dropped` / `no_window` / `conflict`, plus orphan reports and partial overlaps — is written to
   `<run_dir>/nsys_range_map.json`, and every bundle pointer carries an `nsys_status`.
 - `bench/sf1000-repro/run-power.sh` wraps all of the above into the repro-parity official run:
-  optional patched libcudf via `LD_PRELOAD` (`CUDF_SO`), `ast_jit`, the fused scan-filter +
-  late-mat gates with the same defaults as `run.sh`, tuned config, repro compression plans, and
-  the SF1000 mixed-tier layout. Late-mat is inert on duckdb pins (the defer policy refuses
+  optional patched libcudf via `LD_PRELOAD` (`CUDF_SO`), the same `SIRIUS_PRE_SQL` settings as
+  `run.sh` (pin compression, `ast_jit`, dictionary carrier; `parquet_metadata_cache` is left out
+  because the input is not Parquet), the default-on fused scan-filter + late-mat gates, tuned
+  config, and the SF1000 mixed-tier layout. Late-mat is inert on duckdb pins (the defer policy refuses
   non-parquet sources); fused scan-filter engages on compressed GPU pins and automatically backs
   off on chunks carrying MVCC keep-masks.
 - RF1/RF2 run as plain DuckDB CPU DML; the GPU does not execute INSERT/DELETE. The GPU serves the
@@ -694,6 +697,17 @@ sqrt(Power · Throughput)`.
   under `throughput.validation` and exit non-zero like power validation.
   A PASS checks membership in a collected committed state; it does not establish that the
   matched state was visible during the query's transaction or within its timing interval.
+- Stored references: with fixed predicates the CPU results depend only on the input database,
+  the refresh sets, the query text and the stream count, so they can be computed once.
+  `--save-reference <dir>` makes the validation child also store every state it computes (post-RF1,
+  post-RF2 and the 2N+1 throughput snapshots) as `<label>.pickle` plus a `manifest.json` written
+  last. `--reference <dir>` then diffs the stashed GPU rows against those files in the benchmark
+  process, skipping the base-database copy and the CPU replay (hours at SF1000). The manifest
+  fingerprints the input (size and mtime, as hashing it would cost more than the replay), the
+  SHA-256 of every refresh file used, the query text and the stream count. A run that differs in
+  any of these fails validation rather than passing against the wrong answers; rebuild the
+  reference after regenerating or rewriting the input. A power-only run can use a
+  `--mode both` reference.
 - Concurrency: stream count controls client submission independently of the Sirius
   `max_concurrent_queries` admission limit (default 1). Increase the engine limit to allow
   overlapping execution. Every result is fetched fully before that stream submits its next query.
@@ -758,6 +772,10 @@ pixi run python test/tpch_performance/tpch_power_throughput.py \
 # Power run only, no clean pass, timing only
 pixi run python test/tpch_performance/tpch_power_throughput.py \
     --sf 1 --mode power --no-baseline-pass --no-validation
+
+# Validate once on the CPU and keep the results; later runs reuse them
+pixi run python test/tpch_performance/tpch_power_throughput.py --sf 1 --save-reference ref_sf1
+pixi run python test/tpch_performance/tpch_power_throughput.py --sf 1 --reference ref_sf1
 ```
 
 Key flags: `--config <yaml>` (**required** unless `SIRIUS_CONFIG_FILE` is set — the runner refuses
@@ -768,7 +786,8 @@ tables — debug only), `--pin-layout <json>` (mixed-tier pin entries; see above
 a pinned tier), `--compression-plan-dir <dir>`, `--vary-predicates/--no-vary-predicates`
 (per-stream qgen parameters; rejects `--validation`), `--query-dir <dir>`,
 `--validation/--no-validation` (fixed predicates only; covers the throughput streams too in
-`--mode both`), `--staged-refresh/--no-staged-refresh`
+`--mode both`), `--save-reference <dir>` / `--reference <dir>` (store the CPU validation results
+once, then validate against them without the replay; see above), `--staged-refresh/--no-staged-refresh`
 (pre-stage update sets as native tables, untimed; see above — spec-legal per clause 2.5.3.1),
 `--refresh-write-config/--no-refresh-write-config` (write-path settings on the refresh cursors;
 defaults to following `--staged-refresh`), `--baseline-pass/--no-baseline-pass`,

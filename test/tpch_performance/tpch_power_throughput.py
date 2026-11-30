@@ -68,6 +68,7 @@ Example:
 import argparse
 import contextlib
 import csv
+import hashlib
 import json
 import math
 import os
@@ -519,10 +520,10 @@ def cpu_pass(cpu, plan, timeout_s):
     return rows_by_q
 
 
-def validate_pass(cpu, gpu_rows_by_q, plan, label, timeout_s):
-    """Diff stored GPU rows against fresh DuckDB CPU runs on the current state."""
+def validate_pass(cpu_rows_by_q, gpu_rows_by_q, label):
+    """Diff stored GPU rows against the CPU rows of the same refresh state."""
     failures = {}
-    for q, cpu_rows in cpu_pass(cpu, plan, timeout_s).items():
+    for q, cpu_rows in cpu_rows_by_q.items():
         msg = compare_rows(cpu_rows, gpu_rows_by_q[q])
         if msg is None:
             log(f"  [{label}] q{q}: OK")
@@ -570,6 +571,141 @@ def stash_gpu_rows(run_dir, label, rows_by_q):
         pickle.dump(rows_by_q, f, protocol=pickle.HIGHEST_PROTOCOL)
 
 
+# ---------------------------------------------------------------------------
+# Stored CPU references
+# ---------------------------------------------------------------------------
+#
+# With fixed predicates, the CPU result of every validated refresh state is a
+# function of the input database, the refresh sets and the query text alone, so
+# it can be computed once (--save-reference) and reused (--reference). A
+# reference directory holds one <label>.pickle per state plus manifest.json,
+# written last, carrying the fingerprint of what the states were built from.
+
+REFERENCE_FORMAT = 1
+REFERENCE_MANIFEST = "manifest.json"
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def reference_fingerprint(input_path, refresh_dir, sf, plan, throughput_streams):
+    """Identify the inputs a reference was built from.
+
+    The base database is identified by size and mtime: hashing hundreds of GB
+    per run would cost more than the replay it replaces, and any write to the
+    file (a checkpoint included) moves its mtime. The refresh sets are small
+    enough to hash.
+    """
+    refresh = {}
+    for n in range(1, throughput_streams + 2):
+        for name in (f"orders.tbl.u{n}", f"lineitem.tbl.u{n}", f"delete.{n}"):
+            refresh[name] = _sha256(refresh_file(refresh_dir, name))
+    st = os.stat(input_path)
+    queries = json.dumps(
+        [[q, s] for q, s in plan if q not in REFRESH_INVARIANT_QUERIES]
+    )
+    return {
+        "format": REFERENCE_FORMAT,
+        "sf": sf,
+        "throughput_streams": throughput_streams,
+        "queries_sha256": hashlib.sha256(queries.encode()).hexdigest(),
+        "input": {"size": st.st_size, "mtime_ns": st.st_mtime_ns},
+        "refresh_sha256": refresh,
+    }
+
+
+def _reference_path(ref_dir, label):
+    return os.path.join(ref_dir, f"{label}.pickle")
+
+
+def save_reference_state(ref_dir, label, rows_by_q):
+    os.makedirs(ref_dir, exist_ok=True)
+    with open(_reference_path(ref_dir, label), "wb") as f:
+        pickle.dump(rows_by_q, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def write_reference_manifest(ref_dir, fingerprint, labels):
+    tmp = os.path.join(ref_dir, REFERENCE_MANIFEST + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump({"fingerprint": fingerprint, "labels": labels}, f, indent=2)
+    os.replace(tmp, os.path.join(ref_dir, REFERENCE_MANIFEST))
+    log(f"Reference written to {ref_dir} ({len(labels)} states)")
+
+
+def load_reference_state(ref_dir, label):
+    with open(_reference_path(ref_dir, label), "rb") as f:
+        return pickle.load(f)
+
+
+def throughput_snapshot_labels(throughput_streams):
+    """Knowledge-base states after the power run: baseline, then each commit."""
+    labels = ["baseline"]
+    for pair in range(1, throughput_streams + 1):
+        n = pair + 1  # set 1 belongs to the power run
+        labels += [f"after_rf1_set{n}", f"after_rf2_set{n}"]
+    return labels
+
+
+def reference_validation(args, run_dir, throughput_streams):
+    """Diff the stashed GPU rows against a stored reference; no CPU replay.
+
+    Returns the same verdict shape as deferred_validation. A reference that
+    was built from different inputs fails validation instead of passing it.
+    """
+    ref_dir = args.reference
+    log(f"=== Validation: stored CPU reference {ref_dir} ===")
+    with open(os.path.join(ref_dir, REFERENCE_MANIFEST)) as f:
+        manifest = json.load(f)
+    stored = manifest["fingerprint"]
+    plan = stream_queries(0, args)
+    if throughput_streams and throughput_streams != stored["throughput_streams"]:
+        reason = (
+            f"reference covers {stored['throughput_streams']} throughput "
+            f"streams, run has {throughput_streams}"
+        )
+        return {
+            "after_rf1": {"reference": reason},
+            "after_rf2": {},
+            "throughput": {"reference": reason},
+        }
+    current = reference_fingerprint(
+        args.input, args.refresh_dir, args.sf, plan, stored["throughput_streams"]
+    )
+    if current != stored:
+        diff = sorted(
+            k for k in stored.keys() | current.keys() if stored.get(k) != current.get(k)
+        )
+        reason = f"fingerprint mismatch in {diff}; rebuild with --save-reference"
+        log(f"  {reason}")
+        return {"after_rf1": {"reference": reason}, "after_rf2": {}}
+
+    verdict = {}
+    for label in ("after_rf1", "after_rf2"):
+        rows_path = _gpu_rows_path(run_dir, label)
+        if not os.path.exists(rows_path):
+            continue
+        with open(rows_path, "rb") as f:
+            gpu_rows = pickle.load(f)
+        verdict[label] = validate_pass(
+            load_reference_state(ref_dir, label), gpu_rows, label.replace("_", " ")
+        )
+    tp_rows_path = _gpu_rows_path(run_dir, "throughput")
+    if throughput_streams and os.path.exists(tp_rows_path):
+        snapshots = {
+            label: load_reference_state(ref_dir, label)
+            for label in throughput_snapshot_labels(throughput_streams)
+        }
+        with open(tp_rows_path, "rb") as f:
+            stream_rows = pickle.load(f)
+        verdict["throughput"] = validate_throughput(stream_rows, snapshots)
+    return verdict
+
+
 def deferred_validation(args, run_dir, throughput_streams):
     """Diff the stored GPU rows against pure DuckDB, in a fresh process.
 
@@ -605,6 +741,7 @@ def deferred_validation(args, run_dir, throughput_streams):
         "query_timeout": args.query_timeout,
         "keep_scratch_db": args.keep_scratch_db,
         "throughput_streams": throughput_streams,
+        "save_reference": args.save_reference,
     }
     spec_path = os.path.join(run_dir, "_validate_spec.json")
     with open(spec_path, "w") as f:
@@ -649,38 +786,64 @@ def validation_worker(spec_path):
         ),
     )
     scratch = spec["scratch"]
+    tp_streams = spec.get("throughput_streams", 0)
+    ref_dir = spec.get("save_reference")
+    if ref_dir:
+        # Fingerprint the input before the copy, the state the replay starts from.
+        fingerprint = reference_fingerprint(
+            spec["input"], spec["refresh_dir"], spec["sf"], plan, tp_streams
+        )
     copy_database(spec["input"], scratch)
     verdict = {}
+    saved = []
+
+    def snapshot(label):
+        rows = cpu_pass(cur, plan, spec["query_timeout"])
+        if ref_dir:
+            save_reference_state(ref_dir, label, rows)
+            saved.append(label)
+        return rows
+
     con = duckdb.connect(scratch)
     try:
         cur = con.cursor()
         limit = cur.execute("SELECT current_setting('memory_limit')").fetchone()[0]
         log(f"  DuckDB memory_limit: {limit} (whole machine; no pinned pool held)")
+        cpu_rows = None
         for label, refresh in (
             ("after_rf1", rf1_statements(spec["refresh_dir"], 1)),
             ("after_rf2", rf2_statements(spec["refresh_dir"], 1)),
         ):
             run_refresh(cur, refresh, label.upper().replace("AFTER_", ""))
             rows_path = _gpu_rows_path(run_dir, label)
-            if not os.path.exists(rows_path):
+            if not ref_dir and not os.path.exists(rows_path):
+                cpu_rows = None
                 continue
-            with open(rows_path, "rb") as f:
-                gpu_rows = pickle.load(f)
-            verdict[label] = validate_pass(
-                cur, gpu_rows, plan, label.replace("_", " "), spec["query_timeout"]
-            )
-        tp_streams = spec["throughput_streams"]
+            cpu_rows = snapshot(label)
+            if os.path.exists(rows_path):
+                with open(rows_path, "rb") as f:
+                    gpu_rows = pickle.load(f)
+                verdict[label] = validate_pass(
+                    cpu_rows, gpu_rows, label.replace("_", " ")
+                )
         tp_rows_path = _gpu_rows_path(run_dir, "throughput")
-        if tp_streams and os.path.exists(tp_rows_path):
+        if tp_streams and (ref_dir or os.path.exists(tp_rows_path)):
             # Knowledge base: the CPU results at every state a concurrent
             # stream could have observed — the post-power baseline (the state
-            # this connection is in right now, RF1/RF2 of set 1 applied) plus
-            # each RF1/RF2 commit of the throughput refresh stream.
+            # this connection is in right now, RF1/RF2 of set 1 applied, so
+            # the post-RF2 rows when those were computed) plus each RF1/RF2
+            # commit of the throughput refresh stream.
             log(
                 f"=== Throughput knowledge base: baseline + {2 * tp_streams} "
                 "refresh states ==="
             )
-            snapshots = {"baseline": cpu_pass(cur, plan, spec["query_timeout"])}
+            if cpu_rows is None:
+                snapshots = {"baseline": snapshot("baseline")}
+            else:
+                snapshots = {"baseline": cpu_rows}
+                if ref_dir:
+                    save_reference_state(ref_dir, "baseline", cpu_rows)
+                    saved.append("baseline")
             for pair in range(1, tp_streams + 1):
                 n = pair + 1  # set 1 belongs to the power run
                 for rf_label, statements in (
@@ -688,10 +851,13 @@ def validation_worker(spec_path):
                     (f"after_rf2_set{n}", rf2_statements(spec["refresh_dir"], n)),
                 ):
                     run_refresh(cur, statements, rf_label)
-                    snapshots[rf_label] = cpu_pass(cur, plan, spec["query_timeout"])
-            with open(tp_rows_path, "rb") as f:
-                stream_rows = pickle.load(f)
-            verdict["throughput"] = validate_throughput(stream_rows, snapshots)
+                    snapshots[rf_label] = snapshot(rf_label)
+            if os.path.exists(tp_rows_path):
+                with open(tp_rows_path, "rb") as f:
+                    stream_rows = pickle.load(f)
+                verdict["throughput"] = validate_throughput(stream_rows, snapshots)
+        if ref_dir:
+            write_reference_manifest(ref_dir, fingerprint, saved)
     finally:
         con.close()
         if not spec["keep_scratch_db"]:
@@ -1521,6 +1687,8 @@ def write_run_info(run_dir, args, streams):
         f"query_dir: {args.query_dir if args.vary_predicates else '(fixed)'}",
         f"validation: {args.validation}",
         f"throughput_validation: {args.throughput_validation}",
+        f"reference: {args.reference or '(replay on CPU)'}",
+        f"save_reference: {args.save_reference}",
         f"baseline_pass: {args.baseline_pass}",
         f"warmup_pass: {args.warmup_pass}",
         f"config: {os.environ.get('SIRIUS_CONFIG_FILE', '(default)')}",
@@ -1656,6 +1824,25 @@ def parse_args():
         "the 2N+1 possible refresh states (default: on unless "
         "--vary-predicates)",
     )
+    reference = p.add_mutually_exclusive_group()
+    reference.add_argument(
+        "--save-reference",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help="Also store the validation child's CPU results for every validated "
+        "refresh state in DIR (must not exist yet), for reuse by --reference",
+    )
+    reference.add_argument(
+        "--reference",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help="Validate against CPU results stored by --save-reference instead "
+        "of copying the input and replaying the refreshes on the CPU. A "
+        "reference built from a different input, refresh sets, query text or "
+        "stream count fails validation",
+    )
     p.add_argument(
         "--baseline-pass",
         action=argparse.BooleanOptionalAction,
@@ -1775,6 +1962,18 @@ def main():
         raise SystemExit("--update-set-offset requires --no-validation")
     if args.validation is None:
         args.validation = not args.vary_predicates and not args.update_set_offset
+    if (args.save_reference or args.reference) and not args.validation:
+        raise SystemExit("--save-reference and --reference need validation")
+    if args.save_reference:
+        args.save_reference = os.path.abspath(args.save_reference)
+        if os.path.exists(args.save_reference):
+            raise SystemExit(f"--save-reference: {args.save_reference} already exists")
+    if args.reference:
+        args.reference = os.path.abspath(args.reference)
+        if not os.path.isfile(os.path.join(args.reference, REFERENCE_MANIFEST)):
+            raise SystemExit(
+                f"--reference: no {REFERENCE_MANIFEST} in {args.reference}"
+            )
 
     if args.refresh_write_config is None:
         args.refresh_write_config = args.staged_refresh
@@ -1918,7 +2117,10 @@ def main():
         tp_streams = (
             streams if (throughput is not None and args.throughput_validation) else 0
         )
-        verdict = deferred_validation(args, run_dir, tp_streams)
+        if args.reference:
+            verdict = reference_validation(args, run_dir, tp_streams)
+        else:
+            verdict = deferred_validation(args, run_dir, tp_streams)
         tp_verdict = verdict.pop("throughput", None)
         power["validation"].update(verdict)
         if throughput is not None and tp_verdict is not None:
@@ -1944,6 +2146,7 @@ def main():
         "staged_refresh": args.staged_refresh,
         "refresh_write_config": args.refresh_write_config,
         "vary_predicates": args.vary_predicates,
+        "validation_reference": args.reference,
         "query_dir": args.query_dir if args.vary_predicates else None,
         "input": args.input,
         "refresh_dir": args.refresh_dir,
