@@ -119,7 +119,7 @@ pixi run sirius-node
 
 `--check` prints one `ok` or `FAIL` line per check, each failure with a fix, and ends with
 `node ready for gateway <cluster>`. `sirius-node` starts one worker per GPU, each under
-`scripts/sirius_worker_node.sh`, which starts the worker again whenever it exits and registers it
+`scripts/sirius_worker.sh`, which starts the worker again whenever it exits and registers it
 with the gateway. Workers started before the gateway wait for its `gateway.conf`. Logs are in
 `/tmp/sirius_node_<user>_<cluster>/worker_<port>/worker.log` and `register.log`. Ctrl-C stops the
 node's workers. If one worker's script exits on an error it cannot retry, the node stops all its
@@ -179,9 +179,9 @@ mode 700, or the gateway script's third argument, whose mode the script leaves a
 node keeps its worker configs and state in
 `/tmp/sirius_node_<user>_<cluster>/`, mode 700. Each worker's directory, `worker_<port>/`, holds
 `worker.log`, `register.log`, the worker's token, and `register.sql` (mode 600): the
-`sirius_gateway_add_worker` call that registers the worker, which `sirius_worker_node.sh` feeds to
+`sirius_gateway_add_worker` call that registers the worker, which `sirius_worker.sh` feeds to
 DuckDB on stdin so that no token is on a command line. Its `lock` is held by the worker's
-`sirius_worker_node.sh`, so a second one on the same directory refuses to start.
+`sirius_worker.sh`, so a second one on the same directory refuses to start.
 
 ## Recovery
 
