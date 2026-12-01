@@ -54,10 +54,11 @@ constexpr char const* runtime_ready_key        = "sirius_runtime_ready";
 
 constexpr char const* extension_description =
   "Runs supported SQL queries on NVIDIA GPUs with Sirius, leaving the rest to DuckDB's CPU engine. "
-  "LOAD sirius loads, and if needed installs, sirius_cuda12 or sirius_cuda13 to match the NVIDIA "
-  "driver, which must support CUDA 12.8 or newer; without such a driver, or when the backend "
-  "cannot be installed, queries run on DuckDB's CPU engine. SELECT * FROM sirius_status() shows "
-  "the outcome.";
+  "LOAD sirius loads sirius_cuda12 or sirius_cuda13 to match the NVIDIA driver, which must "
+  "support CUDA 12.8 or newer. If the matching backend is missing, the loader installs it "
+  "automatically when autoinstall_known_extensions is enabled. Otherwise, install the missing "
+  "backend manually. If no usable driver is found or the backend cannot be loaded, queries run "
+  "on DuckDB's CPU engine. SELECT * FROM sirius_status() shows the outcome.";
 
 /// Whether the repository an installed backend came from now publishes a different build. Asks with
 /// the ETag recorded at install time and stops after the response headers, so nothing is
