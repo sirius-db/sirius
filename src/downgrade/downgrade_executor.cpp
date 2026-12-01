@@ -719,8 +719,9 @@ void downgrade_executor::processing_loop()
       });
     }
 
-    // Fulfill the promise
-    if (dispatch_error) {
+    if (req->on_complete) {
+      req->on_complete(req->bytes_freed.load(std::memory_order_relaxed), dispatch_error);
+    } else if (dispatch_error) {
       req->result.set_exception(dispatch_error);
     } else {
       req->result.set_value(req->bytes_freed.load(std::memory_order_relaxed));
@@ -991,10 +992,14 @@ bool downgrade_executor::enqueue_request(std::unique_ptr<downgrade_request>& req
 
 static void fail_pending_request(downgrade_request& request, const std::exception_ptr& error)
 {
-  try {
-    request.result.set_exception(error);
-  } catch (const std::future_error&) {
-    // The promise may already be settled.
+  if (request.on_complete) {
+    request.on_complete(0, error);
+  } else {
+    try {
+      request.result.set_exception(error);
+    } catch (const std::future_error&) {
+      // The promise may already be settled.
+    }
   }
 }
 
@@ -1040,7 +1045,8 @@ void downgrade_executor::cancel_pending_requests()
       try {
         throw std::runtime_error("downgrade executor shutting down");
       } catch (...) {
-        // Keep the allocation exception if constructing the diagnostic failed.
+        // Keep the allocation exception if constructing the diagnostic failed. Each callback
+        // still needs to settle its query before the canceled request releases its task.
         cancellation = std::current_exception();
       }
     }
@@ -1078,6 +1084,20 @@ std::future<size_t> downgrade_executor::request_free_memory(size_t bytes)
       "[downgrade] request_free_memory: queue inactive, dropping request for {} bytes", bytes);
   }
   return future;
+}
+
+void downgrade_executor::request_free_memory(size_t bytes,
+                                             std::function<bool()> stop,
+                                             downgrade_completion on_complete,
+                                             std::chrono::milliseconds delay)
+{
+  auto req          = std::make_unique<downgrade_request>();
+  req->target_bytes = bytes;
+  req->predicate    = std::move(stop);
+  req->on_complete  = std::move(on_complete);
+  if (!enqueue_request(req, delay)) {
+    throw std::runtime_error("downgrade executor stopped accepting memory requests");
+  }
 }
 
 size_t downgrade_executor::request_free_memory_and_wait(size_t bytes)

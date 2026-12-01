@@ -67,7 +67,7 @@ pools have peer access and is staged through pinned host memory otherwise
 scan pays a transfer of the compressed bytes per query, and its reservation covers the copied
 compressed bytes together with the decoded output. When that pinned host memory runs out, the
 task is retried without growing its GPU reservation (see
-[Pipeline Execution](pipeline-execution.md#reschedule-handling-oom-and-cuda-launch-failures)).
+[Pipeline Execution](pipeline-execution.md#reschedule-handling)).
 
 ## Decode-time equality pushdown
 
