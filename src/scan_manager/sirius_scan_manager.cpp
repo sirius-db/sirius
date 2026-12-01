@@ -3223,8 +3223,8 @@ std::vector<std::size_t> cache_entry_info::column_projection_for(
   // A column without a recorded name, on either side, has the empty name.
   auto const requested_names = aligned_column_names(scan_names, requested_ids);
   for (std::size_t i = 0; i < projection.size(); ++i) {
-    auto const pinned = projection[i] < names.size() ? std::string_view{names[projection[i]]}
-                                                     : std::string_view{};
+    auto const pinned =
+      projection[i] < names.size() ? std::string_view{names[projection[i]]} : std::string_view{};
     if (pinned != requested_names[i]) { return {}; }
   }
   return projection;

@@ -187,10 +187,11 @@ class cache_entry_info {
     duckdb::vector<duckdb::ColumnIndex> const& requested_ids) const;
 
   /// As above, for a scan whose files name its columns @p scan_names (the scan's schema by
-  /// primary index, under the files' own names and not a query's aliases). A Parquet file is known by its path and a column by its position, so a
-  /// file replaced since the pin may hold another column at a requested position: the result
-  /// is also empty unless the scan knows each requested column by the name the pin holds it
-  /// under. A DuckDB table's pin is matched by table identity and needs no such check.
+  /// primary index, under the files' own names and not a query's aliases). A Parquet file is known
+  /// by its path and a column by its position, so a file replaced since the pin may hold another
+  /// column at a requested position: the result is also empty unless the scan knows each requested
+  /// column by the name the pin holds it under. A DuckDB table's pin is matched by table identity
+  /// and needs no such check.
   [[nodiscard]] std::vector<std::size_t> column_projection_for(
     duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
     duckdb::vector<std::string> const& scan_names) const;

@@ -546,7 +546,8 @@ bool served_from_gpu_pin(duckdb::ClientContext& context, duckdb::LogicalGet cons
     entry = scan_manager.find_pinned_entry_for_parquet_files(files);
   }
   return entry && entry->tier == cucascade::memory::Tier::GPU &&
-         !entry->cache_info.column_projection_for(get.GetColumnIds(), scan_source_names(get)).empty();
+         !entry->cache_info.column_projection_for(get.GetColumnIds(), scan_source_names(get))
+            .empty();
 }
 
 /// Whether every column @p expression reads is a plain base column of @p get.
