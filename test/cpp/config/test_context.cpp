@@ -367,6 +367,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "enable_dynamic_filter_multi_partition") == 0);
     REQUIRE(setting_count(con, "max_dynamic_filter_bloom_bytes_per_gpu") == 0);
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 0);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 0);
     REQUIRE(setting_count(con, "scan_task_batch_size") == 0);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 0);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 0);
@@ -441,6 +442,8 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(con.Query("SET enable_dynamic_filter_multi_partition = true")->HasError());
     REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 1024")->HasError());
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 0);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 0);
+    REQUIRE(con.Query("SET enable_dynamic_filter_row_group_pruning = false")->HasError());
     REQUIRE(setting_count(con, "scan_task_batch_size") == 0);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 0);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 0);
@@ -468,6 +471,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "max_dynamic_filter_bloom_bytes_per_gpu") == 0);
     REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 1024")->HasError());
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 1);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 1);
     REQUIRE(setting_count(con, "scan_task_batch_size") == 1);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 1);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 1);
@@ -1777,10 +1781,12 @@ TEST_CASE("YAML-backed operator and compression settings are DuckDB defaults",
       current_setting('enable_dictionary_carrier')::BOOLEAN,
       current_setting('iceberg_equality_key_bounds_max_bytes')::UBIGINT,
       current_setting('iceberg_equality_key_bounds_max_comparisons')::UBIGINT,
-      current_setting('iceberg_equality_key_bound_max_length')::UBIGINT
+      current_setting('iceberg_equality_key_bound_max_length')::UBIGINT,
+      current_setting('enable_dynamic_filter_row_group_pruning')::BOOLEAN
   )");
   REQUIRE(settings != nullptr);
   REQUIRE_FALSE(settings->HasError());
+  REQUIRE_FALSE(settings->Collection().GetValue(29, 0).GetValue<bool>());
 
   constexpr uint64_t mib = 1024ULL * 1024;
   REQUIRE(settings->Collection().GetValue(0, 0).GetValue<uint64_t>() == 1 * mib);

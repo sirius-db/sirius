@@ -290,6 +290,10 @@ struct operator_params {
   /// Emit build-key min/max filters in addition to membership filters.
   bool enable_dynamic_zone_map_filter = false;
 
+  /// Let a Parquet scan skip the row groups whose footer statistics lie outside the smallest and
+  /// largest key of a whole-build membership filter. Adds no row filter to the reader.
+  bool enable_dynamic_filter_row_group_pruning = true;
+
   /// Skip an eligible key when its complete build meets this known row-domain coverage. A key is
   /// eligible when proven unique, or declared through `pin_table(..., unique_cols => [...])` on a
   /// matching materialized Parquet pin. Unknown or zero domains disable the gate, as do values
@@ -407,9 +411,10 @@ struct operator_params {
   /// Share of GPU tier capacity for the histogram when the budget above is 0.
   double dense_count_join_memory_fraction = config::DEFAULT_DENSE_COUNT_JOIN_MEMORY_FRACTION;
 
-  /// Admission-time GPU allocation: target bytes of projected scan output per GPU.
-  /// At query start, the engine estimates total scan output bytes from the plan's
-  /// estimated_cardinality × per-column width, then assigns
+  /// Admission-time GPU allocation: target bytes of projected scan input per GPU.
+  /// At query start, the engine estimates the bytes the query's scans decode from each scan's
+  /// row count (the larger of the planner's estimate and the table's unfiltered count) × the
+  /// width of the columns it reads (output and filter-only), then assigns
   /// ceil(total_bytes / admission_bytes_per_gpu) GPUs, clamped to [1, active_gpu_count].
   /// 0 disables dynamic estimation and falls back to topology.gpus_per_query.
   uint64_t admission_bytes_per_gpu = 0;

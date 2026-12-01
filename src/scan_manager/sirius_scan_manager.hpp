@@ -186,6 +186,16 @@ class cache_entry_info {
   [[nodiscard]] std::vector<std::size_t> column_projection_for(
     duckdb::vector<duckdb::ColumnIndex> const& requested_ids) const;
 
+  /// As above, for a scan whose files name its columns @p scan_names (the scan's schema by
+  /// primary index, under the files' own names and not a query's aliases). A Parquet file is known
+  /// by its path and a column by its position, so a file replaced since the pin may hold another
+  /// column at a requested position: the result is also empty unless the scan knows each requested
+  /// column by the name the pin holds it under. A DuckDB table's pin is matched by table identity
+  /// and needs no such check.
+  [[nodiscard]] std::vector<std::size_t> column_projection_for(
+    duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
+    duckdb::vector<std::string> const& scan_names) const;
+
   /// Column names in @c column_ids order — the keys @c data_batches_by_column uses.
   [[nodiscard]] const std::vector<std::string>& column_names() const { return names; }
 };
@@ -317,7 +327,8 @@ struct pinned_entry {
 /// a nullptr batch as end-of-stream, so a column with fewer chunks (or a null
 /// chunk) would silently end the scan early — fewer rows than requested, no
 /// error. @ref sirius_scan_manager::try_match_cached_entry calls this before
-/// recording the assignment and converts a throw into a disk-read fallback.
+/// recording the assignment; on a throw it tries the next entry, and the scan
+/// reads disk only when no entry can serve it.
 void validate_pinned_entry_for_serving(pinned_entry const& entry,
                                        std::span<std::size_t const> selected_columns);
 
@@ -663,6 +674,14 @@ class sirius_scan_manager {
   /// default local context's cache and before it builds the new one, as a failed
   /// rebuild would. Set only while no reset can run.
   void fail_next_reset_for_testing(std::exception_ptr error) { _reset_fault = std::move(error); }
+
+  /// Test-only: @p probe is called with the name of each pinned entry a scan is about to be
+  /// served from, where a malformed entry would throw. A probe that throws makes that entry fail
+  /// to serve, which fails the query if the entry is an MVCC pin. Set only while no query runs.
+  void probe_pin_serving_for_testing(std::function<void(std::string_view)> probe)
+  {
+    _serve_probe = std::move(probe);
+  }
 
   /// Retain a checkpoint key until this execution window is reset. Pinning may hold
   /// keys without registering scan providers, so their lifetime is tracked separately.
@@ -1156,7 +1175,10 @@ class sirius_scan_manager {
   ///        already pending (a self-join queues ONE job per entry), and
   ///        returns the assignment for the post-mask-run provider handoff.
   ///        Returns nullopt on a miss (the caller then builds the
-  ///        disk-reading split_provider for this operator).
+  ///        disk-reading split_provider for this operator). An entry that
+  ///        throws while it is made ready is skipped and the next one tried,
+  ///        so the scan reads disk only when no entry can serve it; an MVCC
+  ///        entry that throws fails the query.
   ///
   ///        Mask and insert-delta jobs are queued into @p state, and @p state 's
   ///        pruning_enabled decides whether the survivor plan applies zone-map filters. The
@@ -1371,6 +1393,8 @@ class sirius_scan_manager {
     _pinned_parquet_sources;
   /// Consumed by the next @ref reset_caches; see @ref fail_next_reset_for_testing.
   std::exception_ptr _reset_fault;
+  /// See @ref probe_pin_serving_for_testing. Empty outside tests.
+  std::function<void(std::string_view)> _serve_probe;
   /// Source of pin generations. Never 0 — that value means "invalidated", so
   /// an origin holding it can never resolve.
   std::atomic<late_mat::pin_generation_t> _next_pin_generation{1};
