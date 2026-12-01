@@ -51,7 +51,8 @@ namespace sirius::transparent {
 struct SiriusGlobalSourceState : public duckdb::GlobalSourceState {
   duckdb::unique_ptr<sirius::sirius_interface> iface;
   duckdb::unique_ptr<duckdb::QueryResult> result;
-  duckdb::unique_ptr<duckdb::DataChunk> current_chunk;
+  duckdb::ColumnDataScanState result_scan;
+  bool result_scan_initialized          = false;
   duckdb::SiriusContext* sirius_context = nullptr;
   bool finished                         = false;
   // The CPU plan built for this fallback when the stashed one came from a rewritten logical plan
@@ -568,7 +569,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           "Sirius CPU replay refused because checkpoint-lease cleanup did not complete");
       }
 
-      D_ASSERT(!state.result && !state.current_chunk && !state.finished);
+      D_ASSERT(!state.result && !state.result_scan_initialized && !state.finished);
       const bool read_only      = injections && injections->override_read_only
                                     ? *injections->override_read_only
                                     : cpu_fallback_prepared_->properties.IsReadOnly();
@@ -613,15 +614,22 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
     SIRIUS_LOG_INFO("Transparent GPU execution: query completed");
   }
 
-  // Fetch the next chunk from the materialized result.
-  state.current_chunk = state.result->Fetch();
-  if (!state.current_chunk || state.current_chunk->size() == 0) {
-    state.current_chunk.reset();
+  // This is a single-threaded pipeline source, not a public result fetch: the
+  // downstream sink consumes the chunk before asking for the next one. Scan the
+  // retained collection directly, as DuckDB's PhysicalColumnDataScan does.
+  // QueryResult::Fetch() would allocate and deep-copy every chunk before the
+  // result buffer copies it again. Keep both the collection and its scan pins
+  // alive in the source state, including while a downstream sink is blocked.
+  auto& collection = state.result->Collection();
+  if (!state.result_scan_initialized) {
+    collection.InitializeScan(state.result_scan, duckdb::ColumnDataScanProperties::ALLOW_ZERO_COPY);
+    state.result_scan_initialized = true;
+  }
+  if (!collection.Scan(state.result_scan, chunk)) {
     state.finished = true;
     return duckdb::SourceResultType::FINISHED;
   }
 
-  chunk.Reference(*state.current_chunk);
   return duckdb::SourceResultType::HAVE_MORE_OUTPUT;
 }
 
