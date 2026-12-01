@@ -149,7 +149,8 @@ its path to every peer at start. Staging maps the peer's mirror from this host's
 works only between workers on one host that share `/dev/shm`; workers in separate IPC namespaces on one
 host need `never`. A worker that crashes or is killed leaves its mirror in `/dev/shm`, as the workers
 of a `sirius_slurm.sbatch` job do when it ends; the launchers in `scripts/` remove mirrors whose
-process is gone before they start.
+worker is gone before they start. A worker holds a file lock on its mirror, so a launcher in
+another PID namespace, which does not see the worker's process, leaves the mirror too.
 
 **TCP lanes.** Between hosts, UCX's TCP transport moves host memory directly but emulates a put of
 GPU memory, at about 0.2 GB/s, and one TCP connection is bound by the core that copies its socket.
