@@ -130,6 +130,7 @@ class DistributedConfig(unittest.TestCase):
             "sirius:\n  distributed: [1, 2]\n",
             "sirius:\n  distributed: false\n",
             "sirius:\n  distributed:\n    node: { gpus: {} }\n",
+            "sirius:\n  distributed:\n    node: { gpus: [] }\n",
             "sirius:\n  distributed:\n    nodes: {}\n",
             "sirius: [\n",
         ):

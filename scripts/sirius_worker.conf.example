@@ -1,4 +1,4 @@
-# Config for scripts/sirius_worker_node.sh --config <file>: one file per worker, sourced by bash.
+# Config for scripts/sirius_worker.sh --config <file>: one file per worker, sourced by bash.
 # sirius_node.sh writes these for you, one per GPU; write one yourself only to run a worker alone.
 # Arguments given on the command line win over these; exported UCX_* win over the ucx_* lines.
 

@@ -81,7 +81,7 @@ export UCX_TLS=cuda_copy,cuda_ipc,tcp,self UCX_NET_DEVICES=bond0 UCX_MODULES=^ib
 
 | Variable | What it does |
 |---|---|
-| `SIRIUS_GDS=1` | `scripts/sirius_worker_node.sh` gives each worker a cuFile configuration that cannot fall back to POSIX reads, and binds the worker to the CPUs of its GPU's socket |
+| `SIRIUS_GDS=1` | `scripts/sirius_worker.sh` gives each worker a cuFile configuration that cannot fall back to POSIX reads, and binds the worker to the CPUs of its GPU's socket |
 | `SIRIUS_GATEWAY_MIN_WORKERS` | The first statement waits for this many workers (4 on one node, 8 on two). The default is 1, and a worker that registers after the first statement restarts every worker |
 | `SIRIUS_WORKER_LOG_ROOT` | One log folder per worker. Put it on a file system other than the one the scans read, so that the logs survive when that one stops answering |
 | `UCX_TLS`, `UCX_NET_DEVICES`, `UCX_MODULES` | Keep UCX off the storage NICs. By default `scripts/nixl_env.sh` gives UCX the host's fastest RDMA ports that are in no bond, and on these nodes those are the NICs GPFS and cuFile read through. `UCX_NET_DEVICES` names the interface the workers reach each other on (`bond0` here), and `UCX_MODULES=^ib,rdmacm` tells UCX to leave out its `ib` and `rdmacm` modules |

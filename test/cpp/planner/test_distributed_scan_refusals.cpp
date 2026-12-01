@@ -254,6 +254,18 @@ TEST_CASE("assign_files_to_worker takes this worker's share of a table's files",
                     sirius::not_implemented_exception);
   }
 
+  SECTION("a listed size is used in place of a call to the file system")
+  {
+    // Neither file exists: only the listed sizes can have cut the ranges.
+    as_worker(1, 2);
+    sirius::op::scan::parquet_ingestible_table_info info;
+    assign_files_to_worker(info, {"/no/such/a", "/no/such/b"}, params, {{4}, {8}});
+    CHECK(info.resolved_file_paths == std::vector<std::string>{"/no/such/b"});
+    REQUIRE(info.resolved_file_ranges.size() == 1);
+    CHECK(info.resolved_file_ranges[0] ==
+          std::vector<std::pair<std::uint64_t, std::uint64_t>>{{2, 6}});
+  }
+
   SECTION("local files are split by byte range, and a worker may get none")
   {
     sirius::test::scratch_dir scratch{"assign_files_to_worker"};

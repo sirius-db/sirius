@@ -114,7 +114,7 @@ Execution is out-of-core with tiered memory management (GPU/host/disk), automati
 | You have | Run | Notes |
 |---|---|---|
 | One machine with one or more GPUs | `pixi run duckdb` | Sirius uses every visible GPU in one process (`topology.num_gpus: all` is the default) |
-| Several machines with GPUs | The distributed gateway: see the [distributed quick start](super-sirius/distributed-quickstart.md) | One SQL endpoint; each statement runs on one process per GPU across the machines |
+| Several machines with GPUs | The distributed gateway: see the [distributed quick start](super-sirius/distributed-quickstart.md) | One SQL endpoint; each statement runs on one process per GPU across the machines. The gateway forwards statements and plans nothing |
 
 Through the gateway, a query that Sirius cannot run fails; it does not fall back to the CPU.
 

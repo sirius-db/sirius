@@ -243,7 +243,7 @@ Sirius uses cuCascade for tiered memory management across GPU, Host (pinned), an
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `num_gpus` | `all` or int | `all` | `all` uses every GPU visible to topology discovery (honors `CUDA_VISIBLE_DEVICES`). A positive count uses that many. `0`, a negative count, or any other value is an error. Mutually exclusive with `gpu_ids`. |
+| `num_gpus` | `all` or int | `all` | `all` uses every GPU visible to topology discovery (honors `CUDA_VISIBLE_DEVICES`). A positive count uses that many, and `0` means `all`. A negative count or any other value is an error. Mutually exclusive with `gpu_ids`. |
 | `gpu_ids` | list of int | — | Non-empty list of unique, non-negative GPU device IDs. Mutually exclusive with `num_gpus`. |
 | `gpus_per_query` | int | `0` (all) | How many GPUs each query is allocated at admission time. `0` uses all active GPUs. Values exceeding the active GPU count are clamped to the full set. |
 
@@ -734,11 +734,11 @@ host memory. This backend runs without the prefetching cache and the readahead.
 | `require` | bool | true | Refuse to start unless cuFile reports GDS available with its POSIX fallback off, and fail reads once cuFile serves most reads through POSIX (after the first GiB; cuFile reads a few KiB at a time through POSIX even under GDS). With `false` these are logged only. |
 | `max_gb_per_s` | number (**>= 0**) | 0 | Most bytes per second a process starts reading through cuFile, in GB/s; 0 is no cap. With more `num_threads`, data GPFS serves fast (read lately) would otherwise run a storage NIC at the rate that stalled rails; the cap holds that while reads of other data, which GPFS serves at about 1.2 GB/s per thread, gain from the threads. The cap is per process; a NIC carries the sum of the processes that share it. |
 | `slow_read_ms_per_mib` | number (**>= 0**) | 5 | Reads fail with "GDS reads slowed down" once they stay slower than this many milliseconds per MiB for two seconds; 0 turns the check off. Measured on GPFS: 0.8–1.2 ms per MiB when healthy, 10–62 on a path that was going bad. |
-| `read_timeout_s` | int (**> 0**) | 10 | A cuFile read in flight longer than this ends the process with status 70. cuFile reads cannot be cancelled, and failing the query instead would free buffers a stuck read still writes to. `scripts/sirius_worker_node.sh` does not restart a worker that exits with 70. |
+| `read_timeout_s` | int (**> 0**) | 10 | A cuFile read in flight longer than this ends the process with status 70. cuFile reads cannot be cancelled, and failing the query instead would free buffers a stuck read still writes to. `scripts/sirius_worker.sh` does not restart a worker that exits with 70. |
 
 cuFile falls back to POSIX reads without an error while its own configuration has
 `allow_compat_mode: true`, so `require: true` needs a cuFile configuration with that turned off.
-`scripts/gds/cufile_json.sh <dir>` writes such a copy of the node's file; `scripts/sirius_worker_node.sh`
+`scripts/gds/cufile_json.sh <dir>` writes such a copy of the node's file; `scripts/sirius_worker.sh`
 does it for each worker when `SIRIUS_GDS=1` is set. See [Scan](scan.md#gpudirect-storage-backend) for
 the start-up line, the per-query proof line and the first test to run on a new machine.
 
