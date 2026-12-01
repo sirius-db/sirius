@@ -25,6 +25,7 @@
 
 #include <catch.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/scoped_temp_directory.hpp>
 
 #include <string>
 
@@ -193,6 +194,23 @@ TEST_CASE_METHOD(AggNullFixture,
 }
 
 TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list averages use the bound decimal precision",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  sirius::test::scoped_temp_directory temp;
+  auto const parquet = "'" + temp.directory + "/list_avg.parquet'";
+  run_ok("SET gpu_execution = false");
+  run_ok(
+    "COPY (SELECT list((CASE WHEN i < 128 THEN 1 ELSE 2 END)::DECIMAL(4,0)) AS l "
+    "FROM range(4095) r(i)) TO " +
+    parquet + " (FORMAT PARQUET)");
+  compare_gpu_vs_cpu(
+    "SELECT list_avg(l), list_avg(l) = 8062::DOUBLE / 4095::DOUBLE "
+    "FROM read_parquet(" +
+    parquet + ")");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
                  "gpu_execution list zip transform and sum",
                  "[integration][gpu_execution][aggregate][list]")
 {
@@ -265,12 +283,42 @@ TEST_CASE_METHOD(AggNullFixture,
 }
 
 TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution list reductions widen TINYINT and FLOAT elements",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok("CREATE TABLE list_casts(t TINYINT, f FLOAT)");
+  run_ok("INSERT INTO list_casts VALUES (1, 1.5), (2, 2.5)");
+  run_ok("CHECKPOINT");
+  run_ok("SET enable_duckdb_fallback = false");
+  compare_gpu_vs_cpu("SELECT list_sum(list(t)) FROM list_casts");
+  compare_gpu_vs_cpu("SELECT list_avg(list(t)) FROM list_casts");
+  compare_gpu_vs_cpu("SELECT list_sum(list(f)) FROM list_casts");
+  compare_gpu_vs_cpu("SELECT list_avg(list(f)) FROM list_casts");
+  run_ok("INSERT INTO list_casts VALUES (NULL, NULL)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu("SELECT CAST(list(t) AS BIGINT[]), CAST(list(f) AS DOUBLE[]) FROM list_casts");
+  run_ok("SET enable_duckdb_fallback = true");
+  expect_plan_fallback_matches_cpu("SELECT CAST(list(t) AS SMALLINT[]) FROM list_casts");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
                  "gpu_execution list returns NULL over an empty VARCHAR column",
                  "[integration][gpu_execution][aggregate][list]")
 {
   run_ok("CREATE TABLE list_empty_text(g INTEGER, v VARCHAR)");
   run_ok("CHECKPOINT");
   compare_gpu_vs_cpu("SELECT list(v) FROM list_empty_text");
+}
+
+TEST_CASE_METHOD(AggNullFixture,
+                 "gpu_execution transfers decimal lists larger than a DuckDB vector",
+                 "[integration][gpu_execution][aggregate][list]")
+{
+  run_ok(
+    "CREATE TABLE list_fetch AS "
+    "SELECT ((i + 1)::DECIMAL(10,2) / 100)::DECIMAL(10,2) AS d FROM range(4097) r(i)");
+  run_ok("CHECKPOINT");
+  compare_gpu_vs_cpu("SELECT list(d) FROM list_fetch");
 }
 
 TEST_CASE_METHOD(AggNullFixture,

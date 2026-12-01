@@ -524,9 +524,8 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
                                                 cudf::null_policy::EXCLUDE,
                                                 _stream,
                                                 _mr);
-      // DuckDB's SMALLINT AVG uses DOUBLE for the division.
-      bool const use_double = input_type.id() == cudf::type_id::INT16;
-      result = op::list_average_as_double(result->view(), count->view(), use_double, _stream, _mr);
+      result           = op::list_average_as_double(
+        result->view(), count->view(), alt.list_avg_uses_double(), _stream, _mr);
     }
     auto [mask, null_count] =
       cudf::bitmask_and(cudf::table_view{{input.get_column_view(), result->view()}}, _stream, _mr);

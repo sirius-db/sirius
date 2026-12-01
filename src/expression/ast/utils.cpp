@@ -97,8 +97,10 @@ std::unique_ptr<node> rebuild(node const& src, Xform const& xform)
           return std::make_unique<node>(
             function_call{alt.function(), std::move(children), alt.return_type()});
         }
-        return std::make_unique<node>(function_call{
-          alt.function(), rebuild_children(alt.arguments(), xform), alt.return_type()});
+        return std::make_unique<node>(function_call{alt.function(),
+                                                    rebuild_children(alt.arguments(), xform),
+                                                    alt.return_type(),
+                                                    alt.list_avg_uses_double()});
       } else if constexpr (std::is_same_v<T, aggregate>) {
         return std::make_unique<node>(aggregate{alt.function(),
                                                 rebuild_children(alt.arguments(), xform),

@@ -227,6 +227,24 @@ std::unique_ptr<node> translate_cast(duckdb::BoundFunctionExpression const& expr
   // DuckDB can wrap a literal in a no-op cast. Returning the child keeps that literal a constant
   // for handlers that require one, such as a LIKE pattern.
   if (same_type) { return child; }
+  using type = duckdb::LogicalTypeId;
+  if (source_type.id() == type::LIST && target_type.id() == type::LIST) {
+    auto const& source_element = duckdb::ListType::GetChildType(source_type);
+    auto const& target_element = duckdb::ListType::GetChildType(target_type);
+    if (!((source_element.id() == type::TINYINT && target_element.id() == type::BIGINT) ||
+          (source_element.id() == type::FLOAT && target_element.id() == type::DOUBLE))) {
+      return nullptr;
+    }
+
+    // Evaluate the widening cast on the elements through the list_transform path.
+    auto element = std::make_unique<node>(reference{0, sirius::from_duckdb(source_element)});
+    std::vector<std::unique_ptr<node>> arguments;
+    arguments.push_back(std::move(child));
+    arguments.push_back(
+      std::make_unique<node>(cast{std::move(element), sirius::from_duckdb(target_element)}));
+    return std::make_unique<node>(function_call{
+      function_id::list_transform, std::move(arguments), sirius::from_duckdb(target_type)});
+  }
   return std::make_unique<node>(cast{
     /*child=*/std::move(child),
     /*target_type=*/sirius::from_duckdb(target_type),
@@ -503,8 +521,13 @@ std::unique_ptr<node> translate_function(duckdb::BoundFunctionExpression const& 
   auto arguments = translate_children(expr.GetChildren());
   if (!arguments) { return nullptr; }
   auto return_type = sirius::from_duckdb(expr.GetReturnType());
-  return std::make_unique<node>(
-    function_call{*func_id_opt, std::move(*arguments), std::move(return_type)});
+  // DuckDB's INT16 AVG (including DECIMAL widths 1–4) divides in DOUBLE.
+  bool const list_avg_uses_double =
+    *func_id_opt == function_id::list_aggr &&
+    duckdb::ListType::GetChildType(children[0]->GetReturnType()).InternalType() ==
+      duckdb::PhysicalType::INT16;
+  return std::make_unique<node>(function_call{
+    *func_id_opt, std::move(*arguments), std::move(return_type), list_avg_uses_double});
 }
 
 std::unique_ptr<node> translate_aggregate(duckdb::BoundAggregateExpression const& aggr)

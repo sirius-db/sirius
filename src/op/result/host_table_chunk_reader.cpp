@@ -155,6 +155,7 @@ void host_table_chunk_reader::column_reader::copy_fixed_width(
 
   // We are copying into a flat vector
   vector.SetVectorType(duckdb::VectorType::FLAT_VECTOR);
+  assert(count <= duckdb::FlatVector::GetCapacity(vector));
 
   // Do the data copy — the vector's physical type must match the source data element size.
   // Type widening (when cudf type is narrower than DuckDB type) is handled in get_next_chunk()
@@ -528,7 +529,7 @@ void host_table_chunk_reader::column_reader::read_into(
       if (src_type.id() == duckdb::LogicalTypeId::SQLNULL || src_type == vector.GetType()) {
         copy_fixed_width(vector, row_offset, count, allocation);
       } else {
-        duckdb::Vector temp_vec(src_type);
+        duckdb::Vector temp_vec(src_type, count);
         copy_fixed_width(temp_vec, row_offset, count, allocation);
         duckdb::VectorOperations::Cast(client_ctx, temp_vec, vector, count);
       }
