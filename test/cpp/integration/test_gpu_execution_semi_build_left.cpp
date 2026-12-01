@@ -152,6 +152,34 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
 }
 
 TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a range on the kept side is estimated from footers or from "
+                 "supplied column_statistics",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // Two files of 1000 rows; id covers [0, 2000) and the query keeps two of them.
+  run_ok("COPY (SELECT (2 * i)::INTEGER AS k, i::BIGINT AS id FROM range(1000) t(i)) TO " +
+         dir.file_literal("kept0.parquet") + " (FORMAT PARQUET);");
+  run_ok("COPY (SELECT (2 * i)::INTEGER AS k, i::BIGINT AS id FROM range(1000, 2000) t(i)) TO " +
+         dir.file_literal("kept1.parquet") + " (FORMAT PARQUET);");
+  auto const query = [&](std::string const& options) {
+    return "SELECT count(*), sum(id) FROM (SELECT * FROM read_parquet(" +
+           dir.file_literal("kept*.parquet") + options +
+           ") WHERE id >= 100 AND id < 102) s SEMI JOIN big ON s.k = big.k";
+  };
+  std::string const supplied = ", column_statistics := MAP {'id': MAP {'min': '0', 'max': '1999'}}";
+  // Two rows fit this budget; DuckDB's estimate of the range does not.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+
+  REQUIRE(kept_build_joins(*con, query("")) == 1);
+  REQUIRE(kept_build_joins(*con, query(supplied)) == 1);
+  compare_gpu_vs_cpu(query(supplied));
+  // Without the footers only the supplied statistics give the range's share.
+  run_ok("SET parquet_footer_statistics=false");
+  REQUIRE(kept_build_joins(*con, query("")) == 0);
+  REQUIRE(kept_build_joins(*con, query(supplied)) == 1);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
                  "semi_build_left - semi / anti with and without residual match the CPU",
                  "[integration][gpu_execution][join][semi_build_left]")
 {
