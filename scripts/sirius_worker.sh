@@ -251,10 +251,13 @@ while :; do
   first=0
   rc=0
   wait "$child" || rc=$?
-  kill "$announcer" 2> /dev/null || true
-  wait "$announcer" 2> /dev/null || true
   # A worker that crashed leaves its shared-memory mirrors behind.
   rm -f /dev/shm/sirius-exchange-"$child"-*
+  # Reaped: a TERM from here on must not signal whatever has its pid by then.
+  child=
+  kill "$announcer" 2> /dev/null || true
+  wait "$announcer" 2> /dev/null || true
+  announcer=
   if [ "$rc" -eq 0 ]; then
     backoff=1
     continue
