@@ -242,6 +242,23 @@ reap()
   done
 }
 
+# Removes the receive mirrors /dev/shm/sirius-exchange-$1* whose worker is gone: its process id is
+# not in /proc here, and the lock that a worker holds on its mirror is free. The process id alone
+# does not say it: launchers that share /dev/shm may not share a PID namespace, and another one's
+# worker is then not in /proc here, or has the id of this one's.
+remove_dead_mirrors()
+{
+  local f owner
+  for f in /dev/shm/sirius-exchange-"$1"*; do
+    [ -f "$f" ] || continue
+    owner=${f#/dev/shm/sirius-exchange-}
+    [ -d "/proc/${owner%%-*}" ] && continue
+    # The name is removed only while it still names the object that is locked: another launcher
+    # may have removed that one, and a new worker taken the name, since the open.
+    (exec 9< "$f" && flock -n 9 && [ "$f" -ef /dev/fd/9 ] && rm -f "$f") 2> /dev/null || true
+  done
+}
+
 # Stops the announcer (and its registration client) and the worker, and waits for the worker, so that
 # its shared-memory mirrors can be removed.
 stop()
@@ -258,7 +275,7 @@ stop()
     killer=$!
     reap "$child"
     kill "$killer" 2> /dev/null || true
-    rm -f /dev/shm/sirius-exchange-"$child"-*
+    remove_dead_mirrors "$child-"
   fi
   exit 0
 }
@@ -266,13 +283,8 @@ if [ -n "${SIRIUS_WORKER_LOG_ROOT:-}" ]; then
   export SIRIUS_LOG_DIR=$SIRIUS_WORKER_LOG_ROOT/$(hostname -s)-$port
   mkdir -p "$SIRIUS_LOG_DIR"
 fi
-# A worker killed together with its launcher leaves its mirrors too: remove those whose process is
-# gone.
-for f in /dev/shm/sirius-exchange-*; do
-  [ -e "$f" ] || continue
-  owner=${f#/dev/shm/sirius-exchange-}
-  [ -d "/proc/${owner%%-*}" ] || rm -f "$f" 2> /dev/null || true
-done
+# A worker killed together with its launcher leaves its mirrors too.
+remove_dead_mirrors ''
 trap stop TERM INT
 backoff=1
 first=1
@@ -287,7 +299,7 @@ while :; do
   rc=0
   wait "$child" || rc=$?
   # A worker that crashed leaves its shared-memory mirrors behind.
-  rm -f /dev/shm/sirius-exchange-"$child"-*
+  remove_dead_mirrors "$child-"
   # Reaped: a TERM from here on must not signal whatever has its pid by then.
   child=
   kill "$announcer" 2> /dev/null || true
