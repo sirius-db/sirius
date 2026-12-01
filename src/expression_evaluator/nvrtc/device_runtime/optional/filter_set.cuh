@@ -38,7 +38,7 @@ __device__ __forceinline__ bool filter_set_excludes(reg_val<bool> filter)
 
 /**
  * @brief AND of two filters of a Filter Set: FALSE where either excludes the row, else TRUE with
- * the Overflow Poison of both.
+ *        the Overflow Poison of both.
  *
  * Only the truth of the result is meaningful: it is FALSE where the Kleene AND is NULL.
  */

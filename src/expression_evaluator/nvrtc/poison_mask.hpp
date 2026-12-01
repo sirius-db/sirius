@@ -123,7 +123,7 @@ class poison_mask {
    * failing. Returns the empty mask without device work when both masks are empty.
    *
    * @param selector One value per row; BOOL8 under `row_test::is_true`, any type under
-   * `row_test::is_null`. Read only when a mask is non-empty.
+   *                 `row_test::is_null`. Read only when a mask is non-empty.
    * @param test Which rows take @p passing.
    * @param passing The poison of the part evaluated on the rows that pass.
    * @param failing The poison of what the other rows evaluate.
@@ -149,7 +149,7 @@ class poison_mask {
    * @param mr The device memory resource of the returned column.
    * @return A copy of @p condition for the empty mask.
    * @throws internal_exception if the mask is non-empty and does not cover exactly the rows of @p
-   * condition.
+   *         condition.
    */
   [[nodiscard]] std::unique_ptr<cudf::column> true_where_poisoned(
     cudf::column_view const& condition,

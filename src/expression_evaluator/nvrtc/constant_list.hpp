@@ -106,9 +106,9 @@ struct encoded_constant_list {
  *
  * @param element_type The cuDF type of every value, a Register Value type.
  * @param values Non-NULL constants of @p element_type, at least one, in any order and with
- * repeats.
+ *               repeats.
  * @throws internal_exception if @p values is empty, or if the list does not fit the 32-bit count
- * and offsets of the kernel ABI
+ *         and offsets of the kernel ABI
  */
 [[nodiscard]] encoded_constant_list encode_constant_list(
   cudf::data_type element_type, std::span<sirius::ast::constant const* const> values);

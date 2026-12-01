@@ -326,10 +326,10 @@ __device__ __forceinline__ DstFloat nearest_decimal_quotient(SrcRep n);
  * `nearest_decimal_quotient`. `translation_context` decides which from the source's precision.
  *
  * @note A scale of 0 converts the integer directly. For a 128-bit integer DuckDB rounds twice there
- * (`CastBigintToFloating`), so its last bit can differ.
+ *      (`CastBigintToFloating`), so its last bit can differ.
  * @note The precision is trusted: a value with more digits than it (nothing holds a column to its
- * declared precision) can take the single division with an integer the destination type rounds, and
- * then its last bit can differ from DuckDB's.
+ *       declared precision) can take the single division with an integer the destination type
+ *       rounds, and then its last bit can differ from DuckDB's.
  *
  * @tparam Scale The source's SQL scale.
  * @tparam Nearest Whether one division can miss the nearest value, so that the kernel is compiled

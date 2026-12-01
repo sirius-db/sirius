@@ -61,10 +61,6 @@ struct str_list_entry {
 static_assert(sizeof(str_list_entry) == 8 && alignof(str_list_entry) == 4,
               "a STRING Constant List block holds two 32-bit integers per entry");
 
-//===----------FACTS THE HOST AND THE KERNELS BOTH DECIDE BY----------===//
-// These are functions: unlike a function, a namespace-scope variable becomes an object in the
-// module of every kernel, used or not.
-
 /** @brief Ticks per second of TIMESTAMP, the precision DuckDB's timestamp range is defined in. */
 constexpr long long microsecond_ticks_per_second() { return 1'000'000LL; }
 

@@ -24,8 +24,7 @@
  * cast is compiled behind it.
  *
  * The casts round, compare and convert through the bits of the DOUBLE and not with floating-point
- * instructions, which decide the run time of such a kernel (measured in
- * `docs/super-sirius/expression-executor.md`).
+ * instructions.
  */
 
 /** @brief The bits of the magnitude of a DOUBLE, which order as the magnitudes do, a NaN last. */

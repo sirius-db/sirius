@@ -73,12 +73,13 @@ enum class poison_delivery : std::uint8_t {
 
 /**
  * @brief How `expression_evaluator` uses one `ProjectSink` kernel; the default is a projection
- * list.
+ *        list.
  */
 struct project_sink_mode {
   /**
    * @brief How DuckDB evaluates the expressions, which `translation_context::produce_at` translates
-   * accordingly. Under `condition` and `filter_set` only the truth of each output is meaningful.
+   *        accordingly. Under `condition` and `filter_set` only the truth of each output is
+   *        meaningful.
    */
   operand_position roots{operand_position::value};
   /** @brief Where the Overflow Poison of the outputs goes. */
@@ -110,12 +111,12 @@ struct filter_sink_result {
  * @param mr The device memory resource used for output column allocations.
  * @param options Boundary map, LIKE policy, constant pool cache, and fused multiply-add choice.
  * @param mode Whether the expressions are conditions, and whether Overflow Poison is raised or
- * reported. Reporting changes the kernel only when an output can carry Overflow Poison: it then
- * writes one more bitmask, and is a different kernel from the raising one.
+ *             reported. Reporting changes the kernel only when an output can carry Overflow Poison:
+ *             it then writes one more bitmask, and is a different kernel from the raising one.
  * @return The projected table, the translation statistics, and under `poison_delivery::report` the
- * poisoned rows, at which the table's values are unspecified.
+ *         poisoned rows, at which the table's values are unspecified.
  * @throws invalid_input_exception under `poison_delivery::raise` when an output carries Overflow
- * Poison, and in either mode when a scalar subquery produced more than one row.
+ *         Poison, and in either mode when a scalar subquery produced more than one row.
  */
 [[nodiscard]] project_sink_result evaluate_project_sink(
   std::span<sirius::ast::node const* const> expressions,
@@ -138,7 +139,7 @@ struct filter_sink_result {
  * @param mr The device memory resource used for output column allocations.
  * @param options Boundary map, LIKE policy, constant pool cache, and fused multiply-add choice.
  * @param predicate_position How DuckDB evaluates @p predicate: `condition` for the predicate of a
- * FILTER operator, `filter_set` for the AND of a scan's Filter Set.
+ *                           `FILTER` operator, `filter_set` for the AND of a scan's Filter Set.
  * @return The surviving rows of @p projected_input, the survivors when requested, and the
  *         translation statistics.
  */

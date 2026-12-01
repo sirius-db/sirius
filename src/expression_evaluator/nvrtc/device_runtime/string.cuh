@@ -229,7 +229,7 @@ using str_list_entry = sirius::nvrtc::abi::str_list_entry;
  * @brief Whether @p value is one of the @p n strings of a STRING Constant List.
  *
  * @param entries The strings, ascending by length and then by their bytes as unsigned values, and
- * distinct.
+ *                distinct.
  * @param block The first byte of the list's block, which the offsets of @p entries count from.
  */
 __device__ __forceinline__ bool constant_list_contains(str_view value,

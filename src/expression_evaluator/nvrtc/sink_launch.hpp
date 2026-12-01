@@ -95,11 +95,11 @@ inline constexpr std::size_t max_compile_diagnostic_bytes = 2048;
  *
  * @param entry The kernel's entry symbol.
  * @param error What the compile pipeline reports, for example the failing NVRTC call and its
- * result.
+ *              result.
  * @param diagnostics NVRTC's log. More than `max_compile_diagnostic_bytes` of it is cut after the
- * last whole line that fits, and the message states how many bytes it left out.
+ *                    last whole line that fits, and the message states how many bytes it left out.
  * @param dump_path The file that holds the kernel source, or nullopt when the source went to the
- * debug log instead.
+ *                  debug log instead.
  */
 [[nodiscard]] std::string compile_failure_message(std::string_view entry,
                                                   std::string_view error,
@@ -119,13 +119,15 @@ inline constexpr std::size_t max_compile_diagnostic_bytes = 2048;
  * fixed-width integer types from the device runtime.
  *
  * @param fuse_multiply_add Whether NVRTC may fuse a floating-point multiplication with an addition
- * or subtraction of its product (`CompileOptions::fuse_multiply_add`). Without it a DOUBLE or FLOAT
- * result is that of the separately rounded operations DuckDB and the cuDF strategies run, whatever
- * multiply-add chain the expression holds.
+ *                          or subtraction of its product (`CompileOptions::fuse_multiply_add`).
+ *                          Without it a DOUBLE or FLOAT result is that of the separately rounded
+ *                          operations DuckDB and the cuDF strategies run, whatever multiply-add
+ *                          chain the expression holds.
  *
  * @throws internal_exception with the `compile_failure_message` when NVRTC rejects the source. The
- * source is then in the file `SIRIUS_NVRTC_DUMP_DIR` received or, without one, logged once at debug
- * level. Nothing here retries another way: the caller's query fails or takes CPU Replay.
+ *         source is then in the file `SIRIUS_NVRTC_DUMP_DIR` received or, without one, logged once
+ *         at debug level. Nothing here retries another way: the caller's query fails or takes CPU
+ *         Replay.
  */
 [[nodiscard]] std::shared_ptr<codegen::jit::CompiledKernel const> compile_sink_kernel(
   std::string_view entry, std::string const& kernel_body, bool fuse_multiply_add);
@@ -165,7 +167,7 @@ class kernel_launches {
    * @param kernel The kernel to launch, never null.
    * @param args The argument array `cuLaunchKernel` takes; see `kernel_arguments::data`.
    * @throws std::runtime_error if @p kernel has no function for the current CUDA context or the
-   * driver rejects the launch. This call then queued nothing.
+   *         driver rejects the launch. This call then queued nothing.
    */
   void launch(std::shared_ptr<codegen::jit::CompiledKernel const> kernel,
               unsigned grid_dim_x,
@@ -181,10 +183,10 @@ class kernel_launches {
    * launch so far.
    *
    * @return Whether a value carrying Overflow Poison reached the NVRTC Sink (@c status_overflow_bit
-   * of word 0). The sink raises it with `raise_overflow`, or hands the poisoned rows on as a
-   * `poison_mask`.
+   *         of word 0). The sink raises it with `raise_overflow`, or hands the poisoned rows on as
+   *         a `poison_mask`.
    * @throws invalid_input_exception when a scalar subquery produced more than one row (@c
-   * status_subquery_error_bit).
+   *         status_subquery_error_bit).
    * @throws std::runtime_error carrying the CUDA error string if the copy or the wait fails.
    */
   [[nodiscard]] bool read_status_words(std::span<std::uint32_t> host, std::uint32_t const* device);
@@ -197,7 +199,7 @@ class kernel_launches {
    * kernel, so its destructor waits instead.
    *
    * @throws std::runtime_error carrying the CUDA error string if the completion of that work cannot
-   * be recorded.
+   *         be recorded.
    */
   void retire_after_completion();
 

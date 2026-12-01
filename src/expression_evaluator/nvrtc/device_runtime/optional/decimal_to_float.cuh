@@ -21,7 +21,11 @@
  * @brief The FLOAT or DOUBLE nearest to a DECIMAL that one division cannot convert.
  *
  * An optional fragment of the NVRTC expression evaluator device runtime: only a kernel that casts
- * such a DECIMAL (`eval_cast_dec_to_float` with `Nearest`) is compiled behind it.
+ * such a DECIMAL (`eval_cast_dec_to_float` with `Nearest`) is compiled behind it. Provides correct
+ * rounding when a single floating-point division would round incorrectly (namely, when n or
+ * 10^scale is not exactly representable as a floating-point number). The fast single-division path
+ * follows DuckDB's 'TryCastDecimalToFloatingPoint' approach -- this file handles the cases the
+ * logic there can't.
  */
 
 /** @brief A divisor shifted left by `shift` bits so that its highest bit is set. */
@@ -61,17 +65,19 @@ __device__ __forceinline__ int leading_zero_bits(unsigned __int128 v)
 
 /**
  * @brief The FLOAT or DOUBLE nearest to @p n / 10^Scale, ties to the even significand, for any @p
- * n.
+ *        n.
  *
- * 10^Scale is 5^Scale times a power of two, so only the division by 5^Scale has to be computed.
- * Both operands are shifted until their highest bit is set, which leaves a quotient in (1/2, 2),
- * and a restoring division produces one bit of it per step, three more than the destination's
- * significand has. The last bit is then set if a remainder is left: that is the quotient rounded to
- * odd, with at least two bits more than the significand, and rounding such a value to nearest gives
- * the correctly rounded exact quotient (Boldo and Melquiond, "Emulation of a FMA and correctly
- * rounded sums: proved algorithms using rounding to odd", 2008). For DOUBLE the one rounding is the
- * conversion of the quotient to DOUBLE, and for FLOAT it is the final conversion of an exact
- * DOUBLE; the scaling by a power of two is exact.
+ * Since 10^Scale = 5^Scale * 2^Scale, only the division by 5^Scale is computed. The power of two
+ * is applied at the end, which is exact. Both operands are normalized so the quotient lies in
+ * (1/2, 2). A restoring division then produces `significand_bits + 3` quotient bits, and if any
+ * remainder is left over, the lowest bit is set. This rounds the quotient to odd. Boldo and
+ * Melquiond ("Emulation of a FMA and correctly rounded sums: proved algorithms using rounding to
+ * odd", 2008) show that rounding such a value to nearest, when it has at least two bits beyond the
+ * significand, gives the correctly rounded exact quotient.
+ *
+ * That final rounding happens in the conversion to `DstFloat`. For DOUBLE, the quotient is
+ * converted to DOUBLE directly. For FLOAT, the quotient fits exactly in a DOUBLE, so the conversion
+ * to FLOAT is the only rounding.
  *
  * The function is not inlined and its loop is not unrolled: the rows that reach it are few, and a
  * kernel holds one copy of it however many casts it has.
