@@ -85,6 +85,11 @@ struct key_range_selection {
  *   top-level column, whatever the scan calls it. A scan may know a column by another name than
  *   the file does, and the file may hold a different column under the scan's name.
  *
+ * Either way the read has to give the scan its columns one for one: as many names as
+ * @p column_count, or a file with as many top-level columns. A read of another width is not the
+ * one the scan planned, a place in it says nothing about a column of the scan, and every row
+ * group is kept.
+ *
  * A row group is dropped only when its footer proves it: that column is a top-level signed INT32
  * or INT64 leaf (plain integers or DATE) that decodes to the type the scan reads it as, it has a
  * pair of bounds in an order the footer defines, and they lie wholly below or above the range.
@@ -93,11 +98,14 @@ struct key_range_selection {
  *
  * @param read_names The reader's column names, as `parquet_reader_options::get_column_names` gives
  * them for the read of this file
+ * @param column_count How many columns the scan takes from the reader
+ * (`scan_plan::data_columns`), which `key_range_column::batch_index` counts in
  */
 [[nodiscard]] key_range_selection row_groups_within_key_ranges(
   cudf::io::parquet::FileMetaData const& metadata,
   std::span<cudf::size_type const> row_groups,
   std::span<key_range_column const> columns,
-  std::optional<std::vector<std::string>> const& read_names);
+  std::optional<std::vector<std::string>> const& read_names,
+  std::size_t column_count);
 
 }  // namespace sirius::op::scan

@@ -191,7 +191,7 @@ A range is published only where it is exact and usable:
 
 A row group is dropped only when the footer proves it, in three steps:
 
-- **Which file column.** The range is compared with the column the read takes, not with a name. A read that gives the reader column names takes the file's column of that name. A read of every column in file order takes the column at that position, whatever the scan calls it: a `schema` option can rename a column, and the file may hold a different column under the scan's name.
+- **Which file column.** The range is compared with the column the read takes, not with a name. A read that gives the reader column names takes the file's column of that name. A read of every column in file order takes the column at that position, whatever the scan calls it: a `schema` option can rename a column, and the file may hold a different column under the scan's name. Either way the read must give the scan its columns one for one (as many names as the scan has columns, or a file with as many top-level columns); otherwise the file keeps every row group.
 - **Which type.** That column must be a top-level `INT32` or `INT64` leaf holding signed integers or a `DATE`, stored as the type the scan reads it as.
 - **Which bounds.** `min_value`/`max_value` count only when the footer's `column_orders` names `TYPE_ORDER` for the column. Otherwise the deprecated `min`/`max` are used, which were always compared as signed values.
 

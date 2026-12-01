@@ -406,16 +406,19 @@ std::vector<scan_info::fadvise_entry> parquet_fadvise_entries(
   std::span<std::vector<cudf::io::text::byte_range_info> const> per_slice_ranges);
 
 /// The row groups of @p slice that the key ranges of @p columns leave (key_range_pruning.hpp). A
-/// slice with no footer, no row group or no range to test is left whole.
+/// slice with no footer, no row group or no range to test is left whole. @p read_names and
+/// @p column_count say how the read binds its columns: the reader's names, and how many columns
+/// the scan's plan takes from it.
 key_range_selection row_groups_left(row_group_slice const& slice,
                                     std::span<key_range_column const> columns,
-                                    std::optional<std::vector<std::string>> const& read_names)
+                                    std::optional<std::vector<std::string>> const& read_names,
+                                    std::size_t column_count)
 {
   if (columns.empty() || slice.row_group_indices.empty() || !slice.file_metadata) {
     return {.row_groups = slice.row_group_indices};
   }
   return row_groups_within_key_ranges(
-    *slice.file_metadata, slice.row_group_indices, columns, read_names);
+    *slice.file_metadata, slice.row_group_indices, columns, read_names, column_count);
 }
 
 /// What a plain read of a split takes once key ranges have ruled row groups out.
@@ -441,13 +444,14 @@ struct key_range_read {
 /// all-pruned fallback).
 key_range_read sources_left_by_key_ranges(parquet_split_info const& split,
                                           std::span<key_range_column const> columns,
-                                          std::optional<std::vector<std::string>> const& read_names)
+                                          std::optional<std::vector<std::string>> const& read_names,
+                                          std::size_t column_count)
 {
   key_range_read read;
   for (std::size_t i = 0; i < split.rg_slices.size(); ++i) {
     auto const& slice  = split.rg_slices[i];
     auto const planned = slice.row_group_indices.size();
-    auto selection     = row_groups_left(slice, columns, read_names);
+    auto selection     = row_groups_left(slice, columns, read_names, column_count);
     read.planned += planned;
     read.tested += selection.compared;
     read.skipped += planned - selection.row_groups.size();
@@ -760,8 +764,11 @@ class parquet_batch_coalescer : public batch_coalescer {
     auto const columns = key_range_columns(_dynamic_filters->snapshot(), *_plan, _returned_types);
     for (std::size_t i = 0; i < _slices.size(); ++i) {
       auto const& slice = _slices[i];
-      auto const kept =
-        row_groups_left(slice, columns, reader_options->get_column_names()).row_groups;
+      auto const kept = row_groups_left(slice,
+                                        columns,
+                                        reader_options->get_column_names(),
+                                        _plan->data_columns.size())
+                          .row_groups;
       if (kept.size() == slice.row_group_indices.size()) { continue; }
       if (!left.has_value()) { left.emplace(planned.begin(), planned.end()); }
       (*left)[i] = _ranges_cache.ranges(slice.file_metadata, reader_options, kept);
@@ -2751,15 +2758,19 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
   }
 
   // What a plain read takes: the split's files, less the row groups a membership filter's key
-  // range rules out (key_range_pruning.hpp). The provenance reader takes the split as planned.
-  D_ASSERT(!_skips_by_key_range || (!split.field_mapping && !split.requires_row_positions));
+  // range rules out (key_range_pruning.hpp). Only a split read as the file stores it is tested:
+  // not one with a field mapping, which reads its columns under other names and types, nor one
+  // that needs row positions. A scan that skips is a plain Parquet scan (see the constructor) and
+  // gets neither, so the two tests only make that hold in every build.
   std::vector<key_range_column> range_columns;
-  if (_skips_by_key_range && !dynamic_snapshot.empty()) {
+  if (_skips_by_key_range && !split.field_mapping && !split.requires_row_positions &&
+      !dynamic_snapshot.empty()) {
     range_columns = key_range_columns(dynamic_snapshot, *split.plan, _info->returned_types);
   }
-  // The names the reader is given decide which file column each range is about.
-  auto read =
-    sources_left_by_key_ranges(split, range_columns, split.reader_options->get_column_names());
+  // The names the reader is given, and how many columns the plan takes from it, decide which
+  // file column each range is about.
+  auto read = sources_left_by_key_ranges(
+    split, range_columns, split.reader_options->get_column_names(), _plan->data_columns.size());
   if (read.tested != 0 && _info->profiles->counters) {
     auto& counters = *_info->profiles->counters;
     counters.key_range_row_groups_tested.fetch_add(read.tested, std::memory_order_relaxed);

@@ -164,16 +164,18 @@ scan::key_range_selection select_by_name(cudf::io::parquet::FileMetaData const& 
     columns.push_back({names.size(), type, range});
     names.push_back(name);
   }
-  return scan::row_groups_within_key_ranges(metadata, row_groups, columns, names);
+  return scan::row_groups_within_key_ranges(metadata, row_groups, columns, names, names.size());
 }
 
-/// What a read of every column in file order learns: each range is about the file's column at
-/// that position, whatever its name.
+/// What a read of every column in file order learns, by a scan that takes @p column_count columns
+/// from it: each range is about the file's column at that position, whatever its name.
 scan::key_range_selection select_by_position(cudf::io::parquet::FileMetaData const& metadata,
                                              std::span<cudf::size_type const> row_groups,
-                                             std::vector<scan::key_range_column> const& columns)
+                                             std::vector<scan::key_range_column> const& columns,
+                                             std::size_t column_count)
 {
-  return scan::row_groups_within_key_ranges(metadata, row_groups, columns, std::nullopt);
+  return scan::row_groups_within_key_ranges(
+    metadata, row_groups, columns, std::nullopt, column_count);
 }
 
 /// Four row groups of 2048 rows, in `k` order: row group g holds k = g * 2048 + 1 .. (g + 1) *
@@ -400,8 +402,9 @@ TEST_CASE_METHOD(KeyRangeFixture,
 {
   SECTION("a read of every column in file order binds by position")
   {
+    // A scan of all nine columns of the file.
     auto const by_position = [&](std::vector<scan::key_range_column> const& columns) {
-      return select_by_position(*metadata_, every_row_group, columns).row_groups;
+      return select_by_position(*metadata_, every_row_group, columns, 9).row_groups;
     };
     // The file's columns in order: k, big, tiny, day, scattered, ...
     CHECK(by_position({{0, int32, ints(3000, 5000)}}) == groups{1, 2});
@@ -418,7 +421,7 @@ TEST_CASE_METHOD(KeyRangeFixture,
     // The reader is told to read `day`, then `k`: column 1 of the read is `k`.
     std::optional<std::vector<std::string>> const names{{"day", "k"}};
     auto const by_name = [&](std::vector<scan::key_range_column> const& columns) {
-      return scan::row_groups_within_key_ranges(*metadata_, every_row_group, columns, names)
+      return scan::row_groups_within_key_ranges(*metadata_, every_row_group, columns, names, 2)
         .row_groups;
     };
     CHECK(by_name({{1, int32, ints(3000, 5000)}}) == groups{1, 2});
@@ -426,6 +429,32 @@ TEST_CASE_METHOD(KeyRangeFixture,
     // The scan's type for column 0 does not fit `day`, and there is no column 2.
     CHECK(by_name({{0, int32, nowhere}}) == every_row_group);
     CHECK(by_name({{2, int32, nowhere}}) == every_row_group);
+  }
+  // A read gives the scan its columns one for one. When it does not (a file with more or fewer
+  // columns than the scan takes, read whole; a reader told another number of names), a place in
+  // the read is no column of the scan, and nothing is ruled out.
+  SECTION("a read of another width than the scan's columns proves nothing")
+  {
+    std::vector<scan::key_range_column> const first_column{{0, int32, nowhere}};
+    CHECK(select_by_position(*metadata_, every_row_group, first_column, 9).row_groups.empty());
+    for (auto const column_count : {std::size_t{8}, std::size_t{10}}) {
+      CAPTURE(column_count);
+      auto const whole = select_by_position(*metadata_, every_row_group, first_column, column_count);
+      CHECK(whole.row_groups == every_row_group);
+      CHECK(whole.compared == 0);
+    }
+
+    std::optional<std::vector<std::string>> const names{{"k", "day"}};
+    auto const by_name = [&](std::size_t column_count) {
+      return scan::row_groups_within_key_ranges(
+        *metadata_, every_row_group, first_column, names, column_count);
+    };
+    CHECK(by_name(2).row_groups.empty());
+    for (auto const column_count : {std::size_t{1}, std::size_t{3}}) {
+      CAPTURE(column_count);
+      CHECK(by_name(column_count).row_groups == every_row_group);
+      CHECK(by_name(column_count).compared == 0);
+    }
   }
 }
 
@@ -524,9 +553,9 @@ TEST_CASE("key range pruning - a column after a repeated group is still found",
   }
   SECTION("by position: the group is column 0 of the file and `k` is column 1")
   {
-    CHECK(select_by_position(footer, only, {{1, int32, absent}}).row_groups.empty());
-    CHECK(select_by_position(footer, only, {{1, int32, present}}).row_groups == only);
-    auto const group = select_by_position(footer, only, {{0, int32, absent}});
+    CHECK(select_by_position(footer, only, {{1, int32, absent}}, 2).row_groups.empty());
+    CHECK(select_by_position(footer, only, {{1, int32, present}}, 2).row_groups == only);
+    auto const group = select_by_position(footer, only, {{0, int32, absent}}, 2);
     CHECK(group.row_groups == only);
     CHECK(group.compared == 0);
   }

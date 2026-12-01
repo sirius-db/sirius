@@ -55,12 +55,14 @@ static_assert(std::endian::native == std::endian::little);
   pq::FileMetaData const& metadata,
   std::span<std::size_t const> top_level,
   std::size_t batch_index,
-  std::optional<std::vector<std::string>> const& read_names)
+  std::optional<std::vector<std::string>> const& read_names,
+  std::size_t column_count)
 {
-  if (!read_names.has_value()) {
-    return batch_index < top_level.size() ? &metadata.schema[top_level[batch_index]] : nullptr;
-  }
-  if (batch_index >= read_names->size()) { return nullptr; }
+  // A place in the read is a column of the scan only when the read gives the scan's columns one
+  // for one: as many names as the scan has columns, or a file with as many top-level columns.
+  auto const produced = read_names.has_value() ? read_names->size() : top_level.size();
+  if (produced != column_count || batch_index >= produced) { return nullptr; }
+  if (!read_names.has_value()) { return &metadata.schema[top_level[batch_index]]; }
   auto const name_of = [&](std::size_t index) -> std::string const& {
     return metadata.schema[index].name;
   };
@@ -245,7 +247,8 @@ key_range_selection row_groups_within_key_ranges(
   pq::FileMetaData const& metadata,
   std::span<cudf::size_type const> row_groups,
   std::span<key_range_column const> columns,
-  std::optional<std::vector<std::string>> const& read_names)
+  std::optional<std::vector<std::string>> const& read_names,
+  std::size_t column_count)
 {
   auto const top_level = top_level_fields(metadata);
   std::vector<resolved_range> ranges;
@@ -255,7 +258,8 @@ key_range_selection row_groups_within_key_ranges(
         column.range.min > column.range.max) {
       continue;
     }
-    auto const* field = field_read_as(metadata, top_level, column.batch_index, read_names);
+    auto const* field =
+      field_read_as(metadata, top_level, column.batch_index, read_names, column_count);
     // The file must store the column as the type the scan reads it as: a bound of another type
     // (a wider integer the scan narrows, a column another file retyped) proves nothing here.
     if (field == nullptr || signed_integer_leaf_type(*field) != column.type) { continue; }
