@@ -258,11 +258,11 @@ when they are used, so a change applies from the next statement.
 | `sirius_gateway_exchange_frame_bytes` | 8388608 | `sirius_exchange_frame_bytes` for every worker |
 | `sirius_gateway_exchange_send_frames` | 16 | `sirius_exchange_send_frames` for every worker |
 | `sirius_gateway_exchange_recv_frames_per_peer` | 8 | `sirius_exchange_recv_frames_per_peer` for every worker; over TCP lanes, one frame in flight per lane |
-| `sirius_gateway_log_dir` | temporary | Worker init files and logs. One gateway per directory: the default is per process, so a program that opens two gateway databases must set it for each |
+| `sirius_gateway_log_dir` | temporary | Worker init files and logs. One gateway per directory: the default is per process, so a program that opens two gateway databases must set it for each. The gateway creates it with mode 700; a directory that is already there must belong to the gateway's user |
 | `sirius_gateway_allow_join` | false | Lets clients call `sirius_gateway_add_worker` and `sirius_gateway_drop_worker`, for nodes to register their workers |
 | `sirius_gateway_min_workers` | 1 | Registered workers the first statement waits for before it starts them |
 | `sirius_gateway_join_wait` | 600 | Seconds a statement waits for `sirius_gateway_min_workers` workers to register before it fails; 0 fails at once. Capped at one year |
-| `sirius_gateway_state_dir` | | Directory for `ddl.sql`, the DDL log kept across the gateway's restarts; empty keeps it in memory only. `sirius_gateway.sh` sets `~/.sirius/gateways/<cluster>` |
+| `sirius_gateway_state_dir` | | Directory for `ddl.sql`, the DDL log kept across the gateway's restarts; empty keeps it in memory only. `sirius_gateway.sh` sets `~/.sirius/gateways/<cluster>`. Created with mode 700, or the gateway's user's own, as the log directory |
 | `sirius_gateway_statement_timeout` | 3600 | Seconds before a statement is cancelled; 0 is none. A worker waiting on a peer that never ran the query has no bound of its own |
 | `sirius_gateway_cancel_grace` | 30 | Seconds a cancelled statement may keep running before its workers are killed |
 | `sirius_gateway_worker_boot_id_sql` | `SELECT boot_id FROM sirius_worker_info()` | Names a registered worker's process |

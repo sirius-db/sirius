@@ -128,7 +128,12 @@ bool holds_credentials(std::string const& sql)
       return name.find(word) != std::string::npos;
     });
   };
-  return std::any_of(parser.statements.begin(), parser.statements.end(), [&](auto const& stmt) {
+  return std::any_of(parser.statements.begin(), parser.statements.end(), [&](auto const& parsed) {
+    // An EXPLAIN ANALYZE runs its inner statement, and is logged for it.
+    auto const* stmt = parsed.get();
+    while (stmt->type == duckdb::StatementType::EXPLAIN_STATEMENT) {
+      stmt = stmt->template Cast<duckdb::ExplainStatement>().stmt.get();
+    }
     switch (stmt->type) {
       case duckdb::StatementType::CREATE_STATEMENT:
         return stmt->template Cast<duckdb::CreateStatement>().info->type ==
@@ -146,6 +151,22 @@ bool holds_credentials(std::string const& sql)
       default: return false;
     }
   });
+}
+
+/// Creates @p dir for this user alone, or takes one that is there when this user owns it: its
+/// files hold the workers' tokens and the SQL they replay, and whoever owns the directory can
+/// replace them.
+void create_private(std::filesystem::path const& dir)
+{
+  if (std::filesystem::create_directories(dir)) {
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+    return;
+  }
+  struct stat found{};
+  if (stat(dir.c_str(), &found) != 0 || found.st_uid != geteuid()) {
+    throw IOException("%s belongs to another user: the gateway's directories must be its own",
+                      dir.string());
+  }
 }
 
 /// The DDL log file: `<sirius_gateway_state_dir>/ddl.sql`, or empty when that is not set.
@@ -170,9 +191,7 @@ void save_ddl_log(std::filesystem::path const& file, std::vector<log_entry> cons
     if (entry.secret) { continue; }
     text += std::string{entry_mark} + std::to_string(entry.sql.size()) + "\n" + entry.sql + ";\n";
   }
-  if (std::filesystem::create_directories(file.parent_path())) {
-    std::filesystem::permissions(file.parent_path(), std::filesystem::perms::owner_all);
-  }
+  create_private(file.parent_path());
   auto const temp = file.string() + ".tmp";
   int const fd    = open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) { throw IOException("cannot write %s: %s", temp, std::strerror(errno)); }
@@ -746,7 +765,7 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
   // Up to stop_locked() this only checks and prepares: a start that is refused there leaves the
   // running workers, the state and the DDL log as they were.
   auto plan = plan_workers(options);
-  std::filesystem::create_directories(options.log_dir);
+  create_private(options.log_dir);
   stop_locked();
   {
     std::lock_guard lock{state_mutex_};
@@ -1003,7 +1022,16 @@ void gateway_state::add_worker(ClientContext& context, worker_spec spec)
 
   {
     std::lock_guard lock{state_mutex_};
-    auto* known         = find_registered(spec.name);
+    auto* known = find_registered(spec.name);
+    // One process under two names would get two worker numbers, and can hold one.
+    for (auto const& other : registered_) {
+      if (&other != known &&
+          (other.boot_id == spec.boot_id ||
+           (other.quack_host == spec.quack_host && other.quack_port == spec.quack_port))) {
+        throw InvalidInputException(
+          "worker %s is the process registered as %s: drop that name first", spec.name, other.name);
+      }
+    }
     auto const replaced = known != nullptr;
     if (replaced) {
       *known = spec;
@@ -1519,7 +1547,7 @@ void gateway_state::test_serve(start_options const& options,
                                std::string const& token,
                                std::string const& init_sql)
 {
-  std::filesystem::create_directories(options.log_dir);
+  create_private(options.log_dir);
   worker server;
   server.index = port;
   server.uri   = "quack:127.0.0.1:" + std::to_string(port);

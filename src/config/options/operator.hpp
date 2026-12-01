@@ -183,6 +183,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_dynamic_zone_map_filter)
       .describe("build-key min/max runtime filters")
       .build();
+  config_option<bool> enable_dynamic_filter_row_group_pruning =
+    option<bool>("enable_dynamic_filter_row_group_pruning")
+      .fallback(defaults().enable_dynamic_filter_row_group_pruning)
+      .describe("skip Parquet row groups outside a runtime filter's key range")
+      .build();
   /// Above 1 turns the coverage gate off.
   config_option<double> dynamic_filter_domain_coverage_threshold =
     option<double>("dynamic_filter_domain_coverage_threshold")
@@ -244,6 +249,21 @@ struct operator_options : block_base<operator_options> {
       .fallback(ubytes(defaults().unique_exact_max_bytes))
       .describe("value cap for the pin-time exact uniqueness check")
       .build();
+  config_option<ubytes> iceberg_equality_key_bounds_max_bytes =
+    option<ubytes>("iceberg_equality_key_bounds_max_bytes")
+      .fallback(ubytes(defaults().iceberg_equality_key_bounds_max_bytes))
+      .describe("maximum retained Iceberg equality-delete key bounds per scan; 0 disables pruning")
+      .build();
+  config_option<std::uint64_t> iceberg_equality_key_bounds_max_comparisons =
+    option<std::uint64_t>("iceberg_equality_key_bounds_max_comparisons")
+      .fallback(defaults().iceberg_equality_key_bounds_max_comparisons)
+      .describe("maximum Iceberg equality-delete key comparisons per scan; 0 disables pruning")
+      .build();
+  config_option<std::uint64_t> iceberg_equality_key_bound_max_length =
+    option<std::uint64_t>("iceberg_equality_key_bound_max_length")
+      .fallback(defaults().iceberg_equality_key_bound_max_length)
+      .describe("maximum Iceberg equality-delete key bound length in bytes; 0 disables pruning")
+      .build();
   config_option<bool> enable_exists_minmax_rewrite =
     option<bool>("enable_exists_minmax_rewrite")
       .fallback(defaults().enable_exists_minmax_rewrite)
@@ -293,7 +313,7 @@ struct operator_options : block_base<operator_options> {
   config_option<ubytes> admission_bytes_per_gpu =
     option<ubytes>("admission_bytes_per_gpu")
       .fallback(ubytes(defaults().admission_bytes_per_gpu))
-      .describe("target projected scan-output bytes per GPU at admission")
+      .describe("target projected scan bytes per GPU at admission")
       .build();
   config_option<ubytes> avg_variable_column_bytes =
     option<ubytes>("avg_variable_column_bytes")
@@ -351,6 +371,7 @@ struct operator_options : block_base<operator_options> {
       enable_dynamic_filter,
       enable_dynamic_filter_multi_partition,
       enable_dynamic_zone_map_filter,
+      enable_dynamic_filter_row_group_pruning,
       dynamic_filter_domain_coverage_threshold,
       dynamic_filter_inlist_max_l2_fraction,
       dynamic_filter_keep_threshold,
@@ -362,6 +383,9 @@ struct operator_options : block_base<operator_options> {
       enable_delim_aggregate_reuse,
       pin_table_prove_unique_keys,
       pin_table_unique_exact_max_bytes,
+      iceberg_equality_key_bounds_max_bytes,
+      iceberg_equality_key_bounds_max_comparisons,
+      iceberg_equality_key_bound_max_length,
       enable_exists_minmax_rewrite,
       enable_partial_aggregate_below_join,
       enable_subquery_key_carry,

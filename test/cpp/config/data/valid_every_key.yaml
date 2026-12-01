@@ -168,6 +168,7 @@ sirius:
     enable_dynamic_filter: false
     enable_dynamic_filter_multi_partition: false
     enable_dynamic_zone_map_filter: true
+    enable_dynamic_filter_row_group_pruning: false
     dynamic_filter_domain_coverage_threshold: 0.8
     dynamic_filter_inlist_max_l2_fraction: 0.25
     dynamic_filter_keep_threshold: 0.8

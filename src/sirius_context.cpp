@@ -1795,6 +1795,10 @@ SiriusContext::transparent_execution_stats SiriusContext::get_transparent_execut
   snapshot.iceberg_inventory_bytes_peak =
     physical_counters_->iceberg_inventory_bytes_peak.load(std::memory_order_relaxed);
   snapshot.split_physical_checks = physical_counters_->checks.load(std::memory_order_relaxed);
+  snapshot.key_range_row_groups_tested =
+    physical_counters_->key_range_row_groups_tested.load(std::memory_order_relaxed);
+  snapshot.key_range_row_groups_skipped =
+    physical_counters_->key_range_row_groups_skipped.load(std::memory_order_relaxed);
   snapshot.split_flushed_for_schema =
     physical_counters_->split_flushed_for_schema.load(std::memory_order_relaxed);
   snapshot.arrow_schema_drift_refusals =
@@ -2613,10 +2617,10 @@ void SiriusContextExtensionCallback::initialize_context()
   auto context = duckdb::make_shared_ptr<SiriusContext>();
   // Every pool Sirius owns is started in here, on whatever thread runs the LOAD.
   sirius::util::scoped_process_affinity const affinity;
-  if (affinity.widened()) {
+  if (affinity.changed()) {
     SIRIUS_LOG_INFO(
-      "SiriusContext: initializing on a thread pinned to fewer CPUs than the "
-      "process; its threads get the process's CPU set");
+      "SiriusContext: initializing with the main thread's CPU set; "
+      "new threads inherit that set");
   }
   context->initialize(config_);
   write_effective_config_file(context->get_config(), config_.get_user_config());

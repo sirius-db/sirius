@@ -77,6 +77,11 @@ constexpr uint64_t DEFAULT_MAX_BUILD_HASH_TABLE_BYTES     = 8 * DEFAULT_BATCH_SI
 constexpr uint64_t DEFAULT_MAX_BUILD_PROBE_RESIDENT_BYTES = 8 * DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_MAX_BROADCAST_JOIN_SIZE        = 256ULL * 1024 * 1024;  // 256 MiB
 
+/// What one plan may spend on the key bounds of Iceberg equality deletes; see operator_params.
+constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES       = 256ULL * 1024 * 1024;
+constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_COMPARISONS = 4ULL * 1024 * 1024;
+constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUND_MAX_LENGTH       = 64;
+
 /// Approximate cuco hash-table bytes per build row: 8-byte hash/index slots at 0.5 occupancy.
 /// Capacity rounding and auxiliary allocations are excluded; this is an admission estimate.
 constexpr uint64_t BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW = 16;
@@ -303,6 +308,10 @@ struct operator_params {
   /// Emit build-key min/max filters in addition to membership filters.
   bool enable_dynamic_zone_map_filter = false;
 
+  /// Let a Parquet scan skip the row groups whose footer statistics lie outside the smallest and
+  /// largest key of a whole-build membership filter. Adds no row filter to the reader.
+  bool enable_dynamic_filter_row_group_pruning = true;
+
   /// Skip an eligible key when its complete build meets this known row-domain coverage. A key is
   /// eligible when proven unique, or declared through `pin_table(..., unique_cols => [...])` on a
   /// matching materialized Parquet pin. Unknown or zero domains disable the gate, as do values
@@ -346,19 +355,19 @@ struct operator_params {
   /// boundaries restore native carriers.
   bool enable_compressed_materialization = true;
 
-  /// Keep a VARCHAR column whose Simpatico pin is dictionary-encoded as a cuDF DICTIONARY32 carrier
-  /// (keys plus codes) past the scan, so a grouped aggregate groups on its codes instead of decoded
-  /// strings. Independent of `enable_compressed_materialization`. A column the scan filters on
-  /// keeps its native carrier.
+  /// Keep a dictionary-encoded VARCHAR column as a cuDF DICTIONARY32 carrier (keys plus codes) past
+  /// the scan, so a grouped aggregate groups on its codes instead of decoded strings. Covers
+  /// Simpatico pins and DuckDB-native columns stored as dictionaries. Independent of
+  /// `enable_compressed_materialization`. A column the scan filters on keeps its native carrier.
   bool enable_dictionary_carrier = false;
 
   /// Prove pinned parquet columns distinct at pin time and let the join planner treat a build key
   /// proven distinct like a PRIMARY KEY, so the join takes the single-pass distinct hash join.
   /// When on, pin_table observes every column of a parquet pin (and of a native table's pin when
-  /// late materialization is on); an observed column must be an integer column without a repeated
-  /// value in any chunk, or any column of a table under late_mat::small_table_max_rows rows, to
-  /// stay a candidate. When off, the planner ignores pin-time facts and the pin observes nothing,
-  /// so late materialization gets no proof either.
+  /// late materialization is on); an observed column must be an integer or string column without
+  /// a repeated value in any chunk, or any column of a table under
+  /// late_mat::small_table_max_rows rows, to stay a candidate. When off, the planner ignores
+  /// pin-time facts and the pin observes nothing, so late materialization gets no proof either.
   bool prove_unique_keys{true};
 
   /// Cap, in bytes, on what a pin retains across all columns for the exact uniqueness check, which
@@ -367,6 +376,23 @@ struct operator_params {
   /// is about three times the cap. A column that no longer fits stays unproven. 0 = a share
   /// (config::PIN_TABLE_UNIQUE_EXACT_MEMORY_FRACTION) of the pinning GPU memory space's capacity.
   uint64_t unique_exact_max_bytes{config::DEFAULT_PIN_TABLE_UNIQUE_EXACT_MAX_BYTES};
+
+  /// Host bytes of Iceberg equality-delete key bounds one scan's plan keeps, of delete and data
+  /// files together. A plan that would keep more keeps none and takes no delete file off a
+  /// list. 0 turns the pruning off.
+  uint64_t iceberg_equality_key_bounds_max_bytes{
+    config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES};
+
+  /// Times one plan compares the bounds of a key between an equality-delete file and a data
+  /// file. Past it a delete file stays on the lists it was not compared for. 0 turns the
+  /// pruning off.
+  uint64_t iceberg_equality_key_bounds_max_comparisons{
+    config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_COMPARISONS};
+
+  /// Longest key bound, in bytes, a plan keeps and compares. A longer one counts as not
+  /// recorded, so a comparison costs no more than this. 0 turns the pruning off.
+  uint64_t iceberg_equality_key_bound_max_length{
+    config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUND_MAX_LENGTH};
 
   /// Enable DENSE_COUNT_JOIN planning for eligible aggregates.
   bool enable_dense_count_join = config::DEFAULT_ENABLE_DENSE_COUNT_JOIN;
@@ -411,9 +437,10 @@ struct operator_params {
   /// Share of GPU tier capacity for the histogram when the budget above is 0.
   double dense_count_join_memory_fraction = config::DEFAULT_DENSE_COUNT_JOIN_MEMORY_FRACTION;
 
-  /// Admission-time GPU allocation: target bytes of projected scan output per GPU.
-  /// At query start, the engine estimates total scan output bytes from the plan's
-  /// estimated_cardinality × per-column width, then assigns
+  /// Admission-time GPU allocation: target bytes of projected scan input per GPU.
+  /// At query start, the engine estimates the bytes the query's scans decode from each scan's
+  /// row count (the larger of the planner's estimate and the table's unfiltered count) × the
+  /// width of the columns it reads (output and filter-only), then assigns
   /// ceil(total_bytes / admission_bytes_per_gpu) GPUs, clamped to [1, active_gpu_count].
   /// 0 disables dynamic estimation and falls back to topology.gpus_per_query.
   uint64_t admission_bytes_per_gpu = 0;
