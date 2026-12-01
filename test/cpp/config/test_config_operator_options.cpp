@@ -239,6 +239,7 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.enable_dynamic_filter, true);
   check(op.enable_dynamic_filter_multi_partition, true);
   check(op.enable_dynamic_zone_map_filter, true);
+  check(op.enable_dynamic_filter_row_group_pruning, true);
   check(op.dynamic_filter_domain_coverage_threshold, true);
   check(op.dynamic_filter_inlist_max_l2_fraction, true);
   check(op.dynamic_filter_keep_threshold, true);

@@ -42,6 +42,7 @@
 #include "log/logging.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
+#include "op/join/gather_map.hpp"
 #include "op/join/kept_build_marks.hpp"
 #include "op/key_preparation.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
@@ -1549,8 +1550,7 @@ static join_side_keys_result prepare_join_keys(const ::cucascade::read_only_data
 
 static cudf::column_view as_gather_map(rmm::device_uvector<cudf::size_type> const& indices)
 {
-  return cudf::column_view(
-    cudf::data_type(cudf::type_id::INT32), indices.size(), indices.data(), nullptr, 0, 0, {});
+  return join::as_gather_map(indices, "HASH_JOIN");
 }
 
 // Core of gather_join_output over cuDF gather maps; a null map means that side is not gathered.
@@ -1677,13 +1677,7 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
 
   // Right (build): gather using build_indices; unmatched entries are JoinNoneValue → NULLIFY.
   cudf::table_view right_cols = right_full.select(rhs_col_idxs);
-  cudf::column_view right_map(cudf::data_type(cudf::type_id::INT32),
-                              static_cast<cudf::size_type>(build_indices->size()),
-                              build_indices->data(),
-                              nullptr,
-                              0,
-                              0,
-                              {});
+  cudf::column_view right_map = as_gather_map(*build_indices);
   auto right_result =
     cudf::gather(right_cols, right_map, cudf::out_of_bounds_policy::NULLIFY, stream);
   for (auto& col : right_result->release()) {

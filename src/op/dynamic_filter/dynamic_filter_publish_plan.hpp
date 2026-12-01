@@ -60,7 +60,10 @@ enum class dynamic_filter_route_class : std::uint8_t { scan, direct };
 struct dynamic_filter_publication_policy {
   static constexpr double k_default_inlist_max_l2_fraction = 0.125;
 
-  bool emit_zone_map_filters            = false;
+  bool emit_zone_map_filters = false;
+  //! Give a whole-build membership filter its smallest and largest key, so a scan can skip the
+  //! row groups whose statistics rule every key out. Unlike a zone map it adds no row filter.
+  bool emit_key_ranges                  = false;
   double domain_coverage_threshold      = default_dynamic_filter_domain_coverage_threshold;
   double inlist_max_l2_fraction         = k_default_inlist_max_l2_fraction;
   bool enable_multi_partition           = false;
@@ -99,6 +102,11 @@ class dynamic_filter_publish_plan final {
     bool build_key_proven_unique = false;
     // NULL-safe equality: retain probe NULLs as conservative false positives.
     bool preserve_nulls = false;
+    /// Non-zero when the join's only evidence is a dynamic filter expected on the scan its build
+    /// consists of: that scan's row count (exact from a Parquet footer, an upper bound from the
+    /// catalog). The key is skipped when the build arrives about that large, since the expected
+    /// filter then removed nothing (`unreduced_build_gate_fires`).
+    std::size_t expected_reduced_scan_rows = 0;
 
     /// Whether the domain gate may judge this key: a uniqueness proof or a backed declaration
     [[nodiscard]] bool domain_gate_eligible() const noexcept
