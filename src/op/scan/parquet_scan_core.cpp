@@ -764,11 +764,10 @@ class parquet_batch_coalescer : public batch_coalescer {
     auto const columns = key_range_columns(_dynamic_filters->snapshot(), *_plan, _returned_types);
     for (std::size_t i = 0; i < _slices.size(); ++i) {
       auto const& slice = _slices[i];
-      auto const kept = row_groups_left(slice,
-                                        columns,
-                                        reader_options->get_column_names(),
-                                        _plan->data_columns.size())
-                          .row_groups;
+      auto const kept =
+        row_groups_left(
+          slice, columns, reader_options->get_column_names(), _plan->data_columns.size())
+          .row_groups;
       if (kept.size() == slice.row_group_indices.size()) { continue; }
       if (!left.has_value()) { left.emplace(planned.begin(), planned.end()); }
       (*left)[i] = _ranges_cache.ranges(slice.file_metadata, reader_options, kept);

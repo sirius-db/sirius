@@ -439,7 +439,8 @@ TEST_CASE_METHOD(KeyRangeFixture,
     CHECK(select_by_position(*metadata_, every_row_group, first_column, 9).row_groups.empty());
     for (auto const column_count : {std::size_t{8}, std::size_t{10}}) {
       CAPTURE(column_count);
-      auto const whole = select_by_position(*metadata_, every_row_group, first_column, column_count);
+      auto const whole =
+        select_by_position(*metadata_, every_row_group, first_column, column_count);
       CHECK(whole.row_groups == every_row_group);
       CHECK(whole.compared == 0);
     }
