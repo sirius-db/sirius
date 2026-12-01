@@ -954,14 +954,22 @@ def time_query(
     benchmark="tpch",
 ):
     engine_label = "GPU/sirius" if use_gpu else "CPU/duckdb"
+    graph_query = False
+    if workload is not None:
+        from scale_bench import GRAPH_QUERIES
+
+        graph_query = qnum in GRAPH_QUERIES
     if use_gpu:
         log("  SET gpu_execution = true (GPU/sirius)")
         con.execute("SET gpu_execution = true;")
         if workload is not None:
             con.execute("SET enable_duckdb_fallback = false")
         # Label after GPU setup and before the timer so Quent does not record
-        # an unnamed query and the CALL is not part of runtime_s.
-        set_query_label(con, query_telemetry_label(qnum, iteration, benchmark))
+        # an unnamed query and the CALL is not part of runtime_s. Graph
+        # algorithms issue many Sirius queries; those labels are applied per
+        # step inside run_graph rather than as one pending label here.
+        if not graph_query:
+            set_query_label(con, query_telemetry_label(qnum, iteration, benchmark))
     elif profile_path is not None:
         # DuckDB CPU profiling: emit a per-operator JSON profile for the next
         # query. 'detailed' mode includes the physical operator tree (with
@@ -979,12 +987,14 @@ def time_query(
     # executing the query and is not engine time. Both the DuckDB 1.5 and the v2 Python clients
     # support execute() + fetchall(); the v2 client has no Arrow export on execute() results.
     start = time.perf_counter()
-    if workload is not None:
-        from scale_bench import GRAPH_QUERIES
-
-        if qnum in GRAPH_QUERIES:
-            source_sql = workload.run_graph(con, qnum, use_gpu)
-            query_sql = workload.result_sql(qnum, result_format, source_sql)
+    if graph_query:
+        label = query_telemetry_label(qnum, iteration, benchmark) if use_gpu else None
+        source_sql = workload.run_graph(con, qnum, use_gpu, query_label=label)
+        query_sql = workload.result_sql(qnum, result_format, source_sql)
+        # The result SELECT is still inside the graph timing window; a pending
+        # label just before it avoids leaving that statement unnamed.
+        if label:
+            set_query_label(con, f"{label}_result")
     result = con.execute(query_sql)
     elapsed = time.perf_counter() - start
     rows = result.fetchall()

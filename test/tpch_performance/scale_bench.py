@@ -441,10 +441,22 @@ class ScaleBench:
             return source_sql
         return self.query_metadata[name]["fingerprint_sql"]
 
-    def run_graph(self, con, name, use_gpu):
+    def run_graph(self, con, name, use_gpu, query_label=None):
         """Run one fresh graph algorithm inside the caller's timed window."""
 
+        def apply_label(suffix):
+            # Per-step labels so later gpu_execution calls are not unnamed.
+            # The CALL sits inside the algorithm's timed window; there is no
+            # untimed gap between graph steps.
+            if use_gpu and query_label:
+                con.execute(
+                    "CALL sirius_set_query_label("
+                    + literal(f"{query_label}_{suffix}")
+                    + ")"
+                ).fetchall()
+
         def ctas(table, select):
+            apply_label(table)
             if use_gpu:
                 select = "SELECT * FROM gpu_execution(" + literal(select) + ")"
             staged = "scale_next_" + table
@@ -455,6 +467,7 @@ class ScaleBench:
             con.execute("CHECKPOINT")
 
         if name == "bfs":
+            apply_label("bfs_edges")
             con.execute(
                 "CREATE OR REPLACE VIEW bfs_edges AS SELECT col_b AS src, col_d AS dst FROM table_a"
             )
@@ -467,6 +480,7 @@ class ScaleBench:
 SELECT e.dst AS vertex, f.distance + 1 AS distance FROM bfs_frontier f JOIN bfs_edges e ON f.vertex = e.src) n
 LEFT JOIN bfs_visited v ON n.vertex = v.vertex WHERE v.vertex IS NULL GROUP BY n.vertex""",
                 )
+                apply_label("bfs_new_count")
                 if con.execute("SELECT count(*) FROM bfs_new").fetchone()[0] == 0:
                     break
                 ctas(
@@ -477,6 +491,7 @@ LEFT JOIN bfs_visited v ON n.vertex = v.vertex WHERE v.vertex IS NULL GROUP BY n
             source = "SELECT * FROM bfs_visited"
         else:
             ctas("pr_sample", "SELECT col_b, col_d FROM table_a LIMIT 10000")
+            apply_label("pr_sample_seed")
             row = con.execute("SELECT col_b FROM pr_sample LIMIT 1").fetchone()
             if row is None:
                 raise ValueError("PageRank requires a nonempty edge sample")
@@ -499,6 +514,7 @@ LEFT JOIN bfs_visited v ON n.vertex = v.vertex WHERE v.vertex IS NULL GROUP BY n
                     "pr_contribs",
                     "SELECT e.dst AS id, sum(r.rank / o.out_degree) AS sum_contrib FROM pr_edges e JOIN pr_rank r ON e.src = r.id JOIN pr_outdeg o ON e.src = o.src GROUP BY e.dst",
                 )
+                apply_label("pr_dangling")
                 dangling = (
                     con.execute(
                         "SELECT coalesce(sum(r.rank), 0.0) FROM pr_rank r LEFT JOIN pr_outdeg o ON r.id = o.src WHERE coalesce(o.out_degree, 0) = 0"

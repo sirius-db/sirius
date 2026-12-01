@@ -85,6 +85,58 @@ class TestQueryTelemetryLabels(unittest.TestCase):
         performance_test.time_query(con, 1, "SELECT 1", False)
         self.assertEqual(con.statements, ["SELECT 1"])
 
+    def test_time_query_passes_a_label_into_each_graph_step(self):
+        class Workload:
+            query_metadata = {}
+
+            def __init__(self):
+                self.received = None
+
+            def run_graph(self, con, name, use_gpu, query_label=None):
+                self.received = (name, use_gpu, query_label)
+                performance_test.set_query_label(con, query_label + "_pr_sample")
+                con.execute("SELECT 1")
+                performance_test.set_query_label(con, query_label + "_pr_rank")
+                con.execute("SELECT 2")
+                return "SELECT * FROM pr_rank"
+
+            def result_sql(self, name, result_format, source_sql):
+                return source_sql
+
+        con = RecordingConnection()
+        workload = Workload()
+        performance_test.time_query(
+            con,
+            "pagerank",
+            "unused",
+            True,
+            workload=workload,
+            iteration=0,
+            benchmark="scale_bench",
+        )
+        self.assertEqual(
+            workload.received, ("pagerank", True, "scale_bench_pagerank_iter1")
+        )
+        self.assertEqual(
+            con.statements,
+            [
+                "SET gpu_execution = true;",
+                "SET enable_duckdb_fallback = false",
+                "CALL sirius_set_query_label('scale_bench_pagerank_iter1_pr_sample')",
+                "SELECT 1",
+                "CALL sirius_set_query_label('scale_bench_pagerank_iter1_pr_rank')",
+                "SELECT 2",
+                "CALL sirius_set_query_label('scale_bench_pagerank_iter1_result')",
+                "SELECT * FROM pr_rank",
+            ],
+        )
+        # A one-shot label must not be set before run_graph; that would be
+        # consumed by the first step and leave later steps unnamed.
+        self.assertNotIn(
+            "CALL sirius_set_query_label('scale_bench_pagerank_iter1')",
+            con.statements,
+        )
+
     def test_precmd_regular_script_labels_outside_timed_interval(self):
         with tempfile.TemporaryDirectory() as qdir:
             path = performance_test._build_precmd_temp_sql(
