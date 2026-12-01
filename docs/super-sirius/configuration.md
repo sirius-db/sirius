@@ -977,8 +977,10 @@ Load that config through the normal config resolution path, usually by setting
 `SIRIUS_CONFIG_FILE=/path/to/sirius.yaml`. Any Sirius query run with
 `enable_quent: true` writes Quent ndjson files into `output_directory` as NDJSON.
 
-For TPC-H Parquet runs, the helper script runs queries and labels each
-`(query, iteration)` pair before executing it:
+The standard Python harness (`test/tpch_performance/performance_test.py`) also
+labels each `(query, iteration)` pair with `sirius_set_query_label` (for example
+`tpch_q1_iter1`) immediately before the timed query, including its Nsight and
+GDB paths. For TPC-H Parquet runs, this helper script does the same:
 
 ```bash
 pixi run -- ./test/tpch_performance/run_tpch_parquet_and_generate_telemetry.sh \

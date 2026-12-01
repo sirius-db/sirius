@@ -42,7 +42,6 @@ from tpch_pin_columns import (
     emit_unpin_all,
 )
 
-
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -384,6 +383,24 @@ def is_s3_input(source):
 
 def _sql_literal(value):
     return "'" + value.replace("'", "''") + "'"
+
+
+def query_telemetry_label(qnum, iteration, benchmark="tpch"):
+    """Quent label for one harness run.
+
+    `iteration` is 0-based in the Python runner; the label uses a 1-based
+    suffix (`tpch_q1_iter1`) to match `run_tpch_parquet_and_generate_telemetry.sh`.
+    """
+    return f"{benchmark}_{query_name(qnum)}_iter{iteration + 1}"
+
+
+def set_query_label(con, label):
+    """Set a pending per-query Quent label. Call outside timed sections.
+
+    `sirius_set_query_label` is consumed by the next Sirius-intercepted query,
+    so this must run after connection setup and immediately before that query.
+    """
+    con.execute(f"CALL sirius_set_query_label({_sql_literal(label)})").fetchall()
 
 
 class S3Input:
@@ -933,6 +950,8 @@ def time_query(
     profile_path=None,
     workload=None,
     result_format="rows",
+    iteration=0,
+    benchmark="tpch",
 ):
     engine_label = "GPU/sirius" if use_gpu else "CPU/duckdb"
     if use_gpu:
@@ -940,6 +959,9 @@ def time_query(
         con.execute("SET gpu_execution = true;")
         if workload is not None:
             con.execute("SET enable_duckdb_fallback = false")
+        # Label after GPU setup and before the timer so Quent does not record
+        # an unnamed query and the CALL is not part of runtime_s.
+        set_query_label(con, query_telemetry_label(qnum, iteration, benchmark))
     elif profile_path is not None:
         # DuckDB CPU profiling: emit a per-operator JSON profile for the next
         # query. 'detailed' mode includes the physical operator tree (with
@@ -1034,6 +1056,7 @@ def _run_one(
 ):
     workload = getattr(writer, "workload", None)
     result_format = getattr(writer, "result_format", "rows")
+    benchmark = getattr(writer, "benchmark", "tpch")
     query_sql = query_texts[query_name(qnum)]
     if workload is not None and qnum in workload.query_metadata:
         query_sql = workload.result_sql(qnum, result_format, query_sql)
@@ -1064,7 +1087,13 @@ def _run_one(
                 # Never label a CPU fallback as a GPU Parquet benchmark.
                 con.execute("SET enable_duckdb_fallback = false")
             elapsed, rows = time_query(
-                con, qnum, copy_sql, use_gpu, profile_path=profile_path
+                con,
+                qnum,
+                copy_sql,
+                use_gpu,
+                profile_path=profile_path,
+                iteration=it,
+                benchmark=benchmark,
             )
         finally:
             for statement in cleanup:
@@ -1084,6 +1113,8 @@ def _run_one(
         query_sql,
         use_gpu,
         profile_path=profile_path,
+        iteration=it,
+        benchmark=benchmark,
         **({"workload": workload, "result_format": result_format} if workload else {}),
     )
     writer.record(name, qnum, it, elapsed)
@@ -1355,6 +1386,67 @@ def _inspect_precmd_exports(qdir, iterations, compression):
             )
 
 
+def _timings_copy_sql(timing_path):
+    """Emit timings.csv, excluding label CALL time from each iter_* interval.
+
+    Parquet scripts already bound each iteration with `iter_start_*`, so those
+    rows stay query-only. Regular scripts keep setup in `iter_1` (the gap
+    after `views`) and only subtract the `sirius_set_query_label` CALL.
+    """
+    return f"""COPY (
+    WITH t AS (
+        SELECT seq, step, extract(epoch FROM ts) AS e
+        FROM _timings
+    ),
+    gaps AS (
+        SELECT seq, step, e, e - lag(e) OVER (ORDER BY seq) AS dt
+        FROM t
+    ),
+    reported AS (
+        SELECT
+            seq,
+            step,
+            e,
+            lag(seq) OVER (ORDER BY seq) AS prev_seq,
+            lag(e) OVER (ORDER BY seq) AS prev_e
+        FROM t
+        WHERE seq = 0
+           OR (
+                step NOT LIKE 'iter_start_%'
+                AND step NOT LIKE 'label_%'
+           )
+    )
+    SELECT
+        r.step,
+        CASE
+            WHEN r.step LIKE 'iter_%'
+                 AND EXISTS (
+                     SELECT 1
+                     FROM t s
+                     WHERE s.step = 'iter_start_' || substr(r.step, 6)
+                 )
+            THEN (SELECT g.dt FROM gaps g WHERE g.seq = r.seq)
+            WHEN r.step LIKE 'iter_%'
+            THEN (r.e - r.prev_e) - coalesce(
+                (
+                    SELECT sum(le.e - ls.e)
+                    FROM t ls
+                    JOIN t le
+                      ON le.step = 'label_end_' || substr(ls.step, 13)
+                    WHERE ls.step LIKE 'label_start_%'
+                      AND ls.seq > r.prev_seq
+                      AND le.seq < r.seq
+                ),
+                0
+            )
+            ELSE (SELECT g.dt FROM gaps g WHERE g.seq = r.seq)
+        END AS runtime_s
+    FROM reported r
+    WHERE r.seq > 0
+    ORDER BY r.seq
+) TO '{timing_path}' (FORMAT CSV, HEADER);"""
+
+
 def _build_precmd_temp_sql(
     qnum,
     query_sql,
@@ -1366,6 +1458,7 @@ def _build_precmd_temp_sql(
     data_source="parquet",
     result_format="rows",
     parquet_compression="snappy",
+    benchmark="tpch",
 ):
     """Write the DuckDB SQL script for one external pre-command invocation.
 
@@ -1425,6 +1518,10 @@ def _build_precmd_temp_sql(
                     ["SET gpu_execution = true;", "SET enable_duckdb_fallback = false;"]
                 )
                 parts.append(
+                    "CALL sirius_set_query_label("
+                    f"{_sql_literal(query_telemetry_label(qnum, i - 1, benchmark))});"
+                )
+                parts.append(
                     f"INSERT INTO _timings VALUES ({2*i}, 'iter_start_{i}', current_timestamp);"
                 )
                 parts.append(copy_sql)
@@ -1433,11 +1530,25 @@ def _build_precmd_temp_sql(
                 )
                 parts.extend(cleanup)
     else:
+        seq = 2
         for i in range(1, iterations + 1):
+            parts.append(
+                f"INSERT INTO _timings VALUES ({seq}, 'label_start_{i}', current_timestamp);"
+            )
+            seq += 1
+            parts.append(
+                "CALL sirius_set_query_label("
+                f"{_sql_literal(query_telemetry_label(qnum, i - 1, benchmark))});"
+            )
+            parts.append(
+                f"INSERT INTO _timings VALUES ({seq}, 'label_end_{i}', current_timestamp);"
+            )
+            seq += 1
             parts.append(query_sql)
             parts.append(
-                f"INSERT INTO _timings VALUES ({i + 1}, 'iter_{i}', current_timestamp);"
+                f"INSERT INTO _timings VALUES ({seq}, 'iter_{i}', current_timestamp);"
             )
+            seq += 1
 
     if precmd == "nsys":
         parts.append("CALL profiler_stop();")
@@ -1446,19 +1557,7 @@ def _build_precmd_temp_sql(
     if pin != "none":
         parts.append(emit_unpin(qnum))
 
-    parts.append(
-        f"""COPY (
-    SELECT step, runtime_s FROM (
-        SELECT
-            seq,
-            step,
-            extract(epoch FROM (ts - LAG(ts) OVER (ORDER BY seq))) AS runtime_s
-        FROM _timings
-    )
-    WHERE seq > 0 AND step NOT LIKE 'iter_start_%'
-    ORDER BY seq
-) TO '{timing_path}' (FORMAT CSV, HEADER);"""
-    )
+    parts.append(_timings_copy_sql(timing_path))
 
     with open(sql_path, "w") as f:
         f.write("\n".join(parts))
@@ -1475,6 +1574,7 @@ def _run_nsys_s3_child(
     query_sql,
     result_format="rows",
     parquet_compression="snappy",
+    benchmark="tpch",
 ):
     """Profile S3 in Python so credentials can be bound, never written to SQL files."""
     s3_input = S3Input(source)
@@ -1500,6 +1600,9 @@ def _run_nsys_s3_child(
                     con.execute("SET gpu_execution = true")
                     con.execute("SET enable_duckdb_fallback = false")
                 try:
+                    set_query_label(
+                        con, query_telemetry_label(qnum, iteration, benchmark)
+                    )
                     start = time.perf_counter()
                     con.execute(timed_sql).fetchall()
                     runtimes.append(time.perf_counter() - start)
@@ -1577,6 +1680,7 @@ def run_nsys_profile(
                 data_source,
                 getattr(writer, "result_format", "rows"),
                 getattr(writer, "parquet_compression", "snappy"),
+                getattr(writer, "benchmark", "tpch"),
             )
         nsys_output = os.path.join(qdir, "nsys")
         stdout_path = os.path.join(qdir, "nsys_stdout.txt")
@@ -1759,6 +1863,7 @@ def run_gdb(
             data_source,
             getattr(writer, "result_format", "rows"),
             getattr(writer, "parquet_compression", "snappy"),
+            getattr(writer, "benchmark", "tpch"),
         )
         stdout_path = os.path.join(qdir, "gdb_stdout.txt")
 
@@ -2415,6 +2520,7 @@ def _main(args, workload=None):
             query_sql,
             os.environ.get("TPCH_RESULT_FORMAT", "rows"),
             os.environ.get("TPCH_PARQUET_COMPRESSION", "snappy"),
+            os.environ.get("TPCH_BENCHMARK", "tpch"),
         )
         return
 
@@ -2480,6 +2586,7 @@ def _main(args, workload=None):
     output_root = args.output or DEFAULT_OUTPUT_ROOT
     os.environ["TPCH_RESULT_FORMAT"] = args.result_format
     os.environ["TPCH_PARQUET_COMPRESSION"] = args.parquet_compression
+    os.environ["TPCH_BENCHMARK"] = args.benchmark
     if args.result_format == "parquet" and args.duckdb_results:
         raise SystemExit(
             "--duckdb-results reuse is currently supported for text results only"
@@ -2719,6 +2826,7 @@ def _main(args, workload=None):
         writer.result_format = args.result_format
         writer.parquet_compression = args.parquet_compression
         writer.workload = workload
+        writer.benchmark = args.benchmark
         writer.writerow(["engine", "query", "iteration", "runtime_s"])
         f.flush()
         if precmd == "nsys":
