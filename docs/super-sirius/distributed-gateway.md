@@ -17,6 +17,19 @@ flowchart LR
     R1 <-->|NIXL| RN
 ```
 
+## Gateway, not coordinator
+
+Like a query coordinator, the gateway is the process clients connect to, and it returns the
+result. In between it only forwards the statement:
+
+| | A coordinator | The gateway |
+|---|---|---|
+| Planning | Splits the plan into stages and schedules them | None. It parses a statement to route it, and each worker plans the whole statement |
+| What a worker gets | A task of its own, over specific input files | The client's statement and a query number, the same text for every worker |
+| Input files | The coordinator picks them | Each worker takes its share, from its number among the workers, so every worker must see the same files |
+| Result | Collects it from the workers | Returns worker 0's result. The workers have combined rows among themselves, and the gateway is not on that path |
+| Failure | Can run a failed task again | Fail-stop: the statement fails. If the workers may be out of step, the next statement restarts every worker and replays the DDL log |
+
 ## Quick path
 
 For several machines, follow the [distributed quick start](distributed-quickstart.md):
@@ -177,9 +190,9 @@ day, since Quack's TLS client applies it to every call.
 
 ## Failures and cancellation
 
-The gateway's state is `stopped`, `starting`, `ready` or `failed`. It is fail-stop: anything that
-may leave the workers out of step makes it `failed`, and the next statement restarts every worker
-and replays the DDL log.
+The cluster's state is `stopped`, `starting`, `ready` or `failed`. The gateway is fail-stop:
+anything that may leave the workers out of step makes the cluster `failed`, and the next
+statement restarts every worker and replays the DDL log.
 
 | Outcome of a statement | Result |
 |---|---|

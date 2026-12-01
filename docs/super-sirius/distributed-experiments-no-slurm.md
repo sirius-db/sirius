@@ -8,7 +8,8 @@ outside Slurm there can get the node drained. On an AWS instance, start from
 machine up and then uses the script below.
 
 One script starts a gateway and one worker per GPU, on one machine or on several, sends the SQL
-through the client, and stops everything. CPU fallback is off: a query Sirius cannot run on the
+through the client, and stops everything. The gateway forwards each statement to every worker
+and plans nothing ([Gateway, not coordinator](distributed-gateway.md#gateway-not-coordinator)). CPU fallback is off: a query Sirius cannot run on the
 GPU fails. Steps 3 to 6 were run on 2026-11-10 at SF100, on one machine and on two (8 workers).
 
 ## 1. Requirements

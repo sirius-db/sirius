@@ -17,7 +17,9 @@ SELECT ...;                               -- the same statement on every worker
 Without `sirius_exchange_peers`, nothing here applies and queries run in one process as before.
 
 To set up the workers, the [gateway](distributed-gateway.md) and a client on several machines, see
-the [distributed quick start](distributed-quickstart.md).
+the [distributed quick start](distributed-quickstart.md). The gateway forwards each statement to
+every worker. It does not plan or schedule the query: see
+[Gateway, not coordinator](distributed-gateway.md#gateway-not-coordinator).
 
 ## Contents
 
