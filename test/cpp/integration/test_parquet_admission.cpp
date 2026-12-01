@@ -47,6 +47,10 @@
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/planner.hpp>
+
+// <linux/fs.h>, which sirius_context.hpp reaches through liburing, defines BLOCK_SIZE as a macro,
+// and the Parquet reader's headers declare a constant of that name.
+#undef BLOCK_SIZE
 #include <parquet_reader.hpp>
 #include <parquet_types.h>
 
@@ -475,7 +479,7 @@ TEST_CASE("admission picks the GPU count of a Parquet query from its footers and
     std::vector<std::string> estimates;
     std::vector<std::string> allocations;
     auto const before = sirius::test::get_transparent_execution_stats(con);
-    duckdb::unique_ptr<duckdb::MaterializedQueryResult> gpu;
+    duckdb::unique_ptr<duckdb::QueryResult> gpu;
     {
       sirius::test::scoped_recording_log_sink logs{"info"};
       gpu = run(query);
