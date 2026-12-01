@@ -43,6 +43,25 @@ endfunction()
 
 file(REMOVE_RECURSE "${SIRIUS_THIRD_PARTY_BINARY_DIR}")
 
+if(SIRIUS_CUCO_SOURCE_DIR)
+  set(cuco_revision "${SIRIUS_CUCO_SOURCE_REF}")
+  if(EXISTS "${SIRIUS_CUCO_SOURCE_DIR}/.git")
+    sirius_git_revision(cuco_revision "${SIRIUS_CUCO_SOURCE_DIR}")
+  endif()
+  sirius_third_party_component(
+    "${SIRIUS_THIRD_PARTY_BINARY_DIR}/cuco"
+    NAME
+    "cuCollections"
+    VERSION
+    "${cuco_revision}"
+    LICENSE
+    "Apache-2.0"
+    HOMEPAGE
+    "https://github.com/NVIDIA/cuCollections"
+    FILES
+    "${SIRIUS_CUCO_SOURCE_DIR}/LICENSE")
+endif()
+
 sirius_git_revision(cucascade_revision "${PROJECT_SOURCE_DIR}/cucascade")
 sirius_third_party_component(
   "${SIRIUS_THIRD_PARTY_BINARY_DIR}/cucascade"
@@ -204,6 +223,44 @@ set_property(
   PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/rust/Cargo.lock"
            "${PROJECT_SOURCE_DIR}/rust/Cargo.toml" ${rust_manifests})
 
+set(notice_directories "${SIRIUS_THIRD_PARTY_BINARY_DIR}/")
+# Capture NIXL's notice during the build so installs can reuse it without the
+# downloaded sources and include the files in the CMake install manifest.
+if(TARGET sirius_nixl_build)
+  ExternalProject_Get_Property(sirius_nixl_build source_dir)
+  set(nixl_notices "${CMAKE_CURRENT_BINARY_DIR}/nixl-third-party/nixl")
+  set(nixl_notice_script
+      "${CMAKE_CURRENT_BINARY_DIR}/sirius-nixl-notices.cmake")
+  file(
+    CONFIGURE
+    OUTPUT
+    "${nixl_notice_script}"
+    CONTENT
+    [=[
+cmake_minimum_required(VERSION 3.30.4)
+include("@CMAKE_CURRENT_LIST_DIR@/sirius-third-party-component.cmake")
+sirius_third_party_component(
+  "@nixl_notices@" NAME "NIXL" VERSION "@NIXL_SOURCE_VERSION@" LICENSE "Apache-2.0"
+  HOMEPAGE "https://github.com/ai-dynamo/nixl" FILES "@source_dir@/LICENSE")
+]=]
+    @ONLY)
+  ExternalProject_Add_Step(
+    sirius_nixl_build notices
+    COMMAND "${CMAKE_COMMAND}" -P "${nixl_notice_script}"
+    DEPENDEES install
+    DEPENDS "${nixl_notice_script}"
+            "${CMAKE_CURRENT_LIST_DIR}/sirius-third-party-component.cmake"
+    BYPRODUCTS "${nixl_notices}/component.cmake" "${nixl_notices}/LICENSE")
+  install(
+    CODE "
+      if(NOT IS_READABLE \"${nixl_notices}/component.cmake\" OR
+         NOT IS_READABLE \"${nixl_notices}/LICENSE\")
+        message(FATAL_ERROR \"Build sirius_library before installing its NIXL notices\")
+      endif()"
+    COMPONENT sirius_library)
+  list(APPEND notice_directories "${nixl_notices}")
+endif()
+
 # Replace, not merge, so components dropped since the last install disappear.
 cmake_path(ABSOLUTE_PATH SIRIUS_THIRD_PARTY_INSTALL_DIR BASE_DIRECTORY
            "\${CMAKE_INSTALL_PREFIX}" OUTPUT_VARIABLE third_party_install_path)
@@ -211,6 +268,6 @@ install(
   CODE "file(REMOVE_RECURSE \"\$ENV{DESTDIR}${third_party_install_path}\")"
   COMPONENT sirius_library)
 install(
-  DIRECTORY "${SIRIUS_THIRD_PARTY_BINARY_DIR}/"
+  DIRECTORY ${notice_directories}
   DESTINATION "${SIRIUS_THIRD_PARTY_INSTALL_DIR}"
   COMPONENT sirius_library)
