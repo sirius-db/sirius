@@ -408,9 +408,13 @@ TEST_CASE("a merged Bloom's size keeps every worker's copy within one GPU's Bloo
   // A budget with room to spare leaves the size the build asks for, up to 2^30 keys.
   CHECK(merged_bloom_keys(1'000'000, 17 * GiB, 16, 1) == 1'000'000);
   CHECK(merged_bloom_keys(rows, 64 * GiB, 8, 1) == GiB);
-  // Never under 2^16 keys, whatever the build or the budget.
+  // Never under 2^16 keys, whatever the build.
   CHECK(merged_bloom_keys(100, 17 * GiB, 16, 1) == std::size_t{1} << 16);
-  CHECK(merged_bloom_keys(rows, 1024, 16, 1) == std::size_t{1} << 16);
+  // 2 workers hold 3 Blooms of a key, 128 KiB each at 2^16 keys: 384 KiB hold them, 256 KiB do
+  // not, and the join then merges nothing rather than take more than the budget.
+  CHECK(merged_bloom_keys(rows, 384 << 10, 2, 1) == std::size_t{1} << 16);
+  CHECK_FALSE(merged_bloom_keys(rows, 256 << 10, 2, 1).has_value());
+  CHECK_FALSE(merged_bloom_keys(rows, 1024, 16, 1).has_value());
   CHECK(merged_bloom_keys(rows, std::numeric_limits<std::uint64_t>::max(), 16, 1) == GiB);
 }
 

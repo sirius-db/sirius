@@ -372,7 +372,9 @@ carries a `cross_worker_filter_merge` (`bloom_all_gather_merge` in `src/op/distr
 publication policy every worker shares (`merged_bloom_policy`). Every worker then:
 
 1. builds a Bloom of one size for each key, from the plan's build estimate clamped to
-   [2^16, 2^30] keys;
+   [2^16, 2^30] keys and to the Bloom budget (4x `scan_task_batch_size`) over the copies a worker
+   holds, one more than the workers for each key. A budget under the Blooms at 2^16 keys plans
+   no merge, and the join publishes nothing;
 2. all-gathers it with a header (key rep, family, scale, size);
 3. ORs the others into its own, and publishes it.
 
