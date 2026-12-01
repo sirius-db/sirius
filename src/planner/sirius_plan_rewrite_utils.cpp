@@ -16,6 +16,7 @@
 
 #include "planner/sirius_plan_rewrite_utils.hpp"
 
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -26,6 +27,7 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <string>
 
 namespace sirius::planner::rewrite {
@@ -131,13 +133,10 @@ unique_ptr<Expression> move_onto(unique_ptr<Expression> expression,
                                  duckdb::LogicalGet const& from,
                                  duckdb::LogicalGet& to)
 {
-  duckdb::ExpressionIterator::VisitExpressionClassMutable(
-    expression, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& leaf) {
-      auto const base = *base_column(from, binding_of(*leaf).column_index);
-      leaf            = column(leaf->GetReturnType(),
-                    ColumnBinding(to.table_index, ProjectionIndex(widen(to, base))));
-    });
-  return expression;
+  return rebind_columns(std::move(expression), [&](ColumnBinding binding) {
+    auto const base = *base_column(from, binding.column_index);
+    return ColumnBinding(to.table_index, ProjectionIndex(widen(to, base)));
+  });
 }
 
 unique_ptr<Expression> unary(ExpressionType type, unique_ptr<Expression> operand)
@@ -147,10 +146,38 @@ unique_ptr<Expression> unary(ExpressionType type, unique_ptr<Expression> operand
   return result;
 }
 
-unique_ptr<Expression> both(ExpressionType type, unique_ptr<Expression> a, unique_ptr<Expression> b)
+unique_ptr<Expression> combine_conditions(ExpressionType type,
+                                          unique_ptr<Expression> a,
+                                          unique_ptr<Expression> b)
 {
   if (!a) { return b; }
   return duckdb::make_uniq<duckdb::BoundConjunctionExpression>(type, std::move(a), std::move(b));
+}
+
+duckdb::BoundAggregateExpression const* plain_aggregate(Expression const& expression)
+{
+  if (expression.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) { return nullptr; }
+  auto const& aggregate = expression.Cast<duckdb::BoundAggregateExpression>();
+  if (aggregate.IsDistinct() || aggregate.GetFilter() || aggregate.GetOrderBys()) {
+    return nullptr;
+  }
+  return &aggregate;
+}
+
+std::optional<std::vector<bool>> match_predicates(std::span<unique_ptr<Expression> const> subset,
+                                                  std::span<unique_ptr<Expression> const> superset)
+{
+  std::vector<bool> paired(superset.size(), false);
+  for (auto const& predicate : subset) {
+    bool found = false;
+    for (std::size_t i = 0; i < superset.size() && !found; ++i) {
+      if (!paired[i] && flat::same_predicate(*predicate, *superset[i])) {
+        paired[i] = found = true;
+      }
+    }
+    if (!found) { return std::nullopt; }
+  }
+  return paired;
 }
 
 unique_ptr<duckdb::LogicalCTERef> cte_scan(duckdb::TableIndex scan_index,

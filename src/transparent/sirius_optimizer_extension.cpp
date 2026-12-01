@@ -74,7 +74,7 @@ bool parquet_footer_statistics_enabled(const duckdb::ClientContext& context)
 
 /// Whether the boolean test-only setting @p name is on. Test-only settings exist only when test
 /// options are enabled.
-bool test_setting_enabled(const duckdb::ClientContext& context, char const* name)
+bool test_setting_enabled(duckdb::ClientContext const& context, char const* name)
 {
   duckdb::Value setting;
   return context.TryGetCurrentSetting(name, setting) && !setting.IsNull() &&
