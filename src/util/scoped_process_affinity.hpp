@@ -22,8 +22,8 @@
 namespace sirius::util {
 
 /**
- * @brief For its lifetime, gives the calling thread the CPU set of the
- * process's main thread, then restores the thread's own.
+ * @brief Attempts to give the calling thread the main thread's CPU set for
+ * its lifetime, then attempts to restore the calling thread's original set.
  *
  * A new thread inherits its creator's CPU set. DuckDB pins each of its worker
  * threads to one CPU (64 threads or more, as many CPUs), and `LOAD sirius` can
@@ -51,8 +51,8 @@ class scoped_process_affinity {
   scoped_process_affinity(scoped_process_affinity const&)            = delete;
   scoped_process_affinity& operator=(scoped_process_affinity const&) = delete;
 
-  /// Whether the calling thread's set was narrower and has been widened.
-  [[nodiscard]] bool widened() const noexcept { return _restore; }
+  /// Whether the calling thread's CPU set was replaced with the main thread's.
+  [[nodiscard]] bool changed() const noexcept { return _restore; }
 
  private:
   cpu_set_t _saved;
