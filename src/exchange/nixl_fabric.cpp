@@ -31,8 +31,10 @@
 #include <nvml.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -203,21 +205,76 @@ nvlink_domain nvlink_domain_of(std::string const& bus_id)
   return out;
 }
 
-/// Maps @p bytes of the shared-memory object @p name, creating it when @p create.
-std::byte* map_shared(std::string const& name, std::size_t bytes, bool create)
+/// Creates the shared-memory object @p name, or takes the one a dead process left, and returns a
+/// descriptor that holds the object's lock for as long as it is open.
+///
+/// The launchers remove an object whose lock is free: its process is gone. The lock says so on
+/// the whole host, where a process id does not: launchers that share /dev/shm may not share a
+/// PID namespace.
+/// @throws sirius::internal_exception when a live process keeps the lock: a worker with this
+///         process id in another PID namespace. Its object is left as it is.
+int own_shared(std::string const& name)
 {
-  int const fd = ::shm_open(name.c_str(), create ? (O_CREAT | O_RDWR | O_TRUNC) : O_RDWR, 0600);
+  // A launcher holds the lock only while it removes a dead process's object.
+  auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+  for (;;) {
+    // Not O_TRUNC: the object may be a live worker's.
+    int const fd = ::shm_open(name.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+      throw sirius::internal_exception(
+        "exchange: shm_open({}) failed: {}", name, std::strerror(errno));
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+      struct stat object{};
+      if (::fstat(fd, &object) != 0) {
+        auto const error = errno;
+        ::close(fd);
+        throw sirius::internal_exception(
+          "exchange: fstat({}) failed: {}", name, std::strerror(error));
+      }
+      if (object.st_nlink != 0) { return fd; }
+      // A launcher removed the name, with the dead process's object, before this lock: again.
+      ::close(fd);
+      continue;
+    }
+    auto const error = errno;
+    ::close(fd);
+    if (error == EINTR) { continue; }
+    if (error != EWOULDBLOCK) {
+      throw sirius::internal_exception(
+        "exchange: locking {} failed: {}", name, std::strerror(error));
+    }
+    if (std::chrono::steady_clock::now() >= give_up) {
+      throw sirius::internal_exception(
+        "exchange: {} is the receive mirror of a live worker: one with this process id in "
+        "another PID namespace that shares /dev/shm",
+        name);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  }
+}
+
+/// Maps @p bytes of the shared-memory object @p name. With @p owner, creates the object and
+/// leaves in it the descriptor that holds its lock (own_shared()); the object does not outlive
+/// a failure.
+std::byte* map_shared(std::string const& name, std::size_t bytes, int* owner = nullptr)
+{
+  int const fd = owner != nullptr ? own_shared(name) : ::shm_open(name.c_str(), O_RDWR, 0600);
   if (fd < 0) {
     throw sirius::internal_exception(
       "exchange: shm_open({}) failed: {}", name, std::strerror(errno));
   }
-  if (create && ::ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
+  absl::Cleanup drop = [&] {
+    if (owner != nullptr) { ::shm_unlink(name.c_str()); }
     ::close(fd);
+  };
+  // From empty: no page of a dead process's object stays.
+  if (owner != nullptr &&
+      (::ftruncate(fd, 0) != 0 || ::ftruncate(fd, static_cast<off_t>(bytes)) != 0)) {
     throw sirius::internal_exception(
       "exchange: sizing {} to {} bytes failed: {}", name, bytes, std::strerror(errno));
   }
   void* at = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  ::close(fd);
   if (at == MAP_FAILED) {
     throw sirius::internal_exception(
       "exchange: mapping {} ({} bytes) failed: {}", name, bytes, std::strerror(errno));
@@ -226,6 +283,10 @@ std::byte* map_shared(std::string const& name, std::size_t bytes, bool create)
       status != cudaSuccess) {
     ::munmap(at, bytes);
     RMM_CUDA_TRY(status);
+  }
+  if (owner != nullptr) {
+    std::move(drop).Cancel();
+    *owner = fd;
   }
   return static_cast<std::byte*>(at);
 }
@@ -747,9 +808,9 @@ void nixl_fabric::make_mirror()
   // Fault the mirror in near this GPU.
   pinned_scope near{_near_cpus};
   try {
-    _mirror = map_shared(_mirror_name, _recv.bytes(), true);
+    _mirror = map_shared(_mirror_name, _recv.bytes(), &_mirror_lock);
   } catch (...) {
-    ::shm_unlink(_mirror_name.c_str());
+    // map_shared() removed what it made; a name it could not take is another worker's.
     _mirror_name.clear();
     throw;
   }
@@ -899,7 +960,7 @@ void nixl_fabric::map_mirror(worker_t r)
   if (p.pid == 0) {
     throw sirius::internal_exception("exchange: worker {} has no receive mirror to stage into", r);
   }
-  p.mirror = map_shared(mirror_name(p.pid, r), p.recv_bytes, false);
+  p.mirror = map_shared(mirror_name(p.pid, r), p.recv_bytes);
 }
 
 CUevent_st* nixl_fabric::take_event()
@@ -975,6 +1036,7 @@ void nixl_fabric::release() noexcept
   }
   unmap_shared(_mirror, _recv.bytes());
   if (!_mirror_name.empty()) { ::shm_unlink(_mirror_name.c_str()); }
+  if (_mirror_lock >= 0) { ::close(_mirror_lock); }
   if (_d2h != nullptr) { static_cast<void>(cudaStreamDestroy(_d2h)); }
   if (_h2d != nullptr) { static_cast<void>(cudaStreamDestroy(_h2d)); }
 }

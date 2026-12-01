@@ -251,6 +251,9 @@ class nixl_fabric : public fabric {
   /// write over lanes to it) and its shared-memory name (empty when only lanes write it).
   std::byte* _mirror{nullptr};
   std::string _mirror_name;
+  /// Open while the named mirror exists: holds the lock that tells the launchers this worker
+  /// lives.
+  int _mirror_lock{-1};
   CUstream_st* _d2h{nullptr};
   CUstream_st* _h2d{nullptr};
   std::vector<CUevent_st*> _free_events;
