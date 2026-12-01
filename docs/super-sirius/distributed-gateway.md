@@ -17,6 +17,19 @@ flowchart LR
     R1 <-->|NIXL| RN
 ```
 
+## Gateway, not coordinator
+
+Like a query coordinator, the gateway is the process clients connect to, and it returns the
+result. In between it only forwards the statement:
+
+| | A coordinator | The gateway |
+|---|---|---|
+| Planning | Splits the plan into stages and schedules them | None. It parses a statement to route it, and each worker plans the whole statement |
+| What a worker gets | A task of its own, over specific input files | The client's statement and a query number, the same text for every worker |
+| Input files | The coordinator picks them | Each worker takes its share, from its number among the workers, so every worker must see the same files |
+| Result | Collects it from the workers | Returns worker 0's result. The workers have combined rows among themselves, and the gateway is not on that path |
+| Failure | Can run a failed task again | Fail-stop: the statement fails. If the workers may be out of step, the next statement restarts every worker and replays the DDL log |
+
 ## Quick path
 
 For several machines, follow the [distributed quick start](distributed-quickstart.md):
@@ -51,12 +64,12 @@ CONNECT sirius;
 
 **Several machines.** With no workers of its own (the default), the gateway lets workers register
 themselves (`sirius_gateway_allow_join`). On each node, `scripts/sirius_node.sh` runs one worker
-per GPU, each under `scripts/sirius_worker_node.sh`. That script starts the worker again whenever it
+per GPU, each under `scripts/sirius_worker.sh`. That script starts the worker again whenever it
 exits. Once the worker listens, it registers it with the gateway, as one of its clients
 (`sirius_gateway_add_worker`), after every start of the worker, and again whenever `gateway.conf`
 names a new `gateway_id`. Without a gateway, it prints the `sirius_gateway_add_worker` call (also
 in `<dir>/add_worker.sql`) for the gateway's console. To run one worker yourself (systemd, tmux),
-give `sirius_worker_node.sh` a config file; see `scripts/sirius_worker_node.conf.example`.
+give `sirius_worker.sh` a config file; see `scripts/sirius_worker.conf.example`.
 
 **Listen addresses.** The gateway listens on `SIRIUS_GATEWAY_HOST`, or on this host's first address in
 `SIRIUS_GATEWAY_PRIORITY_NETWORKS` (CIDRs, as StarRocks' `priority_networks`). Otherwise it
@@ -166,7 +179,7 @@ runs alone.
 `sirius_worker_exit` replies, shuts the exchange down (freeing its port and shared-memory mirrors)
 and exits with code 0; a watchdog ends it with code 1 if that hangs.
 
-**CPUs.** `sirius_worker_node.sh` runs each worker on CPUs of its own (`node.cpus`, default `auto`):
+**CPUs.** `sirius_worker.sh` runs each worker on CPUs of its own (`node.cpus`, default `auto`):
 the worker's GPU's share of the cores next to that GPU, divided among the GPUs there. A worker
 started with fewer CPUs than the host has keeps those instead, and workers started together inside
 one such set share it. The worker's DuckDB gets that many threads and does not bind them to single
@@ -195,9 +208,9 @@ day, since Quack's TLS client applies it to every call.
 
 ## Failures and cancellation
 
-The gateway's state is `stopped`, `starting`, `ready` or `failed`. It is fail-stop: anything that
-may leave the workers out of step makes it `failed`, and the next statement restarts every worker
-and replays the DDL log.
+The cluster's state is `stopped`, `starting`, `ready` or `failed`. The gateway is fail-stop:
+anything that may leave the workers out of step makes the cluster `failed`, and the next
+statement restarts every worker and replays the DDL log.
 
 | Outcome of a statement | Result |
 |---|---|
@@ -365,8 +378,8 @@ The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are uni
 | `scripts/sirius_client.sh` | A DuckDB shell attached to the gateway (`pixi run sirius-client`), through `~/.sirius/gateways/<cluster>/client.init.sql` (mode 600, with the token) |
 | `scripts/sirius_slurm.sbatch` | A gateway and one worker per task in a Slurm job |
 | `scripts/sirius_distributed_config.py` | Reads `sirius.distributed` from `sirius.yaml` for the scripts |
-| `scripts/sirius_worker_cpus.py` | Picks the CPUs a worker runs on, for `sirius_worker_node.sh` |
-| `scripts/sirius_worker_node.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
-| `scripts/sirius_worker_node.conf.example` | A config file for one worker; `sirius_node.sh` writes these |
+| `scripts/sirius_worker_cpus.py` | Picks the CPUs a worker runs on, for `sirius_worker.sh` |
+| `scripts/sirius_worker.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
+| `scripts/sirius_worker.conf.example` | A config file for one worker; `sirius_node.sh` writes these |
 | `scripts/sirius_net.sh` | Picks this host's address and interface in `priority_networks` |
 | `src/exchange/worker_control.cpp` | `sirius_worker_info` (pid, boot id, joined), `sirius_worker_exit` |

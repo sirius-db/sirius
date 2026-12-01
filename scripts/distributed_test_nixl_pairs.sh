@@ -41,7 +41,7 @@ if [[ ${1:-} == --worker ]]; then
   # Sirius writes its log to ./log: one folder per worker.
   mkdir -p "$out/worker$worker" && cd "$out/worker$worker"
   source "$here/launcher_env.sh"
-  # As sirius_worker_node.sh: the interface that holds this worker's address.
+  # As sirius_worker.sh: the interface that holds this worker's address.
   picked=$(sirius_pick_address "${mine%:*}/32")
   export UCX_NET_DEVICES=${UCX_NET_DEVICES:-${picked% *}}
   echo "worker $worker on $(hostname): UCX_TLS=$UCX_TLS UCX_NET_DEVICES=$UCX_NET_DEVICES" >> "$out/ucx.txt"

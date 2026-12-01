@@ -2,10 +2,10 @@
 # Runs one Sirius worker for a distributed gateway, and starts it again whenever it exits: when the
 # gateway restarts its workers (sirius_worker_exit), or after a crash. sirius_node.sh starts one per
 # GPU; to run one yourself (systemd, srun, tmux):
-#   pixi run scripts/sirius_worker_node.sh [--config <file>] [--cluster <name>] <gpu> <quack port> \
+#   pixi run scripts/sirius_worker.sh [--config <file>] [--cluster <name>] <gpu> <quack port> \
 #     <exchange port> [listen host=$(hostname -f)] [dir=/tmp/sirius_worker_<quack port>]
 # <gpu> "slurm" keeps the CUDA_VISIBLE_DEVICES the worker inherits. The config file (see
-# sirius_worker_node.conf.example) is sourced and may set every argument, as gpu, quack_port,
+# sirius_worker.conf.example) is sourced and may set every argument, as gpu, quack_port,
 # exchange_port, listen_host, dir; arguments given here win over it. It may also set:
 #   ucx_tls, ucx_net_devices  UCX_TLS, UCX_NET_DEVICES, unless exported
 #                      (defaults: scripts/launcher_env.sh)
@@ -285,10 +285,13 @@ while :; do
   first=0
   rc=0
   wait "$child" || rc=$?
-  kill "$announcer" 2> /dev/null || true
-  wait "$announcer" 2> /dev/null || true
   # A worker that crashed leaves its shared-memory mirrors behind.
   rm -f /dev/shm/sirius-exchange-"$child"-*
+  # Reaped: a TERM from here on must not signal whatever has its pid by then.
+  child=
+  kill "$announcer" 2> /dev/null || true
+  wait "$announcer" 2> /dev/null || true
+  announcer=
   if [ "$rc" -eq 0 ]; then
     backoff=1
     continue
