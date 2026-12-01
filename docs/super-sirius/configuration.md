@@ -1726,7 +1726,7 @@ is 18; after discovering eligible domains, initialization
 raises that default if necessary to provide at least one worker per domain. An explicitly
 supplied value is never raised: initialization rejects it when it cannot cover all eligible
 domains. Each worker binds once, before accepting work; there is no per-operation affinity
-guard or extra coalescing pool. cuCascade discovers the worker's main-thread CPU affinity
+guard or extra coalescing pool. cuCascade discovers the process's main-thread CPU affinity
 and its effective cgroup v2 CPU allowance. Configuration resolution saves their intersection
 as the startup CPU boundary shared by metadata placement, worker startup and lazy REST and
 exchange construction. GPU-local CPU sets and explicit pool affinity may narrow this boundary;
@@ -1734,7 +1734,7 @@ they cannot expand it. Reserved REST-reactor CPUs remain excluded from worker po
 to the documented explicit-affinity fallback.
 
 A `taskset` or `numactl --cpunodebind` launch is honored through the main thread's mask, even
-when several workers share a broader cgroup. A later single-CPU DuckDB worker mask does not
+when several processes share a broader cgroup. A later single-CPU DuckDB worker mask does not
 replace that boundary. Capture occurs at engine configuration resolution: the embedder must
 preserve the launch mask on the main thread until then. Changing the main thread's affinity
 before capture changes the boundary; this mechanism cannot reconstruct historical launch
@@ -1751,7 +1751,7 @@ unavailable, it retains the main-thread affinity with a diagnostic. If the main 
 cannot be read, it falls back to caller affinity with a diagnostic. A known empty intersection
 fails initialization; no broader mask is substituted. Missing GPU-local topology uses the
 permitted CPU boundary and reports the locality fallback. CPU restrictions do not select GPUs
-or change memory-binding policy, and workers sharing a socket are not automatically assigned
+or change memory-binding policy, and processes sharing a socket are not automatically assigned
 exclusive CPU or memory shares.
 
 Each preparation source selects a stable coalescing domain from the query's eligible GPU
