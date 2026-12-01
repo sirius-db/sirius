@@ -310,11 +310,11 @@ class GpuExecutionFixture {
     require_matches_cpu(query, *gpu_result);
   }
 
-  /// DuckDB's physical plan for @p query as EXPLAIN renders it with GPU execution off, so the text
-  /// is DuckDB's CPU plan whatever the session's `gpu_execution` value.
+  /// DuckDB's physical plan for @p query with GPU execution off and physical-only EXPLAIN.
   std::string cpu_plan_text(std::string const& query)
   {
     scoped_sirius_setting const gpu_execution(*con, "gpu_execution", false);
+    scoped_sirius_setting const explain_output(*con, "explain_output", "physical_only");
     return explain_text(query);
   }
 
