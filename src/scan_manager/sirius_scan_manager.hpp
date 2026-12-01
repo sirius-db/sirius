@@ -186,6 +186,15 @@ class cache_entry_info {
   [[nodiscard]] std::vector<std::size_t> column_projection_for(
     duckdb::vector<duckdb::ColumnIndex> const& requested_ids) const;
 
+  /// As above, for a scan whose files name its columns @p scan_names (the scan's schema by
+  /// primary index, under the files' own names and not a query's aliases). A Parquet file is known by its path and a column by its position, so a
+  /// file replaced since the pin may hold another column at a requested position: the result
+  /// is also empty unless the scan knows each requested column by the name the pin holds it
+  /// under. A DuckDB table's pin is matched by table identity and needs no such check.
+  [[nodiscard]] std::vector<std::size_t> column_projection_for(
+    duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
+    duckdb::vector<std::string> const& scan_names) const;
+
   /// Column names in @c column_ids order — the keys @c data_batches_by_column uses.
   [[nodiscard]] const std::vector<std::string>& column_names() const { return names; }
 };
@@ -317,7 +326,8 @@ struct pinned_entry {
 /// a nullptr batch as end-of-stream, so a column with fewer chunks (or a null
 /// chunk) would silently end the scan early — fewer rows than requested, no
 /// error. @ref sirius_scan_manager::try_match_cached_entry calls this before
-/// recording the assignment and converts a throw into a disk-read fallback.
+/// recording the assignment; on a throw it tries the next entry, and the scan
+/// reads disk only when no entry can serve it.
 void validate_pinned_entry_for_serving(pinned_entry const& entry,
                                        std::span<std::size_t const> selected_columns);
 
@@ -666,7 +676,7 @@ class sirius_scan_manager {
 
   /// Test-only: @p probe is called with the name of each pinned entry a scan is about to be
   /// served from, where a malformed entry would throw. A probe that throws makes that entry fail
-  /// to serve. Set only while no query runs.
+  /// to serve, which fails the query if the entry is an MVCC pin. Set only while no query runs.
   void probe_pin_serving_for_testing(std::function<void(std::string_view)> probe)
   {
     _serve_probe = std::move(probe);

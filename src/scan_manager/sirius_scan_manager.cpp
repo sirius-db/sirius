@@ -3139,7 +3139,7 @@ std::vector<std::size_t> cache_entry_info::can_serve_with_columns(
     // Cached parquet batches have no per-row file provenance.
     if (p->has_requested_user_virtual_columns()) { return {}; }
     if (!matches_parquet_files(p->resolved_file_paths)) { return {}; }
-    return column_projection_for(p->column_ids);
+    return column_projection_for(p->column_ids, p->names);
   }
   if (auto const* d = dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&other)) {
     if (!matches_duckdb_table(d->catalog_name, d->schema_name, d->table_name, d->table_identity)) {
@@ -3212,6 +3212,22 @@ std::vector<std::size_t> cache_entry_info::column_projection_for(
     }
   }
   return column_superset_projection(column_ids, requested_ids);
+}
+
+std::vector<std::size_t> cache_entry_info::column_projection_for(
+  duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
+  duckdb::vector<std::string> const& scan_names) const
+{
+  auto projection = column_projection_for(requested_ids);
+  if (!table_name.empty()) { return projection; }
+  // A column without a recorded name, on either side, has the empty name.
+  auto const requested_names = aligned_column_names(scan_names, requested_ids);
+  for (std::size_t i = 0; i < projection.size(); ++i) {
+    auto const pinned = projection[i] < names.size() ? std::string_view{names[projection[i]]}
+                                                     : std::string_view{};
+    if (pinned != requested_names[i]) { return {}; }
+  }
+  return projection;
 }
 
 namespace {
