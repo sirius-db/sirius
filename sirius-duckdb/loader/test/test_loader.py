@@ -7,7 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -447,12 +449,54 @@ class LoaderTests(unittest.TestCase):
             / "scripts/extract_third_party_notices.py"
         )
         result = subprocess.run(
-            ["python3", str(script), str(self.loader)], check=True, capture_output=True
+            [
+                "python3",
+                str(script),
+                str(self.loader),
+                "--require",
+                "DuckDB",
+                "--require",
+                "fast_float (vendored by DuckDB)",
+            ],
+            check=True,
+            capture_output=True,
         )
         expected = (
             args.build_dir / "extension/sirius/THIRD_PARTY_NOTICES.txt"
         ).read_bytes()
         self.assertEqual(result.stdout, expected)
+        result = subprocess.run(
+            ["python3", str(script), str(self.loader), "--require", "fast_float"],
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"notices do not list fast_float", result.stderr)
+
+        sections = subprocess.check_output(
+            ["readelf", "-SW", str(self.loader)], text=True
+        )
+        notice_section = re.search(
+            r"^\s*\[\s*(\d+)\]\s+\.sirius_notices\s", sections, re.MULTILINE
+        )
+        self.assertIsNotNone(notice_section)
+        invalid = self.root / "oversized_notices.duckdb_extension"
+        shutil.copyfile(self.loader, invalid)
+        with invalid.open("r+b") as extension:
+            header = extension.read(64)
+            (table_offset,) = struct.unpack_from("<Q", header, 0x28)
+            (entry_size,) = struct.unpack_from("<H", header, 0x3A)
+            # Set the section's sh_size beyond the available data.
+            extension.seek(table_offset + entry_size * int(notice_section[1]) + 0x20)
+            extension.write(struct.pack("<Q", invalid.stat().st_size))
+        result = subprocess.run(
+            ["python3", str(script), str(invalid)], capture_output=True
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(
+            b".sirius_notices section extends beyond end of file", result.stderr
+        )
+
         rows = self.rows(
             self.query(
                 f"LOAD {quote(self.loader)};"

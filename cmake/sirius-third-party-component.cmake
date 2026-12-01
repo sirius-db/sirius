@@ -28,7 +28,7 @@ endif()
 # <version>] [HOMEPAGE <url>] [FILES <file>...] [NOTE <text>])
 #
 # Writes the component into <dir>. FILES are copied under their file names. NOTE
-# replaces the license text when a component ships no license file.
+# follows the license files or supplies the notice when there are none.
 function(sirius_third_party_component dir)
   cmake_parse_arguments(PARSE_ARGV 1 arg ""
                         "NAME;VERSION;LICENSE;HOMEPAGE;NOTE" "FILES")

@@ -148,6 +148,12 @@ function(sirius_notices_add_vcpkg dir installed_dir)
     LIST_DIRECTORIES true
     RELATIVE "${installed_dir}/share"
     "${installed_dir}/share/*")
+  file(GLOB spdx_files CONFIGURE_DEPENDS
+       "${installed_dir}/share/*/vcpkg.spdx.json")
+  set_property(
+    DIRECTORY
+    APPEND
+    PROPERTY CMAKE_CONFIGURE_DEPENDS ${spdx_files})
   foreach(port IN LISTS ports)
     set(share "${installed_dir}/share/${port}")
     # vcpkg-* are build helpers; sirius is the extension's own row.
@@ -163,55 +169,30 @@ function(sirius_notices_add_vcpkg dir installed_dir)
     set(homepage "")
     if(EXISTS "${share}/vcpkg.spdx.json")
       file(READ "${share}/vcpkg.spdx.json" spdx)
-      string(JSON count LENGTH "${spdx}" packages)
-      set(indices)
+      string(JSON packages GET "${spdx}" packages)
+      string(JSON count LENGTH "${packages}")
       if(count GREATER 0)
         math(EXPR last "${count} - 1")
         foreach(index RANGE 0 ${last})
-          list(APPEND indices ${index})
+          string(JSON package GET "${packages}" ${index})
+          string(JSON id GET "${package}" SPDXID)
+          if(id STREQUAL "SPDXRef-port")
+            string(JSON version GET "${package}" versionInfo)
+            string(JSON license GET "${package}" licenseConcluded)
+            string(
+              JSON
+              homepage
+              ERROR_VARIABLE
+              no_homepage
+              GET
+              "${package}"
+              homepage)
+            if(no_homepage OR homepage STREQUAL "NOASSERTION")
+              set(homepage "")
+            endif()
+          endif()
         endforeach()
       endif()
-      foreach(index IN LISTS indices)
-        string(
-          JSON
-          id
-          GET
-          "${spdx}"
-          packages
-          ${index}
-          SPDXID)
-        if(id STREQUAL "SPDXRef-port")
-          string(
-            JSON
-            version
-            GET
-            "${spdx}"
-            packages
-            ${index}
-            versionInfo)
-          string(
-            JSON
-            license
-            GET
-            "${spdx}"
-            packages
-            ${index}
-            licenseConcluded)
-          string(
-            JSON
-            homepage
-            ERROR_VARIABLE
-            no_homepage
-            GET
-            "${spdx}"
-            packages
-            ${index}
-            homepage)
-          if(no_homepage OR homepage STREQUAL "NOASSERTION")
-            set(homepage "")
-          endif()
-        endif()
-      endforeach()
       # Drop vcpkg's port revision suffix.
       string(REGEX REPLACE "#[0-9]+$" "" version "${version}")
     endif()
@@ -364,9 +345,9 @@ function(sirius_notices_generate out_var)
     endif()
     list(APPEND text_users_${text_index} "${component_name}")
 
-    set(line "${component_name}")
+    set(line "Component: ${component_name}")
     if(NOT component_version STREQUAL "")
-      string(APPEND line " ${component_version}")
+      string(APPEND line "\n  Version: ${component_version}")
     endif()
     string(APPEND line "\n  License: ${component_license}")
     if(component_homepage)

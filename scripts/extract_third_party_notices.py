@@ -25,6 +25,7 @@ import struct
 import sys
 
 SECTION = b".sirius_notices"
+COMPONENT_PREFIX = b"Component: "
 
 
 def read_binary(path: str) -> bytes:
@@ -36,7 +37,7 @@ def read_binary(path: str) -> bytes:
 
 
 def section(data: bytes, name: bytes) -> bytes:
-    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    if data[:6] != b"\x7fELF\x02\x01":
         raise ValueError("not a little-endian ELF64 file")
     (shoff,) = struct.unpack_from("<Q", data, 0x28)
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
@@ -50,6 +51,8 @@ def section(data: bytes, name: bytes) -> bytes:
         name_offset, _, _, _, offset, size = header(index)
         start = names_offset + name_offset
         if data[start : data.index(b"\0", start)] == name:
+            if offset + size > len(data):
+                raise ValueError(f"{name.decode()} section extends beyond end of file")
             return data[offset : offset + size]
     raise ValueError(
         f"no {name.decode()} section; the binary predates embedded notices"
@@ -74,15 +77,14 @@ def main() -> int:
     except (OSError, ValueError, struct.error) as error:
         print(f"{args.extension}: {error}", file=sys.stderr)
         return 1
-    # The component list precedes the first notice's rule: one unindented line per
-    # component, its name then its version.
-    index = document.decode("utf-8", "replace").split("\n" + "=" * 80, 1)[0]
-    listed = index.splitlines()
-    missing = [
-        name
-        for name in args.require
-        if not any(line == name or line.startswith(name + " ") for line in listed)
-    ]
+    # Only match component names in the index, before the free-form license texts.
+    index = document.split(b"\n" + b"=" * 80, 1)[0]
+    listed = {
+        line[len(COMPONENT_PREFIX) :]
+        for line in index.splitlines()
+        if line.startswith(COMPONENT_PREFIX)
+    }
+    missing = [name for name in args.require if name.encode() not in listed]
     if missing:
         print(
             f"{args.extension}: notices do not list {', '.join(missing)}",

@@ -56,6 +56,19 @@ sirius_third_party_component(
   "https://github.com/NVIDIA/cuCascade"
   FILES
   "${PROJECT_SOURCE_DIR}/cucascade/LICENSE.md")
+sirius_third_party_component(
+  "${SIRIUS_THIRD_PARTY_BINARY_DIR}/boost-beast"
+  NAME
+  "Boost.Beast (vendored by cuCascade)"
+  LICENSE
+  "BSL-1.0"
+  HOMEPAGE
+  "https://github.com/boostorg/beast"
+  FILES
+  "${PROJECT_SOURCE_DIR}/cucascade/src/io/rest/http/LICENSE_1_0.txt"
+  NOTE
+  "Portions of cuCascade's HTTP parser derive from Boost.Beast. Copyright (c) 2016-2019 Vinnie Falco."
+)
 
 sirius_git_revision(substrait_revision "${PROJECT_SOURCE_DIR}/substrait")
 sirius_third_party_component(
@@ -183,10 +196,13 @@ sirius_rust_third_party_components(
   telemetry-bridge
   TARGET
   "${Rust_CARGO_TARGET_CACHED}")
+file(GLOB_RECURSE rust_manifests CONFIGURE_DEPENDS
+     "${PROJECT_SOURCE_DIR}/rust/crates/Cargo.toml")
 set_property(
   DIRECTORY
   APPEND
-  PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/rust/Cargo.lock")
+  PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/rust/Cargo.lock"
+           "${PROJECT_SOURCE_DIR}/rust/Cargo.toml" ${rust_manifests})
 
 # Replace, not merge, so components dropped since the last install disappear.
 cmake_path(ABSOLUTE_PATH SIRIUS_THIRD_PARTY_INSTALL_DIR BASE_DIRECTORY

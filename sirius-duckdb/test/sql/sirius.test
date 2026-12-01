@@ -80,3 +80,11 @@ WHERE component IN ('Sirius', 'DuckDB', 'cuCascade', 'Protocol Buffers', 'Rust s
   AND length(license_text) > 0;
 ----
 5
+
+query I
+SELECT count(*) FROM sirius_licenses()
+WHERE component = 'Boost.Beast (vendored by cuCascade)' AND license = 'BSL-1.0'
+  AND contains(license_text, 'Boost Software License')
+  AND contains(license_text, 'Vinnie Falco');
+----
+1
