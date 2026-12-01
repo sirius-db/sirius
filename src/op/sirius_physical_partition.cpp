@@ -541,6 +541,10 @@ std::optional<task_creation_hint> sirius_physical_partition::get_next_task_hint(
   }
   // With an empty port the base sees nothing to do, but the producer's state is still to drain.
   if (pending_state_claimable()) { return task_creation_hint{TaskCreationHint::READY, this}; }
+  if (awaits_input_group()) {
+    return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA,
+                              &ports.begin()->second->src_pipeline->get_operators()[0].get()};
+  }
   return sirius_physical_operator::get_next_task_hint();
 }
 
@@ -560,8 +564,40 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
     // One input-free task per unit of producer state, pinned to the GPU that holds the unit.
     if (auto unit = _pending_state->claim()) { return unit; }
   }
+  if (awaits_input_group()) { return nullptr; }
   if (auto group = claim_input_group()) { return group; }
   return sirius_physical_operator::get_next_task_input_data();
+}
+
+bool sirius_physical_partition::awaits_input_group()
+{
+  if (!_enable_size_estimation || ports.size() != 1) { return false; }
+  auto const routing = layout();
+  auto const budget  = operator_options().concat_batch_bytes;
+  if (!routing || routing->mode != partition_mode::hash ||
+      routing->placement->num_partitions() < 2 || budget == 0) {
+    return false;
+  }
+  // Where claim_input_group() gives no group, a task takes one batch as it arrives.
+  if (_spec.preserve_input_order && _spec.key_columns.size() == 1) { return false; }
+  auto* port = ports.begin()->second;
+  if (!port->repo || port->repo->get_ordering() == cucascade::data_repository_ordering::ORDERED ||
+      port->type == MemoryBarrierType::FULL || !port->src_pipeline ||
+      port->src_pipeline->is_pipeline_finished()) {
+    return false;
+  }
+  auto const group_bytes = input_group_bytes(
+    budget, routing->placement->num_partitions(), _gpu_limit_bytes.load(std::memory_order_relaxed));
+  std::lock_guard guard(lock);
+  uint64_t waiting = 0;
+  for (auto const id : port->repo->get_batch_ids(0)) {
+    if (auto const batch = port->repo->get_data_batch_by_id(id, 0)) {
+      waiting = memory::saturating_add(
+        waiting, static_cast<uint64_t>(batch->get_last_known_uncompressed_size_in_bytes()));
+    }
+    if (waiting >= group_bytes) { return false; }
+  }
+  return true;
 }
 
 uint64_t sirius_physical_partition::input_group_bytes(uint64_t concat_batch_bytes,

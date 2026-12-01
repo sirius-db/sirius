@@ -150,6 +150,11 @@ class sirius_physical_partition : public sirius_physical_operator {
   /// or this partition takes one batch per task: it does not hash or the input order matters. The
   /// batches of a group are in one memory space; an input observer is told of each of them.
   std::unique_ptr<operator_data> claim_input_group();
+  /// Whether hash tasks hold back for now: the partition is sized from an estimate while its
+  /// input still arrives (runtime size estimation), and fewer bytes than one input group are
+  /// waiting. A task started now would leave one small batch per partition for what has arrived.
+  /// False once the input is complete, so the last, partial group is taken.
+  [[nodiscard]] bool awaits_input_group();
   /// Whether the producer has finished and still holds state no task has claimed.
   [[nodiscard]] bool pending_state_claimable() const;
   uint64_t compute_total_bytes() { return compute_input_totals().bytes; }
