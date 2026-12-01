@@ -21,8 +21,9 @@ SELECT l_returnflag, SUM(l_quantity) FROM lineitem GROUP BY l_returnflag;
 The engine assumes a single process pinning the configured subset of visible GPUs
 (`CUDA_VISIBLE_DEVICES` bounds which GPUs Sirius can use; `sirius.topology` selects from that
 set). This document covers that one process. Running one query across several processes and
-machines, one GPU each, is [Distributed Execution](distributed-sirius.md), driven by the
-[distributed gateway](distributed-gateway.md); see the [distributed quick start](distributed-quickstart.md).
+machines, one GPU each, is [Distributed Execution](distributed-sirius.md), behind the
+[distributed gateway](distributed-gateway.md), which forwards each statement to every process and
+[plans nothing](distributed-gateway.md#gateway-not-coordinator); see the [distributed quick start](distributed-quickstart.md).
 
 ## Tier Hierarchy
 

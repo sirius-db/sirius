@@ -1,6 +1,7 @@
 # Distributed experiments on AWS g7e instances
 
-How to take one AWS `g7e` instance from launch to a checked TPC-H benchmark through the gateway.
+How to take one AWS `g7e` instance from launch to a checked TPC-H benchmark through the
+[gateway](distributed-gateway.md), which forwards each statement to every worker and plans nothing.
 An instance is a machine without Slurm and without NVLink. This document covers what AWS adds
 (launch, storage, build, dataset, config) and what the numbers mean there; the launch script and
 the checks are those of
