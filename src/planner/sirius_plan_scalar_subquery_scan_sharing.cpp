@@ -76,6 +76,10 @@ struct shareable_subquery {
   std::size_t outer_child = 0;
   /** @brief The subquery's ungrouped aggregate */
   duckdb::LogicalAggregate* aggregate = nullptr;
+  /** @brief The outer scan, whose rows the CTE materializes */
+  duckdb::LogicalGet* outer_scan = nullptr;
+  /** @brief The subquery's scan, which the CTE replaces */
+  duckdb::LogicalGet const* subquery_scan = nullptr;
   /** @brief Per aggregate expression, its arguments over the outer scan's rows */
   std::vector<std::vector<unique_ptr<Expression>>> arguments;
   /** @brief The conditions the subquery adds to the outer scan's, which become `FILTER` clauses */
@@ -244,7 +248,10 @@ std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext
     auto const paired = match_predicates(outer->predicates, sub->predicates);
     if (!paired) { continue; }
 
-    shareable_subquery result{.outer_child = 1 - side, .aggregate = aggregate};
+    shareable_subquery result{.outer_child   = 1 - side,
+                              .aggregate     = aggregate,
+                              .outer_scan    = &outer->leaves[0].op->Cast<duckdb::LogicalGet>(),
+                              .subquery_scan = &sub->leaves[0].op->Cast<duckdb::LogicalGet>()};
     for (std::size_t i = 0; i < sub->predicates.size(); ++i) {
       if (!(*paired)[i]) { result.extra_conditions.push_back(std::move(sub->predicates[i])); }
     }
@@ -368,8 +375,10 @@ void share_rows(duckdb::Binder& binder,
                 unique_ptr<LogicalOperator>& slot,
                 shareable_subquery& match)
 {
-  auto& join               = *slot;
-  auto& aggregate          = *match.aggregate;
+  auto& join      = *slot;
+  auto& aggregate = *match.aggregate;
+  // The outer scan's hints prune only rows the outer side does not need; the aggregate may.
+  keep_shared_optional_filters(*match.outer_scan, *match.subquery_scan);
   auto definition          = std::move(join.children[match.outer_child]);
   auto const outer_columns = definition->GetColumnBindings();
 

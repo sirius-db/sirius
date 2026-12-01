@@ -204,6 +204,19 @@ std::optional<std::vector<bool>> match_predicates(
   std::span<duckdb::unique_ptr<duckdb::Expression> const> superset);
 
 /**
+ * @brief Drop each optional filter of one scan that another scan of the same rows lacks
+ *
+ * An optional filter (a Top-N dynamic filter, or a zone-map hint for an OR or an IN list) prunes
+ * only rows its own scan's consumer does not need. When @p kept comes to serve the consumer of
+ * @p dropped as well, an optional filter of @p kept stays only when @p dropped carries an equal one
+ * on the same base-table column. Other filters of @p kept stay as they are.
+ *
+ * @param kept    Scan that serves both consumers
+ * @param dropped Scan of the same rows that @p kept replaces
+ */
+void keep_shared_optional_filters(duckdb::LogicalGet& kept, duckdb::LogicalGet const& dropped);
+
+/**
  * @brief Build a scan of the CTE that materializes some rows
  *
  * The scan outputs every column of @p rows, with the same types and estimated cardinality.

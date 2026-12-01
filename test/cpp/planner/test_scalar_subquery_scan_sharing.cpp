@@ -28,6 +28,8 @@
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/operator/logical_aggregate.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
@@ -92,6 +94,48 @@ std::size_t scans_of(LogicalOperator const& op, std::string const& column)
   }
   for (auto const& child : op.children) {
     found += scans_of(*child, column);
+  }
+  return found;
+}
+
+/**
+ * @brief Whether @p expression is, or is a conjunction holding, one of DuckDB's optional filters
+ *
+ * @param expression Pushed-down filter expression to check
+ * @return true if @p expression holds an optional filter
+ */
+bool holds_optional_filter(Expression const& expression)
+{
+  if (ExpressionFilter::IsRootOptionalExpression(expression)) { return true; }
+  if (expression.GetExpressionType() != ExpressionType::CONJUNCTION_AND) { return false; }
+  return std::ranges::any_of(expression.Cast<BoundConjunctionExpression>().GetChildren(),
+                             [](auto const& term) { return holds_optional_filter(*term); });
+}
+
+/**
+ * @brief Count the scans in a logical plan of the table with the column @p column that carry an
+ * optional filter: a pruning hint, such as a Top-N dynamic filter or a zone-map hint
+ *
+ * @param op     Root of the logical plan
+ * @param column Name of a column of the scanned table
+ * @return The number of such scans
+ */
+std::size_t hinted_scans_of(LogicalOperator const& op, std::string const& column)
+{
+  std::size_t found = 0;
+  if (op.type == LogicalOperatorType::LOGICAL_GET && scans_of(op, column) == 1) {
+    for (auto const& entry : op.Cast<LogicalGet>().table_filters) {
+      auto const& filter = entry.Filter();
+      if (filter.filter_type == TableFilterType::EXPRESSION_FILTER &&
+          filter.Cast<ExpressionFilter>().expr &&
+          holds_optional_filter(*filter.Cast<ExpressionFilter>().expr)) {
+        found = 1;
+        break;
+      }
+    }
+  }
+  for (auto const& child : op.children) {
+    found += hinted_scans_of(*child, column);
   }
   return found;
 }
@@ -218,6 +262,23 @@ struct scan_sharing_fixture {
       physical = sirius::test::count_operators(operators.get(), physical_operator_type::GPU_SCAN);
     });
     return {logical, physical};
+  }
+
+  /**
+   * @brief Count the scans of a table that carry an optional filter, with or without the rewrite
+   *
+   * @param query   SQL query to plan
+   * @param column  Name of a column of the table whose scans to count
+   * @param rewrite Whether to apply the rewrite
+   * @return The number of scans of the table with @p column that carry an optional filter
+   */
+  std::size_t hinted_scans(std::string const& query, std::string const& column, bool rewrite)
+  {
+    std::size_t found = 0;
+    with_resolved_plan(*con, query, rewrite, [&](ClientContext&, auto& plan) {
+      found = hinted_scans_of(*plan, column);
+    });
+    return found;
   }
 
   /**
@@ -373,6 +434,36 @@ TEST_CASE_METHOD(scan_sharing_fixture,
   CAPTURE(query);
   CHECK(rewrites(query) == 0);
   CHECK(printed(query, true) == printed(query, false));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing never prunes the subquery's rows by the outer query's hints",
+                 "[scan_sharing][plan]")
+{
+  // The Top-N pushes a dynamic filter into the outer scan alone: the average must still read every
+  // row of customer.
+  std::string const query =
+    "SELECT c_custkey, c_acctbal FROM customer WHERE c_acctbal > "
+    "(SELECT avg(c_acctbal) FROM customer) ORDER BY c_acctbal DESC LIMIT 5";
+  REQUIRE(hinted_scans(query, "c_acctbal", false) == 1);
+  if (rewrites(query) == 0) {
+    CHECK(printed(query, true) == printed(query, false));
+  } else {
+    CHECK(scans(query, "c_acctbal") == std::pair<std::size_t, std::size_t>{1, 1});
+    CHECK(hinted_scans(query, "c_acctbal", true) == 0);
+  }
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing keeps the hints both sides carry",
+                 "[scan_sharing][plan]")
+{
+  // DuckDB pushes the OR into each scan as a zone-map hint, besides the filter itself.
+  std::string const hinted = "(c_nationkey = 3 OR c_nationkey = 7)";
+  auto const query         = shared(hinted, "avg(c_acctbal)", hinted);
+  REQUIRE(hinted_scans(query, "c_acctbal", false) == 2);
+  CHECK(rewrites(query) == 1);
+  CHECK(hinted_scans(query, "c_acctbal", true) == 1);
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
