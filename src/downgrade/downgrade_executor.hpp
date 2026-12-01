@@ -32,6 +32,7 @@
 #include <cucascade/memory/stream_pool.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -226,6 +227,12 @@ class downgrade_executor {
 
   void processing_loop();
   void monitor_loop();
+  void set_request_queue_open(bool open);
+  bool enqueue_request(std::unique_ptr<downgrade_request>& request,
+                       std::chrono::milliseconds delay = {});
+  bool begin_request_submission();
+  void end_request_submission();
+  void request_timer_loop();
   void cancel_pending_requests();
 
   // Processing thread only: reclaim and credit only bytes that relieve this HOST space. The
@@ -243,9 +250,31 @@ class downgrade_executor {
   bool has_viable_downgrade_target() const;
 
  private:
+  struct delayed_request {
+    std::chrono::steady_clock::time_point ready_at;
+    std::uint64_t order;
+    std::unique_ptr<downgrade_request> request;
+
+    bool operator>(const delayed_request& other) const noexcept
+    {
+      if (ready_at != other.ready_at) { return ready_at > other.ready_at; }
+      return order > other.order;
+    }
+  };
+
   exec::downgrade_executor_config _config;
   std::unique_ptr<exec::bounded_thread_pool> _pool;
   exec::interruptible_mpmc<std::unique_ptr<downgrade_request>> _request_queue;
+  // The high bit closes submission. The remaining bits count producers that may still enqueue.
+  static constexpr std::uint64_t request_submission_closed = std::uint64_t{1} << 63;
+  std::atomic<std::uint64_t> _request_submissions{request_submission_closed};
+  // Timer state is guarded by _request_timer_mutex. Only eligible work enters the MPMC queue.
+  std::mutex _request_timer_mutex;
+  std::condition_variable _request_timer_changed;
+  bool _request_timer_open{false};
+  std::uint64_t _next_delayed_order{0};
+  std::vector<delayed_request> _delayed_requests;
+  std::thread _request_timer_thread;
   std::thread _processing_thread;
   std::thread _monitor_thread;
   std::atomic<bool> _monitor_request_enqueued{false};
