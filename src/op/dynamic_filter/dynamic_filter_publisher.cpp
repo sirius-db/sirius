@@ -1185,14 +1185,13 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
   auto const l2_bytes      = device_l2_cache_bytes(plan.replica_spaces());
   auto const bloom_keys    = policy.fixed_bloom_keys;
 
-  // A key range is worth its reduction only where a scan reads the key: a scan is the one consumer
-  // that knows the bounds of a block of values before it reads the block. A cross-rank merge adds
-  // the other ranks' keys to the filter, which this rank's bounds would not cover.
+  // A key range is worth its reduction only where a consumer asked for one: a scan of Parquet
+  // files, which knows the bounds of a block of values before it reads the block. A cross-rank
+  // merge adds the other ranks' keys to the filter, which this rank's bounds would not cover.
   std::vector<bool> key_range_wanted(admitted_keys.size(), false);
   if (policy.emit_key_ranges && plan.cross_rank_merge() == nullptr) {
     for (auto const& target : probe_targets) {
-      if (target.route_class != dynamic_filter_route_class::scan ||
-          !target_accepts_filters(target)) {
+      if (!target_accepts_filters(target) || !target.filter_set->key_ranges_requested()) {
         continue;
       }
       for (auto const& binding : target.key_bindings) {
@@ -1287,6 +1286,10 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
       // carrier the build arrived at and then restored to the recorded type: two scalars, not the
       // whole column, so a narrowed build publishes the same zone map a native one does.
       filters.zone_map_type = admitted_key.storage_type;
+      // The key range, when a consumer asked for one. A zone map of the same key has the bounds
+      // already, so the range is read from them and the column is reduced once.
+      std::optional<dynamic_filter_key_range> key_range;
+      bool key_range_reduced = false;
       if (plan.emit_zone_map_filters() &&
           sirius::op::sirius_dynamic_zone_map_filter::supports(admitted_key.storage_type)) {
         nvtx_scoped_range vr{"dynfilter::build_zone_map"};
@@ -1301,6 +1304,10 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
                                   stream,
                                   allocator_ref);
         if (min_s && max_s && min_s->is_valid(stream) && max_s->is_valid(stream)) {
+          if (key_range_wanted[admitted_key_index]) {
+            key_range         = membership_key_range_of(*min_s, *max_s, stream);
+            key_range_reduced = true;
+          }
           if (col.type() != admitted_key.storage_type) {
             min_s = restore_scalar(*min_s, admitted_key.storage_type, stream, allocator_ref);
             max_s = restore_scalar(*max_s, admitted_key.storage_type, stream, allocator_ref);
@@ -1377,16 +1384,26 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
         if (auto const selectivity = estimated_selectivity_of(admitted_key, valid_rows)) {
           filters.membership->set_estimated_selectivity(*selectivity);
         }
-        // `col` is the complete build, so its bounds cover every key the filter holds.
-        if (key_range_wanted[admitted_key_index]) {
+        // `col` is the complete build, so its bounds cover every key the filter holds. The range is
+        // an extra: running out of device memory for it must not cost the join the filter above.
+        if (key_range_wanted[admitted_key_index] && !key_range_reduced) {
           nvtx_scoped_range vr{"dynfilter::key_range"};
-          if (auto const range = membership_key_range_of(col, stream, allocator_ref)) {
-            filters.membership->set_key_range(*range);
-            SIRIUS_LOG_DEBUG("[publish_dynamic_filters] dynamic filter key {}: key range [{}, {}]",
-                             admitted_key_index,
-                             range->min,
-                             range->max);
+          try {
+            key_range = membership_key_range_of(col, stream, allocator_ref);
+          } catch (rmm::out_of_memory const& error) {
+            SIRIUS_LOG_DEBUG(
+              "[publish_dynamic_filters] dynamic filter key {}: no key range, device memory "
+              "exhausted: {}",
+              admitted_key_index,
+              error.what());
           }
+        }
+        if (key_range.has_value()) {
+          filters.membership->set_key_range(*key_range);
+          SIRIUS_LOG_DEBUG("[publish_dynamic_filters] dynamic filter key {}: key range [{}, {}]",
+                           admitted_key_index,
+                           key_range->min,
+                           key_range->max);
         }
       }
       if (filters.zone_map) { ++outcome.zone_map_filters_built; }

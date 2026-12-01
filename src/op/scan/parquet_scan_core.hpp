@@ -37,17 +37,6 @@ class parquet_scan_core {
     return _reader_calls.load(std::memory_order_relaxed);
   }
 
-  /// Row groups this ingestible tested against a dynamic filter's key range, and how many of them
-  /// it left out of a read because no key could be in them.
-  [[nodiscard]] std::size_t key_range_row_groups_tested() const noexcept
-  {
-    return _key_range_row_groups_tested.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] std::size_t key_range_row_groups_skipped() const noexcept
-  {
-    return _key_range_row_groups_skipped.load(std::memory_order_relaxed);
-  }
-
   std::unique_ptr<batch_coalescer> create_batch_coalescer() const;
 
   [[nodiscard]] scan_plan const& plan() const noexcept { return *_plan; }
@@ -215,8 +204,6 @@ class parquet_scan_core {
   // per claim; the coalescer downstream batches files and chunks row groups.
   std::atomic<std::size_t> _next_file_idx{0};
   std::atomic<std::size_t> _reader_calls{0};
-  std::atomic<std::size_t> _key_range_row_groups_tested{0};
-  std::atomic<std::size_t> _key_range_row_groups_skipped{0};
 
   // Dynamic join filters shared with the producing hash join; null when none are wired.
   // AST-capable filters are ANDed into the parquet reader filter, and a membership filter's key

@@ -174,8 +174,8 @@ A membership filter built from a whole build side also carries the smallest and 
 
 | Step | Where | What happens |
 |---|---|---|
-| Publish | `publish_dynamic_filters` | One min/max reduction over the complete build column, read back to the host and set on the membership filter before the fan-out |
-| Skip | `parquet_scan_core::decode_metadata_to_table` | Each scan task takes the channel snapshot and drops, per file, the row groups that `row_groups_within_key_ranges` rules out; a file with none left is not read, and a split with none left returns a schema-correct empty table from the footers alone |
+| Publish | `publish_dynamic_filters` | One min/max reduction over the complete build column, read back to the host and set on the membership filter before the fan-out. When a zone map of the same key is published, the range is read from the zone map's two bounds and the column is reduced once. The range is an extra: if the reduction runs out of device memory, the filter is published without one |
+| Skip | `parquet_scan_core::decode_metadata_to_table` | Each scan task takes the channel snapshot and drops, per file, the row groups that `row_groups_within_key_ranges` rules out; a file with none left is not read, and a split with none left returns a schema-correct empty table from one footer alone |
 
 Unlike a zone map, a key range adds no row filter to the reader. A zone map makes the reader evaluate `min <= key <= max` on every decoded row, which costs time on a file where no row group can be skipped; the key range costs one host comparison per row group. The rows inside the range are still filtered by the membership mask.
 
@@ -184,13 +184,21 @@ A range is published only where it is exact and usable:
 - The key is a signed integer (`INT8`..`INT64`) or a `DATE`: the families whose values are the integers a Parquet footer stores. Unsigned, decimal, timestamp and string keys publish none.
 - The filter holds every key: whole-build publication only. An accumulated (multi-partition) filter carries none, and neither does a filter that a cross-rank merge widens with other processes' keys.
 - The key is not NULL-safe (`IS NOT DISTINCT FROM`): such a filter keeps NULL probe rows, which a value range cannot account for.
-- A scan reads the key. A join-edge target has no use for it.
+- A consumer asked for it. A Parquet scan that can skip by a range says so on its channel when it is set up (`sirius_dynamic_filter_set::request_key_ranges`). A join-edge target, a DuckDB-native scan, an Iceberg scan and a Parquet scan that returns virtual columns do not ask, so the join computes no range for them.
 
-A row group is dropped only when the footer proves it. The probe column must be a top-level `INT32` or `INT64` leaf holding signed integers or a `DATE`, stored as the type the scan reads it as, with both bounds present. A missing or malformed statistic, an unsigned or decimal annotation, a nested or repeated column, or a file whose column type differs from the scan's keeps the row group. Iceberg scans, splits read through a field mapping, scans with virtual columns, pinned tables and DuckDB-native tables do not use key ranges.
+A row group is dropped only when the footer proves it, in three steps:
 
-The range is read when the scan task runs, with the same snapshot the reader filter uses, so it follows the [publication timing](#transitive-scan-targets-and-publication-timing) of every other filter: a task that runs before the filter is published reads all its row groups. Under `cache.mode: cucs` a readahead worker may already have fetched a split's bytes; the skip then saves the decode, not the read.
+- **Which file column.** The range is compared with the column the read takes, not with a name. A read that gives the reader column names takes the file's column of that name. A read of every column in file order takes the column at that position, whatever the scan calls it: a `schema` option can rename a column, and the file may hold a different column under the scan's name.
+- **Which type.** That column must be a top-level `INT32` or `INT64` leaf holding signed integers or a `DATE`, stored as the type the scan reads it as.
+- **Which bounds.** `min_value`/`max_value` count only when the footer's `column_orders` names `TYPE_ORDER` for the column. Otherwise the deprecated `min`/`max` are used, which were always compared as signed values.
 
-`transparent_execution_stats` counts the row groups tested and skipped (`key_range_row_groups_tested`, `key_range_row_groups_skipped`), and each split that skips any logs `[parquet_gpu_ingestible] dynamic filter key range: N -> M row group(s)` at DEBUG level.
+A missing or malformed statistic, an unsigned or decimal annotation, a nested or repeated column, or a file whose column type differs from the scan's keeps the row group. Iceberg scans, splits read through a field mapping, scans with virtual columns, pinned tables and DuckDB-native tables do not use key ranges.
+
+The range is read when the scan task runs, with the same snapshot the reader filter uses, so it follows the [publication timing](#transitive-scan-targets-and-publication-timing) of every other filter: a task that runs before the filter is published reads all its row groups. Read-ahead (`cache.mode: cucs`) fetches what a split's hints name. A split planned after the filter was published leaves the ruled-out row groups out of its hints (`parquet_batch_coalescer`), so they are not fetched either. A split planned before publication keeps its hints: a readahead worker may already have fetched its bytes, and the skip then saves the decode, not the read. The skip does not depend on reader pushdown: a file with a byte-array `DECIMAL` column, for which the scan turns the reader filter off, still has its row groups skipped.
+
+The rows left after a skip mostly match the filter, and the `dynamic_filter_gate` measures the filter on those rows. It can therefore find the membership mask not worth applying and switch it off for the scan, which is right for the row groups that were read after the skip. A batch that was decoded before the filter arrived, and so was not skipped, then reaches the join unmasked and is filtered there.
+
+`transparent_execution_stats` counts the row groups whose footer bounds were compared with a range and those skipped (`key_range_row_groups_tested`, `key_range_row_groups_skipped`); a row group without usable bounds is kept and not counted. Each split that skips any logs `[parquet_gpu_ingestible] dynamic filter key range: N -> M row group(s)` at DEBUG level.
 
 ### Scan receipts and decode history
 

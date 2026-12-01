@@ -17,10 +17,13 @@
 #include "op/scan/key_range_pruning.hpp"
 
 #include "cudf/cudf_utils.hpp"
+#include "io/parquet_helpers.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <optional>
 
 namespace sirius::op::scan {
@@ -32,41 +35,40 @@ namespace pq = cudf::io::parquet;
 // Footer statistics hold PLAIN-encoded values, which are little-endian.
 static_assert(std::endian::native == std::endian::little);
 
-/// A top-level column of a footer: its schema element and its place among a row group's chunks.
-struct footer_leaf {
-  pq::SchemaElement const* element = nullptr;
-  std::size_t chunk                = 0;
-};
-
-/// The one top-level leaf named @p name, or nullopt when there is none, it is a group, or the name
-/// is not unique. Column chunks follow the schema's leaves in order, so the chunk ordinal is the
-/// number of leaves before the element.
-std::optional<footer_leaf> top_level_leaf(pq::FileMetaData const& metadata, std::string const& name)
+/// The file's top-level fields, in file order; none when the schema is malformed. cuDF's reader
+/// rewrites the schema it parsed (it can append nodes and re-link children), so the walk is the
+/// shared one that follows those links, not a walk of the element array.
+std::vector<std::size_t> top_level_fields(pq::FileMetaData const& metadata)
 {
-  auto const& schema = metadata.schema;
-  if (schema.empty()) { return std::nullopt; }
-  std::optional<footer_leaf> found;
-  std::size_t leaves = 0;
-  std::size_t index  = 1;  // Element 0 is the root; its subtrees follow depth first.
-  for (std::int32_t child = 0; child < schema.front().num_children && index < schema.size();
-       ++child) {
-    auto const& element        = schema[index];
-    std::size_t subtree_leaves = element.num_children == 0 ? 1 : 0;
-    std::int64_t unvisited     = element.num_children;
-    std::size_t next           = index + 1;
-    while (unvisited > 0 && next < schema.size()) {
-      unvisited += schema[next].num_children - 1;
-      if (schema[next].num_children == 0) { ++subtree_leaves; }
-      ++next;
-    }
-    if (element.name == name) {
-      if (found.has_value() || element.num_children != 0) { return std::nullopt; }
-      found = footer_leaf{&element, leaves};
-    }
-    leaves += subtree_leaves;
-    index = next;
+  try {
+    return sirius::io::parquet_helpers::top_level_schema_indices(metadata);
+  } catch (std::exception const&) {
+    return {};
   }
-  return found;
+}
+
+/// The top-level field that column @p batch_index of a read comes from, or null when the footer
+/// does not single one out. See `row_groups_within_key_ranges` for the two ways a read binds.
+pq::SchemaElement const* field_read_as(pq::FileMetaData const& metadata,
+                                       std::span<std::size_t const> top_level,
+                                       std::size_t batch_index,
+                                       std::optional<std::vector<std::string>> const& read_names)
+{
+  auto const named = [&](std::string const& name) {
+    return std::ranges::count_if(
+      top_level, [&](std::size_t index) { return metadata.schema[index].name == name; });
+  };
+  pq::SchemaElement const* field = nullptr;
+  if (!read_names.has_value()) {
+    if (batch_index < top_level.size()) { field = &metadata.schema[top_level[batch_index]]; }
+  } else if (batch_index < read_names->size()) {
+    auto const found = std::ranges::find_if(top_level, [&](std::size_t index) {
+      return metadata.schema[index].name == (*read_names)[batch_index];
+    });
+    if (found != top_level.end()) { field = &metadata.schema[*found]; }
+  }
+  // A row group's chunks are told apart by name, so a name two fields share proves nothing.
+  return field != nullptr && named(field->name) == 1 ? field : nullptr;
 }
 
 /// The cuDF type the reader decodes @p element to, for the leaves whose footer bounds are plain
@@ -132,16 +134,11 @@ bool family_reads(sirius::op::membership_key_family family, cudf::type_id type) 
   }
 }
 
-/// One footer bound as an integer. `min_value`/`max_value` supersede the deprecated `min`/`max`,
-/// which order signed integers the same way.
-std::optional<std::int64_t> footer_bound(std::optional<std::vector<std::uint8_t>> const& current,
-                                         std::optional<std::vector<std::uint8_t>> const& deprecated,
-                                         pq::Type physical)
+/// One PLAIN-encoded footer bound of an INT32 or INT64 chunk as an integer.
+std::optional<std::int64_t> plain_integer(std::optional<std::vector<std::uint8_t>> const& bytes,
+                                          pq::Type physical)
 {
-  auto const* bytes = current.has_value()      ? &*current
-                      : deprecated.has_value() ? &*deprecated
-                                               : nullptr;
-  if (bytes == nullptr) { return std::nullopt; }
+  if (!bytes.has_value()) { return std::nullopt; }
   if (physical == pq::Type::INT32 && bytes->size() == sizeof(std::int32_t)) {
     std::int32_t value = 0;
     std::memcpy(&value, bytes->data(), sizeof(value));
@@ -155,14 +152,66 @@ std::optional<std::int64_t> footer_bound(std::optional<std::vector<std::uint8_t>
   return std::nullopt;
 }
 
+/// The smallest and largest value a footer records for a chunk.
+struct footer_bounds {
+  std::int64_t low  = 0;
+  std::int64_t high = 0;
+};
+
+/// The bounds of a signed INT32 or INT64 chunk, or nullopt when the footer has no pair to trust.
+///
+/// `min_value`/`max_value` are in the order the footer names for the column and mean nothing
+/// without one, so they count only under @p type_ordered. The deprecated `min`/`max` were always
+/// compared as signed values, which is the order of these types, so they serve otherwise.
+std::optional<footer_bounds> bounds_of(pq::Statistics const& statistics,
+                                       pq::Type physical,
+                                       bool type_ordered)
+{
+  auto const pair = [physical](auto const& low_bytes,
+                               auto const& high_bytes) -> std::optional<footer_bounds> {
+    auto const low  = plain_integer(low_bytes, physical);
+    auto const high = plain_integer(high_bytes, physical);
+    if (!low.has_value() || !high.has_value() || *low > *high) { return std::nullopt; }
+    return footer_bounds{*low, *high};
+  };
+  if (type_ordered) {
+    if (auto const current = pair(statistics.min_value, statistics.max_value)) { return current; }
+  }
+  return pair(statistics.min, statistics.max);
+}
+
+/// Whether the footer says the statistics of leaf @p leaf follow the order of its type.
+bool type_ordered(pq::FileMetaData const& metadata, std::size_t leaf)
+{
+  return metadata.column_orders.has_value() && leaf < metadata.column_orders->size() &&
+         (*metadata.column_orders)[leaf].type == pq::ColumnOrder::TYPE_ORDER;
+}
+
 /// A key range resolved against one footer.
 struct resolved_range {
-  std::string const* name = nullptr;
-  std::size_t chunk       = 0;
-  pq::Type physical       = pq::Type::UNDEFINED;
-  std::int64_t min        = 0;
-  std::int64_t max        = 0;
+  pq::SchemaElement const* field = nullptr;
+  std::size_t chunk              = 0;  ///< Where the field's chunk was in the last row group
+  std::int64_t min               = 0;
+  std::int64_t max               = 0;
 };
+
+/// The position of top-level leaf @p range.field among @p chunks, or nullopt when it is not there.
+/// A row group's chunks follow the schema's leaves in order, so the position rarely moves between
+/// row groups; the last one is tried first.
+std::optional<std::size_t> chunk_of(std::vector<pq::ColumnChunk> const& chunks,
+                                    resolved_range& range)
+{
+  auto const holds = [&](pq::ColumnChunk const& chunk) {
+    auto const& path = chunk.meta_data.path_in_schema;
+    return chunk.meta_data.type == range.field->type && path.size() == 1 &&
+           path.front() == range.field->name;
+  };
+  if (range.chunk < chunks.size() && holds(chunks[range.chunk])) { return range.chunk; }
+  auto const found = std::ranges::find_if(chunks, holds);
+  if (found == chunks.end()) { return std::nullopt; }
+  range.chunk = static_cast<std::size_t>(found - chunks.begin());
+  return range.chunk;
+}
 
 }  // namespace
 
@@ -185,53 +234,55 @@ std::vector<key_range_column> key_range_columns(
     if (column.primary_idx >= returned_types.size()) { continue; }
     auto const type = sirius::get_cudf_type(returned_types[column.primary_idx]);
     if (!type.has_value() || !family_reads(range->family, type->id())) { continue; }
-    columns.push_back({column.name, type->id(), *range});
+    columns.push_back({entry.idx, type->id(), *range});
   }
   return columns;
 }
 
-std::vector<cudf::size_type> row_groups_within_key_ranges(
+key_range_selection row_groups_within_key_ranges(
   pq::FileMetaData const& metadata,
   std::span<cudf::size_type const> row_groups,
-  std::span<key_range_column const> columns)
+  std::span<key_range_column const> columns,
+  std::optional<std::vector<std::string>> const& read_names)
 {
+  auto const top_level = top_level_fields(metadata);
   std::vector<resolved_range> ranges;
   ranges.reserve(columns.size());
   for (auto const& column : columns) {
     if (!family_reads(column.range.family, column.type) || column.range.min > column.range.max) {
       continue;
     }
-    auto const leaf = top_level_leaf(metadata, column.name);
+    auto const* field = field_read_as(metadata, top_level, column.batch_index, read_names);
     // The file must store the column as the type the scan reads it as: a bound of another type
     // (a wider integer the scan narrows, a column another file retyped) proves nothing here.
-    if (!leaf.has_value() || signed_integer_leaf_type(*leaf->element) != column.type) { continue; }
-    ranges.push_back(
-      {&column.name, leaf->chunk, leaf->element->type, column.range.min, column.range.max});
+    if (field == nullptr || signed_integer_leaf_type(*field) != column.type) { continue; }
+    ranges.push_back({field, 0, column.range.min, column.range.max});
   }
 
-  std::vector<cudf::size_type> kept(row_groups.begin(), row_groups.end());
-  if (ranges.empty()) { return kept; }
-  std::erase_if(kept, [&](cudf::size_type row_group) {
-    if (row_group < 0 || static_cast<std::size_t>(row_group) >= metadata.row_groups.size()) {
-      return false;
-    }
-    auto const& chunks = metadata.row_groups[static_cast<std::size_t>(row_group)].columns;
-    for (auto const& range : ranges) {
-      if (range.chunk >= chunks.size()) { continue; }
-      auto const& chunk = chunks[range.chunk].meta_data;
-      if (chunk.type != range.physical || chunk.path_in_schema.size() != 1 ||
-          chunk.path_in_schema.front() != *range.name) {
-        continue;
+  key_range_selection selection;
+  selection.row_groups.reserve(row_groups.size());
+  for (auto const row_group : row_groups) {
+    bool compared = false;
+    bool outside  = false;
+    if (row_group >= 0 && static_cast<std::size_t>(row_group) < metadata.row_groups.size()) {
+      auto const& chunks = metadata.row_groups[static_cast<std::size_t>(row_group)].columns;
+      for (auto& range : ranges) {
+        auto const chunk = chunk_of(chunks, range);
+        if (!chunk.has_value()) { continue; }
+        auto const bounds = bounds_of(
+          chunks[*chunk].meta_data.statistics, range.field->type, type_ordered(metadata, *chunk));
+        if (!bounds.has_value()) { continue; }
+        compared = true;
+        if (bounds->high < range.min || bounds->low > range.max) {
+          outside = true;
+          break;
+        }
       }
-      auto const& statistics = chunk.statistics;
-      auto const low         = footer_bound(statistics.min_value, statistics.min, range.physical);
-      auto const high        = footer_bound(statistics.max_value, statistics.max, range.physical);
-      if (!low.has_value() || !high.has_value() || *low > *high) { continue; }
-      if (*high < range.min || *low > range.max) { return true; }
     }
-    return false;
-  });
-  return kept;
+    if (compared) { ++selection.compared; }
+    if (!outside) { selection.row_groups.push_back(row_group); }
+  }
+  return selection;
 }
 
 }  // namespace sirius::op::scan

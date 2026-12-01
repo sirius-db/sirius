@@ -3839,7 +3839,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_dynamic_filter_row_group_pruning",
-                    "disable skipping Parquet row groups outside a dynamic filter's key range",
+                    "skip Parquet row groups outside a dynamic filter's key range; false turns "
+                    "the skip off",
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_dynamic_filter_row_group_pruning),
                     SetEnableDynamicFilterRowGroupPruning);

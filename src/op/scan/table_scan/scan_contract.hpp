@@ -344,7 +344,8 @@ struct physical_check_counters {
     std::lock_guard lock(units_mutex);
     ++native_decoder_calls[group];
   }
-  // Parquet row groups tested against a dynamic filter's key range, and those left out of a read.
+  // Parquet row groups whose footer bounds were compared with a dynamic filter's key range, and
+  // those of them left out of a read.
   std::atomic<uint64_t> key_range_row_groups_tested{0};
   std::atomic<uint64_t> key_range_row_groups_skipped{0};
   std::atomic<uint64_t> checks{0};

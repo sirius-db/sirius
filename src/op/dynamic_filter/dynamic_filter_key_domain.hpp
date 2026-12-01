@@ -43,6 +43,7 @@
 
 // cudf
 #include <cudf/column/column_view.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
@@ -209,6 +210,18 @@ struct dynamic_filter_key_range {
  */
 [[nodiscard]] std::optional<dynamic_filter_key_range> membership_key_range_of(
   cudf::column_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+
+/**
+ * @brief The same range from bounds that are already reduced
+ *
+ * For a caller that holds the smallest and largest non-null key as scalars of the key column's
+ * type (the zone map does), so the range costs no second pass over the column. Reads both scalars
+ * (synchronizing).
+ *
+ * @return nullopt for another family, scalars of different types, or an invalid scalar
+ */
+[[nodiscard]] std::optional<dynamic_filter_key_range> membership_key_range_of(
+  cudf::scalar const& minimum, cudf::scalar const& maximum, ::cuda::stream_ref stream);
 
 /**
  * @brief A build column validated and compacted for one of the membership filters

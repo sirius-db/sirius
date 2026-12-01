@@ -30,6 +30,8 @@
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/types.hpp>
 
+#include <cstddef>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -38,7 +40,10 @@ namespace sirius::op::scan {
 
 /// One column of a scan that a published key range restricts.
 struct key_range_column {
-  std::string name;    ///< Parquet column name
+  /// Where the column is among those the reader produces (`scan_plan::data_columns`). The scan's
+  /// name for it is left out on purpose: a read binds its columns to the file's in its own way
+  /// (see `row_groups_within_key_ranges`), and only that binding says whose statistics apply.
+  std::size_t batch_index;
   cudf::type_id type;  ///< cuDF type the scan decodes the column to
   sirius::op::dynamic_filter_key_range range;
 };
@@ -57,20 +62,39 @@ struct key_range_column {
   scan_plan const& plan,
   std::span<sirius::logical_type const> returned_types);
 
+/// What a footer's statistics say about a selection of row groups.
+struct key_range_selection {
+  /// The row groups that may hold a key, in the order given.
+  std::vector<cudf::size_type> row_groups;
+  /// How many of the given row groups had bounds to compare with a range. The others were kept
+  /// without a test: the footer has no usable statistic for them.
+  std::size_t compared = 0;
+};
+
 /**
  * @brief The row groups of @p row_groups that may hold a value inside every range of @p columns
  *
- * A row group is dropped only when its footer proves it: the column is a top-level signed INT32 or
- * INT64 leaf (plain integers or DATE) that decodes to the type the scan reads it as, both bounds
- * are present, and they lie wholly below or above the range. Anything else keeps the row group: a
- * missing or malformed statistic, another physical or logical type, a nested or repeated column, a
- * file whose column type differs from the scan's.
+ * A range applies to the file column the read takes its column from, which @p read_names decides:
  *
- * @return The kept row groups, in the order given
+ * - With names (the reader was told which columns to read), column `d` of the read is the file's
+ *   top-level column named `read_names[d]`.
+ * - Without (the reader takes every column in file order), column `d` is the file's `d`-th
+ *   top-level column, whatever the scan calls it. A scan may know a column by another name than
+ *   the file does, and the file may hold a different column under the scan's name.
+ *
+ * A row group is dropped only when its footer proves it: that column is a top-level signed INT32
+ * or INT64 leaf (plain integers or DATE) that decodes to the type the scan reads it as, it has a
+ * pair of bounds in an order the footer defines, and they lie wholly below or above the range.
+ * Anything else keeps the row group: a missing or malformed statistic, another physical or logical
+ * type, a nested or repeated column, a file whose column type differs from the scan's.
+ *
+ * @param read_names The reader's column names, as `parquet_reader_options::get_column_names` gives
+ * them for the read of this file
  */
-[[nodiscard]] std::vector<cudf::size_type> row_groups_within_key_ranges(
+[[nodiscard]] key_range_selection row_groups_within_key_ranges(
   cudf::io::parquet::FileMetaData const& metadata,
   std::span<cudf::size_type const> row_groups,
-  std::span<key_range_column const> columns);
+  std::span<key_range_column const> columns,
+  std::optional<std::vector<std::string>> const& read_names);
 
 }  // namespace sirius::op::scan

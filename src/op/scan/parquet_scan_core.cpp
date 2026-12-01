@@ -405,6 +405,19 @@ std::vector<scan_info::fadvise_entry> parquet_fadvise_entries(
   std::span<row_group_slice const> slices,
   std::span<std::vector<cudf::io::text::byte_range_info> const> per_slice_ranges);
 
+/// Whether a read can leave out the row groups a dynamic filter's key range rules out
+/// (key_range_pruning.hpp): a plain Parquet read of the file's own columns. A mapped read knows
+/// its columns under other names and types, and a read that returns row positions or virtual
+/// columns goes through the provenance reader, which the range is not wired into.
+bool skips_by_key_range(parquet_source_kind source_kind,
+                        scan_plan const& plan,
+                        bool field_mapped,
+                        bool row_positions) noexcept
+{
+  return source_kind == parquet_source_kind::PLAIN_PARQUET && !plan.has_user_virtual_columns() &&
+         !field_mapped && !row_positions;
+}
+
 //===----------------------------------------------------------------------===//
 // parquet_batch_coalescer
 //===----------------------------------------------------------------------===//
@@ -429,7 +442,8 @@ class parquet_batch_coalescer : public batch_coalescer {
                           std::shared_ptr<physical_check_counters> counters,
                           parquet_source_kind source_kind,
                           parquet_read_mode read_mode,
-                          std::shared_ptr<sirius::op::sirius_dynamic_filter_set> dynamic_filters)
+                          std::shared_ptr<sirius::op::sirius_dynamic_filter_set> dynamic_filters,
+                          std::vector<sirius::logical_type> returned_types)
     : _cap(cap),
       _read_mode(read_mode),
       _source_kind(source_kind),
@@ -438,7 +452,8 @@ class parquet_batch_coalescer : public batch_coalescer {
       _needs_assembly(needs_output_assembly(*_plan)),
       _contract_id(contract_id),
       _counters(std::move(counters)),
-      _dynamic_filters(std::move(dynamic_filters))
+      _dynamic_filters(std::move(dynamic_filters)),
+      _returned_types(std::move(returned_types))
   {
   }
 
@@ -680,6 +695,40 @@ class parquet_batch_coalescer : public batch_coalescer {
   }
 
  private:
+  /// The byte ranges of the current slices less the row groups that a key range already published
+  /// rules out, one vector per slice; nullopt when nothing is ruled out.
+  ///
+  /// Read-ahead fetches what a split's hints name, so hints made from @p planned alone have it
+  /// read the very row groups the decode is about to skip. The decode makes the same choice again
+  /// before it reads, with whatever was published since.
+  std::optional<std::vector<std::vector<cudf::io::text::byte_range_info>>>
+  ranges_left_by_key_ranges(std::shared_ptr<cudf::io::parquet_reader_options> const& reader_options,
+                            std::span<std::vector<cudf::io::text::byte_range_info> const> planned)
+  {
+    if (!_dynamic_filters || !_dynamic_filters->has_filters() ||
+        _read_mode != parquet_read_mode::READER ||
+        !skips_by_key_range(
+          _source_kind, *_plan, _run_mapping != nullptr, _contains_position_deletes)) {
+      return std::nullopt;
+    }
+    auto const columns = key_range_columns(_dynamic_filters->snapshot(), *_plan, _returned_types);
+    if (columns.empty()) { return std::nullopt; }
+    std::vector<std::vector<cudf::io::text::byte_range_info>> left(planned.begin(), planned.end());
+    bool skipped = false;
+    for (std::size_t i = 0; i < _slices.size(); ++i) {
+      auto const& slice = _slices[i];
+      if (!slice.file_metadata || slice.row_group_indices.empty()) { continue; }
+      auto selection = row_groups_within_key_ranges(
+        *slice.file_metadata, slice.row_group_indices, columns, reader_options->get_column_names());
+      if (selection.row_groups.size() == slice.row_group_indices.size()) { continue; }
+      skipped = true;
+      left[i] = selection.row_groups.empty()
+                  ? std::vector<cudf::io::text::byte_range_info>{}
+                  : _ranges_cache.ranges(slice.file_metadata, reader_options, selection.row_groups);
+    }
+    return skipped ? std::optional{std::move(left)} : std::nullopt;
+  }
+
   std::unique_ptr<scan_info> emit_current()
   {
     auto reader_options = _run_reader_options ? _run_reader_options : _reader_options;
@@ -687,7 +736,9 @@ class parquet_batch_coalescer : public batch_coalescer {
       _read_mode == parquet_read_mode::METADATA_ONLY
         ? std::vector<std::vector<cudf::io::text::byte_range_info>>(_slices.size())
         : slice_column_chunk_ranges(_slices, reader_options, _ranges_cache);
-    auto hints            = parquet_fadvise_entries(_slices, per_slice_ranges);
+    auto const unskipped = ranges_left_by_key_ranges(reader_options, per_slice_ranges);
+    auto hints =
+      parquet_fadvise_entries(_slices, unskipped.has_value() ? *unskipped : per_slice_ranges);
     auto split            = std::make_unique<parquet_split_info>(std::move(hints));
     split->rg_slices      = std::move(_slices);
     split->reader_options = std::move(reader_options);
@@ -730,6 +781,8 @@ class parquet_batch_coalescer : public batch_coalescer {
   const scan_contract_id _contract_id;
   std::shared_ptr<physical_check_counters> _counters;
   std::shared_ptr<sirius::op::sirius_dynamic_filter_set> _dynamic_filters;
+  /// The scan's DuckDB schema, which says what type a filtered column is read as.
+  std::vector<sirius::logical_type> _returned_types;
   std::vector<uint8_t> _run_original_schema;
   std::string _run_arrow_schema;
 
@@ -1096,6 +1149,13 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
 
   _sirius_dynamic_filters = bind.sirius_dynamic_filters;
 
+  // Only a scan that can skip row groups by a filter's key range asks its producers for one. The
+  // virtual-column and Iceberg reads leave the range alone (decode_metadata_to_table).
+  if (_sirius_dynamic_filters &&
+      skips_by_key_range(_source_kind, *_plan, /*field_mapped=*/false, /*row_positions=*/false)) {
+    _sirius_dynamic_filters->request_key_ranges();
+  }
+
   // Hive-partition columns are path-derived constants, not decoded parquet columns, so they must
   // not receive post-decode dynamic filters.
   if (_sirius_dynamic_filters && _plan->has_partitions()) {
@@ -1157,14 +1217,16 @@ parquet_scan_core::~parquet_scan_core() = default;
 //===----------------------------------------------------------------------===//
 std::unique_ptr<batch_coalescer> parquet_scan_core::create_batch_coalescer() const
 {
-  return std::make_unique<parquet_batch_coalescer>(_info->approximate_batch_size,
-                                                   _reader_options,
-                                                   _plan,
-                                                   _info->contract_id,
-                                                   _info->profiles->counters,
-                                                   _source_kind,
-                                                   _read_mode,
-                                                   _sirius_dynamic_filters);
+  return std::make_unique<parquet_batch_coalescer>(
+    _info->approximate_batch_size,
+    _reader_options,
+    _plan,
+    _info->contract_id,
+    _info->profiles->counters,
+    _source_kind,
+    _read_mode,
+    _sirius_dynamic_filters,
+    std::vector<sirius::logical_type>(_info->returned_types.begin(), _info->returned_types.end()));
 }
 
 //===----------------------------------------------------------------------===//
@@ -2672,14 +2734,19 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     if (ast_expression) { reader_filter_root = &ast_expression->back(); }
   }
 
-  if (!disable_reader_filter && !all_slices_pruned) {
+  // The channel's filters as of this decode. Only a split that allows pushdown gives them to the
+  // reader as a row filter. A key range needs no pushdown (it reads the footer's integer bounds
+  // itself, below), so a split whose pushdown is off still takes the snapshot for that.
+  if (!all_slices_pruned) {
     if (split.requires_row_positions) {
-      if (split.position_filter_snapshot) dynamic_snapshot = *split.position_filter_snapshot;
+      if (!disable_reader_filter && split.position_filter_snapshot) {
+        dynamic_snapshot = *split.position_filter_snapshot;
+      }
     } else if (_sirius_dynamic_filters && _sirius_dynamic_filters->has_filters()) {
       dynamic_snapshot = _sirius_dynamic_filters->snapshot();
     }
   }
-  if (!dynamic_snapshot.empty()) {
+  if (!dynamic_snapshot.empty() && !disable_reader_filter) {
     if (ast_expression) {
       reader_filter_root = merge_dynamic_filters_into_ast(ast_expression->tree,
                                                           reader_filter_root,
@@ -2770,8 +2837,10 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     // left out of the read on either route: nothing of it is fetched or decoded. Only a plain
     // split qualifies; a mapped one reads its columns under other names and types.
     std::vector<key_range_column> range_columns;
-    if (!dynamic_snapshot.empty() && !split.requires_row_positions && !split.field_mapping &&
-        split.source_kind == parquet_source_kind::PLAIN_PARQUET) {
+    if (!dynamic_snapshot.empty() && skips_by_key_range(split.source_kind,
+                                                        *split.plan,
+                                                        split.field_mapping != nullptr,
+                                                        split.requires_row_positions)) {
       range_columns =
         key_range_columns(dynamic_snapshot,
                           *split.plan,
@@ -2782,14 +2851,19 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     std::vector<row_group_slice const*> source_slices;
     sources.reserve(split.rg_slices.size());
     source_slices.reserve(split.rg_slices.size());
-    std::size_t tested_row_groups  = 0;
+    std::size_t planned_row_groups = 0;  // Of the files a range was looked up in.
+    std::size_t tested_row_groups  = 0;  // Those whose footer bounds were compared with a range.
     std::size_t skipped_row_groups = 0;
     for (auto const& slice : split.rg_slices) {
       auto row_groups = slice.row_group_indices;
       if (!range_columns.empty() && !row_groups.empty() && slice.file_metadata) {
-        row_groups = row_groups_within_key_ranges(*slice.file_metadata, row_groups, range_columns);
-        tested_row_groups += slice.row_group_indices.size();
-        skipped_row_groups += slice.row_group_indices.size() - row_groups.size();
+        // The names this read hands the reader decide which file column each range is about.
+        auto selection = row_groups_within_key_ranges(
+          *slice.file_metadata, row_groups, range_columns, opts.get_column_names());
+        planned_row_groups += row_groups.size();
+        tested_row_groups += selection.compared;
+        skipped_row_groups += row_groups.size() - selection.row_groups.size();
+        row_groups = std::move(selection.row_groups);
         // A file with no row group left is not read at all.
         if (row_groups.empty()) { continue; }
       }
@@ -2799,25 +2873,23 @@ filtered_table parquet_scan_core::decode_metadata_to_table(
     }
     bool read_rows = !all_slices_pruned;
     if (skipped_row_groups != 0) {
-      _key_range_row_groups_skipped.fetch_add(skipped_row_groups, std::memory_order_relaxed);
       SIRIUS_LOG_DEBUG(
         "[parquet_gpu_ingestible] dynamic filter key range: {} -> {} row group(s) in {} file(s)",
-        tested_row_groups,
-        tested_row_groups - skipped_row_groups,
+        planned_row_groups,
+        planned_row_groups - skipped_row_groups,
         split.rg_slices.size());
       if (sources.empty()) {
         // Nothing left to read. As for the all-pruned split, build the schema-correct empty table
-        // from the footers alone: zero rows of every file, with no filter to evaluate.
+        // from a footer alone, with no filter to evaluate. One file is enough for the schema, as
+        // in the coalescer's all-pruned fallback; opening the others would only cost.
         read_rows = false;
         opts      = *split.reader_options;
         opts.set_num_rows(0);
-        for (auto const& slice : split.rg_slices) {
-          sources.push_back(parquet_source{slice.datasource, slice.file_metadata, {}});
-          source_slices.push_back(&slice);
-        }
+        auto const& slice = split.rg_slices.front();
+        sources.push_back(parquet_source{slice.datasource, slice.file_metadata, {}});
+        source_slices.push_back(&slice);
       }
     }
-    _key_range_row_groups_tested.fetch_add(tested_row_groups, std::memory_order_relaxed);
     if (tested_row_groups != 0 && _info->profiles->counters) {
       auto& counters = *_info->profiles->counters;
       counters.key_range_row_groups_tested.fetch_add(tested_row_groups, std::memory_order_relaxed);

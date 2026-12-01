@@ -2350,8 +2350,12 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
   using family = sirius::op::membership_key_family;
 
   struct shape {
-    bool emit                        = true;
-    bool preserve_nulls              = false;
+    bool emit = true;
+    // Whether a zone map of the same key is published beside the membership filter.
+    bool zone_map       = false;
+    bool preserve_nulls = false;
+    // Whether the target's consumer asked for a range, as a scan of Parquet files does.
+    bool consumer_asks               = true;
     dynamic_filter_route_class route = dynamic_filter_route_class::scan;
     cudf::data_type storage          = kInt64;
     std::shared_ptr<recording_merge> merge;
@@ -2359,6 +2363,7 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
   publisher_fixture fixture;
   auto const publish = [&fixture](shape const& s) -> std::optional<dynamic_filter_key_range> {
     auto channel = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+    if (s.consumer_asks) { channel->request_key_ranges(); }
     std::vector<dynamic_filter_publish_plan::probe_target> targets;
     targets.push_back({.filter_set               = channel,
                        .route_class              = s.route,
@@ -2370,7 +2375,10 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
     key.storage_type   = s.storage;
     key.preserve_nulls = s.preserve_nulls;
     dynamic_filter_publish_plan plan{
-      {key}, std::move(targets), std::move(fixture.replica_spaces), {.emit_key_ranges = s.emit}};
+      {key},
+      std::move(targets),
+      std::move(fixture.replica_spaces),
+      {.emit_zone_map_filters = s.zone_map, .emit_key_ranges = s.emit}};
     if (s.merge) {
       auto policy            = merged_policy(4096);
       policy.emit_key_ranges = s.emit;
@@ -2378,10 +2386,15 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
     }
     auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
     REQUIRE(outcome.membership_filters_built == 1);
-    REQUIRE(outcome.zone_map_filters_built == 0);
+    REQUIRE(outcome.zone_map_filters_built == (s.zone_map ? 1U : 0U));
     auto const published = filters_on_column(*channel, kProbeColumnIndex);
-    REQUIRE(published.size() == 1);
-    return published.front()->key_range();
+    REQUIRE(published.size() == (s.zone_map ? 2U : 1U));
+    auto const membership = std::ranges::find_if(published, [](auto const& filter) {
+      return dynamic_cast<sirius::op::sirius_dynamic_zone_map_filter const*>(filter.get()) ==
+             nullptr;
+    });
+    REQUIRE(membership != published.end());
+    return (*membership)->key_range();
   };
 
   SECTION("the bounds of the non-null keys")
@@ -2419,6 +2432,32 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
     CHECK(*range == dynamic_filter_key_range{10957, 10959, family::date_days});
   }
 
+  SECTION("a zone map of the same key lends its bounds: the range is the same")
+  {
+    // The zone map has reduced the column already; the range is read from its two scalars.
+    fixture.add_key_column(20, /*first=*/100);
+    fixture.null_last_key_rows(0, 5);
+    auto const range = publish({.zone_map = true});
+    REQUIRE(range.has_value());
+    CHECK(*range == dynamic_filter_key_range{105, 119, family::signed_int});
+  }
+
+  SECTION("a zone map over a narrowed build carrier lends the same integers")
+  {
+    fixture.add_key_column_as(3, cudf::data_type{cudf::type_id::INT16}, /*first=*/10);
+    auto const range = publish({.zone_map = true});
+    REQUIRE(range.has_value());
+    CHECK(*range == dynamic_filter_key_range{10, 12, family::signed_int});
+  }
+
+  SECTION("a zone map of a DATE key lends its days")
+  {
+    fixture.add_date_key_column(3, /*first_day=*/10957);
+    auto const range = publish({.zone_map = true, .storage = kDays});
+    REQUIRE(range.has_value());
+    CHECK(*range == dynamic_filter_key_range{10957, 10959, family::date_days});
+  }
+
   SECTION("no range unless the policy asks for one")
   {
     fixture.add_key_column(3);
@@ -2434,7 +2473,15 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
   SECTION("no range when only a join edge reads the key")
   {
     fixture.add_key_column(3);
-    CHECK_FALSE(publish({.route = dynamic_filter_route_class::direct}).has_value());
+    CHECK_FALSE(
+      publish({.consumer_asks = false, .route = dynamic_filter_route_class::direct}).has_value());
+  }
+
+  SECTION("no range for a scan that did not ask for one")
+  {
+    // A DuckDB-native scan, or a Parquet scan that reads virtual columns, cannot use a range.
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.consumer_asks = false}).has_value());
   }
 
   SECTION("no range under a cross-rank merge, which adds the other ranks' keys")

@@ -64,6 +64,10 @@ class KeyRangeFixture : public sirius::test::GpuExecutionFixture {
     // The same keys in two files of four row groups each.
     write("probe_low.parquet", probe_rows(1, 8193));
     write("probe_high.parquet", probe_rows(8193, 16385));
+    // The same keys beside a DECIMAL(20, 2) column, which Parquet stores as a fixed-length byte
+    // array. A scan that reads such a column gives its reader no pushed-down filter.
+    write("probe_wide.parquet",
+          "SELECT k::INTEGER AS k, k::DECIMAL(20, 2) AS wide FROM range(1, 16385) t(k) ORDER BY k");
     // Keys 1..20000: the last 3616 are in no probe row group.
     write("build.parquet",
           "SELECT k::INTEGER AS k, ((k * 7919) % 16384)::INTEGER AS scattered, "
@@ -180,9 +184,67 @@ TEST_CASE_METHOD(KeyRangeFixture,
 {
   auto const files = "read_parquet([" + directory.file_literal("probe_low.parquet") + ", " +
                      directory.file_literal("probe_high.parquet") + "])";
-  // 9000..9100 lies in the first row group of the second file.
-  auto const sql =
-    "SELECT p.payload FROM " + files + " p JOIN " + build("k", 9000, 9100) + " b ON p.k = b.k";
+  SECTION("keys in one file")
+  {
+    // 9000..9100 lies in the first row group of the second file.
+    auto const sql =
+      "SELECT p.payload FROM " + files + " p JOIN " + build("k", 9000, 9100) + " b ON p.k = b.k";
+    CHECK(run(sql, 101) == skips{8, 7});
+  }
+  SECTION("keys in neither file: no file is read and nothing comes back")
+  {
+    auto const sql =
+      "SELECT p.payload FROM " + files + " p JOIN " + build("k", 17000, 17100) + " b ON p.k = b.k";
+    CHECK(run(sql, 0) == skips{8, 8});
+  }
+}
+
+TEST_CASE_METHOD(KeyRangeFixture,
+                 "a key range skips row groups of a file read without filter pushdown",
+                 "[integration][gpu_execution][dynamic_filter][key_range]")
+{
+  // The premise: `wide` is stored as a byte array, for which the scan turns reader pushdown off.
+  {
+    scoped_sirius_setting cpu(*con, "gpu_execution", false);
+    auto stored = con->Query("SELECT type FROM parquet_metadata(" +
+                             directory.file_literal("probe_wide.parquet") +
+                             ") WHERE path_in_schema = 'wide' LIMIT 1");
+    REQUIRE(stored);
+    REQUIRE_FALSE(stored->HasError());
+    REQUIRE(stored->RowCount() == 1);
+    REQUIRE(stored->Collection().GetValue(0, 0).ToString() == "FIXED_LEN_BYTE_ARRAY");
+  }
+  // The key range reads the INT32 bounds of `k` itself, so it needs no pushdown.
+  auto const sql = "SELECT p.wide FROM " + probe("probe_wide.parquet") + " p JOIN " +
+                   build("k", 5000, 5100) + " b ON p.k = b.k";
+  CHECK(run(sql, 101) == skips{8, 7});
+}
+
+// DuckDB's `schema` option names a file's columns by field id. Here it calls the file's first
+// column `k` and its second `payload`, while the file itself calls them `payload` and `k`, and
+// the file's own `k` is 0 in every row. The join must skip by the column the scan reads as `k`;
+// skipping by the statistics of the file's `k` would drop every row group and lose every row.
+TEST_CASE_METHOD(KeyRangeFixture,
+                 "a key range follows a column the scan knows by another name than the file",
+                 "[integration][gpu_execution][dynamic_filter][key_range]")
+{
+  {
+    scoped_sirius_setting cpu(*con, "gpu_execution", false);
+    run_ok(
+      "COPY (SELECT k::INTEGER AS payload, 0::INTEGER AS k FROM range(1, 16385) t(k) "
+      "ORDER BY 1) TO " +
+      directory.file_literal("renamed.parquet") +
+      " (FORMAT PARQUET, ROW_GROUP_SIZE 2048, FIELD_IDS {payload: 10, k: 11});");
+  }
+  auto const renamed = "read_parquet(" + directory.file_literal("renamed.parquet") +
+                       ", schema = MAP {10: {name: 'k', type: 'INTEGER', default_value: NULL}, "
+                       "11: {name: 'payload', type: 'INTEGER', default_value: NULL}})";
+  // The scan reads both columns in file order and so takes them by position, which is the read
+  // that returns the renamed column. With these optimizers on, the plan projects the scan and
+  // the GPU reads by the scan's names instead: a scan the range is not involved in.
+  sirius::test::disabled_optimizers_guard unprojected(*con, "unused_columns,join_filter_pushdown");
+  auto const sql = "SELECT p.k, p.payload FROM " + renamed + " p JOIN " + build("k", 5000, 5100) +
+                   " b ON p.k = b.k";
   CHECK(run(sql, 101) == skips{8, 7});
 }
 

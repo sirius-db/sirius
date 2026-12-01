@@ -673,6 +673,16 @@ class sirius_dynamic_filter_set {
    */
   void ignore_columns(std::vector<std::size_t> const& cols);
 
+  /**
+   * @brief Says that this channel's consumer can skip input by a membership filter's key range
+   *
+   * A range costs its producer one more reduction over the build keys, so a producer computes one
+   * only for a channel whose consumer asked. Call before publication.
+   */
+  void request_key_ranges() noexcept;
+
+  [[nodiscard]] bool key_ranges_requested() const noexcept;
+
   /// Filters one key binding publishes at most: one zone map and one membership filter.
   static constexpr std::size_t FILTERS_PER_BINDING = 2;
 
