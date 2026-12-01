@@ -2603,10 +2603,10 @@ void SiriusContextExtensionCallback::initialize_context()
   auto context = duckdb::make_shared_ptr<SiriusContext>();
   // Every pool Sirius owns is started in here, on whatever thread runs the LOAD.
   sirius::util::scoped_process_affinity const affinity;
-  if (affinity.widened()) {
+  if (affinity.changed()) {
     SIRIUS_LOG_INFO(
-      "SiriusContext: initializing on a thread pinned to fewer CPUs than the "
-      "process; its threads get the process's CPU set");
+      "SiriusContext: initializing with the main thread's CPU set; "
+      "new threads inherit that set");
   }
   context->initialize(config_);
   write_effective_config_file(context->get_config(), config_.get_user_config());
