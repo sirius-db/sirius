@@ -1729,11 +1729,14 @@ TEST_CASE_METHOD(fragment_fixture,
       CHECK(stream->declared_rows() == std::optional<std::uint64_t>{1'000'000});
       CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) ==
             std::vector<int>{0, 1, 2});
-      stream->set_declared_rows(1'000);
-      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0});
       auto off                    = params;
       off.admission_bytes_per_gpu = 0;
       CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, off) == candidates);
+    }
+    {
+      auto plan = plan_with(1'000);
+      CHECK(stream_of(*plan)->declared_rows() == std::optional<std::uint64_t>{1'000});
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0});
     }
     {
       // An undeclared stream plans as one row, which must not size the query from the scan.
