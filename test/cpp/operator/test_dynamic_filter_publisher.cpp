@@ -2402,34 +2402,26 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
     // Keys 100..119 with the first five nulled: 105..119 remain.
     fixture.add_key_column(20, /*first=*/100);
     fixture.null_last_key_rows(0, 5);
-    auto const range = publish({});
-    REQUIRE(range.has_value());
-    CHECK(*range == dynamic_filter_key_range{105, 119, family::signed_int});
+    CHECK(publish({}) == dynamic_filter_key_range{105, 119, family::signed_int});
   }
 
   SECTION("nulls at the upper end are left out as well")
   {
     fixture.add_key_column(20, /*first=*/-7);
     fixture.null_last_key_rows(15, 20);
-    auto const range = publish({});
-    REQUIRE(range.has_value());
-    CHECK(*range == dynamic_filter_key_range{-7, 7, family::signed_int});
+    CHECK(publish({}) == dynamic_filter_key_range{-7, 7, family::signed_int});
   }
 
   SECTION("a narrowed build carrier gives the same integers")
   {
     fixture.add_key_column_as(3, cudf::data_type{cudf::type_id::INT16}, /*first=*/10);
-    auto const range = publish({});
-    REQUIRE(range.has_value());
-    CHECK(*range == dynamic_filter_key_range{10, 12, family::signed_int});
+    CHECK(publish({}) == dynamic_filter_key_range{10, 12, family::signed_int});
   }
 
   SECTION("a DATE key counts days since the epoch")
   {
     fixture.add_date_key_column(3, /*first_day=*/10957);
-    auto const range = publish({.storage = kDays});
-    REQUIRE(range.has_value());
-    CHECK(*range == dynamic_filter_key_range{10957, 10959, family::date_days});
+    CHECK(publish({.storage = kDays}) == dynamic_filter_key_range{10957, 10959, family::date_days});
   }
 
   SECTION("a zone map of the same key lends its bounds: the range is the same")
@@ -2437,25 +2429,20 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
     // The zone map has reduced the column already; the range is read from its two scalars.
     fixture.add_key_column(20, /*first=*/100);
     fixture.null_last_key_rows(0, 5);
-    auto const range = publish({.zone_map = true});
-    REQUIRE(range.has_value());
-    CHECK(*range == dynamic_filter_key_range{105, 119, family::signed_int});
+    CHECK(publish({.zone_map = true}) == dynamic_filter_key_range{105, 119, family::signed_int});
   }
 
   SECTION("a zone map over a narrowed build carrier lends the same integers")
   {
     fixture.add_key_column_as(3, cudf::data_type{cudf::type_id::INT16}, /*first=*/10);
-    auto const range = publish({.zone_map = true});
-    REQUIRE(range.has_value());
-    CHECK(*range == dynamic_filter_key_range{10, 12, family::signed_int});
+    CHECK(publish({.zone_map = true}) == dynamic_filter_key_range{10, 12, family::signed_int});
   }
 
   SECTION("a zone map of a DATE key lends its days")
   {
     fixture.add_date_key_column(3, /*first_day=*/10957);
-    auto const range = publish({.zone_map = true, .storage = kDays});
-    REQUIRE(range.has_value());
-    CHECK(*range == dynamic_filter_key_range{10957, 10959, family::date_days});
+    CHECK(publish({.zone_map = true, .storage = kDays}) ==
+          dynamic_filter_key_range{10957, 10959, family::date_days});
   }
 
   SECTION("no range unless the policy asks for one")
@@ -2470,7 +2457,7 @@ TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its ke
     CHECK_FALSE(publish({.preserve_nulls = true}).has_value());
   }
 
-  SECTION("no range when only a join edge reads the key")
+  SECTION("no range for a join-edge target, on whose channel nothing asks")
   {
     fixture.add_key_column(3);
     CHECK_FALSE(

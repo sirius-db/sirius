@@ -20,8 +20,8 @@
 //
 // A membership filter built from a whole build side carries the smallest and largest key
 // (`dynamic_filter_key_range`). A row group whose footer statistics put every value of the probe
-// column outside that range holds no row the filter keeps, so the scan leaves it out of the read:
-// its bytes are neither fetched nor decoded. Host-only; nothing here touches the GPU.
+// column outside that range holds no row the filter keeps, so a read leaves it out: that read
+// neither fetches nor decodes it. Host-only; nothing here touches the GPU.
 
 #include "helper/logical_type.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
@@ -46,14 +46,17 @@ struct key_range_column {
   std::size_t batch_index;
   cudf::type_id type;  ///< cuDF type the scan decodes the column to
   sirius::op::dynamic_filter_key_range range;
+
+  [[nodiscard]] bool operator==(key_range_column const&) const = default;
 };
 
 /**
  * @brief The key ranges of @p filters that restrict a data column of @p plan
  *
  * One entry per filter that carries a range, does not keep NULL probe rows, and targets a column
- * the reader produces (hive partitions and virtual columns have no footer statistics). Two filters
- * on one column give two entries; a row group must pass both.
+ * the reader produces (hive partitions and virtual columns have no footer statistics) that the
+ * scan reads as a type of the range's family. Two filters on one column give two entries; a row
+ * group must pass both.
  *
  * @param returned_types The scan's DuckDB schema, indexed by `scan_plan::data_column::primary_idx`
  */

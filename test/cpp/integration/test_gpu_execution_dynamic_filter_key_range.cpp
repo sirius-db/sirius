@@ -102,6 +102,18 @@ class KeyRangeFixture : public sirius::test::GpuExecutionFixture {
            ") WHERE marker BETWEEN " + std::to_string(first) + " AND " + std::to_string(last) + ")";
   }
 
+  /// `payload` of the rows of @p source whose `k` is one of the build's keys in [first, last].
+  [[nodiscard]] std::string join_on_k(int first, int last, std::string const& source) const
+  {
+    return "SELECT p.payload FROM " + source + " p JOIN " + build("k", first, last) +
+           " b ON p.k = b.k";
+  }
+  /// The same join over the eight-row-group probe file.
+  [[nodiscard]] std::string join_on_k(int first, int last) const
+  {
+    return join_on_k(first, last, probe());
+  }
+
   /// Runs @p sql on the GPU, requires the CPU's rows, and returns what the scans skipped.
   skips run(std::string const& sql, std::size_t rows)
   {
@@ -147,21 +159,15 @@ TEST_CASE_METHOD(KeyRangeFixture,
   SECTION("keys inside one row group")
   {
     // 5000..5100 lies in row group 2 (4097..6144).
-    auto const sql =
-      "SELECT p.payload FROM " + probe() + " p JOIN " + build("k", 5000, 5100) + " b ON p.k = b.k";
-    CHECK(run(sql, 101) == skips{8, 7});
+    CHECK(run(join_on_k(5000, 5100), 101) == skips{8, 7});
   }
   SECTION("keys across a row group boundary")
   {
-    auto const sql =
-      "SELECT p.payload FROM " + probe() + " p JOIN " + build("k", 4000, 4200) + " b ON p.k = b.k";
-    CHECK(run(sql, 201) == skips{8, 6});
+    CHECK(run(join_on_k(4000, 4200), 201) == skips{8, 6});
   }
   SECTION("keys in no row group: nothing is read and nothing comes back")
   {
-    auto const sql = "SELECT p.payload FROM " + probe() + " p JOIN " + build("k", 17000, 17100) +
-                     " b ON p.k = b.k";
-    CHECK(run(sql, 0) == skips{8, 8});
+    CHECK(run(join_on_k(17000, 17100), 0) == skips{8, 8});
   }
   SECTION("a DATE key")
   {
@@ -172,9 +178,11 @@ TEST_CASE_METHOD(KeyRangeFixture,
   }
   SECTION("a static filter on the probe side still applies to the row groups read")
   {
-    auto const sql = "SELECT p.payload FROM " + probe() + " p JOIN " + build("k", 5000, 5100) +
-                     " b ON p.k = b.k WHERE p.payload % 2 = 0";
-    CHECK(run(sql, 51) == skips{8, 7});
+    CHECK(run(join_on_k(5000, 5100) + " WHERE p.payload % 2 = 0", 51) == skips{8, 7});
+  }
+  SECTION("a static filter on a scan with no row group left to read")
+  {
+    CHECK(run(join_on_k(17000, 17100) + " WHERE p.payload % 2 = 0", 0) == skips{8, 8});
   }
 }
 
@@ -187,15 +195,11 @@ TEST_CASE_METHOD(KeyRangeFixture,
   SECTION("keys in one file")
   {
     // 9000..9100 lies in the first row group of the second file.
-    auto const sql =
-      "SELECT p.payload FROM " + files + " p JOIN " + build("k", 9000, 9100) + " b ON p.k = b.k";
-    CHECK(run(sql, 101) == skips{8, 7});
+    CHECK(run(join_on_k(9000, 9100, files), 101) == skips{8, 7});
   }
   SECTION("keys in neither file: no file is read and nothing comes back")
   {
-    auto const sql =
-      "SELECT p.payload FROM " + files + " p JOIN " + build("k", 17000, 17100) + " b ON p.k = b.k";
-    CHECK(run(sql, 0) == skips{8, 8});
+    CHECK(run(join_on_k(17000, 17100, files), 0) == skips{8, 8});
   }
 }
 
@@ -241,7 +245,8 @@ TEST_CASE_METHOD(KeyRangeFixture,
                        "11: {name: 'payload', type: 'INTEGER', default_value: NULL}})";
   // The scan reads both columns in file order and so takes them by position, which is the read
   // that returns the renamed column. With these optimizers on, the plan projects the scan and
-  // the GPU reads by the scan's names instead: a scan the range is not involved in.
+  // the GPU reads by the scan's names instead, which is the file's other column with or without
+  // a range.
   sirius::test::disabled_optimizers_guard unprojected(*con, "unused_columns,join_filter_pushdown");
   auto const sql = "SELECT p.k, p.payload FROM " + renamed + " p JOIN " + build("k", 5000, 5100) +
                    " b ON p.k = b.k";
@@ -267,16 +272,12 @@ TEST_CASE_METHOD(KeyRangeFixture,
   SECTION("the switch turns it off")
   {
     scoped_sirius_setting off(*con, "enable_dynamic_filter_row_group_pruning", false);
-    auto const sql =
-      "SELECT p.payload FROM " + probe() + " p JOIN " + build("k", 5000, 5100) + " b ON p.k = b.k";
-    CHECK(run(sql, 101) == skips{0, 0});
+    CHECK(run(join_on_k(5000, 5100), 101) == skips{0, 0});
   }
   SECTION("no dynamic filter, no range")
   {
     scoped_sirius_setting off(*con, "enable_dynamic_filter", false);
-    auto const sql =
-      "SELECT p.payload FROM " + probe() + " p JOIN " + build("k", 5000, 5100) + " b ON p.k = b.k";
-    CHECK(run(sql, 101) == skips{0, 0});
+    CHECK(run(join_on_k(5000, 5100), 101) == skips{0, 0});
   }
 }
 
@@ -285,7 +286,5 @@ TEST_CASE_METHOD(KeyRangeFixture,
                  "[integration][gpu_execution][dynamic_filter][key_range]")
 {
   scoped_sirius_setting zone_maps(*con, "enable_dynamic_zone_map_filter", true);
-  auto const sql =
-    "SELECT p.payload FROM " + probe() + " p JOIN " + build("k", 5000, 5100) + " b ON p.k = b.k";
-  CHECK(run(sql, 101) == skips{8, 7});
+  CHECK(run(join_on_k(5000, 5100), 101) == skips{8, 7});
 }

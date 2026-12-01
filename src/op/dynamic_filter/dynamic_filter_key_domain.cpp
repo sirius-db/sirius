@@ -171,9 +171,6 @@ std::size_t membership_rep_bytes(membership_key_rep rep) noexcept
   return sizeof(std::int64_t);
 }
 
-namespace {
-
-/// The family of @p type if a key of it carries a range: plain signed integers or days.
 std::optional<membership_key_family> key_range_family(cudf::data_type type) noexcept
 {
   auto const domain = classify_membership_key(type);
@@ -183,6 +180,8 @@ std::optional<membership_key_family> key_range_family(cudf::data_type type) noex
   }
   return domain->family;
 }
+
+namespace {
 
 template <typename T>
 std::int64_t numeric_value(cudf::scalar const& value, ::cuda::stream_ref stream)

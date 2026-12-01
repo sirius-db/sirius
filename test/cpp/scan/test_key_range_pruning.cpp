@@ -14,23 +14,27 @@
  * limitations under the License.
  */
 
-// Which Parquet row groups a dynamic filter's key range rules out, from the footer alone.
+// Which Parquet row groups a dynamic filter's key range rules out.
 //
-// The file is written by DuckDB and its footer read by the scan, so the statistics tested are the
-// ones a real scan sees. A row group may be dropped only when the footer proves that no value of
-// the probe column lies in the range; every doubtful case has to keep it.
+// First from the footer alone: a row group may be dropped only when the footer proves that no
+// value of the probe column lies in the range, and every doubtful case has to keep it. Most
+// footers come from a file DuckDB wrote, read as a scan reads it; two come from files edited by
+// hand (key_range_footer_fixtures.hpp), for footers no ordinary writer produces. Then through the
+// scan: what a scan task reads and asks read-ahead for on each read route, and which scans ask a
+// join for a range at all.
 
 #include "sirius_context.hpp"
 
+#include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/io/parquet_io_utils.hpp>
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 
 #include <cuda/stream>
-#include <cuda_runtime_api.h>
 
 #include <catch.hpp>
 #include <duckdb.hpp>  // IWYU pragma: keep
@@ -42,6 +46,7 @@
 #include <op/scan/parquet_scan_types.hpp>
 #include <op/scan/scan_plan.hpp>
 #include <op/scan/table_scan/scan_contract.hpp>
+#include <operator/operator_test_utils.hpp>
 #include <scan/key_range_footer_fixtures.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
@@ -51,8 +56,8 @@
 #include <utils/transparent_execution_test_utils.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -71,21 +76,44 @@ constexpr auto int32 = cudf::type_id::INT32;
 constexpr auto int64 = cudf::type_id::INT64;
 constexpr auto days  = cudf::type_id::TIMESTAMP_DAYS;
 
-std::vector<cudf::size_type> const every_row_group{0, 1, 2, 3};
+using groups = std::vector<cudf::size_type>;
+groups const every_row_group{0, 1, 2, 3};
+
+constexpr dynamic_filter_key_range ints(std::int64_t min, std::int64_t max)
+{
+  return {min, max, family::signed_int};
+}
+constexpr dynamic_filter_key_range dates(std::int64_t min, std::int64_t max)
+{
+  return {min, max, family::date_days};
+}
+/// A range below every value in the test files.
+constexpr auto nowhere = ints(-50, -1);
+
+/// A scan of @p paths that returns @p columns, which are the files' first columns in order.
+std::unique_ptr<scan::parquet_ingestible_table_info> scan_of(
+  std::vector<std::string> paths,
+  std::vector<std::pair<std::string, sirius::type_id>> const& columns)
+{
+  auto info                 = std::make_unique<scan::parquet_ingestible_table_info>();
+  info->resolved_file_paths = std::move(paths);
+  for (auto const& [name, type] : columns) {
+    info->column_ids.emplace_back(info->names.size());
+    info->names.push_back(name);
+    info->returned_types.push_back(sirius::logical_type::make(type));
+  }
+  info->projected_output_count = columns.size();
+  // Large enough for every file to share one split.
+  info->approximate_batch_size = std::size_t{1} << 30;
+  return info;
+}
 
 /// The footer of the Parquet file at @p path, as a scan of the file parses it.
 std::shared_ptr<cudf::io::parquet::FileMetaData const> footer_of(std::string const& path)
 {
-  auto info                 = std::make_unique<scan::parquet_ingestible_table_info>();
-  info->resolved_file_paths = {path};
-  info->names               = {"k"};
-  info->returned_types.push_back(sirius::logical_type::make(sirius::type_id::INTEGER));
-  info->column_ids.push_back(duckdb::ColumnIndex(0));
-  info->projected_output_count = 1;
-  info->approximate_batch_size = std::size_t{1} << 30;
-  auto ingestible              = scan::make_ingestible(std::move(info));
-  auto ioctx                   = sirius::test::make_test_local_ioctx();
-  auto task                    = ingestible->next_split_provider(
+  auto ingestible = scan::make_ingestible(scan_of({path}, {{"k", sirius::type_id::INTEGER}}));
+  auto ioctx      = sirius::test::make_test_local_ioctx();
+  auto task       = ingestible->next_split_provider(
     [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
   REQUIRE(task);
   auto split = task({});
@@ -108,13 +136,11 @@ std::vector<std::uint8_t> decoded(std::string_view base64)
 /// The footer of a Parquet file held in memory, as cuDF's reader parses and normalizes it.
 cudf::io::parquet::FileMetaData footer_of_bytes(std::vector<std::uint8_t> const& file)
 {
-  // A Parquet file ends with the footer, its four-byte length and the magic "PAR1".
-  REQUIRE(file.size() >= 12);
-  std::uint32_t length = 0;
-  std::memcpy(&length, file.data() + file.size() - 8, sizeof(length));
-  REQUIRE(length <= file.size() - 12);
+  auto source = cudf::io::datasource::create(
+    cudf::host_span<std::byte const>{reinterpret_cast<std::byte const*>(file.data()), file.size()});
+  auto const footer = cudf::io::parquet::fetch_footer_to_host(*source);
   cudf::io::parquet::experimental::hybrid_scan_reader reader(
-    cudf::host_span<std::uint8_t const>{file.data() + file.size() - 8 - length, length},
+    cudf::host_span<std::uint8_t const>(footer->data(), footer->size()),
     cudf::io::parquet_reader_options{});
   return reader.parquet_metadata();
 }
@@ -239,20 +265,7 @@ struct range_only_filter final : sirius::op::sirius_dynamic_filter {
   }
 };
 
-template <typename T>
-std::vector<T> host_column(cudf::column_view column, ::cuda::stream_ref stream)
-{
-  std::vector<T> values(static_cast<std::size_t>(column.size()));
-  if (!values.empty()) {
-    REQUIRE(cudaMemcpyAsync(values.data(),
-                            column.data<T>(),
-                            values.size() * sizeof(T),
-                            cudaMemcpyDeviceToHost,
-                            stream.get()) == cudaSuccess);
-  }
-  stream.sync();
-  return values;
-}
+using sirius::test::operator_utils::copy_column_to_host;
 
 }  // namespace
 
@@ -260,31 +273,27 @@ TEST_CASE_METHOD(KeyRangeFixture,
                  "key range pruning - a range keeps the row groups whose bounds meet it",
                  "[scan][parquet][pruning][key_range]")
 {
-  using groups = std::vector<cudf::size_type>;
-
   // 3000..5000 lies in row groups 1 (2049..4096) and 2 (4097..6144).
-  CHECK(kept({{"k", int32, {3000, 5000, family::signed_int}}}) == groups{1, 2});
+  CHECK(kept({{"k", int32, ints(3000, 5000)}}) == groups{1, 2});
   // Both ends are inclusive on both sides.
-  CHECK(kept({{"k", int32, {2048, 2048, family::signed_int}}}) == groups{0});
-  CHECK(kept({{"k", int32, {2049, 2049, family::signed_int}}}) == groups{1});
-  CHECK(kept({{"k", int32, {2048, 2049, family::signed_int}}}) == groups{0, 1});
+  CHECK(kept({{"k", int32, ints(2048, 2048)}}) == groups{0});
+  CHECK(kept({{"k", int32, ints(2049, 2049)}}) == groups{1});
+  CHECK(kept({{"k", int32, ints(2048, 2049)}}) == groups{0, 1});
   // A range outside the file keeps nothing; one around it keeps everything.
-  CHECK(kept({{"k", int32, {-50, 0, family::signed_int}}}).empty());
-  CHECK(kept({{"k", int32, {8193, 1 << 30, family::signed_int}}}).empty());
-  CHECK(kept({{"k", int32, {-50, 1 << 30, family::signed_int}}}) == every_row_group);
+  CHECK(kept({{"k", int32, ints(-50, 0)}}).empty());
+  CHECK(kept({{"k", int32, ints(8193, 1 << 30)}}).empty());
+  CHECK(kept({{"k", int32, ints(-50, 1 << 30)}}) == every_row_group);
 }
 
 TEST_CASE_METHOD(KeyRangeFixture,
                  "key range pruning - INT64, narrow integer and DATE columns are read as stored",
                  "[scan][parquet][pruning][key_range]")
 {
-  using groups = std::vector<cudf::size_type>;
-
-  CHECK(kept({{"big", int64, {4'097'000, 4'097'000, family::signed_int}}}) == groups{2});
+  CHECK(kept({{"big", int64, ints(4'097'000, 4'097'000)}}) == groups{2});
   // A SMALLINT is an annotated INT32 in the file; its bounds are still plain integers.
-  CHECK(kept({{"tiny", cudf::type_id::INT16, {3, 3, family::signed_int}}}) == groups{3});
+  CHECK(kept({{"tiny", cudf::type_id::INT16, ints(3, 3)}}) == groups{3});
   // 2000-01-02 and 2000-01-03, as days since the epoch.
-  CHECK(kept({{"day", days, {10958, 10959, family::date_days}}}) == groups{1, 2});
+  CHECK(kept({{"day", days, dates(10958, 10959)}}) == groups{1, 2});
 }
 
 TEST_CASE_METHOD(KeyRangeFixture,
@@ -292,27 +301,24 @@ TEST_CASE_METHOD(KeyRangeFixture,
                  "[scan][parquet][pruning][key_range]")
 {
   // Every row group spans nearly 0..8191, so a range in the middle rules none out.
-  CHECK(kept({{"scattered", int32, {4000, 4100, family::signed_int}}}) == every_row_group);
+  CHECK(kept({{"scattered", int32, ints(4000, 4100)}}) == every_row_group);
 }
 
 TEST_CASE_METHOD(KeyRangeFixture,
                  "key range pruning - two ranges must both admit a row group",
                  "[scan][parquet][pruning][key_range]")
 {
-  using groups = std::vector<cudf::size_type>;
-
-  CHECK(kept({{"k", int32, {1, 5000, family::signed_int}},
-              {"day", days, {10958, 10960, family::date_days}}}) == groups{1, 2});
+  CHECK(kept({{"k", int32, ints(1, 5000)}, {"day", days, dates(10958, 10960)}}) == groups{1, 2});
   // A range that proves nothing does not weaken one that does.
-  CHECK(kept({{"scattered", int32, {4000, 4100, family::signed_int}},
-              {"k", int32, {7000, 7000, family::signed_int}}}) == groups{3});
+  CHECK(kept({{"scattered", int32, ints(4000, 4100)}, {"k", int32, ints(7000, 7000)}}) ==
+        groups{3});
 }
 
 TEST_CASE_METHOD(KeyRangeFixture,
                  "key range pruning - the given row groups keep their order and selection",
                  "[scan][parquet][pruning][key_range]")
 {
-  std::vector<named_range> const ranges{{"k", int32, {1, 5000, family::signed_int}}};
+  std::vector<named_range> const ranges{{"k", int32, ints(1, 5000)}};
   std::vector<cudf::size_type> const selection{3, 2, 0};
   CHECK(select(selection, ranges).row_groups == std::vector<cudf::size_type>{2, 0});
   // A row group the footer does not have cannot be ruled out by it, nor compared.
@@ -328,32 +334,29 @@ TEST_CASE_METHOD(KeyRangeFixture,
                  "[scan][parquet][pruning][key_range]")
 {
   // Every row group of `k` has bounds, whether the range rules it out or not.
-  CHECK(compared({{"k", int32, {3000, 5000, family::signed_int}}}) == 4);
-  CHECK(compared({{"scattered", int32, {4000, 4100, family::signed_int}}}) == 4);
+  CHECK(compared({{"k", int32, ints(3000, 5000)}}) == 4);
+  CHECK(compared({{"scattered", int32, ints(4000, 4100)}}) == 4);
   // Row group 0 of `gappy` is entirely NULL and has none.
-  CHECK(compared({{"gappy", int32, {5000, 5000, family::signed_int}}}) == 3);
+  CHECK(compared({{"gappy", int32, ints(5000, 5000)}}) == 3);
   // A column whose footer bounds cannot be used compares nothing.
-  CHECK(compared({{"absent", int32, {1, 2, family::signed_int}}}) == 0);
-  CHECK(compared({{"price", int32, {1, 2, family::signed_int}}}) == 0);
-  CHECK(compared({{"k", int64, {1, 2, family::signed_int}}}) == 0);
+  CHECK(compared({{"absent", int32, ints(1, 2)}}) == 0);
+  CHECK(compared({{"price", int32, ints(1, 2)}}) == 0);
+  CHECK(compared({{"k", int64, ints(1, 2)}}) == 0);
   CHECK(compared({}) == 0);
   // One usable range among several is enough, and a row group counts once.
-  CHECK(compared({{"absent", int32, {1, 2, family::signed_int}},
-                  {"k", int32, {1, 2, family::signed_int}},
-                  {"day", days, {10957, 10957, family::date_days}}}) == 4);
+  CHECK(compared({{"absent", int32, ints(1, 2)},
+                  {"k", int32, ints(1, 2)},
+                  {"day", days, dates(10957, 10957)}}) == 4);
 }
 
 TEST_CASE_METHOD(KeyRangeFixture,
                  "key range pruning - whatever the footer cannot prove keeps the row group",
                  "[scan][parquet][pruning][key_range]")
 {
-  dynamic_filter_key_range const nowhere{-50, 0, family::signed_int};
-
   SECTION("a row group without bounds")
   {
     // Row group 0 of `gappy` is entirely NULL, so the writer left its bounds out.
-    CHECK(kept({{"gappy", int32, {5000, 5000, family::signed_int}}}) ==
-          std::vector<cudf::size_type>{0, 2});
+    CHECK(kept({{"gappy", int32, ints(5000, 5000)}}) == std::vector<cudf::size_type>{0, 2});
   }
   SECTION("an unsigned column, whose bounds order differently")
   {
@@ -380,14 +383,11 @@ TEST_CASE_METHOD(KeyRangeFixture,
   }
   SECTION("a range of another family than the column")
   {
-    CHECK(kept({{"k", int32, {-50, 0, family::date_days}}}) == every_row_group);
-    CHECK(kept({{"day", days, {-50, 0, family::signed_int}}}) == every_row_group);
+    CHECK(kept({{"k", int32, dates(-50, 0)}}) == every_row_group);
+    CHECK(kept({{"day", days, ints(-50, 0)}}) == every_row_group);
     CHECK(kept({{"k", int32, {-50, 0, family::unsigned_int}}}) == every_row_group);
   }
-  SECTION("an inverted range")
-  {
-    CHECK(kept({{"k", int32, {10, 5, family::signed_int}}}) == every_row_group);
-  }
+  SECTION("an inverted range") { CHECK(kept({{"k", int32, ints(10, 5)}}) == every_row_group); }
   SECTION("no range at all") { CHECK(kept({}) == every_row_group); }
 }
 
@@ -398,19 +398,16 @@ TEST_CASE_METHOD(KeyRangeFixture,
                  "key range pruning - a range is about the column the read takes",
                  "[scan][parquet][pruning][key_range]")
 {
-  using groups = std::vector<cudf::size_type>;
-  dynamic_filter_key_range const nowhere{-50, -1, family::signed_int};
-
   SECTION("a read of every column in file order binds by position")
   {
     auto const by_position = [&](std::vector<scan::key_range_column> const& columns) {
       return select_by_position(*metadata_, every_row_group, columns).row_groups;
     };
     // The file's columns in order: k, big, tiny, day, scattered, ...
-    CHECK(by_position({{0, int32, {3000, 5000, family::signed_int}}}) == groups{1, 2});
-    CHECK(by_position({{3, days, {10958, 10958, family::date_days}}}) == groups{1});
+    CHECK(by_position({{0, int32, ints(3000, 5000)}}) == groups{1, 2});
+    CHECK(by_position({{3, days, dates(10958, 10958)}}) == groups{1});
     // Column 4 is `scattered`, whose every row group spans the same wide range.
-    CHECK(by_position({{4, int32, {4000, 4100, family::signed_int}}}) == every_row_group);
+    CHECK(by_position({{4, int32, ints(4000, 4100)}}) == every_row_group);
     CHECK(by_position({{4, int32, nowhere}}).empty());
     // A position holding another type, or none at all, proves nothing.
     CHECK(by_position({{1, int32, nowhere}}) == every_row_group);
@@ -424,8 +421,8 @@ TEST_CASE_METHOD(KeyRangeFixture,
       return scan::row_groups_within_key_ranges(*metadata_, every_row_group, columns, names)
         .row_groups;
     };
-    CHECK(by_name({{1, int32, {3000, 5000, family::signed_int}}}) == groups{1, 2});
-    CHECK(by_name({{0, days, {10958, 10958, family::date_days}}}) == groups{1});
+    CHECK(by_name({{1, int32, ints(3000, 5000)}}) == groups{1, 2});
+    CHECK(by_name({{0, days, dates(10958, 10958)}}) == groups{1});
     // The scan's type for column 0 does not fit `day`, and there is no column 2.
     CHECK(by_name({{0, int32, nowhere}}) == every_row_group);
     CHECK(by_name({{2, int32, nowhere}}) == every_row_group);
@@ -453,8 +450,8 @@ TEST_CASE_METHOD(KeyRangeFixture,
   // ones alone; 1000 is then inside one pair and outside the other.
   statistics.max_value = statistics.min_value;
   std::vector<cudf::size_type> const first{0};
-  std::vector<named_range> const inside{{"k", int32, {1000, 1000, family::signed_int}}};
-  std::vector<named_range> const beyond{{"k", int32, {5000, 5000, family::signed_int}}};
+  std::vector<named_range> const inside{{"k", int32, ints(1000, 1000)}};
+  std::vector<named_range> const beyond{{"k", int32, ints(5000, 5000)}};
 
   SECTION("under the order of the type, the current bounds are the footer's word")
   {
@@ -499,12 +496,11 @@ TEST_CASE("key range pruning - a file without a column order is read by its depr
   std::vector<cudf::size_type> const only{0};
 
   // 20 is in the file. Its current bounds, 10..10, would rule 20 out; they are not to be read.
-  auto const inside = select_by_name(footer, only, {{"k", int32, {20, 20, family::signed_int}}});
+  auto const inside = select_by_name(footer, only, {{"k", int32, ints(20, 20)}});
   CHECK(inside.row_groups == only);
   CHECK(inside.compared == 1);
   // The deprecated bounds, 10..30, still prove what they can.
-  CHECK(
-    select_by_name(footer, only, {{"k", int32, {40, 50, family::signed_int}}}).row_groups.empty());
+  CHECK(select_by_name(footer, only, {{"k", int32, ints(40, 50)}}).row_groups.empty());
 }
 
 // cuDF's reader rewrites the schema it parsed for a repeated group that carries no LIST
@@ -516,8 +512,8 @@ TEST_CASE("key range pruning - a column after a repeated group is still found",
   auto const footer =
     footer_of_bytes(decoded(sirius::test::key_range_fixtures::repeated_group_before_key));
   std::vector<cudf::size_type> const only{0};
-  dynamic_filter_key_range const absent{100, 100, family::signed_int};
-  dynamic_filter_key_range const present{20, 20, family::signed_int};
+  auto const absent  = ints(100, 100);
+  auto const present = ints(20, 20);
 
   SECTION("by name")
   {
@@ -561,30 +557,22 @@ TEST_CASE("key range pruning - a snapshot's ranges are bound to the reader's col
   sirius::op::sirius_dynamic_filter_set channel;
   auto const producer = channel.register_producer({0, 0, 0, 1, 2, 3, 3}, 1);
   channel.freeze_registration();
-  REQUIRE(producer.push_filter(0, make(dynamic_filter_key_range{5, 9, family::signed_int})));
+  REQUIRE(producer.push_filter(0, make(ints(5, 9))));
   REQUIRE(producer.push_filter(0, make(std::nullopt)));  // A filter without a range.
-  REQUIRE(producer.push_filter(
-    0, make(dynamic_filter_key_range{1, 2, family::signed_int}, /*preserve_nulls=*/true)));
-  REQUIRE(producer.push_filter(1, make(dynamic_filter_key_range{2020, 2021, family::signed_int})));
-  REQUIRE(producer.push_filter(2, make(dynamic_filter_key_range{-3, 40, family::signed_int})));
-  REQUIRE(producer.push_filter(3, make(dynamic_filter_key_range{10957, 10958, family::date_days})));
+  REQUIRE(producer.push_filter(0, make(ints(1, 2), /*preserve_nulls=*/true)));
+  REQUIRE(producer.push_filter(1, make(ints(2020, 2021))));
+  REQUIRE(producer.push_filter(2, make(ints(-3, 40))));
+  REQUIRE(producer.push_filter(3, make(dates(10957, 10958))));
   // Days against an integer family: the families do not match the column.
-  REQUIRE(producer.push_filter(3, make(dynamic_filter_key_range{1, 2, family::signed_int})));
+  REQUIRE(producer.push_filter(3, make(ints(1, 2))));
 
   auto columns = scan::key_range_columns(channel.snapshot(), plan, types);
-  REQUIRE(columns.size() == 3);
   // A snapshot promises no order among its filters.
   std::ranges::sort(columns, {}, &scan::key_range_column::batch_index);
   // The reader produces a, b, c in that order; the partition column between them is not read.
-  CHECK(columns[0].batch_index == 0);
-  CHECK(columns[0].type == int32);
-  CHECK(columns[0].range == dynamic_filter_key_range{5, 9, family::signed_int});
-  CHECK(columns[1].batch_index == 1);
-  CHECK(columns[1].type == int64);
-  CHECK(columns[1].range == dynamic_filter_key_range{-3, 40, family::signed_int});
-  CHECK(columns[2].batch_index == 2);
-  CHECK(columns[2].type == days);
-  CHECK(columns[2].range == dynamic_filter_key_range{10957, 10958, family::date_days});
+  CHECK(columns == std::vector<scan::key_range_column>{{0, int32, ints(5, 9)},
+                                                       {1, int64, ints(-3, 40)},
+                                                       {2, days, dates(10957, 10958)}});
 }
 
 namespace {
@@ -608,9 +596,7 @@ task_result decode_under_range(duckdb::Connection& con,
                                bool bulk,
                                ::cuda::stream_ref stream)
 {
-  auto const files = info->resolved_file_paths.size();
-  // Large enough for every file to share one split.
-  info->approximate_batch_size = std::size_t{1} << 30;
+  auto const files             = info->resolved_file_paths.size();
   info->sirius_dynamic_filters = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
   auto producer                = info->sirius_dynamic_filters->register_producer({0});
   auto filter                  = std::make_shared<range_only_filter>();
@@ -667,10 +653,10 @@ task_result decode_under_range(duckdb::Connection& con,
 }  // namespace
 
 // The scan itself, on each of its two read routes. The local route gives cuDF the row groups to
-// read. The bulk route, which object stores take, fetches the column chunks itself from byte ranges
-// that were planned before the filter arrived, so it has to plan them again for a file that lost
-// some of its row groups. Both must read exactly the row groups the range leaves, in whichever of
-// the split's two files they are.
+// read. The bulk route, which object stores take, fetches the column chunks itself from the byte
+// ranges the split carries for every row group it was planned with, so it has to work them out
+// again for a file that lost some of its row groups. Both must read exactly the row groups the
+// range leaves, in whichever of the split's two files they are.
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "key range pruning - both read routes read only the row groups left",
                  "[scan][parquet][pruning][key_range][integration]")
@@ -712,17 +698,13 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     }
   }
 
-  auto info                    = std::make_unique<scan::parquet_ingestible_table_info>();
-  info->resolved_file_paths    = {directory.file("low.parquet"), directory.file("high.parquet")};
-  info->names                  = {"k", "payload"};
-  info->returned_types         = {sirius::logical_type::make(sirius::type_id::INTEGER),
-                                  sirius::logical_type::make(sirius::type_id::BIGINT)};
-  info->column_ids             = {duckdb::ColumnIndex(0), duckdb::ColumnIndex(1)};
-  info->projection_ids         = {0, 1};
-  info->projected_output_count = 2;
+  auto info = scan_of({directory.file("low.parquet"), directory.file("high.parquet")},
+                      {{"k", sirius::type_id::INTEGER}, {"payload", sirius::type_id::BIGINT}});
+  // A projection: the reader is told to read `k` and `payload` by name.
+  info->projection_ids = {0, 1};
   rmm::cuda_stream stream;
-  auto const decoded_split = decode_under_range(
-    *con, std::move(info), {expected.min, expected.max, family::signed_int}, bulk, stream);
+  auto const decoded_split =
+    decode_under_range(*con, std::move(info), ints(expected.min, expected.max), bulk, stream);
 
   auto const rows = static_cast<std::size_t>(expected.last_key - expected.first_key + 1);
   CHECK(decoded_split.decoded_rows == rows);
@@ -737,8 +719,9 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   std::iota(keys.begin(), keys.end(), expected.first_key);
   std::vector<std::int64_t> payload(rows);
   std::ranges::transform(keys, payload.begin(), [](std::int32_t key) { return key * 10LL; });
-  CHECK(host_column<std::int32_t>(decoded_split.output->view().column(0), stream) == keys);
-  CHECK(host_column<std::int64_t>(decoded_split.output->view().column(1), stream) == payload);
+  auto const output = decoded_split.output->view();
+  CHECK(copy_column_to_host<std::int32_t>(output.column(0), stream) == keys);
+  CHECK(copy_column_to_host<std::int64_t>(output.column(1), stream) == payload);
 }
 
 // The scan knows the file's first column as `k` and its second as `payload`, while the file calls
@@ -763,16 +746,12 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     REQUIRE_FALSE(written->HasError());
   }
 
-  auto info                 = std::make_unique<scan::parquet_ingestible_table_info>();
-  info->resolved_file_paths = {directory.file("renamed.parquet")};
-  info->names               = {"k", "payload"};
-  info->returned_types.assign(2, sirius::logical_type::make(sirius::type_id::INTEGER));
   // Both columns in file order and no projection: the reader is given no names.
-  info->column_ids             = {duckdb::ColumnIndex(0), duckdb::ColumnIndex(1)};
-  info->projected_output_count = 2;
+  auto info = scan_of({directory.file("renamed.parquet")},
+                      {{"k", sirius::type_id::INTEGER}, {"payload", sirius::type_id::INTEGER}});
   rmm::cuda_stream stream;
   auto const decoded_split =
-    decode_under_range(*con, std::move(info), {5000, 5100, family::signed_int}, bulk, stream);
+    decode_under_range(*con, std::move(info), ints(5000, 5100), bulk, stream);
 
   // 5000..5100 lies in the row group whose first column holds 4097..6144.
   CHECK(decoded_split.decoded_rows == 2048);
@@ -781,22 +760,19 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   REQUIRE(decoded_split.output->num_columns() == 2);
   std::vector<std::int32_t> keys(2048);
   std::iota(keys.begin(), keys.end(), 4097);
-  CHECK(host_column<std::int32_t>(decoded_split.output->view().column(0), stream) == keys);
-  CHECK(host_column<std::int32_t>(decoded_split.output->view().column(1), stream) ==
+  auto const output = decoded_split.output->view();
+  CHECK(copy_column_to_host<std::int32_t>(output.column(0), stream) == keys);
+  CHECK(copy_column_to_host<std::int32_t>(output.column(1), stream) ==
         std::vector<std::int32_t>(2048, 0));
 }
 
-// A range costs the join a pass over its build keys, so only a scan that can use one asks.
+// A range costs the join a pass over its build keys, so a scan asks only if its reads skip by
+// one: a plain Parquet scan without virtual columns.
 TEST_CASE("key range pruning - a Parquet scan asks for key ranges only where it can skip by them",
           "[scan][parquet][pruning][key_range]")
 {
-  auto const scan_of = [](bool with_file_row_number) {
-    auto info                 = std::make_unique<scan::parquet_ingestible_table_info>();
-    info->resolved_file_paths = {"unread.parquet"};
-    info->names               = {"k"};
-    info->returned_types.push_back(sirius::logical_type::make(sirius::type_id::INTEGER));
-    info->column_ids.push_back(duckdb::ColumnIndex(0));
-    info->projected_output_count = 1;
+  auto const asks = [](bool with_file_row_number) {
+    auto info = scan_of({"unread.parquet"}, {{"k", sirius::type_id::INTEGER}});
     if (with_file_row_number) {
       auto const id = duckdb::MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER;
       info->column_ids.emplace_back(id);
@@ -811,9 +787,9 @@ TEST_CASE("key range pruning - a Parquet scan asks for key ranges only where it 
     auto const reader            = scan::make_ingestible(std::move(info));
     return channel->key_ranges_requested();
   };
-  CHECK(scan_of(/*with_file_row_number=*/false));
+  CHECK(asks(/*with_file_row_number=*/false));
   // A scan that returns a virtual column reads through a path that leaves the range alone.
-  CHECK_FALSE(scan_of(/*with_file_row_number=*/true));
+  CHECK_FALSE(asks(/*with_file_row_number=*/true));
   // A channel no scan has claimed, as a DuckDB-native table's is, asks for nothing.
   CHECK_FALSE(sirius::op::sirius_dynamic_filter_set{}.key_ranges_requested());
 }

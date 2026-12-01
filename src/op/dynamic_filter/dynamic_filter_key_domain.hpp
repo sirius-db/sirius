@@ -200,13 +200,22 @@ struct dynamic_filter_key_range {
 };
 
 /**
+ * @brief The family of a key of @p type if such a key carries a range, nullopt if it carries none
+ *
+ * Only the `signed_int` and `date_days` families do: their values are the integers a Parquet
+ * footer stores for the same column, so a range of them can be compared with file statistics as
+ * it is. The one list of which types carry a range, for the join that computes it and the scan
+ * that reads it.
+ */
+[[nodiscard]] std::optional<membership_key_family> key_range_family(cudf::data_type type) noexcept;
+
+/**
  * @brief The smallest and largest non-null value of @p keys, read back to the host
  *
- * Only for the `signed_int` and `date_days` families, whose values are the integers a Parquet
- * footer stores for the same column, so the range can be compared with file statistics as it is.
  * Runs one min/max reduction on @p stream and reads both results (synchronizing).
  *
- * @return nullopt for another family, an unsupported type, or a column without a non-null value
+ * @return nullopt for a type without a range (`key_range_family`) or a column without a non-null
+ * value
  */
 [[nodiscard]] std::optional<dynamic_filter_key_range> membership_key_range_of(
   cudf::column_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
@@ -218,7 +227,7 @@ struct dynamic_filter_key_range {
  * type (the zone map does), so the range costs no second pass over the column. Reads both scalars
  * (synchronizing).
  *
- * @return nullopt for another family, scalars of different types, or an invalid scalar
+ * @return nullopt for a type without a range, scalars of different types, or an invalid scalar
  */
 [[nodiscard]] std::optional<dynamic_filter_key_range> membership_key_range_of(
   cudf::scalar const& minimum, cudf::scalar const& maximum, ::cuda::stream_ref stream);

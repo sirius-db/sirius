@@ -1287,9 +1287,8 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
       // whole column, so a narrowed build publishes the same zone map a native one does.
       filters.zone_map_type = admitted_key.storage_type;
       // The key range, when a consumer asked for one. A zone map of the same key has the bounds
-      // already, so the range is read from them and the column is reduced once.
+      // already, so the range is read from them and the column is not reduced again.
       std::optional<dynamic_filter_key_range> key_range;
-      bool key_range_reduced = false;
       if (plan.emit_zone_map_filters() &&
           sirius::op::sirius_dynamic_zone_map_filter::supports(admitted_key.storage_type)) {
         nvtx_scoped_range vr{"dynfilter::build_zone_map"};
@@ -1305,8 +1304,7 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
                                   allocator_ref);
         if (min_s && max_s && min_s->is_valid(stream) && max_s->is_valid(stream)) {
           if (key_range_wanted[admitted_key_index]) {
-            key_range         = membership_key_range_of(*min_s, *max_s, stream);
-            key_range_reduced = true;
+            key_range = membership_key_range_of(*min_s, *max_s, stream);
           }
           if (col.type() != admitted_key.storage_type) {
             min_s = restore_scalar(*min_s, admitted_key.storage_type, stream, allocator_ref);
@@ -1386,7 +1384,9 @@ dynamic_filter_publication_outcome publish_dynamic_filters(
         }
         // `col` is the complete build, so its bounds cover every key the filter holds. The range is
         // an extra: running out of device memory for it must not cost the join the filter above.
-        if (key_range_wanted[admitted_key_index] && !key_range_reduced) {
+        // (Bounds that gave no range above belong to a key type without one, which this call
+        // answers before touching the column.)
+        if (key_range_wanted[admitted_key_index] && !key_range.has_value()) {
           nvtx_scoped_range vr{"dynfilter::key_range"};
           try {
             key_range = membership_key_range_of(col, stream, allocator_ref);

@@ -171,9 +171,7 @@ void bloom_all_gather_merge::leave_merges(std::size_t first, std::size_t count) 
 dynamic_filter_publication_policy merged_bloom_policy(dynamic_filter_publication_policy policy,
                                                       std::size_t bloom_keys) noexcept
 {
-  policy.emit_zone_map_filters = false;
-  // This rank's smallest and largest key say nothing of the keys the other ranks add.
-  policy.emit_key_ranges               = false;
+  policy.emit_zone_map_filters         = false;
   policy.bloom_only                    = true;
   policy.fixed_bloom_keys              = bloom_keys;
   policy.publish_when_empty_or_drained = true;

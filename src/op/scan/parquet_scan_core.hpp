@@ -204,6 +204,9 @@ class parquet_scan_core {
   // per claim; the coalescer downstream batches files and chunks row groups.
   std::atomic<std::size_t> _next_file_idx{0};
   std::atomic<std::size_t> _reader_calls{0};
+  /// Whether this scan's reads skip row groups by a dynamic filter's key range; set once, in the
+  /// constructor.
+  bool _skips_by_key_range = false;
 
   // Dynamic join filters shared with the producing hash join; null when none are wired.
   // AST-capable filters are ANDed into the parquet reader filter, and a membership filter's key
