@@ -260,13 +260,6 @@ class SiriusConnectionState : public ClientContextState {
     staged_cte_reader_proofs_.reset();
   }
 
-  /// \brief The CTE reader proofs the pre-optimize hook staged for this optimizer run, or null.
-  [[nodiscard]] std::shared_ptr<sirius::planner::delim_cte_proofs const> const&
-  staged_cte_reader_proofs() const noexcept
-  {
-    return staged_cte_reader_proofs_;
-  }
-
   /// \brief Stage the CTE reader proofs collected by the pre-optimize hook. They are kept only if
   /// the optimizer hook captures the plan of the same run (`set_captured_plan`).
   void stage_cte_reader_proofs(
@@ -464,9 +457,7 @@ class SiriusContext : public ClientContextState {
     uint64_t exists_minmax_rewrites = 0;
     // Aggregates pushed below a join that only adds group-by payload, in captured plans.
     uint64_t partial_aggregate_pushdowns = 0;
-    // Pairs of equal joins computed once as a materialized CTE, per Sirius plan built to
-    // completion. A plan that the transparent path rejects afterwards (a read-view mismatch) is
-    // still counted, and a statement planned more than once counts each time.
+    // Pairs of equal joins computed once as a materialized CTE, in captured plans.
     uint64_t equal_join_shares = 0;
     // One count per declined planning attempt, including when gpu_execution is off.
     uint64_t provider_internal_skips          = 0;

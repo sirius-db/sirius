@@ -91,9 +91,7 @@ unique_ptr<Expression> resolve(Expression const& expression, flat_tree const& tr
   return resolved ? std::move(copy) : nullptr;
 }
 
-namespace {
-
-/// The plain base-table column behind slot @p slot of @p gets column ids.
+/// The plain base-table column behind slot @p slot of the column ids of @p get.
 std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot)
 {
   auto const& ids = get.GetColumnIds();
@@ -103,6 +101,8 @@ std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::
   }
   return ids[slot].GetPrimaryIndex();
 }
+
+namespace {
 
 bool add_opaque(LogicalOperator& op, flat_tree& tree)
 {
@@ -117,9 +117,10 @@ bool add_opaque(LogicalOperator& op, flat_tree& tree)
 }
 
 /// Append the terms of the conjunction @p predicate to @p out, leaving out DuckDB's optional
-/// filters. An optional filter is a hint that is TRUE for every row the plan needs, which Sirius
-/// does not apply (`sirius::ast::from_duckdb` translates it to TRUE): leaving it out keeps two
-/// scans that differ only in such hints the same relation.
+/// filters. An optional filter is a pruning hint (sparse OR/IN zone-map hint or Top-N dynamic
+/// filter) that is TRUE for every row its branch needs; Sirius scan pruning may evaluate optional
+/// filters against chunk/row-group statistics, so callers that hoist one scan to serve multiple
+/// branches must strip optional filters not shared by every consumer.
 void add_required_terms(unique_ptr<Expression> predicate, std::vector<unique_ptr<Expression>>& out)
 {
   if (duckdb::ExpressionFilter::IsRootOptionalExpression(*predicate)) { return; }
@@ -330,12 +331,14 @@ bool flatten(LogicalOperator& op, flat_tree& tree, key_source* keys)
 /// execution path itself compares between plans (`capture_bound_read_view`), which a table
 /// function's own bind-data equality does not reliably provide (parquet's does not, even for a
 /// scan against itself). Reads of the same files can still select different rows, such as two
-/// Iceberg snapshots with different deletes, so their selector evidence must match too.
+/// Iceberg snapshots with different deletes, so their selector evidence must match too; a sampled
+/// scan (`TABLESAMPLE`) draws rows at random and never matches.
 bool same_source(duckdb::ClientContext& context,
                  duckdb::LogicalGet const& a,
                  duckdb::LogicalGet const& b)
 {
-  if (a.function.GetName() != b.function.GetName() || a.returned_types != b.returned_types ||
+  if (a.extra_info.sample_options || b.extra_info.sample_options ||
+      a.function.GetName() != b.function.GetName() || a.returned_types != b.returned_types ||
       a.names != b.names) {
     return false;
   }
@@ -396,6 +399,10 @@ bool has_signed_zero(Expression const& expression)
   if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
     return may_be_signed_zero(expression.Cast<duckdb::BoundConstantExpression>());
   }
+  if (auto const optional_child = duckdb::ExpressionFilter::GetOptionalFilterChild(expression);
+      optional_child && has_signed_zero(*optional_child)) {
+    return true;
+  }
   bool const compared = duckdb::BoundComparisonExpression::IsComparison(expression);
   bool found          = false;
   duckdb::ExpressionIterator::EnumerateChildren(expression, [&](Expression const& child) {
@@ -453,7 +460,12 @@ namespace {
 /// Leaf columns joined by `=` predicates into classes of columns that must all be equal.
 class equality_classes {
  public:
-  void join(ColumnBinding a, ColumnBinding b) { parent_[find(a)] = find(b); }
+  void join(ColumnBinding a, ColumnBinding b)
+  {
+    auto const root_a = find(a);
+    auto const root_b = find(b);
+    parent_[root_a]   = root_b;
+  }
 
   [[nodiscard]] bool same(ColumnBinding a, ColumnBinding b) { return find(a) == find(b); }
 
@@ -591,6 +603,9 @@ unique_ptr<Expression> remap_leaves(Expression const& expression,
     copy, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& ref) {
       auto& column       = ref->Cast<duckdb::BoundColumnRefExpression>();
       auto const binding = column.Binding();
+      if (binding.table_index.index >= leaf_of.size()) {
+        throw duckdb::InternalException("remap_leaves: leaf ordinal out of range");
+      }
       column.BindingMutable() =
         ColumnBinding(TableIndex(leaf_of[binding.table_index.index]), binding.column_index);
     });

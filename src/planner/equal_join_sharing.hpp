@@ -16,12 +16,12 @@
 
 #pragma once
 
-#include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 
 #include <cstddef>
 
 namespace duckdb {
+class Binder;
 class ClientContext;
 class LogicalOperator;
 }  // namespace duckdb
@@ -47,24 +47,28 @@ namespace sirius::planner {
  *
  * Fires when the first operators with other than one child below SLOT's two children are inner
  * joins or cross products over scans that hold the same rows (`flat::same_relation`), and the
- * region kept as the definition outputs every column of the other. The projection rebuilds the
- * removed region's output columns in their order, so nothing above it changes.
+ * region kept as the definition has cardinality estimates on its root and leaf scans, does not
+ * estimate more output rows than its largest leaf scan, and outputs every column of the other.
+ * Optional scan filters on the hoisted definition are intersected with the paired scans of the
+ * removed region (keeping shared static hints and stripping asymmetric or distinct Top-N dynamic
+ * filters). The projection rebuilds the removed region's output columns in their order, so nothing
+ * above it changes.
  *
  * Call after `convert_mark_joins` and before `duckdb::ColumnBindingResolver`. New table indexes
- * are above every index in @p plan and at least @p reserved_table_indices, the indexes the caller
- * keeps state for outside the plan (`delim_cte_proofs::table_index_bound`). If it throws, discard
- * the plan.
+ * are allocated from @p binder, strictly above every index already bound in @p plan (including any
+ * pre-optimizer CTE reads recorded in `delim_cte_proofs`) and leaving @p binder strictly past them
+ * for subsequent passes. If it throws, discard the plan.
  *
  * Each removed scan reads the same view as a scan the plan keeps, which read-view validation
  * accepts as a plan that reads an identical view fewer times.
  *
  * @param context The client context, used to compare the scans' read views
+ * @param binder The statement's binder, from which new table indexes are allocated
  * @param plan The optimized logical plan, edited in place
- * @param reserved_table_indices The lowest table index a new operator may take
  * @return The number of pairs of joins now computed once, 0 when nothing was rewritten
  */
 [[nodiscard]] std::size_t share_equal_joins(duckdb::ClientContext& context,
-                                            duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
-                                            duckdb::idx_t reserved_table_indices);
+                                            duckdb::Binder& binder,
+                                            duckdb::unique_ptr<duckdb::LogicalOperator>& plan);
 
 }  // namespace sirius::planner

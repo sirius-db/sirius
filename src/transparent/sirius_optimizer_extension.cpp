@@ -45,6 +45,7 @@
 #include <util/duckdb_error_message.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -456,90 +457,61 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     }
     conn_state->set_captured_original_views(
       sirius::op::scan::capture_bound_read_views(*captured, context));
-    // The subquery rewrites on @p copy; returns the subqueries the EXISTS rewrite replaced. A
-    // rewrite that fails is left out by starting over from a fresh copy. The delim reuse runs
-    // first, so its failure starts over before the EXISTS rewrite has replaced anything.
-    auto const rewrite_subqueries =
-      [&](duckdb::unique_ptr<duckdb::LogicalOperator>& copy) -> std::size_t {
-      if (plan_optimization_enabled(context,
-                                    &sirius::operator_params::enable_delim_aggregate_reuse)) {
-        try {
-          sirius::planner::reuse_delim_rows_for_subquery_aggregates(
-            context, input.optimizer.binder, copy);
-        } catch (std::exception& e) {
-          SIRIUS_LOG_WARN(
-            "Transparent execution: delim aggregate reuse failed, planning without it: {}",
-            sirius::sanitized_message(e));
-          copy = copy_logical_plan(*captured, context);
-        }
-      }
-      if (!plan_optimization_enabled(context,
-                                     &sirius::operator_params::enable_exists_minmax_rewrite)) {
-        return 0;
-      }
-      try {
-        return sirius::planner::rewrite_correlated_inequality_exists(
-          context, input.optimizer.binder, copy, gpu_memory_budget(context));
-      } catch (std::exception& e) {
-        SIRIUS_LOG_WARN(
-          "Transparent execution: EXISTS MIN/MAX rewrite failed, planning without it: {}",
-          sirius::sanitized_message(e));
-        copy = copy_logical_plan(*captured, context);
-        return 0;
-      }
-    };
-    /// What the rewrites before the partial-aggregate pushdown did to the copy.
-    struct rewrites_before_pushdown {
-      std::size_t exists_rewrites = 0;
-      std::size_t shared_joins    = 0;
-    };
-    // The subquery rewrites, then the MARK join conversion and the equal-join sharing on @p copy.
-    // A conversion or sharing that fails starts over from a fresh copy with the subquery rewrites
-    // alone.
-    auto const rewrite_before_pushdown =
-      [&](duckdb::unique_ptr<duckdb::LogicalOperator>& copy) -> rewrites_before_pushdown {
-      rewrites_before_pushdown done{rewrite_subqueries(copy), 0};
-      try {
-        // As in `create_plan`, which converts again for the plans that do not pass this hook and
-        // then finds none here. The sharing reads the SEMI and ANTI joins MARK joins become.
-        sirius::planner::convert_mark_joins(context, copy);
-        if (plan_optimization_enabled(context,
-                                      &sirius::operator_params::enable_equal_join_sharing)) {
-          auto const& proofs = conn_state->staged_cte_reader_proofs();
-          done.shared_joins  = sirius::planner::share_equal_joins(
-            context, copy, proofs ? proofs->table_index_bound() : 0);
-        }
-      } catch (std::exception& e) {
-        SIRIUS_LOG_WARN(
-          "Transparent execution: MARK join conversion or equal join sharing failed, planning "
-          "without them: {}",
-          sirius::sanitized_message(e));
-        copy = copy_logical_plan(*captured, context);
-        done = {rewrite_subqueries(copy), 0};
-      }
-      return done;
-    };
-    auto copy                     = copy_logical_plan(*captured, context);
-    auto rewrites                 = rewrite_before_pushdown(copy);
+
+    std::size_t exists_rewrites   = 0;
+    std::size_t shared_joins      = 0;
     std::size_t pushed_aggregates = 0;
-    if (plan_optimization_enabled(context,
-                                  &sirius::operator_params::enable_partial_aggregate_below_join)) {
-      try {
-        pushed_aggregates =
-          sirius::planner::push_partial_aggregates_below_joins(
-            context, input.optimizer.binder, copy, partial_aggregate_pushdown_thresholds(context))
-            .pushed;
-      } catch (std::exception& e) {
-        SIRIUS_LOG_WARN(
-          "Transparent execution: partial aggregate pushdown failed, planning without it: {}",
-          sirius::sanitized_message(e));
-        copy     = copy_logical_plan(*captured, context);
-        rewrites = rewrite_before_pushdown(copy);
-      }
-    }
+    using plan_ptr                = duckdb::unique_ptr<duckdb::LogicalOperator>;
+    using step                    = optimizer_pass_step<plan_ptr>;
+    std::array<step, 4> const steps{{
+      {"delim aggregate reuse",
+       plan_optimization_enabled(context, &sirius::operator_params::enable_delim_aggregate_reuse),
+       nullptr,
+       [&](plan_ptr& p) -> std::size_t {
+         sirius::planner::reuse_delim_rows_for_subquery_aggregates(
+           context, input.optimizer.binder, p);
+         return 0;
+       }},
+      {"EXISTS MIN/MAX rewrite",
+       plan_optimization_enabled(context, &sirius::operator_params::enable_exists_minmax_rewrite),
+       &exists_rewrites,
+       [&](plan_ptr& p) {
+         return sirius::planner::rewrite_correlated_inequality_exists(
+           context, input.optimizer.binder, p, gpu_memory_budget(context));
+       }},
+      {"MARK join conversion or equal join sharing",
+       plan_optimization_enabled(context, &sirius::operator_params::enable_equal_join_sharing),
+       &shared_joins,
+       [&](plan_ptr& p) {
+         // As in `create_plan`, which converts again for the plans that do not pass this hook and
+         // then finds none here. The sharing reads the SEMI and ANTI joins MARK joins become.
+         sirius::planner::convert_mark_joins(context, p);
+         return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
+       }},
+      {"partial aggregate pushdown",
+       plan_optimization_enabled(context,
+                                 &sirius::operator_params::enable_partial_aggregate_below_join),
+       &pushed_aggregates,
+       [&](plan_ptr& p) {
+         return sirius::planner::push_partial_aggregates_below_joins(
+                  context,
+                  input.optimizer.binder,
+                  p,
+                  partial_aggregate_pushdown_thresholds(context))
+           .pushed;
+       }},
+    }};
+    auto copy = run_optimizer_passes<plan_ptr>(
+      steps,
+      [&] { return copy_logical_plan(*captured, context); },
+      [](char const* step_name, std::exception const& e) {
+        SIRIUS_LOG_WARN("Transparent execution: {} failed, planning without it: {}",
+                        step_name,
+                        sirius::sanitized_message(e));
+      });
     // Recorded once the plan is final, so the counts describe the plan that is captured.
-    ctx->record_exists_minmax_rewrites(rewrites.exists_rewrites);
-    ctx->record_equal_join_shares(rewrites.shared_joins);
+    ctx->record_exists_minmax_rewrites(exists_rewrites);
+    ctx->record_equal_join_shares(shared_joins);
     ctx->record_partial_aggregate_pushdowns(pushed_aggregates);
     conn_state->set_captured_plan(std::move(copy));
   } catch (duckdb::NotImplementedException& e) {

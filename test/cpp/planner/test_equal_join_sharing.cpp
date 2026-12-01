@@ -17,6 +17,9 @@
 #include "op/sirius_physical_operator.hpp"
 #include "planner/equal_join_sharing.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "planner/sirius_plan_flat_tree.hpp"
+#include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
+#include "transparent/sirius_optimizer_extension.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
@@ -26,14 +29,21 @@
 #include <duckdb/main/config.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
+#include <duckdb/planner/expression/bound_constant_expression.hpp>
+#include <duckdb/planner/expression/bound_operator_expression.hpp>
+#include <duckdb/planner/expression/bound_reference_expression.hpp>
+#include <duckdb/planner/filter/table_filter_functions.hpp>
 #include <duckdb/planner/operator/logical_cteref.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/operator/logical_materialized_cte.hpp>
 #include <duckdb/planner/planner.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -97,33 +107,50 @@ void inspect(LogicalOperator const& op, std::vector<idx_t>& shared, sharing_resu
 }
 
 /// Plan and optimize @p query, then run its statement-level work inside a transaction: @p body gets
-/// the context and the unresolved, optimized plan.
+/// the context, binder, and the unresolved, optimized plan.
 template <class Body>
 void with_optimized_plan(Connection& con, std::string const& query, Body&& body)
 {
-  auto& context                = *con.context;
-  auto& config                 = DBConfig::GetConfig(context).options;
-  auto const original_disabled = config.disabled_optimizers;
-  config.disabled_optimizers.insert(OptimizerType::IN_CLAUSE);
-  config.disabled_optimizers.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
-  con.Query("BEGIN TRANSACTION");
-  try {
-    Parser parser(context);
-    parser.ParseQuery(query);
-    REQUIRE(!parser.statements.empty());
-    Planner planner(context);
-    planner.CreatePlan(std::move(parser.statements[0]));
-    REQUIRE(planner.plan);
-    Optimizer optimizer(*planner.binder, context);
-    auto plan = optimizer.Optimize(std::move(planner.plan));
-    body(context, plan);
-  } catch (...) {
-    con.Query("ROLLBACK");
-    config.disabled_optimizers = original_disabled;
-    throw;
-  }
-  con.Query("COMMIT");
-  config.disabled_optimizers = original_disabled;
+  struct plan_scope {
+    Connection& con;
+    DBConfigOptions& config;
+    set<OptimizerType> original_disabled;
+    bool committed = false;
+
+    plan_scope(Connection& c, DBConfigOptions& cfg)
+      : con(c), config(cfg), original_disabled(cfg.disabled_optimizers)
+    {
+      config.disabled_optimizers.insert(OptimizerType::IN_CLAUSE);
+      config.disabled_optimizers.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
+      con.Query("BEGIN TRANSACTION");
+    }
+    ~plan_scope()
+    {
+      if (!committed) { (void)con.Query("ROLLBACK"); }
+      config.disabled_optimizers = original_disabled;
+    }
+    plan_scope(plan_scope const&)            = delete;
+    plan_scope& operator=(plan_scope const&) = delete;
+
+    void commit()
+    {
+      committed = true;
+      con.Query("COMMIT");
+    }
+  };
+
+  auto& context = *con.context;
+  plan_scope scope{con, DBConfig::GetConfig(context).options};
+  Parser parser(context);
+  parser.ParseQuery(query);
+  REQUIRE(!parser.statements.empty());
+  Planner planner(context);
+  planner.CreatePlan(std::move(parser.statements[0]));
+  REQUIRE(planner.plan);
+  Optimizer optimizer(*planner.binder, context);
+  auto plan = optimizer.Optimize(std::move(planner.plan));
+  body(context, *planner.binder, plan);
+  scope.commit();
 }
 
 /// TPC-H q11's tables, as Parquet views (over native tables DuckDB's common-subplan optimizer
@@ -170,19 +197,28 @@ struct equal_join_fixture {
     }
   }
 
-  /// Apply the rule to @p query's optimized plan with the table-index floor @p floor, and check
-  /// that the result still resolves.
-  sharing_result share(std::string const& query, idx_t floor = 0)
+  /// Apply the rule to @p query's optimized plan and check that the result still resolves.
+  sharing_result share(std::string const& query)
   {
     INFO(query);
     sharing_result result;
-    with_optimized_plan(*con, query, [&](ClientContext& context, auto& plan) {
+    with_optimized_plan(*con, query, [&](ClientContext& context, Binder& binder, auto& plan) {
       result.before  = plan->ToString();
-      result.removed = sirius::planner::share_equal_joins(context, plan, floor);
+      result.removed = sirius::planner::share_equal_joins(context, binder, plan);
       result.after   = plan->ToString();
       std::vector<idx_t> shared;
       inspect(*plan, shared, result);
+      auto check_types_populated = [](auto const& self, LogicalOperator& op) -> void {
+        CHECK_FALSE(op.types.empty());
+        CHECK(op.types.size() == op.GetColumnBindings().size());
+        for (auto& child : op.children) {
+          self(self, *child);
+        }
+      };
+      check_types_populated(check_types_populated, *plan);
+      auto const types_snapshot = plan->types;
       plan->ResolveOperatorTypes();
+      CHECK(plan->types == types_snapshot);
       ColumnBindingResolver verifier(true);
       verifier.VisitOperator(*plan);
       ColumnBindingResolver resolver;
@@ -239,9 +275,9 @@ TEST_CASE_METHOD(equal_join_fixture,
                  "equal join sharing gives the GPU plan one scan per table of q11",
                  "[planner][equal_join_sharing]")
 {
-  with_optimized_plan(*con, q11_shape(), [](ClientContext& context, auto& plan) {
+  with_optimized_plan(*con, q11_shape(), [](ClientContext& context, Binder& binder, auto& plan) {
     // The optimizer hook shares the joins before `create_plan`.
-    REQUIRE(sirius::planner::share_equal_joins(context, plan, 0) == 1);
+    REQUIRE(sirius::planner::share_equal_joins(context, binder, plan) == 1);
     sirius::planner::sirius_physical_plan_generator generator(context);
     auto physical = generator.create_plan(std::move(plan));
     REQUIRE(physical);
@@ -270,11 +306,13 @@ TEST_CASE_METHOD(equal_join_fixture,
   CHECK(share(q11_shape("partsupp, supplier, nation",
                         "n_name = 'N7' AND n_nationkey = s_nationkey AND s_suppkey = ps_suppkey"))
           .removed == 1);
-  // Three equal columns joined by different pairs of equalities.
+  // Three equal columns joined by different pairs of equalities, with `ps_partkey` also equated so
+  // the self-join of `partsupp` and `partsupp_copy` stays non-expanding.
   auto const three = [](std::string const& equalities) {
     return "SELECT a.ps_partkey FROM partsupp a, partsupp_copy b, supplier WHERE " + equalities +
-           " UNION ALL SELECT a.ps_partkey FROM partsupp a, partsupp_copy b, supplier WHERE "
-           "a.ps_suppkey = b.ps_suppkey AND b.ps_suppkey = s_suppkey";
+           " AND a.ps_partkey = b.ps_partkey UNION ALL SELECT a.ps_partkey FROM partsupp a, "
+           "partsupp_copy b, supplier WHERE a.ps_suppkey = b.ps_suppkey AND b.ps_suppkey = "
+           "s_suppkey AND a.ps_partkey = b.ps_partkey";
   };
   CHECK(share(three("a.ps_suppkey = s_suppkey AND b.ps_suppkey = a.ps_suppkey")).removed == 1);
 }
@@ -328,13 +366,54 @@ TEST_CASE_METHOD(equal_join_fixture,
 }
 
 TEST_CASE_METHOD(equal_join_fixture,
-                 "equal join sharing takes new table indexes from at least the reserved floor",
+                 "equal join sharing takes new table indexes from the binder without collisions",
                  "[planner][equal_join_sharing]")
 {
-  constexpr idx_t floor = 100000;
-  auto const result     = share(q11_shape(), floor);
-  REQUIRE(result.removed == 1);
-  CHECK(result.lowest_new_index >= floor);
+  auto const ps   = "read_parquet(" + dir.file_literal("partsupp.parquet") + ")";
+  auto const s    = "read_parquet(" + dir.file_literal("supplier.parquet") + ")";
+  auto const n    = "read_parquet(" + dir.file_literal("nation.parquet") + ")";
+  auto const side = "SELECT s_nationkey, ps_supplycost * ps_availqty AS v FROM " + ps + ", " + s +
+                    " WHERE ps_suppkey = s_suppkey";
+  auto const query = "SELECT u.s_nationkey, n_name, sum(u.v) AS total FROM (" + side +
+                     " UNION ALL " + side + ") u JOIN " + n +
+                     " ON u.s_nationkey = n_nationkey GROUP BY u.s_nationkey, n_name";
+
+  with_optimized_plan(*con, query, [](ClientContext& context, Binder& binder, auto& plan) {
+    auto collect_indices =
+      [](auto const& self, LogicalOperator const& op, std::vector<idx_t>& out) -> void {
+      for (auto const idx : op.GetTableIndex()) {
+        out.push_back(idx.index);
+      }
+      for (auto const& child : op.children) {
+        self(self, *child, out);
+      }
+    };
+    std::vector<idx_t> before_indices;
+    collect_indices(collect_indices, *plan, before_indices);
+    REQUIRE(!before_indices.empty());
+    auto const max_before = std::ranges::max(before_indices);
+
+    auto const pre = binder.GenerateTableIndex();
+    auto copy      = sirius::transparent::copy_logical_plan(*plan, context);
+    sharing_result shared_info;
+    shared_info.removed = sirius::planner::share_equal_joins(context, binder, copy);
+    REQUIRE(shared_info.removed == 1);
+    std::vector<idx_t> shared_ctes;
+    inspect(*copy, shared_ctes, shared_info);
+    CHECK(shared_info.lowest_new_index > max_before);
+    CHECK(shared_info.lowest_new_index > pre.index);
+
+    auto const pushed = sirius::planner::push_partial_aggregates_below_joins(context, binder, copy);
+    REQUIRE(pushed.pushed == 1);
+
+    std::vector<idx_t> after_indices;
+    collect_indices(collect_indices, *copy, after_indices);
+    auto sorted = after_indices;
+    std::ranges::sort(sorted);
+    CHECK(std::ranges::adjacent_find(sorted) == sorted.end());
+    CHECK(binder.GenerateTableIndex().index > sorted.back());
+    CHECK(sorted.back() > max_before);
+  });
 }
 
 TEST_CASE_METHOD(equal_join_fixture,
@@ -385,6 +464,65 @@ TEST_CASE_METHOD(equal_join_fixture,
 }
 
 TEST_CASE_METHOD(equal_join_fixture,
+                 "equal join sharing declines expanding joins and missing cardinality estimates",
+                 "[planner][equal_join_sharing]")
+{
+  SECTION("an unkeyed many-to-many join")
+  {
+    auto const side =
+      "SELECT a.ps_partkey FROM partsupp a, partsupp_copy b, supplier "
+      "WHERE a.ps_suppkey = b.ps_suppkey AND b.ps_suppkey = s_suppkey";
+    check_declined(std::string(side) + " UNION ALL " + side);
+  }
+  SECTION("a multi-row cross product")
+  {
+    auto const side = "SELECT ps_partkey, r_name FROM partsupp CROSS JOIN region";
+    check_declined(std::string(side) + " UNION ALL " + side);
+  }
+  SECTION("missing cardinality estimate on the join root or a leaf scan")
+  {
+    with_optimized_plan(*con, q11_shape(), [](ClientContext& context, Binder& binder, auto& plan) {
+      auto copy_missing_join = sirius::transparent::copy_logical_plan(*plan, context);
+      auto clear_joins       = [](auto const& self, LogicalOperator& op) -> void {
+        if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+            op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT) {
+          op.has_estimated_cardinality = false;
+        }
+        for (auto& child : op.children) {
+          self(self, *child);
+        }
+      };
+      clear_joins(clear_joins, *copy_missing_join);
+      auto const before_join = copy_missing_join->ToString();
+      CHECK(sirius::planner::share_equal_joins(context, binder, copy_missing_join) == 0);
+      CHECK(copy_missing_join->ToString() == before_join);
+
+      auto copy_missing_scan = sirius::transparent::copy_logical_plan(*plan, context);
+      auto clear_scans       = [](auto const& self, LogicalOperator& op) -> void {
+        if (op.type == LogicalOperatorType::LOGICAL_GET) { op.has_estimated_cardinality = false; }
+        for (auto& child : op.children) {
+          self(self, *child);
+        }
+      };
+      clear_scans(clear_scans, *copy_missing_scan);
+      auto const before_scan = copy_missing_scan->ToString();
+      CHECK(sirius::planner::share_equal_joins(context, binder, copy_missing_scan) == 0);
+      CHECK(copy_missing_scan->ToString() == before_scan);
+    });
+  }
+  SECTION("allows a non-expanding cross product with a one-row scan")
+  {
+    REQUIRE_FALSE(con
+                    ->Query("COPY (SELECT 42 AS k) TO " + dir.file_literal("one_row.parquet") +
+                            " (FORMAT parquet)")
+                    ->HasError());
+    auto const one  = "read_parquet(" + dir.file_literal("one_row.parquet") + ")";
+    auto const side = "SELECT ps_partkey, k FROM partsupp CROSS JOIN " + one;
+    CHECK(share(side + " UNION ALL " + side).removed == 1);
+  }
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
                  "equal join sharing leaves joins whose rows it cannot compare alone",
                  "[planner][equal_join_sharing]")
 {
@@ -426,6 +564,24 @@ TEST_CASE_METHOD(equal_join_fixture,
       "SELECT ps_partkey FROM native_partsupp TABLESAMPLE 50% (system, 7), native_supplier "
       "WHERE ps_suppkey = s_suppkey";
     check_declined(std::string(side) + " UNION ALL " + side);
+
+    auto const sampled_union =
+      "SELECT ps_partkey FROM native_partsupp TABLESAMPLE 50% (system, 7) UNION ALL "
+      "SELECT ps_partkey FROM native_partsupp TABLESAMPLE 50% (system, 7)";
+    with_optimized_plan(*con, sampled_union, [](ClientContext& context, Binder&, auto& plan) {
+      std::vector<LogicalGet const*> gets;
+      auto collect = [&](auto const& self, LogicalOperator const& op) -> void {
+        if (op.type == LogicalOperatorType::LOGICAL_GET) { gets.push_back(&op.Cast<LogicalGet>()); }
+        for (auto const& child : op.children) {
+          self(self, *child);
+        }
+      };
+      collect(collect, *plan);
+      REQUIRE(gets.size() == 2);
+      REQUIRE(gets[0]->extra_info.sample_options != nullptr);
+      REQUIRE(gets[1]->extra_info.sample_options != nullptr);
+      CHECK_FALSE(sirius::planner::flat::same_source(context, *gets[0], *gets[1]));
+    });
   }
   SECTION("native tables, whose joins DuckDB already shares")
   {
@@ -473,24 +629,285 @@ TEST_CASE_METHOD(equal_join_fixture,
     // `< 0` compares with a DOUBLE zero, whose sign a comparison ignores.
     CHECK(share(side("0.5::DOUBLE") + " UNION ALL " + side("0.5::DOUBLE")).removed == 1);
   }
+  SECTION("inside an optional filter wrapper")
+  {
+    auto make_optional = [](double zero) {
+      auto in_expr =
+        make_uniq<BoundOperatorExpression>(ExpressionType::COMPARE_IN, LogicalType::BOOLEAN);
+      in_expr->GetChildrenMutable().push_back(
+        make_uniq<BoundReferenceExpression>(LogicalType::DOUBLE, 0));
+      in_expr->GetChildrenMutable().push_back(
+        make_uniq<BoundConstantExpression>(Value::DOUBLE(zero)));
+      return CreateOptionalFilterExpression(std::move(in_expr), LogicalType::DOUBLE);
+    };
+    auto const neg_zero = make_optional(-0.0);
+    auto const pos_zero = make_optional(0.0);
+    REQUIRE(neg_zero->Equals(*pos_zero));
+    CHECK_FALSE(sirius::planner::flat::same_expression(*neg_zero, *pos_zero));
+  }
 }
 
 TEST_CASE_METHOD(equal_join_fixture,
-                 "equal join sharing ignores an optional scan filter on one side",
+                 "equal join sharing leaves unresolved operator types untouched when declining and "
+                 "populates types on rewritten nodes",
                  "[planner][equal_join_sharing]")
 {
-  // DuckDB pushes the Top-N's dynamic filter through the join into the scan of `partsupp`, on that
-  // side only. Such a filter is a hint that keeps every row the plan needs.
+  auto count_non_empty_types = [](auto const& self, LogicalOperator const& op) -> std::size_t {
+    std::size_t n = op.types.empty() ? 0 : 1;
+    for (auto const& child : op.children) {
+      n += self(self, *child);
+    }
+    return n;
+  };
+
+  auto const declined_query =
+    q11_shape("partsupp, supplier, nation",
+              "ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND n_name = 'N8'");
+  with_optimized_plan(
+    *con, declined_query, [&](ClientContext& context, Binder& binder, auto& plan) {
+      // `copy_logical_plan` deserializes operators with empty `.types`.
+      auto copy = sirius::transparent::copy_logical_plan(*plan, context);
+      REQUIRE(count_non_empty_types(count_non_empty_types, *copy) == 0);
+      CHECK(sirius::planner::share_equal_joins(context, binder, copy) == 0);
+      CHECK(count_non_empty_types(count_non_empty_types, *copy) == 0);
+    });
+
+  with_optimized_plan(*con, q11_shape(), [&](ClientContext& context, Binder& binder, auto& plan) {
+    auto copy = sirius::transparent::copy_logical_plan(*plan, context);
+    REQUIRE(count_non_empty_types(count_non_empty_types, *copy) == 0);
+    REQUIRE(sirius::planner::share_equal_joins(context, binder, copy) == 1);
+    auto check_rewritten_types = [](auto const& self, LogicalOperator& op) -> void {
+      if (is_shared_cte(op) || op.type == LogicalOperatorType::LOGICAL_CTE_REF ||
+          (op.type == LogicalOperatorType::LOGICAL_PROJECTION && !op.children.empty() &&
+           op.children[0]->type == LogicalOperatorType::LOGICAL_CTE_REF)) {
+        CHECK_FALSE(op.types.empty());
+        CHECK(op.types.size() == op.GetColumnBindings().size());
+      }
+      for (auto& child : op.children) {
+        self(self, *child);
+      }
+    };
+    check_rewritten_types(check_rewritten_types, *copy);
+  });
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal join sharing intersects optional scan filters on the shared definition",
+                 "[planner][equal_join_sharing]")
+{
   auto const side =
     "SELECT ps_partkey, ps_availqty, ps_supplycost FROM partsupp, supplier, "
     "nation WHERE " +
     q11_where;
-  for (auto const& query :
-       {"SELECT * FROM (" + side + " ORDER BY ps_supplycost LIMIT 5) UNION ALL " + side,
-        side + " UNION ALL SELECT * FROM (" + side + " ORDER BY ps_supplycost LIMIT 5)"}) {
+
+  SECTION("strips an asymmetric Top-N dynamic filter from either side")
+  {
+    for (auto const& query :
+         {"SELECT * FROM (" + side + " ORDER BY ps_supplycost LIMIT 5) UNION ALL " + side,
+          side + " UNION ALL SELECT * FROM (" + side + " ORDER BY ps_supplycost LIMIT 5)"}) {
+      auto const result = share(query);
+      INFO(result.before);
+      INFO(result.after);
+      REQUIRE(result.before.find("optional") != std::string::npos);
+      CHECK(result.removed == 1);
+      CHECK(result.after.find("optional") == std::string::npos);
+    }
+  }
+
+  SECTION("strips distinct Top-N dynamic filters when both sides have Top-N")
+  {
+    auto const query = "SELECT * FROM (" + side +
+                       " ORDER BY ps_supplycost ASC LIMIT 5) UNION ALL "
+                       "SELECT * FROM (" +
+                       side + " ORDER BY ps_supplycost DESC LIMIT 5)";
     auto const result = share(query);
     INFO(result.before);
+    INFO(result.after);
     REQUIRE(result.before.find("optional") != std::string::npos);
     CHECK(result.removed == 1);
+    CHECK(result.after.find("optional") == std::string::npos);
+  }
+
+  SECTION("preserves identical static optional filters shared by both sides")
+  {
+    auto const sparse_or_side = side + " AND (ps_availqty = 10 OR ps_availqty = 50)";
+    auto const result         = share(sparse_or_side + " UNION ALL " + sparse_or_side);
+    INFO(result.before);
+    INFO(result.after);
+    REQUIRE(result.before.find("optional") != std::string::npos);
+    CHECK(result.removed == 1);
+    CHECK(result.after.find("optional") != std::string::npos);
+  }
+
+  SECTION("strips asymmetric optional terms inside a conjunction while keeping shared terms")
+  {
+    auto const mixed_side =
+      side + " AND ps_availqty > 0 AND (ps_availqty = 10 OR ps_availqty = 50)";
+    auto const query =
+      "SELECT * FROM (" + mixed_side + " ORDER BY ps_availqty LIMIT 5) UNION ALL " + mixed_side;
+    auto const result = share(query);
+    INFO(result.before);
+    INFO(result.after);
+    REQUIRE(result.before.find("Dynamic Filter") != std::string::npos);
+    CHECK(result.removed == 1);
+    CHECK(result.after.find("Dynamic Filter") == std::string::npos);
+    CHECK(result.after.find("optional") != std::string::npos);
+  }
+}
+
+TEST_CASE("run_optimizer_passes copies once on success and replays healthy earlier steps on throw",
+          "[planner][equal_join_sharing]")
+{
+  using step = sirius::transparent::optimizer_pass_step<std::string>;
+
+  SECTION("single copy on non-throwing path and skips disabled steps")
+  {
+    std::size_t copies = 0;
+    std::size_t s1     = 99;
+    std::size_t s2     = 99;
+    std::size_t s3     = 99;
+    std::vector<std::string> warnings;
+    std::array<step, 4> const steps{{
+      {"a",
+       true,
+       nullptr,
+       [](std::string& p) -> std::size_t {
+         p += "a";
+         return 0;
+       }},
+      {"b",
+       false,
+       &s1,
+       [](std::string& p) -> std::size_t {
+         p += "b";
+         return 5;
+       }},
+      {"c",
+       true,
+       &s2,
+       [](std::string& p) -> std::size_t {
+         p += "c";
+         return 2;
+       }},
+      {"d",
+       true,
+       &s3,
+       [](std::string& p) -> std::size_t {
+         p += "d";
+         return 3;
+       }},
+    }};
+    auto const out = sirius::transparent::run_optimizer_passes<std::string>(
+      steps,
+      [&] {
+        ++copies;
+        return std::string{"0:"};
+      },
+      [&](char const* name, std::exception const&) { warnings.emplace_back(name); });
+    CHECK(copies == 1);
+    CHECK(out == "0:acd");
+    CHECK(s1 == 0);
+    CHECK(s2 == 2);
+    CHECK(s3 == 3);
+    CHECK(warnings.empty());
+  }
+
+  SECTION("resets copy and replays only non-failed earlier steps when a step throws")
+  {
+    std::size_t copies = 0;
+    std::size_t s1     = 0;
+    std::size_t s2     = 99;
+    std::size_t s3     = 0;
+    std::vector<std::string> warnings;
+    std::array<step, 4> const steps{{
+      {"a",
+       true,
+       nullptr,
+       [](std::string& p) -> std::size_t {
+         p += "a,";
+         return 0;
+       }},
+      {"b",
+       true,
+       &s1,
+       [](std::string& p) -> std::size_t {
+         p += "b,";
+         return 4;
+       }},
+      {"c",
+       true,
+       &s2,
+       [](std::string& p) -> std::size_t {
+         p += "PARTIAL";
+         throw std::runtime_error("boom");
+         return 7;
+       }},
+      {"d",
+       true,
+       &s3,
+       [](std::string& p) -> std::size_t {
+         p += "d,";
+         return 1;
+       }},
+    }};
+    auto const out = sirius::transparent::run_optimizer_passes<std::string>(
+      steps,
+      [&] {
+        ++copies;
+        return std::string{"0:"};
+      },
+      [&](char const* name, std::exception const&) { warnings.emplace_back(name); });
+    CHECK(copies == 2);
+    CHECK(out == "0:a,b,d,");
+    CHECK(s1 == 4);
+    CHECK(s2 == 0);
+    CHECK(s3 == 1);
+    CHECK(warnings == std::vector<std::string>{"c"});
+  }
+
+  SECTION("isolates a secondary throw during replay")
+  {
+    std::size_t copies = 0;
+    std::size_t a_runs = 0;
+    std::size_t s1     = 99;
+    std::size_t s2     = 99;
+    std::vector<std::string> warnings;
+    std::array<step, 3> const steps{{
+      {"a",
+       true,
+       &s1,
+       [&](std::string& p) -> std::size_t {
+         if (++a_runs > 1) { throw std::runtime_error("replay boom"); }
+         p += "a";
+         return 2;
+       }},
+      {"b",
+       true,
+       nullptr,
+       [](std::string& p) -> std::size_t {
+         p += "b";
+         return 0;
+       }},
+      {"c",
+       true,
+       &s2,
+       [](std::string& p) -> std::size_t {
+         p += "PARTIAL";
+         throw std::runtime_error("first boom");
+         return 3;
+       }},
+    }};
+    auto const out = sirius::transparent::run_optimizer_passes<std::string>(
+      steps,
+      [&] {
+        ++copies;
+        return std::string{"0:"};
+      },
+      [&](char const* name, std::exception const&) { warnings.emplace_back(name); });
+    CHECK(copies == 3);
+    CHECK(out == "0:b");
+    CHECK(s1 == 0);
+    CHECK(s2 == 0);
+    CHECK(warnings == std::vector<std::string>{"c", "a"});
   }
 }

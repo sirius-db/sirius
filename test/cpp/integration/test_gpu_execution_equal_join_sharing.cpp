@@ -16,6 +16,8 @@
 
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <duckdb/planner/operator/logical_comparison_join.hpp>
+#include <sirius_context.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/scoped_sirius_setting.hpp>
@@ -187,8 +189,11 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
     q11_where;
   auto const top =
     "SELECT * FROM (" + side + " ORDER BY ps_supplycost, ps_partkey, ps_availqty LIMIT 5)";
+  auto const top_desc =
+    "SELECT * FROM (" + side + " ORDER BY ps_supplycost DESC, ps_partkey, ps_availqty LIMIT 5)";
   compare_shared_and_not(top + " UNION ALL " + side, true);
   compare_shared_and_not(side + " UNION ALL " + top, true);
+  compare_shared_and_not(top + " UNION ALL " + top_desc, true);
 }
 
 TEST_CASE_METHOD(EqualJoinSharingFixture,
@@ -224,4 +229,76 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
   compare_shared_and_not("WITH u AS MATERIALIZED (SELECT 1 AS one) SELECT ps_partkey FROM (" +
                            side + " UNION ALL " + side + "), u",
                          true);
+}
+
+TEST_CASE_METHOD(EqualJoinSharingFixture,
+                 "gpu_execution equal join sharing composes with partial aggregate pushdown",
+                 "[integration][gpu_execution][equal_join_sharing]")
+{
+  auto const side =
+    "SELECT s_nationkey, ps_supplycost * ps_availqty AS v "
+    "FROM partsupp, supplier WHERE ps_suppkey = s_suppkey";
+  auto const query =
+    "SELECT u.s_nationkey, n_name, sum(u.v) AS total FROM (" + std::string(side) + " UNION ALL " +
+    side + ") u JOIN nation ON u.s_nationkey = n_nationkey GROUP BY u.s_nationkey, n_name";
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  compare_gpu_vs_cpu(query);
+  auto const after = sirius::test::get_transparent_execution_stats(*con);
+  CHECK(after.equal_join_shares > before.equal_join_shares);
+  CHECK(after.partial_aggregate_pushdowns > before.partial_aggregate_pushdowns);
+}
+
+TEST_CASE_METHOD(EqualJoinSharingFixture,
+                 "sirius_optimizer_hook skips convert_mark_joins when equal join sharing is off",
+                 "[integration][gpu_execution][equal_join_sharing]")
+{
+  auto has_mark_join = [](auto const& self, duckdb::LogicalOperator const& op) -> bool {
+    if (op.type == duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+        op.Cast<duckdb::LogicalComparisonJoin>().join_type == duckdb::JoinType::MARK) {
+      return true;
+    }
+    for (auto const& child : op.children) {
+      if (self(self, *child)) { return true; }
+    }
+    return false;
+  };
+
+  auto const runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime);
+  struct global_sharing_off {
+    sirius::operator_params& params;
+    bool previous;
+    explicit global_sharing_off(sirius::operator_params& p)
+      : params(p), previous(p.enable_equal_join_sharing)
+    {
+      params.enable_equal_join_sharing = false;
+    }
+    ~global_sharing_off() { params.enable_equal_join_sharing = previous; }
+    global_sharing_off(global_sharing_off const&)            = delete;
+    global_sharing_off& operator=(global_sharing_off const&) = delete;
+  } guard{runtime->get_config().get_operator_params()};
+
+  duckdb::Connection fresh(*con->context->db);
+  auto const fresh_state = duckdb::get_sirius_connection_state(*fresh.context);
+  REQUIRE(fresh_state);
+  REQUIRE_FALSE(fresh_state->operator_overrides.has_value());
+
+  auto const ps         = "read_parquet(" + dir.file_literal("partsupp.parquet") + ")";
+  auto const s          = "read_parquet(" + dir.file_literal("supplier.parquet") + ")";
+  auto const mark_query = "SELECT ps_partkey FROM " + ps +
+                          " WHERE ps_availqty < 5 AND NOT EXISTS ("
+                          "SELECT 1 FROM " +
+                          s +
+                          " WHERE s_suppkey IS NOT DISTINCT FROM ps_suppkey AND s_nationkey = 7)";
+  auto extracted = fresh.ExtractPlan(mark_query);
+  REQUIRE(extracted);
+  REQUIRE(has_mark_join(has_mark_join, *extracted));
+
+  CHECK_FALSE(fresh_state->operator_overrides.has_value());
+  auto captured = fresh_state->take_captured_plan_if_current();
+  REQUIRE(captured);
+  CHECK(has_mark_join(has_mark_join, *captured));
+
+  sirius::test::scoped_sirius_setting off{*con, "enable_equal_join_sharing", false};
+  compare_gpu_vs_cpu(mark_query);
 }

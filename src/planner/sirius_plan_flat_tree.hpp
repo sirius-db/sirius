@@ -85,15 +85,21 @@ duckdb::unique_ptr<duckdb::Expression> resolve(duckdb::Expression const& express
 /// A plain GROUP BY of its one group.
 bool grouped_by_its_group(duckdb::LogicalAggregate const& aggregate);
 
+/// The plain base-table column behind slot @p slot of the column ids of @p get.
+std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot);
+
 /// Flatten @p op into @p tree. Operators other than inner joins, cross products, filters,
 /// projections, scans and (with @p keys) the key source become opaque leaves. A scan's filters
-/// become predicates, except DuckDB's optional filters: hints that are TRUE for every row the plan
-/// needs, which Sirius does not apply. False when a predicate or column cannot be expressed over
-/// the leaves.
+/// become predicates, except DuckDB's optional filters: pruning hints (such as sparse OR/IN
+/// zone-map hints or a Top-N's dynamic filter) that are TRUE for every row its branch needs.
+/// Leaving them out lets scans that differ only in per-branch pruning hints match, while callers
+/// that share one scan across branches must intersect or strip its optional filters. False when a
+/// predicate or column cannot be expressed over the leaves.
 bool flatten(duckdb::LogicalOperator& op, flat_tree& tree, key_source* keys);
 
 /// Whether two scans read the same view of the same source, including what selects its rows (two
-/// Iceberg snapshots of the same files are different sources).
+/// Iceberg snapshots of the same files are different sources; a sampled scan draws rows at random
+/// and never matches).
 bool same_source(duckdb::ClientContext& context,
                  duckdb::LogicalGet const& a,
                  duckdb::LogicalGet const& b);
@@ -123,13 +129,15 @@ std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_eq
 /// predicates must put the same leaf columns into the same equality classes, and their other
 /// predicates must be equal multisets under `same_predicate`. Neither the join order nor the form
 /// of the equalities matters: `a = b AND b = c` matches `a = c AND b = a`. DuckDB's optional scan
-/// filters, hints Sirius does not apply, are no predicates (`flatten` leaves them out).
+/// filters (`flatten` leaves them out) are not compared here; callers that share one scan across
+/// both trees must keep only the optional filters valid for both.
 [[nodiscard]] std::optional<std::vector<std::size_t>> same_relation(duckdb::ClientContext& context,
                                                                     flat_tree const& a,
                                                                     flat_tree const& b);
 
 /// A copy of @p expression, an expression over the canonical leaf columns of one tree, with each
-/// column `(leaf, c)` renamed `(leaf_of[leaf], c)`.
+/// column `(leaf, c)` renamed `(leaf_of[leaf], c)`. Throws `duckdb::InternalException` if any
+/// referenced leaf ordinal is out of range for @p leaf_of.
 [[nodiscard]] duckdb::unique_ptr<duckdb::Expression> remap_leaves(
   duckdb::Expression const& expression, std::span<std::size_t const> leaf_of);
 
