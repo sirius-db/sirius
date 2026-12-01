@@ -109,6 +109,11 @@ sort_boundaries sample_all_gather_boundaries::make(request const& request,
   return made;
 }
 
+std::size_t sample_all_gather_boundaries::processes() const
+{
+  return static_cast<std::size_t>(_service->world_size());
+}
+
 sort_boundaries sample_all_gather_boundaries::boundaries_from(
   std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
   std::size_t num_parts,

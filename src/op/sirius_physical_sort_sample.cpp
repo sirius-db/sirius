@@ -321,8 +321,13 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
     } else {
       size_t total_batch_count = valid_batches.size();
       size_t bytes_for_sizing  = total_sample_bytes;
+      // The plan's estimate counts every rank's rows. Behind a range exchange this rank sorts
+      // its share, so partitions sized for all of them would be that many times too small.
+      size_t const processes =
+        _cross_rank_boundaries ? std::max<size_t>(_cross_rank_boundaries->processes(), 1) : 1;
+      size_t const estimated_rows = (estimated_cardinality + processes - 1) / processes;
       if (!complete_input) {
-        total_batch_count = (estimated_cardinality + avg_rows_per_batch - 1) / avg_rows_per_batch;
+        total_batch_count = (estimated_rows + avg_rows_per_batch - 1) / avg_rows_per_batch;
         bytes_for_sizing  = avg_batch_bytes * total_batch_count;
       }
       size_t available_memory    = space->get_available_memory(stream);
