@@ -190,7 +190,7 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
   // Last: an exchange or streaming source schedules from another thread once its pipeline has a
   // creator, and a worker that finds no global state for the source drops the batch it took. An
   // exchange source notified earlier schedules nothing; it is scheduled again when its stream
-  // ends, which waits on this worker's own producer and so comes after the query starts.
+  // ends, which waits on this process's own producer and so comes after the query starts.
   for (const auto& pipeline : pipelines) {
     pipeline->set_task_creator(this);
   }

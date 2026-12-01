@@ -1474,7 +1474,7 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
         static_cast<void>(downgrade.request_downgrade(
           [gpu, bytes] { return gpu->get_available_memory() >= bytes; }));
       };
-      // SET sirius_exchange_worker can run on a DuckDB worker pinned to one CPU, and the threads
+      // SET sirius_exchange_worker can run on a DuckDB thread pinned to one CPU, and the threads
       // made here inherit its CPU set. The transport's engine thread and NIXL's listener
       // busy-poll: pinned there, they starve the DuckDB workers pinned to that CPU, and a query
       // waits forever on a task one of those workers holds.
