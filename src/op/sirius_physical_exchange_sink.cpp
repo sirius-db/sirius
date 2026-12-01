@@ -150,6 +150,17 @@ void sirius_physical_exchange_sink::set_range_boundaries(
   _boundaries = std::move(boundaries);
 }
 
+MemoryBarrierType sirius_physical_exchange_sink::input_barrier_for(
+  sirius_physical_operator const& producer) const
+{
+  // The state a table aggregation still holds is drained once its pipeline has finished
+  // (pending_state_claimable()), whatever the barrier.
+  if (producer.type == SiriusPhysicalOperatorType::HASH_GROUP_BY) {
+    return MemoryBarrierType::PARTIAL;
+  }
+  return sirius_physical_operator::input_barrier_for(producer);
+}
+
 bool sirius_physical_exchange_sink::pending_state_claimable() const
 {
   return _pending_state && _pending_state->has_unclaimed() &&

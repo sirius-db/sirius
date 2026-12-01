@@ -118,6 +118,13 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
     _pending_state = std::move(source);
   }
 
+  /// PARTIAL behind a partial aggregate, so its output is sent while the scans below it still
+  /// run; the base rule otherwise. Behind the default FULL barrier a rank first held everything
+  /// its partial aggregate made, which for a key with many groups is about the size of the
+  /// table, and spilled it before sending the first row.
+  [[nodiscard]] MemoryBarrierType input_barrier_for(
+    sirius_physical_operator const& producer) const override;
+
   std::optional<task_creation_hint> get_next_task_hint() override;
   std::unique_ptr<operator_data> get_next_task_input_data() override;
   [[nodiscard]] bool all_ports_empty() override;
