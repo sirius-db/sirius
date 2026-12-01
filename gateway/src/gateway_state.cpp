@@ -973,7 +973,16 @@ void gateway_state::add_worker(ClientContext& context, worker_spec spec)
 
   {
     std::lock_guard lock{state_mutex_};
-    auto* known         = find_registered(spec.name);
+    auto* known = find_registered(spec.name);
+    // One process under two names would get two worker numbers, and can hold one.
+    for (auto const& other : registered_) {
+      if (&other != known &&
+          (other.boot_id == spec.boot_id ||
+           (other.quack_host == spec.quack_host && other.quack_port == spec.quack_port))) {
+        throw InvalidInputException(
+          "worker %s is the process registered as %s: drop that name first", spec.name, other.name);
+      }
+    }
     auto const replaced = known != nullptr;
     if (replaced) {
       *known = spec;
