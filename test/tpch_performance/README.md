@@ -374,7 +374,9 @@ is kept beside it as `config.yml`.
 | `hot` | `cucs` | `lru` | back-to-back per query | nothing |
 
 **Config overrides come from `--profile` and `--pin parquet`.** With neither, the supplied
-YAML is used unchanged; otherwise the runner can write `effective_config.yml`.
+YAML is used unchanged; otherwise the runner can write `effective_config.yml`. Either way, Sirius
+writes the configuration it resolved at startup (every named value, plus defaults and the values it
+derived from the machine) to `<bench>/resolved_config.yaml`.
 
 The runner requests dataset-file eviction once at startup, even when `--profile` is omitted. `cold` keeps the
 *connection* (and so the GPU context and compiled plans) — it targets caches, not the process.
@@ -405,7 +407,7 @@ runner registers views over those keys.
 
 Key flags:
 - `--scale-factor SF` — dataset scale used to render Q11's `0.0001 / SF` threshold. Pass it explicitly; omission defaults to SF1 with a warning for rollout compatibility.
-- `--data-source parquet|duckdb` — input source/format (default `parquet`). `parquet`: `--input` is a directory of TPC-H parquet files (scanned via `read_parquet` → `GPU_PARQUET_SCAN`). `duckdb`: `--input` is a single `.duckdb` file whose native tables are scanned via the GPU-native `seq_scan` → `GPU_DUCKDB_NATIVE_SCAN`. Works in all modes (incl. `nsys-profile`), and `--pin` works for both. (This is the harness's own 2-value flag — see the disambiguation note below, distinct from the legacy shell `--data-source`.)
+- `--data-source parquet|duckdb|iceberg` — input source/format (default `parquet`). `parquet`: `--input` is a directory of TPC-H parquet files (scanned via `read_parquet` → `GPU_PARQUET_SCAN`). `duckdb`: `--input` is a single `.duckdb` file whose native tables are scanned via the GPU-native `seq_scan` → `GPU_DUCKDB_NATIVE_SCAN`. Works in all modes (incl. `nsys-profile`), and `--pin` works for both. (This is the harness's own 2-value flag — see the disambiguation note below, distinct from the legacy shell `--data-source`.) `iceberg`: `--input` is the `catalog.schema` of an Iceberg REST catalog and `--catalog-setup FILE` names a SQL file that attaches it (`CREATE SECRET ...; ATTACH ...`); the file holds credentials, so keep it outside the repository. It runs before Sirius is loaded, which keeps its statements out of `sirius.log`, so it cannot create `SIRIUS_S3` secrets. Needs the httpfs, avro and iceberg extensions installed. Serial runs without `--pin` or `--precmd` only.
 - `--engine gpu|cpu|both` — which engine to benchmark.
 - `--iterations N` — per-query iteration count.
 - `--profile cold|lukewarm|hot` (optional) — cache state to measure; see "Profiles" above. When given it overrides `cache.mode` / `cache.eviction` in `--config`; when omitted the config is left alone.
