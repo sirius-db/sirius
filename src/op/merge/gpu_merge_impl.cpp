@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <format>
+#include <iterator>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -253,7 +254,7 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
   int num_group_cols,
   const std::vector<cudf::aggregation::Kind>& aggregates,
   int num_carried,
-  const carried_row_order& carried_order,
+  std::span<carried_selector const> selectors,
   ::cuda::stream_ref stream,
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info,
@@ -281,13 +282,7 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
       "`num columns = num_group_cols + num aggregates + num_carried` not true in "
       "`merge_grouped_aggregate()`");
   }
-  if (std::ranges::any_of(carried_order.positions, [&](cudf::size_type position) {
-        return position < 0 || position >= num_carried;
-      })) {
-    throw std::runtime_error(
-      "`carried_order` names a column outside the carried columns in "
-      "`merge_grouped_aggregate()`");
-  }
+  detail::require_valid_selectors(selectors, layout.num_carried(), "merge_grouped_aggregate");
   // Partials of sorted input batches are themselves sorted, and with a table pinned in key order
   // they cover consecutive key ranges. When the hash partitions upstream kept their input order
   // (they do for sorted input), ordering the partials by their first key then makes the
@@ -336,8 +331,8 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
     }
   }
 
-  // cudf::distinct keeps an arbitrary row, which only an unordered list may take.
-  if (aggregates.empty() && num_carried > 0 && num_group_cols > 0 && carried_order.empty()) {
+  // cudf::distinct keeps an arbitrary row, which only a lone any-row selector may take.
+  if (aggregates.empty() && num_group_cols > 0 && detail::keeps_any_row(selectors)) {
     auto deduped =
       detail::aggregate_carried_columns_only(concatenated->view(), num_group_cols, stream, mr);
     SIRIUS_LOG_DEBUG(
@@ -468,11 +463,9 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
 
   std::vector<cudf::size_type> carried(static_cast<std::size_t>(num_carried));
   std::iota(carried.begin(), carried.end(), static_cast<cudf::size_type>(layout.carried_column(0)));
-  std::optional<detail::carried_row_selector> row_selector;
-  if (num_carried > 0) {
-    row_selector = detail::append_carried_row_selector(
-      requests, concatenated->view().select(carried), carried_order, stream, mr);
-  }
+  auto const carried_partials = concatenated->view().select(carried);
+  auto const row_selectors =
+    detail::append_carried_selector_requests(requests, carried_partials, selectors, stream, mr);
 
   // Call cudf groupby and populate output columns
   auto groupby_result = grpby_obj.aggregate(requests, stream, mr);
@@ -490,28 +483,16 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
     output_cols.push_back(std::move(groupby_result.second[i].results[0]));
   }
 
-  if (row_selector) {
-    // Every carried column of a partial row came from one input row, so gathering them all by one
-    // selector keeps them from one row.
-    auto carried_columns = detail::gather_carried_columns(
-      concatenated->view().select(carried),
-      *row_selector,
-      groupby_result.second[row_selector->request_idx].results.front()->view(),
-      stream,
-      mr);
-    SIRIUS_LOG_DEBUG(
-      "merge_grouped_agg: gathered {} carried column(s) by {} ({} batches, {} rows in, {} groups)",
-      num_carried,
-      carried_order.empty()
-        ? std::string{"MIN row position"}
-        : std::format("MIN rank under {} order key(s)", carried_order.positions.size()),
-      input.size(),
-      concatenated->num_rows(),
-      carried_columns.front()->size());
-    for (auto& column : carried_columns) {
-      output_cols.push_back(std::move(column));
-    }
-  }
+  // Every carried column of one selector in a partial row came from one input row, so gathering
+  // them all by that selector keeps them from one row.
+  std::ranges::move(detail::gather_carried_block(carried_partials,
+                                                 selectors,
+                                                 row_selectors,
+                                                 groupby_result.second,
+                                                 "merge_grouped_agg",
+                                                 stream,
+                                                 mr),
+                    std::back_inserter(output_cols));
 
   // Create the output data batch
   auto output_table = std::make_unique<cudf::table>(std::move(output_cols));

@@ -228,7 +228,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
       cudf_aggregate_idx,
       cudf_aggregate_struct_col_indices,
       carried.inputs,
-      carried.order,
+      carried.selectors,
       stream,
       *space,
       batch_telemetry(),

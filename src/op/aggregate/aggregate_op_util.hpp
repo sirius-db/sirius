@@ -219,6 +219,7 @@ struct first_slot {
   cudf::size_type input_idx{-1};  ///< Child column whose value this slot carries
   std::size_t carried_idx{};      ///< Position in the carried block that follows the partials
   std::vector<order_key> order;   ///< Row order that picks the carried row; empty: any row
+  std::optional<cudf::size_type> eligibility;  ///< BOOLEAN child column a winner holds true in
 };
 
 /**
@@ -265,8 +266,8 @@ class grouped_aggregate_layout {
   /**
    * @brief Whether final slot order and types need no post-merge projection
    *
-   * HUGEINT carrier widening is checked separately against the runtime columns. Order keys after
-   * the FIRST columns make it false.
+   * HUGEINT carrier widening is checked separately against the runtime columns. Order keys or
+   * eligibility columns after the FIRST columns make it false.
    */
   [[nodiscard]] bool matches_output(std::span<aggregate_slot const> slots) const noexcept;
 
@@ -323,25 +324,26 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
   const duckdb::vector<std::unique_ptr<sirius::ast::node>>& expressions);
 
 /**
- * @brief The columns a grouped aggregate carries after its partials, and the order that picks them
+ * @brief The columns a grouped aggregate carries after its partials, and their selectors
  */
 struct carried_block_layout {
-  /// Child column at each carried position: each FIRST input at its `carried_idx`, then the keys of
-  /// `order`
+  /// Child column at each carried position: each FIRST input at its `carried_idx`, then the order
+  /// keys and eligibility columns that a selector does not already carry
   std::vector<int> inputs;
-  /// The row order of the ordered FIRSTs, over positions in `inputs`; empty when none is ordered
-  carried_row_order order;
+  /// The row choices; their positions partition the positions of `inputs`
+  std::vector<carried_selector> selectors;
 };
 
 /**
  * @brief The layout of the carried block of @p aggregate_slots
  *
- * Every ordered `first_slot` must carry the same order, whose keys are appended once.
- *
- * @throw sirius::internal_exception if two `first_slot`s carry different non-empty orders
+ * A `first_slot` with an order or an eligibility column shares a selector with every slot whose
+ * order and eligibility equal its own. A `first_slot` with neither joins the first selector without
+ * eligibility, or a single any-row selector when there is none. A selector's key or eligibility
+ * column that one of its own positions already carries reads that position; any other is appended.
  *
  * @param aggregate_slots One entry per aggregate expression
- * @return The carried inputs, in carried-block order, and their row order
+ * @return The carried inputs, in carried-block order, and their selectors
  */
 carried_block_layout make_carried_block_layout(std::span<aggregate_slot const> aggregate_slots);
 

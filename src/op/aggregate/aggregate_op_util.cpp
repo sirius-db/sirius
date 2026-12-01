@@ -42,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 
 namespace sirius {
@@ -58,20 +59,6 @@ namespace {
   throw std::runtime_error(detail.empty()
                              ? std::format("Unsupported aggregate function: {}", name)
                              : std::format("Unsupported aggregate function: {} {}", name, detail));
-}
-
-// The width of make_carried_block_layout(slots).inputs, without building it.
-std::size_t carried_column_count(std::span<aggregate_slot const> slots) noexcept
-{
-  std::size_t count    = 0;
-  std::size_t num_keys = 0;
-  for (auto const& slot : slots) {
-    if (auto const* first = std::get_if<first_slot>(&slot)) {
-      ++count;
-      if (num_keys == 0) { num_keys = first->order.size(); }
-    }
-  }
-  return count + num_keys;
 }
 
 }  // namespace
@@ -106,7 +93,7 @@ bool is_wide_integer_sum(sirius::aggregate_id id, sirius::logical_type const& in
 grouped_aggregate_layout::grouped_aggregate_layout(std::size_t num_keys,
                                                    std::size_t num_partials,
                                                    std::span<aggregate_slot const> slots)
-  : grouped_aggregate_layout(num_keys, num_partials, carried_column_count(slots))
+  : grouped_aggregate_layout(num_keys, num_partials, make_carried_block_layout(slots).inputs.size())
 {
 }
 
@@ -131,8 +118,9 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
   const duckdb::vector<std::unique_ptr<sirius::ast::node>>& expressions)
 {
   CudfAggregateDefinitions result;
-  duckdb::vector<sirius::logical_type> carried_types;
-  duckdb::vector<sirius::logical_type> order_key_types;
+  std::size_t first_count = 0;
+  // The type of every child column a FIRST reads, for the carried block's types.
+  std::unordered_map<int, sirius::logical_type> carried_types;
 
   // 1. Extract group_idx from groups_p
   for (const auto& group : groups_p) {
@@ -161,6 +149,9 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
     }
     if (fid != sirius::aggregate_id::first && !aggr.order().empty()) {
       throw_unsupported_aggregate(fid, "with an ORDER BY");
+    }
+    if (fid != sirius::aggregate_id::first && aggr.filtered()) {
+      throw_unsupported_aggregate(fid, "with a FILTER");
     }
 
     // Handle AVG specially: it expands into SUM + COUNT_VALID
@@ -245,28 +236,25 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
     // FIRST adds no cuDF aggregation; it reads input_idx into the carried block.
     if (fid == sirius::aggregate_id::first) {
       auto const& modifiers = aggr.order();
-      if (children.size() != 1 + modifiers.size() ||
+      if (children.size() != 1 + modifiers.size() + (aggr.filtered() ? 1 : 0) ||
           !std::ranges::all_of(children, [](auto const& child) { return child->is_reference(); })) {
         throw_unsupported_aggregate(fid, "over anything but column references");
       }
       auto const column = [&](std::size_t i) {
         return static_cast<cudf::size_type>(children[i]->as_reference().column_index);
       };
-      first_slot slot{.input_idx = column(0), .carried_idx = carried_types.size()};
+      for (std::size_t i = 0; i < children.size(); ++i) {
+        carried_types.try_emplace(column(i), children[i]->return_type());
+      }
+      first_slot slot{.input_idx = column(0), .carried_idx = first_count++};
       for (std::size_t i = 0; i < modifiers.size(); ++i) {
         auto const [column_order, null_precedence] = to_cudf_sort_order(modifiers[i]);
         slot.order.push_back(order_key{.input_idx       = column(i + 1),
                                        .column_order    = column_order,
                                        .null_precedence = null_precedence});
       }
-      // One ordered FIRST's keys are appended; make_carried_block_layout checks the others match.
-      if (order_key_types.empty()) {
-        for (std::size_t i = 1; i < children.size(); ++i) {
-          order_key_types.push_back(children[i]->return_type());
-        }
-      }
+      if (aggr.filtered()) { slot.eligibility = column(children.size() - 1); }
       result.aggregate_slots.push_back(std::move(slot));
-      carried_types.push_back(aggr.return_type());
       continue;
     }
 
@@ -306,17 +294,13 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
       result.local_types.push_back(aggr.return_type());
     }
   }
-  // Throws for FIRSTs under different orders, so the operator refuses them when it is built.
-  [[maybe_unused]] auto const block = make_carried_block_layout(result.aggregate_slots);
-  carried_types.insert(carried_types.end(), order_key_types.begin(), order_key_types.end());
-  D_ASSERT(carried_types.size() == block.inputs.size());
+  auto const block  = make_carried_block_layout(result.aggregate_slots);
   auto const layout = grouped_aggregate_layout{
-    result.group_idx.size(), result.cudf_aggregates.size(), result.aggregate_slots};
+    result.group_idx.size(), result.cudf_aggregates.size(), block.inputs.size()};
   D_ASSERT(result.local_types.size() == layout.carried_column(0));
-  result.local_types.insert(
-    result.local_types.begin() + static_cast<std::ptrdiff_t>(layout.carried_column(0)),
-    carried_types.begin(),
-    carried_types.end());
+  for (auto const column : block.inputs) {
+    result.local_types.push_back(carried_types.at(column));
+  }
   D_ASSERT(result.local_types.size() == layout.num_columns());
 
   return result;
@@ -325,27 +309,64 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
 carried_block_layout make_carried_block_layout(std::span<aggregate_slot const> aggregate_slots)
 {
   carried_block_layout block;
-  std::vector<order_key> const* order = nullptr;
+  std::vector<first_slot const*> firsts;
   for (auto const& slot : aggregate_slots) {
-    auto const* first = std::get_if<first_slot>(&slot);
-    if (first == nullptr) { continue; }
-    D_ASSERT(first->carried_idx == block.inputs.size());
-    block.inputs.push_back(first->input_idx);
-    if (first->order.empty()) { continue; }
-    if (order == nullptr) {
-      order = &first->order;
-    } else if (first->order != *order) {
-      throw sirius::internal_exception(
-        "make_carried_block_layout: two FIRSTs carry different ORDER BYs in one aggregate");
+    if (auto const* first = std::get_if<first_slot>(&slot)) {
+      D_ASSERT(first->carried_idx == block.inputs.size());
+      block.inputs.push_back(first->input_idx);
+      firsts.push_back(first);
     }
   }
-  if (order != nullptr) {
-    for (auto const& key : *order) {
-      block.order.positions.push_back(static_cast<cudf::size_type>(block.inputs.size()));
-      block.order.column_order.push_back(key.column_order);
-      block.order.null_precedence.push_back(key.null_precedence);
-      block.inputs.push_back(key.input_idx);
+
+  // The slot whose order and eligibility each selector takes, parallel to block.selectors.
+  std::vector<first_slot const*> rules;
+  auto const join = [&](std::size_t position, auto const& accepts) {
+    auto const index =
+      static_cast<std::size_t>(std::ranges::find_if(rules, accepts) - rules.begin());
+    if (index == rules.size()) {
+      rules.push_back(firsts[position]);
+      block.selectors.emplace_back();
     }
+    block.selectors[index].positions.push_back(static_cast<cudf::size_type>(position));
+  };
+  auto const constrained = [](first_slot const& first) {
+    return !first.order.empty() || first.eligibility.has_value();
+  };
+  // Constrained slots open their selectors before an unconstrained slot can open an any-row one.
+  for (std::size_t position = 0; position < firsts.size(); ++position) {
+    auto const& first = *firsts[position];
+    if (!constrained(first)) { continue; }
+    join(position, [&](first_slot const* rule) {
+      return rule->order == first.order && rule->eligibility == first.eligibility;
+    });
+  }
+  // An unconstrained FIRST may take any row, but not NULL where a group has no eligible row.
+  for (std::size_t position = 0; position < firsts.size(); ++position) {
+    if (constrained(*firsts[position])) { continue; }
+    join(position, [](first_slot const* rule) { return !rule->eligibility.has_value(); });
+  }
+
+  for (std::size_t index = 0; index < block.selectors.size(); ++index) {
+    auto& selector = block.selectors[index];
+    std::ranges::sort(selector.positions);
+    // Only this selector's gather moves its row's values, so only its own positions are reused.
+    auto const position_of = [&](cudf::size_type column) {
+      auto const reused = std::ranges::find_if(selector.positions, [&](cudf::size_type position) {
+        return block.inputs[static_cast<std::size_t>(position)] == column;
+      });
+      if (reused != selector.positions.end()) { return *reused; }
+      auto const appended = static_cast<cudf::size_type>(block.inputs.size());
+      block.inputs.push_back(column);
+      selector.positions.push_back(appended);
+      return appended;
+    };
+    auto const& rule = *rules[index];
+    for (auto const& key : rule.order) {
+      selector.order.positions.push_back(position_of(key.input_idx));
+      selector.order.column_order.push_back(key.column_order);
+      selector.order.null_precedence.push_back(key.null_precedence);
+    }
+    if (rule.eligibility) { selector.eligibility = position_of(*rule.eligibility); }
   }
   return block;
 }

@@ -19,8 +19,8 @@
 // lowers count(*) FILTER to count(mask), so these cases prove the mask-to-null lowering on the
 // real GPU path: every compare_gpu_vs_cpu query runs once on the GPU with a no-fallback
 // assertion and once on DuckDB CPU, then compares results. Rejected shapes (DISTINCT other than
-// COUNT(DISTINCT), and first, with FILTER) are asserted to take the plan-time transparent CPU
-// fallback instead.
+// COUNT(DISTINCT), and ungrouped first, with FILTER) are asserted to take the plan-time transparent
+// CPU fallback instead.
 
 #include <catch.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>

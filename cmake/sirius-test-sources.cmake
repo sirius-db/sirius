@@ -168,6 +168,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
     test/cpp/integration/test_gpu_execution_distinct_aggregate_fallback.cpp
+    test/cpp/integration/test_gpu_execution_row_selectors.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_key_range.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_native.cpp

@@ -1292,25 +1292,53 @@ TEST_CASE_METHOD(DistinctFixture,
   compare_gpu_vs_cpu("SELECT avg(v ORDER BY t) FROM dist_ord");
 }
 
+TEST_CASE_METHOD(DistinctFixture,
+                 "gpu_execution ordered FIRSTs under two ORDER BYs run on the GPU",
+                 "[integration][gpu_execution][distinct][aggregate][row_selector]")
+{
+  // `s` is distinct within each group, so the second order names one row too.
+  compare_gpu_vs_cpu("SELECT k, first(v ORDER BY t), first(v ORDER BY s) FROM dist_ord GROUP BY k");
+  // LAST decodes to a FIRST under the reversed order. Every group's smallest `t` is unique, and its
+  // last row is a NULL `t` row or a unique largest.
+  compare_gpu_vs_cpu("SELECT k, first(v ORDER BY t), last(v ORDER BY t) FROM dist_ord GROUP BY k");
+}
+
+TEST_CASE_METHOD(DistinctFixture,
+                 "gpu_execution FIRST with a FILTER runs on the GPU",
+                 "[integration][gpu_execution][distinct][aggregate][row_selector]")
+{
+  // The CPU answer is (1, NULL) (2, 20) (3, 30) (NULL, NULL). A route that ignored the filter would
+  // return (1, 10).
+  compare_gpu_vs_cpu("SELECT k, first(v) FILTER (WHERE v > 15) FROM dist_fd GROUP BY k");
+}
+
+TEST_CASE_METHOD(DistinctFixture,
+                 "gpu_execution arg_min_null with its own ORDER BY runs on the GPU",
+                 "[integration][gpu_execution][distinct][aggregate][row_selector]")
+{
+  // `w` breaks the ties on `t`: DuckDB keeps v 20 and v 50, where decoding the sort key as the
+  // whole order would keep v 10 and v 40.
+  run_ok(
+    "CREATE TABLE dist_argmin AS SELECT * FROM (VALUES (1, 5, 3, 10), (1, 5, 1, 20), "
+    "(1, 7, 0, 30), (2, 5, 9, 40), (2, 5, 2, 50)) x(k, t, w, v);");
+  run_ok("CHECKPOINT;");
+  compare_gpu_vs_cpu(
+    "SELECT k, arg_min_null(v, create_sort_key(t, 'ASC NULLS LAST') ORDER BY w) FROM dist_argmin "
+    "GROUP BY k");
+}
+
 //===----------------------------------------------------------------------===//
 // Guarded shapes: plan-time CPU fallback, not a result divergence
 //===----------------------------------------------------------------------===//
 
 TEST_CASE_METHOD(DistinctFixture,
-                 "gpu_execution ordered FIRST with a different ORDER BY falls back at plan time",
-                 "[integration][gpu_execution][distinct][aggregate]")
-{
-  // One carried row per group cannot answer two row orders.
-  expect_plan_fallback_matches_cpu(
-    "SELECT k, first(v ORDER BY t), first(v ORDER BY s) FROM dist_ord GROUP BY k");
-}
-
-TEST_CASE_METHOD(DistinctFixture,
-                 "gpu_execution exported ordered FIRST state falls back at plan time",
+                 "gpu_execution exported ordered or FILTERed FIRST state falls back at plan time",
                  "[integration][gpu_execution][distinct][aggregate]")
 {
   expect_plan_fallback_matches_cpu(
     "SELECT k, first(v ORDER BY t) EXPORT_STATE AS s FROM dist_ord GROUP BY k");
+  expect_plan_fallback_matches_cpu(
+    "SELECT k, first(v) FILTER (WHERE v > 15) EXPORT_STATE AS s FROM dist_fd GROUP BY k");
 }
 
 TEST_CASE_METHOD(DistinctFixture,
@@ -1328,16 +1356,6 @@ TEST_CASE_METHOD(DistinctFixture,
   // The smallest and the largest `t` are unique, so both CPU runs agree.
   expect_plan_fallback_matches_cpu("SELECT first(v ORDER BY t) FROM dist_ord");
   expect_plan_fallback_matches_cpu("SELECT last(v ORDER BY t NULLS FIRST) FROM dist_ord");
-}
-
-TEST_CASE_METHOD(DistinctFixture,
-                 "gpu_execution FIRST and LAST over one ORDER BY fall back at plan time",
-                 "[integration][gpu_execution][distinct][aggregate]")
-{
-  // LAST decodes to a FIRST under the reversed order, and one carried row cannot answer two orders.
-  // Every group's smallest `t` is unique, and its last row is a NULL `t` row or a unique largest.
-  expect_plan_fallback_matches_cpu(
-    "SELECT k, first(v ORDER BY t), last(v ORDER BY t) FROM dist_ord GROUP BY k");
 }
 
 TEST_CASE_METHOD(DistinctFixture,
@@ -1382,39 +1400,13 @@ TEST_CASE_METHOD(DistinctFixture,
 }
 
 TEST_CASE_METHOD(DistinctFixture,
-                 "gpu_execution FIRST with a FILTER falls back at plan time",
-                 "[integration][gpu_execution][distinct][aggregate]")
-{
-  // The CPU answer is (1, NULL) (2, 20) (3, 30) (NULL, NULL). A route that ignored the filter would
-  // return (1, 10), so a result comparison alone would also catch the defect. FIRST does not skip
-  // NULLs, so the mask-to-null lowering used by supported filtered aggregates cannot answer it.
-  expect_plan_fallback_matches_cpu(
-    "SELECT k, first(v) FILTER (WHERE v > 15) FROM dist_fd GROUP BY k");
-}
-
-TEST_CASE_METHOD(DistinctFixture,
                  "gpu_execution ungrouped FIRST with a FILTER falls back at plan time",
                  "[integration][gpu_execution][distinct][aggregate]")
 {
   // Only v = 30 passes the filter, so the CPU answer is deterministic. Ignoring the filter would
-  // return whichever row comes first. Pins `main`'s refusal of every aggregate FILTER, kept for
-  // when it lifts.
+  // return whichever row comes first. The ungrouped operator has no carried block for the FILTER
+  // mask.
   expect_plan_fallback_matches_cpu("SELECT first(v) FILTER (WHERE v > 25) FROM dist_fd");
-}
-
-TEST_CASE_METHOD(DistinctFixture,
-                 "gpu_execution arg_min_null with its own ORDER BY falls back at plan time",
-                 "[integration][gpu_execution][distinct][aggregate]")
-{
-  // `w` breaks the ties on `t`: DuckDB keeps v 20 and v 50, where decoding the sort key as the
-  // whole order would keep v 10 and v 40.
-  run_ok(
-    "CREATE TABLE dist_argmin AS SELECT * FROM (VALUES (1, 5, 3, 10), (1, 5, 1, 20), "
-    "(1, 7, 0, 30), (2, 5, 9, 40), (2, 5, 2, 50)) x(k, t, w, v);");
-  run_ok("CHECKPOINT;");
-  expect_plan_fallback_matches_cpu(
-    "SELECT k, arg_min_null(v, create_sort_key(t, 'ASC NULLS LAST') ORDER BY w) FROM dist_argmin "
-    "GROUP BY k");
 }
 
 TEST_CASE_METHOD(DistinctFixture,
