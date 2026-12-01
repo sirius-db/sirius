@@ -262,7 +262,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::unary_op const& alt,
   auto const ast_op_count = alt.cudf_ast_op_count();
 
   if (_policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
-      (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)) {
+      joins_ast(ast_op_count, mode)) {
     auto child        = evaluate(*alt.child, evaluation_mode::AST);
     auto build_output = [&](expr_ref const& produced) -> evaluate_result {
       return evaluate_result(compose(produced, {&child}));
@@ -362,7 +362,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
   auto const floating = floating_comparison(alt.probe->return_type(), alt.probe->return_type());
   if (!constant_lookup &&
       (floating || (_policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
-                    (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)))) {
+                    joins_ast(ast_op_count, mode)))) {
     D_ASSERT(!alt.values.empty());
 
     // `x IN (a, b)` is `x = a OR x = b` under Kleene logic, so a match stays TRUE when another

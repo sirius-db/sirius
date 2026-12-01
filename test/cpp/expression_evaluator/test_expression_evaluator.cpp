@@ -21,6 +21,8 @@
 #include <utils/utils.hpp>
 
 // sirius
+#include "cudf/compute_column_compat.hpp"
+
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <data/data_batch_utils.hpp>
@@ -4630,6 +4632,105 @@ TEMPLATE_TEST_CASE("Long constant IN lists preserve membership semantics under e
     REQUIRE(valid[i] == expected_valid);
     if (expected_valid) CHECK(bool(values[i]) == (matches != negated != wrapped));
   }
+}
+
+// Short IN lists stay fused into the enclosing AST, so an OR of many of them, or one long list
+// with a nonconstant entry, lowers to more inputs than NVRTC compiles into one JIT kernel.
+TEST_CASE("AST_JIT splits expressions with too many operators for one kernel",
+          "[expression_evaluator][in_list][large_in_list]")
+{
+  auto& space         = *get_default_gpu_space();
+  auto mr             = get_resource_ref(space);
+  auto stream         = cudf::get_default_stream();
+  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const many_lists = GENERATE(true, false);
+  auto const int_type   = logical_type::make(type_id::INTEGER);
+  auto constant         = [&](int v) {
+    return std::make_unique<ast_node>(sirius::ast::constant{sirius::value{v}, int_type});
+  };
+
+  // Many lists: 25 lists, list j holding 1000 * j + i for i < max_ast_in_list_size.
+  // One list: 3 * i for i < 400, plus the column y.
+  constexpr int lists     = 25;
+  constexpr int long_list = 400;
+  auto const short_list   = static_cast<int>(exp_executor::max_ast_in_list_size);
+  std::unique_ptr<ast_node> expr;
+  if (many_lists) {
+    std::vector<std::unique_ptr<ast_node>> disjuncts;
+    for (int j = 0; j < lists; ++j) {
+      std::vector<std::unique_ptr<ast_node>> list;
+      for (int i = 0; i < short_list; ++i)
+        list.push_back(constant(1000 * j + i));
+      disjuncts.push_back(make_in(make_ref_typed(0, int_type), std::move(list), false));
+    }
+    expr = make_conj(sirius::ast::conjunction::kind::op_or, std::move(disjuncts));
+  } else {
+    std::vector<std::unique_ptr<ast_node>> list;
+    for (int i = 0; i < long_list; ++i)
+      list.push_back(constant(3 * i));
+    list.push_back(make_ref_typed(1, int_type));
+    expr = make_in(make_ref_typed(0, int_type), std::move(list), false);
+  }
+  REQUIRE(expr->cudf_ast_op_count() > exp_executor::max_ast_jit_op_count);
+  auto const matches = [&](int x, int y) {
+    if (many_lists) return x >= 0 && x / 1000 < lists && x % 1000 < short_list;
+    return (x >= 0 && x % 3 == 0 && x / 3 < long_list) || x == y;
+  };
+
+  std::vector<std::optional<int32_t>> const xs{
+    0, 15, 16, 24015, 25000, 3, 1197, 1200, 7, std::nullopt};
+  std::vector<std::optional<int32_t>> const ys{1, 1, 1, 1, 1, 1, 1, 1, 7, 5};
+  auto const cudf_type = sirius::require_cudf_type(int_type);
+  auto x               = make_nullable_rep_column<int32_t>(space, cudf_type, xs, 0);
+  auto y               = make_nullable_rep_column<int32_t>(space, cudf_type, ys, 0);
+
+  exp_executor evaluator(*expr, mr, stream, sirius::expression_query_policy{strategy}, 1);
+  auto output       = evaluator.evaluate(cudf::table_view{{x->view(), y->view()}});
+  auto const values = copy_column_to_host<int8_t>(output->view().column(0));
+  auto const valid  = copy_valids_to_host(output->view().column(0));
+  REQUIRE(values.size() == xs.size());
+  for (std::size_t i = 0; i < xs.size(); ++i) {
+    CAPTURE(strategy, many_lists, i);
+    REQUIRE(valid[i] == xs[i].has_value());
+    if (xs[i]) CHECK(bool(values[i]) == matches(*xs[i], *ys[i]));
+  }
+  // Each short list is still fused into its own AST.
+  if (strategy == exp_strategy_enum::AST_JIT && many_lists) {
+    CHECK(evaluator.ast_jit_evaluation_count_for_testing() == lists);
+  }
+}
+
+// cuDF's JIT cache keeps a kernel whose compilation failed and reports the failure to every later
+// caller as std::future_error. The kernel's shape is unique to this test because the failure stays
+// in the process-wide cache.
+TEST_CASE("A cached JIT compilation failure is reported as an internal exception",
+          "[expression_evaluator][ast_jit][large_in_list]")
+{
+  auto& space = *get_default_gpu_space();
+  auto mr     = get_resource_ref(space);
+  auto stream = cudf::get_default_stream();
+  auto input  = make_nullable_rep_column<int64_t>(
+    space, cudf::data_type{cudf::type_id::INT64}, {std::optional<int64_t>{2}, std::nullopt}, 0);
+
+  // x = 2 OR x = 7 OR ... over 777 literals, far more kernel inputs than NVRTC compiles.
+  std::vector<std::unique_ptr<cudf::numeric_scalar<int64_t>>> literals;
+  cudf::ast::tree tree;
+  auto const& column                 = tree.emplace<cudf::ast::column_reference>(0);
+  cudf::ast::expression const* chain = nullptr;
+  for (int64_t i = 0; i < 777; ++i) {
+    literals.push_back(
+      std::make_unique<cudf::numeric_scalar<int64_t>>(5 * i + 2, true, stream, mr));
+    auto const& literal = tree.emplace<cudf::ast::literal>(*literals.back());
+    auto const& equal =
+      tree.emplace<cudf::ast::operation>(cudf::ast::ast_operator::EQUAL, column, literal);
+    chain = chain ? &tree.emplace<cudf::ast::operation>(
+                      cudf::ast::ast_operator::NULL_LOGICAL_OR, *chain, equal)
+                  : &equal;
+  }
+  cudf::table_view const table{{input->view()}};
+  REQUIRE_THROWS(sirius::cudf_compat::compute_column_jit(table, *chain, stream, mr));
+  REQUIRE_THROWS_AS(sirius::cudf_compat::compute_column_jit(table, *chain, stream, mr),
+                    sirius::internal_exception);
 }
 
 TEST_CASE("a constant of an unsupported scalar type names the type",
