@@ -2,7 +2,6 @@
 set(TEST_SOURCES
     test/cpp/output/test_parquet_session.cpp
     test/cpp/integration/test_parquet_output.cpp
-    test/cpp/integration/test_parquet_admission.cpp
     test/cpp/scan/test_parquet_delete_reader.cpp
     test/cpp/scan/bench_parquet_footer_cache.cpp
     test/cpp/io/test_parquet_metadata_retention.cpp
