@@ -111,8 +111,8 @@ class sort_key_sample {
    * @param batch_id Names the batch.
    * @param sorted_keys Key columns of the sorted batch, on @p space's GPU.
    * @param batch_bytes Size of the whole batch.
-   * @param space Memory space of the batch. Rows of earlier batches are thinned on its GPU when
-   * the stride doubles.
+   * @param space Memory space of the batch. When the stride doubles, the rows of earlier batches
+   * are thinned in host memory, or on this GPU for keys that are neither fixed-width nor strings.
    * @param stream Stream of the calling task. Synchronized before this returns.
    */
   void add(std::uint64_t batch_id,
@@ -132,6 +132,10 @@ class sort_key_sample {
   //! Their bytes. While no add() is running: at most max_key_bytes(), or those of one row a batch
   //! if that is more.
   [[nodiscard]] std::size_t host_key_bytes() const;
+
+  //! How often a batch's key rows were thinned in host memory, with no GPU work. Fixed-width and
+  //! string keys are; the rows of other keys go to the GPU and back.
+  [[nodiscard]] std::size_t pieces_thinned_on_host() const;
 
   //! Later add() calls keep nothing.
   void close() noexcept { _closed.store(true, std::memory_order_release); }
@@ -155,6 +159,8 @@ class sort_key_sample {
     std::vector<std::shared_ptr<piece const>> pieces;
     std::vector<std::unique_ptr<rmm::device_buffer>> buffers;
     std::vector<std::unique_ptr<cudf::table>> thinned;
+    //! Metadata of the tables whose rows were thinned in host memory first.
+    std::vector<std::unique_ptr<std::vector<std::uint8_t>>> metadata;
   };
 
   //! The kept rows, copied to @p space's GPU.
@@ -189,6 +195,7 @@ class sort_key_sample {
   std::size_t _held_bytes        = 0;  //!< Their bytes.
   std::size_t _rows_at_stride    = 0;  //!< Key rows once every piece is at _stride.
   std::size_t _batches_with_rows = 0;  //!< The least key rows that can be kept: one a batch.
+  std::size_t _thinned_on_host   = 0;  //!< Guarded by _mutex.
   std::atomic<bool> _closed{false};
 };
 

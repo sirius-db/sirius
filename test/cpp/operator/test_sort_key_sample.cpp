@@ -289,8 +289,89 @@ TEST_CASE("Sort key sample thins long keys until their bytes fit, whatever the o
   }
   CHECK(forward.stride() == stride);
   CHECK(backward.stride() == stride);
+  CHECK(forward.pieces_thinned_on_host() > 0);
+  CHECK(backward.pieces_thinned_on_host() > 0);
   CHECK(kept_long_keys(forward, *space) == expected);
   CHECK(kept_long_keys(backward, *space) == expected);
+}
+
+TEST_CASE("Sort key sample thins keys with nulls in host memory", "[sort_key_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const stream                  = cudf::get_default_stream();
+  auto const mr                      = get_resource_ref(*space);
+  constexpr std::size_t max_key_rows = 64;
+  std::vector<run> const runs{{0, 200}, {1000, 60}, {2000, 500}};
+  auto const stride = smallest_stride(runs, max_key_rows);
+  REQUIRE(stride > 4);
+
+  // An INT32 key and a string key. Some rows are null in one, some in the other, and some
+  // strings are empty.
+  auto const number = [](run const& r, std::size_t row) {
+    return r.first + static_cast<std::int32_t>(row);
+  };
+  auto const text = [&](run const& r, std::size_t row) {
+    return row % 5 == 0 ? std::string{} : "key-" + std::to_string(number(r, row));
+  };
+  auto const number_valid = [](std::size_t row) { return row % 3 != 0; };
+  auto const text_valid   = [](std::size_t row) { return row % 7 != 0; };
+
+  sort_key_sample sample(max_key_rows);
+  for (auto const& r : runs) {
+    std::vector<std::int32_t> numbers(r.rows);
+    std::vector<std::string> texts(r.rows);
+    std::vector<bool> numbers_valid(r.rows);
+    std::vector<bool> texts_valid(r.rows);
+    for (std::size_t row = 0; row < r.rows; ++row) {
+      numbers[row]       = number(r, row);
+      texts[row]         = text(r, row);
+      numbers_valid[row] = number_valid(row);
+      texts_valid[row]   = text_valid(row);
+    }
+    auto const number_batch = make_numeric_batch_with_nulls<std::int32_t>(
+      *space, numbers, numbers_valid, cudf::type_id::INT32);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::make_unique<cudf::column>(
+      sirius::get_cudf_table_view(*number_batch).column(0), stream, mr));
+    columns.push_back(with_nulls(make_string_column(texts, stream, mr), texts_valid, stream, mr));
+    auto const batch = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                               *space,
+                                               stream,
+                                               sirius::telemetry::batch_telemetry_info{});
+    add(sample, *batch, *space);
+  }
+  REQUIRE(sample.stride() == stride);
+  // The first batch was taken at a smaller stride and thinned as the others arrived.
+  CHECK(sample.pieces_thinned_on_host() > 0);
+
+  // One table a batch, in the order the batches were made.
+  auto const keys = sample.on_device(*space, stream);
+  REQUIRE(keys.tables.size() == runs.size());
+  for (std::size_t position = 0; position < runs.size(); ++position) {
+    auto const& r     = runs[position];
+    auto const& table = keys.tables[position];
+    REQUIRE(table.num_columns() == 2);
+    auto const numbers       = copy_column_to_host<std::int32_t>(table.column(0));
+    auto const numbers_valid = copy_validity_to_host(table.column(0));
+    auto const texts         = copy_column_to_host<std::string>(table.column(1));
+    auto const texts_valid   = copy_validity_to_host(table.column(1));
+    std::size_t kept_row     = 0;
+    for (auto row = sort_key_sample::first_kept_row(r.rows, stride); row < r.rows; row += stride) {
+      REQUIRE(kept_row < numbers.size());
+      CHECK(numbers_valid[kept_row] == number_valid(row));
+      CHECK(texts_valid[kept_row] == text_valid(row));
+      if (number_valid(row)) { CHECK(numbers[kept_row] == number(r, row)); }
+      if (text_valid(row)) { CHECK(texts[kept_row] == text(r, row)); }
+      ++kept_row;
+    }
+    CHECK(kept_row == numbers.size());
+    CHECK(kept_row == texts.size());
+    CHECK(static_cast<std::size_t>(table.column(0).null_count()) ==
+          static_cast<std::size_t>(std::count(numbers_valid.begin(), numbers_valid.end(), false)));
+    CHECK(static_cast<std::size_t>(table.column(1).null_count()) ==
+          static_cast<std::size_t>(std::count(texts_valid.begin(), texts_valid.end(), false)));
+  }
 }
 
 TEST_CASE("Sort key sample keeps a row of every batch shorter than the stride, whatever the order",

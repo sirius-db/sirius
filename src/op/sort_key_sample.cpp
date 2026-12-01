@@ -34,10 +34,43 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <format>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace sirius::op {
+
+namespace {
+
+//! Bytes in host memory. They are not zeroed when made: what follows writes them.
+class host_bytes {
+ public:
+  host_bytes() = default;
+  explicit host_bytes(std::size_t size)
+    : _bytes(size != 0 ? std::make_unique_for_overwrite<std::uint8_t[]>(size) : nullptr),
+      _size(size)
+  {
+  }
+
+  [[nodiscard]] std::uint8_t* data() noexcept { return _bytes.get(); }
+  [[nodiscard]] std::uint8_t const* data() const noexcept { return _bytes.get(); }
+  [[nodiscard]] std::size_t size() const noexcept { return _size; }
+
+  [[nodiscard]] host_bytes copy() const
+  {
+    host_bytes copied(_size);
+    if (_size != 0) { std::memcpy(copied.data(), data(), _size); }
+    return copied;
+  }
+
+ private:
+  std::unique_ptr<std::uint8_t[]> _bytes;
+  std::size_t _size = 0;
+};
+
+}  // namespace
 
 struct sort_key_sample::piece {
   std::uint64_t batch_id = 0;
@@ -45,9 +78,9 @@ struct sort_key_sample::piece {
   std::size_t bytes      = 0;  //!< Bytes of the batch.
   std::size_t stride     = 1;  //!< Stride the key rows were taken at.
   std::size_t key_rows   = 0;
-  //! The key rows as cudf::pack() wrote them, the data copied to the host.
+  //! The key rows in the layout of cudf::pack(), the data in host memory.
   std::unique_ptr<std::vector<std::uint8_t>> metadata;
-  std::vector<std::uint8_t> data;
+  host_bytes data;
 };
 
 namespace {
@@ -67,27 +100,212 @@ std::unique_ptr<cudf::column> row_indices(std::size_t first,
   return cudf::sequence(static_cast<cudf::size_type>(count), init, increment, stream, mr);
 }
 
+//! Which of the key rows kept at one stride are kept at a larger one: first, first + step, ...
+struct thinned_rows {
+  std::size_t first = 0;
+  std::size_t step  = 1;
+
+  //! How many of @p held rows these are.
+  [[nodiscard]] std::size_t count(std::size_t held) const noexcept
+  {
+    return held > first ? 1 + (held - first - 1) / step : 0;
+  }
+};
+
 //! Of the key rows a batch of @p rows rows keeps at stride @p from, those it keeps at the larger
 //! stride @p to.
 //! @throws std::logic_error unless both are powers of two and @p to is not the smaller.
-std::unique_ptr<cudf::table> thin(cudf::table_view keys,
-                                  std::size_t rows,
-                                  std::size_t from,
-                                  std::size_t to,
-                                  ::cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+thinned_rows rows_to_keep(std::size_t rows, std::size_t from, std::size_t to)
 {
   if (!std::has_single_bit(from) || !std::has_single_bit(to) || to < from) {
     throw std::logic_error(
       std::format("[sort_key_sample] cannot thin key rows of stride {} to stride {}", from, to));
   }
   // Kept row i is input row first_kept_row(rows, from) + i * from.
-  auto const step = to / from;
-  auto const first =
+  return {
     (sort_key_sample::first_kept_row(rows, to) - sort_key_sample::first_kept_row(rows, from)) /
-    from;
-  auto index = row_indices(first, step, static_cast<std::size_t>(keys.num_rows()), stream, mr);
+      from,
+    to / from};
+}
+
+//! The rows @p keep of @p keys, taken on the GPU.
+std::unique_ptr<cudf::table> thin(cudf::table_view keys,
+                                  thinned_rows keep,
+                                  ::cuda::stream_ref stream,
+                                  rmm::device_async_resource_ref mr)
+{
+  auto index =
+    row_indices(keep.first, keep.step, static_cast<std::size_t>(keys.num_rows()), stream, mr);
   return cudf::gather(keys, index->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+}
+
+//! Key rows in the layout of cudf::pack(), in host memory.
+struct host_rows {
+  std::unique_ptr<std::vector<std::uint8_t>> metadata;
+  host_bytes data;
+};
+
+//! cudf::pack() starts every buffer at a multiple of this.
+constexpr std::size_t packed_alignment = 64;
+
+constexpr std::size_t aligned(std::size_t bytes) noexcept
+{
+  return (bytes + packed_alignment - 1) / packed_alignment * packed_alignment;
+}
+
+/**
+ * @brief The rows @p keep of key rows held in host memory, taken there with no GPU work.
+ *
+ * Handles fixed-width and string columns, with or without nulls. The result is laid out as
+ * cudf::pack() would lay those rows out.
+ *
+ * @return std::nullopt for a column of another type or layout; the caller then takes the rows on
+ * the GPU.
+ */
+std::optional<host_rows> thin_on_host(std::vector<std::uint8_t> const& metadata,
+                                      host_bytes const& data,
+                                      thinned_rows keep)
+{
+  // The views point into host memory. They are only read here, never handed to the GPU.
+  auto const held  = cudf::unpack(metadata.data(), data.data());
+  auto const count = keep.count(static_cast<std::size_t>(held.num_rows()));
+  if (count == 0) { return std::nullopt; }
+  auto const row = [&](std::size_t kept) { return keep.first + kept * keep.step; };
+
+  struct layout {
+    std::size_t width           = 0;  //!< Of a fixed-width value; 0 for strings.
+    std::size_t offset_width    = 0;  //!< Of a string offset.
+    std::size_t chars           = 0;  //!< Bytes of the kept strings.
+    std::uint8_t const* values  = nullptr;
+    std::uint8_t const* offsets = nullptr;
+    std::size_t values_at       = 0;
+    std::size_t offsets_at      = 0;
+    std::size_t mask_at         = 0;
+  };
+  auto const offset_at = [](layout const& column, std::size_t index) {
+    if (column.offset_width == sizeof(std::int32_t)) {
+      std::int32_t value;
+      std::memcpy(&value, column.offsets + index * sizeof(value), sizeof(value));
+      return static_cast<std::size_t>(value);
+    }
+    std::int64_t value;
+    std::memcpy(&value, column.offsets + index * sizeof(value), sizeof(value));
+    return static_cast<std::size_t>(value);
+  };
+
+  auto const mask_bytes = aligned((count + 31) / 32 * sizeof(cudf::bitmask_type));
+  std::vector<layout> columns;
+  columns.reserve(static_cast<std::size_t>(held.num_columns()));
+  std::size_t total = 0;
+  for (auto const& column : held) {
+    if (column.offset() != 0) { return std::nullopt; }
+    layout made;
+    made.values = static_cast<std::uint8_t const*>(column.head());
+    if (cudf::is_fixed_width(column.type())) {
+      if (column.num_children() != 0 || made.values == nullptr) { return std::nullopt; }
+      made.width     = cudf::size_of(column.type());
+      made.values_at = total;
+      total += aligned(count * made.width);
+    } else if (column.type().id() == cudf::type_id::STRING) {
+      if (column.num_children() != 1) { return std::nullopt; }
+      auto const offsets = column.child(0);
+      auto const id      = offsets.type().id();
+      if (offsets.offset() != 0 || offsets.size() != column.size() + 1 ||
+          offsets.head() == nullptr || (id != cudf::type_id::INT32 && id != cudf::type_id::INT64)) {
+        return std::nullopt;
+      }
+      made.offset_width = cudf::size_of(offsets.type());
+      made.offsets      = static_cast<std::uint8_t const*>(offsets.head());
+      for (std::size_t kept = 0; kept < count; ++kept) {
+        made.chars += offset_at(made, row(kept) + 1) - offset_at(made, row(kept));
+      }
+      if (made.chars != 0 && made.values == nullptr) { return std::nullopt; }
+      // INT32 offsets hold the kept strings: they are a part of the strings held.
+      made.values_at = total;
+      total += aligned(made.chars);
+      made.offsets_at = total;
+      total += aligned((count + 1) * made.offset_width);
+    } else {
+      return std::nullopt;
+    }
+    if (column.nullable()) {
+      made.mask_at = total;
+      total += mask_bytes;
+    }
+    columns.push_back(made);
+  }
+
+  host_rows out;
+  out.data         = host_bytes(total);
+  auto* const base = out.data.data();
+  std::vector<cudf::column_view> views;
+  views.reserve(columns.size());
+  for (cudf::size_type position = 0; position < held.num_columns(); ++position) {
+    auto const& column = held.column(position);
+    auto const& made   = columns[static_cast<std::size_t>(position)];
+
+    cudf::bitmask_type const* mask = nullptr;
+    cudf::size_type null_count     = 0;
+    if (column.nullable()) {
+      auto* const bits = base + made.mask_at;
+      std::memset(bits, 0, mask_bytes);
+      auto const* const from =
+        static_cast<std::uint8_t const*>(static_cast<void const*>(column.null_mask()));
+      for (std::size_t kept = 0; kept < count; ++kept) {
+        auto const source = row(kept);
+        // Bit i of a mask is bit i % 8 of its byte i / 8: the words are little-endian.
+        if ((from[source / 8] >> (source % 8)) & 1U) {
+          bits[kept / 8] = static_cast<std::uint8_t>(bits[kept / 8] | (1U << (kept % 8)));
+        } else {
+          ++null_count;
+        }
+      }
+      mask = static_cast<cudf::bitmask_type const*>(static_cast<void const*>(bits));
+    }
+
+    if (made.width != 0) {
+      auto* const values = base + made.values_at;
+      for (std::size_t kept = 0; kept < count; ++kept) {
+        std::memcpy(values + kept * made.width, made.values + row(kept) * made.width, made.width);
+      }
+      views.emplace_back(
+        column.type(), static_cast<cudf::size_type>(count), values, mask, null_count);
+      continue;
+    }
+
+    auto* const chars   = base + made.values_at;
+    auto* const offsets = base + made.offsets_at;
+    std::size_t written = 0;
+    auto const put      = [&](std::size_t index, std::size_t value) {
+      if (made.offset_width == sizeof(std::int32_t)) {
+        auto const narrow = static_cast<std::int32_t>(value);
+        std::memcpy(offsets + index * sizeof(narrow), &narrow, sizeof(narrow));
+      } else {
+        auto const wide = static_cast<std::int64_t>(value);
+        std::memcpy(offsets + index * sizeof(wide), &wide, sizeof(wide));
+      }
+    };
+    for (std::size_t kept = 0; kept < count; ++kept) {
+      auto const begin = offset_at(made, row(kept));
+      auto const bytes = offset_at(made, row(kept) + 1) - begin;
+      put(kept, written);
+      if (bytes != 0) { std::memcpy(chars + written, made.values + begin, bytes); }
+      written += bytes;
+    }
+    put(count, written);
+    cudf::column_view const offsets_view(
+      column.child(0).type(), static_cast<cudf::size_type>(count + 1), offsets, nullptr, 0);
+    views.emplace_back(column.type(),
+                       static_cast<cudf::size_type>(count),
+                       chars,
+                       mask,
+                       null_count,
+                       0,
+                       std::vector<cudf::column_view>{offsets_view});
+  }
+  out.metadata = std::make_unique<std::vector<std::uint8_t>>(
+    cudf::pack_metadata(cudf::table_view(views), base, total));
+  return out;
 }
 
 //! Bytes of the values of @p keys: fixed-width values, and the characters and offsets of strings.
@@ -109,10 +327,10 @@ std::size_t value_bytes(cudf::table_view keys, ::cuda::stream_ref stream)
 
 //! The data of @p packed copied to @p data. Returns its metadata.
 std::unique_ptr<std::vector<std::uint8_t>> to_host(cudf::packed_columns packed,
-                                                   std::vector<std::uint8_t>& data,
+                                                   host_bytes& data,
                                                    ::cuda::stream_ref stream)
 {
-  data.resize(packed.gpu_data->size());
+  data = host_bytes(packed.gpu_data->size());
   CUDF_CUDA_TRY(cudaMemcpyAsync(
     data.data(), packed.gpu_data->data(), data.size(), cudaMemcpyDeviceToHost, stream.get()));
   // The copy ends before its source is freed and before other tasks read the rows.
@@ -122,7 +340,7 @@ std::unique_ptr<std::vector<std::uint8_t>> to_host(cudf::packed_columns packed,
 
 //! @p keys as cudf::pack() writes them: the metadata, and the data copied to @p data.
 std::unique_ptr<std::vector<std::uint8_t>> pack_to_host(cudf::table_view keys,
-                                                        std::vector<std::uint8_t>& data,
+                                                        host_bytes& data,
                                                         ::cuda::stream_ref stream,
                                                         rmm::device_async_resource_ref mr)
 {
@@ -130,7 +348,7 @@ std::unique_ptr<std::vector<std::uint8_t>> pack_to_host(cudf::table_view keys,
 }
 
 //! @p data copied to the GPU. The caller keeps @p data alive until the stream is synchronized.
-std::unique_ptr<rmm::device_buffer> to_device(std::vector<std::uint8_t> const& data,
+std::unique_ptr<rmm::device_buffer> to_device(host_bytes const& data,
                                               ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
@@ -317,20 +535,31 @@ void sort_key_sample::thin_held_rows(cucascade::memory::memory_space& space,
         thinned->bytes    = old->bytes;
         thinned->stride   = stride;
         thinned->key_rows = key_row_count(old->rows, stride);
+        bool on_host      = false;
         if (thinned->key_rows == old->key_rows) {
           // As many rows are the same rows: a batch down to its one row. No GPU work for it.
           if (old->metadata) {
             thinned->metadata = std::make_unique<std::vector<std::uint8_t>>(*old->metadata);
           }
-          thinned->data = old->data;
+          thinned->data = old->data.copy();
         } else if (thinned->key_rows != 0) {
-          auto copied = to_device(old->data, stream, mr);
-          auto view =
-            cudf::unpack(old->metadata->data(), static_cast<std::uint8_t const*>(copied->data()));
-          auto keys         = thin(view, old->rows, old->stride, stride, stream, mr);
-          thinned->metadata = pack_to_host(keys->view(), thinned->data, stream, mr);
+          auto const keep = rows_to_keep(old->rows, old->stride, stride);
+          // Fixed-width and string keys are thinned where they are held. Other keys go to the
+          // GPU and back.
+          if (auto rows = thin_on_host(*old->metadata, old->data, keep)) {
+            thinned->metadata = std::move(rows->metadata);
+            thinned->data     = std::move(rows->data);
+            on_host           = true;
+          } else {
+            auto copied = to_device(old->data, stream, mr);
+            auto view =
+              cudf::unpack(old->metadata->data(), static_cast<std::uint8_t const*>(copied->data()));
+            auto keys         = thin(view, keep, stream, mr);
+            thinned->metadata = pack_to_host(keys->view(), thinned->data, stream, mr);
+          }
         }
         std::lock_guard lock(_mutex);
+        if (on_host) { ++_thinned_on_host; }
         // A retried task may have replaced the piece meanwhile.
         if (auto slot = _pieces.find(old->batch_id); slot != _pieces.end() && slot->second == old) {
           replace(slot->second, std::move(thinned));
@@ -368,6 +597,12 @@ std::size_t sort_key_sample::host_key_bytes() const
   return _held_bytes;
 }
 
+std::size_t sort_key_sample::pieces_thinned_on_host() const
+{
+  std::lock_guard lock(_mutex);
+  return _thinned_on_host;
+}
+
 void sort_key_sample::clear()
 {
   std::unordered_map<std::uint64_t, std::shared_ptr<piece const>> dropped;
@@ -401,12 +636,27 @@ sort_key_sample::device_keys sort_key_sample::on_device(cucascade::memory::memor
   auto const mr = space.get_default_allocator();
   for (auto const& entry : out.pieces) {
     if (key_row_count(entry->rows, out.stride) == 0) { continue; }
+    if (entry->stride != out.stride) {
+      auto const keep = rows_to_keep(entry->rows, entry->stride, out.stride);
+      if (auto rows = thin_on_host(*entry->metadata, entry->data, keep)) {
+        // The copy must end before the thinned host rows are freed.
+        auto copied = to_device(rows->data, stream, mr);
+        stream.sync();
+        auto const view =
+          cudf::unpack(rows->metadata->data(), static_cast<std::uint8_t const*>(copied->data()));
+        out.metadata.push_back(std::move(rows->metadata));
+        out.buffers.push_back(std::move(copied));
+        out.key_rows += static_cast<std::size_t>(view.num_rows());
+        out.tables.push_back(view);
+        continue;
+      }
+    }
     // out.pieces keeps the host copy alive while the device copy is in flight.
     auto copied = to_device(entry->data, stream, mr);
     auto view =
       cudf::unpack(entry->metadata->data(), static_cast<std::uint8_t const*>(copied->data()));
     if (entry->stride != out.stride) {
-      auto thinned = thin(view, entry->rows, entry->stride, out.stride, stream, mr);
+      auto thinned = thin(view, rows_to_keep(entry->rows, entry->stride, out.stride), stream, mr);
       view         = thinned->view();
       out.thinned.push_back(std::move(thinned));
       // Only the thinned rows stay on the GPU, so the copies never add up to more than the cap.
