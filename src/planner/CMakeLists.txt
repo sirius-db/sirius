@@ -42,6 +42,8 @@ target_sources(
           sirius_plan_partial_aggregate_pushdown.cpp
           sirius_plan_projection.cpp
           sirius_plan_projection_utils.cpp
+          sirius_plan_rewrite_utils.cpp
+          sirius_plan_scalar_subquery_scan_sharing.cpp
           sirius_plan_cte_ref.cpp
           sirius_plan_set_operation.cpp
           sirius_plan_top_n.cpp

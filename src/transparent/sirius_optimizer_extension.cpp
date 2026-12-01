@@ -23,11 +23,13 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
+#include "planner/sirius_plan_scalar_subquery_scan_sharing.hpp"
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
+#include <duckdb/common/exception.hpp>
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/config.hpp>
@@ -69,6 +71,21 @@ bool parquet_footer_statistics_enabled(const duckdb::ClientContext& context)
   auto lookup_result = context.TryGetCurrentSetting("parquet_footer_statistics", setting);
   return lookup_result && !setting.IsNull() && setting.GetValue<bool>();
 }
+
+/// Whether the boolean test-only setting @p name is on. Test-only settings exist only when test
+/// options are enabled.
+bool test_setting_enabled(duckdb::ClientContext const& context, char const* name)
+{
+  duckdb::Value setting;
+  return context.TryGetCurrentSetting(name, setting) && !setting.IsNull() &&
+         setting.GetValue<bool>();
+}
+
+/// How many subqueries each subquery rewrite of the transparent path rewrote.
+struct subquery_rewrites {
+  std::size_t scan_shares   = 0;  ///< By `share_scans_with_scalar_subqueries`
+  std::size_t exists_minmax = 0;  ///< By `rewrite_correlated_inequality_exists`
+};
 
 /// Whether a plan optimization is on: its `operator_params` switch as `query_operator_options`
 /// resolves it, without creating the session's overrides. Those snapshot the global
@@ -454,40 +471,54 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     }
     conn_state->set_captured_original_views(
       sirius::op::scan::capture_bound_read_views(*captured, context));
-    // The subquery rewrites on @p copy; returns the subqueries the EXISTS rewrite replaced. A
-    // rewrite that fails is left out by starting over from a fresh copy. The delim reuse runs
-    // first, so its failure starts over before the EXISTS rewrite has replaced anything.
+    // The subquery rewrites on @p copy; returns how many subqueries each rewrote. A rewrite that
+    // fails may leave partial edits, so it starts over from a fresh copy, which also drops the
+    // rewrites that ran before it.
     auto const rewrite_subqueries =
-      [&](duckdb::unique_ptr<duckdb::LogicalOperator>& copy) -> std::size_t {
+      [&](duckdb::unique_ptr<duckdb::LogicalOperator>& copy) -> subquery_rewrites {
+      subquery_rewrites done;
+      auto const start_over = [&](char const* rewrite, std::exception const& e) {
+        SIRIUS_LOG_WARN("Transparent execution: {} failed, planning without it: {}",
+                        rewrite,
+                        sirius::sanitized_message(e));
+        copy = copy_logical_plan(*captured, context);
+        done = {};
+      };
+      if (plan_optimization_enabled(
+            context, &sirius::operator_params::enable_scalar_subquery_scan_sharing)) {
+        try {
+          done.scan_shares = sirius::planner::share_scans_with_scalar_subqueries(
+            context, input.optimizer.binder, copy);
+          if (test_setting_enabled(context,
+                                   "sirius_test_inject_scalar_subquery_scan_sharing_failure")) {
+            throw duckdb::InternalException("injected scalar subquery scan sharing failure");
+          }
+        } catch (std::exception& e) {
+          start_over("scalar subquery scan sharing", e);
+        }
+      }
       if (plan_optimization_enabled(context,
                                     &sirius::operator_params::enable_delim_aggregate_reuse)) {
         try {
           sirius::planner::reuse_delim_rows_for_subquery_aggregates(
             context, input.optimizer.binder, copy);
         } catch (std::exception& e) {
-          SIRIUS_LOG_WARN(
-            "Transparent execution: delim aggregate reuse failed, planning without it: {}",
-            sirius::sanitized_message(e));
-          copy = copy_logical_plan(*captured, context);
+          start_over("delim aggregate reuse", e);
         }
       }
-      if (!plan_optimization_enabled(context,
-                                     &sirius::operator_params::enable_exists_minmax_rewrite)) {
-        return 0;
+      if (plan_optimization_enabled(context,
+                                    &sirius::operator_params::enable_exists_minmax_rewrite)) {
+        try {
+          done.exists_minmax = sirius::planner::rewrite_correlated_inequality_exists(
+            context, input.optimizer.binder, copy, gpu_memory_budget(context));
+        } catch (std::exception& e) {
+          start_over("EXISTS MIN/MAX rewrite", e);
+        }
       }
-      try {
-        return sirius::planner::rewrite_correlated_inequality_exists(
-          context, input.optimizer.binder, copy, gpu_memory_budget(context));
-      } catch (std::exception& e) {
-        SIRIUS_LOG_WARN(
-          "Transparent execution: EXISTS MIN/MAX rewrite failed, planning without it: {}",
-          sirius::sanitized_message(e));
-        copy = copy_logical_plan(*captured, context);
-        return 0;
-      }
+      return done;
     };
     auto copy                     = copy_logical_plan(*captured, context);
-    auto exists_rewrites          = rewrite_subqueries(copy);
+    auto subquery_rewrite_counts  = rewrite_subqueries(copy);
     std::size_t pushed_aggregates = 0;
     if (plan_optimization_enabled(context,
                                   &sirius::operator_params::enable_partial_aggregate_below_join)) {
@@ -500,12 +531,13 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
         SIRIUS_LOG_WARN(
           "Transparent execution: partial aggregate pushdown failed, planning without it: {}",
           sirius::sanitized_message(e));
-        copy            = copy_logical_plan(*captured, context);
-        exists_rewrites = rewrite_subqueries(copy);
+        copy                    = copy_logical_plan(*captured, context);
+        subquery_rewrite_counts = rewrite_subqueries(copy);
       }
     }
     // Recorded once the plan is final, so the counts describe the plan that is captured.
-    ctx->record_exists_minmax_rewrites(exists_rewrites);
+    ctx->record_scalar_subquery_scan_shares(subquery_rewrite_counts.scan_shares);
+    ctx->record_exists_minmax_rewrites(subquery_rewrite_counts.exists_minmax);
     ctx->record_partial_aggregate_pushdowns(pushed_aggregates);
     conn_state->set_captured_plan(std::move(copy));
   } catch (duckdb::NotImplementedException& e) {

@@ -85,9 +85,6 @@ unique_ptr<Expression> resolve(Expression const& expression, flat_tree const& tr
   return resolved ? std::move(copy) : nullptr;
 }
 
-namespace {
-
-/// The plain base-table column behind slot @p slot of @p gets column ids.
 std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot)
 {
   auto const& ids = get.GetColumnIds();
@@ -97,6 +94,8 @@ std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::
   }
   return ids[slot].GetPrimaryIndex();
 }
+
+namespace {
 
 bool add_opaque(LogicalOperator& op, flat_tree& tree)
 {

@@ -107,4 +107,8 @@ bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
 std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_equality(
   duckdb::Expression const& predicate);
 
+/// The plain base-table column behind slot @p slot of the column ids of @p get, or nothing for a
+/// virtual, nested or out-of-range column.
+std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot);
+
 }  // namespace sirius::planner::flat

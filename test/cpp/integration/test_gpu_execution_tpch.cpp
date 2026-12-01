@@ -23,6 +23,7 @@
 #include <duckdb/main/config.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/log_test_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/tpch_queries.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
@@ -183,6 +184,24 @@ class GPUExecutionFixtureBase {
       WARN("first attempt failed (known intermittent flake); retrying once: " << first_err.what());
       return compare_gpu_vs_cpu_for(num_gpus, query);
     }
+  }
+
+  /**
+   * @brief compare_gpu_vs_cpu_for with `enable_scalar_subquery_scan_sharing` on, then off, also
+   * checking that only the run with it on shares a scan.
+   */
+  bool compare_gpu_vs_cpu_with_and_without_scan_sharing(int num_gpus, const std::string& query)
+  {
+    if (!bind_env(num_gpus)) { return false; }
+    for (bool const on : {true, false}) {
+      CAPTURE(on);
+      sirius::test::scoped_sirius_setting setting{*con, "enable_scalar_subquery_scan_sharing", on};
+      auto const before = sirius::test::get_transparent_execution_stats(*con);
+      compare_gpu_vs_cpu(query);
+      auto const after = sirius::test::get_transparent_execution_stats(*con);
+      CHECK((after.scalar_subquery_scan_shares > before.scalar_subquery_scan_shares) == on);
+    }
+    return true;
   }
 
   /**
@@ -4429,6 +4448,18 @@ TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionParquetFixture,
                 "gpu_execution - TPC-H Query 22 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q22]",
+                sirius::test::kTpchQ22)
+
+TPCH_TEST_CASES(compare_gpu_vs_cpu_with_and_without_scan_sharing,
+                GPUExecutionDuckDBFixture,
+                "gpu_execution - TPC-H Query 22 with and without scan sharing",
+                "[integration][gpu_execution][TPC-H][Q22][scan_sharing]",
+                sirius::test::kTpchQ22)
+
+TPCH_TEST_CASES(compare_gpu_vs_cpu_with_and_without_scan_sharing,
+                GPUExecutionParquetFixture,
+                "gpu_execution - TPC-H Query 22 parquet with and without scan sharing",
+                "[integration][gpu_execution][parquet][TPC-H][Q22][scan_sharing]",
                 sirius::test::kTpchQ22)
 
 TPCH_TEST_CASES(
