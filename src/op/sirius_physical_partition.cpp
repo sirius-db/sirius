@@ -156,6 +156,9 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   auto const count           = static_cast<int>(routing->placement->num_partitions());
   auto const& input_batch_ro = input_batches[0];
   auto* space                = input_batch_ro.get_memory_space();
+  if (space != nullptr && space->get_tier() == cucascade::memory::Tier::GPU) {
+    _gpu_limit_bytes.store(space->get_max_memory(), std::memory_order_relaxed);
+  }
 
   auto record_actual_bytes = [&] {
     // Only successful executions contribute to the final projection-error report. In particular,
@@ -561,6 +564,15 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
   return sirius_physical_operator::get_next_task_input_data();
 }
 
+uint64_t sirius_physical_partition::input_group_bytes(uint64_t concat_batch_bytes,
+                                                      std::size_t partitions,
+                                                      uint64_t gpu_limit_bytes) noexcept
+{
+  auto const for_outputs =
+    memory::saturating_mul(static_cast<uint64_t>(partitions), kGroupOutputBatchBytes);
+  return std::max(concat_batch_bytes, std::min(for_outputs, gpu_limit_bytes / kGroupGpuShare));
+}
+
 std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
 {
   auto const routing = layout();
@@ -568,11 +580,17 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   // n times as many smaller ones: an exchange cuts every batch of its producer into one piece per
   // rank before they arrive here. The inputs of one task are instead taken up to
   // concat_batch_bytes, and their rows of one partition leave as one batch.
-  auto const group_bytes = operator_options().concat_batch_bytes;
+  auto group_bytes = operator_options().concat_batch_bytes;
   if (!routing || routing->mode != partition_mode::hash ||
       routing->placement->num_partitions() < 2 || group_bytes == 0 || ports.size() != 1) {
     return nullptr;
   }
+  // With many partitions that budget leaves batches too small to be compressed when they are
+  // spilled (see kGroupOutputBatchBytes): the group is sized for its outputs, within a share of
+  // the GPU. Before a batch was seen on a GPU the limit is not known and the budget stays.
+  group_bytes = input_group_bytes(group_bytes,
+                                  routing->placement->num_partitions(),
+                                  _gpu_limit_bytes.load(std::memory_order_relaxed));
   // A sorted single key keeps its row order within each partition (see partition_spec), which a
   // concatenation of several sorted batches would not.
   if (_spec.preserve_input_order && _spec.key_columns.size() == 1) { return nullptr; }
@@ -619,6 +637,14 @@ void sirius_physical_partition::on_input_batch_pushed(std::string_view port,
     if (auto arrived = batch.try_to_read_only(); arrived && arrived->get_data()) {
       _received_bytes.fetch_add(arrived->get_data()->get_uncompressed_data_size_in_bytes(),
                                 std::memory_order_relaxed);
+    }
+  }
+  if (_gpu_limit_bytes.load(std::memory_order_relaxed) == 0) {
+    if (auto arrived = batch.try_to_read_only()) {
+      auto const* space = arrived->get_memory_space();
+      if (space != nullptr && space->get_tier() == cucascade::memory::Tier::GPU) {
+        _gpu_limit_bytes.store(space->get_max_memory(), std::memory_order_relaxed);
+      }
     }
   }
   if (_input_observer) { _input_observer->on_arrival(port, batch); }

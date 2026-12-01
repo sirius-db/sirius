@@ -35,6 +35,21 @@ namespace sirius::op {
 /// Consumers supply sizing/algorithm policy through a plan-bound partition_exchange.
 class sirius_physical_partition : public sirius_physical_operator {
  public:
+  /// Size a hash task's input group aims at for each of its output batches. A group hashed
+  /// into n partitions leaves n batches of 1/n of it, and a batch below
+  /// compression::spill_min_batch_bytes (64 MiB by default) is spilled as it is, one file per
+  /// batch. Twice that default, so partitions that come out smaller than the average pass it.
+  static constexpr uint64_t kGroupOutputBatchBytes = uint64_t{128} << 20;
+  /// The share of its GPU's memory limit a group may be: one eighth. A hash task reserves about
+  /// three times its input, so two such tasks run on a GPU at once.
+  static constexpr uint64_t kGroupGpuShare = 8;
+  /// Decoded bytes of the input batches one hash task takes: @p concat_batch_bytes, or
+  /// kGroupOutputBatchBytes for each of @p partitions when that is more, within kGroupGpuShare
+  /// of @p gpu_limit_bytes (0: not known, so @p concat_batch_bytes).
+  [[nodiscard]] static uint64_t input_group_bytes(uint64_t concat_batch_bytes,
+                                                  std::size_t partitions,
+                                                  uint64_t gpu_limit_bytes) noexcept;
+
   [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
   {
     return sirius::OrderPreservationType::NO_ORDER;
@@ -130,9 +145,10 @@ class sirius_physical_partition : public sirius_physical_operator {
  private:
   partition_input_stats compute_input_totals();
   /// The next task's input when it may hold several batches: the waiting batches, in arrival
-  /// order, up to operator_params::concat_batch_bytes. nullptr when the port is empty or this
-  /// partition takes one batch per task: it does not hash or the input order matters. The batches
-  /// of a group are in one memory space; an input observer is told of each of them.
+  /// order, up to operator_params::concat_batch_bytes, or up to kGroupOutputBatchBytes per
+  /// partition when that is more and fits kGroupGpuShare of the GPU. nullptr when the port is empty
+  /// or this partition takes one batch per task: it does not hash or the input order matters. The
+  /// batches of a group are in one memory space; an input observer is told of each of them.
   std::unique_ptr<operator_data> claim_input_group();
   /// Whether the producer has finished and still holds state no task has claimed.
   [[nodiscard]] bool pending_state_claimable() const;
@@ -160,6 +176,9 @@ class sirius_physical_partition : public sirius_physical_operator {
   std::atomic<uint64_t> _hash_input_batches{0};
   std::atomic<uint64_t> _hash_output_batches{0};
   std::atomic<bool> _grouped_input{false};
+  /// Memory limit of the GPU this partition's batches were last seen on, 0 before one was seen
+  /// there. claim_input_group() sizes a group within a share of it.
+  std::atomic<uint64_t> _gpu_limit_bytes{0};
 };
 
 }  // namespace sirius::op

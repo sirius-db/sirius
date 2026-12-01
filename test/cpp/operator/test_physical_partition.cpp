@@ -1453,6 +1453,24 @@ TEST_CASE("a hash PARTITION takes its waiting input batches in one task",
   CHECK(received == sent);
 }
 
+TEST_CASE("a hash PARTITION sizes its input group for its output batches",
+          "[physical_partition][partition_input_group]")
+{
+  auto const group      = &sirius_physical_partition::input_group_bytes;
+  constexpr uint64_t mb = uint64_t{1} << 20;
+  constexpr uint64_t gb = uint64_t{1} << 30;
+  // Few partitions: the configured budget already leaves large batches.
+  CHECK(group(800 * mb, 4, 180 * gb) == 800 * mb);
+  // 100 partitions want 128 MiB each, which fits an eighth of the GPU.
+  CHECK(group(800 * mb, 100, 180 * gb) == 100 * 128 * mb);
+  // 320 partitions want more than an eighth of the GPU: the share decides.
+  CHECK(group(800 * mb, 320, 180 * gb) == 180 * gb / 8);
+  // A budget set above both is kept.
+  CHECK(group(64 * gb, 320, 180 * gb) == 64 * gb);
+  // No batch was seen on a GPU yet: the configured budget.
+  CHECK(group(800 * mb, 320, 0) == 800 * mb);
+}
+
 TEST_CASE("a PARTITION that keeps a single key's order takes one batch per task",
           "[physical_partition][partition_input_group]")
 {
