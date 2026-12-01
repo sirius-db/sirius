@@ -281,17 +281,16 @@ TEST_CASE("sirius_config accepts a zero admission_bytes_per_gpu", "[topology_con
   CHECK(cfg.get_operator_params().admission_bytes_per_gpu == 0);
 }
 
-TEST_CASE("sirius_config accepts num_gpus: all and refuses 0", "[topology_config][config]")
+TEST_CASE("sirius_config accepts num_gpus: all and 0", "[topology_config][config]")
 {
   scoped_yaml all("sirius_num_gpus_all.yaml", "sirius:\n  topology: { num_gpus: all }\n");
   sirius::sirius_config cfg;
   REQUIRE_NOTHROW(cfg.load_from_file(all.path));
 
-  // 0 fails, and the error names the word to use.
+  // 0 means every visible GPU, as on main.
   scoped_yaml zero("sirius_num_gpus_zero.yaml", "sirius:\n  topology: { num_gpus: 0 }\n");
   sirius::sirius_config zero_cfg;
-  CHECK_THROWS_WITH(zero_cfg.load_from_file(zero.path),
-                    Catch::Matchers::ContainsSubstring("num_gpus: all"));
+  REQUIRE_NOTHROW(zero_cfg.load_from_file(zero.path));
 
   scoped_yaml word("sirius_num_gpus_word.yaml", "sirius:\n  topology: { num_gpus: some }\n");
   sirius::sirius_config word_cfg;
