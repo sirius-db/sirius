@@ -290,6 +290,10 @@ struct operator_params {
   /// Emit build-key min/max filters in addition to membership filters.
   bool enable_dynamic_zone_map_filter = false;
 
+  /// Let a Parquet scan skip the row groups whose footer statistics lie outside the smallest and
+  /// largest key of a whole-build membership filter. Adds no row filter to the reader.
+  bool enable_dynamic_filter_row_group_pruning = true;
+
   /// Skip an eligible key when its complete build meets this known row-domain coverage. A key is
   /// eligible when proven unique, or declared through `pin_table(..., unique_cols => [...])` on a
   /// matching materialized Parquet pin. Unknown or zero domains disable the gate, as do values

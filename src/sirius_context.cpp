@@ -1768,6 +1768,10 @@ SiriusContext::transparent_execution_stats SiriusContext::get_transparent_execut
   snapshot.iceberg_inventory_bytes_peak =
     physical_counters_->iceberg_inventory_bytes_peak.load(std::memory_order_relaxed);
   snapshot.split_physical_checks = physical_counters_->checks.load(std::memory_order_relaxed);
+  snapshot.key_range_row_groups_tested =
+    physical_counters_->key_range_row_groups_tested.load(std::memory_order_relaxed);
+  snapshot.key_range_row_groups_skipped =
+    physical_counters_->key_range_row_groups_skipped.load(std::memory_order_relaxed);
   snapshot.split_flushed_for_schema =
     physical_counters_->split_flushed_for_schema.load(std::memory_order_relaxed);
   snapshot.arrow_schema_drift_refusals =

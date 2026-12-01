@@ -631,6 +631,8 @@ When filter pushdown is enabled and the `gpu_expression_translator` successfully
 
    `NOT IN` translates to inequalities joined by `NULL_LOGICAL_AND`, preserving SQL NULL semantics. It must not become `NOT` over an OR of equalities: the reader rewrites those equalities to Bloom membership probes, whose positive answers only mean a row group may contain a value. Negating those answers can discard mixed groups that also contain rows satisfying `NOT IN`.
 
+Independently of pushdown, a hash join's dynamic filter can carry the smallest and largest build key. A plain Parquet scan drops the row groups whose footer statistics lie outside that range, when a split is planned (read-ahead hints) and again when it is decoded. See [Key ranges](dynamic-filters.md#key-ranges).
+
 Reader-side pushdown is a per-split decision: an FLBA-decimal safety probe can disable it for a file, in which case the cached DuckDB filter expression is evaluated through `expression_evaluator` on the decoded batch in `post_filter_and_project`.
 
 Ordinary Parquet virtual-column scans use cuDF's source and row index columns to preserve identity during reader filtering. Static `filename`/`file_index` filters can discard whole sources before footer work; row-group statistics pruning remains separate. See [Iceberg ingestible](#iceberg-ingestible) for deletion ordering.

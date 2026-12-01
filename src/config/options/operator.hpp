@@ -183,6 +183,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_dynamic_zone_map_filter)
       .describe("build-key min/max runtime filters")
       .build();
+  config_option<bool> enable_dynamic_filter_row_group_pruning =
+    option<bool>("enable_dynamic_filter_row_group_pruning")
+      .fallback(defaults().enable_dynamic_filter_row_group_pruning)
+      .describe("skip Parquet row groups outside a runtime filter's key range")
+      .build();
   /// Above 1 turns the coverage gate off.
   config_option<double> dynamic_filter_domain_coverage_threshold =
     option<double>("dynamic_filter_domain_coverage_threshold")
@@ -356,6 +361,7 @@ struct operator_options : block_base<operator_options> {
       enable_dynamic_filter,
       enable_dynamic_filter_multi_partition,
       enable_dynamic_zone_map_filter,
+      enable_dynamic_filter_row_group_pruning,
       dynamic_filter_domain_coverage_threshold,
       dynamic_filter_inlist_max_l2_fraction,
       dynamic_filter_keep_threshold,
