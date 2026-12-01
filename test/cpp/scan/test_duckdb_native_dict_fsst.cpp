@@ -29,6 +29,7 @@
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
 #include <cuda/scan/gpu_decode_strings.cuh>
+#include <cuda/stream>
 
 #include <catch.hpp>
 
@@ -123,7 +124,7 @@ struct staged_segments {
 staged_segments stage(std::vector<segment> const& segments,
                       std::vector<std::optional<std::string>> const& expected,
                       bool run_per_segment,
-                      rmm::cuda_stream_view stream)
+                      ::cuda::stream_ref stream)
 {
   staged_segments staged;
   staged.input.total_rows = 0;
