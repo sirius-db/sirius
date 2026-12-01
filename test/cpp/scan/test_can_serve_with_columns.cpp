@@ -409,6 +409,15 @@ TEST_CASE("cache_entry_info: column_projection_for misses on sentinel columns", 
     REQUIRE(cache.column_projection_for(ids).empty());
   }
 
+  SECTION("field-identifier request misses a Parquet pin's name match too")
+  {
+    auto pinned  = parquet_cache({"a.parquet"}, {0, 1});
+    pinned.names = {"k", "payload"};
+    duckdb::vector<duckdb::ColumnIndex> ids;
+    ids.emplace_back(duckdb::ColumnIndex(std::string("nested_field")));
+    REQUIRE(pinned.column_projection_for(ids, {"k", "payload"}).empty());
+  }
+
   SECTION("missing column misses") { REQUIRE(cache.column_projection_for(make_ids({5})).empty()); }
 }
 

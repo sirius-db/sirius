@@ -3219,7 +3219,8 @@ std::vector<std::size_t> cache_entry_info::column_projection_for(
   duckdb::vector<std::string> const& scan_names) const
 {
   auto projection = column_projection_for(requested_ids);
-  if (!table_name.empty()) { return projection; }
+  // An empty projection is already a miss, and may hold an id that has no position to name.
+  if (projection.empty() || !table_name.empty()) { return projection; }
   // A column without a recorded name, on either side, has the empty name.
   auto const requested_names = aligned_column_names(scan_names, requested_ids);
   for (std::size_t i = 0; i < projection.size(); ++i) {
