@@ -25,6 +25,7 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
+#include "planner/subquery_aggregate_reuse.hpp"
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
@@ -457,13 +458,17 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     }
     conn_state->set_captured_original_views(
       sirius::op::scan::capture_bound_read_views(*captured, context));
-
     std::size_t exists_rewrites   = 0;
     std::size_t shared_joins      = 0;
+    std::size_t reused_aggregates = 0;
     std::size_t pushed_aggregates = 0;
-    using plan_ptr                = duckdb::unique_ptr<duckdb::LogicalOperator>;
-    using step                    = optimizer_pass_step<plan_ptr>;
-    std::array<step, 4> const steps{{
+    bool const equal_join_sharing_enabled =
+      plan_optimization_enabled(context, &sirius::operator_params::enable_equal_join_sharing);
+    bool const subquery_aggregate_reuse_enabled =
+      plan_optimization_enabled(context, &sirius::operator_params::enable_subquery_aggregate_reuse);
+    using plan_ptr = duckdb::unique_ptr<duckdb::LogicalOperator>;
+    using step     = optimizer_pass_step<plan_ptr>;
+    std::array<step, 6> const steps{{
       {"delim aggregate reuse",
        plan_optimization_enabled(context, &sirius::operator_params::enable_delim_aggregate_reuse),
        nullptr,
@@ -479,14 +484,27 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
          return sirius::planner::rewrite_correlated_inequality_exists(
            context, input.optimizer.binder, p, gpu_memory_budget(context));
        }},
-      {"MARK join conversion or equal join sharing",
-       plan_optimization_enabled(context, &sirius::operator_params::enable_equal_join_sharing),
+      {"MARK join conversion",
+       equal_join_sharing_enabled || subquery_aggregate_reuse_enabled,
+       nullptr,
+       [&](plan_ptr& p) -> std::size_t {
+         // As in `create_plan`, which converts again for the plans that do not pass this hook and
+         // then finds none here. Equal join sharing and subquery aggregate reuse match the SEMI,
+         // RIGHT_SEMI and ANTI joins MARK joins become.
+         sirius::planner::convert_mark_joins(context, p);
+         return 0;
+       }},
+      {"equal join sharing",
+       equal_join_sharing_enabled,
        &shared_joins,
        [&](plan_ptr& p) {
-         // As in `create_plan`, which converts again for the plans that do not pass this hook and
-         // then finds none here. The sharing reads the SEMI and ANTI joins MARK joins become.
-         sirius::planner::convert_mark_joins(context, p);
          return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
+       }},
+      {"subquery aggregate reuse",
+       subquery_aggregate_reuse_enabled,
+       &reused_aggregates,
+       [&](plan_ptr& p) {
+         return sirius::planner::reuse_subquery_aggregates(context, input.optimizer.binder, p);
        }},
       {"partial aggregate pushdown",
        plan_optimization_enabled(context,
@@ -512,6 +530,7 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     // Recorded once the plan is final, so the counts describe the plan that is captured.
     ctx->record_exists_minmax_rewrites(exists_rewrites);
     ctx->record_equal_join_shares(shared_joins);
+    ctx->record_subquery_aggregate_reuses(reused_aggregates);
     ctx->record_partial_aggregate_pushdowns(pushed_aggregates);
     conn_state->set_captured_plan(std::move(copy));
   } catch (duckdb::NotImplementedException& e) {

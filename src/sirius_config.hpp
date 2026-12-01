@@ -139,7 +139,11 @@ constexpr bool DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE = true;
 /// Compute two equal inner-join regions under one operator once, as a materialized CTE read in
 /// both places (TPC-H q11).
 constexpr bool DEFAULT_ENABLE_EQUAL_JOIN_SHARING = true;
-constexpr bool DEFAULT_ENABLE_SCAN_REUSE_REWRITES = true;
+
+/// Take the outer query's per-key aggregates (SUM, COUNT, MIN, MAX, AVG) from an IN subquery that
+/// already computed them over the same rows, instead of scanning and aggregating those rows again
+/// (TPC-H Q18). See `reuse_subquery_aggregates`.
+constexpr bool DEFAULT_ENABLE_SUBQUERY_AGGREGATE_REUSE = true;
 
 /// Merge sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same
 /// table into one scan and a per-key MIN/MAX aggregate.
@@ -400,9 +404,10 @@ struct operator_params {
   /// side. See `push_partial_aggregates_below_joins`.
   bool enable_partial_aggregate_below_join = config::DEFAULT_ENABLE_PARTIAL_AGGREGATE_BELOW_JOIN;
 
-  /// Reuse an IN-subquery's grouped SUM for the outer query's SUM over the same table instead of
-  /// scanning it again (TPC-H Q18). See `rewrite_repeated_scans`.
-  bool enable_scan_reuse_rewrites = config::DEFAULT_ENABLE_SCAN_REUSE_REWRITES;
+  /// Take the outer query's per-key aggregates (SUM, COUNT, MIN, MAX, AVG) from an IN subquery that
+  /// already computed them over the same rows, instead of scanning and aggregating those rows again
+  /// (TPC-H Q18). See `reuse_subquery_aggregates`.
+  bool enable_subquery_aggregate_reuse = config::DEFAULT_ENABLE_SUBQUERY_AGGREGATE_REUSE;
 
   /// Under `delim_join_as_cte`, a subquery restricted to the outer rows' keys on one column also
   /// gets them on every column of another table an equality ties to it. See

@@ -280,36 +280,40 @@ DuckDB's own `PARTIAL_AGGREGATE_PUSHDOWN` optimizer stays disabled (`unsupported
 
 **Config:** `enable_partial_aggregate_below_join` (default `true`, see [Configuration](configuration.md)). The 70% share, the one extra key and the 8 rows per key are the test-only settings `partial_aggregate_min_kept_share`, `partial_aggregate_max_extra_keys` and `partial_aggregate_min_rows_per_key`.
 
-### IN-Subquery SUM Reused by the Outer Query
+### Subquery Aggregate Reuse
 
 **Motivation:** TPC-H q18 sums `l_quantity` per order twice. Its `IN` subquery groups all of `lineitem` by `l_orderkey` to keep the orders whose total exceeds 300, and the outer query then joins all of `lineitem` again, the largest table, only to recompute that same total for the few orders the subquery kept.
 
-**Mechanism:** `rewrite_repeated_scans` runs in `sirius_physical_plan_generator::create_plan` on Sirius's copy of DuckDB's optimized plan, after `convert_mark_joins` and before binding resolution. It turns the subquery's SEMI (or RIGHT_SEMI) join into an INNER join that carries the subquery's sums up, removes the outer join with `lineitem`, and sums the carried sums instead:
+**Mechanism:** `reuse_subquery_aggregates` runs in `sirius_optimizer_hook` on Sirius's copy of DuckDB's optimized plan, after `convert_mark_joins` and `share_equal_joins` and before the partial aggregate pushdown, which may pre-aggregate `L`. Plans that bypass the hook are not rewritten. If it throws, the hook plans from a fresh copy without it. It turns the subquery's SEMI (or RIGHT_SEMI) join into an INNER join that carries the subquery's per-key partial aggregates up, removes the outer join with `L`, and combines the carried partials instead:
 
 ```
-AGGREGATE(groups; sum(l.c))               AGGREGATE(groups; sum(s))
- └─ JOIN l.k = o                           └─ ... (the same INNER joins and filters)
-     ├─ lineitem l                              └─ JOIN o = x (was SEMI)
-     └─ ... (INNER joins, filters)                  ├─ ...
-         └─ SEMI JOIN o = x                         └─ ... carrying s = sum(c)
-             ├─ ...                                     └─ AGGREGATE(x = k; sum(c))
-             └─ ...                                         └─ lineitem
-                 └─ AGGREGATE(x = k; sum(c))
-                     └─ lineitem
+AGGREGATE(groups; f(l.c))                 AGGREGATE(groups; combine(p))
+ └─ ... (projections, filters, joins)      └─ ... (the same, reading o for l.k)
+     └─ JOIN l.k = o                            └─ ... (the same INNER joins, filters, projections)
+         ├─ L                                       └─ JOIN o = x (was SEMI)
+         └─ ... (INNER joins, filters,                  ├─ ...
+             projections)                               └─ ... carrying p = partial f(c)
+             └─ SEMI JOIN o = x                             └─ AGGREGATE(x = k; partial f(c))
+                 ├─ ...                                         └─ T
+                 └─ ...
+                     └─ AGGREGATE(x = k; partial f(c))
+                         └─ T
 ```
 
-The subquery's keys are unique, so the INNER join emits each row once, as the SEMI join did. Every operator between the two joins gets the carried sums added to its projection map. Each rewrite is decided completely before the plan changes, and DuckDB's own plan, which a CPU fallback runs, keeps both scans: the removed scan is recorded with `read_view_registry::record_skipped_scans`, as for an unreferenced CTE, so read-view validation still accounts for it.
+The subquery's keys are unique, so the INNER join emits each row once, as the SEMI join did. Every operator between the subquery aggregate and the outer aggregate passes the carried partials on: projections get references to them, and filters and joins get them added to their projection maps. Partials the subquery lacks are appended to its aggregate. When an outer aggregate's final value needs computing over combined partials (COUNT, AVG), a projection above the outer aggregate computes it and takes over its columns. Each rewrite is decided completely before the plan changes. DuckDB's own plan, which a CPU fallback runs, keeps both reads; the removed `L` reads the same views as `T`, which the plan still reads, and read-view validation accepts a plan that reads an identical view fewer times.
 
 **When it applies:**
-- The outer aggregate sits directly on an INNER join with one `=` condition between two plain columns, one side of which is a scan `L` with no projection or filter above it. Every outer aggregate is a `SUM` (or `sum_no_overflow`) of a column of `L` over a DECIMAL stored in at most 64 bits, without DISTINCT, FILTER or ORDER BY, and no outer group reads `L`. A sum of such sums is the same DECIMAL(38) total; integer sums would re-sum 128-bit partials, and floating-point sums depend on the order of addition.
-- The other side reaches, through INNER comparison joins and filters only, a SEMI or RIGHT_SEMI join with one `=` condition on the outer join's key. Its subquery side is, through projections that pass the key on and filters, an aggregate with exactly that one group, over a scan `T` grouped by the same column as the outer join's key. For each outer `SUM` the subquery sums the same column.
-- `L` and `T` read the same rows for every key: the same source with the same files and snapshot, no sampling or table function input, equal required filters, and optional (dynamic) filters on `T` only on the key column, which drop whole key groups. `L`'s optional filters are ignored, since `L` is removed.
-- Why the answer is unchanged: a row with key `o` joined every row of `L` with that key, and `T` reads the same rows for that key, so the subquery's sum for `o` is exactly what the outer aggregate added for the row. The row passed the SEMI join only if that group exists, so it never meets an empty sum, and both joins compare with `=`, so a NULL key matches in neither plan.
-- Declines: aggregates other than a plain `SUM`, integer, floating-point or wide-decimal arguments, groups that read `L`, multi-key or non-`=` joins, a subquery grouped by more than one column or by another column, different files, filters or sampling, anything other than INNER joins and filters between the two joins, and a projection or filter directly above `L`.
+- The outer join `J` is an INNER join whose conditions are all `=` between plain columns of one type: keys of one side `L` and probe keys of the other side. Only projections, filters, INNER joins and cross products lie between the outer aggregate (one grouping set, no grouping functions) and `J`.
+- The other side reaches, through INNER comparison joins, filters and projections that pass the probe keys on, a SEMI or RIGHT_SEMI join with one `=` condition per probe key. Its subquery side is, through projections that pass the keys on and filters, an aggregate grouped by exactly those keys, over an input `T`.
+- `L` and `T` hold the same rows (`flat::same_relation`): any trees of inner joins, filters and projections over unsampled scans of the same views, with the same predicates, ignoring DuckDB's optional filters, which Sirius does not apply. The subquery's groups are `L`'s keys over those rows.
+- Nothing between the outer aggregate and `J`, nor the outer groups, reads `L` other than through its keys, and nothing there is volatile. Where something reads a key, the probe key replaces it, which requires a type whose `=` implies identical values (not floating point, intervals, times with a time zone or collated text). Projection slots that only fed the outer aggregates `L`'s other columns become NULL.
+- Every outer aggregate, without DISTINCT, FILTER or ORDER BY, reads only `L` and is one of: `SUM` (or `sum_no_overflow`) of a type `sum_blocker` accepts other than floating point, combined by a SUM of the same result type; `COUNT` and `COUNT(*)`, combined as a BIGINT sum of partial counts (0 without groups and rows); `MIN` and `MAX` of any type; `AVG` of a type `SUM` combines, as the sum of partial sums over the sum of partial counts, as DOUBLE. A missing partial is appended only when `T` emits every column it reads.
+- Why the answer is unchanged: a row with probe key `o` joined every row of `L` with that key, and `T` holds the same rows, so the subquery's partials for `o` cover exactly what the outer aggregate took from those joined rows. The row passed the SEMI join only if that group exists, so it never meets an empty partial, and both joins compare with `=`, so a NULL key matches in neither plan.
+- Declines: multiple grouping sets or grouping functions on either aggregate, other aggregates, floating-point or wide sums, operators other than those above on either path, a subquery grouped by other columns than the keys, inputs that differ in source, files, predicates or sampling, `L` columns other than keys read above `J`, keys whose equality is not identity read above `J`, and partials over columns `T` does not emit.
 
-**Code path:** `src/planner/scan_reuse_rewrites.cpp`, called from `src/planner/sirius_physical_plan_generator.cpp`.
+**Code path:** `src/planner/subquery_aggregate_reuse.cpp`, called from `src/transparent/sirius_optimizer_extension.cpp` (`sirius_optimizer_hook`); `transparent_execution_stats::subquery_aggregate_reuses` counts the reused subqueries.
 
-**Config:** `enable_scan_reuse_rewrites` (default `true`, see [Configuration](configuration.md)).
+**Config:** `enable_subquery_aggregate_reuse` (default `true`, see [Configuration](configuration.md)).
 
 ### Subquery Keys Carried Across an Equality
 

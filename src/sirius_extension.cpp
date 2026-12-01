@@ -3194,12 +3194,14 @@ static void SetEnableEqualJoinSharing(ClientContext& context, SetScope scope, Va
                    params->enable_equal_join_sharing);
 }
 
-static void SetEnableScanReuseRewrites(ClientContext& context, SetScope scope, Value& parameter)
+static void SetEnableSubqueryAggregateReuse(ClientContext& context,
+                                            SetScope scope,
+                                            Value& parameter)
 {
-  auto* params                       = get_operator_params(context, scope);
-  params->enable_scan_reuse_rewrites = BooleanValue::Get(parameter);
-  SIRIUS_LOG_DEBUG("Updated config ENABLE_SCAN_REUSE_REWRITES to {}",
-                   params->enable_scan_reuse_rewrites);
+  auto* params                            = get_operator_params(context, scope);
+  params->enable_subquery_aggregate_reuse = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_SUBQUERY_AGGREGATE_REUSE to {}",
+                   params->enable_subquery_aggregate_reuse);
 }
 
 static void SetEnableExistsMinmaxRewrite(ClientContext& context, SetScope scope, Value& parameter)
@@ -3886,11 +3888,11 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetEnableEqualJoinSharing);
   add_sirius_option(config,
                     option_visibility::internal,
-                    "enable_scan_reuse_rewrites",
-                    "reuse an IN-subquery's grouped SUM instead of scanning its table again",
+                    "enable_subquery_aggregate_reuse",
+                    "reuse an IN subquery's per-key aggregates instead of scanning its rows again",
                     LogicalType::BOOLEAN,
-                    Value::BOOLEAN(operator_defaults.enable_scan_reuse_rewrites),
-                    SetEnableScanReuseRewrites);
+                    Value::BOOLEAN(operator_defaults.enable_subquery_aggregate_reuse),
+                    SetEnableSubqueryAggregateReuse);
   add_sirius_option(config,
                     option_visibility::internal,
                     "enable_exists_minmax_rewrite",

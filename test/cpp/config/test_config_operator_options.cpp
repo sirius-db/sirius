@@ -249,6 +249,7 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.enable_dense_count_join, true);
   check(op.enable_delim_aggregate_reuse, true);
   check(op.enable_equal_join_sharing, true);
+  check(op.enable_subquery_aggregate_reuse, true);
   check(op.pin_table_prove_unique_keys, true);
   check(op.pin_table_unique_exact_max_bytes, true);
   check(op.enable_exists_minmax_rewrite, true);
