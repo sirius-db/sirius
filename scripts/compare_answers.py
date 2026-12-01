@@ -2,8 +2,8 @@
 """Compares the answers of a benchmark run with reference answers.
 
 The run is the output of a DuckDB shell in `.mode csv` with `.timer on`, where each query follows
-a marker statement `SELECT 'Q<n> run <k>' AS marker;` (see
-docs/super-sirius/distributed-experiments-no-slurm.md). Rows compare in any order; numbers match
+a marker statement `SELECT 'Q<n> run <k>' AS marker;` (see "Benchmark run" in
+docs/super-sirius/distributed-quickstart.md). Rows compare in any order; numbers match
 within 1e-12 relative, or within the rounding of the one printed with fewer decimals (at most
 0.01). A query the reference has and the run does not counts as a failure. A text diff does not
 work: float digits and the order of equal rows differ between engines.
