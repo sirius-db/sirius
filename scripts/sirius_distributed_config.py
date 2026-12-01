@@ -68,7 +68,7 @@ def scalar(value):
 def shell_value(value):
     if isinstance(value, list):  # gpus: [0, 1]
         items = [scalar(v) for v in value]
-        return None if None in items else ",".join(items)
+        return None if None in items or not items else ",".join(items)
     return scalar(value)
 
 
