@@ -62,6 +62,14 @@ void collect_gpu_scans(const op::sirius_physical_operator& node,
                        std::vector<const op::sirius_physical_operator*>& out);
 
 /**
+ * @brief Collect the operators GPU admission sizes a plan from, in visit order: every GPU_SCAN
+ * and every STREAMING_SOURCE reachable from @p node, by the same descent as for_each_gpu_scan.
+ * Each input is one leaf: a fragment has no scan for the rows it receives as a stream.
+ */
+void collect_admission_inputs(const op::sirius_physical_operator& node,
+                              std::vector<const op::sirius_physical_operator*>& out);
+
+/**
  * @brief Narrow an active-GPU list to the first @p cap entries.
  *
  * @p cap is `topology.gpus_per_query`; 0, negative (rejected at config load), or a value
@@ -79,11 +87,30 @@ inline std::vector<int> apply_gpu_cap(std::vector<int> gpu_ids, int cap)
 }
 
 /**
- * @brief Estimated GPU bytes per row for a projected column list.
+ * @brief Estimated GPU bytes per row of one column of type @p type.
  *
  * Fixed-width types defer to logical_type::fixed_width_byte_size(), which already tracks the
- * cuDF carrier each one lands in. Variable-width types have no static width and cost
- * @p avg_var_bytes.
+ * cuDF carrier each one lands in. A fixed-size ARRAY costs what the native decoder budgets for
+ * it (`op::scan::estimate_decoded_bytes_budget`): a 4-byte list offset per row plus
+ * `array_size` elements, each sized by this same rule. Every other variable-width type, and an
+ * ARRAY that records no element type or size, has no static width and costs @p avg_var_bytes.
+ * Saturates instead of wrapping.
+ */
+inline uint64_t column_bytes_per_row(const sirius::logical_type& type, uint64_t avg_var_bytes)
+{
+  constexpr auto k_max        = std::numeric_limits<uint64_t>::max();
+  constexpr uint64_t k_offset = 4;
+  if (type.is_fixed_width()) { return uint64_t{type.fixed_width_byte_size()}; }
+  if (!type.is_array() || !type.has_child() || type.array_size() == 0) { return avg_var_bytes; }
+  auto const element  = column_bytes_per_row(type.array_child(), avg_var_bytes);
+  auto const elements = uint64_t{type.array_size()};
+  if (element != 0 && elements > (k_max - k_offset) / element) { return k_max; }
+  return k_offset + elements * element;
+}
+
+/**
+ * @brief Estimated GPU bytes per row for a projected column list: the sum of
+ * column_bytes_per_row over @p types.
  *
  * Reads *logical* types, so it misses the narrower physical carriers compressed
  * materialization can install, over-charging those columns and biasing admission upward.
@@ -94,7 +121,7 @@ inline uint64_t estimate_bytes_per_row(const std::vector<sirius::logical_type>& 
   constexpr auto k_max = std::numeric_limits<uint64_t>::max();
   uint64_t total       = 0;
   for (const auto& t : types) {
-    auto const width = t.is_fixed_width() ? uint64_t{t.fixed_width_byte_size()} : avg_var_bytes;
+    auto const width = column_bytes_per_row(t, avg_var_bytes);
     // A wide enough avg_var_bytes wraps the row width to something small, which reads as a
     // tiny query and admits it onto one GPU. Saturate, as the scan totals do.
     if (total > k_max - width) { return k_max; }
@@ -104,11 +131,23 @@ inline uint64_t estimate_bytes_per_row(const std::vector<sirius::logical_type>& 
 }
 
 /**
+ * @brief column_bytes_per_row with the width a source could supply.
+ * @p known_width replaces the estimate when it is set and the column is not fixed-width.
+ * Fixed-width columns keep their cuDF carrier width, which is exact; a Parquet footer's encoded
+ * size would only under-count those.
+ */
+inline uint64_t column_bytes_per_row(const sirius::logical_type& type,
+                                     uint64_t avg_var_bytes,
+                                     std::optional<uint64_t> known_width)
+{
+  if (known_width.has_value() && !type.is_fixed_width()) { return *known_width; }
+  return column_bytes_per_row(type, avg_var_bytes);
+}
+
+/**
  * @brief estimate_bytes_per_row with per-column widths where a source could supply them.
- * `known_widths[i]` replaces @p avg_var_bytes for output column i when it is set and the column
- * is variable-width. Fixed-width columns keep their cuDF carrier width, which is exact; a
- * Parquet footer's encoded size would only under-count those. Shorter @p known_widths vectors
- * leave the remaining columns on the fallback.
+ * `known_widths[i]` is the known width of output column i (column_bytes_per_row). Shorter
+ * @p known_widths vectors leave the remaining columns on the estimate.
  */
 inline uint64_t estimate_bytes_per_row(const std::vector<sirius::logical_type>& types,
                                        uint64_t avg_var_bytes,
@@ -117,13 +156,8 @@ inline uint64_t estimate_bytes_per_row(const std::vector<sirius::logical_type>& 
   constexpr auto k_max = std::numeric_limits<uint64_t>::max();
   uint64_t total       = 0;
   for (std::size_t i = 0; i < types.size(); ++i) {
-    const auto& t  = types[i];
-    uint64_t width = avg_var_bytes;
-    if (t.is_fixed_width()) {
-      width = uint64_t{t.fixed_width_byte_size()};
-    } else if (i < known_widths.size() && known_widths[i].has_value()) {
-      width = *known_widths[i];
-    }
+    auto const width = column_bytes_per_row(
+      types[i], avg_var_bytes, i < known_widths.size() ? known_widths[i] : std::nullopt);
     if (total > k_max - width) { return k_max; }
     total += width;
   }
@@ -142,8 +176,7 @@ inline uint64_t scan_bytes_per_row(const std::vector<sirius::logical_type>& outp
   constexpr auto k_max = std::numeric_limits<uint64_t>::max();
   uint64_t total       = estimate_bytes_per_row(output_types, avg_var_bytes, hint.column_widths);
   for (const auto& column : hint.filter_only_columns) {
-    auto const width = column.type.is_fixed_width() ? uint64_t{column.type.fixed_width_byte_size()}
-                                                    : column.width.value_or(avg_var_bytes);
+    auto const width = column_bytes_per_row(column.type, avg_var_bytes, column.width);
     if (total > k_max - width) { return k_max; }
     total += width;
   }
@@ -211,6 +244,21 @@ inline uint64_t admission_row_count(uint64_t planner_rows, std::optional<uint64_
 }
 
 /**
+ * @brief The row count admission sizes a STREAMING_SOURCE from: the count the fragment declared
+ * for the stream (`sirius_physical_streaming_source::declared_rows`), or 0 when it declared
+ * none.
+ *
+ * DuckDB plans an undeclared stream as one row, so @p planner_rows alone would size it as
+ * empty. Zero makes the plan unsized instead (total_scan_bytes), which keeps every candidate
+ * GPU. A declared count is raised to @p planner_rows as a scan's is (admission_row_count).
+ */
+inline uint64_t stream_admission_row_count(uint64_t planner_rows,
+                                           std::optional<uint64_t> declared_rows)
+{
+  return declared_rows.has_value() ? admission_row_count(planner_rows, declared_rows) : 0;
+}
+
+/**
  * @brief Add `rows * bytes_per_row` to @p running, saturating instead of wrapping.
  *
  * estimated_cardinality is a planner estimate with no bound, and a wrapped total would read
@@ -227,18 +275,19 @@ inline uint64_t accumulate_scan_bytes(uint64_t running, uint64_t rows, uint64_t 
   return running + scan_bytes;
 }
 
-/// Row count and per-row width of one scan, read off the plan.
+/// Row count and per-row width of one input of the plan, a GPU scan or a streaming source.
 struct scan_estimate {
   uint64_t rows;
   uint64_t bytes_per_row;
 };
 
 /**
- * @brief Total projected bytes the scans decode, or nullopt when the plan cannot be sized.
+ * @brief Total projected bytes the plan's inputs bring in (what its scans decode and its
+ * streaming sources receive), or nullopt when the plan cannot be sized.
  *
  * Zero rows is ambiguous — provably empty, or simply unestimated — and the two want
  * opposite treatments. Sirius already reads it as "cannot size" (sirius_physical_sort_sample
- * gates on `estimated_cardinality > 0`), so follow that: one unsized scan, or no scans at
+ * gates on `estimated_cardinality > 0`), so follow that: one unsized input, or no inputs at
  * all, makes the whole estimate unavailable and admission keeps the full capped fleet
  * rather than sizing from partial information.
  */
@@ -304,10 +353,12 @@ inline bool admission_estimate_needed(uint64_t bytes_per_gpu,
  * (admission_candidate_gpu_ids).
  *
  * A non-zero `admission_bytes_per_gpu` narrows the candidates to the smallest count that keeps the
- * plan's estimated scan bytes under it per GPU (gpu_count_for_bytes). The estimate reads each GPU
- * scan's planner row count, output types and admission hint. Every candidate is kept when the
- * setting is `0`, when the plan cannot be sized (total_scan_bytes), or on a single GPU, where the
- * estimate is only logged at DEBUG.
+ * plan's estimated input bytes under it per GPU (gpu_count_for_bytes). The estimate reads each GPU
+ * scan's planner row count, output types and admission hint, and each streaming source's declared
+ * row count and column types (stream_admission_row_count). Every candidate is kept when the
+ * setting is `0`, when the plan cannot be sized (total_scan_bytes: an input without a row count,
+ * such as a stream whose fragment declared none), or on a single GPU, where the estimate is only
+ * logged at DEBUG.
  */
 [[nodiscard]] std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
                                                 std::vector<int> gpu_ids,

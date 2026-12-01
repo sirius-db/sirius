@@ -207,7 +207,9 @@ class SIRIUS_FFI_EXPORT Fragment {
   void declare_input_sender(std::uint64_t stream_id, std::uint32_t sender_id);
 
   /// Declare the row count of input stream `stream_id`, summed over its senders, so the
-  /// optimizer can pick a join's build side. Undeclared streams plan as 1 row. Last call wins.
+  /// optimizer can pick a join's build side and GPU admission (`admission_bytes_per_gpu`) can
+  /// size the fragment. Undeclared streams plan as 1 row, and a fragment that reads one is not
+  /// sized by admission. Last call wins.
   /// @throws after build().
   void declare_input_cardinality(std::uint64_t stream_id, std::uint64_t rows);
 

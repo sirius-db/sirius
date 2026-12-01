@@ -19,7 +19,12 @@
 #include "exec/streaming_fragment.hpp"
 #include "helper/logical_type.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/sirius_physical_operator_type.hpp"
+#include "op/sirius_physical_streaming_source.hpp"
+#include "planner/gpu_admission.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
+#include "sirius_config.hpp"
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
 
@@ -47,6 +52,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -1657,5 +1663,89 @@ TEST_CASE_METHOD(fragment_fixture,
       con->Rollback();
       throw;
     }
+  }
+}
+
+// ============================================================================
+// FRAG-17: GPU admission sizes a fragment from its streams as well as its scans
+// ============================================================================
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-17: admission sizes a large declared stream joined to a small scanned table",
+                 "[integration][streaming_fragment][gpu_admission]")
+{
+  using sirius::op::SiriusPhysicalOperatorType;
+  auto const types = sirius::from_duckdb_vec(
+    duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER, duckdb::LogicalType::BIGINT});
+  auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(sirius_ctx);
+  // The stream is 12 bytes a row; `nation` has 25 rows.
+  auto params                    = sirius_ctx->get_config().get_operator_params();
+  params.admission_bytes_per_gpu = 4ULL << 20;
+  const std::vector<int> candidates{0, 1, 2, 3};
+  auto plan_sql = sirius::test::sql_plan_source(
+    "SELECT s.v, n.n_regionkey FROM sirius_stream_source(0) s JOIN nation n "
+    "ON s.k = n.n_nationkey");
+
+  // Mirrors streaming_fragment::build(): declare the stream, bind, lower.
+  auto plan_with = [&](std::optional<std::uint64_t> declared_rows) {
+    catalog->declare(0,
+                     stream_input_binding{{"k", "v"},
+                                          types,
+                                          std::make_shared<cucascade::shared_data_repository>(),
+                                          {0},
+                                          nullptr,
+                                          declared_rows});
+    auto bound = plan_sql(*con->context);
+    sirius::planner::sirius_physical_plan_generator generator(*con->context);
+    generator.contract_provenance.host_export_available = false;
+    auto plan = generator.create_plan(std::move(bound.plan));
+    catalog->erase(0);
+    return plan;
+  };
+  // Requires exactly one stream and one scan, so neither input is counted twice.
+  auto stream_of = [](sirius::op::sirius_physical_operator& plan) {
+    std::vector<const sirius::op::sirius_physical_operator*> inputs;
+    sirius::planner::collect_admission_inputs(plan, inputs);
+    REQUIRE(inputs.size() == 2);
+    auto const is_stream = [](auto const* input) {
+      return input->type == SiriusPhysicalOperatorType::STREAMING_SOURCE;
+    };
+    REQUIRE(std::ranges::count_if(inputs, is_stream) == 1);
+    REQUIRE(std::ranges::count_if(inputs, [](auto const* input) {
+              return input->type == SiriusPhysicalOperatorType::GPU_SCAN;
+            }) == 1);
+    auto const* found = *std::ranges::find_if(inputs, is_stream);
+    return const_cast<sirius::op::sirius_physical_streaming_source*>(  // NOLINT
+      &found->Cast<sirius::op::sirius_physical_streaming_source>());
+  };
+
+  con->BeginTransaction();
+  try {
+    {
+      // 11.4 MiB of stream at 4 MiB per GPU; the scan is under a kilobyte.
+      auto plan    = plan_with(1'000'000);
+      auto* stream = stream_of(*plan);
+      CHECK(stream->declared_rows() == std::optional<std::uint64_t>{1'000'000});
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) ==
+            std::vector<int>{0, 1, 2});
+      stream->set_declared_rows(1'000);
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == std::vector<int>{0});
+      auto off                    = params;
+      off.admission_bytes_per_gpu = 0;
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, off) == candidates);
+    }
+    {
+      // An undeclared stream plans as one row, which must not size the query from the scan.
+      auto plan    = plan_with(std::nullopt);
+      auto* stream = stream_of(*plan);
+      CHECK_FALSE(stream->declared_rows().has_value());
+      CHECK(sirius::planner::admitted_gpu_ids(*plan, candidates, params) == candidates);
+    }
+    con->Rollback();
+  } catch (...) {
+    catalog->erase(0);
+    con->Rollback();
+    throw;
   }
 }

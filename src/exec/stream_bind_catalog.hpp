@@ -42,7 +42,8 @@ struct stream_input_binding {
   /// Back-pointer into the engine-owned plan; filled during planning for session registration.
   op::sirius_physical_streaming_source* built = nullptr;
 
-  /// Reported to the optimizer as the scan's cardinality. nullopt keeps DuckDB's default of 1.
+  /// Reported to the optimizer as the scan's cardinality, and what GPU admission sizes the
+  /// stream from. nullopt keeps DuckDB's default of 1 and leaves the stream unsized.
   std::optional<std::uint64_t> estimated_rows;
 };
 

@@ -22,6 +22,7 @@
 
 #include <cucascade/data/data_repository.hpp>
 
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -49,6 +50,17 @@ class sirius_physical_streaming_source : public sirius_physical_operator {
     std::set<exec::sender_id_t> expected_senders,
     std::shared_ptr<sirius::transparent::read_view_registry> read_views = nullptr,
     scan::scan_contract_id contract_id                                  = 0);
+
+  /// The row count the fragment declared for this stream, summed over its senders
+  /// (`exec::stream_input_binding::estimated_rows`), or nullopt when it declared none. Set once
+  /// by the plan generator and read by GPU admission (planner/gpu_admission.hpp), which sizes
+  /// the stream from it. `estimated_cardinality` cannot stand in: DuckDB plans an undeclared
+  /// stream as one row, so it does not say whether a count was declared.
+  void set_declared_rows(std::optional<std::uint64_t> rows) noexcept { _declared_rows = rows; }
+  [[nodiscard]] std::optional<std::uint64_t> declared_rows() const noexcept
+  {
+    return _declared_rows;
+  }
 
   [[nodiscard]] scan::bound_table_scan const& scan_contract() const;
   [[nodiscard]] scan::scan_contract_id contract_id() const noexcept { return _contract_id; }
@@ -113,6 +125,7 @@ class sirius_physical_streaming_source : public sirius_physical_operator {
   std::shared_ptr<exec::batch_stream> _input;
   std::shared_ptr<sirius::transparent::read_view_registry> _read_views;
   scan::scan_contract_id _contract_id = 0;
+  std::optional<std::uint64_t> _declared_rows;
 };
 
 }  // namespace sirius::op

@@ -123,6 +123,13 @@ spill-visible to the downgrade executor when the caller registered that reposito
 manager) bound to the stream state (sender-aware end-of-stream, the availability classification,
 the `on_data` notification, and the producer-error plane).
 
+GPU admission (`admission_bytes_per_gpu`) counts the stream among the query's inputs. The
+operator carries the row count its fragment declared (`declared_rows()`, from
+`stream_input_binding::estimated_rows`), and admission sizes the stream as that count times the
+widths of its declared columns. `estimated_cardinality` cannot be used for this: an undeclared
+stream plans as one row. A stream that declared no count leaves the query unsized, and the query
+keeps every candidate GPU.
+
 Key design invariants (full S1–S5 / P1–P4 in [Streaming Sessions](streaming-sessions.md#contracts-s1-s5)):
 - Batches cross natively, in their current tier — no Arrow, no forced GPU upgrade.
 - EOS is **sender-aware**: `close_input(sender)` is idempotent per sender, and the stream ends
