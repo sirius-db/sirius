@@ -59,6 +59,14 @@ class sirius_dynamic_filter {
  public:
   virtual ~sirius_dynamic_filter() = default;
 
+  // Set only before publication, and only on a filter that holds every key of the build: a range
+  // narrower than the key set would make a consumer skip rows that match.
+  void set_key_range(dynamic_filter_key_range value) noexcept { _key_range = value; }
+  [[nodiscard]] std::optional<dynamic_filter_key_range> const& key_range() const noexcept
+  {
+    return _key_range;
+  }
+
   // Set only before publication; consumers see an immutable flag. Keeping all NULLs is safe
   // even when the build contains none: the exact join still evaluates the original condition.
   void set_preserve_nulls(bool value) noexcept { _preserve_nulls = value; }
@@ -81,6 +89,7 @@ class sirius_dynamic_filter {
  private:
   bool _preserve_nulls = false;
   std::optional<double> _estimated_selectivity;
+  std::optional<dynamic_filter_key_range> _key_range;
 };
 
 /**
@@ -663,6 +672,16 @@ class sirius_dynamic_filter_set {
    * Call before publication.
    */
   void ignore_columns(std::vector<std::size_t> const& cols);
+
+  /**
+   * @brief Says that this channel's consumer can skip input by a membership filter's key range
+   *
+   * A range costs its producer one more reduction over the build keys, so a producer computes one
+   * only for a channel whose consumer asked. Call before publication.
+   */
+  void request_key_ranges() noexcept;
+
+  [[nodiscard]] bool key_ranges_requested() const noexcept;
 
   /// Filters one key binding publishes at most: one zone map and one membership filter.
   static constexpr std::size_t FILTERS_PER_BINDING = 2;

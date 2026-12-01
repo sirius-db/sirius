@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -17,7 +18,6 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <thread>
 
 extern char** environ;
@@ -38,16 +38,25 @@ void spawn_worker(start_options const& options,
                   std::string const& init_sql)
 {
   auto const init = options.log_dir + "/worker_" + std::to_string(r.index) + ".init.sql";
-  {
-    std::ofstream out(init, std::ios::trunc);
-    if (!options.sirius_extension.empty()) {
-      out << "LOAD " << KeywordHelper::WriteQuoted(options.sirius_extension) << ";\n";
-    }
-    if (!init_sql.empty()) { out << init_sql << ";\n"; }
-    out << "SELECT listen_uri FROM quack_serve(" << KeywordHelper::WriteQuoted(r.uri)
-        << ", token := " << KeywordHelper::WriteQuoted(token) << ");\n";
-    if (!out) { throw IOException("cannot write %s", init); }
+  std::string text;
+  if (!options.sirius_extension.empty()) {
+    text += "LOAD " + KeywordHelper::WriteQuoted(options.sirius_extension) + ";\n";
   }
+  if (!init_sql.empty()) { text += init_sql + ";\n"; }
+  text += "SELECT listen_uri FROM quack_serve(" + KeywordHelper::WriteQuoted(r.uri) +
+          ", token := " + KeywordHelper::WriteQuoted(token) + ");\n";
+  // The file holds the worker's token: owner-only before the first byte, whatever the umask and
+  // whatever file was there.
+  int const fd = open(init.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  bool written = fd >= 0 && fchmod(fd, 0600) == 0;
+  for (std::size_t at = 0; written && at < text.size();) {
+    auto const n = write(fd, text.data() + at, text.size() - at);
+    written      = n > 0;
+    at += written ? static_cast<std::size_t>(n) : 0;
+  }
+  auto const error = errno;
+  if (fd >= 0) { close(fd); }
+  if (!written) { throw IOException("cannot write %s: %s", init, std::strerror(error)); }
 
   int in[2];
   if (pipe2(in, O_CLOEXEC) != 0) { throw IOException("pipe: %s", std::strerror(errno)); }

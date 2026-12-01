@@ -690,6 +690,7 @@ try {
   ops.enable_dynamic_filter                    = op.enable_dynamic_filter.get();
   ops.enable_dynamic_filter_multi_partition    = op.enable_dynamic_filter_multi_partition.get();
   ops.enable_dynamic_zone_map_filter           = op.enable_dynamic_zone_map_filter.get();
+  ops.enable_dynamic_filter_row_group_pruning  = op.enable_dynamic_filter_row_group_pruning.get();
   ops.dynamic_filter_domain_coverage_threshold = op.dynamic_filter_domain_coverage_threshold.get();
   ops.dynamic_filter_inlist_max_l2_fraction    = op.dynamic_filter_inlist_max_l2_fraction.get();
   ops.dynamic_filter_keep_threshold            = op.dynamic_filter_keep_threshold.get();
@@ -701,10 +702,15 @@ try {
   ops.enable_delim_aggregate_reuse             = op.enable_delim_aggregate_reuse.get();
   ops.prove_unique_keys                        = op.pin_table_prove_unique_keys.get();
   ops.unique_exact_max_bytes                   = op.pin_table_unique_exact_max_bytes.get().count();
-  ops.enable_exists_minmax_rewrite             = op.enable_exists_minmax_rewrite.get();
-  ops.enable_partial_aggregate_below_join      = op.enable_partial_aggregate_below_join.get();
-  ops.enable_subquery_key_carry                = op.enable_subquery_key_carry.get();
-  ops.enable_exists_from_aggregate             = op.enable_exists_from_aggregate.get();
+  ops.iceberg_equality_key_bounds_max_bytes =
+    op.iceberg_equality_key_bounds_max_bytes.get().count();
+  ops.iceberg_equality_key_bounds_max_comparisons =
+    op.iceberg_equality_key_bounds_max_comparisons.get();
+  ops.iceberg_equality_key_bound_max_length = op.iceberg_equality_key_bound_max_length.get();
+  ops.enable_exists_minmax_rewrite          = op.enable_exists_minmax_rewrite.get();
+  ops.enable_partial_aggregate_below_join   = op.enable_partial_aggregate_below_join.get();
+  ops.enable_subquery_key_carry             = op.enable_subquery_key_carry.get();
+  ops.enable_exists_from_aggregate          = op.enable_exists_from_aggregate.get();
   ops.parquet_footer_statistics_max_remote_reads =
     op.parquet_footer_statistics_max_remote_reads.get();
   ops.parquet_footer_statistics_max_local_reads =
