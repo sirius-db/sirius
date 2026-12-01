@@ -918,7 +918,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
       std::move(join_result.first);
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_indices =
       std::move(join_result.second);
-    cudf::column_view left_map_view = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
+    cudf::column_view left_map_view  = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
     cudf::column_view right_map_view = join::as_gather_map(*right_indices, "NESTED_LOOP_JOIN");
     auto left_out_of_bounds =
       (join_type == duckdb::JoinType::RIGHT || join_type == duckdb::JoinType::OUTER)

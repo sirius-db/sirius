@@ -1677,13 +1677,7 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
 
   // Right (build): gather using build_indices; unmatched entries are JoinNoneValue → NULLIFY.
   cudf::table_view right_cols = right_full.select(rhs_col_idxs);
-  cudf::column_view right_map(cudf::data_type(cudf::type_id::INT32),
-                              join::checked_gather_map_rows(build_indices->size(), "HASH_JOIN"),
-                              build_indices->data(),
-                              nullptr,
-                              0,
-                              0,
-                              {});
+  cudf::column_view right_map = as_gather_map(*build_indices);
   auto right_result =
     cudf::gather(right_cols, right_map, cudf::out_of_bounds_policy::NULLIFY, stream);
   for (auto& col : right_result->release()) {
