@@ -618,7 +618,9 @@ sqrt(Power · Throughput)`.
   grep the run's `log_dir` for `Transparent execution fallback` — a scored run must have zero.
 - `SIRIUS_PRE_SQL` (same contract as `performance_test.py`) is executed after `LOAD` and before
   any pin — e.g. `SET expression_evaluator_strategy = 'ast_jit'`, or
-  `SET pin_table_compression = false` to pin uncompressed.
+  `SET pin_table_compression = false` to pin uncompressed. Sirius settings are connection-local
+  and every phase runs on its own DuckDB cursor (a new connection), so the runner repeats these
+  statements on each cursor it opens.
 - **Quent telemetry structure**: the runner labels every query (`CALL sirius_set_query_label`,
   zero-padded `q01`..`q22`) and buckets each phase into its own telemetry query group
   (`CALL sirius_set_session_label` — sticky per connection): groups `warmup`,
@@ -706,7 +708,12 @@ sqrt(Power · Throughput)`.
   SHA-256 of every refresh file used, the query text and the stream count. A run that differs in
   any of these fails validation rather than passing against the wrong answers; rebuild the
   reference after regenerating or rewriting the input. A power-only run can use a
-  `--mode both` reference.
+  `--mode both` reference; throughput-only mode rejects both flags, since the power run's
+  validation is what builds and checks a reference. `--save-reference` creates its directory up
+  front and refuses one that exists, so two runs cannot write into the same reference.
+  `--reference` checks before the benchmark that the manifest lists, and the directory holds,
+  every state the run needs; a reference that still fails to load afterwards fails validation, and
+  the timings and scores are written anyway.
 - Concurrency: stream count controls client submission independently of the Sirius
   `max_concurrent_queries` admission limit (default 1). Increase the engine limit to allow
   overlapping execution. Every result is fetched fully before that stream submits its next query.

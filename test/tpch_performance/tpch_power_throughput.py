@@ -137,6 +137,20 @@ def sql(cur, stmt):
     return cur.execute(stmt).fetchall()
 
 
+# SIRIUS_PRE_SQL statements, replayed on every benchmark cursor: Sirius settings
+# such as expression_evaluator_strategy and enable_dictionary_carrier are
+# connection-local, and each DuckDB cursor is a new connection that starts
+# from the defaults.
+_SESSION_SQL = []
+
+
+def session_cursor(con):
+    cur = con.cursor()
+    for stmt in _SESSION_SQL:
+        sql(cur, stmt)
+    return cur
+
+
 # ---------------------------------------------------------------------------
 # Refresh functions
 # ---------------------------------------------------------------------------
@@ -218,7 +232,7 @@ def stage_refresh_sets(con, refresh_dir, sets):
     unstaged RF2 embeds. Row counts are checked against the files here, which
     keeps power_run's post-RF1 count verification meaningful in staged mode.
     """
-    cur = con.cursor()
+    cur = session_cursor(con)
     try:
         _set_cpu_execution(cur)
         start = time.perf_counter()
@@ -266,7 +280,7 @@ def stage_refresh_sets(con, refresh_dir, sets):
 
 
 def drop_staged_refresh_sets(con, sets):
-    cur = con.cursor()
+    cur = session_cursor(con)
     try:
         _set_cpu_execution(cur)
         for n in sets:
@@ -637,6 +651,33 @@ def write_reference_manifest(ref_dir, fingerprint, labels):
     log(f"Reference written to {ref_dir} ({len(labels)} states)")
 
 
+def load_reference_manifest(ref_dir):
+    """Read a reference's manifest and check that every state it needs is there.
+
+    Runs before the benchmark, so an incomplete reference is rejected before
+    any timing instead of after it.
+    """
+    path = os.path.join(ref_dir, REFERENCE_MANIFEST)
+    try:
+        with open(path) as f:
+            manifest = json.load(f)
+        streams = manifest["fingerprint"]["throughput_streams"]
+        listed = set(manifest["labels"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"--reference: unreadable {path}: {e}") from None
+    needed = {"after_rf1", "after_rf2"}
+    if streams:
+        needed |= set(throughput_snapshot_labels(streams))
+    missing = sorted(
+        label
+        for label in needed | listed
+        if label not in listed or not os.path.isfile(_reference_path(ref_dir, label))
+    )
+    if missing:
+        raise SystemExit(f"--reference: {ref_dir} is missing states {missing}")
+    return manifest
+
+
 def load_reference_state(ref_dir, label):
     with open(_reference_path(ref_dir, label), "rb") as f:
         return pickle.load(f)
@@ -651,6 +692,15 @@ def throughput_snapshot_labels(throughput_streams):
     return labels
 
 
+def reference_rejection(reason, throughput_streams):
+    """A verdict failing every state a rejected reference would have checked."""
+    log(f"  {reason}")
+    verdict = {label: {"reference": reason} for label in ("after_rf1", "after_rf2")}
+    if throughput_streams:
+        verdict["throughput"] = {"reference": reason}
+    return verdict
+
+
 def reference_validation(args, run_dir, throughput_streams):
     """Diff the stashed GPU rows against a stored reference; no CPU replay.
 
@@ -659,20 +709,15 @@ def reference_validation(args, run_dir, throughput_streams):
     """
     ref_dir = args.reference
     log(f"=== Validation: stored CPU reference {ref_dir} ===")
-    with open(os.path.join(ref_dir, REFERENCE_MANIFEST)) as f:
-        manifest = json.load(f)
-    stored = manifest["fingerprint"]
+
+    stored = args.reference_manifest["fingerprint"]
     plan = stream_queries(0, args)
     if throughput_streams and throughput_streams != stored["throughput_streams"]:
-        reason = (
+        return reference_rejection(
             f"reference covers {stored['throughput_streams']} throughput "
-            f"streams, run has {throughput_streams}"
+            f"streams, run has {throughput_streams}",
+            throughput_streams,
         )
-        return {
-            "after_rf1": {"reference": reason},
-            "after_rf2": {},
-            "throughput": {"reference": reason},
-        }
     current = reference_fingerprint(
         args.input, args.refresh_dir, args.sf, plan, stored["throughput_streams"]
     )
@@ -680,9 +725,10 @@ def reference_validation(args, run_dir, throughput_streams):
         diff = sorted(
             k for k in stored.keys() | current.keys() if stored.get(k) != current.get(k)
         )
-        reason = f"fingerprint mismatch in {diff}; rebuild with --save-reference"
-        log(f"  {reason}")
-        return {"after_rf1": {"reference": reason}, "after_rf2": {}}
+        return reference_rejection(
+            f"fingerprint mismatch in {diff}; rebuild with --save-reference",
+            throughput_streams,
+        )
 
     verdict = {}
     for label in ("after_rf1", "after_rf2"):
@@ -1013,14 +1059,14 @@ def open_benchmark_db(
             f"SET pin_table_input_compression_plan_dir = '{compression_plan_dir}'",
         )
     pre_sql = os.environ.get("SIRIUS_PRE_SQL", "").strip()
-    if pre_sql:
+    _SESSION_SQL[:] = [s.strip() for s in pre_sql.split(";") if s.strip()]
+    if _SESSION_SQL:
         # Same contract as performance_test.py: engine settings applied after
         # LOAD, before any pin — e.g. expression_evaluator_strategy = 'ast_jit'.
+        # session_cursor repeats them on every cursor the phases open.
         log(f"Executing SIRIUS_PRE_SQL: {pre_sql}")
-        for stmt in pre_sql.split(";"):
-            stmt = stmt.strip()
-            if stmt:
-                sql(con, stmt)
+        for stmt in _SESSION_SQL:
+            sql(con, stmt)
     if pin_layout is not None:
         # Mixed-tier layout: each entry names its own tier and column set (see
         # load_pin_layout). Refreshed rows still land in the insert delta /
@@ -1263,9 +1309,9 @@ def clamp_query_times(query_times):
 
 def power_run(con, args, run_dir, writer):
     plan = stream_queries(0, args)
-    gpu = con.cursor()
-    cpu = con.cursor()
-    rf = con.cursor()
+    gpu = session_cursor(con)
+    cpu = session_cursor(con)
+    rf = session_cursor(con)
     try:
         sql(gpu, "SET gpu_execution = true")
         sql(cpu, "SET gpu_execution = false")
@@ -1413,7 +1459,7 @@ def power_run(con, args, run_dir, writer):
 
 
 def throughput_run(con, args, run_dir, writer, streams):
-    check_cur = con.cursor()
+    check_cur = session_cursor(con)
     sql(check_cur, "SET gpu_execution = false")
     try:
         check_refresh_matches_base(
@@ -1444,7 +1490,7 @@ def throughput_run(con, args, run_dir, writer, streams):
     def query_stream(i):
         cur = None
         try:
-            cur = con.cursor()
+            cur = session_cursor(con)
             sql(cur, "SET gpu_execution = true")
             set_session_label(cur, f"tput_s{i}")
             plan = stream_queries(i, args)
@@ -1472,7 +1518,7 @@ def throughput_run(con, args, run_dir, writer, streams):
     def refresh_stream():
         cur = None
         try:
-            cur = con.cursor()
+            cur = session_cursor(con)
             sql(cur, "SET gpu_execution = false")
             if args.refresh_write_config:
                 apply_refresh_write_config(cur)
@@ -1517,7 +1563,7 @@ def throughput_run(con, args, run_dir, writer, streams):
     # ONE range spanning the whole measurement interval instead.
     nsys_cur = None
     if args.nsys_per_query:
-        nsys_cur = con.cursor()
+        nsys_cur = session_cursor(con)
         _nsys_range_start(nsys_cur, "throughput_interval", 0)
     for t in threads:
         t.start()
@@ -1946,16 +1992,27 @@ def main():
         args.validation = not args.vary_predicates and not args.update_set_offset
     if (args.save_reference or args.reference) and not args.validation:
         raise SystemExit("--save-reference and --reference need validation")
+    # A reference is built and checked by the power run's validation, which
+    # throughput-only mode does not run.
+    if (args.save_reference or args.reference) and args.mode == "throughput":
+        raise SystemExit(
+            "--save-reference and --reference need the power run (--mode power|both)"
+        )
     if args.save_reference:
         args.save_reference = os.path.abspath(args.save_reference)
-        if os.path.exists(args.save_reference):
-            raise SystemExit(f"--save-reference: {args.save_reference} already exists")
+        os.makedirs(os.path.dirname(args.save_reference), exist_ok=True)
+        # mkdir is the reservation: of two runs saving to the same path, only
+        # one gets it, so their states cannot interleave under one manifest.
+        try:
+            os.mkdir(args.save_reference)
+        except FileExistsError:
+            raise SystemExit(
+                f"--save-reference: {args.save_reference} already exists"
+            ) from None
+    args.reference_manifest = None
     if args.reference:
         args.reference = os.path.abspath(args.reference)
-        if not os.path.isfile(os.path.join(args.reference, REFERENCE_MANIFEST)):
-            raise SystemExit(
-                f"--reference: no {REFERENCE_MANIFEST} in {args.reference}"
-            )
+        args.reference_manifest = load_reference_manifest(args.reference)
 
     if args.refresh_write_config is None:
         args.refresh_write_config = args.staged_refresh
@@ -2100,7 +2157,12 @@ def main():
             streams if (throughput is not None and args.throughput_validation) else 0
         )
         if args.reference:
-            verdict = reference_validation(args, run_dir, tp_streams)
+            # The timings are already measured; a reference that fails to load
+            # now fails validation, and the score files are still written.
+            try:
+                verdict = reference_validation(args, run_dir, tp_streams)
+            except Exception as e:  # noqa: BLE001 - reported as a validation failure
+                verdict = reference_rejection(f"reference unreadable: {e}", tp_streams)
         else:
             verdict = deferred_validation(args, run_dir, tp_streams)
         tp_verdict = verdict.pop("throughput", None)

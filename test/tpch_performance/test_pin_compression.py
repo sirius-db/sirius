@@ -85,6 +85,26 @@ class PinCompressionTests(unittest.TestCase):
         )
         self.assertLess(statements.index(pre_sql), first_pin)
 
+    def test_power_runner_pre_sql_reaches_every_cursor(self):
+        # Sirius settings are connection-local and a cursor is a new connection,
+        # so the measured queries' cursors need the statements too.
+        con = Mock()
+        pre_sql = "SET expression_evaluator_strategy = 'ast_jit'; SET enable_dictionary_carrier = true"
+        with (
+            patch.object(power.duckdb, "connect", return_value=con),
+            patch.dict(os.environ, {"SIRIUS_PRE_SQL": pre_sql}),
+            patch.object(power, "_SESSION_SQL", []),
+        ):
+            power.open_benchmark_db("/tpch.duckdb", "none")
+            cur = power.session_cursor(con)
+        self.assertEqual(
+            [call.args[0] for call in cur.execute.call_args_list],
+            [
+                "SET expression_evaluator_strategy = 'ast_jit'",
+                "SET enable_dictionary_carrier = true",
+            ],
+        )
+
     def test_compressed_pin_count_counts_only_pins_with_compressed_chunks(self):
         with tempfile.TemporaryDirectory() as log_dir:
             Path(log_dir, "sirius.log").write_text(

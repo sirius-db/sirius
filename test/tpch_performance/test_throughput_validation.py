@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import pickle
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -175,10 +176,20 @@ class StoredReferenceTests(unittest.TestCase):
     def _reference_args(self):
         return argparse.Namespace(
             reference=self.ref_dir,
+            reference_manifest=throughput.load_reference_manifest(self.ref_dir),
             input=self.input,
             refresh_dir=self.refresh_dir,
             sf=1,
         )
+
+    def _main(self, *flags):
+        argv = [
+            "tpch_power_throughput.py",
+            *("--sf", "1", "--streams", "1", "--input", self.input),
+            *("--refresh-dir", self.refresh_dir),
+        ]
+        with patch.object(sys, "argv", argv + list(flags)):
+            throughput.main()
 
     def _build_reference(self):
         self.assertEqual(self._run_worker(save_reference=self.ref_dir), {})
@@ -228,7 +239,9 @@ class StoredReferenceTests(unittest.TestCase):
         verdict = throughput.reference_validation(
             self._reference_args(), self.run_dir, 1
         )
-        self.assertIn("refresh_sha256", verdict["after_rf1"]["reference"])
+        # Neither state was compared, so neither may read as a pass.
+        for label in ("after_rf1", "after_rf2", "throughput"):
+            self.assertIn("refresh_sha256", verdict[label]["reference"])
 
         self._write("delete.2", "2|\n")
         os.utime(self.input, ns=(0, 0))
@@ -236,6 +249,43 @@ class StoredReferenceTests(unittest.TestCase):
             self._reference_args(), self.run_dir, 1
         )
         self.assertIn("input", verdict["after_rf1"]["reference"])
+        self.assertIn("input", verdict["after_rf2"]["reference"])
+
+    def test_incomplete_reference_is_rejected_before_the_run(self, _log):
+        self._build_reference()
+        os.remove(throughput._reference_path(self.ref_dir, "after_rf2"))
+        with self.assertRaisesRegex(SystemExit, r"missing states \['after_rf2'\]"):
+            throughput.load_reference_manifest(self.ref_dir)
+        with self.assertRaisesRegex(SystemExit, "missing states"):
+            self._main("--mode", "power", "--reference", self.ref_dir)
+
+    def test_throughput_only_mode_rejects_reference_flags(self, _log):
+        self._build_reference()
+        for flag, path in (
+            ("--reference", self.ref_dir),
+            ("--save-reference", os.path.join(self.root, "new")),
+        ):
+            with self.assertRaisesRegex(SystemExit, "need the power run"):
+                self._main("--mode", "throughput", flag, path)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "new")))
+
+    def test_save_reference_reserves_its_directory(self, _log):
+        dest = os.path.join(self.root, "refs", "new")
+        flags = [
+            "--mode",
+            "power",
+            "--save-reference",
+            dest,
+            "--config",
+            "/missing.yaml",
+        ]
+        # The first run stops on the missing config, after reserving dest; a
+        # second, overlapping run must then be refused.
+        with self.assertRaisesRegex(SystemExit, "config not found"):
+            self._main(*flags)
+        self.assertTrue(os.path.isdir(dest))
+        with self.assertRaisesRegex(SystemExit, "already exists"):
+            self._main(*flags)
 
     def test_stream_count_must_match_reference(self, _log):
         self._build_reference()
