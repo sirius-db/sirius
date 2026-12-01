@@ -208,8 +208,11 @@ UCX picks its transport per endpoint and says nothing when `cuda_ipc` cannot map
 So after connecting, a worker times up to 8 writes, as large as the transport's largest, to each
 peer on the fabric path, into its own credit frames there, and logs the best rate: other workers
 still connecting can stall a write. Below 150 GB/s it warns
-(`require`: fails) that UCX did not take `cuda_ipc`. `UCX_PROTO_INFO=y` prints the transport of
-each UCX protocol, for example `cuda_ipc/cuda` for a put from `cuda/GPU0` to `cuda/dev[0]`.
+(`require`: fails) that UCX did not take `cuda_ipc`. A write that takes over ten seconds is not
+tried again, and one that is not done after two minutes fails the connect in every mode: its
+bytes could still land in the peer's frames once the transport uses them. `UCX_PROTO_INFO=y`
+prints the transport of each UCX protocol, for example `cuda_ipc/cuda` for a put from
+`cuda/GPU0` to `cuda/dev[0]`.
 
 The ring sizes are settings, the same on every worker: `sirius_exchange_frame_bytes` (8 MiB),
 `sirius_exchange_send_frames` (16, shared by the peers) and `sirius_exchange_recv_frames_per_peer`
