@@ -101,6 +101,7 @@ class DistributedConfig(unittest.TestCase):
     def test_group_with_no_keys(self):
         done = self.read(
             "sirius:\n  distributed:\n    cluster: x\n    gateway:\n      # port: 1\n"
+            "    node: {}\n"
         )
         self.assertEqual(done.returncode, 0)
         self.assertEqual(
@@ -116,6 +117,9 @@ class DistributedConfig(unittest.TestCase):
             "sirius:\n  distributed:\n    cluster: x\n    bogus: 1\n",
             "sirius:\n  distributed:\n    cluster: { a: [{ b: 1 }] }\n",
             "sirius:\n  distributed: [1, 2]\n",
+            "sirius:\n  distributed: false\n",
+            "sirius:\n  distributed:\n    node: { gpus: {} }\n",
+            "sirius:\n  distributed:\n    nodes: {}\n",
             "sirius: [\n",
         ):
             done = self.read(yaml)

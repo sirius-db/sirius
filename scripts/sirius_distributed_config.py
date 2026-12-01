@@ -47,12 +47,14 @@ def config_path():
 
 def flatten(node, prefix=()):
     for key, value in node.items():
-        if isinstance(value, dict):
-            yield from flatten(value, prefix + (key,))
-        elif value is None and prefix + (key,) in GROUPS:
+        path = prefix + (key,)
+        if path in GROUPS and value is None:
             continue
+        # Only a known group is opened: an empty mapping anywhere else is a wrong value.
+        if path in GROUPS and isinstance(value, dict):
+            yield from flatten(value, path)
         else:
-            yield prefix + (key,), value
+            yield path, value
 
 
 def scalar(value):
@@ -79,11 +81,13 @@ def main():
     except ImportError:
         sys.exit(f"reading {path} needs PyYAML: run the script through pixi run")
     try:
-        doc = yaml.safe_load(path.read_text()) or {}
+        doc = yaml.safe_load(path.read_text())
     except yaml.YAMLError as error:
         sys.exit(f"{path}: {error}")
     sirius = doc.get("sirius") if isinstance(doc, dict) else None
-    section = (sirius.get("distributed") if isinstance(sirius, dict) else None) or {}
+    section = sirius.get("distributed") if isinstance(sirius, dict) else None
+    if section is None:
+        return 0
     if not isinstance(section, dict):
         sys.exit(f"{path}: sirius.distributed must be a mapping")
     # Check every key before printing any line.
