@@ -25,136 +25,146 @@ endif()
 #
 # Writes one component per crate linked into PACKAGE for TARGET: normal
 # dependencies only, without proc-macros or build scripts, and without the path
-# crates of this repository. Crate sources must already be fetched.
+# crates of this repository.
 function(sirius_rust_third_party_components dir)
   cmake_parse_arguments(PARSE_ARGV 1 arg ""
                         "CARGO;MANIFEST_PATH;PACKAGE;TARGET" "")
-  # License expressions for git dependencies whose manifests declare none, keyed
-  # by repository URL without the query or fragment.
-  set(license_clarifications "https://github.com/rapidsai/quent.git=Apache-2.0")
-  # License files for crates whose packages ship none.
-  set(license_files
-      "nvtx-sys=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../licenses/nvtx/LICENSE.txt"
-  )
-  # Fetching also unpacks the sources whose license files are read below.
+  get_filename_component(manifest_path "${arg_MANIFEST_PATH}" ABSOLUTE)
+  cmake_path(GET manifest_path PARENT_PATH manifest_dir)
+  # Cargo reports the actual paths, including those from source replacement. Run
+  # from the manifest directory so Cargo also finds the workspace config.
   execute_process(
-    COMMAND "${arg_CARGO}" fetch --locked --manifest-path "${arg_MANIFEST_PATH}"
-            --target "${arg_TARGET}"
-    ERROR_VARIABLE fetch_error
-    RESULT_VARIABLE fetch_result)
-  if(NOT fetch_result EQUAL 0)
+    COMMAND "${arg_CARGO}" metadata --format-version 1 --locked --manifest-path
+            "${manifest_path}" --filter-platform "${arg_TARGET}"
+    WORKING_DIRECTORY "${manifest_dir}"
+    OUTPUT_VARIABLE metadata
+    ERROR_VARIABLE metadata_error
+    RESULT_VARIABLE metadata_result)
+  if(NOT metadata_result EQUAL 0)
     message(
-      FATAL_ERROR "cargo fetch failed for ${arg_PACKAGE}:\n${fetch_error}")
+      FATAL_ERROR "cargo metadata failed for ${arg_PACKAGE}:\n${metadata_error}"
+    )
   endif()
+  # Use tree for the selected package's runtime dependencies. The metadata graph
+  # resolves features across the workspace, including unrelated crates.
   execute_process(
     COMMAND
-      "${arg_CARGO}" tree --locked --offline --manifest-path
-      "${arg_MANIFEST_PATH}" --package "${arg_PACKAGE}" --target "${arg_TARGET}"
-      --edges normal,no-proc-macro --prefix none --format "{p}|{l}|{r}"
+      "${arg_CARGO}" tree --locked --offline --manifest-path "${manifest_path}"
+      --package "${arg_PACKAGE}" --target "${arg_TARGET}" --edges
+      normal,no-proc-macro --prefix none --format "{p}"
+    WORKING_DIRECTORY "${manifest_dir}"
     OUTPUT_VARIABLE tree
     ERROR_VARIABLE tree_error
     RESULT_VARIABLE tree_result)
   if(NOT tree_result EQUAL 0)
     message(FATAL_ERROR "cargo tree failed for ${arg_PACKAGE}:\n${tree_error}")
   endif()
-  if(DEFINED ENV{CARGO_HOME})
-    set(cargo_home "$ENV{CARGO_HOME}")
-  else()
-    set(cargo_home "$ENV{HOME}/.cargo")
-  endif()
 
-  file(REMOVE_RECURSE "${dir}")
   string(REPLACE "\n" ";" lines "${tree}")
-  set(seen)
+  set(selected)
   foreach(line IN LISTS lines)
     string(REGEX REPLACE " \\(\\*\\)$" "" line "${line}")
-    if(line STREQUAL "" OR line IN_LIST seen)
+    if(line STREQUAL "" OR line MATCHES " \\(/.*\\)$")
       continue()
     endif()
-    list(APPEND seen "${line}")
-    if(NOT line MATCHES
-       "^([^ |]+) v([^ |]+)( \\(([^)]*)\\))?\\|([^|]*)\\|(.*)$")
-      message(FATAL_ERROR "Unexpected cargo tree line: ${line}")
+    # The tree abbreviates Git revisions. Join by name, version and Git URL,
+    # then check the recorded prefix against the full revision from metadata.
+    if(line MATCHES "^(.+) \\(([^#]+)#([0-9a-f]+)\\)$")
+      set(line "${CMAKE_MATCH_1} (${CMAKE_MATCH_2})")
+      set("git_revision_${line}" "${CMAKE_MATCH_3}")
     endif()
-    set(name "${CMAKE_MATCH_1}")
-    set(version "${CMAKE_MATCH_2}")
-    set(component "rust-${CMAKE_MATCH_1}-${CMAKE_MATCH_2}")
-    set(source "${CMAKE_MATCH_4}")
-    set(license "${CMAKE_MATCH_5}")
-    set(homepage "${CMAKE_MATCH_6}")
-    if(source MATCHES "^/")
-      # Path crates belong to this repository.
+    list(APPEND selected "${line}")
+  endforeach()
+  list(REMOVE_DUPLICATES selected)
+
+  file(REMOVE_RECURSE "${dir}")
+  set(unmatched ${selected})
+  set(license_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../licenses")
+  string(JSON packages GET "${metadata}" packages)
+  string(JSON package_count LENGTH "${packages}")
+  math(EXPR last_package "${package_count} - 1")
+  foreach(index RANGE 0 ${last_package})
+    string(JSON package GET "${packages}" ${index})
+    string(JSON source GET "${package}" source)
+    if(NOT source)
       continue()
-    elseif(source MATCHES "^([^?#]+)[^#]*#([0-9a-f]+)$")
-      set(repository "${CMAKE_MATCH_1}")
+    endif()
+    string(JSON name GET "${package}" name)
+    string(JSON version GET "${package}" version)
+    set(component "rust-${name}-${version}")
+    set(tree_entry "${name} v${version}")
+    set(repository "")
+    if(source MATCHES "^git\\+([^#]+)#([0-9a-f]+)$")
+      set(git_url "${CMAKE_MATCH_1}")
       set(revision "${CMAKE_MATCH_2}")
-      # Checkouts are named by an abbreviated revision.
-      file(
-        GLOB checkouts
-        LIST_DIRECTORIES true
-        "${cargo_home}/git/checkouts/*/*")
-      set(crate_dirs)
-      foreach(checkout IN LISTS checkouts)
-        cmake_path(GET checkout FILENAME short_revision)
-        string(LENGTH "${short_revision}" short_length)
-        string(SUBSTRING "${revision}" 0 ${short_length} prefix)
-        if(IS_DIRECTORY "${checkout}"
-           AND short_length GREATER_EQUAL 7
-           AND prefix STREQUAL short_revision)
-          list(APPEND crate_dirs "${checkout}")
-        endif()
-      endforeach()
-      if(NOT homepage)
-        string(REGEX REPLACE "\\.git$" "" homepage "${repository}")
-      endif()
-      if(NOT license)
-        foreach(clarification IN LISTS license_clarifications)
-          if(clarification MATCHES "^${repository}=(.+)$")
-            set(license "${CMAKE_MATCH_1}")
-          endif()
-        endforeach()
-      endif()
-      set(version "${version} (${revision})")
-    elseif(source STREQUAL "")
-      file(
-        GLOB crate_dirs
-        LIST_DIRECTORIES true
-        "${cargo_home}/registry/src/*/${name}-${version}")
-    else()
-      message(FATAL_ERROR "Unsupported source for crate ${name}: ${source}")
+      string(APPEND tree_entry " (${git_url})")
+      string(REGEX REPLACE "\\?.*$" "" repository "${git_url}")
     endif()
-    # Several registry caches or checkout URLs may hold the crate; cargo
-    # verified each copy, so any of them has the same files.
-    if(NOT crate_dirs)
-      message(
-        FATAL_ERROR
-          "No source directory for crate ${name} ${version} under ${cargo_home}"
-      )
+    if(NOT tree_entry IN_LIST selected)
+      continue()
     endif()
-    list(SORT crate_dirs)
-    list(GET crate_dirs 0 crate_dir)
+    if(NOT tree_entry IN_LIST unmatched)
+      message(FATAL_ERROR "Ambiguous cargo metadata for ${tree_entry}")
+    endif()
+    list(REMOVE_ITEM unmatched "${tree_entry}")
+    if(repository)
+      set(short_revision "${git_revision_${tree_entry}}")
+      string(FIND "${revision}" "${short_revision}" revision_start)
+      if(NOT revision_start EQUAL 0)
+        message(FATAL_ERROR "Cargo metadata revision differs for ${tree_entry}")
+      endif()
+      set(version "${version} (${short_revision})")
+    endif()
+
+    string(JSON crate_manifest GET "${package}" manifest_path)
+    cmake_path(GET crate_manifest PARENT_PATH crate_dir)
+    string(JSON license GET "${package}" license)
+    string(JSON license_file GET "${package}" license_file)
+    string(JSON homepage GET "${package}" repository)
+    if(repository AND NOT homepage)
+      string(REGEX REPLACE "\\.git$" "" homepage "${repository}")
+    endif()
+    if(NOT license AND repository STREQUAL
+                       "https://github.com/rapidsai/quent.git")
+      set(license "Apache-2.0")
+    endif()
     if(NOT license)
       message(FATAL_ERROR "Crate ${name} declares no license")
+    endif()
+    set(files)
+    set(license_file_name "")
+    if(license_file)
+      cmake_path(ABSOLUTE_PATH license_file BASE_DIRECTORY "${crate_dir}"
+                 NORMALIZE)
+      # Vendoring can leave a Git crate's relative path pointing outside the
+      # copied crate, where it could resolve to the consuming project's license.
+      cmake_path(IS_PREFIX crate_dir "${license_file}" NORMALIZE
+                 license_in_crate)
+      if(license_in_crate)
+        cmake_path(GET license_file FILENAME license_file_name)
+        list(APPEND files "${license_file}")
+      endif()
     endif()
     file(
       GLOB candidates
       LIST_DIRECTORIES false
       "${crate_dir}/*")
-    set(files)
     foreach(candidate IN LISTS candidates)
       cmake_path(GET candidate FILENAME file_name)
       string(TOUPPER "${file_name}" upper)
-      if(upper MATCHES "^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)")
+      if(upper MATCHES "^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)"
+         AND NOT file_name STREQUAL license_file_name)
         list(APPEND files "${candidate}")
       endif()
     endforeach()
     list(SORT files)
     if(NOT files)
-      foreach(entry IN LISTS license_files)
-        if(entry MATCHES "^${name}=(.+)$")
-          set(files "${CMAKE_MATCH_1}")
-        endif()
-      endforeach()
+      # Cargo vendor omits Quent's checkout-root license when copying crates.
+      if(repository STREQUAL "https://github.com/rapidsai/quent.git")
+        set(files "${license_dir}/quent/LICENSE")
+      elseif(name STREQUAL "nvtx-sys")
+        set(files "${license_dir}/nvtx/LICENSE.txt")
+      endif()
     endif()
     set(note)
     if(NOT files)
@@ -177,4 +187,9 @@ function(sirius_rust_third_party_components dir)
       NOTE
       "${note}")
   endforeach()
+  if(unmatched)
+    list(JOIN unmatched ", " missing)
+    message(
+      FATAL_ERROR "Cargo metadata has no resolved packages for: ${missing}")
+  endif()
 endfunction()
