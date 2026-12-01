@@ -19,16 +19,11 @@
 #include "op/sirius_physical_projection.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/planner_rewrite_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
-#include <duckdb/execution/column_binding_resolver.hpp>
-#include <duckdb/main/config.hpp>
-#include <duckdb/main/settings.hpp>
-#include <duckdb/optimizer/optimizer.hpp>
-#include <duckdb/parser/parser.hpp>
-#include <duckdb/planner/planner.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -37,7 +32,7 @@
 #include <vector>
 
 using namespace duckdb;
-using T = sirius::op::SiriusPhysicalOperatorType;
+using physical_operator_type = sirius::op::SiriusPhysicalOperatorType;
 
 namespace {
 
@@ -51,58 +46,20 @@ std::size_t with_resolved_plan(Connection& con,
                                std::uint64_t gpu_memory_budget = 0)
 {
   std::size_t rewrites = 0;
-  auto& context        = *con.context;
-
-  auto original_disabled = DBConfig::GetConfig(context).options.disabled_optimizers;
-  auto& disabled         = DBConfig::GetConfig(context).options.disabled_optimizers;
-  disabled.insert(OptimizerType::IN_CLAUSE);
-  disabled.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
-
-  con.Query("BEGIN TRANSACTION");
-  try {
-    Parser parser(context);
-    parser.ParseQuery(query);
-    REQUIRE(!parser.statements.empty());
-
-    Planner planner(context);
-    planner.CreatePlan(std::move(parser.statements[0]));
-    REQUIRE(planner.plan);
-    auto plan = std::move(planner.plan);
-    if (duckdb::Settings::Get<duckdb::EnableOptimizerSetting>(context)) {
-      Optimizer optimizer(*planner.binder, context);
-      plan = optimizer.Optimize(std::move(plan));
-    }
-    if (rewrite) {
-      rewrites = sirius::planner::rewrite_correlated_inequality_exists(
-        context, *planner.binder, plan, gpu_memory_budget);
-    }
-    plan->ResolveOperatorTypes();
-    duckdb::ColumnBindingResolver verifier(true);
-    verifier.VisitOperator(*plan);
-    ColumnBindingResolver resolver;
-    resolver.VisitOperator(*plan);
-    consume(context, plan);
-  } catch (...) {
-    con.Query("ROLLBACK");
-    DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
-    throw;
-  }
-  con.Query("COMMIT");
-  DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
+  sirius::test::with_rewritten_plan(
+    con,
+    query,
+    [&](ClientContext& context, Binder& binder, unique_ptr<LogicalOperator>& plan) {
+      if (rewrite) {
+        rewrites = sirius::planner::rewrite_correlated_inequality_exists(
+          context, binder, plan, gpu_memory_budget);
+      }
+    },
+    [&](ClientContext& context, unique_ptr<LogicalOperator>& plan) {
+      sirius::test::resolve_bindings(*plan);
+      consume(context, plan);
+    });
   return rewrites;
-}
-
-std::vector<sirius::op::sirius_physical_operator*> collect(
-  sirius::op::sirius_physical_operator* root, T type)
-{
-  std::vector<sirius::op::sirius_physical_operator*> out;
-  if (!root) { return out; }
-  if (root->type == type) { out.push_back(root); }
-  for (auto& child : root->children) {
-    auto sub = collect(child.get(), type);
-    out.insert(out.end(), sub.begin(), sub.end());
-  }
-  return out;
 }
 
 struct exists_rewrite_fixture {
@@ -183,15 +140,15 @@ TEST_CASE_METHOD(exists_rewrite_fixture,
 
   auto merged = physical_plan(q21_shape_query);
   // One aggregate answers both subqueries, joined to the outer rows read twice from one CTE.
-  CHECK(collect(merged.get(), T::CTE).size() == 1);
-  CHECK(collect(merged.get(), T::CTE_SCAN).size() == 2);
+  CHECK(sirius::test::count_operators(merged.get(), physical_operator_type::CTE) == 1);
+  CHECK(sirius::test::count_operators(merged.get(), physical_operator_type::CTE_SCAN) == 2);
 
   set_flag(false);
   auto unrewritten = physical_plan(q21_shape_query);
-  CHECK(collect(unrewritten.get(), T::CTE).empty());
+  CHECK(sirius::test::count_operators(unrewritten.get(), physical_operator_type::CTE) == 0);
   // The outer rows and one shared subquery scan, against one scan per subquery.
-  CHECK(collect(merged.get(), T::GPU_SCAN).size() == 2);
-  CHECK(collect(unrewritten.get(), T::GPU_SCAN).size() == 3);
+  CHECK(sirius::test::count_operators(merged.get(), physical_operator_type::GPU_SCAN) == 2);
+  CHECK(sirius::test::count_operators(unrewritten.get(), physical_operator_type::GPU_SCAN) == 3);
 }
 
 TEST_CASE_METHOD(exists_rewrite_fixture,
@@ -206,7 +163,8 @@ TEST_CASE_METHOD(exists_rewrite_fixture,
   // keeps `late` rows) and a "NULL value seen" flag. Per subquery that is one CASE for the flag and
   // one masked `v`, which feeds both its MIN and its MAX.
   std::size_t masked = 0;
-  for (auto* projection : collect(plan.get(), T::PROJECTION)) {
+  for (auto* projection :
+       sirius::test::collect_operators(plan.get(), physical_operator_type::PROJECTION)) {
     for (auto const& entry :
          projection->Cast<sirius::op::sirius_physical_projection>().select_list) {
       if (entry && entry->holds<sirius::ast::case_expr>()) { ++masked; }

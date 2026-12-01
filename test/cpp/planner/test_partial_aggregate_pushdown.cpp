@@ -18,18 +18,14 @@
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/planner_rewrite_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
-#include <duckdb/execution/column_binding_resolver.hpp>
-#include <duckdb/main/config.hpp>
-#include <duckdb/optimizer/optimizer.hpp>
-#include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/operator/logical_aggregate.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
-#include <duckdb/planner/planner.hpp>
 
 #include <cstddef>
 #include <filesystem>
@@ -96,46 +92,22 @@ pushdown_result with_resolved_plan(Connection& con,
                                    Consume&& consume)
 {
   pushdown_result pushed;
-  auto& context = *con.context;
-
-  auto original_disabled = DBConfig::GetConfig(context).options.disabled_optimizers;
-  auto& disabled         = DBConfig::GetConfig(context).options.disabled_optimizers;
-  disabled.insert(OptimizerType::IN_CLAUSE);
-  disabled.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
-  if (order == join_order::as_written) {
-    disabled.insert(OptimizerType::JOIN_ORDER);
-    disabled.insert(OptimizerType::BUILD_SIDE_PROBE_SIDE);
-  }
-
-  con.Query("BEGIN TRANSACTION");
-  try {
-    Parser parser(context);
-    parser.ParseQuery(query);
-    REQUIRE(!parser.statements.empty());
-
-    Planner planner(context);
-    planner.CreatePlan(std::move(parser.statements[0]));
-    REQUIRE(planner.plan);
-    Optimizer optimizer(*planner.binder, context);
-    auto optimized = optimizer.Optimize(std::move(planner.plan));
-    estimate_scans(context, *optimized);
-    auto plan = sirius::transparent::copy_logical_plan(*optimized, context);
-    if (rewrite) {
-      pushed = sirius::planner::push_partial_aggregates_below_joins(
-        context, *planner.binder, plan, options);
+  auto const written = order == join_order::as_written;
+  sirius::test::with_rewritten_plan(
+    con,
+    query,
+    [&](ClientContext& context, Binder& binder, unique_ptr<LogicalOperator>& plan) {
+      estimate_scans(context, *plan);
       plan = sirius::transparent::copy_logical_plan(*plan, context);
-    }
-    plan->ResolveOperatorTypes();
-    ColumnBindingResolver verifier(true);
-    verifier.VisitOperator(*plan);
-    consume(context, plan);
-  } catch (...) {
-    con.Query("ROLLBACK");
-    DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
-    throw;
-  }
-  con.Query("COMMIT");
-  DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
+      if (rewrite) {
+        pushed =
+          sirius::planner::push_partial_aggregates_below_joins(context, binder, plan, options);
+        plan = sirius::transparent::copy_logical_plan(*plan, context);
+      }
+    },
+    std::forward<Consume>(consume),
+    written ? std::vector{OptimizerType::JOIN_ORDER, OptimizerType::BUILD_SIDE_PROBE_SIDE}
+            : std::vector<OptimizerType>{});
   return pushed;
 }
 
@@ -219,8 +191,7 @@ struct pushdown_fixture {
                        options,
                        [&](ClientContext& context, auto& plan) {
                          result = describe(*plan);
-                         ColumnBindingResolver resolver;
-                         resolver.VisitOperator(*plan);
+                         sirius::test::resolve_bindings(*plan);
                          sirius::planner::sirius_physical_plan_generator gen(context);
                          REQUIRE(gen.create_plan(std::move(plan)));
                        });

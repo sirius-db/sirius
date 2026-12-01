@@ -19,6 +19,7 @@
 #include "planner/sirius_plan_scalar_subquery_scan_sharing.hpp"
 #include "sirius_context.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/planner_rewrite_test_utils.hpp"
 #include "utils/scoped_sirius_setting.hpp"
 #include "utils/sirius_test_env.hpp"
 #include "utils/tpch_queries.hpp"
@@ -26,15 +27,9 @@
 
 #include <catch.hpp>
 #include <duckdb.hpp>
-#include <duckdb/execution/column_binding_resolver.hpp>
-#include <duckdb/main/config.hpp>
-#include <duckdb/main/settings.hpp>
-#include <duckdb/optimizer/optimizer.hpp>
-#include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
 #include <duckdb/planner/operator/logical_aggregate.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
-#include <duckdb/planner/planner.hpp>
 
 #include <algorithm>
 #include <filesystem>
@@ -43,7 +38,7 @@
 #include <utility>
 
 using namespace duckdb;
-using T = sirius::op::SiriusPhysicalOperatorType;
+using physical_operator_type = sirius::op::SiriusPhysicalOperatorType;
 
 namespace {
 
@@ -65,53 +60,19 @@ std::size_t with_resolved_plan(Connection& con,
                                Consume&& consume)
 {
   std::size_t rewrites = 0;
-  auto& context        = *con.context;
-
-  auto original_disabled = DBConfig::GetConfig(context).options.disabled_optimizers;
-  auto& disabled         = DBConfig::GetConfig(context).options.disabled_optimizers;
-  disabled.insert(OptimizerType::IN_CLAUSE);
-  disabled.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
-
-  con.Query("BEGIN TRANSACTION");
-  try {
-    Parser parser(context);
-    parser.ParseQuery(query);
-    REQUIRE(!parser.statements.empty());
-
-    Planner planner(context);
-    planner.CreatePlan(std::move(parser.statements[0]));
-    REQUIRE(planner.plan);
-    auto plan = std::move(planner.plan);
-    Optimizer optimizer(*planner.binder, context);
-    plan = optimizer.Optimize(std::move(plan));
-    if (rewrite) {
-      rewrites =
-        sirius::planner::share_scans_with_scalar_subqueries(context, *planner.binder, plan);
-    }
-    plan->ResolveOperatorTypes();
-    duckdb::ColumnBindingResolver verifier(true);
-    verifier.VisitOperator(*plan);
-    ColumnBindingResolver resolver;
-    resolver.VisitOperator(*plan);
-    consume(context, plan);
-  } catch (...) {
-    con.Query("ROLLBACK");
-    DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
-    throw;
-  }
-  con.Query("COMMIT");
-  DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
+  sirius::test::with_rewritten_plan(
+    con,
+    query,
+    [&](ClientContext& context, Binder& binder, unique_ptr<LogicalOperator>& plan) {
+      if (rewrite) {
+        rewrites = sirius::planner::share_scans_with_scalar_subqueries(context, binder, plan);
+      }
+    },
+    [&](ClientContext& context, unique_ptr<LogicalOperator>& plan) {
+      sirius::test::resolve_bindings(*plan);
+      consume(context, plan);
+    });
   return rewrites;
-}
-
-std::size_t count(sirius::op::sirius_physical_operator const* root, T type)
-{
-  if (!root) { return 0; }
-  std::size_t found = root->type == type ? 1 : 0;
-  for (auto const& child : root->children) {
-    found += count(child.get(), type);
-  }
-  return found;
 }
 
 /**
@@ -154,6 +115,14 @@ bool has_aggregate_filter(LogicalOperator const& op)
                              [](auto const& child) { return has_aggregate_filter(*child); });
 }
 
+/**
+ * @brief Replace every occurrence of one text in another
+ *
+ * @param text Text to search
+ * @param from Text to replace
+ * @param to   Replacement
+ * @return @p text with every occurrence of @p from replaced by @p to
+ */
 std::string replace_all(std::string text, std::string const& from, std::string const& to)
 {
   for (auto at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
@@ -173,6 +142,10 @@ std::string parquet_q22()
     replace_all(sirius::test::kTpchQ22, "customer", "pq_customer"), "orders", "pq_orders");
 }
 
+/**
+ * @brief An on-disk Sirius database with `customer` and `orders` tables, Parquet views of them
+ * (`pq_customer`, `pq_orders`), and `customer_copy`, a second table with the rows of `customer`
+ */
 struct scan_sharing_fixture {
   scan_sharing_fixture()
   {
@@ -201,6 +174,12 @@ struct scan_sharing_fixture {
     }
   }
 
+  /**
+   * @brief Plan @p query with the rewrite
+   *
+   * @param query SQL query to plan
+   * @return The number of subqueries rewritten
+   */
   std::size_t rewrites(std::string const& query)
   {
     return with_resolved_plan(*con, query, true, [](ClientContext&, auto&) {});
@@ -236,11 +215,17 @@ struct scan_sharing_fixture {
       sirius::planner::sirius_physical_plan_generator gen(context);
       auto const operators = gen.create_plan(std::move(plan));
       REQUIRE(operators);
-      physical = count(operators.get(), T::GPU_SCAN);
+      physical = sirius::test::count_operators(operators.get(), physical_operator_type::GPU_SCAN);
     });
     return {logical, physical};
   }
 
+  /**
+   * @brief Whether the rewrite gives some aggregate of @p query a FILTER clause
+   *
+   * @param query SQL query to plan
+   * @return true if some aggregate of the rewritten plan carries a FILTER clause
+   */
   bool filtered(std::string const& query)
   {
     bool any = false;
@@ -268,8 +253,7 @@ struct scan_sharing_fixture {
     auto copy = state->take_captured_plan_if_current();
     REQUIRE(copy);
     copy->ResolveOperatorTypes();
-    ColumnBindingResolver resolver;
-    resolver.VisitOperator(*copy);
+    sirius::test::resolve_bindings(*copy);
     return {std::move(original), std::move(copy)};
   }
 
@@ -295,6 +279,7 @@ std::string shared(std::string const& outer_filter,
          "(SELECT " + aggregate + " FROM customer WHERE " + subquery_filter + ")";
 }
 
+/** @brief The outer condition of TPC-H q22, on the country code of a customer's phone number */
 constexpr char const* country = "substring(c_phone, 1, 2) IN ('24', '31', '11', '16')";
 
 }  // namespace
@@ -363,9 +348,14 @@ TEST_CASE_METHOD(scan_sharing_fixture,
     // The outer rows have a condition the subquery lacks, as a filter or a pushed-down filter.
     shared(country, "avg(c_acctbal)", "c_acctbal > 0"),
     shared(std::string{country} + " AND c_nationkey = 3", "avg(c_acctbal)", country),
-    // customer twice below the subquery's join.
+    // The outer query reads customer twice: below the subquery's join, or beside it.
     std::string{"SELECT a.c_custkey FROM customer a JOIN customer b ON a.c_custkey = b.c_nationkey "
                 "WHERE a.c_acctbal + b.c_acctbal > (SELECT avg(c_acctbal) FROM customer)"},
+    shared(country, "avg(c_acctbal)", country) +
+      " UNION ALL SELECT c_custkey, c_acctbal FROM customer",
+    std::string{"SELECT c_custkey FROM customer WHERE c_acctbal > (SELECT avg(c_acctbal) FROM "
+                "customer) AND c_nationkey IN (SELECT c_nationkey FROM customer WHERE c_custkey < "
+                "10)"},
     // Another table with the same columns.
     std::string{"SELECT c_custkey FROM customer WHERE c_acctbal > "
                 "(SELECT avg(c_acctbal) FROM customer_copy)"},

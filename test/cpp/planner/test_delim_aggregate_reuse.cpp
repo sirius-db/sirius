@@ -18,16 +18,11 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_delim_aggregate_reuse.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/planner_rewrite_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
-#include <duckdb/execution/column_binding_resolver.hpp>
-#include <duckdb/main/config.hpp>
-#include <duckdb/main/settings.hpp>
-#include <duckdb/optimizer/optimizer.hpp>
-#include <duckdb/parser/parser.hpp>
-#include <duckdb/planner/planner.hpp>
 
 #include <filesystem>
 #include <memory>
@@ -35,7 +30,6 @@
 #include <vector>
 
 using namespace duckdb;
-using T = sirius::op::SiriusPhysicalOperatorType;
 
 namespace {
 
@@ -48,53 +42,19 @@ std::size_t with_resolved_plan(Connection& con,
                                Consume&& consume)
 {
   std::size_t rewrites = 0;
-  auto& context        = *con.context;
-
-  auto original_disabled = DBConfig::GetConfig(context).options.disabled_optimizers;
-  auto& disabled         = DBConfig::GetConfig(context).options.disabled_optimizers;
-  disabled.insert(OptimizerType::IN_CLAUSE);
-  disabled.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
-
-  con.Query("BEGIN TRANSACTION");
-  try {
-    Parser parser(context);
-    parser.ParseQuery(query);
-    REQUIRE(!parser.statements.empty());
-
-    Planner planner(context);
-    planner.CreatePlan(std::move(parser.statements[0]));
-    REQUIRE(planner.plan);
-    auto plan = std::move(planner.plan);
-    Optimizer optimizer(*planner.binder, context);
-    plan = optimizer.Optimize(std::move(plan));
-    if (rewrite) {
-      rewrites =
-        sirius::planner::reuse_delim_rows_for_subquery_aggregates(context, *planner.binder, plan);
-    }
-    plan->ResolveOperatorTypes();
-    duckdb::ColumnBindingResolver verifier(true);
-    verifier.VisitOperator(*plan);
-    ColumnBindingResolver resolver;
-    resolver.VisitOperator(*plan);
-    consume(context, plan);
-  } catch (...) {
-    con.Query("ROLLBACK");
-    DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
-    throw;
-  }
-  con.Query("COMMIT");
-  DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
+  sirius::test::with_rewritten_plan(
+    con,
+    query,
+    [&](ClientContext& context, Binder& binder, unique_ptr<LogicalOperator>& plan) {
+      if (rewrite) {
+        rewrites = sirius::planner::reuse_delim_rows_for_subquery_aggregates(context, binder, plan);
+      }
+    },
+    [&](ClientContext& context, unique_ptr<LogicalOperator>& plan) {
+      sirius::test::resolve_bindings(*plan);
+      consume(context, plan);
+    });
   return rewrites;
-}
-
-std::size_t count(sirius::op::sirius_physical_operator* root, T type)
-{
-  if (!root) { return 0; }
-  std::size_t found = root->type == type ? 1 : 0;
-  for (auto& child : root->children) {
-    found += count(child.get(), type);
-  }
-  return found;
 }
 
 struct delim_reuse_fixture {
@@ -152,7 +112,8 @@ struct delim_reuse_fixture {
         sirius::planner::sirius_physical_plan_generator gen(context);
         auto physical = gen.create_plan(std::move(plan));
         REQUIRE(physical);
-        (rewrite ? rewritten : original) = count(physical.get(), T::GPU_SCAN);
+        (rewrite ? rewritten : original) = sirius::test::count_operators(
+          physical.get(), sirius::op::SiriusPhysicalOperatorType::GPU_SCAN);
       });
     }
     return {rewritten, original};

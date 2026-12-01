@@ -222,13 +222,14 @@ When every condition of `P` is also one of `Q`, the subquery's rows are `R` narr
 
 **When it applies:**
 - Each side is one scan under filters and projections. The subquery then reads nothing of the outer query, and the outer side holds exactly `R`: an outer side that joins another table declines.
+- The outer query reads `T` nowhere else: a second scan of the same view anywhere in the plan outside the subquery, such as in another branch of a `UNION ALL` or another subquery, declines.
 - Both scans read the same view of the same source (`same_rows`). Pushed-down scan filters count as conditions, so every condition of the outer side, pushed down or not, must be one of the subquery's (`match_predicates`). A pushed-down runtime filter (dynamic, optional or Bloom) among the conditions the subquery adds declines: it is a hint for a scan, not a condition an aggregate can evaluate.
 - The aggregate is ungrouped, and each of its aggregates is a non-DISTINCT `AVG`, `SUM`, `MIN`, `MAX`, `COUNT` or `COUNT(*)` over a non-nested value, without its own `FILTER` or `ORDER BY`. DuckDB plans `AVG` of a DECIMAL as `sum_no_overflow` and `count_star`, which qualify as well.
 - When the subquery adds conditions, no aggregate argument can throw: the shared rows include rows the subquery never computed it on.
 
 **Measured** (TPC-H SF100 Parquet, one GB10): q22 runs in 0.117 s instead of 0.156 s warm (median of runs 2 to 4 over three processes), and in 0.28 s instead of 0.33 s as a process's first query.
 
-**Code path:** `src/planner/sirius_plan_scalar_subquery_scan_sharing.cpp` (`match_share` decides, `share_rows` builds the CTE), sharing `flatten` and `match_predicates` with the rewrites above (`src/planner/sirius_plan_flat_tree.cpp`); called from `src/transparent/sirius_optimizer_extension.cpp`, which plans without it if it throws.
+**Code path:** `src/planner/sirius_plan_scalar_subquery_scan_sharing.cpp` (`match_shareable_subquery` decides, `share_rows` builds the CTE), sharing `flatten` (`src/planner/sirius_plan_flat_tree.cpp`) and `match_predicates` (`src/planner/sirius_plan_rewrite_utils.cpp`) with the rewrites above; called from `src/transparent/sirius_optimizer_extension.cpp`, which plans without it if it throws.
 
 **Config:** `enable_scalar_subquery_scan_sharing` (default `true`, see [Configuration](configuration.md)).
 

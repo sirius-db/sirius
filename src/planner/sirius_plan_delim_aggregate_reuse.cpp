@@ -20,16 +20,10 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_comparison_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
-#include "duckdb/planner/operator/logical_projection.hpp"
 #include "log/logging.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
 #include "planner/sirius_plan_rewrite_utils.hpp"
@@ -44,7 +38,6 @@ namespace {
 
 using duckdb::ColumnBinding;
 using duckdb::Expression;
-using duckdb::ExpressionClass;
 using duckdb::ExpressionType;
 using duckdb::LogicalOperator;
 using duckdb::LogicalOperatorType;
@@ -69,19 +62,62 @@ using namespace sirius::planner::rewrite;  // NOLINT(google-build-using-namespac
 /// can overflow on repeated rows where the original aggregate does not.
 bool reusable_aggregate(Expression const& expression)
 {
-  if (expression.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) { return false; }
-  auto const& aggregate = expression.Cast<duckdb::BoundAggregateExpression>();
-  if (aggregate.IsDistinct() || aggregate.GetFilter() || aggregate.GetOrderBys() ||
-      aggregate.GetChildren().size() != 1) {
-    return false;
-  }
-  auto const name = aggregate.Function().GetName().GetIdentifierName();
+  auto const* const aggregate = plain_aggregate(expression);
+  if (!aggregate || aggregate->GetChildren().size() != 1) { return false; }
+  auto const name = aggregate->Function().GetName().GetIdentifierName();
   if (name == "min" || name == "max") { return true; }
   if (name != "avg") { return false; }
-  auto const& type = aggregate.GetChildren()[0]->GetReturnType();
+  auto const& type = aggregate->GetChildren()[0]->GetReturnType();
   if (!type.IsIntegral() && type.id() != duckdb::LogicalTypeId::DECIMAL) { return false; }
   auto const physical = type.InternalType();
   return physical == duckdb::PhysicalType::INT32 || physical == duckdb::PhysicalType::INT64;
+}
+
+/// Where each leaf of one flattened tree reads the same rows in another, as `image_of` finds it.
+struct leaf_image {
+  /// Per leaf of the source tree, its image; unset only for the skipped leaf
+  std::vector<std::optional<std::size_t>> image;
+  /// Per leaf of the target tree, whether a source leaf maps to it
+  std::vector<bool> in_image;
+};
+
+/// Map each leaf of @p from, except leaf @p skip, to the one leaf of @p onto that produces the same
+/// rows (`same_rows`). Null when such a leaf is not a scan or a CTE scan, matches no leaf or more
+/// than one, or shares its match with another leaf: each source must then be read exactly once on
+/// both sides.
+std::optional<leaf_image> image_of(duckdb::ClientContext& context,
+                                   flat_tree const& from,
+                                   flat_tree const& onto,
+                                   std::size_t skip)
+{
+  leaf_image map{std::vector<std::optional<std::size_t>>(from.leaves.size()),
+                 std::vector<bool>(onto.leaves.size(), false)};
+  for (std::size_t i = 0; i < from.leaves.size(); ++i) {
+    if (i == skip) { continue; }
+    if (from.leaves[i].kind != leaf_kind::scan && from.leaves[i].kind != leaf_kind::cte_ref) {
+      return std::nullopt;
+    }
+    for (std::size_t j = 0; j < onto.leaves.size(); ++j) {
+      if (!same_rows(context, from.leaves[i], onto.leaves[j])) { continue; }
+      if (map.image[i] || map.in_image[j]) { return std::nullopt; }
+      map.image[i]    = j;
+      map.in_image[j] = true;
+    }
+    if (!map.image[i]) { return std::nullopt; }
+  }
+  return map;
+}
+
+/// @p expression over the leaf columns of the source tree of @p map, re-addressed onto the same
+/// columns of their image leaves. Null when it reads a leaf without an image.
+unique_ptr<Expression> onto_image(unique_ptr<Expression> expression, leaf_image const& map)
+{
+  return rebind_columns(std::move(expression),
+                        [&](ColumnBinding binding) -> std::optional<ColumnBinding> {
+                          auto const target = map.image[binding.table_index.index];
+                          if (!target) { return std::nullopt; }
+                          return canonical(*target, binding.column_index);
+                        });
 }
 
 /// What the aggregate reads once rewritten, over the columns of a scan of the outer rows.
@@ -219,20 +255,15 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
     for (auto const& child : expression->Cast<duckdb::BoundAggregateExpression>().GetChildren()) {
       auto argument = resolve(*child, sub);
       if (!argument || reads_keys(*argument)) { return std::nullopt; }
-      argument      = onto_rows(std::move(argument));
-      bool readable = argument != nullptr;
-      if (readable) {
-        duckdb::ExpressionIterator::VisitExpressionClassMutable(
-          argument, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& ref) {
-            auto const found = output_of.find(binding_of(*ref));
-            readable         = readable && found != output_of.end();
-            if (found != output_of.end()) {
-              ref = column(ref->GetReturnType(),
-                           ColumnBinding(scan_index, ProjectionIndex(found->second)));
-            }
-          });
-      }
-      if (!readable) { return std::nullopt; }
+      argument = onto_rows(std::move(argument));
+      if (!argument) { return std::nullopt; }
+      argument = rebind_columns(std::move(argument),
+                                [&](ColumnBinding binding) -> std::optional<ColumnBinding> {
+                                  auto const found = output_of.find(binding);
+                                  if (found == output_of.end()) { return std::nullopt; }
+                                  return ColumnBinding(scan_index, ProjectionIndex(found->second));
+                                });
+      if (!argument) { return std::nullopt; }
       arguments.push_back(std::move(argument));
     }
   }

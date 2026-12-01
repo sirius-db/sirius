@@ -284,9 +284,9 @@ rewritten build(duckdb::ClientContext& context,
     auto const& type = types.back();
     if (sub.value_null_safe) {
       auto seen = duckdb::make_uniq<duckdb::BoundCaseExpression>(
-        both(ExpressionType::CONJUNCTION_AND,
-             sub.predicate ? sub.predicate->Copy() : nullptr,
-             unary(ExpressionType::OPERATOR_IS_NULL, sub.value->Copy())),
+        combine_conditions(ExpressionType::CONJUNCTION_AND,
+                           sub.predicate ? sub.predicate->Copy() : nullptr,
+                           unary(ExpressionType::OPERATOR_IS_NULL, sub.value->Copy())),
         duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::INTEGER(1)),
         duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::INTEGER(0)));
       aggregates.push_back(
@@ -328,27 +328,31 @@ rewritten build(duckdb::ClientContext& context,
     auto const differs  = [&](std::size_t offset) {
       return compare(ExpressionType::COMPARE_NOTEQUAL, aggregate(offset, types[i]), outer_x());
     };
-    auto condition = both(ExpressionType::CONJUNCTION_OR, differs(extremum), differs(extremum + 1));
+    auto condition =
+      combine_conditions(ExpressionType::CONJUNCTION_OR, differs(extremum), differs(extremum + 1));
     if (sub.value_null_safe) {
       auto null_seen =
         compare(ExpressionType::COMPARE_EQUAL,
                 aggregate(0, LogicalType::INTEGER),
                 duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::INTEGER(1)));
-      condition = both(
+      condition = combine_conditions(
         ExpressionType::CONJUNCTION_OR,
-        both(ExpressionType::CONJUNCTION_AND,
-             unary(ExpressionType::OPERATOR_IS_NULL, outer_x()),
-             unary(ExpressionType::OPERATOR_IS_NOT_NULL, aggregate(1, types[i]))),
-        both(ExpressionType::CONJUNCTION_AND,
-             unary(ExpressionType::OPERATOR_IS_NOT_NULL, outer_x()),
-             both(ExpressionType::CONJUNCTION_OR, std::move(null_seen), std::move(condition))));
+        combine_conditions(ExpressionType::CONJUNCTION_AND,
+                           unary(ExpressionType::OPERATOR_IS_NULL, outer_x()),
+                           unary(ExpressionType::OPERATOR_IS_NOT_NULL, aggregate(1, types[i]))),
+        combine_conditions(
+          ExpressionType::CONJUNCTION_AND,
+          unary(ExpressionType::OPERATOR_IS_NOT_NULL, outer_x()),
+          combine_conditions(
+            ExpressionType::CONJUNCTION_OR, std::move(null_seen), std::move(condition))));
     }
     if (sub.negated) {
-      condition = both(ExpressionType::CONJUNCTION_OR,
-                       unary(ExpressionType::OPERATOR_IS_NULL, condition->Copy()),
-                       unary(ExpressionType::OPERATOR_NOT, condition->Copy()));
+      condition = combine_conditions(ExpressionType::CONJUNCTION_OR,
+                                     unary(ExpressionType::OPERATOR_IS_NULL, condition->Copy()),
+                                     unary(ExpressionType::OPERATOR_NOT, condition->Copy()));
     }
-    predicate = both(ExpressionType::CONJUNCTION_AND, std::move(predicate), std::move(condition));
+    predicate = combine_conditions(
+      ExpressionType::CONJUNCTION_AND, std::move(predicate), std::move(condition));
   }
   auto filter            = duckdb::make_uniq<duckdb::LogicalFilter>(std::move(predicate));
   filter->projection_map = std::move(output);
@@ -493,15 +497,15 @@ rewritten rewrite_merged(duckdb::ClientContext& context,
                  chain[i].negated,
                  chain[i].value_null_safe};
     for (auto& predicate : scans[i].predicates) {
-      sub.predicate = both(ExpressionType::CONJUNCTION_AND,
-                           std::move(sub.predicate),
-                           move_onto(std::move(predicate), *scans[i].get, shared));
+      sub.predicate = combine_conditions(ExpressionType::CONJUNCTION_AND,
+                                         std::move(sub.predicate),
+                                         move_onto(std::move(predicate), *scans[i].get, shared));
     }
     if (key_null_safe && !chain[i].key_null_safe) {
-      sub.predicate =
-        both(ExpressionType::CONJUNCTION_AND,
-             std::move(sub.predicate),
-             unary(ExpressionType::OPERATOR_IS_NOT_NULL, column(innermost.key_type, shared_key)));
+      sub.predicate = combine_conditions(
+        ExpressionType::CONJUNCTION_AND,
+        std::move(sub.predicate),
+        unary(ExpressionType::OPERATOR_IS_NOT_NULL, column(innermost.key_type, shared_key)));
     }
     subqueries.push_back(std::move(sub));
   }

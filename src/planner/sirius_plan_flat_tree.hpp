@@ -23,7 +23,6 @@
 
 #include <cstddef>
 #include <optional>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -111,35 +110,5 @@ std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_eq
 /// The plain base-table column behind slot @p slot of the column ids of @p get, or nothing for a
 /// virtual, nested or out-of-range column.
 std::optional<duckdb::idx_t> base_column(duckdb::LogicalGet const& get, duckdb::idx_t slot);
-
-/// Where each leaf of one flattened tree reads the same rows in another, as `image_of` finds it.
-struct leaf_image {
-  /// Per leaf of the source tree, its image; unset only for the skipped leaf
-  std::vector<std::optional<std::size_t>> image;
-  /// Per leaf of the target tree, whether a source leaf maps to it
-  std::vector<bool> in_image;
-};
-
-/// Map each leaf of @p from, except leaf @p skip, to the one leaf of @p onto that produces the same
-/// rows (`same_rows`). Null when such a leaf is not a scan or a CTE scan, matches no leaf or more
-/// than one, or shares its match with another leaf: each source must then be read exactly once on
-/// both sides.
-std::optional<leaf_image> image_of(duckdb::ClientContext& context,
-                                   flat_tree const& from,
-                                   flat_tree const& onto,
-                                   std::optional<std::size_t> skip = std::nullopt);
-
-/// @p expression over the leaf columns of the source tree of @p map, re-addressed onto the same
-/// columns of their image leaves. Null when it reads a leaf without an image.
-duckdb::unique_ptr<duckdb::Expression> onto_image(duckdb::unique_ptr<duckdb::Expression> expression,
-                                                  leaf_image const& map);
-
-/// Pair each predicate of @p subset with a distinct predicate of @p superset that is the same
-/// (`same_predicate`), both over the same leaf columns. Returns, per predicate of the superset,
-/// whether it was paired, so that the unpaired ones are the conditions the superset adds; null when
-/// a predicate of @p subset has no pair.
-std::optional<std::vector<bool>> match_predicates(
-  std::span<duckdb::unique_ptr<duckdb::Expression> const> subset,
-  std::span<duckdb::unique_ptr<duckdb::Expression> const> superset);
 
 }  // namespace sirius::planner::flat
