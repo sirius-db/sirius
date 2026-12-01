@@ -162,8 +162,11 @@ void create_private(std::filesystem::path const& dir)
     std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
     return;
   }
+  // The name too, not only what it leads to: a link of another user can lead elsewhere later.
   struct stat found{};
-  if (stat(dir.c_str(), &found) != 0 || found.st_uid != geteuid()) {
+  struct stat name{};
+  if (stat(dir.c_str(), &found) != 0 || lstat(dir.c_str(), &name) != 0 ||
+      found.st_uid != geteuid() || name.st_uid != geteuid()) {
     throw IOException("%s belongs to another user: the gateway's directories must be its own",
                       dir.string());
   }
