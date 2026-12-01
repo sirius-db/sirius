@@ -54,6 +54,12 @@ FROM sirius_gateway_add_worker('127.0.0.1:19911', exchange_port := 27211, token 
 statement ok
 FROM sirius_gateway_add_worker('127.0.0.1:19911', exchange_port := 27211, token := 'regtoken', name := 'b');
 
+# One process under a second name is refused, and nothing changes.
+statement error
+FROM sirius_gateway_add_worker('127.0.0.1:19911', exchange_port := 27211, token := 'regtoken', name := 'b2');
+----
+is the process registered as b
+
 # Another worker under the same name replaces it, once the new one answers.
 statement error
 FROM sirius_gateway_add_worker('127.0.0.1:19919', exchange_port := 27211, token := 'regtoken', name := 'b');

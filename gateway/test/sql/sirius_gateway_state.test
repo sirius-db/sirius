@@ -51,10 +51,14 @@ FROM sirius_gateway_run('SET s3_secret_access_key = ''hidden''');
 statement ok
 FROM sirius_gateway_run('ATTACH ''quack:127.0.0.1:19950'' AS other (TOKEN ''statetoken'')');
 
+# An EXPLAIN ANALYZE runs its statement, so it is logged, and carries the same credentials.
+statement ok
+FROM sirius_gateway_run('EXPLAIN ANALYZE CREATE SECRET s2 (TYPE s3, KEY_ID ''key'', SECRET ''hidden'')');
+
 query I
 SELECT count(*) FROM sirius_gateway_log();
 ----
-5
+6
 
 # Statements with credentials are counted, not shown.
 query I
@@ -65,7 +69,7 @@ SELECT count(*) FROM sirius_gateway_log() WHERE sql LIKE '%hidden%' OR sql LIKE 
 query I
 SELECT count(*) FROM sirius_gateway_log() WHERE sql LIKE '-- not shown%';
 ----
-3
+4
 
 # They stay in memory only.
 query I

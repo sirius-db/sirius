@@ -230,6 +230,7 @@ announce()
 [ -p "$dir/stdin" ] || mkfifo -m 600 "$dir/stdin"
 child=
 announcer=
+stop_grace=30
 # Waits until child $1 is gone. Not a bare `wait`: if a trapped signal reaches bash just as the
 # child exits, bash 5.2 loses track of it, and `wait` then blocks for as long as this script has
 # another child. It always has one: the sed that sirius_node.sh attaches.
@@ -250,7 +251,12 @@ stop()
   fi
   if [ -n "$child" ]; then
     kill "$child" 2> /dev/null || true
+    # A worker that does not end on TERM (stopped, or hung) would keep this script and its node
+    # waiting. Without fd 8 and this script's output: the sleep may outlive the script.
+    (sleep "$stop_grace" && kill -KILL "$child") 8>&- < /dev/null > /dev/null 2>&1 &
+    killer=$!
     reap "$child"
+    kill "$killer" 2> /dev/null || true
     rm -f /dev/shm/sirius-exchange-"$child"-*
   fi
   exit 0

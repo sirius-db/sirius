@@ -27,6 +27,7 @@
 #include "log/logging.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/cross_join_slicing.hpp"
+#include "op/join/gather_map.hpp"
 #include "op/sirius_physical_concat.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
@@ -465,13 +466,7 @@ static std::unique_ptr<cudf::column> scatter_bool(
 {
   if (indices.size() == 0) { return column; }
   cudf::numeric_scalar<bool> scalar(value, true, stream);
-  cudf::column_view scatter_map(cudf::data_type(cudf::type_id::INT32),
-                                static_cast<cudf::size_type>(indices.size()),
-                                indices.data(),
-                                nullptr,
-                                0,
-                                0,
-                                {});
+  cudf::column_view scatter_map = join::as_gather_map(indices, "NESTED_LOOP_JOIN");
   auto scattered = cudf::scatter({std::ref(static_cast<const cudf::scalar&>(scalar))},
                                  scatter_map,
                                  cudf::table_view({column->view()}),
@@ -842,13 +837,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
       case duckdb::JoinType::SEMI: {
         auto left_indices = cudf::conditional_left_semi_join(
           left_effective, right_effective, predicate, std::nullopt, stream, mr);
-        auto left_map = cudf::column_view(cudf::data_type(cudf::type_id::INT32),
-                                          left_indices->size(),
-                                          left_indices->data(),
-                                          nullptr,
-                                          0,
-                                          0,
-                                          {});
+        auto left_map = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
         auto gathered = cudf::gather(
           select_left_output(left), left_map, cudf::out_of_bounds_policy::NULLIFY, stream, mr);
         SIRIUS_LOG_DEBUG("Pipeline {}: nested loop join, 1 output batches", pipeline_id);
@@ -859,13 +848,7 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
       case duckdb::JoinType::ANTI: {
         auto left_indices = cudf::conditional_left_anti_join(
           left_effective, right_effective, predicate, std::nullopt, stream, mr);
-        auto left_map = cudf::column_view(cudf::data_type(cudf::type_id::INT32),
-                                          left_indices->size(),
-                                          left_indices->data(),
-                                          nullptr,
-                                          0,
-                                          0,
-                                          {});
+        auto left_map = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
         auto gathered = cudf::gather(
           select_left_output(left), left_map, cudf::out_of_bounds_policy::NULLIFY, stream, mr);
         SIRIUS_LOG_DEBUG("Pipeline {}: nested loop join, 1 output batches", pipeline_id);
@@ -935,20 +918,8 @@ std::unique_ptr<operator_data> sirius_physical_nested_loop_join::execute(
       std::move(join_result.first);
     std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_indices =
       std::move(join_result.second);
-    cudf::column_view left_map_view(cudf::data_type(cudf::type_id::INT32),
-                                    left_indices->size(),
-                                    left_indices->data(),
-                                    nullptr,
-                                    0,
-                                    0,
-                                    {});
-    cudf::column_view right_map_view(cudf::data_type(cudf::type_id::INT32),
-                                     right_indices->size(),
-                                     right_indices->data(),
-                                     nullptr,
-                                     0,
-                                     0,
-                                     {});
+    cudf::column_view left_map_view  = join::as_gather_map(*left_indices, "NESTED_LOOP_JOIN");
+    cudf::column_view right_map_view = join::as_gather_map(*right_indices, "NESTED_LOOP_JOIN");
     auto left_out_of_bounds =
       (join_type == duckdb::JoinType::RIGHT || join_type == duckdb::JoinType::OUTER)
         ? cudf::out_of_bounds_policy::NULLIFY

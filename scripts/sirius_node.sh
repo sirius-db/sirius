@@ -224,9 +224,14 @@ pids=()
 stop()
 {
   trap - INT TERM EXIT
-  [ "${#pids[@]}" -gt 0 ] || return 0
-  kill "${pids[@]}" 2> /dev/null || true
-  wait "${pids[@]}" 2> /dev/null || true
+  # Not pids: a signal can arrive between a launch and the line that records it.
+  local running
+  running=$(jobs -p)
+  [ -n "$running" ] || return 0
+  # shellcheck disable=SC2086
+  kill $running 2> /dev/null || true
+  # shellcheck disable=SC2086
+  wait $running 2> /dev/null || true
 }
 # Set before the first worker starts, and on EXIT too: a start that fails part-way (set -e) must
 # not leave the workers it already started.
