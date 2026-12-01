@@ -580,6 +580,48 @@ TEST_CASE("Parquet plan copies preserve the pruned bound file inventory",
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
+// A copy binds the scan to the first file it was bound to, not to its wildcard again: the
+// directory is not listed a second time, so a file that appeared in it since is not seen.
+TEST_CASE("Parquet plan copies bind the scan's first file in place of its wildcard",
+          "[scan][contracts][shared_context]")
+{
+  REQUIRE(sirius::test::g_shared_env);
+  auto con = sirius::test::g_shared_env->make_connection();
+  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
+  sirius::test::scratch_dir files("wildcard_plan_copy");
+  for (auto const* name : {"b.parquet", "c.parquet", "d.parquet"}) {
+    auto const path = sirius::test::sql_literal((files.path() / name).string());
+    REQUIRE_FALSE(
+      con.Query("COPY (SELECT 1::INTEGER AS id) TO " + path + " (FORMAT PARQUET)")->HasError());
+  }
+  REQUIRE_FALSE(con.Query("BEGIN")->HasError());
+  auto const wildcard = (files.path() / "*.parquet").string();
+  auto plan           = con.ExtractPlan("SELECT sum(id) FROM read_parquet(" +
+                              sirius::test::sql_literal(wildcard) + ")");
+  auto& original      = first_get(*plan);
+  auto& original_bind = original.bind_data->Cast<duckdb::MultiFileBindData>();
+  REQUIRE(original_bind.file_list->GetTotalFileCount() == 3);
+
+  // Sorts before the bound files and has another type for the column: a bind of the wildcard
+  // would read the schema here and refuse the copy.
+  auto other      = sirius::test::g_shared_env->make_connection();
+  auto const late = sirius::test::sql_literal((files.path() / "a.parquet").string());
+  REQUIRE_FALSE(
+    other.Query("COPY (SELECT 'x'::VARCHAR AS id) TO " + late + " (FORMAT PARQUET)")->HasError());
+
+  auto copy         = sirius::transparent::copy_logical_plan(*plan, *con.context);
+  auto& copied      = first_get(*copy);
+  auto& copied_bind = copied.bind_data->Cast<duckdb::MultiFileBindData>();
+  CHECK(copied_bind.file_list->GetTotalFileCount() == 3);
+  CHECK(copied.returned_types == original.returned_types);
+  // Both plans still name the wildcard.
+  REQUIRE(original.parameters.size() == 1);
+  REQUIRE(copied.parameters.size() == 1);
+  CHECK(original.parameters[0].ToString() == wildcard);
+  CHECK(copied.parameters[0].ToString() == wildcard);
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+}
+
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                  "Parquet byte-length expressions stay on GPU",
                  "[scan][contracts][integration][scalar_pushdown]")

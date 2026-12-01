@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -117,12 +118,17 @@ struct file_byte_range {
  * (`byte_ranges_for_worker`), so a worker may get no range at all; remote ones, which take no byte
  * ranges, are dealt whole: files worker, worker + world, ...
  *
+ * @param listed_bytes The size of each of @p files where the listing that found them gave one
+ *        (a glob's does), in the order of @p files. A file without one, and every file when this
+ *        is empty, is asked of the file system: one call per file.
+ *
  * @throws sirius::not_implemented_exception for a remote table of fewer files than workers, or a
  *         scan that reads `filename` or `file_index`, which each worker would number from 0.
  */
 void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
                             std::vector<std::string> files,
-                            operator_params const& op_params);
+                            operator_params const& op_params,
+                            std::vector<std::optional<std::uint64_t>> const& listed_bytes = {});
 
 /**
  * @brief Refuses, in distributed mode, a scan that @p source would lower to a read no worker split:
