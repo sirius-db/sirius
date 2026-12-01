@@ -71,6 +71,9 @@ constexpr std::uint32_t host_lanes = 16;
 
 // The main agent's metadata, for the peer's writer: kind | the metadata.
 constexpr char metadata_kind = '\x7c';
+// timed_write() gives a write this long to end: 24 GB at the 0.2 GB/s of a put that UCX emulates
+// over TCP, where a probe is 32 MiB at the default sizes.
+constexpr std::chrono::seconds timed_write_limit{120};
 
 // kind | u32 worker | u32 device | u64 receive ring base | u64 receive ring bytes | u64 frame
 // bytes | u32 pid | PCI bus id of the GPU, NUL-padded (names the receive mirror and decides host
@@ -1157,7 +1160,7 @@ std::uint64_t nixl_fabric::write(
   return _next_write++;
 }
 
-std::optional<double> nixl_fabric::timed_write(worker_t peer, std::size_t dst, std::size_t bytes)
+double nixl_fabric::timed_write(worker_t peer, std::size_t dst, std::size_t bytes)
 {
   auto const& p = _peers.at(peer);
   if (host_staged(peer) || bytes > _send.bytes() || dst + bytes > p.recv_bytes) {
@@ -1175,7 +1178,7 @@ std::optional<double> nixl_fabric::timed_write(worker_t peer, std::size_t dst, s
   check(_writer->createXferReq(NIXL_WRITE, local, remote, p.agent, req, &extra), "createXferReq");
   absl::Cleanup release_req = [&] { static_cast<void>(_writer->releaseXferReq(req)); };
   auto const start          = std::chrono::steady_clock::now();
-  auto const deadline       = start + std::chrono::seconds{10};
+  auto const deadline       = start + timed_write_limit;
   auto s                    = _writer->postXferReq(req);
   while (s == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
     // A peer probing this worker at the same time writes into this worker's main agent, whose
@@ -1185,7 +1188,15 @@ std::optional<double> nixl_fabric::timed_write(worker_t peer, std::size_t dst, s
   }
   auto const seconds =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-  if (s == NIXL_IN_PROG) { return std::nullopt; }
+  // Releasing a write that still runs only asks UCX to cancel it. Bytes on their way would land
+  // in the peer's frames after the transport has started to use them.
+  if (s == NIXL_IN_PROG) {
+    throw sirius::internal_exception(
+      "exchange NIXL: a timed {}-byte write to worker {} is not done after {} s",
+      bytes,
+      peer,
+      timed_write_limit.count());
+  }
   check(s, "timed write");
   return seconds;
 }
