@@ -4378,9 +4378,10 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
       }
       // Serve-time defense: a malformed entry would end the cached batch stream
       // early (nullptr mid-stream reads as end-of-stream) and silently truncate
-      // the scan; validate up front so it throws here and the catch below falls
-      // back to the disk read instead.
+      // the scan; validate up front so it throws here and the catch below moves
+      // on to the next entry instead.
       validate_pinned_entry_for_serving(entry, cols);
+      if (_serve_probe) { _serve_probe(pinned_name); }
       // Zone-map survivor plan
       auto const filter_view =
         state.pruning_enabled ? extract_scan_filters(table_info) : scan_filter_view{};
@@ -4520,19 +4521,19 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
                                    "' matched operator '" + std::to_string(op->get_operator_id()) +
                                    "' but cannot serve from the cache: ");
       }
+      // Another pinned entry may still serve the scan. The planner counted on one doing so when
+      // it used a fact proven at pin time, so the scan reads disk only when none can.
       SIRIUS_LOG_ERROR(
-        "[sirius_scan_manager] error while trying to assign cached entries to "
-        "operator '{}': {}",
+        "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next: {}",
+        pinned_name,
         op->get_operator_id(),
         e.what());
-      return std::nullopt;
     } catch (...) {
       if (mvcc_strict) { throw; }
       SIRIUS_LOG_ERROR(
-        "[sirius_scan_manager] error while trying to assign cached entries to "
-        "operator '{}'",
+        "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next",
+        pinned_name,
         op->get_operator_id());
-      return std::nullopt;
     }
   }
   return std::nullopt;

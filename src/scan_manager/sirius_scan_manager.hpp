@@ -664,6 +664,14 @@ class sirius_scan_manager {
   /// rebuild would. Set only while no reset can run.
   void fail_next_reset_for_testing(std::exception_ptr error) { _reset_fault = std::move(error); }
 
+  /// Test-only: @p probe is called with the name of each pinned entry a scan is about to be
+  /// served from, where a malformed entry would throw. A probe that throws makes that entry fail
+  /// to serve. Set only while no query runs.
+  void probe_pin_serving_for_testing(std::function<void(std::string_view)> probe)
+  {
+    _serve_probe = std::move(probe);
+  }
+
   /// Retain a checkpoint key until this execution window is reset. Pinning may hold
   /// keys without registering scan providers, so their lifetime is tracked separately.
   void acquire_checkpoint_key(sirius::query_id_t query_id, duckdb::AttachedDatabase& database);
@@ -1156,7 +1164,10 @@ class sirius_scan_manager {
   ///        already pending (a self-join queues ONE job per entry), and
   ///        returns the assignment for the post-mask-run provider handoff.
   ///        Returns nullopt on a miss (the caller then builds the
-  ///        disk-reading split_provider for this operator).
+  ///        disk-reading split_provider for this operator). An entry that
+  ///        throws while it is made ready is skipped and the next one tried,
+  ///        so the scan reads disk only when no entry can serve it; an MVCC
+  ///        entry that throws fails the query.
   ///
   ///        Mask and insert-delta jobs are queued into @p state, and @p state 's
   ///        pruning_enabled decides whether the survivor plan applies zone-map filters. The
@@ -1371,6 +1382,8 @@ class sirius_scan_manager {
     _pinned_parquet_sources;
   /// Consumed by the next @ref reset_caches; see @ref fail_next_reset_for_testing.
   std::exception_ptr _reset_fault;
+  /// See @ref probe_pin_serving_for_testing. Empty outside tests.
+  std::function<void(std::string_view)> _serve_probe;
   /// Source of pin generations. Never 0 — that value means "invalidated", so
   /// an origin holding it can never resolve.
   std::atomic<late_mat::pin_generation_t> _next_pin_generation{1};
