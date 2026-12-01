@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts one Sirius worker per GPU on this node, each under sirius_worker_node.sh, which restarts it
+# Starts one Sirius worker per GPU on this node, each under sirius_worker.sh, which restarts it
 # and registers it with the gateway. See docs/super-sirius/distributed-gateway.md.
 set -euo pipefail
 
@@ -251,7 +251,7 @@ for i in "${!workers[@]}"; do
     fi
     [ -z "$networks" ] || printf 'priority_networks=%q\n' "$networks"
   } > "$worker_conf"
-  "$here/sirius_worker_node.sh" --config "$worker_conf" > >(sed -u "s/^/[worker $quack_port] /" >&2) 2>&1 &
+  "$here/sirius_worker.sh" --config "$worker_conf" > >(sed -u "s/^/[worker $quack_port] /" >&2) 2>&1 &
   pids+=($!)
 done
 

@@ -171,7 +171,7 @@ namespace {
 
 /// A worker that crashed or was killed never unlinked its exchange's receive mirror (nixl_fabric's
 /// shared memory /sirius-exchange-<pid>-<worker>). Called once waitpid has reaped that process.
-/// By its path, as sirius_worker_node.sh does: shm_unlink needs librt with the sysroot's glibc.
+/// By its path, as sirius_worker.sh does: shm_unlink needs librt with the sysroot's glibc.
 void unlink_mirror(pid_t pid, uint32_t index)
 {
   unlink(("/dev/shm/sirius-exchange-" + std::to_string(pid) + "-" + std::to_string(index)).c_str());

@@ -64,12 +64,12 @@ CONNECT sirius;
 
 **Several machines.** With no workers of its own (the default), the gateway lets workers register
 themselves (`sirius_gateway_allow_join`). On each node, `scripts/sirius_node.sh` runs one worker
-per GPU, each under `scripts/sirius_worker_node.sh`. That script starts the worker again whenever it
+per GPU, each under `scripts/sirius_worker.sh`. That script starts the worker again whenever it
 exits. Once the worker listens, it registers it with the gateway, as one of its clients
 (`sirius_gateway_add_worker`), after every start of the worker, and again whenever `gateway.conf`
 names a new `gateway_id`. Without a gateway, it prints the `sirius_gateway_add_worker` call (also
 in `<dir>/add_worker.sql`) for the gateway's console. To run one worker yourself (systemd, tmux),
-give `sirius_worker_node.sh` a config file; see `scripts/sirius_worker_node.conf.example`.
+give `sirius_worker.sh` a config file; see `scripts/sirius_worker.conf.example`.
 
 **Listen addresses.** The gateway listens on `SIRIUS_GATEWAY_HOST`, or on this host's first address in
 `SIRIUS_GATEWAY_PRIORITY_NETWORKS` (CIDRs, as StarRocks' `priority_networks`). Otherwise it
@@ -345,7 +345,7 @@ The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are uni
 | `scripts/sirius_client.sh` | A DuckDB shell attached to the gateway (`pixi run sirius-client`), through `~/.sirius/gateways/<cluster>/client.init.sql` (mode 600, with the token) |
 | `scripts/sirius_slurm.sbatch` | A gateway and one worker per task in a Slurm job |
 | `scripts/sirius_distributed_config.py` | Reads `sirius.distributed` from `sirius.yaml` for the scripts |
-| `scripts/sirius_worker_node.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
-| `scripts/sirius_worker_node.conf.example` | A config file for one worker; `sirius_node.sh` writes these |
+| `scripts/sirius_worker.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
+| `scripts/sirius_worker.conf.example` | A config file for one worker; `sirius_node.sh` writes these |
 | `scripts/sirius_net.sh` | Picks this host's address and interface in `priority_networks` |
 | `src/exchange/worker_control.cpp` | `sirius_worker_info` (pid, boot id, joined), `sirius_worker_exit` |
