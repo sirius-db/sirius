@@ -153,6 +153,15 @@ struct onpair_compressed_representation : standalone_compressed_representation {
                                           ::cuda::stream_ref stream,
                                           rmm::device_async_resource_ref mr) const;
 
+  /// BOOL8 per row: whether row r, as for equal_any, matches the SQL LIKE @p pattern
+  /// (no escape character), from the codes alone. Takes patterns of literals separated by
+  /// '%' and returns nullptr for any other, such as one holding '_'. Needs a string_aligned
+  /// encoding.
+  std::unique_ptr<cudf::column> like(cudf::column_view offsets,
+                                     std::string_view pattern,
+                                     ::cuda::stream_ref stream,
+                                     rmm::device_async_resource_ref mr) const;
+
   /// The dictionary's tokens, host side, indexed by code.
   std::vector<std::string> tokens(::cuda::stream_ref stream) const;
 

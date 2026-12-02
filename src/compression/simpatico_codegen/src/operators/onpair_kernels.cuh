@@ -456,4 +456,115 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+/// A pattern automaton lifted from bytes to codes: next[s * n_codes + c] is the state after
+/// reading code c's bytes in state s. States from n_live on are absorbing; accept[s] says
+/// whether a row ending in state s matches.
+struct code_automaton {
+  std::uint8_t const* next;
+  std::uint8_t const* accept;
+  std::uint32_t n_codes;
+  std::uint8_t start;
+  std::uint8_t n_live;
+};
+
+/// String-aligned codes, out[r] = 1 iff row r ends in an accepting state of @p fa. Rows are
+/// found as in equal_fixed_input; each lane then steps its row's codes through the
+/// automaton, one table lookup per code, until the row's bytes are consumed or the state is
+/// absorbing.
+template <int K, typename Offset>
+__global__ void __launch_bounds__(kThreads)
+  match_automaton(std::uint32_t const* __restrict__ codes,
+                  std::uint32_t bits,
+                  std::uint8_t const* __restrict__ lens_nib,
+                  std::uint32_t const* __restrict__ sidecar,
+                  std::uint64_t total_bytes,
+                  std::uint64_t n_codes,
+                  std::uint64_t num_batches,
+                  std::uint64_t batches_per_warp,
+                  Offset const* __restrict__ offsets,
+                  std::uint64_t n_rows,
+                  code_automaton fa,
+                  std::uint8_t* __restrict__ out)
+{
+  constexpr std::uint32_t kBatch = 32u * K;
+  __shared__ std::uint16_t s_off[kWarpsPerBlock][kBatch];
+  __shared__ std::uint16_t s_code[kWarpsPerBlock][kBatch];
+  __shared__ std::uint8_t s_len[kWarpsPerBlock][kBatch];
+
+  std::uint32_t const lane = threadIdx.x & 31u;
+  std::uint32_t const warp = threadIdx.x >> 5;
+  std::uint64_t const first_batch =
+    (static_cast<std::uint64_t>(blockIdx.x) * kWarpsPerBlock + warp) * batches_per_warp;
+  if (first_batch >= num_batches) { return; }
+  std::uint64_t const last_batch =
+    first_batch + batches_per_warp < num_batches ? first_batch + batches_per_warp : num_batches;
+
+  std::uint64_t const begin0 = __ldg(sidecar + first_batch);
+  std::uint64_t cursor       = warp_lower_bound(
+    0, n_rows, lane, [&](auto r) { return static_cast<std::uint64_t>(offsets[r]) >= begin0; });
+
+  auto code_at = [&](std::uint64_t c) {
+    std::uint64_t const bit = c * bits;
+    std::uint32_t const w   = __funnelshift_r(__ldg(codes + (bit >> 5)),
+                                            __ldg(codes + (bit >> 5) + 1),
+                                            static_cast<std::uint32_t>(bit & 31u));
+    return w & ((1u << bits) - 1u);
+  };
+  for (std::uint64_t batch = first_batch; batch < last_batch; ++batch) {
+    std::uint64_t const begin = __ldg(sidecar + batch);
+    std::uint64_t const stop =
+      batch + 1 < num_batches ? __ldg(sidecar + batch + 1) : total_bytes + 1;
+    std::uint32_t total = 0;
+    __syncwarp();
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+      std::uint64_t const first    = batch * kBatch + 32u * k;
+      std::uint32_t const code     = read_round_aligned(codes, bits, first, lane);
+      std::uint32_t const len      = first + lane < n_codes ? token_length(lens_nib, code) : 0u;
+      std::uint32_t const incl     = warp_inclusive_scan(len, lane);
+      s_off[warp][32u * k + lane]  = static_cast<std::uint16_t>(total + incl - len);
+      s_code[warp][32u * k + lane] = static_cast<std::uint16_t>(code);
+      s_len[warp][32u * k + lane]  = static_cast<std::uint8_t>(len);
+      total += __shfl_sync(0xffffffffu, incl, 31);
+    }
+    __syncwarp();
+    for (;;) {
+      std::uint64_t const r = cursor + lane;
+      std::uint64_t const s = r < n_rows ? static_cast<std::uint64_t>(offsets[r]) : stop;
+      bool const in         = s < stop;
+      if (in) {
+        auto const len      = static_cast<std::uint64_t>(offsets[r + 1]) - s;
+        std::uint32_t state = fa.start;
+        if (len > 0 && state < fa.n_live) {
+          auto const target = static_cast<std::uint16_t>(s - begin);
+          std::uint32_t a = 0, b = kBatch;
+          while (a < b) {
+            std::uint32_t const mid = (a + b) / 2;
+            if (s_off[warp][mid] < target) {
+              a = mid + 1;
+            } else {
+              b = mid;
+            }
+          }
+          // The row's codes in this batch come from shared memory, any past it from global.
+          std::uint64_t consumed = 0;
+          for (; a < kBatch && consumed < len && state < fa.n_live; ++a) {
+            consumed += s_len[warp][a];
+            state = __ldg(fa.next + state * fa.n_codes + s_code[warp][a]);
+          }
+          for (std::uint64_t c = batch * kBatch + a; consumed < len && state < fa.n_live; ++c) {
+            std::uint32_t const code = code_at(c);
+            consumed += token_length(lens_nib, code);
+            state = __ldg(fa.next + state * fa.n_codes + code);
+          }
+        }
+        out[r] = __ldg(fa.accept + state);
+      }
+      auto const taken = static_cast<std::uint32_t>(__popc(__ballot_sync(~0u, in)));
+      cursor += taken;
+      if (taken < 32u) { break; }
+    }
+  }
+}
+
 }  // namespace simpatico::onpair_kernels
