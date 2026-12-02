@@ -207,7 +207,7 @@ struct arrow_import_ingestible::impl {
     }
     producer->check_status();
   }
-  void check_read_stop(sm::preparation_stop_token stop) const
+  void check_read_stop(sm::preparation_stop_token const& stop) const
   {
     if (stop.stop_requested()) {
       // Preserve a native interruption already recorded before the coordinator stop.
