@@ -385,6 +385,7 @@ TEST_CASE("pin compression: default plans favor what a filtered scan can decode 
   auto const strings   = utils::make_string_column(unique, stream, mr);
   auto const pin_split = pin_plan(strings->view());
   CHECK(contains(pin_split, "str_split"));
+  CHECK(contains(pin_split, "onpair_strings"));
   CHECK_FALSE(contains(pin_split, "ans"));
   CHECK(contains(spill_plan(strings->view()), "ans"));
 }

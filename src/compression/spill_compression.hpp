@@ -133,8 +133,9 @@ void apply_spill_compression_config(compression_config const& config);
  *
  * Like default_spill_plan, except that an integer-valued column takes delta -> rle -> bitpack
  * only when rle saves at least a quarter of the column's uncompressed size beyond bitpack or
- * delta -> bitpack, and a string column that is not dictionary-encoded keeps its chars as is
- * beside delta-bitpacked offsets.
+ * delta -> bitpack, and a string column that is not dictionary-encoded stores its chars as
+ * string-aligned OnPair codes (`onpair_strings`, which answer equality and LIKE without
+ * decoding) beside delta-bitpacked offsets.
  */
 [[nodiscard]] std::string default_pin_plan(cudf::column_view const& column,
                                            ::cuda::stream_ref stream);

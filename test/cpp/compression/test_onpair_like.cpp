@@ -27,6 +27,7 @@
 
 #include <cuda_runtime.h>
 
+#include <api/compressed_table_io.hpp>
 #include <api/simpatico_codegen.hpp>
 #include <catch.hpp>
 #include <codegen/plan/plan_interpreter.hpp>
@@ -382,6 +383,59 @@ TEST_CASE("onpair_strings LIKE decode on large strings", "[.onpair_like_large]")
       }
       CAPTURE(wrong, first, answer.size());
       REQUIRE(wrong == 0);
+    }
+  }
+}
+
+// The pin plans' footprint and full-decode throughput per string column dump, for the
+// columns a query projects rather than filters.
+TEST_CASE("onpair_strings pin plan footprint and decode throughput", "[.onpair_decode_bench]")
+{
+  if (no_gpu()) { return; }
+  char const* dir_env             = std::getenv("SIRIUS_ONPAIR_LIKE_DUMPS");
+  std::filesystem::path const dir = dir_env ? dir_env : "/tmp/strcmp/dump";
+  std::string const offsets_plan =
+    "str_split.offsets -> delta -> differences\n"
+    "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+  std::vector<std::pair<char const*, std::string>> const plans{
+    {"onpair_strings",
+     "input -> str_split -> offsets, chars\nstr_split.chars -> onpair_strings\n" + offsets_plan},
+    {"raw_chars", "input -> str_split -> offsets, chars\n" + offsets_plan},
+  };
+  rmm::cuda_stream stream;
+  auto mr = cudf::get_current_device_resource_ref();
+  for (char const* column :
+       {"c_name", "c_address", "c_phone", "c_comment", "o_comment", "p_name", "s_comment"}) {
+    auto const path = dir / (std::string(column) + ".strings.bin");
+    if (!std::filesystem::exists(path)) { continue; }
+    auto const d   = read_dump(path);
+    auto strings   = strings_column(d.offsets, d.chars, stream);
+    auto const raw = static_cast<double>(d.chars.size() + d.offsets.size() * 4);
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(std::move(strings));
+    cudf::table const tbl(std::move(cols));
+    for (auto const& [name, plan] : plans) {
+      auto const ct = simpatico::compress_with_plan(tbl.view(), plan, stream, mr);
+      std::vector<std::uint8_t> header;
+      std::vector<simpatico::payload_buffer_ref> buffers;
+      std::uint64_t payload = 0;
+      REQUIRE(
+        simpatico::build_compressed_table_header(ct, header, buffers, payload, stream).empty());
+      auto const& tree = *ct.columns[0].plan_tree;
+      auto const ms    = median_ms(
+        [&] {
+          std::string error;
+          return simpatico::decompress_column(tree, stream, mr, &error);
+        },
+        stream);
+      std::printf("%-10s %-15s rows=%zu avg=%.1fB fraction=%.3f decode=%.3f ms %.0f GB/s\n",
+                  column,
+                  name,
+                  d.offsets.size() - 1,
+                  static_cast<double>(d.chars.size()) / static_cast<double>(d.offsets.size() - 1),
+                  static_cast<double>(header.size() + payload) / raw,
+                  ms,
+                  raw / (ms * 1e6));
     }
   }
 }
