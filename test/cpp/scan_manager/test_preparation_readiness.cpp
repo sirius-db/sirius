@@ -4370,6 +4370,9 @@ TEST_CASE("dispatcher cancellation while unwinding still retires pending prepara
 TEST_CASE("rejected routed metadata handoff commits its error before reader cancellation",
           "[coordinator][scoped_dispatcher][review_regression][review_f9][preparation_cleanup]")
 {
+  // Rejection reports after the dropped ticket finishes its cleanup probe.
+  constexpr auto handoff_timeout = test::cleanup_probe_timeout + 5s;
+  constexpr auto hold_timeout    = handoff_timeout + 5s;
   auto allowed = sirius::exec::thread_util::get_current_thread_affinity();
   REQUIRE_FALSE(allowed.empty());
   preparation_options options{3, 4, 8, 1};
@@ -4399,7 +4402,7 @@ TEST_CASE("rejected routed metadata handoff commits its error before reader canc
       return preparation_coordinator::job{
         [&, current](preparation_stop_token stop) -> std::unique_ptr<sirius::op::scan::scan_info> {
           if (current == 0) {
-            worker->wait();
+            worker->wait(hold_timeout);
           } else if (current == 1) {
             std::stop_callback observer(stop.token(), [&] {
               original_at_cancel = bool(f.completion.terminal_error());
@@ -4411,7 +4414,7 @@ TEST_CASE("rejected routed metadata handoff commits its error before reader canc
                 std::system_error(std::make_error_code(std::errc::operation_canceled))));
               reader->release();
             });
-            reader->wait();
+            reader->wait(hold_timeout);
             throw std::system_error(std::make_error_code(std::errc::operation_canceled));
           } else {
             ++pending_executions;
@@ -4423,7 +4426,7 @@ TEST_CASE("rejected routed metadata handoff commits its error before reader canc
   f.coordinator.before_control_step_for_testing([&] {
     // Two workers are held and the third metadata job has returned from
     // dispatcher enqueue, so its ticket is owned only by accepted pending work.
-    if (f.coordinator.snapshot().jobs_peak == 3) accepted->wait();
+    if (f.coordinator.snapshot().jobs_peak == 3) accepted->wait(hold_timeout);
   });
   auto done  = f.completion.get_awaitable();
   auto guard = f.shutdown_guard();
@@ -4433,7 +4436,7 @@ TEST_CASE("rejected routed metadata handoff commits its error before reader canc
   REQUIRE(reader->await());
   f.pool.stop();
   worker->release();  // Its routed handoff owns the pending ticket before rejection.
-  REQUIRE(done.wait_for(2s) == std::future_status::ready);
+  REQUIRE(done.wait_for(handoff_timeout) == std::future_status::ready);
   CHECK_THROWS_WITH(done.get(), "thread pool is stopped");
   accepted->release();
   f.finish();

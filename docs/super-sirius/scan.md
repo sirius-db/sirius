@@ -363,10 +363,11 @@ For nested types (`STRUCT`, `LIST`, `MAP`), one DuckDB column maps to multiple p
 
 Preparation payloads are finally released outside the publication gate and live unit mutex.
 Out-of-lock unit cleanup and failure reporting remain counted until physical disposal
-finishes. The serialized control driver and metadata/query-owner/native-reader drain
-barriers prevent source advancement or quiescence from crossing owned disposal. Lookahead
-counters can settle before detached owners are destroyed; these counters are not physical
-byte reservations. Release callbacks may make bounded,
+finishes. Control steps are serialized, and teardown drains metadata, query-owner and
+native-reader work. An explicit unit retirement may dispose of detached owners concurrently
+with unrelated source work. The final quiescence check waits for that retirement credit.
+Lookahead counters measure scheduling occupancy and can settle before detached owners
+are destroyed. Release callbacks may make bounded,
 nonthrowing gate observations or notifications, but must not synchronously drain or destroy
 their own coordinator. Stop closes admission immediately; the control driver cancels units
 and discards pending work in bounded slices. It stops the per-query dispatcher shared by

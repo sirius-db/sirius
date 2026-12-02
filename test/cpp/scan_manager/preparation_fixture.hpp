@@ -31,12 +31,12 @@ struct hold {
   std::mutex mutex;
   std::condition_variable cv;
   bool entered = false, released = false;
-  void wait()
+  void wait(std::chrono::seconds timeout = 5s)
   {
     std::unique_lock l(mutex);
     entered = true;
     cv.notify_all();
-    if (!cv.wait_for(l, 5s, [&] { return released; }))
+    if (!cv.wait_for(l, timeout, [&] { return released; }))
       throw std::runtime_error("test hold expired");
   }
   bool await()
