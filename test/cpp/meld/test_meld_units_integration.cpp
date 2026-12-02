@@ -19,6 +19,7 @@
 // every sum is exact whatever order the batches are added in, and the answers compare exactly.
 
 #include "meld/meld_unit.hpp"
+#include "meld/meld_units_pass.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -28,6 +29,7 @@
 #include <utils/pinned_entry_census.hpp>
 #include <utils/scoped_sirius_setting.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -445,6 +447,39 @@ TEST_CASE_METHOD(MeldUnitsFixture,
       "SELECT l_linenumber, count(*), sum(l_extendedprice) FROM lineitem "
       "JOIN lines ON l_linenumber = lines.k "
       "WHERE l_extendedprice * l_discount > 0.5 GROUP BY l_linenumber");
+  }
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld runs an inner hash join and what is above it",
+                 "[meld_units][integration]")
+{
+  // Some orders have no lines and some lines no order; o_limit is NULL for every seventh order.
+  run_ok(
+    "CREATE TABLE orders AS SELECT (i * 3)::BIGINT AS o_orderkey, "
+    "CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 40)::DOUBLE END AS o_limit "
+    "FROM range(20000) t(i);");
+  run_ok("CHECKPOINT;");
+  auto const joins_in_meld = [] {
+    auto const placements = sirius::meld::latest_placements();
+    return std::count_if(placements.begin(), placements.end(), [](auto const& placed) {
+      return placed.type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN && placed.in_meld();
+    });
+  };
+  SECTION("into an ORDER BY, with a condition beside the key")
+  {
+    compare_gpu_vs_cpu_ordered(
+      "SELECT l_orderkey, l_quantity, o_limit, l_extendedprice * 2 AS twice FROM lineitem "
+      "JOIN orders ON l_orderkey = o_orderkey AND l_quantity < o_limit "
+      "WHERE l_discount > 0.03 ORDER BY l_orderkey, l_quantity, twice");
+    CHECK(joins_in_meld() == 1);
+  }
+  SECTION("into an aggregate")
+  {
+    compare_in_meld(
+      "SELECT l_linenumber, count(*), sum(l_extendedprice) FROM lineitem "
+      "JOIN orders ON l_orderkey = o_orderkey GROUP BY l_linenumber");
+    CHECK(joins_in_meld() == 1);
   }
 }
 
