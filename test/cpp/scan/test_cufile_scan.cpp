@@ -825,6 +825,7 @@ TEST_CASE("a multi-file split on the cuFile bulk route reads every file at once"
   for (std::size_t i = 0; i < names.size(); ++i) {
     auto source = reader.create_datasource(directory.file(names[i]));
     REQUIRE(source);
+    if (!registered(*source)) { SKIP("cuFile did not register the file here"); }
     auto footer = cudf::io::parquet::fetch_footer_to_host(*source);
     cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
       cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
