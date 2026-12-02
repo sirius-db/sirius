@@ -39,6 +39,7 @@
 #include "cuda/scan/strings/dictionary.cuh"
 #include "cuda/scan/strings/fsst.cuh"
 #include "cuda/scan/strings/uncompressed.cuh"
+#include "cuda/scan/validity_overlay.cuh"
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -70,34 +71,6 @@
 namespace sirius::cuda::scan {
 
 namespace {
-
-/// Overlays an UNCOMPRESSED validity run onto the null mask (sibling to
-/// `dispatch_validity_run` in gpu_native_decode.cu).
-void overlay_validity_run(gpu_codec_run const& run, uint8_t* d_mask, ::cuda::stream_ref stream)
-{
-  if (run.codec != duckdb::CompressionType::COMPRESSION_UNCOMPRESSED) {
-    throw std::runtime_error(
-      "gpu_decode_strings_column: viability invariant violated — "
-      "validity codec " +
-      std::to_string(static_cast<int>(run.codec)) + " not implemented");
-  }
-  for (auto const& seg : run.segments) {
-    if (seg.row_count == 0) continue;
-    if (seg.row_offset % 8 != 0) {
-      throw std::runtime_error("gpu_decode_strings_column: validity row_offset (" +
-                               std::to_string(seg.row_offset) + ") not byte-aligned");
-    }
-    auto const bytes  = ::cuda::ceil_div(seg.row_count, 8);
-    auto const offset = seg.row_offset / 8;
-    if (seg.bytes_size < bytes) {
-      throw std::runtime_error("gpu_decode_strings_column: validity segment bytes_size (" +
-                               std::to_string(seg.bytes_size) + ") < required " +
-                               std::to_string(bytes));
-    }
-    RMM_CUDA_TRY(
-      cudaMemcpyAsync(d_mask + offset, seg.d_bytes, bytes, cudaMemcpyDeviceToDevice, stream.get()));
-  }
-}
 
 /// Appends one run's prepared DICT_FSST state, rebasing its descriptors onto the merged arrays.
 void append_dict_fsst(prepared_dict_fsst& merged, prepared_dict_fsst run)
@@ -394,7 +367,11 @@ std::unique_ptr<cudf::column> decode_strings_column(
     null_mask = cudf::create_null_mask(
       static_cast<cudf::size_type>(total_rows), cudf::mask_state::ALL_VALID, stream, mr);
     for (auto const& run : col.validity) {
-      overlay_validity_run(run, reinterpret_cast<uint8_t*>(null_mask.data()), stream);
+      overlay_validity_run(run,
+                           static_cast<cudf::bitmask_type*>(null_mask.data()),
+                           "gpu_decode_strings_column",
+                           stream,
+                           mr);
     }
     if (prep_dict_fsst.any_inline_nulls) {
       launch_dict_fsst_mark_nulls(d_dict_fsst_p,
@@ -550,7 +527,11 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
     null_mask = cudf::create_null_mask(
       static_cast<cudf::size_type>(total_rows), cudf::mask_state::ALL_VALID, stream, mr);
     for (auto const& run : col.validity) {
-      overlay_validity_run(run, reinterpret_cast<uint8_t*>(null_mask.data()), stream);
+      overlay_validity_run(run,
+                           static_cast<cudf::bitmask_type*>(null_mask.data()),
+                           "gpu_decode_strings_column",
+                           stream,
+                           mr);
     }
     if (prep.any_inline_nulls) {
       launch_dict_fsst_mark_nulls(
