@@ -193,6 +193,30 @@ results (`REF=<dir>` overrides it). Such a run has no DuckDB timings, so
 saved by the retired scripts (`duckdb/result_q<N>.txt`) are not read; capture
 them again once with `--engine cpu`.
 
+### TPC-DS power and throughput tests
+
+`tpcds_power_throughput.py` runs the spec's power test (stream 0: every selected
+query in order) and two throughput tests (`--streams` concurrent streams, default
+4, each running every query once in its own seeded order). It writes
+`timings.csv`, `summary.txt` and `metrics.json` under
+`output/tpcds_power_<ts>_sf<SF>_s<streams>/`, and validates every stream against
+`--duckdb-results` (or, without it, a DuckDB CPU pass after the timed tests). A
+failing query stops the run with no score and a nonzero exit.
+
+The score is not QphDS@SF. There is no load test or data maintenance, and all
+streams use DuckDB's fixed substitution parameters instead of dsqgen's per-stream
+ones. `metrics.json` reports T_Power, T_TT1, T_TT2 and
+`qphds_power_throughput = floor(SF * Q / sqrt(T_PT * T_TT))`, the two measured
+terms of the official formula (see the script's docstring), with
+`"official": false`.
+
+`run_tpcds_power.sh` adds `run_tpcds.sh`'s engine settings and its saved-results
+lookup:
+
+```bash
+DATA=test_datasets/tpcds_parquet_sf1 SF=1 pixi run bash test/performance/run_tpcds_power.sh
+```
+
 ## Prerequisites
 
 - Sirius must be built: `pixi run make -j12` (from project root)
