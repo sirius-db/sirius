@@ -4,13 +4,13 @@ version = 4
 
 [[package]]
 name = "ahash"
-version = "0.8.12"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
+ "getrandom",
  "once_cell",
  "version_check",
  "zerocopy",
@@ -42,9 +42,9 @@ dependencies = [
 
 [[package]]
 name = "allocator-api2"
-version = "0.2.21"
+version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android_system_properties"
@@ -118,9 +118,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "arraydeque"
@@ -130,15 +130,15 @@ checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "arrow-array"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f3d22a41d3df78b71df0b685af219ae3a94188ab98d6fb29c958eb55c3247f4"
+checksum = "a7a75080e8066219ed2d1e3b8fd2eb0b1a4b35d03b6fa87fb1035e93bd8dac95"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -146,7 +146,7 @@ dependencies = [
  "arrow-schema",
  "chrono",
  "half",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "libc",
  "num-complex",
  "num-integer",
@@ -155,9 +155,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-buffer"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bd46a530bc1a8e763102fc36c1dc0f51f3ffa150c78e7f5658ccb54b1458ade"
+checksum = "6c6bf2edf52662586214410c6030204215453eb86b8715037e8951326e173b19"
 dependencies = [
  "bytes",
  "half",
@@ -167,9 +167,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-cmp"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1913e57a64fbf2c4502fa6d54b547d6a1ae59e3146cbc15321d47468c937abd1"
+checksum = "c7e23e1092a61d7addfe57a69bf5cde7628b7b6685adea11731c19acdfd86695"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -178,9 +178,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-data"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "415b7fbc4cf56b080bb5677a4ae74211b5c79e571ed37a1d547633ec07f3b43b"
+checksum = "d0a7becabdb9bf3fa058b55845c52e0f792bedc88fd0e28d6580c9730a902b60"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -191,9 +191,9 @@ dependencies = [
 
 [[package]]
 name = "arrow-ipc"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f3e766bccf5a0cb57a5de52a4cba450dea5171547c2cb5939b486d08887cba"
+checksum = "3d6fe9198046b67abf4e3e3ef70de2d705099975bdc2a7d9f0661675a978a083"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -205,18 +205,18 @@ dependencies = [
 
 [[package]]
 name = "arrow-schema"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de2c8e714b466404cdc1189e89f892426efea614d938e16c15518c340cd43ba3"
+checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
 dependencies = [
  "bitflags",
 ]
 
 [[package]]
 name = "arrow-select"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5af3f6656c5f2c6944f93d9a357a7f204c93d5f349385a44cf46c4a26fbcf30"
+checksum = "8d6a571e56e54b485b9f2d1dac4c3c34edcaffaa2668a23a7204108b66ef163d"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -354,7 +354,6 @@ dependencies = [
  "bitflags",
  "cexpr",
  "clang-sys",
- "prettyplease 0.3.0",
  "proc-macro2",
  "quote",
  "regex",
@@ -415,9 +414,9 @@ dependencies = [
 
 [[package]]
 name = "brotli-decompressor"
-version = "6.3.2"
+version = "6.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc031cd87c6529082b0b65c604e86af0ed7744841b17ccfe60b1e31fa606179e"
+checksum = "664148598c930650998ef56df301329ffe7b4cdb02d49b2a3fca3bcaf2185bcb"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -443,9 +442,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.11.3"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -498,9 +497,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "844c5c0b65be192cb68d570cca1b21a6444431d24e39c084dc0336177015337c"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -508,9 +507,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -570,29 +569,28 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "const-random"
-version = "0.1.18"
+version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87e00182fe74b066627d63b85fd550ac2998d4b0bd86bfed477a0ae4c7c71359"
+checksum = "d38d4bb3e79c716fd0330d8da84171b0135e59e01076e99f22b75a64c56e952c"
 dependencies = [
  "const-random-macro",
 ]
 
 [[package]]
 name = "const-random-macro"
-version = "0.1.16"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9d839f2a20b0aee515dc581a6172f2321f96cab76c1a38a4c584a194955390e"
+checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
 dependencies = [
- "getrandom 0.2.17",
- "once_cell",
+ "getrandom",
  "tiny-keccak",
 ]
 
 [[package]]
 name = "constant_time_eq"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eb6feb175df65d0a3ccd3e73484e940d0ac664e8034f0519fd49a93db3071d9"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
 ]
@@ -638,9 +636,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.5"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -859,9 +857,9 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "fixedbitset"
@@ -908,9 +906,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -968,29 +966,6 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
-dependencies = [
- "cfg-if",
- "libc",
- "wasi",
-]
-
-[[package]]
-name = "getrandom"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
-dependencies = [
- "cfg-if",
- "libc",
- "r-efi 5.3.0",
- "wasip2",
-]
-
-[[package]]
-name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
@@ -998,7 +973,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 6.0.0",
+ "r-efi",
  "wasm-bindgen",
 ]
 
@@ -1026,9 +1001,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.20"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1077,9 +1052,9 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "heck"
@@ -1143,9 +1118,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1352,7 +1327,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "serde",
  "serde_core",
 ]
@@ -1404,7 +1379,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom",
  "libc",
 ]
 
@@ -1710,7 +1685,7 @@ dependencies = [
 [[package]]
 name = "nvtx-injection"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "cc",
  "nvtx-sys",
@@ -1720,7 +1695,7 @@ dependencies = [
 [[package]]
 name = "nvtx-server"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "axum",
  "moka",
@@ -1789,9 +1764,9 @@ dependencies = [
 
 [[package]]
 name = "parquet"
-version = "60.1.0"
+version = "60.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "806eaa0f1c0436dcb43bee8e6a82bf2efff90521a60172f8281cb9ef577b43a4"
+checksum = "6701f0dd63f5ee23a0f1f2865ff76825c301759d6ab649e3e5686cc32d066957"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -1806,7 +1781,7 @@ dependencies = [
  "chrono",
  "flate2",
  "half",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
  "lz4_flex",
  "num-bigint",
  "num-integer",
@@ -1876,9 +1851,9 @@ checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "postcard"
-version = "1.1.3"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6764c3b5dd454e283a30e6dfe78e9b31096d9e32036b5d1eaac7a6119ccb9a24"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
 dependencies = [
  "cobs",
  "embedded-io 0.4.0",
@@ -2039,7 +2014,7 @@ dependencies = [
 [[package]]
 name = "quent-analyzer"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-dynamic-attributes",
  "quent-events",
@@ -2054,7 +2029,7 @@ dependencies = [
 [[package]]
 name = "quent-build-info"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "serde",
  "serde_json",
@@ -2063,7 +2038,7 @@ dependencies = [
 [[package]]
 name = "quent-collector"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-collector-client",
  "quent-collector-proto",
@@ -2077,7 +2052,7 @@ dependencies = [
 [[package]]
 name = "quent-collector-client"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "bitcode",
  "http",
@@ -2096,7 +2071,7 @@ dependencies = [
 [[package]]
 name = "quent-collector-proto"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "prost",
  "protox",
@@ -2108,7 +2083,7 @@ dependencies = [
 [[package]]
 name = "quent-constraints"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "petgraph",
  "quent-schema",
@@ -2119,7 +2094,7 @@ dependencies = [
 [[package]]
 name = "quent-dag"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-constraints",
  "quent-ref-target",
@@ -2131,7 +2106,7 @@ dependencies = [
 [[package]]
 name = "quent-dynamic-attributes"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "serde",
  "ts-rs",
@@ -2140,7 +2115,7 @@ dependencies = [
 [[package]]
 name = "quent-events"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-build-info",
  "quent-dynamic-attributes",
@@ -2152,7 +2127,7 @@ dependencies = [
 [[package]]
 name = "quent-events-build"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "convert_case 0.12.0",
  "prettyplease 0.3.0",
@@ -2168,7 +2143,7 @@ dependencies = [
 [[package]]
 name = "quent-fsm"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "petgraph",
  "quent-constraints",
@@ -2181,7 +2156,7 @@ dependencies = [
 [[package]]
 name = "quent-instrumentation"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "quent-build-info",
@@ -2201,7 +2176,7 @@ dependencies = [
 [[package]]
 name = "quent-instrumentation-build"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "convert_case 0.12.0",
  "prettyplease 0.3.0",
@@ -2219,7 +2194,7 @@ dependencies = [
 [[package]]
 name = "quent-io"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "http",
@@ -2236,7 +2211,7 @@ dependencies = [
 [[package]]
 name = "quent-io-collector"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "http",
@@ -2251,7 +2226,7 @@ dependencies = [
 [[package]]
 name = "quent-io-msgpack"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "quent-events",
@@ -2266,7 +2241,7 @@ dependencies = [
 [[package]]
 name = "quent-io-ndjson"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "quent-events",
@@ -2281,7 +2256,7 @@ dependencies = [
 [[package]]
 name = "quent-io-postcard"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "postcard",
@@ -2296,7 +2271,7 @@ dependencies = [
 [[package]]
 name = "quent-io-types"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "quent-events",
@@ -2308,7 +2283,7 @@ dependencies = [
 [[package]]
 name = "quent-log"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-constraints",
  "quent-schema",
@@ -2320,7 +2295,7 @@ dependencies = [
 [[package]]
 name = "quent-nvtx-analyzer"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-events",
  "quent-nvtx-events",
@@ -2332,7 +2307,7 @@ dependencies = [
 [[package]]
 name = "quent-nvtx-bridge"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "libc",
  "nvtx-injection",
@@ -2349,7 +2324,7 @@ dependencies = [
 [[package]]
 name = "quent-nvtx-events"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-events",
  "serde",
@@ -2358,7 +2333,7 @@ dependencies = [
 [[package]]
 name = "quent-nvtx-ui"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-nvtx-analyzer",
  "quent-time",
@@ -2369,7 +2344,7 @@ dependencies = [
 [[package]]
 name = "quent-os"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-constraints",
  "quent-ref-target",
@@ -2382,7 +2357,7 @@ dependencies = [
 [[package]]
 name = "quent-query-engine-analyzer"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-analyzer",
  "quent-events",
@@ -2397,7 +2372,7 @@ dependencies = [
 [[package]]
 name = "quent-query-engine-server"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "axum",
@@ -2429,7 +2404,7 @@ dependencies = [
 [[package]]
 name = "quent-query-engine-ui"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "async-trait",
  "quent-analyzer",
@@ -2444,7 +2419,7 @@ dependencies = [
 [[package]]
 name = "quent-query-engine-ui-bindings"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-nvtx-ui",
  "quent-query-engine-ui",
@@ -2455,7 +2430,7 @@ dependencies = [
 [[package]]
 name = "quent-ref-target"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-constraints",
  "quent-schema",
@@ -2465,7 +2440,7 @@ dependencies = [
 [[package]]
 name = "quent-ref-tree"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "petgraph",
  "quent-constraints",
@@ -2478,7 +2453,7 @@ dependencies = [
 [[package]]
 name = "quent-resource"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "indexmap",
  "quent-constraints",
@@ -2493,7 +2468,7 @@ dependencies = [
 [[package]]
 name = "quent-schema"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "indexmap",
  "rustc-hash",
@@ -2505,7 +2480,7 @@ dependencies = [
 [[package]]
 name = "quent-schema-codegen-cpp"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "convert_case 0.11.0",
  "prettyplease 0.3.0",
@@ -2522,7 +2497,7 @@ dependencies = [
 [[package]]
 name = "quent-store"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-build-info",
  "quent-events",
@@ -2539,7 +2514,7 @@ dependencies = [
 [[package]]
 name = "quent-store-build"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "prettyplease 0.3.0",
  "proc-macro2",
@@ -2553,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "quent-time"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "serde",
  "thiserror",
@@ -2563,7 +2538,7 @@ dependencies = [
 [[package]]
 name = "quent-ui"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "quent-analyzer",
  "quent-dynamic-attributes",
@@ -2576,7 +2551,7 @@ dependencies = [
 [[package]]
 name = "quent-yaml"
 version = "0.2.0"
-source = "git+https://github.com/rapidsai/quent.git?rev=4fe7336c03c7fc7ba26b435041f24ad63ec70eae#4fe7336c03c7fc7ba26b435041f24ad63ec70eae"
+source = "git+https://github.com/rapidsai/quent.git?rev=3829e73e413b0dbf42d0a0c034b7a4bcae88f099#3829e73e413b0dbf42d0a0c034b7a4bcae88f099"
 dependencies = [
  "indexmap",
  "quent-constraints",
@@ -2604,12 +2579,6 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
-
-[[package]]
-name = "r-efi"
-version = "5.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
@@ -3020,6 +2989,8 @@ name = "sirius-sys"
 version = "0.1.0"
 dependencies = [
  "bindgen 0.73.2",
+ "prettyplease 0.3.0",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3239,7 +3210,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom",
  "once_cell",
  "rustix",
  "windows-sys",
@@ -3355,9 +3326,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.2.1+spec-1.1.0"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5755c51863cdac711f1956baf8eb9588e060755f7d3c4c979e70ea1e1f32cd7"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap",
  "serde_core",
@@ -3379,9 +3350,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.5+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
@@ -3702,9 +3673,9 @@ checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -3781,7 +3752,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
@@ -3801,9 +3772,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
@@ -3823,15 +3794,6 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
-
-[[package]]
-name = "wasip2"
-version = "1.0.4+wasi-0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
-dependencies = [
- "wit-bindgen",
-]
 
 [[package]]
 name = "wasm-bindgen"
@@ -3967,12 +3929,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
-name = "wit-bindgen"
-version = "0.57.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4003,18 +3959,18 @@ dependencies = [
 
 [[package]]
 name = "zerocopy"
-version = "0.8.63"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5fe1f8f1b06191a00962174c61aa5005e0bb391a6d80d07e24d115c01a92ed8"
+checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
 dependencies = [
  "zerocopy-derive",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.63"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "863ad3ac83293fb4d740aedbfdc9240dd8d1a50c1099acd76ce80ce7c7230c7f"
+checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4097,14 +4053,14 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.8.1"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9534624d547e3f516ecde0ed9a70d37788f01d340efcfdd03bf3ea8e163c1d0"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
  "flate2",
- "getrandom 0.4.3",
+ "getrandom",
  "indexmap",
  "libc",
  "memchr",
@@ -4117,9 +4073,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.8"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"
@@ -4141,27 +4097,27 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.14.4"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5020ab8f27bfc0024ad0a07aed6bf022a16208f479686fbed4fdd0c85eb0b3"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "8.3.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a9ea9cc2576c2fcc104e9cec04f46e3ede564f4fbc206831e4ef7e859a4140d"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.3+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f729a06d0257428fd9d997ac8db7e1407bd0262ab016b085b36bc52957c0052d"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

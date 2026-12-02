@@ -63,6 +63,9 @@ jobs:
       - name: Test the DuckDB revision check
         run: cmake -P test/cmake/duckdb_revision/test.cmake
 
+      - name: Test Rust notices with vendored sources
+        run: cmake -P test/cmake/rust_third_party/test.cmake
+
       - name: Test thread sweep harness
         run: |
           set -o pipefail
@@ -201,7 +204,7 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
-          version: v0.18.0
+          version: v0.20.1
 
       - run: |
           set -o pipefail

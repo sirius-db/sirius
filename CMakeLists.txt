@@ -36,6 +36,10 @@ option(
   SIRIUS_DISTRIBUTION_DEFAULTS
   "Default to DuckDB logging and no Quent telemetry, for released extensions"
   OFF)
+option(
+  SIRIUS_DEVELOPER_MODE
+  "Developer mode: the effective configuration Sirius writes includes developer-only settings"
+  OFF)
 
 # Optional features
 option(ENABLE_STREAM_CHECK
@@ -61,6 +65,8 @@ option(SIRIUS_ENABLE_PAIMON_SDK
 if(SIRIUS_ENABLE_PAIMON_SDK)
   include(cmake/sirius-paimon.cmake)
 endif()
+
+include(cmake/sirius-third-party.cmake)
 
 include(cmake/sirius-install.cmake)
 

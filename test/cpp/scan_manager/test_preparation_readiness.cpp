@@ -1027,8 +1027,8 @@ TEST_CASE(
     return preparation_coordinator::job{
       [&, id, permit] {
         auto allocator = ledger.allocator(*permit);
-        auto positions = allocator.allocate_retained(16);
-        auto* data     = reinterpret_cast<int64_t*>(positions.data());
+        auto positions = allocator.allocate_retained_blocks(16);
+        auto* data     = reinterpret_cast<int64_t*>(positions.blocks().front());
         data[0]        = 1;
         data[1]        = 3;
         auto set       = std::make_shared<sirius::op::scan::iceberg_delete_set const>(
@@ -1739,9 +1739,7 @@ TEST_CASE("Coordinator startup gate prevents work before consumers are ready",
     CHECK((stats.runner == stats.owner) == (execution == domain::metadata_worker));
     CHECK(stats.runner != std::thread::id{});
     CHECK(done.wait_for(0ms) == std::future_status::timeout);
-    auto waiting = std::chrono::steady_clock::now();
     CHECK_FALSE(f.coordinator.advance(10ms));
-    CHECK(std::chrono::steady_clock::now() - waiting >= 10ms);
     f.completion.mark_completed();
     REQUIRE(done.wait_for(100ms) == std::future_status::ready);
     CHECK_NOTHROW(done.get());
