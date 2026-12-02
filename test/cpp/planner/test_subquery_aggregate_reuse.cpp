@@ -511,6 +511,30 @@ TEST_CASE_METHOD(
 }
 
 TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
+                 "subquery aggregate reuse preserves evaluation before the outer join",
+                 "[planner][subquery_aggregate_reuse]")
+{
+  run(
+    "CREATE TABLE nullable_orders AS SELECT * FROM "
+    "(VALUES (1::BIGINT, 10::INTEGER), (NULL, '-2147483648'::INTEGER)) AS t(o_orderkey, z)");
+  run(
+    "CREATE TABLE nullable_lineitem AS SELECT * FROM "
+    "(VALUES (1::BIGINT, 10), (NULL, 90)) AS t(l_orderkey, l_quantity)");
+  run("SET disabled_optimizers = 'join_filter_pushdown'");
+  auto const query = [](std::string const& flag) {
+    return "select flag, sum(l_quantity) from (select o_orderkey, " + flag +
+           " as flag from nullable_orders semi join (select l_orderkey from nullable_lineitem "
+           "group by l_orderkey having sum(l_quantity) > 0) q "
+           "on o_orderkey is not distinct from q.l_orderkey) o "
+           "join nullable_lineitem l on o_orderkey = l.l_orderkey group by flag";
+  };
+  plan_options const written{.order = join_order::AS_WRITTEN};
+  require_reused(rewrite(query("z"), written), "nullable_lineitem");
+  // The NULL row reaches ABS before the outer join can discard it.
+  require_unchanged(rewrite(query("case when o_orderkey is null then abs(z) else z end"), written));
+}
+
+TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
                  "subquery aggregate reuse: Q18 shapes the rule leaves alone",
                  "[planner][subquery_aggregate_reuse]")
 {

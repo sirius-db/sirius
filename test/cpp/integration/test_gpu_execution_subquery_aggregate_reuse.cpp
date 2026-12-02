@@ -241,6 +241,26 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
+                 "gpu_execution subquery aggregate reuse excludes NULL keys matched by a semi join",
+                 "[integration][gpu_execution][subquery_aggregate_reuse]")
+{
+  parquet_view("nullable_orders", "SELECT * FROM (VALUES (1::BIGINT), (NULL)) AS t(o_orderkey)");
+  parquet_view("nullable_lineitem",
+               "SELECT * FROM (VALUES (1::BIGINT, 10), (NULL, 90)) AS t(l_orderkey, l_quantity)");
+  auto const prefix = std::string(
+    "select o_orderkey, sum(l_quantity) from "
+    "(select o_orderkey from syn.nullable_orders semi join "
+    "(select l_orderkey from syn.nullable_lineitem group by l_orderkey having sum(l_quantity) > 0) "
+    "qualifying on o_orderkey is not distinct from qualifying.l_orderkey) o "
+    "join syn.nullable_lineitem l on o_orderkey");
+  // The NULL group passes HAVING and the semi join matches it. The outer join excludes it.
+  compare_reused_and_not(prefix + " = l.l_orderkey group by o_orderkey", reuse::FIRES);
+  // A null-safe outer join also returns the NULL group and must stay in place.
+  compare_reused_and_not(prefix + " is not distinct from l.l_orderkey group by o_orderkey",
+                         reuse::DECLINES);
+}
+
+TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
                  "gpu_execution Q18 shapes the subquery aggregate reuse rewrites",
                  "[integration][gpu_execution][subquery_aggregate_reuse]")
 {

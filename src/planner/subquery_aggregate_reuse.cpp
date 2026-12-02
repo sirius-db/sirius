@@ -18,6 +18,7 @@
 
 #include "log/logging.hpp"
 #include "planner/aggregate_binding.hpp"
+#include "planner/join_key_nullability.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include <duckdb/common/exception.hpp>
@@ -175,11 +176,11 @@ template <std::ranges::input_range Range, class Value>
 ///         Input rows tested by IN
 ///         S: the same, with the partials it lacked appended
 ///
-/// The subquery emits at most one row per key, so the converted join keeps the rows IN kept. Each
-/// such row joined, in J, every row of L with its key; S's partials for that key cover exactly
-/// those rows, so A combines per kept row what it aggregated per joined row. Nothing on P reads L
-/// other than through its key, whose rows equal the probe key, so P keeps or drops each row of X
-/// as it did its joined rows.
+/// The subquery emits at most one row per key, so the converted join emits each qualifying probe
+/// row with non-NULL keys once. Each such row joined, in J, every row of L with its key. S's
+/// partials for that key cover exactly those rows, so A combines per kept row what it aggregated
+/// per joined row. Nothing on P reads L other than through its key, whose rows equal the probe
+/// key, so P keeps or drops each row of X as it did its joined rows.
 
 /// An operator and the index of its child that a path continues into.
 struct path_step {
@@ -266,8 +267,20 @@ struct semi_join_on_keys {
   return below;
 }
 
-/// @p join as the IN join: one `=` condition between plain columns per outer key, each comparing a
-/// different probe key, named @p probes on the semi join's returned side, with the subquery.
+/// Whether @p op can receive fewer rows while preserving volatile or fallible evaluation.
+[[nodiscard]] bool can_skip_input_rows(LogicalOperator const& op)
+{
+  bool safe = true;
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+    op, [&](unique_ptr<Expression> const* expression) {
+      safe = safe && !(*expression)->IsVolatile() && !(*expression)->CanThrow();
+    });
+  return safe;
+}
+
+/// @p join as the membership join: one equality (plain or null-safe) between plain columns per
+/// outer key, each comparing a different probe key, named @p probes on the semi join's returned
+/// side, with the subquery.
 [[nodiscard]] std::optional<semi_join_on_keys> match_semi(LogicalComparisonJoin& join,
                                                           std::span<ColumnBinding const> probes,
                                                           std::vector<path_step> to_semi)
@@ -277,8 +290,15 @@ struct semi_join_on_keys {
   bool const right_semi = join.join_type == JoinType::RIGHT_SEMI;
   if (join.conditions.size() != probes.size()) { return std::nullopt; }
   std::vector<std::optional<ColumnBinding>> subquery_keys(probes.size());
+  bool has_null_safe_key = false;
   for (auto const& condition : join.conditions) {
-    if (!is_equality(condition)) { return std::nullopt; }
+    if (!condition.IsComparison()) { return std::nullopt; }
+    auto const comparison = condition.GetComparisonType();
+    if (comparison != duckdb::ExpressionType::COMPARE_EQUAL &&
+        comparison != duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+      return std::nullopt;
+    }
+    has_null_safe_key |= comparison == duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM;
     auto const returned = column_ref(right_semi ? condition.GetRHS() : condition.GetLHS());
     auto const subquery = column_ref(right_semi ? condition.GetLHS() : condition.GetRHS());
     auto const probe    = std::ranges::find(probes, returned);
@@ -286,6 +306,12 @@ struct semi_join_on_keys {
     auto& slot = subquery_keys[static_cast<std::size_t>(probe - probes.begin())];
     if (slot) { return std::nullopt; }
     slot = *subquery;
+  }
+  // The replacement rejects NULL keys before these operators instead of at the removed join.
+  if (has_null_safe_key && std::ranges::any_of(to_semi, [](path_step const& step) {
+        return !can_skip_input_rows(*step.op);
+      })) {
+    return std::nullopt;
   }
   semi_join_on_keys result{.to_semi       = std::move(to_semi),
                            .semi          = &join,
@@ -1165,8 +1191,16 @@ void read_probe_keys(reuse_match const& match)
   for (auto& partial : edits.appended) {
     subquery.expressions.push_back(std::move(partial));
   }
-  // The subquery's keys are unique, so the INNER join emits each returned row once, as SEMI did.
-  match.semi.semi->join_type = JoinType::INNER;
+  // The removed inner join used `=` on every probe key, excluding NULL keys. Keep that
+  // restriction in the replacement join even if the semi join matched NULLs.
+  auto& membership_join = *match.semi.semi;
+  for (auto& condition : membership_join.conditions) {
+    if (condition.GetComparisonType() == duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+      replace_with_plain_equality(condition);
+    }
+  }
+  // The subquery's keys are unique, so the INNER join emits each surviving row once.
+  membership_join.join_type = JoinType::INNER;
   read_probe_keys(match);
   for (auto const& dead : match.reads.dead) {
     auto& expression = dead.projection->expressions[dead.slot];

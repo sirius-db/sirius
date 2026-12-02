@@ -61,12 +61,15 @@ namespace sirius::planner {
  * GROUP BY d.id;
  * @endcode
  *
- * The subquery emits one row per qualifying key, so the inner join keeps the same rows as the IN
- * filter, and its partial aggregates cover exactly the rows the removed join matched. The rewrite
- * applies when:
+ * The subquery emits one row per qualifying key. The replacement inner join emits each qualifying
+ * probe row with a non-NULL key once, and its partial aggregates cover exactly the rows the removed
+ * join matched. The rewrite applies when:
  * - the outer join is an INNER join on one or more `=` between plain columns, one side of which,
  *   `L`, holds the same rows as the subquery aggregate's input (`flat::same_relation`), and the
  *   subquery groups by exactly the columns of `L` the join compares;
+ * - the membership join compares those probe keys with `=` or `IS NOT DISTINCT FROM`. The
+ *   replacement uses `=` to preserve the removed inner join's exclusion of NULL probe keys.
+ *   Rejecting NULL keys earlier requires a path free of volatile or fallible expressions.
  * - only projections, filters, inner joins and cross products lie between the outer aggregate and
  *   the outer join, and they and the outer groups read `L` only through those key columns, whose
  *   type's `=` must then imply identical values;
