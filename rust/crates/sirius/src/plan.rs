@@ -722,14 +722,25 @@ impl Plan {
     /// # Examples
     ///
     /// ```
-    /// use sirius::Plan;
-    /// # use sirius::{DataType, Field, PlanNode, Schema};
+    /// use sirius::{Comparison, DataType, Expression, Field, Plan, PlanNode, Schema};
     ///
-    /// # let schema = Schema::new(&[Field { name: "id", data_type: DataType::Int64, nullable: false }])?;
-    /// # let scan = PlanNode::scan_parquet("orders.parquet", &schema)?;
-    /// let plan = Plan::from_root(&scan)?;
+    /// let schema = Schema::new(&[Field { name: "id", data_type: DataType::Int64, nullable: true }])?;
+    /// let scan = PlanNode::scan_parquet("data.parquet", &schema)?;
+    /// let predicate = scan.column(0)?.compare(Comparison::Greater, &Expression::literal_int64(10)?)?;
+    /// let plan = Plan::from_root(&scan.filter(&predicate)?)?;
     /// println!("{}", plan.describe());
     /// # Ok::<(), sirius::PlanError>(())
+    /// ```
+    ///
+    /// Example output for the `id > 10` filter (`$0` is the first column and `?` means nullable):
+    ///
+    /// ```text
+    /// e1 = $0
+    /// e2 = 10
+    /// e0 = e1 > e2
+    /// Filter(e0)
+    ///   ParquetScan(path="data.parquet")
+    /// Output: "id": Int64?
     /// ```
     pub fn describe(&self) -> &str {
         self.0.describe()
