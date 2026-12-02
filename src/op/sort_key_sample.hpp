@@ -40,15 +40,17 @@ namespace sirius::op {
 /**
  * @brief Evenly spaced key rows of the sorted batches of one sort, kept in host memory.
  *
- * Every batch gives the rows at one common stride, so each kept row stands for the same number
- * of input rows. The stride is a power of two. It doubles until at most max_key_rows() rows and
- * max_key_bytes() bytes are kept, and the rows taken at a smaller stride are then thinned to it.
- * The rows kept at a stride are among those kept at every smaller stride, so the kept rows depend
- * only on the batches, not on the order they are added in.
+ * Every batch gives the rows at one common stride. The stride is a power of two. It doubles until
+ * at most max_key_rows() rows and max_key_bytes() bytes are kept, and the rows taken at a smaller
+ * stride are then thinned to it. The rows kept at a stride are among those kept at every smaller
+ * stride, so the kept rows depend only on the batches, not on the order they are added in.
  *
  * A batch with rows keeps at least one, however large the stride, so an input never ends up
  * with no key rows. The caps give way to that: more batches than max_key_rows(), or keys wider
  * than their share of max_key_bytes(), keep one row a batch.
+ *
+ * The kept rows of a batch stand for all its rows, so a kept row stands for about the stride in
+ * input rows, and for fewer in a batch shorter than the stride: device_keys::input_rows.
  *
  * Thread safe.
  */
@@ -151,6 +153,8 @@ class sort_key_sample {
   struct device_keys {
     //! One table per batch that has key rows.
     std::vector<cudf::table_view> tables;
+    //! Rows of the batch each table was taken from: what its key rows stand for together.
+    std::vector<std::size_t> input_rows;
     std::size_t stride   = 1;
     std::size_t key_rows = 0;
     totals input;

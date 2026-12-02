@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -205,10 +206,10 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! With a hook the boundary tasks are owed, input or not, until the boundaries are made.
   [[nodiscard]] bool all_ports_empty() override;
 
-  //! A boundary task is sized from the key rows it copies to the GPU and merges, and from its
-  //! batch if it takes one. It leaves no record in the pipeline's memory history, which sizes the
-  //! tasks that pass batches through: one without a batch has no input bytes, and the input of one
-  //! with a batch excludes it.
+  //! A boundary task is sized from the key rows it copies to the GPU and merges, each with the
+  //! input rows it stands for, and from its batch if it takes one. It leaves no record in the
+  //! pipeline's memory history, which sizes the tasks that pass batches through: one without a
+  //! batch has no input bytes, and the input of one with a batch excludes it.
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const input_stats& stats) const override;
 
@@ -226,10 +227,22 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
 
+  //! The rows of a sorted sample of @p rows rows that hold the first input row of part i of
+  //! @p parts equal parts of the sampled input, for i in [@p first, @p parts).
+  //! @p rows_through[j] is the input rows that the sample's rows 0 to j stand for; empty when
+  //! every row stands for as many. A row that stands for more than a part is given more than once.
+  [[nodiscard]] static std::vector<int32_t> rows_at_parts(
+    std::span<std::uint64_t const> rows_through,
+    std::size_t rows,
+    std::size_t first,
+    std::size_t parts);
+
  private:
-  //! Evenly spaced boundaries for @p num_parts partitions from this operator's own sorted
-  //! @p sample_keys, with at most one partition per key row.
+  //! Boundaries for @p num_parts partitions of as many input rows each, from this operator's own
+  //! sorted @p sample_keys, with at most one partition per key row. @p rows_through as in
+  //! rows_at_parts().
   sort_boundaries local_boundaries(cudf::table_view sample_keys,
+                                   std::span<std::uint64_t const> rows_through,
                                    std::size_t num_parts,
                                    cucascade::memory::memory_space* space,
                                    ::cuda::stream_ref stream);
@@ -271,21 +284,19 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Ends the boundary task with one range. @p stats holds what is known of the input; the range
   //! fields are set here.
   void set_boundaries_without_sample(range_sample_stats stats);
-  //! Sets the boundaries from @p key_tables, each sorted and taken at @p stride.
+  //! Sets the boundaries from the key rows in @p sample.
   void set_boundaries(sample_summary const& summary,
                       range_sizing const& sizing,
                       key_order const& keys,
-                      std::vector<cudf::table_view> const& key_tables,
-                      std::size_t stride,
+                      sort_key_sample::device_keys const& sample,
                       cucascade::memory::memory_space& space,
                       ::cuda::stream_ref stream);
-  //! The first task with a cross-rank hook: gives the hook the sample in @p key_tables, each
-  //! sorted and taken at @p stride. Ends in SHARED.
+  //! The first task with a cross-rank hook: gives the hook the key rows in @p sample. Ends in
+  //! SHARED.
   void share_sample(sample_summary const& summary,
                     range_sizing const& sizing,
                     key_order const& keys,
-                    std::vector<cudf::table_view> const& key_tables,
-                    std::size_t stride,
+                    sort_key_sample::device_keys const& sample,
                     cucascade::memory::memory_space& space,
                     ::cuda::stream_ref stream);
   //! The second task with a cross-rank hook: takes the boundaries the hook makes from every
@@ -296,6 +307,10 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   {
     return _boundary_state.load(std::memory_order_acquire);
   }
+
+  //! What a boundary task holds on its GPU beside its batch: the kept key rows and the input
+  //! rows each stands for, copied and merged.
+  [[nodiscard]] std::size_t boundary_sample_bytes() const;
 
   //! Nominates this operator's pipeline for a task from a thread that does not hold the plan.
   struct pipeline_wake;

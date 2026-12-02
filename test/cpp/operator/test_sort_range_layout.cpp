@@ -379,6 +379,27 @@ TEST_CASE("Sort ranges weight unequal batches by their row counts", "[sort_range
   }
 }
 
+TEST_CASE("Sort ranges weight batches shorter than the key-row stride by their rows",
+          "[sort_range_layout]")
+{
+  // One long batch, and 64 short ones above it that keep one key row each.
+  std::vector<std::vector<std::int32_t>> values(1, std::vector<std::int32_t>(65536));
+  std::iota(values[0].begin(), values[0].end(), 0);
+  for (std::int32_t batch = 0; batch < 64; ++batch) {
+    std::vector<std::int32_t> keys(80);
+    std::iota(keys.begin(), keys.end(), 100000 + 80 * batch);
+    values.push_back(std::move(keys));
+  }
+  auto result = run_checked(int_batches(values), one_order(), 1000000, 70656, true, 512);
+  REQUIRE(result.sample.sample_stride == 256);
+  // A fifth of the key rows are those of the short batches, which hold a fourteenth of the rows.
+  CHECK(result.sample.sample_key_rows == 320);
+  REQUIRE(result.sample.num_ranges == 4);
+  for (auto const& range : result.counted) {
+    CHECK(std::abs(static_cast<double>(range.rows) / 17664.0 - 1.0) <= 0.05);
+  }
+}
+
 TEST_CASE("Sort ranges are no more than the sampled key rows", "[sort_range_layout]")
 {
   std::vector<std::int32_t> keys(4096);

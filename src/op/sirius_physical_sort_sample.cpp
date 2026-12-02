@@ -83,17 +83,72 @@ namespace {
 //! of the other processes are a few thousand key rows each.
 constexpr std::size_t boundary_task_bytes = std::size_t{8} << 20;
 
-//! @p key_tables, each sorted, as one sorted table; null when there is only one.
-std::unique_ptr<cudf::table> merged_key_rows(std::vector<cudf::table_view> const& key_tables,
-                                             std::vector<cudf::order> const& column_order,
-                                             std::vector<cudf::null_order> const& null_precedence,
-                                             ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+//! The key rows of a sample as one sorted table.
+struct sorted_sample {
+  cudf::table_view keys;
+  //! rows_through[j]: the input rows that rows 0 to j of keys stand for.
+  std::vector<std::uint64_t> rows_through;
+  //! What keys points into when the sample was more than one table.
+  std::unique_ptr<cudf::table> merged;
+};
+
+//! @p key_tables, each sorted, as one sorted table. The key rows of table t stand for
+//! @p input_rows[t] input rows together.
+sorted_sample merge_sample(std::vector<cudf::table_view> const& key_tables,
+                           std::vector<std::size_t> const& input_rows,
+                           std::vector<cudf::order> const& column_order,
+                           std::vector<cudf::null_order> const& null_precedence,
+                           ::cuda::stream_ref stream,
+                           rmm::device_async_resource_ref mr)
 {
-  if (key_tables.size() < 2) { return nullptr; }
-  std::vector<cudf::size_type> key_indices(column_order.size());
-  std::iota(key_indices.begin(), key_indices.end(), 0);
-  return cudf::merge(key_tables, key_indices, column_order, null_precedence, stream, mr);
+  // The input rows each key row stands for, table after table: a table's add up to its input
+  // rows. No more than the rows of a batch, so they fit an INT32.
+  std::vector<int32_t> stands_for;
+  for (std::size_t t = 0; t < key_tables.size(); ++t) {
+    auto const key_rows = static_cast<std::uint64_t>(key_tables[t].num_rows());
+    auto const rows     = static_cast<std::uint64_t>(input_rows[t]);
+    for (std::uint64_t r = 0; r < key_rows; ++r) {
+      stands_for.push_back(static_cast<int32_t>((r + 1) * rows / key_rows - r * rows / key_rows));
+    }
+  }
+
+  sorted_sample out;
+  if (key_tables.size() == 1) {
+    out.keys = key_tables.front();
+  } else {
+    // The merge carries them as one more column, so they come back in the order of the key rows.
+    auto const column = sirius_physical_sort_sample::index_column(stands_for, stream, mr);
+    std::vector<cudf::table_view> tables;
+    tables.reserve(key_tables.size());
+    cudf::size_type offset = 0;
+    for (auto const& keys : key_tables) {
+      std::vector<cudf::column_view> columns(keys.begin(), keys.end());
+      columns.emplace_back(
+        column->type(), keys.num_rows(), column->view().head(), nullptr, 0, offset);
+      tables.emplace_back(columns);
+      offset += keys.num_rows();
+    }
+    std::vector<cudf::size_type> key_indices(column_order.size());
+    std::iota(key_indices.begin(), key_indices.end(), 0);
+    out.merged = cudf::merge(tables, key_indices, column_order, null_precedence, stream, mr);
+    out.keys   = out.merged->select(key_indices);
+    auto const merged_column =
+      out.merged->get_column(static_cast<cudf::size_type>(key_indices.size())).view();
+    CUDF_CUDA_TRY(cudaMemcpyAsync(stands_for.data(),
+                                  merged_column.data<int32_t>(),
+                                  stands_for.size() * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  }
+
+  out.rows_through.reserve(stands_for.size());
+  std::uint64_t through = 0;
+  for (auto const rows : stands_for) {
+    through += static_cast<std::uint64_t>(rows);
+    out.rows_through.push_back(through);
+  }
+  return out;
 }
 
 std::optional<std::size_t> count_repeated_boundaries(cudf::table const* boundaries,
@@ -167,19 +222,58 @@ std::unique_ptr<cudf::table> sirius_physical_sort_sample::evenly_spaced(
   return cudf::gather(sorted, column->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
 }
 
+std::vector<int32_t> sirius_physical_sort_sample::rows_at_parts(
+  std::span<std::uint64_t const> rows_through,
+  std::size_t rows,
+  std::size_t first,
+  std::size_t parts)
+{
+  std::vector<int32_t> indices;
+  if (rows == 0 || parts <= first) { return indices; }
+  indices.reserve(parts - first);
+  // i * total / parts, without a product past 64 bits.
+  auto const part_start = [parts](std::uint64_t total, std::size_t i) {
+    return total / parts * i + total % parts * i / parts;
+  };
+  auto at = rows_through.begin();
+  for (std::size_t i = first; i < parts; ++i) {
+    auto row = static_cast<std::size_t>(part_start(rows, i));
+    if (!rows_through.empty()) {
+      // The row that holds the part's first input row: the first one the rows through it pass.
+      at  = std::upper_bound(at, rows_through.end(), part_start(rows_through.back(), i));
+      row = static_cast<std::size_t>(at - rows_through.begin());
+    }
+    indices.push_back(static_cast<int32_t>(std::min(row, rows - 1)));
+  }
+  return indices;
+}
+
 sort_boundaries sirius_physical_sort_sample::local_boundaries(
   cudf::table_view sample_keys,
+  std::span<std::uint64_t const> rows_through,
   std::size_t num_parts,
   cucascade::memory::memory_space* space,
   ::cuda::stream_ref stream)
 {
-  auto const rows = sample_keys.num_rows();
+  auto const rows = static_cast<std::size_t>(sample_keys.num_rows());
   // More partitions than key rows would take a key row twice and leave partitions empty.
-  num_parts = std::min(num_parts, static_cast<std::size_t>(rows));
+  num_parts = std::min(num_parts, rows);
   // Single partition — no boundaries needed
   if (num_parts <= 1) { return {}; }
-  return {num_parts,
-          evenly_spaced(sample_keys, 0, rows, num_parts, stream, space->get_default_allocator())};
+  auto indices = rows_at_parts(rows_through, rows, 1, num_parts);
+  // A key row that stands for more than a partition's rows holds more than one boundary. Each
+  // takes a row of its own: past the one before it, with a row left for each one after it.
+  for (std::size_t i = 0; i < indices.size(); ++i) {
+    auto const least = i == 0 ? std::size_t{1} : static_cast<std::size_t>(indices[i - 1]) + 1;
+    auto const most  = rows - (indices.size() - i);
+    indices[i] =
+      static_cast<int32_t>(std::clamp(static_cast<std::size_t>(indices[i]), least, most));
+  }
+  auto const mr     = space->get_default_allocator();
+  auto const column = index_column(indices, stream, mr);
+  return {
+    num_parts,
+    cudf::gather(sample_keys, column->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr)};
 }
 
 sirius_physical_sort_sample::sirius_physical_sort_sample(sirius_physical_order* order_by,
@@ -256,12 +350,19 @@ std::size_t sirius_physical_sort_sample::no_history_peak_memory_estimate(
   // A boundary task that takes no batch: the key rows on the GPU and their merged copy. None are
   // left for the second one.
   if (stats.type == operator_data_type::INPUT_FREE) {
-    return std::max(ordinary, 2 * _key_sample->host_key_bytes() + boundary_task_bytes);
+    return std::max(ordinary, memory::saturating_add(boundary_sample_bytes(), boundary_task_bytes));
   }
   if (boundary_state() != BoundaryState::SCHEDULED) { return ordinary; }
   // The boundary task that takes one batch also holds the kept key rows on the GPU twice, copied
   // and merged.
-  return memory::saturating_add(ordinary, memory::saturating_mul(_key_sample->host_key_bytes(), 2));
+  return memory::saturating_add(ordinary, boundary_sample_bytes());
+}
+
+std::size_t sirius_physical_sort_sample::boundary_sample_bytes() const
+{
+  auto const stands_for = memory::saturating_mul(_key_sample->host_key_rows(), sizeof(int32_t));
+  return memory::saturating_mul(memory::saturating_add(_key_sample->host_key_bytes(), stands_for),
+                                2);
 }
 
 std::optional<task_creation_hint> sirius_physical_sort_sample::get_next_task_hint()
@@ -454,31 +555,32 @@ void sirius_physical_sort_sample::set_boundaries_without_sample(range_sample_sta
 void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
                                                  range_sizing const& sizing,
                                                  key_order const& keys,
-                                                 std::vector<cudf::table_view> const& key_tables,
-                                                 std::size_t stride,
+                                                 sort_key_sample::device_keys const& sample,
                                                  cucascade::memory::memory_space& space,
                                                  ::cuda::stream_ref stream)
 {
   range_sample_stats stats{.complete_input        = summary.complete_input,
                            .sample_batches        = summary.batches,
                            .sample_rows           = summary.rows,
-                           .sample_stride         = stride,
+                           .sample_stride         = sample.stride,
                            .sample_bytes          = summary.bytes,
                            .estimated_total_bytes = sizing.estimated_total_bytes,
                            .est_source            = sizing.est_source,
                            .target_range_bytes    = sizing.target_range_bytes};
-  if (key_tables.empty()) {
+  if (sample.tables.empty()) {
     set_boundaries_without_sample(stats);
     return;
   }
-  auto const merged_keys = merged_key_rows(
-    key_tables, keys.column_order, keys.null_precedence, stream, space.get_default_allocator());
-  cudf::table_view const sort_keys_view = merged_keys ? merged_keys->view() : key_tables.front();
-  auto const sample_key_rows            = static_cast<std::size_t>(sort_keys_view.num_rows());
-  auto made                 = local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
+  auto const sorted = merge_sample(sample.tables,
+                                   sample.input_rows,
+                                   keys.column_order,
+                                   keys.null_precedence,
+                                   stream,
+                                   space.get_default_allocator());
+  auto made = local_boundaries(sorted.keys, sorted.rows_through, sizing.num_parts, &space, stream);
   _num_partitions           = made.num_partitions;
   _partition_boundaries     = std::move(made.table);
-  stats.sample_key_rows     = sample_key_rows;
+  stats.sample_key_rows     = static_cast<std::size_t>(sorted.keys.num_rows());
   stats.num_ranges          = _num_partitions;
   stats.repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
   _range_stats              = stats;
@@ -491,32 +593,38 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
 void sirius_physical_sort_sample::share_sample(sample_summary const& summary,
                                                range_sizing const& sizing,
                                                key_order const& keys,
-                                               std::vector<cudf::table_view> const& key_tables,
-                                               std::size_t stride,
+                                               sort_key_sample::device_keys const& sample,
                                                cucascade::memory::memory_space& space,
                                                ::cuda::stream_ref stream)
 {
   range_sample_stats stats{.complete_input        = summary.complete_input,
                            .sample_batches        = summary.batches,
                            .sample_rows           = summary.rows,
-                           .sample_stride         = stride,
+                           .sample_stride         = sample.stride,
                            .sample_bytes          = summary.bytes,
                            .estimated_total_bytes = sizing.estimated_total_bytes,
                            .est_source            = sizing.est_source,
                            .target_range_bytes    = sizing.target_range_bytes};
   // No key rows: this process still takes part, since the others wait for it.
-  if (key_tables.empty()) {
+  if (sample.tables.empty()) {
     _cross_rank_boundaries->share({{}, 0, _sort_sample_bytes, 1, batch_telemetry()}, stream);
     _range_stats = stats;
     return;
   }
-  auto const merged_keys = merged_key_rows(
-    key_tables, keys.column_order, keys.null_precedence, stream, space.get_default_allocator());
-  cudf::table_view const sort_keys_view = merged_keys ? merged_keys->view() : key_tables.front();
-  _cross_rank_boundaries->share(
-    {sort_keys_view, summary.bytes, _sort_sample_bytes, sizing.num_parts, batch_telemetry()},
-    stream);
-  stats.sample_key_rows = static_cast<std::size_t>(sort_keys_view.num_rows());
+  auto const sorted = merge_sample(sample.tables,
+                                   sample.input_rows,
+                                   keys.column_order,
+                                   keys.null_precedence,
+                                   stream,
+                                   space.get_default_allocator());
+  _cross_rank_boundaries->share({sorted.keys,
+                                 summary.bytes,
+                                 _sort_sample_bytes,
+                                 sizing.num_parts,
+                                 batch_telemetry(),
+                                 sorted.rows_through},
+                                stream);
+  stats.sample_key_rows = static_cast<std::size_t>(sorted.keys.num_rows());
   _range_stats          = stats;
 }
 
@@ -622,7 +730,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
   auto const sizing = size_ranges(summary, *space, stream);
   if (_cross_rank_boundaries) {
     // The first task: gives this process's sample and ends, without waiting for the others'.
-    share_sample(summary, sizing, keys, sample.tables, sample.stride, *space, stream);
+    share_sample(summary, sizing, keys, sample, *space, stream);
     _key_sample->close();
     _key_sample->clear();
     _boundary_state.store(BoundaryState::SHARED, std::memory_order_release);
@@ -636,7 +744,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
                      duration.count() / 1000.0);
     return pass_on();
   }
-  set_boundaries(summary, sizing, keys, sample.tables, sample.stride, *space, stream);
+  set_boundaries(summary, sizing, keys, sample, *space, stream);
   _key_sample->close();
   _key_sample->clear();
 

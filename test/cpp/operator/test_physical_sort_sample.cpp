@@ -598,9 +598,11 @@ TEST_CASE("sirius_physical_sort_sample sizes the boundary task for the kept key 
   CHECK(boundary->get_estimated_size_in_bytes() > 0);
   auto const key_bytes = sample_op.key_sample()->host_key_bytes();
   REQUIRE(key_bytes > 0);
-  // The batch as any task takes it, and the kept key rows on the GPU twice.
+  auto const key_rows = sample_op.key_sample()->host_key_rows();
+  // The batch as any task takes it, and the kept key rows on the GPU twice, each with the input
+  // rows it stands for.
   CHECK(sample_op.no_history_peak_memory_estimate(one_batch) ==
-        2 * one_batch.bytes + 2 * key_bytes);
+        2 * one_batch.bytes + 2 * (key_bytes + key_rows * sizeof(int32_t)));
 
   (void)sample_op.execute(*boundary, cudf::get_default_stream());
   REQUIRE(sample_op.boundaries_computed());
@@ -913,6 +915,30 @@ TEST_CASE("sirius_physical_sort_sample picks the same boundaries from all input 
   REQUIRE(sample_op.get_num_partitions() == 4);
   CHECK(copy_column_to_host<int32_t>(sample_op.get_partition_boundaries().view().column(0)) ==
         std::vector<int32_t>{950, 20601, 21552});
+}
+
+TEST_CASE("Sort sample rows at equal parts of the input follow what each row stands for",
+          "[physical_sort_sample]")
+{
+  using rows = std::vector<int32_t>;
+  auto const at_part =
+    [](std::vector<std::uint64_t> const& rows_through, std::size_t first, std::size_t parts) {
+      return sirius_physical_sort_sample::rows_at_parts(
+        rows_through, rows_through.size(), first, parts);
+    };
+
+  // Every row stands for as many: evenly spaced rows.
+  CHECK(sirius_physical_sort_sample::rows_at_parts({}, 100, 1, 4) == rows{25, 50, 75});
+  CHECK(sirius_physical_sort_sample::rows_at_parts({}, 10, 0, 4) == rows{0, 2, 5, 7});
+  CHECK(at_part({16, 32, 48, 64, 80, 96, 112, 128}, 1, 4) == rows{2, 4, 6});
+
+  // Four rows that stand for 100 input rows each, then four that stand for one each: the parts
+  // start at input rows 101, 202 and 303.
+  CHECK(at_part({100, 200, 300, 400, 401, 402, 403, 404}, 1, 4) == rows{1, 2, 3});
+
+  // A row that stands for more than a part is given for each part that starts in it.
+  CHECK(at_part({1, 2, 102, 103}, 1, 4) == rows{2, 2, 2});
+  CHECK(at_part({1, 2, 102, 103}, 0, 4) == rows{0, 2, 2, 2});
 }
 
 TEST_CASE("Sort range count respects bytes, rows, and sample size", "[physical_sort_sample]")

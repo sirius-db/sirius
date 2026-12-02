@@ -711,6 +711,47 @@ TEST_CASE("sharing a sample does not wait, and the last sample in wakes every ra
   CHECK_THROWS_AS(hooks[0]->make(utils::default_stream()), sirius::internal_exception);
 }
 
+TEST_CASE("a rank's sample summary follows the input rows its key rows stand for",
+          "[exchange][collectives]")
+{
+  rank_t const world = 2;
+  ranks c(world);
+  std::vector<std::shared_ptr<cudf::table const>> boundaries(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (rank_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      24,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [&boundaries, r](std::shared_ptr<cudf::table const> b) { boundaries[r] = std::move(b); }));
+  }
+  // Keys 0 to 999. The first 500 key rows stand for one input row each and the last 500 for nine,
+  // so nine tenths of the input are above key 500.
+  auto const keys = keys_table(0, 1, 1'000);
+  std::vector<std::uint64_t> rows_through;
+  for (std::uint64_t row = 1; row <= 500; ++row) {
+    rows_through.push_back(row);
+  }
+  for (std::uint64_t row = 1; row <= 500; ++row) {
+    rows_through.push_back(500 + 9 * row);
+  }
+  sirius::op::cross_rank_sort_boundaries::request const mine{
+    keys->view(), 1 << 20, 1 << 20, 4, {}, rows_through};
+
+  for (rank_t r = 0; r < world; ++r) {
+    hooks[r]->share(mine, utils::default_stream());
+  }
+  wait_until([&] { return hooks[0]->ready() && hooks[1]->ready(); });
+  for (rank_t r = 0; r < world; ++r) {
+    static_cast<void>(hooks[r]->make(utils::default_stream()));
+    REQUIRE(boundaries[r] != nullptr);
+    // The exchange's one boundary is the middle of the input, not of the key rows (key 500).
+    CHECK(keys_of(*boundaries[r]) == std::vector<std::int64_t>{722});
+  }
+}
+
 TEST_CASE("a pending all-gather sends without waiting and keeps the tables it is sent",
           "[exchange][collectives]")
 {

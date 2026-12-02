@@ -24,8 +24,10 @@
 #include <cuda/stream>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 
 namespace sirius::op {
 
@@ -50,7 +52,7 @@ class cross_rank_sort_boundaries {
   virtual ~cross_rank_sort_boundaries() = default;
 
   struct request {
-    //! Evenly spaced key rows of this process's sorted sample; no columns with no input.
+    //! Key rows of this process's sorted sample; no columns with no input.
     cudf::table_view sample_keys;
     std::size_t sample_bytes = 0;
     //! The bytes the operator samples before it asks, 0 for all its input; a smaller sample_bytes
@@ -59,6 +61,9 @@ class cross_rank_sort_boundaries {
     //! Partitions this process keeps, at most.
     std::size_t num_parts = 1;
     telemetry::batch_telemetry_info telemetry;
+    //! rows_through[j]: the input rows that rows 0 to j of sample_keys stand for. Empty when
+    //! every row stands for as many.
+    std::span<std::uint64_t const> rows_through;
   };
 
   /**

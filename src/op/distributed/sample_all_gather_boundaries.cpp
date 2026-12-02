@@ -84,11 +84,11 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
     }
   }
 
-  // This rank's summary: evenly spaced rows of its sample, enough to give each of num_parts
-  // partitions summary_rows_per_partition rows of the global sample in this rank's range. Fewer
-  // when the sample fell short of sort_sample_bytes, so a rank with little input has little say
-  // in where the ranges fall. Not the local sample alone: it describes the rows this rank sends,
-  // not the ones it receives.
+  // This rank's summary: rows of its sample at evenly spaced parts of the input they stand for,
+  // enough to give each of num_parts partitions summary_rows_per_partition rows of the global
+  // sample in this rank's range. Fewer when the sample fell short of sort_sample_bytes, so a rank
+  // with little input has little say in where the ranges fall. Not the local sample alone: it
+  // describes the rows this rank sends, not the ones it receives.
   std::shared_ptr<::cucascade::data_batch> summary;
   if (auto const rows = sample_keys.num_rows(); rows > 0) {
     auto const full = std::max(distributed_summary_rows, summary_rows_per_partition * num_parts);
@@ -99,10 +99,8 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
                                     static_cast<double>(request.target_sample_bytes));
     auto const take = std::clamp<std::size_t>(
       static_cast<std::size_t>(say * static_cast<double>(full)), 1, static_cast<std::size_t>(rows));
-    std::vector<int32_t> indices(take);
-    for (std::size_t i = 0; i < take; ++i) {
-      indices[i] = static_cast<int32_t>(i * static_cast<std::size_t>(rows) / take);
-    }
+    auto const indices = sirius_physical_sort_sample::rows_at_parts(
+      request.rows_through, static_cast<std::size_t>(rows), 0, take);
     auto const column = sirius_physical_sort_sample::index_column(indices, stream, mr);
     summary           = make_data_batch(
       cudf::gather(sample_keys, column->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr),
