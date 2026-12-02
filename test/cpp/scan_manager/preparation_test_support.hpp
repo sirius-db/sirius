@@ -35,20 +35,26 @@ struct cleanup_observation {
   void release() noexcept
   {
     try {
-      // Never attempt recursive locking on the destruction thread.
-      std::thread probe([&] {
-        auto deadline = std::chrono::steady_clock::now() + cleanup_probe_timeout;
-        do {
-          std::unique_lock lock(gate->mutex, std::try_to_lock);
-          if (lock.owns_lock()) {
-            ++outside;
-            callbacks_seen = gate->callbacks;
-            return;
-          }
-          std::this_thread::yield();
-        } while (std::chrono::steady_clock::now() < deadline);
-      });
-      probe.join();
+      if (errors == 0) {
+        // Never attempt recursive locking on the destruction thread.
+        std::thread probe([&] {
+          auto deadline = std::chrono::steady_clock::now() + cleanup_probe_timeout;
+          do {
+            std::unique_lock lock(gate->mutex, std::try_to_lock);
+            if (lock.owns_lock()) {
+              ++outside;
+              callbacks_seen = gate->callbacks;
+              return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+          } while (std::chrono::steady_clock::now() < deadline);
+          ++errors;
+        });
+        probe.join();
+      } else {
+        // A previous failed probe already invalidated this observation.
+        ++errors;
+      }
       if (after_probe) after_probe();
     } catch (...) {
       ++errors;

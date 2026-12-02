@@ -1687,6 +1687,8 @@ TEST_CASE("Failure callback credit covers the last physical input release",
 TEST_CASE("Cleanup waits for explicit retirement begun after the reader barrier",
           "[scan_preparation][coordinator][preparation_cleanup]")
 {
+  constexpr auto hold_timeout = 3 * test::cleanup_probe_timeout;
+  std::atomic<bool> released_in_time{false};
   fixture f(1, 1);
   auto closing   = f.make_hold();
   auto releasing = f.make_hold();
@@ -1696,8 +1698,9 @@ TEST_CASE("Cleanup waits for explicit retirement begun after the reader barrier"
   unit_key key{94, 1};
   auto unit  = f.coordinator.admit_unit(key, required);
   auto input = std::shared_ptr<sirius::op::scan::physical_profile_table>(
-    new sirius::op::scan::physical_profile_table, [releasing](auto* value) {
-      releasing->wait();
+    new sirius::op::scan::physical_profile_table,
+    [releasing, &released_in_time, hold_timeout](auto* value) noexcept {
+      released_in_time = releasing->wait_for_release(hold_timeout);
       delete value;
     });
   REQUIRE(unit->complete_input(segments_input{std::move(input)}));
@@ -1711,16 +1714,16 @@ TEST_CASE("Cleanup waits for explicit retirement begun after the reader barrier"
   source.construct = [](auto) -> preparation_coordinator::publication {
     throw std::logic_error("metadata-only source cannot produce an input");
   };
-  source.close = [closing, out] {
-    closing->wait();
+  source.close = [closing, out, hold_timeout] {
+    closing->wait(hold_timeout);
     out->close();
   };
   f.register_source(std::move(source), out);
   f.start();
   f.coordinator.request_stop(stop_reason::normal_eos);
-  REQUIRE(closing->await());
+  REQUIRE(closing->await(test::cleanup_probe_timeout));
   auto disposal = std::async(std::launch::async, [&] { f.coordinator.retire_unit(key); });
-  CHECK(releasing->await());
+  CHECK(releasing->await(test::cleanup_probe_timeout));
   auto gate = f.coordinator.publication_gate();
   {
     std::lock_guard lock(gate->mutex);
@@ -1732,8 +1735,9 @@ TEST_CASE("Cleanup waits for explicit retirement begun after the reader barrier"
   CHECK(f.coordinator.snapshot().phase != preparation_coordinator::lifecycle::quiescent);
   releasing->release();
   disposal.get();
-  REQUIRE(drained.wait_for(1s) == std::future_status::ready);
+  REQUIRE(drained.wait_for(test::cleanup_probe_timeout) == std::future_status::ready);
   drained.get();
+  CHECK(released_in_time);
   CHECK_FALSE(f.owner_error);
   CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
   std::lock_guard lock(gate->mutex);
@@ -1757,7 +1761,7 @@ TEST_CASE("An old settled unit cannot erase a replacement registration",
     if (!std::exchange(claimed, true)) {
       return preparation_coordinator::job{
         [blocked]() -> std::unique_ptr<sirius::op::scan::scan_info> {
-          blocked->wait();
+          blocked->wait(2 * test::cleanup_probe_timeout);
           return {};
         },
         old};
@@ -1772,7 +1776,7 @@ TEST_CASE("An old settled unit cannot erase a replacement registration",
   f.register_source(std::move(source), out);
   auto guard = f.shutdown_guard();
   f.start();
-  REQUIRE(blocked->await());
+  REQUIRE(blocked->await(test::cleanup_probe_timeout));
   f.coordinator.retire_unit(key);
   required_input_set required;
   required.set(static_cast<size_t>(required_input::checkpoint_iteration));
@@ -1781,7 +1785,7 @@ TEST_CASE("An old settled unit cannot erase a replacement registration",
   CHECK(replacement != old);
   blocked->release();
   // With one job slot, the driver advances the old result before making another claim.
-  CHECK(next.wait_for(1s) == std::future_status::ready);
+  CHECK(next.wait_for(test::cleanup_probe_timeout) == std::future_status::ready);
   auto registered = f.coordinator.unit_state_snapshot(key);
   CHECK(registered.has_value());
   if (registered) CHECK(registered->state == unit_state::pending);
@@ -1798,6 +1802,8 @@ TEST_CASE("Pre-arm physical disposal keeps coordinator retirement pending",
 {
   bool fail = GENERATE(false, true);
   CAPTURE(fail);
+  constexpr auto hold_timeout = 3 * test::cleanup_probe_timeout;
+  std::atomic<bool> released_in_time{false};
   fixture f;
   auto release = f.make_hold();
   auto guard   = f.shutdown_guard();
@@ -1807,8 +1813,9 @@ TEST_CASE("Pre-arm physical disposal keeps coordinator retirement pending",
   unit_key key{95, 1};
   auto unit  = f.coordinator.admit_unit(key, required);
   auto input = std::shared_ptr<sirius::op::scan::physical_profile_table>(
-    new sirius::op::scan::physical_profile_table, [release](auto* value) {
-      release->wait();
+    new sirius::op::scan::physical_profile_table,
+    [release, &released_in_time, hold_timeout](auto* value) noexcept {
+      released_in_time = release->wait_for_release(hold_timeout);
       delete value;
     });
   REQUIRE(unit->complete_input(segments_input{std::move(input)}));
@@ -1822,7 +1829,7 @@ TEST_CASE("Pre-arm physical disposal keeps coordinator retirement pending",
     f.coordinator.retire_unit(key);
     return true;
   });
-  CHECK(release->await());
+  CHECK(release->await(test::cleanup_probe_timeout));
   auto gate = f.coordinator.publication_gate();
   {
     std::lock_guard lock(gate->mutex);
@@ -1834,8 +1841,9 @@ TEST_CASE("Pre-arm physical disposal keeps coordinator retirement pending",
   CHECK(f.coordinator.snapshot().phase != preparation_coordinator::lifecycle::quiescent);
   release->release();
   CHECK(disposal.get());
-  REQUIRE(drained.wait_for(1s) == std::future_status::ready);
+  REQUIRE(drained.wait_for(test::cleanup_probe_timeout) == std::future_status::ready);
   drained.get();
+  CHECK(released_in_time);
   CHECK_FALSE(f.owner_error);
   CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
   if (fail) CHECK(f.completion.terminal_error() == original);
@@ -3550,14 +3558,14 @@ TEST_CASE("Rejected and abandoned job settlement allocate no host memory",
       return std::make_unique<tagged>(1);
     };
     if (abandoned) {
-      f.dispatcher.enqueue([blocked] { blocked->wait(); });
-      REQUIRE(blocked->await());
+      f.dispatcher.enqueue([blocked] { blocked->wait(3 * test::cleanup_probe_timeout); });
+      REQUIRE(blocked->await(test::cleanup_probe_timeout));
     }
   } else {
     work = [&, measured] {
       ++work_calls;
       auto input = std::make_unique<tagged>(1);
-      blocked->wait();
+      blocked->wait(3 * test::cleanup_probe_timeout);
       measured->arm();
       return input;
     };
@@ -3571,11 +3579,11 @@ TEST_CASE("Rejected and abandoned job settlement allocate no host memory",
   }
   f.start();
   if (mode != path::submission_error) {
-    auto deadline = std::chrono::steady_clock::now() + 2s;
+    auto deadline = std::chrono::steady_clock::now() + test::cleanup_probe_timeout;
     while (f.coordinator.snapshot().wakes < 2 && std::chrono::steady_clock::now() < deadline)
       std::this_thread::yield();
     REQUIRE(f.coordinator.snapshot().wakes >= 2);
-    if (!abandoned) REQUIRE(blocked->await());
+    if (!abandoned) REQUIRE(blocked->await(test::cleanup_probe_timeout));
     f.coordinator.request_stop(stop_reason::normal_eos);
     blocked->release();
   }
@@ -4373,7 +4381,7 @@ TEST_CASE("rejected routed metadata handoff commits its error before reader canc
   // Rejection reports after the dropped ticket finishes its cleanup probe.
   constexpr auto handoff_timeout = test::cleanup_probe_timeout + 5s;
   constexpr auto hold_timeout    = handoff_timeout + 5s;
-  auto allowed = sirius::exec::thread_util::get_current_thread_affinity();
+  auto allowed                   = sirius::exec::thread_util::get_current_thread_affinity();
   REQUIRE_FALSE(allowed.empty());
   preparation_options options{3, 4, 8, 1};
   fixture f(2, 4, k_interrupt_check_interval, options, nullptr, nullptr, {{allowed.front()}});
@@ -4431,9 +4439,9 @@ TEST_CASE("rejected routed metadata handoff commits its error before reader canc
   auto done  = f.completion.get_awaitable();
   auto guard = f.shutdown_guard();
   f.start();
-  REQUIRE(accepted->await());
-  REQUIRE(worker->await());
-  REQUIRE(reader->await());
+  REQUIRE(accepted->await(test::cleanup_probe_timeout));
+  REQUIRE(worker->await(test::cleanup_probe_timeout));
+  REQUIRE(reader->await(test::cleanup_probe_timeout));
   f.pool.stop();
   worker->release();  // Its routed handoff owns the pending ticket before rejection.
   REQUIRE(done.wait_for(handoff_timeout) == std::future_status::ready);
