@@ -20,13 +20,12 @@
 #include "config.hpp"
 #include "cucascade/memory/memory_reservation_manager.hpp"
 #include "data/sirius_converter_registry.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/planner.hpp"
 #include "exchange/distributed_session.hpp"
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/exchange_service.hpp"
@@ -45,7 +44,9 @@
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/connection_provenance.hpp"
+#include "transparent/gpu_plan_validation.hpp"
 #include "transparent/physical_sirius_execution.hpp"
+#include "transparent/plan_decline_policy.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
@@ -90,6 +91,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 namespace duckdb {
 
@@ -1971,18 +1973,6 @@ bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
          StringUtil::Lower(copy.function.name.GetIdentifierName()) == "parquet";
 }
 
-// With enable_duckdb_fallback off, surface a GPU plan-generation failure as a
-// normal query error. Sanitize INTERNAL/FATAL (which would invalidate the whole
-// database) to ExecutorException; keep other exception types as-is.
-[[noreturn]] void rethrow_gpu_error_no_fallback(std::exception& e, const std::string& prefix)
-{
-  duckdb::ErrorData err(e);
-  if (err.Type() == duckdb::ExceptionType::INTERNAL || err.Type() == duckdb::ExceptionType::FATAL) {
-    throw duckdb::ExecutorException(prefix + err.RawMessage());
-  }
-  err.Throw(prefix);
-}
-
 }  // namespace
 
 bool duckdb_fallback_enabled(ClientContext& context)
@@ -2099,11 +2089,10 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       return leave_to_duckdb();
     }
   }
-  auto const candidate_source = logical_plan ? sirius::transparent::candidate_origin::copy
-                                             : sirius::transparent::candidate_origin::replan;
-  // The proofs describe the captured plan only; a plan replanned from SQL gets none.
-  if (candidate_source != sirius::transparent::candidate_origin::copy) {
-    cte_reader_proofs.reset();
+  std::optional<sirius::transparent::planning_candidate> candidate;
+  if (logical_plan) {
+    candidate = sirius::transparent::planning_candidate::captured(std::move(logical_plan),
+                                                                  std::move(cte_reader_proofs));
   }
   // Mirror the optimizer hook's gpu_execution gate: when transparent execution
   // is disabled (e.g. compare_gpu_vs_cpu's CPU run after SET gpu_execution=false),
@@ -2153,10 +2142,9 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
                                                   prepared.physical_plan->Root(), context)
                                               : sirius::transparent::plan_source_policy{{}, false};
 
-  if (!logical_plan) {
+  if (!candidate) {
     if (current_query_sql.empty()) { return leave_to_duckdb(); }
     try {
-      InternalQueryGuard guard(context);  // suppress recursive optimizer hooks
       duckdb::Value churn_setting;
       if (context.TryGetCurrentSetting("sirius_test_read_view_churn_path", churn_setting) &&
           !churn_setting.IsNull() && !churn_setting.ToString().empty()) {
@@ -2177,142 +2165,56 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       Parser parser(context);
       parser.ParseQuery(current_query_sql);
       if (parser.statements.size() != 1) { return leave_to_duckdb(); }
-      Planner planner(context);
-      planner.CreatePlan(std::move(parser.statements[0]));
-      Optimizer optimizer(*planner.binder, context);
-      logical_plan = optimizer.Optimize(std::move(planner.plan));
-    } catch (InterruptException&) {
-      // Cancellation is never a fallback candidate — propagate as-is.
-      throw;
-    } catch (SiriusRuntimeUnavailableException& e) {
-      // Stable typed unavailable error: S3 keeps it as-is (no rewrite); a
-      // LOCAL query falls back to the retained CPU plan when allowed.
-      if (source_policy.reads_sirius_owned_s3() ||
-          sirius::references_sirius_owned_s3_parquet(current_query_sql)) {
-        throw;
-      }
-      if (!duckdb_fallback_enabled(context)) { throw; }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
-                      sirius::sanitized_message(e));
-      return leave_to_duckdb();
-    } catch (NotImplementedException& e) {
-      // The retained physical plan also exposes sources hidden behind views.
-      sirius::transparent::require_s3_cpu_replay(
-        source_policy, current_query_sql, sirius::sanitized_message(e));
-      if (!duckdb_fallback_enabled(context)) {
-        rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-      }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (replan unsupported): {}",
-                      sirius::sanitized_message(e));
-      return leave_to_duckdb();
-    } catch (std::exception& e) {
-      sirius::transparent::require_s3_cpu_replay(
-        source_policy, current_query_sql, sirius::sanitized_message(e));
-      if (!duckdb_fallback_enabled(context)) {
-        rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-      }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (replan failed): {}",
-                      sirius::sanitized_message(e));
+      candidate =
+        sirius::transparent::planning_candidate::replan(std::move(parser.statements[0]), context);
+    } catch (std::exception&) {
+      sirius::transparent::plan_decline_policy::apply(
+        std::current_exception(),
+        sirius::transparent::decline_stage::replan,
+        sirius::transparent::decline_statement::select,
+        source_policy,
+        current_query_sql,
+        context,
+        *this);
       return leave_to_duckdb();
     }
-    if (!logical_plan) { return leave_to_duckdb(); }
+    if (!candidate) { return leave_to_duckdb(); }
   }
 
   bool took_over = false;
   try {
     // Copy can rebind table functions, whose bind callbacks may acquire maintenance access.
     // Finish it before taking a planning permit so maintenance cannot wait on our own permit.
-    duckdb::unique_ptr<duckdb::LogicalOperator> validation_plan;
-    bool plan_is_copyable = true;
-    try {
-      validation_plan = sirius::transparent::copy_logical_plan(*logical_plan, context);
-    } catch (NotImplementedException&) {
-      plan_is_copyable = false;
+    //
+    // For plans whose LogicalGet does not implement Copy (bind_data has no serializer),
+    // validation consumes the candidate and PhysicalSiriusExecution re-plans from the SQL
+    // string we cached above.
+    auto validation_candidate =
+      sirius::transparent::planning_candidate::copy_of(*candidate, context);
+    duckdb::unique_ptr<duckdb::LogicalOperator> template_plan;
+    if (validation_candidate) {
+      template_plan = std::move(*candidate).into_plan();
+    } else {
+      validation_candidate = std::move(candidate);
     }
 
     // Protect pin-registry reads and GPU plan validation against maintenance. Both SQL
     // replanning and logical-plan copying must finish before entering this window.
     // Keep acquisition inside this try so runtime-unavailable errors use the fallback below.
-    SlotGuard plan_window(*this, context, sirius::exec::query_admission::access::planning);
-    auto physical_original_views =
-      prepared.physical_plan
-        ? sirius::op::scan::capture_bound_read_views(prepared.physical_plan->Root(), context)
-        : std::vector<sirius::op::scan::bound_read_view>{};
-    // Validate that the captured logical plan is GPU-translatable before we
-    // install a reusable transparent execution operator for prepared statements.
-    //
-    // For plans whose LogicalGet does not implement Copy (bind_data has no
-    // serializer), validation runs against `logical_plan`
-    // directly and consumes it; we then re-plan from `unbound_statement` for
-    // the actual execution path. PhysicalSiriusExecution falls back to
-    // re-planning per execute when its `logical_plan_` is null.
-    auto planner = conn_state
-                     ? std::make_unique<sirius::planner::sirius_physical_plan_generator>(
-                         context,
-                         sirius::planner::scan_contract_provenance{
-                           std::nullopt, conn_state->planning_generation()})
-                     : std::make_unique<sirius::planner::sirius_physical_plan_generator>(context);
-
-    planner->cte_reader_proofs  = cte_reader_proofs;
-    planner->copy_statement_sql = current_query_sql;
-    // Hand the validated plan over instead of discarding it, so the first execution can skip
-    // an identical rebuild. Stamp the pinned-registry epoch the plan was built against: the
-    // execution window re-checks it and rebuilds if a pin or unpin landed in between.
-    auto const validated_plan_pin_epoch = get_scan_manager().pin_registry_epoch();
-    duckdb::unique_ptr<sirius::op::sirius_physical_operator> validated_sirius_plan;
-    if (plan_is_copyable) {
-      validated_sirius_plan = planner->create_plan(std::move(validation_plan));
-    } else {
-      // Validate by consuming the freshly re-planned logical_plan; the
-      // PhysicalSiriusExecution operator re-plans from the SQL string we
-      // cached above when the one-shot validated plan has been consumed.
-      validated_sirius_plan = planner->create_plan(std::move(logical_plan));
-      logical_plan.reset();  // signal PhysicalSiriusExecution to use the SQL replan path
-    }
-    // The plan's distributed query number, if it has one: a later statement that reuses the plan
-    // (EXECUTE of a prepared statement) ties it to its own execution window.
-    auto const validated_distributed_query = conn_state ? conn_state->planned_distributed_query : 0;
-
-    duckdb::Value read_view_injection;
-    if (context.TryGetCurrentSetting("sirius_test_inject_read_view_mismatch",
-                                     read_view_injection) &&
-        !read_view_injection.IsNull()) {
-      auto const stage = read_view_injection.ToString();
-      if (stage == "finalize" || stage == "swap") {
-        planner->read_views->inject_mismatch_for_testing(stage == "swap");
-      }
-    }
-
-    auto comparison = sirius::transparent::compare_read_views(
-      candidate_source,
-      logical_original_views ? &*logical_original_views : nullptr,
-      physical_original_views,
-      *planner->read_views);
-    if (!comparison.equal) {
-      auto message = sirius::transparent::describe_read_view_mismatch(comparison);
+    auto validation = sirius::transparent::gpu_plan_validation::run(
+      *this,
+      context,
+      std::move(*validation_candidate),
+      std::move(logical_original_views),
+      prepared.physical_plan ? &prepared.physical_plan->Root() : nullptr,
+      current_query_sql,
+      conn_state.get());
+    if (auto const* mismatch =
+          std::get_if<sirius::transparent::read_view_mismatch>(&validation.result())) {
+      // The validation logged the comparison failure.
       record_transparent_read_view_mismatch();
-      SIRIUS_LOG_INFO(
-        "Transparent execution read-view comparison failed ({}): {}",
-        candidate_source == sirius::transparent::candidate_origin::copy ? "copy" : "replan",
-        message);
-      throw NotImplementedException(message);
+      throw NotImplementedException(mismatch->message);
     }
-    sirius::transparent::share_equal_read_view_identities(
-      logical_original_views ? &*logical_original_views : nullptr,
-      physical_original_views,
-      *planner->read_views);
-    planner->read_views->publish_correspondence(
-      sirius::op::scan::certificate_evidence_scope::binding_correspondence,
-      comparison.correspondence,
-      physical_original_views);
-
-    SIRIUS_LOG_INFO("Transparent execution: Sirius physical plan generated successfully");
 
     // Stash DuckDB's CPU plan before overwriting it, wrapped in a minimal
     // PreparedStatementData. On a runtime GPU failure PhysicalSiriusExecution runs
@@ -2326,23 +2228,24 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
 
     // Create a new DuckDB PhysicalPlan containing our custom operator.
     auto new_physical_plan = make_uniq<PhysicalPlan>(Allocator::Get(context));
-    auto& sirius_op        = new_physical_plan->Make<sirius::transparent::PhysicalSiriusExecution>(
-      std::move(logical_plan),
-      candidate_source,
-      std::move(logical_original_views),
-      std::move(physical_original_views),
-      current_query_sql,
-      prepared.types,
-      prepared.names,
-      std::move(cpu_fallback),
-      source_policy,
-      0,
-      std::move(validated_sirius_plan),
-      validated_plan_pin_epoch,
-      context.transaction.ActiveTransaction().global_transaction_id,
-      std::move(cte_reader_proofs),
-      validated_distributed_query,
-      conn_state && conn_state->plan_rewritten());
+    std::variant<sirius::transparent::cpu_replay_plan, sirius::transparent::no_cpu_replay>
+      cpu_replay = sirius::transparent::no_cpu_replay{};
+    if (cpu_fallback->physical_plan) {
+      cpu_replay = sirius::transparent::cpu_replay_plan(std::move(cpu_fallback));
+    }
+    auto& sirius_op =
+      std::move(validation)
+        .install(*new_physical_plan,
+                 sirius::transparent::execution_inputs{
+                   .template_plan         = std::move(template_plan),
+                   .query_sql             = current_query_sql,
+                   .types                 = prepared.types,
+                   .names                 = prepared.names,
+                   .cpu_replay            = std::move(cpu_replay),
+                   .source_policy         = source_policy,
+                   .estimated_cardinality = 0,
+                   .transaction_id = context.transaction.ActiveTransaction().global_transaction_id,
+                   .plan_rewritten = conn_state && conn_state->plan_rewritten()});
     new_physical_plan->SetRoot(sirius_op);
 
     // Replace the DuckDB CPU physical plan.
@@ -2351,42 +2254,14 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     record_transparent_rebind_success();
 
     SIRIUS_LOG_INFO("Transparent execution: physical plan replaced with GPU operator");
-  } catch (InterruptException&) {
-    // Cancellation is never a fallback candidate — propagate as-is.
-    throw;
-  } catch (SiriusRuntimeUnavailableException& e) {
-    // Stable typed unavailable error: S3 keeps it as-is; LOCAL falls back to
-    // the retained CPU plan when allowed.
-    if (source_policy.reads_sirius_owned_s3() ||
-        sirius::references_sirius_owned_s3_parquet(current_query_sql)) {
-      throw;
-    }
-    if (!duckdb_fallback_enabled(context)) { throw; }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
-                    sirius::sanitized_message(e));
-  } catch (NotImplementedException& e) {
-    sirius::transparent::require_s3_cpu_replay(
-      source_policy, current_query_sql, sirius::sanitized_message(e));
-    if (!duckdb_fallback_enabled(context)) {
-      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-    }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    auto const message = sirius::sanitized_message(e);
-    if (!message.starts_with("read-view mismatch:")) {
-      SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
-    }
-  } catch (std::exception& e) {
-    sirius::transparent::require_s3_cpu_replay(
-      source_policy, current_query_sql, sirius::sanitized_message(e));
-    if (!duckdb_fallback_enabled(context)) {
-      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-    }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    SIRIUS_LOG_INFO("Transparent execution fallback: {}", sirius::sanitized_message(e));
+  } catch (std::exception&) {
+    sirius::transparent::plan_decline_policy::apply(std::current_exception(),
+                                                    sirius::transparent::decline_stage::validation,
+                                                    sirius::transparent::decline_statement::select,
+                                                    source_policy,
+                                                    current_query_sql,
+                                                    context,
+                                                    *this);
   }
 
   return took_over ? RebindQueryInfo::DO_NOT_REBIND : leave_to_duckdb();
