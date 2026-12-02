@@ -259,6 +259,22 @@ class StoredReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "missing states"):
             self._main("--mode", "power", "--reference", self.ref_dir)
 
+    def test_power_run_needs_the_refresh_files_its_reference_hashes(self, _log):
+        # A --mode both reference fingerprints set 2 as well, which a power
+        # run does not otherwise read.
+        self._build_reference()
+        os.remove(os.path.join(self.refresh_dir, "delete.2"))
+        with self.assertRaisesRegex(SystemExit, r"Refresh file missing.*delete\.2"):
+            self._main("--mode", "power", "--reference", self.ref_dir)
+
+    def test_reference_failing_after_the_run_fails_validation(self, _log):
+        self._build_reference()
+        args = self._reference_args()
+        os.remove(os.path.join(self.refresh_dir, "delete.2"))
+        verdict = throughput.reference_validation(args, self.run_dir, 0)
+        self.assertEqual(set(verdict), {"after_rf1", "after_rf2"})
+        self.assertIn("delete.2", verdict["after_rf2"]["reference"])
+
     def test_throughput_only_mode_rejects_reference_flags(self, _log):
         self._build_reference()
         for flag, path in (

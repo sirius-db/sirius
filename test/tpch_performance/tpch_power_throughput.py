@@ -607,6 +607,15 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def reference_refresh_files(throughput_streams):
+    """The refresh files a reference fingerprints: set 1 plus one per stream."""
+    return [
+        name
+        for n in range(1, throughput_streams + 2)
+        for name in (f"orders.tbl.u{n}", f"lineitem.tbl.u{n}", f"delete.{n}")
+    ]
+
+
 def reference_fingerprint(input_path, refresh_dir, sf, plan, throughput_streams):
     """Identify the inputs a reference was built from.
 
@@ -615,10 +624,10 @@ def reference_fingerprint(input_path, refresh_dir, sf, plan, throughput_streams)
     file (a checkpoint included) moves its mtime. The refresh sets are small
     enough to hash.
     """
-    refresh = {}
-    for n in range(1, throughput_streams + 2):
-        for name in (f"orders.tbl.u{n}", f"lineitem.tbl.u{n}", f"delete.{n}"):
-            refresh[name] = _sha256(refresh_file(refresh_dir, name))
+    refresh = {
+        name: _sha256(refresh_file(refresh_dir, name))
+        for name in reference_refresh_files(throughput_streams)
+    }
     st = os.stat(input_path)
     queries = json.dumps(
         [[q, s] for q, s in plan if q not in REFRESH_INVARIANT_QUERIES]
@@ -705,10 +714,20 @@ def reference_validation(args, run_dir, throughput_streams):
     """Diff the stashed GPU rows against a stored reference; no CPU replay.
 
     Returns the same verdict shape as deferred_validation. A reference that
-    was built from different inputs fails validation instead of passing it.
+    was built from different inputs, or that fails to load, fails validation
+    instead of passing it; the timings are measured by now, so the run still
+    writes its scores.
     """
+    log(f"=== Validation: stored CPU reference {args.reference} ===")
+    try:
+        return _compare_with_reference(args, run_dir, throughput_streams)
+    # SystemExit too: helpers such as refresh_file exit on a missing file.
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - a validation failure
+        return reference_rejection(f"reference unreadable: {e}", throughput_streams)
+
+
+def _compare_with_reference(args, run_dir, throughput_streams):
     ref_dir = args.reference
-    log(f"=== Validation: stored CPU reference {ref_dir} ===")
 
     stored = args.reference_manifest["fingerprint"]
     plan = stream_queries(0, args)
@@ -2071,6 +2090,12 @@ def main():
     for n in needed:
         rf1_statements(args.refresh_dir, n)
         rf2_statements(args.refresh_dir, n)
+    if args.reference_manifest:
+        # Checking the reference hashes every refresh file it was built from,
+        # which for a --mode both reference is more than a power run reads.
+        stored = args.reference_manifest["fingerprint"]
+        for name in reference_refresh_files(stored["throughput_streams"]):
+            refresh_file(args.refresh_dir, name)
     staged_sets = needed if args.staged_refresh else []
     if args.vary_predicates:
         wanted = [0] if args.mode in ("power", "both") else []
@@ -2157,12 +2182,7 @@ def main():
             streams if (throughput is not None and args.throughput_validation) else 0
         )
         if args.reference:
-            # The timings are already measured; a reference that fails to load
-            # now fails validation, and the score files are still written.
-            try:
-                verdict = reference_validation(args, run_dir, tp_streams)
-            except Exception as e:  # noqa: BLE001 - reported as a validation failure
-                verdict = reference_rejection(f"reference unreadable: {e}", tp_streams)
+            verdict = reference_validation(args, run_dir, tp_streams)
         else:
             verdict = deferred_validation(args, run_dir, tp_streams)
         tp_verdict = verdict.pop("throughput", None)
