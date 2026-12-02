@@ -4527,11 +4527,12 @@ TEST_CASE("list_transform only evaluates elements in the input slice",
   auto const mr     = get_resource_ref(space);
   auto const stream = cudf::get_default_stream();
   auto const i32    = cudf::data_type{cudf::type_id::INT32};
-  auto input        = cudf::make_lists_column(2,
-                                       make_carrier_column<int32_t>(space, i32, {0, 2, 3}),
-                                       make_carrier_column<int32_t>(space, i32, {10, 11, 20}),
-                                       0,
-                                       rmm::device_buffer{});
+  auto input =
+    cudf::make_lists_column(2,
+                            make_carrier_column<int32_t>(space, i32, {0, 2, 3}),
+                            make_carrier_column<int32_t>(space, i32, {10, 11, 20}),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 
   auto const list_type = sirius::logical_type::make(sirius::type_id::LIST);
   auto const int_type  = sirius::logical_type::make(sirius::type_id::INTEGER);

@@ -586,7 +586,11 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       auto const zero = cudf::numeric_scalar<cudf::size_type>{0, true, _stream, _mr};
       auto offsets    = cudf::make_column_from_scalar(zero, 1, _stream, _mr);
       return evaluate_result(cudf::make_lists_column(
-        0, std::move(offsets), std::move(empty_struct), 0, rmm::device_buffer{}));
+        0,
+        std::move(offsets),
+        std::move(empty_struct),
+        0,
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr)));
     }
     auto const zero = cudf::numeric_scalar<cudf::size_type>{0, true, _stream, _mr};
     auto const one  = cudf::numeric_scalar<cudf::size_type>{1, true, _stream, _mr};
@@ -668,7 +672,11 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       _stream,
       _mr);
     return evaluate_result(cudf::make_lists_column(
-      rows, std::move(offsets), std::move(struct_values), 0, rmm::device_buffer{}));
+      rows,
+      std::move(offsets),
+      std::move(struct_values),
+      0,
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr)));
   }
   auto const output_type = sirius::require_cudf_type(alt.return_type());
 
