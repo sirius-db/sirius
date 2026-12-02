@@ -161,8 +161,10 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
   if (query_group.timestamp > init.timestamp)
     throw std::runtime_error("Quent query group declared after measured Query Init");
   auto const& engine = one("Engine", qref(qfield(query_group.body, "engine_id")), "Init");
-  auto const& op     = one("Operator", pipeline, "Declaration");
-  auto const& plan   = one("Plan", qref(qfield(op.body, "plan_id")), "Declaration");
+  if (engine.timestamp > query_group.timestamp)
+    throw std::runtime_error("Quent engine declared after its measured Query group");
+  auto const& op   = one("Operator", pipeline, "Declaration");
+  auto const& plan = one("Plan", qref(qfield(op.body, "plan_id")), "Declaration");
   if (qref(qfield(plan.body, "query_id")) != query)
     throw std::runtime_error("Quent pipeline belongs to another query");
   if (op.timestamp < executing || plan.timestamp < executing || op.timestamp > finished ||
@@ -273,6 +275,7 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
         if (worker.id != plan_worker || worker.id != qref(qfield(group.body, "worker_id")) ||
             qref(qfield(worker.body, "parent_engine_id")) != engine.id ||
             qstring(qfield(worker.body, "process_id")) != std::to_string(process_id) ||
+            worker.timestamp < engine.timestamp || worker.timestamp > plan.timestamp ||
             device >= std::numeric_limits<std::uint32_t>::max() ||
             thread.timestamp > e->timestamp || group.timestamp > e->timestamp ||
             gpu.timestamp > e->timestamp)
@@ -329,7 +332,7 @@ void require_gpu(std::string const& log,
     R"(^\[window\] begin instance=([^ ]+) connection=([0-9]+) window=([0-9]+) query=([0-9]+) outcome=-$)"};
   static const std::regex engine_query{R"(^query ([0-9]+) telemetry_query=([a-f0-9]{32})$)"};
   static const std::regex gpu_pool{
-    R"(^\[gpu_pool\] GPU:([0-9]+) (QueryBegin|QueryEnd) instance=([^ ]+) connection=([0-9]+) window=([0-9]+) query=([0-9]+) allocated=[0-9]+ bytes peak=[0-9]+ bytes reserved=[0-9]+ bytes$)"};
+    R"(^\[gpu_pool\] GPU:([0-9]+) (QueryBegin|QueryEnd) instance=([^ ]+) connection=([0-9]+) window=([0-9]+) query=([0-9]+) allocated=([0-9]+) bytes peak=([0-9]+) bytes reserved=([0-9]+) bytes$)"};
   static const std::regex physical_pipeline{
     R"(^Pipeline #([0-9]+): GPU_SCAN \(id=([0-9]+)\) -> RESULT_COLLECTOR \(id=([0-9]+)\)$)"};
   static const std::regex backing{
@@ -389,7 +392,8 @@ void require_gpu(std::string const& log,
       window                    = match[3];
       observed_before_execution = !contract.empty();
     } else if (std::regex_match(line, match, engine_query)) {
-      if (window.empty() || match[1] != window || !query.empty())
+      if (window.empty() || match[1] != window || !query.empty() || pool_end ||
+          physical_pipeline_id.empty())
         throw std::runtime_error("Numeric-to-Quent query mapping mismatch");
       auto const hex = match[2].str();
       query = uuid_text(hex.substr(0, 8) + '-' + hex.substr(8, 4) + '-' + hex.substr(12, 4) + '-' +
@@ -399,6 +403,10 @@ void require_gpu(std::string const& log,
           match[6] != ordinal)
         throw std::runtime_error("Production pool record belongs to another window");
       auto const device = std::stoull(match[1]);
+      if (match[1] != std::to_string(device) || match[7] != std::to_string(std::stoull(match[7])) ||
+          match[8] != std::to_string(std::stoull(match[8])) ||
+          match[9] != std::to_string(std::stoull(match[9])))
+        throw std::runtime_error("Noncanonical GPU pool counters");
       if (match[2] == "QueryBegin") {
         if (!query.empty() || pool_device)
           throw std::runtime_error("GPU pool begin is out of order or duplicated");
@@ -409,7 +417,8 @@ void require_gpu(std::string const& log,
         pool_end = true;
       }
     } else if (std::regex_match(line, match, physical_pipeline)) {
-      if (window.empty() || !pool_device || pool_end || !physical_pipeline_id.empty())
+      if (window.empty() || !pool_device || !query.empty() || pool_end ||
+          !physical_pipeline_id.empty())
         throw std::runtime_error("Expected one production GPU scan pipeline");
       physical_pipeline_id = match[1].str();
       physical_scan        = match[2].str();
