@@ -57,8 +57,6 @@
 
 #include <cudf/utilities/pinned_memory.hpp>
 
-#include <rmm/cuda_device.hpp>
-
 #include <cuda_runtime_api.h>
 
 #include <cucascade/cudf/disk_io_context.hpp>
@@ -1338,36 +1336,56 @@ void SiriusContext::release_resources() noexcept
   // terminate() (a prepared statement), so dropping this reference alone would not stop it.
   shutdown_exchange();
   if (is_initialized_ && event_publisher_) event_publisher_->stop();
-  auto record_shutdown_failure = [&](std::exception_ptr error) {
-    query_lifecycle_.report_failure(error);
-    sirius::log::log_noexcept([&] {
-      SIRIUS_LOG_ERROR("GPU shutdown completion unconfirmed: {}",
-                       query_lifecycle_.runtime_failure_message());
-    });
-  };
   if (query_lifecycle_.unsafe_completion()) {
     sirius::log::log_noexcept([&] {
-      SIRIUS_LOG_ERROR("GPU shutdown preserves earlier completion failure: {}",
+      SIRIUS_LOG_ERROR("GPU shutdown waits after earlier completion failure: {}",
                        query_lifecycle_.runtime_failure_message());
     });
-  } else if (memory_manager_) {
-    auto wait_for_current_device = [&] {
+  }
+  // An earlier failure on one GPU does not finish work already submitted to the others, so
+  // every wait still runs. The registry keeps the first recorded cause.
+  if (memory_manager_) {
+    auto record_shutdown_failure =
+      [&](sirius::unjoined_gpu_work const& error, int device, char const* step) {
+        query_lifecycle_.report_failure(std::make_exception_ptr(error));
+        sirius::log::log_noexcept([&] {
+          SIRIUS_LOG_ERROR("GPU shutdown completion unconfirmed: {} on device {} failed: {}",
+                           step,
+                           device,
+                           cudaGetErrorName(error.error_code()));
+        });
+      };
+    auto shutdown_error = [](cudaError_t status) {
+      return sirius::unjoined_gpu_work{status, sirius::gpu_completion_point::shutdown};
+    };
+    auto wait_for_current_device = [&](int device) {
       auto completion = sirius::observe_gpu_completion(cudaDeviceSynchronize(),
                                                        sirius::gpu_completion_point::shutdown);
-      if (!completion) record_shutdown_failure(std::make_exception_ptr(completion.error));
+      if (!completion) record_shutdown_failure(completion.error, device, "wait");
     };
+    // rmm::cuda_set_device_raii discards CUDA statuses in Release builds. Check selection and
+    // restoration so a wait on the previous device is never credited to the requested one.
+    int caller               = -1;
+    auto const caller_status = cudaGetDevice(&caller);
+    if (caller_status != cudaSuccess) {
+      record_shutdown_failure(shutdown_error(caller_status), caller, "query current device");
+    }
     for (auto const* space :
          memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU)) {
-      try {
-        rmm::cuda_set_device_raii device_guard{rmm::cuda_device_id{space->get_device_id()}};
-        wait_for_current_device();
-      } catch (...) {
-        sirius::unjoined_gpu_work error{cudaErrorUnknown, sirius::gpu_completion_point::shutdown};
-        error.remember_prior_error(std::current_exception());
-        record_shutdown_failure(std::make_exception_ptr(error));
+      int const device = space->get_device_id();
+      if (auto const status = cudaSetDevice(device); status != cudaSuccess) {
+        record_shutdown_failure(shutdown_error(status), device, "select");
+        continue;
+      }
+      wait_for_current_device(device);
+    }
+    if (caller_status == cudaSuccess) {
+      if (auto const status = cudaSetDevice(caller); status != cudaSuccess) {
+        record_shutdown_failure(shutdown_error(status), caller, "restore");
+      } else {
+        wait_for_current_device(caller);
       }
     }
-    wait_for_current_device();
   }
   if (scan_manager_) { scan_manager_->reset_all(); }
   // Drop any per-query state a window failed to clean up (e.g. a latched-unavailable path whose

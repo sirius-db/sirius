@@ -174,7 +174,7 @@ they describe outstanding activity, not lifetime totals.
 |---|---|
 | A task reports `unjoined_gpu_work` | Close GPU admission, disable CPU replay for that execution, and retain the task's buffers, reservations and streams while the runtime remains alive. |
 | Query cleanup follows unconfirmed completion | Keep registered query resources. Drained host-work counts do not establish GPU completion. |
-| Runtime shutdown follows unconfirmed completion | Preserve the recorded failure and complete the existing ordered teardown, including restoring the cuDF pinned resource. |
-| A shutdown wait fails | Record and log the failure, then continue ordered teardown. Runtime destruction still releases the backing resources. |
+| Runtime shutdown follows unconfirmed completion | Still run every shutdown wait: the earlier failure does not finish work already submitted to other GPUs. Preserve the first recorded failure and complete the existing ordered teardown, including restoring the cuDF pinned resource. |
+| A shutdown wait or device switch fails | Record and log the failure with the target device and CUDA status, then continue with the remaining devices and ordered teardown. A failed switch is never credited as a wait on its target. Runtime destruction still releases the backing resources. |
 
 Resource retention across runtime destruction requires separate runtime ownership. Shutdown waits also do not cover asynchronous frees submitted by output destructors afterward.
