@@ -947,6 +947,9 @@ TEST_CASE("framed window planning rejects unsupported frames", "[planner][window
              "sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(DISTINCT v) OVER (PARTITION BY p ORDER BY q)",
+             // A frame sum of DECIMAL128 values can wrap its accumulator undetected.
+             "sum(wide) OVER (PARTITION BY p ORDER BY q ROWS 1 PRECEDING)",
+             "avg(wide) OVER (PARTITION BY p ORDER BY q)",
              "sum(v) OVER (PARTITION BY p ORDER BY q ROWS 1 PRECEDING), "
              "rank() OVER (PARTITION BY p ORDER BY q)");
   INFO(expression);

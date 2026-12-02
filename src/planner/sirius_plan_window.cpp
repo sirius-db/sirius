@@ -376,7 +376,7 @@ struct classified_aggregate {
  * evaluated without sorting: the order cannot change the result of these functions. Aggregates
  * that `runs_cumulatively` accepts are running aggregates, sorted within each hash bucket. Any
  * other frame needs a window `ORDER BY` and a `PARTITION BY`, and is translated by
- * `translate_frame`.
+ * `translate_frame`. A framed `SUM` or `AVG` over a `DECIMAL` wider than 18 digits is declined.
  */
 classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expression)
 {
@@ -385,6 +385,18 @@ classified_aggregate build_aggregate(duckdb::BoundWindowExpression const& expres
   if (expression.OrderBy().empty()) { decline("frame does not cover the whole partition"); }
   if (runs_cumulatively(function, expression)) { return {function, window_kind::cumulative}; }
   if (expression.Partitions().empty()) { decline("framed window without PARTITION BY"); }
+  // The framed evaluator sums a frame in a 128 bit accumulator with no overflow detection, and
+  // checks only the result against DECIMAL(38). A frame of three or more DECIMAL128 values can
+  // wrap to a value that passes that check, so such a SUM or AVG is declined. Narrower arguments
+  // are widened to DECIMAL128 and cannot reach its bound.
+  if (function == aggregate_id::sum || function == aggregate_id::avg) {
+    auto const& argument = expression.GetChildren()[0]->GetReturnType();
+    if (argument.id() == duckdb::LogicalTypeId::DECIMAL &&
+        duckdb::DecimalType::GetWidth(argument) >
+          sirius::logical_type::decimal_max_precision_int64) {
+      decline("framed SUM or AVG over a DECIMAL wider than 18 digits");
+    }
+  }
   return {framed_function{function, translate_frame(expression)}, window_kind::framed};
 }
 
