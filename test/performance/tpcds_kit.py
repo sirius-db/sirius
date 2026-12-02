@@ -106,6 +106,27 @@ def load_database(cur, kit_tools, base_dir):
     return rows
 
 
+def queried_tables(tables):
+    """@p tables without dbgen_version, which no query or refresh run reads (and
+    whose TIME column Sirius cannot pin)."""
+    return [t for t in tables if t != "dbgen_version"]
+
+
+def pin_tables(cur, tables, tier):
+    """Pin @p tables in Sirius. Its unpinned DuckDB scan reads the checkpointed
+    image and ignores deleted rows (sirius #1143); a pin applies the refresh runs'
+    deletes and inserts to the cached rows on every query."""
+    for table in tables:
+        cur.execute(
+            f"CALL pin_table(format = 'duckdb', name = '{table}', tier = '{tier}')"
+        )
+
+
+def unpin_tables(cur, tables):
+    for table in tables:
+        cur.execute(f"CALL unpin_table('{table}')")
+
+
 def rng_seed(when):
     """dsqgen's RNGSEED from the Load End Time, as mmddhhmmsss (clause 4.3.1)."""
     return when.strftime("%m%d%H%M%S") + str(when.microsecond // 100000)

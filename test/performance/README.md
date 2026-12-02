@@ -212,7 +212,10 @@ With `--flat-data`, it runs the whole TPC-DS v4.0.0 test sequence with the TPC-D
 kit, and also reports `qphds`, the spec's QphDS@SF formula:
 
 - **Load test:** creates a native DuckDB database in the run directory from dsdgen's
-  flat files (T_Load: create tables, `COPY`, checkpoint).
+  flat files (T_Load: create tables, `COPY`, checkpoint). On the GPU it then pins
+  every table (`--pin host` by default, or `gpu`): Sirius's unpinned scan of a
+  DuckDB table reads the checkpointed image, so it would still return the rows
+  data maintenance deletes, while a pinned table's scans apply them.
 - **Query streams:** dsqgen writes streams 0..2Sq, seeded with the Load End Time
   (`--rngseed` fixes it), in the `netezza` dialect. Two rewrites make them parse in
   DuckDB: `+ 30 days` becomes `+ INTERVAL (30) DAY`, and query90's alias `at` is

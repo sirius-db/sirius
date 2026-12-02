@@ -313,6 +313,8 @@ def load_test(con, args, db_label):
         rows = tpcds_kit.load_database(
             cur, args.kit, os.path.join(args.flat_data, "base")
         )
+        if args.pin != "none":
+            tpcds_kit.pin_tables(cur, tpcds_kit.queried_tables(rows), args.pin)
         elapsed = time.perf_counter() - start
     finally:
         cur.close()
@@ -389,7 +391,7 @@ def kit_reference(args, plans, run_dir, phases, metrics):
     log("=== Reference: DuckDB CPU replay (not timed) ===")
     path = os.path.join(run_dir, "reference.duckdb")
     con = duckdb.connect(path)
-    cpu = argparse.Namespace(**{**vars(args), "engine": "cpu"})
+    cpu = argparse.Namespace(**{**vars(args), "engine": "cpu", "pin": "none"})
     dirs, mismatches = {}, []
     try:
         load_test(con, cpu, path)
@@ -509,7 +511,13 @@ def parse_args(argv=None):
         default=os.environ.get("SIRIUS_CONFIG_FILE", ""),
         help="Sirius config YAML (default: $SIRIUS_CONFIG_FILE)",
     )
-    p.add_argument("--pin", choices=("none", "gpu", "host"), default="none")
+    p.add_argument(
+        "--pin",
+        choices=("none", "gpu", "host"),
+        default=None,
+        help="Pin tier (default none; host with --flat-data on the GPU, where the load "
+        "test pins every table so scans see the data maintenance changes)",
+    )
     p.add_argument(
         "--duckdb-results",
         default=None,
@@ -534,9 +542,20 @@ def parse_args(argv=None):
                 "--flat-data needs an even --streams: each data maintenance test "
                 "runs Sq/2 refresh runs"
             )
-        if args.pin != "none" or args.duckdb_results:
-            p.error("--pin and --duckdb-results need fixed parameters (--input)")
+        if args.duckdb_results:
+            p.error("--duckdb-results needs fixed parameters (--input)")
+        if args.engine == "cpu":
+            args.pin = "none"
+        elif args.pin is None:
+            args.pin = "host"
+        elif args.pin == "none":
+            p.error(
+                "--flat-data on the GPU needs --pin gpu or host: an unpinned scan "
+                "ignores the rows data maintenance deletes"
+            )
         args.flat_data = os.path.abspath(args.flat_data)
+    elif args.pin is None:
+        args.pin = "none"
         args.kit = os.path.abspath(args.kit)
     args.query_list = parse_queries(args.queries)
     return args
@@ -615,7 +634,7 @@ def main(argv=None):
             workload=workload,
         )
     try:
-        if args.pin != "none":
+        if args.pin != "none" and not args.flat_data:
             os.environ["SIRIUS_PIN_TIER"] = args.pin
             start = time.perf_counter()
             _execute_multi(con, workload.pin_all_sql())
@@ -641,8 +660,12 @@ def main(argv=None):
             metrics["error"] = str(e)
             log(f"FAILED: {e}")
             exit_code = 1
-        if args.pin != "none":
+        if args.pin != "none" and not args.flat_data:
             _execute_multi(con, workload.unpin_all_sql())
+        elif args.pin != "none" and "load" in metrics:
+            tpcds_kit.unpin_tables(
+                con, tpcds_kit.queried_tables(metrics["load"]["rows"])
+            )
         if args.validation and phases:
             mismatches = []
             if args.flat_data:

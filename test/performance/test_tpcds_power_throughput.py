@@ -73,6 +73,15 @@ class StreamAssignmentTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             runner.parse_args(["--sf", "1", "--flat-data", "x", "--streams", "3"])
 
+    def test_flat_data_pins_on_the_gpu_only(self):
+        flat = ["--sf", "1", "--flat-data", "x"]
+        self.assertEqual(runner.parse_args(flat).pin, "host")
+        self.assertEqual(runner.parse_args(flat + ["--pin", "gpu"]).pin, "gpu")
+        self.assertEqual(runner.parse_args(flat + ["--engine", "cpu"]).pin, "none")
+        self.assertEqual(runner.parse_args(["--sf", "1", "--input", "x"]).pin, "none")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            runner.parse_args(flat + ["--pin", "none"])
+
 
 class KitTest(unittest.TestCase):
     def test_rewrite_spells_day_arithmetic_with_interval_and_quotes_at(self):
