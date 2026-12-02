@@ -51,9 +51,11 @@ SELECT l_shipmode, count(*) FROM lineitem GROUP BY ALL;   -- every worker runs i
 ```
 
 The gateway is a CPU-only DuckDB with `httpfs`, `quack` and `sirius_gateway`
-(`make -C gateway release`, which `build-distributed` runs). `scripts/sirius_gateway.sh` writes
-its address, token and TLS fingerprint to `~/.sirius/gateways/<cluster>/gateway.conf`, and
-`sirius-client` attaches with them. Any DuckDB with `quack` can do the same:
+(`make -C gateway release`, which `build-distributed` runs). A worker runs the same DuckDB and
+loads Sirius as an extension, so the Sirius build itself links neither `httpfs` nor `quack`.
+`scripts/sirius_gateway.sh` writes its address, token and TLS fingerprint to
+`~/.sirius/gateways/<cluster>/gateway.conf`, and `sirius-client` attaches with them. Any DuckDB
+with `quack` can do the same:
 
 ```sql
 SET GLOBAL http_timeout = 86400;   -- Quack's TLS client stops every call at http_timeout

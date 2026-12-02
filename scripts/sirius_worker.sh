@@ -79,7 +79,7 @@ host=${4:-${listen_host:-$(hostname -f)}}
 dir=${5:-${dir:-/tmp/sirius_worker_$port}}
 source "$here/launcher_env.sh"
 build="$here/../sirius-duckdb/build/release"
-duckdb="$build/duckdb"
+duckdb="$here/../gateway/build/release/duckdb"
 # Under Slurm the task's own binding is already in CUDA_VISIBLE_DEVICES.
 [ "$gpu" = slurm ] || export CUDA_VISIBLE_DEVICES=$gpu
 mkdir -p "$dir"
