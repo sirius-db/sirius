@@ -78,6 +78,10 @@ struct connector;
  *
  * @param query This query's number, the same on every rank: its exchanges' stream ids.
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
+ * @param sort_sample_bytes Input a sort whose rows are range-exchanged sees before its
+ *        boundaries are chosen, if its plan left that at 0 (all input): the ranks weight their
+ *        samples by it. 0 leaves such a sort as planned. A sort that stays on rank 0 is not
+ *        changed.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this rank throws before the all-gather.
  * @throws sirius::invalid_input_exception when another rank planned a different shape, on every
@@ -87,7 +91,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::shared_ptr<exchange::exchange_service> service,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
-                     exec::query_lifecycle_registry& lifecycle);
+                     exec::query_lifecycle_registry& lifecycle,
+                     std::uint64_t sort_sample_bytes = 0);
 
 /// Bytes `[start, start + length)` of file `file` (an index into the table's files).
 struct file_byte_range {
@@ -149,11 +154,13 @@ void install_filter_merge(op::sirius_physical_hash_join& join,
 
 /// Has @p sample take its boundaries from every rank's sample, all-gathered on @p stream, and
 /// give the range exchange's boundaries to @p sink, the EXCHANGE_SINK after it, in whose order
-/// the samples are merged. @p sink must outlive @p sample's boundary task.
+/// the samples are merged. @p sink must outlive @p sample's boundary task. A sample left at all
+/// input takes @p sort_sample_bytes of it instead, unless that is 0.
 void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              op::sirius_physical_exchange_sink& sink,
                              std::shared_ptr<exchange::exchange_service> service,
                              exchange::stream_id stream,
-                             cucascade::memory::memory_space& gpu);
+                             cucascade::memory::memory_space& gpu,
+                             std::uint64_t sort_sample_bytes = 0);
 
 }  // namespace sirius::planner
