@@ -226,6 +226,7 @@ sirius:
     parquet_footer_statistics_max_remote_reads: 64
     parquet_footer_statistics_max_local_reads: -1
     admission_bytes_per_gpu: 4GiB
+    max_distributed_broadcast_build_bytes: 2GiB
     avg_variable_column_bytes: 48
     enable_runtime_size_estimation: true
     use_hw_decompression: true

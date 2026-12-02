@@ -79,6 +79,8 @@ constexpr uint64_t DEFAULT_MAX_BUILD_HASH_TABLE_BYTES     = 8 * DEFAULT_BATCH_SI
 constexpr uint64_t DEFAULT_MAX_BUILD_PROBE_RESIDENT_BYTES = 8 * DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_MAX_BROADCAST_JOIN_SIZE        = 256ULL * 1024 * 1024;  // 256 MiB
 
+constexpr uint64_t DEFAULT_MAX_DISTRIBUTED_BROADCAST_BUILD_BYTES = 8ULL << 30;  // 8 GiB
+
 /// Approximate cuco hash-table bytes per build row: 8-byte hash/index slots at 0.5 occupancy.
 /// Capacity rounding and auxiliary allocations are excluded; this is an admission estimate.
 constexpr uint64_t BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW = 16;
@@ -446,6 +448,12 @@ struct operator_params {
   std::vector<std::string> exchange_peers;
   /// This process's rank among exchange_peers.
   uint32_t exchange_rank = 0;
+  /// Distributed execution: a hash join's build side goes to every rank, and its probe side stays
+  /// where it is, when the build's estimated size is at most this and sending it to every rank
+  /// moves fewer bytes than hashing both sides would. Every rank holds the whole build, so this
+  /// bounds it per GPU. The same on every rank: ranks that choose differently fail the query.
+  uint64_t max_distributed_broadcast_build_bytes =
+    config::DEFAULT_MAX_DISTRIBUTED_BROADCAST_BUILD_BYTES;
   /// Distributed execution: "auto", "always", "never" or "remote" host-stage the exchange's writes
   /// to peers (sirius::exchange::host_staging).
   exchange::host_staging exchange_host_staging = exchange::host_staging::automatic;

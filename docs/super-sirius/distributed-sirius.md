@@ -337,8 +337,10 @@ gathered scalar): rank 0 sends its rows by key, and the other ranks' copies of i
 A `GPU_VALUES` (a `VALUES` list, or a `count(*)` DuckDB answered from Parquet metadata) is on
 rank 0 the same way: every rank planned the same rows, so the other ranks' copies emit none.
 
-A hash join's build side is broadcast when its estimated size is at most 1 GiB and at most the
-probe side's divided by ranks − 1, and when its join type emits build rows only with a probe match.
+A hash join's build side is broadcast when its estimated size is at most
+`operator_params.max_distributed_broadcast_build_bytes` (8 GiB) and at most the probe side's
+divided by ranks − 1, and when its join type emits build rows only with a probe match. Each rank
+logs the estimates and the choice in a `[distributed plan]` line.
 A hashed `MARK` join (`IN`, `NOT IN`, `ANY`) sends build rows with a NULL key to every rank: one
 NULL build key makes an unmatched probe row's mark NULL rather than false, on whichever rank that
 row is. Each rank also sends one row of its build input to every rank, so a rank's share is empty

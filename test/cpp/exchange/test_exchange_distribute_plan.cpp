@@ -237,7 +237,9 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                     ranks& c,
                                     fixture& f,
                                     sirius::planner::parquet_footer_reader const& footers = {},
-                                    std::uint64_t query                                   = 7)
+                                    std::uint64_t query                                   = 7,
+                                    std::uint64_t max_broadcast_build_bytes =
+                                      sirius::config::DEFAULT_MAX_DISTRIBUTED_BROADCAST_BUILD_BYTES)
 {
   auto const world = static_cast<rank_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -245,8 +247,14 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
   for (rank_t r = 0; r < world; ++r) {
     threads.emplace_back([&, r] {
       try {
-        sirius::planner::distribute_plan(
-          plans[r], c.all[r].service, f.gpu(), query, c.lifecycle, footers);
+        sirius::planner::distribute_plan(plans[r],
+                                         c.all[r].service,
+                                         f.gpu(),
+                                         query,
+                                         c.lifecycle,
+                                         footers,
+                                         {},
+                                         max_broadcast_build_bytes);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -308,6 +316,21 @@ TEST_CASE("distribute_plan broadcasts a small build and hashes a large one", "[e
     REQUIRE(sink_below(*build));
     CHECK(sink_below(*build)->spec().routing == exchange_spec::mode::broadcast);
     CHECK_FALSE(sink_below(*probe));
+  }
+
+  SECTION("a small build above the broadcast limit is hashed with its probe")
+  {
+    ranks c(2, f.gpu());
+    auto plans = plan_on_every_rank(f, "SELECT b.v FROM big b JOIN small s ON b.k = s.k", 2);
+    REQUIRE(distribute(plans, c, f, {}, 7, /*max_broadcast_build_bytes=*/1) ==
+            std::vector<std::string>(2));
+    auto* join = find(*plans[0], T::HASH_JOIN);
+    REQUIRE(join);
+    auto [probe, build] = join_sides(*join);
+    for (auto* side : {probe, build}) {
+      REQUIRE(sink_below(*side));
+      CHECK(sink_below(*side)->spec().routing == exchange_spec::mode::hash);
+    }
   }
 
   SECTION("builds as large as their probe are hashed on the join keys, on 3 ranks")

@@ -261,6 +261,7 @@ TEST_CASE("every operator option's fallback and audience", "[config][config_oper
   check(op.parquet_footer_statistics_max_remote_reads, true);
   check(op.parquet_footer_statistics_max_local_reads, true);
   check(op.admission_bytes_per_gpu, true);
+  check(op.max_distributed_broadcast_build_bytes, true);
   check(op.avg_variable_column_bytes, true);
   check(op.enable_runtime_size_estimation, true);
   check(op.use_hw_decompression, true);

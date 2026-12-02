@@ -271,6 +271,7 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.dense_bytes", o.dense_count_join_max_bytes)("op.dense_fraction",
                                                     o.dense_count_join_memory_fraction)(
     "op.admission", o.admission_bytes_per_gpu)("op.var_bytes", o.avg_variable_column_bytes)(
+    "op.dist_broadcast", o.max_distributed_broadcast_build_bytes)(
     "op.agg_table", o.agg_table_enabled)("op.agg_table_fraction", o.agg_table_memory_fraction)(
     "op.agg_table_budget", o.agg_table_budget_bytes)("op.sort_auto", o.sort_partition_auto_sizing)(
     "op.sort_mode", o.sort_merge_mode_setting)("op.sort_window", o.sort_merge_window_rows)(
@@ -653,6 +654,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.parquet_footer_statistics_max_remote_reads == 64);
   CHECK(o.parquet_footer_statistics_max_local_reads == -1);
   CHECK(o.admission_bytes_per_gpu == 4 * GiB);
+  CHECK(o.max_distributed_broadcast_build_bytes == 2 * GiB);
   CHECK(o.avg_variable_column_bytes == 48);
   CHECK(o.enable_runtime_size_estimation);
   CHECK(o.use_hw_decompression);

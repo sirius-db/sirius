@@ -306,6 +306,12 @@ struct operator_options : block_base<operator_options> {
       .fallback(ubytes(defaults().admission_bytes_per_gpu))
       .describe("target projected scan-output bytes per GPU at admission")
       .build();
+  /// Distributed execution only.
+  config_option<ubytes> max_distributed_broadcast_build_bytes =
+    option<ubytes>("max_distributed_broadcast_build_bytes")
+      .fallback(ubytes(defaults().max_distributed_broadcast_build_bytes))
+      .describe("largest estimated build side a distributed hash join sends to every rank")
+      .build();
   config_option<ubytes> avg_variable_column_bytes =
     option<ubytes>("avg_variable_column_bytes")
       .validate(positive<ubytes>{})
@@ -477,6 +483,7 @@ struct operator_options : block_base<operator_options> {
       parquet_footer_statistics_max_remote_reads,
       parquet_footer_statistics_max_local_reads,
       admission_bytes_per_gpu,
+      max_distributed_broadcast_build_bytes,
       avg_variable_column_bytes,
       enable_runtime_size_estimation,
       use_hw_decompression,

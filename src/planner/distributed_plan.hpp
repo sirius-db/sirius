@@ -19,6 +19,7 @@
 #include "exchange/fabric.hpp"
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "sirius_config.hpp"
 
 #include <cudf/io/parquet_schema.hpp>
 
@@ -96,18 +97,21 @@ struct deferred_scan_policy {
  * @param query This query's number, the same on every rank: its exchanges' stream ids.
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
  * @param footers Reads a Parquet file's footer; may be empty.
+ * @param max_broadcast_build_bytes operator_params::max_distributed_broadcast_build_bytes.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this rank throws before the all-gather.
  * @throws sirius::invalid_input_exception when another rank planned a different shape, on every
  *         rank.
  */
-void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
-                     std::shared_ptr<exchange::exchange_service> service,
-                     cucascade::memory::memory_space& gpu,
-                     std::uint64_t query,
-                     exec::query_lifecycle_registry& lifecycle,
-                     parquet_footer_reader footers = {},
-                     deferred_scan_policy deferred = {});
+void distribute_plan(
+  duckdb::unique_ptr<op::sirius_physical_operator>& plan,
+  std::shared_ptr<exchange::exchange_service> service,
+  cucascade::memory::memory_space& gpu,
+  std::uint64_t query,
+  exec::query_lifecycle_registry& lifecycle,
+  parquet_footer_reader footers           = {},
+  deferred_scan_policy deferred           = {},
+  std::uint64_t max_broadcast_build_bytes = config::DEFAULT_MAX_DISTRIBUTED_BROADCAST_BUILD_BYTES);
 
 /// Bytes `[start, start + length)` of file `file` (an index into the table's files).
 struct file_byte_range {

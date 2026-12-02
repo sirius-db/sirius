@@ -848,6 +848,8 @@ try {
     op.parquet_footer_statistics_max_remote_reads.get();
   ops.parquet_footer_statistics_max_local_reads =
     op.parquet_footer_statistics_max_local_reads.get();
+  ops.max_distributed_broadcast_build_bytes =
+    op.max_distributed_broadcast_build_bytes.get().count();
   ops.admission_bytes_per_gpu          = op.admission_bytes_per_gpu.get().count();
   ops.avg_variable_column_bytes        = op.avg_variable_column_bytes.get().count();
   ops.enable_runtime_size_estimation   = op.enable_runtime_size_estimation.get();

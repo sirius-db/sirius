@@ -93,10 +93,6 @@ enum class placement {
 
 /// A hash join whose estimated build has fewer rows publishes no merged Bloom filters.
 constexpr std::size_t min_merged_build_rows = std::size_t{1} << 14;
-/// A join's build side is broadcast, and its probe side stays where it is, when the whole build
-/// fits this budget on every GPU and sending it to every rank moves fewer bytes than hashing both
-/// sides would.
-constexpr std::uint64_t max_broadcast_build_bytes = std::uint64_t{1} << 30;
 /// Width assumed for a variable-width column when estimating bytes.
 constexpr std::uint64_t estimated_var_bytes = 32;
 
@@ -214,6 +210,8 @@ struct rewriter {
   cucascade::memory::memory_space* gpu;
   std::uint64_t query;
   exec::query_lifecycle_registry* lifecycle;
+  /// operator_params::max_distributed_broadcast_build_bytes.
+  std::uint64_t max_broadcast_build_bytes;
   std::uint32_t next_stream{1};
   /// The plan's shape, compared across ranks.
   std::string shape;
@@ -644,17 +642,32 @@ struct rewriter {
         auto& build       = expect(*expect(*node.children[1], T::CONCAT).children[0], T::PARTITION);
         auto const world  = static_cast<std::uint64_t>(service->world_size());
         auto const bbytes = estimated_bytes(*build.children[0]);
+        auto const pbytes = estimated_bytes(*probe.children[0]);
+        // Every rank gets the whole build and keeps its probe rows when that fits a GPU and moves
+        // fewer bytes than hashing both sides would.
+        bool const broadcast = emits_build_rows_only_with_probe(join.join_type) &&
+                               bbytes <= max_broadcast_build_bytes &&
+                               bbytes <= pbytes / std::max<std::uint64_t>(world - 1, 1);
+        SIRIUS_LOG_INFO(
+          "[distributed plan] query {}: {} hash join, build estimated at {} rows and {} bytes, "
+          "probe at {} bytes, {} ranks, broadcast limit {} bytes: {}",
+          query,
+          duckdb::JoinTypeToString(join.join_type),
+          build.children[0]->estimated_cardinality,
+          bbytes,
+          pbytes,
+          world,
+          max_broadcast_build_bytes,
+          broadcast ? "broadcast" : "hash");
         // A BUILD_FILTER (right semi and anti joins only, which publish nothing distributed)
         // would publish this rank's keys alone, before the exchange: it goes.
         if (build.children[0]->type == T::BUILD_FILTER) {
           auto input        = std::move(build.children[0]->children[0]);
           build.children[0] = std::move(input);
         }
-        if (emits_build_rows_only_with_probe(join.join_type) &&
-            bbytes <= max_broadcast_build_bytes &&
-            bbytes <= estimated_bytes(*probe.children[0]) / std::max<std::uint64_t>(world - 1, 1)) {
-          // Every rank gets the whole build and keeps its probe rows. Its build being whole, its
-          // Bloom filters hold every key, as on one GPU: nothing to merge.
+        if (broadcast) {
+          // Its build being whole, its Bloom filters hold every key, as on one GPU: nothing to
+          // merge.
           shape += "B";
           auto const probe_rows = visit(probe.children[0]);
           visit(build.children[0]);
@@ -871,9 +884,10 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
                      parquet_footer_reader footers,
-                     deferred_scan_policy deferred)
+                     deferred_scan_policy deferred,
+                     std::uint64_t max_broadcast_build_bytes)
 {
-  rewriter r{service, &gpu, query, &lifecycle};
+  rewriter r{service, &gpu, query, &lifecycle, max_broadcast_build_bytes};
   r.footers  = std::move(footers);
   r.deferred = std::move(deferred);
   try {
