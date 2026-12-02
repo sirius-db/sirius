@@ -55,11 +55,11 @@ class data_repository_manager_registry {
   using manager_ptr            = std::shared_ptr<manager_type>;
   using leaked_repository_info = manager_type::leaked_repository_info;
   using repository_type        = cucascade::shared_data_repository;
-  /// How far in the future a repository's batches are needed; larger means later. Spill sweeps
-  /// visit a query's repositories in descending rank. Must be safe to call from any thread for
-  /// as long as the query's manager is registered.
-  using spill_rank_fn     = std::function<std::int64_t(repository_type const*)>;
-  using spill_rank_fn_ptr = std::shared_ptr<spill_rank_fn const>;
+  /// Reorders a query's repositories, in place, into the order a spill sweep visits them: those
+  /// whose batches are needed latest first. Called once per sweep, from any thread, for as long
+  /// as the query's manager is registered.
+  using spill_order_fn  = std::function<void(std::vector<repository_type*>&)>;
+  using spill_order_ptr = std::shared_ptr<spill_order_fn const>;
 
   data_repository_manager_registry()  = default;
   ~data_repository_manager_registry() = default;
@@ -84,13 +84,13 @@ class data_repository_manager_registry {
     auto manager = std::make_shared<manager_type>();
     {
       std::lock_guard<std::mutex> lock(_mutex);
-      auto [it, inserted] = _managers.emplace(query_id, std::move(manager));
+      auto [it, inserted] = _queries.emplace(query_id, entry{std::move(manager), nullptr});
       if (!inserted) {
         throw std::runtime_error(
           "data_repository_manager_registry: a manager is already registered for query " +
           std::to_string(sirius::value_of(query_id)));
       }
-      return it->second;
+      return it->second.manager;
     }
   }
 
@@ -98,8 +98,8 @@ class data_repository_manager_registry {
   [[nodiscard]] manager_ptr get(sirius::query_id_t query_id) const
   {
     std::lock_guard<std::mutex> lock(_mutex);
-    auto it = _managers.find(query_id);
-    return it == _managers.end() ? nullptr : it->second;
+    auto it = _queries.find(query_id);
+    return it == _queries.end() ? nullptr : it->second.manager;
   }
 
   /**
@@ -115,26 +115,28 @@ class data_repository_manager_registry {
   {
     std::lock_guard<std::mutex> lock(_mutex);
     std::vector<manager_ptr> result;
-    result.reserve(_managers.size());
-    for (const auto& [id, manager] : _managers) {
-      result.push_back(manager);
+    result.reserve(_queries.size());
+    for (const auto& [id, query] : _queries) {
+      result.push_back(query.manager);
     }
     return result;
   }
 
-  /// Install @p query_id's spill rank. Ignored if the query has no manager.
-  void set_spill_rank(sirius::query_id_t query_id, spill_rank_fn_ptr rank)
+  /// Install @p query_id's spill order. Ignored if the query has no manager.
+  void set_spill_order(sirius::query_id_t query_id, spill_order_ptr order)
   {
     std::lock_guard<std::mutex> lock(_mutex);
-    if (_managers.contains(query_id)) { _spill_ranks[query_id] = std::move(rank); }
+    if (auto it = _queries.find(query_id); it != _queries.end()) {
+      it->second.spill_order = std::move(order);
+    }
   }
 
-  /// @p query_id's spill rank, or nullptr if none was installed.
-  [[nodiscard]] spill_rank_fn_ptr get_spill_rank(sirius::query_id_t query_id) const
+  /// @p query_id's spill order, or nullptr if none was installed.
+  [[nodiscard]] spill_order_ptr get_spill_order(sirius::query_id_t query_id) const
   {
     std::lock_guard<std::mutex> lock(_mutex);
-    auto it = _spill_ranks.find(query_id);
-    return it == _spill_ranks.end() ? nullptr : it->second;
+    auto it = _queries.find(query_id);
+    return it == _queries.end() ? nullptr : it->second.spill_order;
   }
 
   /// Identity snapshot only. A spill sweep acquires one victim's lifecycle lease before
@@ -142,7 +144,12 @@ class data_repository_manager_registry {
   [[nodiscard]] std::vector<std::pair<query_id_t, manager_ptr>> candidates() const
   {
     std::lock_guard lock(_mutex);
-    return {_managers.begin(), _managers.end()};
+    std::vector<std::pair<query_id_t, manager_ptr>> result;
+    result.reserve(_queries.size());
+    for (const auto& [id, query] : _queries) {
+      result.emplace_back(id, query.manager);
+    }
+    return result;
   }
 
   /**
@@ -161,31 +168,25 @@ class data_repository_manager_registry {
    */
   std::vector<leaked_repository_info> erase(sirius::query_id_t query_id)
   {
-    manager_ptr manager;
-    spill_rank_fn_ptr rank;
+    entry query;
     {
       std::lock_guard<std::mutex> lock(_mutex);
-      if (auto r = _spill_ranks.find(query_id); r != _spill_ranks.end()) {
-        rank = std::move(r->second);
-        _spill_ranks.erase(r);
-      }
-      auto it = _managers.find(query_id);
-      if (it == _managers.end()) { return {}; }
-      manager = std::move(it->second);
-      _managers.erase(it);
+      auto it = _queries.find(query_id);
+      if (it == _queries.end()) { return {}; }
+      query = std::move(it->second);
+      _queries.erase(it);
     }
-    return manager ? manager->clear_all_repositories() : std::vector<leaked_repository_info>{};
+    return query.manager ? query.manager->clear_all_repositories()
+                         : std::vector<leaked_repository_info>{};
   }
 
   /// \brief Drop every manager. For SiriusContext teardown, after all workers are stopped.
   void clear()
   {
-    std::map<query_id_t, manager_ptr> drained;
-    std::map<query_id_t, spill_rank_fn_ptr> drained_ranks;
+    std::map<query_id_t, entry> drained;
     {
       std::lock_guard<std::mutex> lock(_mutex);
-      drained.swap(_managers);
-      drained_ranks.swap(_spill_ranks);
+      drained.swap(_queries);
     }
     // Destroyed outside the lock: manager destruction releases data batches, which can run
     // arbitrary deallocation work that must not happen with the registry mutex held.
@@ -195,14 +196,18 @@ class data_repository_manager_registry {
   [[nodiscard]] size_t size() const
   {
     std::lock_guard<std::mutex> lock(_mutex);
-    return _managers.size();
+    return _queries.size();
   }
 
  private:
+  struct entry {
+    manager_ptr manager;
+    spill_order_ptr spill_order;
+  };
+
   mutable std::mutex _mutex;
   /// std::map (not unordered_map) so get_all() iteration is ascending by query id.
-  std::map<sirius::query_id_t, manager_ptr> _managers;
-  std::map<sirius::query_id_t, spill_rank_fn_ptr> _spill_ranks;
+  std::map<sirius::query_id_t, entry> _queries;
 };
 
 }  // namespace sirius::data

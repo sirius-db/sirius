@@ -501,11 +501,11 @@ TEST_CASE("request_free_memory spills the repository needed last first", "[downg
   // Without a rank, ascending operator id would spill operator 1's batch first.
   repo_mgr.add_new_repository(1, "out", std::move(soon_repo));
   repo_mgr.add_new_repository(2, "out", std::move(late_repo));
-  repo_registry.set_spill_rank(
+  repo_registry.set_spill_order(
     kTestQueryId,
-    std::make_shared<const sirius::data::data_repository_manager_registry::spill_rank_fn>(
-      [late](cucascade::shared_data_repository const* repo) -> std::int64_t {
-        return repo == late ? 5 : -1;
+    std::make_shared<const sirius::data::data_repository_manager_registry::spill_order_fn>(
+      [late](std::vector<cucascade::shared_data_repository*>& repos) {
+        std::ranges::stable_partition(repos, [late](auto const* repo) { return repo == late; });
       }));
 
   auto executor = make_test_executor(lifecycle, repo_registry, gpu_space, *mem_mgr);

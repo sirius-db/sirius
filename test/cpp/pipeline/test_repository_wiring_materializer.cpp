@@ -242,7 +242,7 @@ class finishable_pipeline : public sirius_pipeline {
 
 }  // namespace
 
-TEST_CASE("spill rank orders repositories by when their consumer can run",
+TEST_CASE("spill order puts the repositories whose consumer runs latest first",
           "[repository_wiring][materializer]")
 {
   wiring_test_env env;
@@ -251,6 +251,8 @@ TEST_CASE("spill rank orders repositories by when their consumer can run",
   std::vector<sirius::op::test_physical_operator> sinks(5);
   sirius::op::test_physical_operator partition_op;
   sirius::op::test_physical_operator join_op;
+  // Scheduler priorities, lower runs first: the probe producer runs before the build producer.
+  std::vector<sirius::exec::queue_priority> const priorities = {0, 1, 3, 2, 4};
   for (size_t i = 0; i < sinks.size(); ++i) {
     auto pipeline = std::make_shared<finishable_pipeline>(env.build_ctx);
     sirius_pipeline_build_state build_state;
@@ -258,36 +260,88 @@ TEST_CASE("spill rank orders repositories by when their consumer can run",
     if (i == 1) { build_state.add_pipeline_operator(*pipeline, partition_op); }
     if (i == 4) { build_state.add_pipeline_operator(*pipeline, join_op); }
     pipeline->set_pipeline_id(i);
+    pipeline->set_priority(priorities[i]);
     p.push_back(pipeline);
     env.pipelines.push_back(pipeline);
   }
-  // Scheduled order: 0 scan -> 1 partition (FULL); 2 build and 3 probe producers -> 4 join.
+  // 0 scan -> 1 partition (FULL); 2 build (FULL) and 3 probe (PARTIAL) producers -> 4 join.
   std::vector<repository_wiring> wirings = {
     {std::string_view{"default"}, MemoryBarrierType::FULL, &sinks[0], p[0], p[1]},
-    {std::string_view{"build"}, MemoryBarrierType::PARTIAL, &sinks[2], p[2], p[4]},
+    {std::string_view{"build"}, MemoryBarrierType::FULL, &sinks[2], p[2], p[4]},
     {std::string_view{"default"}, MemoryBarrierType::PARTIAL, &sinks[3], p[3], p[4]},
   };
   env.assign_ids();
   materialize_repository_wiring(wirings, mgr);
-  auto rank = sirius::pipeline::make_spill_rank(wirings, env.pipelines, mgr);
+  auto order = sirius::pipeline::make_spill_order(wirings, mgr);
 
-  auto const* partition_input = partition_op.get_port("default")->repo;
-  auto const* join_build      = join_op.get_port("build")->repo;
-  auto const* join_probe      = join_op.get_port("default")->repo;
-  CHECK(rank(partition_input) == 0);
-  CHECK(rank(join_build) == 3);
-  CHECK(rank(join_probe) == 3);
-
-  // The join still waits for its probe producer once the build side is done.
-  p[2]->finished = true;
-  CHECK(rank(join_build) == 3);
-  p[3]->finished = true;
-  CHECK(rank(join_build) == -1);
-  CHECK(rank(join_probe) == -1);
-
-  p[0]->finished = true;
-  CHECK(rank(partition_input) == -1);
-
+  auto* partition_input = partition_op.get_port("default")->repo;
+  auto* join_build      = join_op.get_port("build")->repo;
+  auto* join_probe      = join_op.get_port("default")->repo;
   cucascade::shared_data_repository unknown;
-  CHECK(rank(&unknown) == -1);
+  auto sweep = [&] {
+    auto repos = mgr.get_repositories();
+    repos.push_back(&unknown);
+    order(repos);
+    return repos;
+  };
+  using order_t = std::vector<cucascade::shared_data_repository*>;
+
+  // The join waits for the build producer (priority 3); its probe input waits with it.
+  CHECK(sweep() == order_t{join_probe, join_build, partition_input, &unknown});
+
+  // A BUILD_PROBE join probes partitions before its build producer finishes: once it has created
+  // a task its inputs are in use.
+  p[4]->mark_task_created();
+  CHECK(sweep() == order_t{partition_input, &unknown, join_probe, join_build});
+}
+
+TEST_CASE("spill order gates a consumer only on its FULL producers",
+          "[repository_wiring][materializer]")
+{
+  wiring_test_env env;
+  cucascade::shared_data_repository_manager mgr;
+  std::vector<std::shared_ptr<finishable_pipeline>> p;
+  std::vector<sirius::op::test_physical_operator> sinks(4);
+  sirius::op::test_physical_operator partition_op;
+  sirius::op::test_physical_operator join_op;
+  for (size_t i = 0; i < sinks.size(); ++i) {
+    auto pipeline = std::make_shared<finishable_pipeline>(env.build_ctx);
+    sirius_pipeline_build_state build_state;
+    build_state.set_pipeline_sink(*pipeline, &sinks[i], /*pipeline_idx=*/0);
+    if (i == 1) { build_state.add_pipeline_operator(*pipeline, partition_op); }
+    if (i == 3) { build_state.add_pipeline_operator(*pipeline, join_op); }
+    pipeline->set_pipeline_id(i);
+    pipeline->set_priority(static_cast<sirius::exec::queue_priority>(i));
+    p.push_back(pipeline);
+    env.pipelines.push_back(pipeline);
+  }
+  // 0 scan -> 1 partition (FULL); 1 partition (FULL build) and 2 probe (PARTIAL) -> 3 join.
+  std::vector<repository_wiring> wirings = {
+    {std::string_view{"default"}, MemoryBarrierType::FULL, &sinks[0], p[0], p[1]},
+    {std::string_view{"build"}, MemoryBarrierType::FULL, &sinks[1], p[1], p[3]},
+    {std::string_view{"default"}, MemoryBarrierType::PARTIAL, &sinks[2], p[2], p[3]},
+  };
+  env.assign_ids();
+  materialize_repository_wiring(wirings, mgr);
+  auto order = sirius::pipeline::make_spill_order(wirings, mgr);
+
+  auto* partition_input = partition_op.get_port("default")->repo;
+  auto* join_build      = join_op.get_port("build")->repo;
+  auto* join_probe      = join_op.get_port("default")->repo;
+  auto sweep            = [&] {
+    auto repos = mgr.get_repositories();
+    order(repos);
+    return repos;
+  };
+  using order_t = std::vector<cucascade::shared_data_repository*>;
+
+  CHECK(sweep() == order_t{join_probe, join_build, partition_input});
+
+  // The join can start once its build side is done, though its probe producer still runs.
+  p[1]->finished = true;
+  CHECK(sweep() == order_t{partition_input, join_probe, join_build});
+
+  // Ties go in descending (operator id, port).
+  p[0]->finished = true;
+  CHECK(sweep() == order_t{join_probe, join_build, partition_input});
 }

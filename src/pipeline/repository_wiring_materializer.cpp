@@ -23,8 +23,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sirius {
@@ -47,10 +50,30 @@ op::sirius_physical_operator& destination_operator(const repository_wiring& wiri
                                                : dest_pipeline.get_operators()[0].get();
 }
 
-struct producer {
+//! A producer behind a FULL barrier, which the consumer waits for before it can start.
+struct gating_producer {
   std::weak_ptr<sirius_pipeline> pipeline;
-  std::int64_t position;
+  std::int64_t priority;
 };
+
+struct spill_consumer {
+  std::weak_ptr<sirius_pipeline> pipeline;
+  std::vector<gating_producer> gates;
+};
+
+//! -1 when @p consumer is running or can start, else the latest priority it waits for.
+std::int64_t consumer_rank(const spill_consumer& consumer)
+{
+  if (auto pipeline = consumer.pipeline.lock(); pipeline && pipeline->get_tasks_created() > 0) {
+    return -1;
+  }
+  std::int64_t rank = -1;
+  for (const auto& gate : consumer.gates) {
+    auto pipeline = gate.pipeline.lock();
+    if (pipeline && !pipeline->is_pipeline_finished()) { rank = std::max(rank, gate.priority); }
+  }
+  return rank;
+}
 
 }  // namespace
 
@@ -91,47 +114,49 @@ void materialize_repository_wiring(const std::vector<repository_wiring>& wirings
   }
 }
 
-data::data_repository_manager_registry::spill_rank_fn make_spill_rank(
+std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill_order(
   const std::vector<repository_wiring>& wirings,
-  const std::vector<std::shared_ptr<sirius_pipeline>>& pipelines,
   cucascade::shared_data_repository_manager& data_repo_manager)
 {
-  using repository = data::data_repository_manager_registry::repository_type;
+  using repository = cucascade::shared_data_repository;
 
-  std::unordered_map<const sirius_pipeline*, std::int64_t> positions;
-  for (std::size_t i = 0; i < pipelines.size(); ++i) {
-    positions.emplace(pipelines[i].get(), static_cast<std::int64_t>(i));
-  }
-  // A producer outside the scheduled set is treated as running last.
-  auto const position_of = [&](const sirius_pipeline* pipeline) {
-    auto it = positions.find(pipeline);
-    return it == positions.end() ? static_cast<std::int64_t>(pipelines.size()) : it->second;
-  };
-
-  std::unordered_map<const sirius_pipeline*, std::shared_ptr<std::vector<producer>>> producers;
+  std::vector<spill_consumer> consumers;
+  std::unordered_map<const sirius_pipeline*, std::size_t> consumer_index;
+  std::unordered_map<const repository*, std::size_t> repository_consumer;
   for (const auto& wiring : wirings) {
-    auto& list = producers[wiring.dest_pipeline.get()];
-    if (!list) { list = std::make_shared<std::vector<producer>>(); }
-    list->push_back({wiring.source_pipeline, position_of(wiring.source_pipeline.get())});
-  }
-
-  std::unordered_map<const repository*, std::shared_ptr<const std::vector<producer>>> consumers;
-  for (const auto& wiring : wirings) {
+    auto [it, inserted] = consumer_index.try_emplace(wiring.dest_pipeline.get(), consumers.size());
+    if (inserted) { consumers.push_back({wiring.dest_pipeline, {}}); }
+    if (wiring.barrier_type == op::MemoryBarrierType::FULL) {
+      consumers[it->second].gates.push_back(
+        {wiring.source_pipeline,
+         static_cast<std::int64_t>(wiring.source_pipeline->get_priority())});
+    }
     auto const op_id = destination_operator(wiring).get_operator_id();
-    if (auto& repo = data_repo_manager.get_repository(op_id, wiring.port_id)) {
-      consumers.emplace(repo.get(), producers.at(wiring.dest_pipeline.get()));
-    }
+    repository_consumer.emplace(data_repo_manager.get_repository(op_id, wiring.port_id).get(),
+                                it->second);
   }
 
-  return [consumers = std::move(consumers)](const repository* repo) -> std::int64_t {
-    std::int64_t rank = -1;
-    auto it           = consumers.find(repo);
-    if (it == consumers.end()) { return rank; }
-    for (auto const& p : *it->second) {
-      auto pipeline = p.pipeline.lock();
-      if (pipeline && !pipeline->is_pipeline_finished()) { rank = std::max(rank, p.position); }
+  return [consumers           = std::move(consumers),
+          repository_consumer = std::move(repository_consumer)](std::vector<repository*>& repos) {
+    std::vector<std::optional<std::int64_t>> ranks(consumers.size());
+    std::vector<std::pair<std::int64_t, std::size_t>> keyed;
+    keyed.reserve(repos.size());
+    for (std::size_t i = 0; i < repos.size(); ++i) {
+      std::int64_t rank = -1;
+      if (auto it = repository_consumer.find(repos[i]); it != repository_consumer.end()) {
+        auto& cached = ranks[it->second];
+        if (!cached) { cached = consumer_rank(consumers[it->second]); }
+        rank = *cached;
+      }
+      keyed.emplace_back(rank, i);
     }
-    return rank;
+    std::sort(keyed.begin(), keyed.end(), std::greater<>{});
+    std::vector<repository*> ordered;
+    ordered.reserve(repos.size());
+    for (auto const& [rank, i] : keyed) {
+      ordered.push_back(repos[i]);
+    }
+    repos = std::move(ordered);
   };
 }
 

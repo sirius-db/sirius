@@ -16,11 +16,11 @@
 
 #pragma once
 
-#include "data/data_repository_manager_registry.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 #include <cucascade/data/data_repository_manager.hpp>
 
+#include <functional>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -68,20 +68,27 @@ struct repository_wiring {
 void materialize_repository_wiring(const std::vector<repository_wiring>& wirings,
                                    cucascade::shared_data_repository_manager& data_repo_manager);
 
-//! Spill rank for the repositories that `materialize_repository_wiring` created from @p wirings.
+//! Spill order for the repositories that `materialize_repository_wiring` created from @p wirings.
 //!
-//! A repository's batches are next used when its consumer pipeline can run, which is roughly
-//! when the last of that pipeline's producers finishes. The rank is therefore the latest position
-//! in @p pipelines (the scheduling order) among the consumer's unfinished producers, or -1 once
-//! every producer has finished and the consumer can run. A join whose probe side has not been
-//! produced yet thus ranks after the input of a pipeline whose only producer is about to finish.
-//! Repositories not created from @p wirings rank -1.
+//! The returned function sorts a query's repositories, in place, so the ones whose batches are
+//! needed latest come first. A repository's batches are next used when its consumer pipeline
+//! runs. A consumer that has created a task is running, so its inputs rank -1 (in use). A
+//! consumer that has not started waits for its unfinished producers behind FULL barriers; it
+//! ranks at the latest scheduler priority among them (see
+//! `task_creator::compute_pipeline_priorities`; lower runs first), or -1 if there are none. Inputs
+//! behind other barriers are drained while their producer runs, so they do not hold the consumer
+//! back. A join whose build side has not been produced yet thus spills before the input of a
+//! pipeline whose only producer is about to finish. The rank follows the dispatch order, not
+//! task durations, so it only approximates when the consumer actually runs. Ties, and
+//! repositories not created from @p wirings (rank -1), go in descending
+//! `(operator_id, port_id)`, the reverse of the manager's order.
 //!
-//! The function holds only weak references to the pipelines and reads their atomic finished
-//! flags, so a spill sweep can call it from any thread.
-data::data_repository_manager_registry::spill_rank_fn make_spill_rank(
+//! Call after `task_creator::prepare_for_query`: the producers' priorities are read here, on the
+//! calling thread. The function computes each consumer's rank once per call, holds only weak
+//! references to the pipelines and reads their atomic progress counters, so a spill sweep can
+//! call it from any thread.
+std::function<void(std::vector<cucascade::shared_data_repository*>&)> make_spill_order(
   const std::vector<repository_wiring>& wirings,
-  const std::vector<std::shared_ptr<sirius_pipeline>>& pipelines,
   cucascade::shared_data_repository_manager& data_repo_manager);
 
 /**
