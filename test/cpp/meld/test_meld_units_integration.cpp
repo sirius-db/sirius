@@ -21,6 +21,7 @@
 #include "meld/meld_unit.hpp"
 
 #include <catch.hpp>
+#include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
@@ -88,9 +89,8 @@ TEST_CASE_METHOD(MeldUnitsFixture,
                  "Meld runs the filter DuckDB leaves above the scan",
                  "[meld_units][integration]")
 {
-  run_ok("SET disabled_optimizers = 'filter_pushdown';");
+  sirius::test::disabled_optimizers_guard no_pushdown(*con, "filter_pushdown");
   compare_in_meld(over(q6, "lineitem"));
-  run_ok("RESET disabled_optimizers;");
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
@@ -129,10 +129,9 @@ class MeldSpecialValuesFixture : public MeldUnitsFixture {
       "DATE '1994-01-01' + (i % 730)::INTEGER AS d "
       "FROM range(100000) t(i);");
     run_ok("CHECKPOINT;");
-    run_ok("SET disabled_optimizers = 'filter_pushdown';");
   }
 
-  ~MeldSpecialValuesFixture() { con->Query("RESET disabled_optimizers;"); }
+  sirius::test::disabled_optimizers_guard no_pushdown{*con, "filter_pushdown"};
 };
 
 }  // namespace
