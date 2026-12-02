@@ -568,6 +568,7 @@ class plan_builder {
   void emit_measures(sirius::ast::aggregate const& aggregate, std::vector<value>& measures)
   {
     if (aggregate.distinct()) { refuse("Meld does not support DISTINCT aggregates"); }
+    if (!aggregate.order().empty()) { refuse("Meld does not support ordered aggregates"); }
     std::vector<value> args;
     for (auto const& argument : aggregate.arguments()) {
       if (!argument->holds<sirius::ast::reference>()) {

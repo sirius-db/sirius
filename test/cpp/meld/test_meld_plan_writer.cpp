@@ -66,7 +66,7 @@ ast::aggregate aggregate(sirius::aggregate_id id, std::unique_ptr<ast::node> arg
   auto return_type = argument ? f64 : logical_type::make(type_id::BIGINT);
   std::vector<std::unique_ptr<ast::node>> arguments;
   if (argument) { arguments.push_back(std::move(argument)); }
-  return ast::aggregate(id, std::move(arguments), return_type, false);
+  return ast::aggregate(id, std::move(arguments), return_type, false, {});
 }
 
 /// SELECT sum(y), count(*), min(x), max(y) WHERE x < 24 OR y < 0.125, over (x, y), with a
@@ -244,8 +244,11 @@ TEST_CASE("write_meld_plan does not hand Meld an integer sum", "[meld_plan_write
   auto const i32 = logical_type::make(type_id::INTEGER);
   std::vector<std::unique_ptr<ast::node>> arguments;
   arguments.push_back(ref(0, i32));
-  ast::aggregate sum(
-    sirius::aggregate_id::sum, std::move(arguments), logical_type::make(type_id::BIGINT), false);
+  ast::aggregate sum(sirius::aggregate_id::sum,
+                     std::move(arguments),
+                     logical_type::make(type_id::BIGINT),
+                     false,
+                     {});
   sirius::meld::meld_chain chain;
   chain.input_types = {i32};
   chain.aggregates  = {&sum};
