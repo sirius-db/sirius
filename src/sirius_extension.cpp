@@ -151,7 +151,18 @@ bool test_options_enabled() noexcept
   return value != nullptr && std::string_view{value} == "1";
 }
 
-enum class option_visibility { user, internal };
+/// Whether this build registers the settings and functions of distributed execution. A released
+/// extension (SIRIUS_DISTRIBUTION_DEFAULTS) does not: distributed Sirius runs from a source build.
+bool distributed_options_enabled() noexcept
+{
+#ifdef SIRIUS_DISTRIBUTION_DEFAULTS
+  return false;
+#else
+  return true;
+#endif
+}
+
+enum class option_visibility { user, internal, distributed };
 
 template <typename... Args>
 void add_sirius_option(DBConfig& config,
@@ -161,6 +172,7 @@ void add_sirius_option(DBConfig& config,
                        Args&&... args)
 {
   if (visibility == option_visibility::internal && !test_options_enabled()) { return; }
+  if (visibility == option_visibility::distributed && !distributed_options_enabled()) { return; }
   if (visibility == option_visibility::internal) { description = "TEST ONLY: " + description; }
   config.AddExtensionOption(Identifier(name), description, std::forward<Args>(args)...);
 }
@@ -2643,7 +2655,9 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   catalog.CreateTableFunction(transaction, set_session_label_info);
 
   // Lets a distributed gateway restart this worker to join a new set of peers.
-  sirius::exchange::register_worker_control_functions(instance);
+  if (distributed_options_enabled()) {
+    sirius::exchange::register_worker_control_functions(instance);
+  }
 
   // Profiler control functions for nsys --capture-range=cudaProfilerApi
   TableFunction profiler_start(
@@ -4037,19 +4051,24 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             Value::INTEGER(Config::LOG_FLUSH_SECONDS),
                             SetLogFlushSeconds);
 
-  config.AddExtensionOption("sirius_exchange_peers",
-                            "Distributed execution: host:port of every worker's exchange listener, "
-                            "comma-separated in worker order; empty runs in one process",
-                            LogicalType::VARCHAR,
-                            Value(""),
-                            SetExchangePeers);
-  config.AddExtensionOption(
-    "sirius_exchange_worker",
-    "Distributed execution: this process's position in sirius_exchange_peers",
-    LogicalType::UBIGINT,
-    Value::UBIGINT(0),
-    SetExchangeWorker);
-  config.AddExtensionOption(
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_exchange_peers",
+                    "Distributed execution: host:port of every worker's exchange listener, "
+                    "comma-separated in worker order; empty runs in one process",
+                    LogicalType::VARCHAR,
+                    Value(""),
+                    SetExchangePeers);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_exchange_worker",
+                    "Distributed execution: this process's position in sirius_exchange_peers",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(0),
+                    SetExchangeWorker);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
     "sirius_exchange_host_staging",
     "Distributed execution: auto, always or never send the exchange's writes to a peer through "
     "its pinned host mirror instead of NIXL; auto does so where GPUs lack peer access. Set "
@@ -4057,12 +4076,14 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeHostStaging);
-  config.AddExtensionOption("sirius_distributed_query_id",
-                            "Distributed execution: number of the next distributed query, set by "
-                            "a gateway; must increase. 0 numbers queries per process",
-                            LogicalType::UBIGINT,
-                            Value::UBIGINT(0),
-                            SetDistributedQueryId);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_distributed_query_id",
+                    "Distributed execution: number of the next distributed query, set by "
+                    "a gateway; must increase. 0 numbers queries per process",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(0),
+                    SetDistributedQueryId);
 
   config.AddExtensionOption("hash_partition_bytes",
                             "Target size in bytes per hash partition",

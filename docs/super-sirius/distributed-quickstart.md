@@ -43,6 +43,9 @@ pixi run sirius-client            # a DuckDB shell whose statements go to the ga
 `pixi run build-distributed` builds Sirius, which includes NIXL, and the gateway
 (`make -C gateway release`). See [Settings and build](distributed-sirius.md#settings-and-build).
 
+Distributed execution needs a build from source. The released extension (`INSTALL sirius`) does
+not register the settings and functions of distributed execution, so it cannot be a worker.
+
 ## Configure
 
 One file, `~/.sirius/sirius.yaml`, configures every machine when `$HOME` is shared. The launch
@@ -485,6 +488,7 @@ cluster of yours, from this checkout or not, keeps running.
 | `worker <name>'s exchange address 127.x.x.x is a loopback address, which the other workers cannot reach` | The node's name resolves to a loopback address, which happens with `--gateway` and no networks. Pass `--networks` (or set `node.networks`) to pick a routable address |
 | `worker N failed its session setup: ...` | Usually the exchange: the workers could not connect to each other. Check that the exchange ports are open, and `ucx.tls` and `ucx.net_devices` |
 | `Endpoint timeout` in a worker's log | UCX picked an InfiniBand port that the workers cannot connect through. Keep the default `ucx.tls`, or set `ucx.net_devices` |
+| `unrecognized configuration parameter "sirius_exchange_peers"` in a worker's log (or `sirius_exchange_worker`, `sirius_distributed_query_id`) | That worker runs a released Sirius, which has no distributed settings. Build from source with `pixi run build-distributed` |
 | `unknown key sirius.distributed.<key>`, `sirius.distributed.<key> must be a string, a number or a list of them` | Fix that key in `sirius.yaml`; the scripts apply none of the section until it is right. The first message lists the known keys |
 
 `sirius_gateway_status()` has a `last_error` column with each worker's last failure to join, to
