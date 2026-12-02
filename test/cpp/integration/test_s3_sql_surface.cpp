@@ -4848,7 +4848,7 @@ TEST_CASE("S3 Iceberg position deletes apply in their partition and row lineage 
   require_query_ok(con, "SET enable_duckdb_fallback=false");
 
   // A delete stored under fruit=q applies to q.parquet alone: 13 rows, and 10 by sequence
-  // number. Both delete manifests and both data manifests are read from the bucket for that.
+  // number. Both delete manifests and one data manifest are read from the bucket for that.
   auto before = stats();
   CHECK(rows("SELECT count FROM " + scan("position_partition") + " ORDER BY count") ==
         rows_t{{"2"},
@@ -4864,7 +4864,7 @@ TEST_CASE("S3 Iceberg position deletes apply in their partition and row lineage 
                {"12"},
                {"13"},
                {"14"}});
-  CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 4);
+  CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 3);
 
   // b.parquet and b2.parquet store both lineage columns, which the reader takes beside the
   // mapped ones; the other files inherit theirs or have none.
@@ -4883,9 +4883,9 @@ TEST_CASE("S3 Iceberg position deletes apply in their partition and row lineage 
   auto const reason =
     static_cast<std::size_t>(sirius::op::scan::verdict_reason::iceberg_position_order);
   before          = stats();
-  auto const zero = con.Query("SELECT count FROM " + scan("partition_zero"));
+  auto const zero = con.Query("SELECT count FROM " + scan("partition_types"));
   REQUIRE(zero->HasError());
-  CHECK(zero->GetError().find("floating-point partition value of zero") != std::string::npos);
+  CHECK(zero->GetError().find("differ in type") != std::string::npos);
   CHECK(stats().semantic_declines[reason] == before.semantic_declines[reason] + 1);
 }
 

@@ -54,6 +54,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <deque>
 #include <limits>
 #include <map>
@@ -91,13 +93,10 @@ std::string_view without_file_scheme(std::string const& path, std::string& strip
   return stripped;
 }
 
-/// Where a manifest stores one of its entries, as read: the entry's partition tuple, and the
-/// `partition-spec-id` and `partition-spec` of the manifest's header. The header is read only
-/// for a tuple with fields: a spec without fields does not partition.
+/// The partition tuple a manifest stores one of its entries under. A spec without fields has a
+/// tuple without fields.
 struct stored_at {
   duckdb::Value tuple;
-  duckdb::Value spec_id;
-  duckdb::Value spec;
 
   [[nodiscard]] bool has_fields() const
   {
@@ -188,25 +187,10 @@ std::vector<IcebergDeleteFileEntry> read_deletion_vectors_from_manifest(
           " positions this reader will materialize while planning");
       }
       entries.push_back(std::move(entry));
-      stores.push_back({chunk->GetValue(7, i), duckdb::Value{}, duckdb::Value{}});
+      stores.push_back({chunk->GetValue(7, i)});
     }
   }
-  // The spec is in the manifest's header, which is another read of the file: it is made only
-  // for a manifest that stores an entry under a partition.
-  if (std::any_of(stores.begin(), stores.end(), [](auto const& at) { return at.has_fields(); })) {
-    auto header = conn.Query(
-      "SELECT max(value) FILTER (WHERE key = 'partition-spec-id'), "
-      "max(value) FILTER (WHERE key = 'partition-spec') FROM avro_metadata(" +
-      manifest + ")");
-    auto chunk = header && !header->HasError() ? header->Fetch() : nullptr;
-    if (!chunk || chunk->size() != 1)
-      throw std::runtime_error("[iceberg] Failed to read the header of manifest '" + manifest_path +
-                               "': " + (header ? header->GetError() : "null result"));
-    for (auto& at : stores) {
-      at.spec_id = chunk->GetValue(0, 0);
-      at.spec    = chunk->GetValue(1, 0);
-    }
-  }
+
   return entries;
 }
 
@@ -300,11 +284,12 @@ inventory_result read_delete_inventory(
 {
   auto counters = iceberg_counters(context);
   iceberg_metadata_connection metadata_conn(context);
-  auto& conn         = metadata_conn.get();
-  std::string source = "iceberg_metadata('" + escape_sql_string(table_path) + "'";
+  auto& conn            = metadata_conn.get();
+  std::string arguments = "('" + escape_sql_string(table_path) + "'";
   if (snapshot_id.has_value()) {
-    source += ", snapshot_from_id = " + std::to_string(snapshot_id.value());
+    arguments += ", snapshot_from_id = " + std::to_string(snapshot_id.value());
   }
+  auto source = "iceberg_metadata" + arguments;
   bool const extension_checks_uuid =
     !expected_table_uuid.empty() && iceberg_metadata_accepts_expected_table_uuid(context);
   if (extension_checks_uuid) {
@@ -386,6 +371,38 @@ inventory_result read_delete_inventory(
     }
     bytes -= chunk->GetAllocationSize();
     chunk.reset();
+  }
+  // A position delete is compared by the spec its manifest is written under, which the manifest
+  // list names for every manifest. Read here, in the transaction that read the entries.
+  if (std::any_of(result.inventory->entries.begin(),
+                  result.inventory->entries.end(),
+                  [](auto const& entry) { return entry.content == "POSITION_DELETES"; })) {
+    auto listed =
+      conn.Query("SELECT path, partition_spec_id FROM iceberg_manifests" + arguments + ")");
+    if (!listed) throw inventory_query_error("", true);
+    if (listed->HasError()) throw inventory_query_error(listed->GetError(), false);
+    while (auto chunk = listed->Fetch()) {
+      if (chunk->size() == 0) break;
+      for (duckdb::idx_t i = 0; i < chunk->size(); ++i)
+        result.inventory->manifest_specs.emplace(chunk->GetValue(0, i).ToString(),
+                                                 chunk->GetValue(1, i).GetValue<int32_t>());
+    }
+    // The entries and the list are two reads of the table. A list that does not name a manifest
+    // the entries were read from is of a table that replaced this one between them.
+    if (injection == "replaced") result.inventory->manifest_specs.clear();
+    std::string_view named;
+    for (auto const& entry : result.inventory->entries) {
+      if (entry.manifest_path == named) continue;
+      named = entry.manifest_path;
+      if (!result.inventory->manifest_specs.contains(entry.manifest_path))
+        throw inventory_query_error(
+          "the manifest list read for " + table_path + " does not list manifest '" +
+            entry.manifest_path +
+            "', which its entries were read from: the table was replaced between the two reads, "
+            "so its delete files cannot be tied to the bound table",
+          false,
+          /*unconfirmed=*/true);
+    }
   }
   if (counters) {
     auto peak = counters->iceberg_inventory_bytes_peak.load();
@@ -1153,86 +1170,15 @@ bool different_data_files(std::string_view name,
   return first != second && exact_data_files.contains(first) && exact_data_files.contains(second);
 }
 
-void refuse_suffix_named_files(std::span<std::string_view const> names,
-                               std::span<std::string const> scanned_paths,
-                               std::unordered_set<std::string> const& exact_data_files)
-{
-  if (names.empty()) return;
-  auto const basename = [](std::string_view path) {
-    auto const slash = path.find_last_of('/');
-    return slash == std::string_view::npos ? path : path.substr(slash + 1);
-  };
-  // Paths fit one another only when their last components are equal.
-  std::deque<std::string> owned;
-  std::unordered_map<std::string_view, std::vector<std::string_view>> scanned;
-  for (auto const& scanned_path : scanned_paths) {
-    std::string stripped;
-    auto path = without_file_scheme(scanned_path, stripped);
-    if (path.data() != scanned_path.data()) path = owned.emplace_back(std::move(stripped));
-    scanned[basename(path)].push_back(path);
-  }
-  for (auto const name : names) {
-    auto const key   = sirius::io::strip_file_scheme(name);
-    auto const named = scanned.find(basename(key));
-    if (named == scanned.end()) continue;
-    // A scanned path is a data file of the snapshot, so a name that is one of them is too. Any
-    // other data file of the snapshot whose path fits a scanned one is an exact one.
-    std::optional<std::string_view> fitted;
-    bool listed = false;
-    for (auto const path : named->second) {
-      if ((listed = path == key)) break;
-      if (!fitted && same_data_file(key, path) &&
-          !different_data_files(key, path, exact_data_files))
-        fitted = path;
-    }
-    if (!listed && fitted)
-      throw position_order_error("[iceberg] position deletes: '" + std::string(name) +
-                                 "' is not a data file of the snapshot and fits '" +
-                                 std::string(*fitted) +
-                                 "' by path suffix, so whether it names that file is unknown");
-  }
-}
-
 namespace {
 
-/// The order of the position deletes of @p inventory against its data files, or nullopt when it
-/// has none. Throws @ref position_order_error when a position delete or a data file has no data
-/// sequence number, or when a data-file path, or the vectors of one Puffin file, are listed at
-/// two and the answer depends on which.
-std::optional<position_delete_order> order_position_deletes(
+/// The live data files of @p inventory whose path ends in "/" plus another's, and those others,
+/// without a `file:` scheme.
+std::unordered_set<std::string> data_files_ending_in_another(
   iceberg_delete_inventory const& inventory)
 {
-  auto const fail = [](std::string const& what) {
-    return position_order_error("[iceberg] position deletes: " + what);
-  };
-  // Without the number a file cannot be ordered, and a delete applied by path alone could remove
-  // rows a newer file holds.
-  auto const sequence_of = [&](iceberg_delete_inventory::entry const& entry) {
-    if (entry.data_sequence_number < 0)
-      throw fail("'" + entry.file_path +
-                 "' has no data sequence number, so which data files a position delete applies "
-                 "to is unknown");
-    return entry.data_sequence_number;
-  };
-  auto const twice = [&](std::string const& path) {
-    return fail("the inventory lists data file '" + path +
-                "' at two data sequence numbers, so which position deletes apply to it is "
-                "unknown");
-  };
   auto const is_data = [](auto const& entry) { return entry.content == "DATA"; };
-
-  std::optional<position_delete_order> order;
-  auto oldest = std::numeric_limits<int64_t>::max();
-  for (auto const& entry : inventory.entries) {
-    if (entry.content != "POSITION_DELETES") continue;
-    if (!order) order.emplace();
-    auto const sequence = sequence_of(entry);
-    oldest              = std::min(oldest, sequence);
-    if (!duckdb::StringUtil::CIEquals(entry.file_format, "PUFFIN"))
-      order->delete_files.push_back(sequence);
-  }
-  if (!order) return order;
-
+  std::unordered_set<std::string> exact;
   // A scan matches the name a delete gives to the files it reads by path suffix, so the path of
   // one data file also fits a data file whose path ends in "/" plus it. Paths end in one another
   // only when their last components are equal, which the sorted hashes find without keeping a
@@ -1284,11 +1230,51 @@ std::optional<position_delete_order> order_position_deletes(
         if (!listed) listed.emplace(paths.begin(), paths.end());
         auto const ending = path.substr(start);
         if (!listed->contains(ending)) return;
-        order->exact_data_files.emplace(path);
-        order->exact_data_files.emplace(ending);
+        exact.emplace(path);
+        exact.emplace(ending);
       });
     }
   }
+  return exact;
+}
+
+/// The order of the position deletes of @p inventory against its data files, or nullopt when it
+/// has none. Throws @ref position_order_error when a position delete or a data file has no data
+/// sequence number, or when a data-file path, or the vectors of one Puffin file, are listed at
+/// two and the answer depends on which.
+std::optional<position_delete_order> order_position_deletes(
+  iceberg_delete_inventory const& inventory)
+{
+  auto const fail = [](std::string const& what) {
+    return position_order_error("[iceberg] position deletes: " + what);
+  };
+  // Without the number a file cannot be ordered, and a delete applied by path alone could remove
+  // rows a newer file holds.
+  auto const sequence_of = [&](iceberg_delete_inventory::entry const& entry) {
+    if (entry.data_sequence_number < 0)
+      throw fail("'" + entry.file_path +
+                 "' has no data sequence number, so which data files a position delete applies "
+                 "to is unknown");
+    return entry.data_sequence_number;
+  };
+  auto const twice = [&](std::string const& path) {
+    return fail("the inventory lists data file '" + path +
+                "' at two data sequence numbers, so which position deletes apply to it is "
+                "unknown");
+  };
+  auto const is_data = [](auto const& entry) { return entry.content == "DATA"; };
+
+  std::optional<position_delete_order> order;
+  auto oldest = std::numeric_limits<int64_t>::max();
+  for (auto const& entry : inventory.entries) {
+    if (entry.content != "POSITION_DELETES") continue;
+    if (!order) order.emplace();
+    auto const sequence = sequence_of(entry);
+    oldest              = std::min(oldest, sequence);
+    if (!duckdb::StringUtil::CIEquals(entry.file_format, "PUFFIN"))
+      order->delete_files.push_back(sequence);
+  }
+  if (!order) return order;
 
   // Only a data file newer than the oldest delete can be newer than a delete that names it.
   for (auto const& entry : inventory.entries) {
@@ -1326,164 +1312,85 @@ std::optional<position_delete_order> order_position_deletes(
 /// Decides whether a position delete applies to the data file it names.
 class delete_reach {
  public:
-  delete_reach(position_delete_order const& order,
-               std::unordered_set<std::string> const& exact_data_files)
-    : _order(order), _exact_data_files(exact_data_files)
-  {
-  }
-
-  /// Whether a delete stored under @p partition applies to every data file it names.
-  [[nodiscard]] bool always(uint32_t partition) const
-  {
-    return partition == 0 && _order.newer_data_files.empty();
-  }
+  explicit delete_reach(position_delete_order const& order) : _order(order) {}
 
   /// False when a delete at data sequence number @p sequence, stored under @p partition, does
-  /// not apply to @p data_file: the file is in another partition, or it is newer than the
-  /// delete. A name that is not the path of a kept file is matched to them as a delete key is
-  /// matched to a scanned file, by path suffix. When a file it may name that way decides the
-  /// answer, this throws @ref position_order_error.
-  bool applies(std::string const& data_file, int64_t sequence, uint32_t partition)
+  /// not apply to @p data_file: the name is no live data file, or the file is in another
+  /// partition or newer than the delete.
+  [[nodiscard]] bool applies(std::string const& data_file,
+                             int64_t sequence,
+                             uint32_t partition) const
   {
     auto const name = sirius::io::strip_file_scheme(data_file);
-    if (partition != 0) {
-      auto const& stored = _order.data_partitions;
-      auto const listed  = stored.find(name);
-      if (listed == stored.end()) {
-        // No live data file of a partition that holds a delete has this path, and an exact
-        // target is a file of another partition whatever else its name fits.
-        if (_exact_data_files.contains(name)) return false;
-        if (auto const* file =
-              fits(_stored_by_basename, stored, name, [](auto const&) { return true; }))
-          throw position_order_error("[iceberg] position deletes: '" + data_file + "' may name '" +
-                                     file->first +
-                                     "' by path suffix, so whether the delete is stored under "
-                                     "that file's partition is unknown");
-        return false;
-      }
-      if (listed->second != partition) return false;
-    }
-    auto const& newer = _order.newer_data_files;
-    if (auto const listed = newer.find(name); listed != newer.end())
-      return listed->second <= sequence;
-    // An exact target absent from the newer-file map predates or ties every live delete.
-    if (_exact_data_files.contains(name)) return true;
-    if (auto const* file = fits(_newer_by_basename, newer, name, [&](auto const& kept) {
-          return kept.second > sequence;
-        }))
-      throw position_order_error("[iceberg] position deletes: '" + data_file + "' may name '" +
-                                 file->first +
-                                 "' by path suffix, a data file newer than the delete, so "
-                                 "whether the delete applies is unknown");
-    return true;
+    auto const file = _order.data_files.find(name);
+    if (file == _order.data_files.end() || file->second != partition) return false;
+    auto const newer = _order.newer_data_files.find(name);
+    return newer == _order.newer_data_files.end() || newer->second <= sequence;
   }
 
  private:
-  template <typename Value>
-  using by_basename = std::optional<
-    std::unordered_map<std::string_view, std::vector<std::pair<std::string const, Value> const*>>>;
-
-  static std::string_view basename(std::string_view path)
-  {
-    auto const slash = path.find_last_of('/');
-    return slash == std::string_view::npos ? path : path.substr(slash + 1);
-  }
-
-  /// The first of @p files that @p accepts and whose path @p name fits by path suffix.
-  template <typename Value, typename Accepts>
-  static std::pair<std::string const, Value> const* fits(
-    by_basename<Value>& index,
-    std::unordered_map<std::string, Value> const& files,
-    std::string_view name,
-    Accepts const& accepts)
-  {
-    if (files.empty()) return nullptr;
-    if (!index) {
-      index.emplace();
-      for (auto const& file : files)
-        (*index)[basename(file.first)].push_back(&file);
-    }
-    auto const named = index->find(basename(name));
-    if (named == index->end()) return nullptr;
-    for (auto const* file : named->second)
-      if (accepts(*file) && same_data_file(name, file->first)) return file;
-    return nullptr;
-  }
-
   position_delete_order const& _order;
-  std::unordered_set<std::string> const& _exact_data_files;
-  by_basename<int64_t> _newer_by_basename;
-  by_basename<uint32_t> _stored_by_basename;
 };
 
 /// Numbers the partitions that hold a table's position deletes, from 1: one per spec and
-/// partition tuple. A delete stored under a spec that does not partition has number 0.
+/// partition tuple. A spec without partition fields has one partition.
 class delete_partitions {
  public:
-  /// The number of the partition a position delete is stored under; a partition seen for the
-  /// first time takes the next one.
-  uint32_t of_delete(stored_at const& at, std::string const& file, std::string const& manifest)
+  /// The number of the partition a position delete of spec @p spec_id is stored under; a
+  /// partition seen for the first time takes the next one.
+  uint32_t of_delete(stored_at const& at, int32_t spec_id, std::string const& manifest)
   {
-    // A tuple without fields is one of a spec without fields, which does not partition. Nor
-    // does a spec whose transforms are all `void`.
-    if (!at.has_fields()) return 0;
-    int32_t spec_id = 0;
-    bool partitions = false;
-    try {
-      spec_id    = spec_id_of(at.spec_id);
-      partitions = spec_partitions(at.spec.ToString());
-    } catch (std::exception const& error) {
-      throw unreadable(file, manifest, error.what());
-    }
-    if (!partitions) return 0;
-    // DuckDB's Iceberg reader takes -0.0 and +0.0 for one partition, while the spec compares
-    // their bit patterns. A delete stored under either zero is left to DuckDB.
-    for (auto const& value : duckdb::StructValue::GetChildren(at.tuple))
-      if (!value.IsNull() && value.type().IsFloating() && value.GetValue<double>() == 0)
-        throw position_order_error("[iceberg] position deletes: '" + file +
-                                   "' is stored under a floating-point partition value of zero");
-    same_type(_types.emplace(spec_id, at.tuple.type()).first->second, at.tuple, spec_id, manifest);
-    auto const [number, fresh] = _numbers[spec_id].emplace(at.tuple, _count + 1);
+    auto const tuple = at.has_fields() ? at.tuple : duckdb::Value();
+    same_type(_types.emplace(spec_id, tuple.type()).first->second, tuple, spec_id, manifest);
+    auto const [number, fresh] = _numbers[spec_id].emplace(compared(tuple), _count + 1);
     if (fresh) ++_count;
     return number->second;
   }
 
-  /// The number of the partition a data file is stored in, or 0 when no position delete is
-  /// stored there.
-  uint32_t of_data_file(duckdb::Value const& spec,
-                        duckdb::Value const& tuple,
-                        std::string const& file,
-                        std::string const& manifest) const
+  /// Whether a data file of spec @p spec_id needs its tuple to be numbered: a delete of that
+  /// spec is stored under a tuple with fields.
+  [[nodiscard]] bool reads_tuples(int32_t spec_id) const
   {
-    int32_t spec_id = 0;
-    try {
-      spec_id = spec_id_of(spec);
-    } catch (std::exception const& error) {
-      throw unreadable(file, manifest, error.what());
-    }
+    auto const type = _types.find(spec_id);
+    return type != _types.end() && type->second.id() == duckdb::LogicalTypeId::STRUCT;
+  }
+
+  /// The number of the partition a data file of spec @p spec_id is stored in under @p tuple, or
+  /// 0 when no position delete is stored there.
+  [[nodiscard]] uint32_t of_data_file(int32_t spec_id,
+                                      duckdb::Value const& tuple  = duckdb::Value(),
+                                      std::string const& manifest = {}) const
+  {
     auto const numbers = _numbers.find(spec_id);
     if (numbers == _numbers.end()) return 0;
     same_type(_types.at(spec_id), tuple, spec_id, manifest);
-    auto const number = numbers->second.find(tuple);
+    auto const number = numbers->second.find(compared(tuple));
     return number == numbers->second.end() ? 0 : number->second;
   }
 
-  /// Whether every delete numbered so far is stored under a spec that does not partition.
-  [[nodiscard]] bool empty() const { return _numbers.empty(); }
-
  private:
-  static int32_t spec_id_of(duckdb::Value const& value)
+  /// @p tuple as the specification compares it: a floating-point field by its bits, so that the
+  /// two zeros differ, with every NaN as one.
+  static duckdb::Value compared(duckdb::Value const& tuple)
   {
-    if (value.IsNull()) throw std::invalid_argument("its header names no partition spec");
-    return value.GetValue<int32_t>();
+    if (tuple.IsNull() || tuple.type().id() != duckdb::LogicalTypeId::STRUCT) return tuple;
+    auto const& fields = duckdb::StructType::GetChildTypes(tuple.type());
+    auto const& values = duckdb::StructValue::GetChildren(tuple);
+    duckdb::child_list_t<duckdb::Value> bits;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      auto value = values[i];
+      if (value.type().IsFloating()) {
+        auto const number = value.IsNull() ? 0.0 : value.GetValue<double>();
+        value             = value.IsNull()
+                              ? duckdb::Value(duckdb::LogicalType::BIGINT)
+                              : duckdb::Value::BIGINT(std::bit_cast<int64_t>(
+                      std::isnan(number) ? std::numeric_limits<double>::quiet_NaN() : number));
+      }
+      bits.emplace_back(fields[i].first, std::move(value));
+    }
+    return duckdb::Value::STRUCT(std::move(bits));
   }
-  static position_order_error unreadable(std::string const& file,
-                                         std::string const& manifest,
-                                         std::string const& why)
-  {
-    return position_order_error("[iceberg] position deletes: where manifest '" + manifest +
-                                "' stores '" + file + "' cannot be read: " + why);
-  }
+
   /// Tuples of one spec are compared as values, which needs one type for all of them.
   static void same_type(duckdb::LogicalType const& first,
                         duckdb::Value const& tuple,
@@ -1546,6 +1453,10 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
   std::map<std::pair<std::string, std::string>, size_t> expanded_vectors;
 
   result.position_order = order_position_deletes(inventory);
+  // The scan matches the name a delete or an equality plan gives to its files by path suffix:
+  // it is told which data files that cannot tell apart.
+  if (result.position_order || result.equality_plan)
+    result.exact_data_files = data_files_ending_in_another(inventory);
   // The (manifest, path) of each expanded vector, and the data sequence number the inventory
   // gives that pair: what orders a vector against the data file it names.
   std::vector<std::pair<std::string, std::string>> vector_keys;
@@ -1642,97 +1553,126 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
   }
 
   if (result.position_order) {
-    auto& order = *result.position_order;
-    // The partition each position delete is stored under.
+    auto& order     = *result.position_order;
+    auto const fail = [](std::string const& what) {
+      return position_order_error("[iceberg] position deletes: " + what);
+    };
+    // A delete applies within its partition: the spec its manifest is written under, which the
+    // manifest list names, and the tuple the manifest stores it under.
+    auto const spec_of = [&](std::string const& manifest) {
+      auto const listed = inventory.manifest_specs.find(manifest);
+      if (listed == inventory.manifest_specs.end())
+        throw fail("the manifest list names no partition spec for manifest '" + manifest + "'");
+      return listed->second;
+    };
     delete_partitions partitions;
     std::vector<uint32_t> vector_partitions;
     for (std::size_t i = 0; i < vector_keys.size(); ++i)
-      vector_partitions.push_back(
-        partitions.of_delete(vector_stores[i], vector_keys[i].second, vector_keys[i].first));
+      vector_partitions.push_back(partitions.of_delete(
+        vector_stores[i], spec_of(vector_keys[i].first), vector_keys[i].first));
     for (auto const& key : file_keys) {
       auto const stored = file_stores.find(key);
       if (stored == file_stores.end())
-        throw position_order_error("[iceberg] position deletes: manifest '" + key.first +
-                                   "' does not list '" + key.second +
-                                   "' as live, which the inventory lists there");
+        throw fail("manifest '" + key.first + "' does not list '" + key.second +
+                   "' as live, which the inventory lists there");
       order.delete_partitions.push_back(
-        partitions.of_delete(stored->second, key.second, key.first));
+        partitions.of_delete(stored->second, spec_of(key.first), key.first));
     }
 
-    // The data manifests are read only for a delete stored under a spec that partitions: it
-    // applies to the data files of its partition, and theirs is in no other place. A data file
-    // is kept when a delete shares its partition. Each manifest must list the live data files
-    // the inventory lists there and no other: one that is missed would read as a file of
-    // another partition and keep the rows a delete removes.
-    if (!partitions.empty()) {
-      std::deque<std::string> stripped;
-      std::unordered_map<std::string_view, std::string_view> listed;
-      std::set<std::string_view> manifests;
-      for (auto const& row : inventory.entries) {
-        if (row.content != kContentDataFile) continue;
-        std::string without;
-        auto path = without_file_scheme(row.file_path, without);
-        if (path.data() != row.file_path.data()) path = stripped.emplace_back(std::move(without));
-        if (!listed.emplace(path, row.manifest_path).second)
-          throw position_order_error("[iceberg] position deletes: the inventory lists data file '" +
-                                     row.file_path +
-                                     "' twice, so which entry a delete stored under a partition "
-                                     "applies to is unknown");
-        manifests.insert(row.manifest_path);
+    // Every live data file with its partition. Under a spec without partition fields the spec
+    // is the partition. A data manifest is read for its tuples only when a delete is stored
+    // under a tuple of its spec. Such a manifest must list the live data files the inventory
+    // lists there and no other: one that is missed would read as a file of another partition
+    // and keep the rows a delete removes.
+    struct tuple_read {
+      std::string_view manifest;
+      std::size_t file;
+    };
+    std::deque<std::string> stripped;
+    std::unordered_map<std::string_view, tuple_read> listed;
+    std::map<std::string_view, int32_t> manifests;
+    // The partition of each data entry, in inventory order. The entries of a manifest follow
+    // one another, so its spec is looked up once.
+    std::vector<uint32_t> numbers;
+    numbers.reserve(data_files);
+    std::string_view listing;
+    int32_t listing_spec = 0;
+    bool reads_tuples    = false;
+    uint32_t spec_alone  = 0;
+    for (auto const& row : inventory.entries) {
+      if (row.content != kContentDataFile) continue;
+      if (row.manifest_path != listing) {
+        listing      = row.manifest_path;
+        listing_spec = spec_of(row.manifest_path);
+        reads_tuples = partitions.reads_tuples(listing_spec);
+        spec_alone   = reads_tuples ? 0 : partitions.of_data_file(listing_spec);
       }
-      for (auto const manifest : manifests) {
-        if (auto counters = iceberg_counters(context)) ++counters->iceberg_dv_manifest_reads;
-        auto const name    = std::string(manifest);
-        auto const literal = "'" + escape_sql_string(name) + "'";
-        auto const failed  = [&](std::string const& why) {
-          return position_order_error("[iceberg] position deletes: manifest '" + name +
-                                      "' could not be read for its partitions: " + why);
-        };
-        auto rows = conn.Submit(
-          "SELECT data_file.file_path, data_file.\"partition\", "
-          "(SELECT value FROM avro_metadata(" +
-          literal + ") WHERE key = 'partition-spec-id') FROM read_avro(" + literal +
-          ") WHERE status <> 2");
-        if (!rows || rows->HasError()) throw failed(rows ? rows->GetError() : "null result");
-        duckdb::QueryResultStream<> stream(std::move(rows));
-        while (auto chunk = stream.Fetch()) {
-          if (chunk->size() == 0) break;
-          for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
-            auto const file = chunk->GetValue(0, i).ToString();
-            std::string without;
-            auto const found = listed.find(without_file_scheme(file, without));
-            if (found == listed.end() || found->second != manifest)
-              throw position_order_error("[iceberg] position deletes: manifest '" + name +
-                                         "' lists '" + file +
-                                         "' as live, which the inventory does not list there");
-            if (auto const partition =
-                  partitions.of_data_file(chunk->GetValue(2, i), chunk->GetValue(1, i), file, name))
-              order.data_partitions.emplace(std::string(found->first), partition);
-            listed.erase(found);
-          }
+      numbers.push_back(spec_alone);
+      if (!reads_tuples) continue;
+      std::string without;
+      auto path = without_file_scheme(row.file_path, without);
+      if (path.data() != row.file_path.data()) path = stripped.emplace_back(std::move(without));
+      if (!listed.emplace(path, tuple_read{row.manifest_path, numbers.size() - 1}).second)
+        throw fail("the inventory lists data file '" + row.file_path +
+                   "' twice, so which entry a delete stored under a partition applies to is "
+                   "unknown");
+      manifests.emplace(row.manifest_path, listing_spec);
+    }
+    for (auto const& [manifest, spec] : manifests) {
+      if (auto counters = iceberg_counters(context)) ++counters->iceberg_dv_manifest_reads;
+      auto const name   = std::string(manifest);
+      auto const failed = [&](std::string const& why) {
+        return fail("manifest '" + name + "' could not be read for its partitions: " + why);
+      };
+      auto rows =
+        conn.Submit("SELECT data_file.file_path, data_file.\"partition\" FROM read_avro('" +
+                    escape_sql_string(name) + "') WHERE status <> 2");
+      if (!rows || rows->HasError()) throw failed(rows ? rows->GetError() : "null result");
+      duckdb::QueryResultStream<> stream(std::move(rows));
+      while (auto chunk = stream.Fetch()) {
+        if (chunk->size() == 0) break;
+        for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
+          auto const file = chunk->GetValue(0, i).ToString();
+          std::string without;
+          auto const found = listed.find(without_file_scheme(file, without));
+          if (found == listed.end() || found->second.manifest != manifest)
+            throw fail("manifest '" + name + "' lists '" + file +
+                       "' as live, which the inventory does not list there");
+          numbers[found->second.file] = partitions.of_data_file(spec, chunk->GetValue(1, i), name);
+          listed.erase(found);
         }
-        if (stream.HasError()) throw failed(stream.GetError());
       }
-      if (!listed.empty())
-        throw position_order_error("[iceberg] position deletes: the inventory lists '" +
-                                   std::string(listed.begin()->first) + "' in manifest '" +
-                                   std::string(listed.begin()->second) +
-                                   "', which does not list it as live");
+      if (stream.HasError()) throw failed(stream.GetError());
+    }
+    if (!listed.empty())
+      throw fail("the inventory lists '" + std::string(listed.begin()->first) + "' in manifest '" +
+                 std::string(listed.begin()->second.manifest) +
+                 "', which does not list it as live");
+    // Nothing views the paths any longer, so the order takes them from the inventory.
+    std::size_t file = 0;
+    for (auto& row : inventory.entries) {
+      if (row.content != kContentDataFile) continue;
+      std::string without;
+      auto const path          = without_file_scheme(row.file_path, without);
+      auto const [kept, fresh] = order.data_files.emplace(
+        path.data() == row.file_path.data() ? std::move(row.file_path) : std::move(without),
+        numbers[file]);
+      if (!fresh && kept->second != numbers[file])
+        throw fail("data file '" + kept->first +
+                   "' is listed in two partitions, so which position deletes apply to it is "
+                   "unknown");
+      ++file;
     }
 
-    // The scan matches a delete's name to its files by path suffix: it is told which data
-    // files that cannot tell apart.
-    result.exact_data_files = std::move(order.exact_data_files);
-
-    // A deletion vector applies as any position delete does: to the data file it names when
-    // that file is not newer than it and is in its partition.
-    delete_reach reach(order, result.exact_data_files);
+    // A deletion vector applies as any position delete does: to the live data file it names
+    // when that file is not newer than it and is in its partition.
+    delete_reach reach(order);
     auto& vectors    = result.deletion_vector_entries;
     std::size_t kept = 0;
     for (std::size_t i = 0; i < vectors.size(); ++i) {
-      if (!reach.always(vector_partitions[i]) && !reach.applies(vectors[i].referenced_data_file,
-                                                                vector_sequences.at(vector_keys[i]),
-                                                                vector_partitions[i]))
+      if (!reach.applies(vectors[i].referenced_data_file,
+                         vector_sequences.at(vector_keys[i]),
+                         vector_partitions[i]))
         continue;
       if (kept != i) vectors[kept] = std::move(vectors[i]);
       ++kept;
@@ -1975,9 +1915,9 @@ void materialize_positional_deletes(duckdb::ClientContext& context,
   if (!files.positional_delete_files.empty()) {
     SIRIUS_LOG_INFO("[iceberg] Loading {} positional-delete file(s).",
                     files.positional_delete_files.size());
-    // A delete file is filtered only when one of the data files it names can be out of its reach.
+    // A delete file's positions are kept for the data files it applies to.
     std::optional<delete_reach> reach;
-    if (files.position_order) reach.emplace(*files.position_order, files.exact_data_files);
+    if (files.position_order) reach.emplace(*files.position_order);
     for (std::size_t file = 0; file < files.positional_delete_files.size(); ++file) {
       auto const& del_path = files.positional_delete_files[file];
       if (auto counters = iceberg_counters(context)) ++counters->iceberg_delete_payload_loads;
@@ -1985,15 +1925,11 @@ void materialize_positional_deletes(duckdb::ClientContext& context,
       std::function<bool(std::string const&)> applies_to;
       if (reach) {
         auto const& order = *files.position_order;
-        // An order a test assembles may name no partitions: its deletes apply in every one.
-        auto const partition =
-          order.delete_partitions.empty() ? uint32_t{0} : order.delete_partitions.at(file);
-        if (!reach->always(partition)) {
-          applies_to = [&reach, partition, sequence = order.delete_files.at(file)](
-                         std::string const& data_file) {
-            return reach->applies(data_file, sequence, partition);
-          };
-        }
+        applies_to        = [&reach,
+                      partition = order.delete_partitions.at(file),
+                      sequence  = order.delete_files.at(file)](std::string const& data_file) {
+          return reach->applies(data_file, sequence, partition);
+        };
       }
       read_positional_delete_file(context, del_path, applies_to, out_map);
     }
@@ -2359,9 +2295,9 @@ std::shared_ptr<const IcebergDeleteData> read_iceberg_delete_data_uncached(
     return data;
   }
 
+  data->exact_data_files = discovery.exact_data_files;
   if (has_pos_deletes) {
     materialize_positional_deletes(context, discovery, data->positional_deletes);
-    data->exact_data_files = discovery.exact_data_files;
   }
   if (has_eq_deletes) {
     if (!discovery.equality_plan)
