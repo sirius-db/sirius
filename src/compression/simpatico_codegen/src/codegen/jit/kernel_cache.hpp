@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -75,6 +76,20 @@ class KernelCache {
                                                              const std::string& entry_symbol,
                                                              const CompileOptions& opts = {});
 
+  /**
+   * @brief get_or_compile_plain for another compiler, whose `request` and `environment` digests
+   *        are framed under a domain of its own.
+   *
+   * `environment` is called only on a disk lookup, and `build` only when neither the in-memory
+   * table nor the disk cache holds the module. `source` is kept for diagnostics.
+   */
+  std::shared_ptr<const CompiledKernel> get_or_build(
+    const detail::Digest& request,
+    const std::function<detail::Digest()>& environment,
+    const std::string& entry_symbol,
+    const std::string& source,
+    const std::function<std::shared_ptr<const CompiledModule>()>& build);
+
   /** @brief Returns the number of compiled sources the in-memory table holds. */
   std::size_t size() const;
 
@@ -106,11 +121,15 @@ class KernelCache {
 
   class InFlightRegistration;
 
-  // A disk record is accepted once `entry_symbol` resolves from it: the CUDA driver validates an
-  // image only then. Kernels requested from the module later are not part of that check.
-  Module get_or_compile_module(const std::string& source,
-                               const std::string& entry_symbol,
-                               const CompileOptions& opts);
+  // The module of the request `key`: from the in-memory table, from a request for the same key
+  // already under way, from the disk cache, or from `build`. A disk record is accepted once
+  // `entry_symbol` resolves from it: the CUDA driver validates an image only then. Kernels
+  // requested from the module later are not part of that check.
+  Module get_or_build_module(const detail::Digest& key,
+                             const std::function<detail::Digest()>& environment,
+                             const std::string& entry_symbol,
+                             const std::string& source,
+                             const std::function<Module()>& build);
 
   mutable std::mutex mu_;
   std::atomic<std::uint64_t> generation_{0};

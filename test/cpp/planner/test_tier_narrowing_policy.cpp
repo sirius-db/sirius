@@ -20,7 +20,7 @@
  *        trees: the per-column verdict rule (transport keeps, narrow-domain comparisons rescue,
  *        boundary restores veto, evaluator restores retract), the exact eligibility mirrors of
  *        the propagation cases (hash-join keys and payload maps, the grouped-aggregate ladder,
- *        DELIM_JOIN sub-trees, unmodeled boundaries), host-tier invisibility, multi-scan
+ *        unmodeled boundaries), host-tier invisibility, multi-scan
  *        independence, and the pass-pipeline composition over a Q1-shaped tree.
  */
 
@@ -32,7 +32,6 @@
 #include "expression/value.hpp"
 #include "helper/logical_type.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
-#include "op/sirius_physical_delim_join.hpp"
 #include "op/sirius_physical_dense_count_join.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
@@ -41,6 +40,7 @@
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
+#include "utils/test_physical_operator.hpp"
 
 #include <cudf/types.hpp>
 
@@ -241,20 +241,25 @@ std::unique_ptr<sirius::ast::node> make_aggregate_expression(uint32_t input_idx,
 {
   std::vector<std::unique_ptr<sirius::ast::node>> arguments;
   arguments.push_back(make_reference(input_idx));
-  return std::make_unique<sirius::ast::node>(sirius::ast::aggregate{
-    function, std::move(arguments), sirius::logical_type::make(sirius::type_id::BIGINT), distinct});
+  return std::make_unique<sirius::ast::node>(
+    sirius::ast::aggregate{function,
+                           std::move(arguments),
+                           sirius::logical_type::make(sirius::type_id::BIGINT),
+                           distinct,
+                           /*order=*/{}});
 }
 
-// A HASH_GROUP_BY over @p child grouping on @p group_columns with one @p function per entry of
-// @p aggregate_input_columns; output layout is [keys..., aggregates...].
+// A HASH_GROUP_BY over @p child grouping on @p group_columns with `functions[i]` over
+// `aggregate_input_columns[i]`; output layout is [keys..., aggregates...].
 duckdb::unique_ptr<sirius::op::sirius_physical_grouped_aggregate> make_grouped_aggregate(
   std::vector<uint32_t> group_columns,
   std::vector<uint32_t> aggregate_input_columns,
   duckdb::unique_ptr<sirius_physical_operator> child,
-  duckdb::vector<duckdb::GroupingSet> grouping_sets = {},
-  sirius::aggregate_id function                     = sirius::aggregate_id::sum,
-  bool distinct                                     = false)
+  duckdb::vector<duckdb::GroupingSet> grouping_sets,
+  std::vector<sirius::aggregate_id> const& functions,
+  bool distinct = false)
 {
+  REQUIRE(functions.size() == aggregate_input_columns.size());
   duckdb::vector<sirius::logical_type> output_types;
   duckdb::vector<std::unique_ptr<sirius::ast::node>> groups;
   for (auto const group_idx : group_columns) {
@@ -262,9 +267,10 @@ duckdb::unique_ptr<sirius::op::sirius_physical_grouped_aggregate> make_grouped_a
     groups.push_back(make_reference(group_idx));
   }
   duckdb::vector<std::unique_ptr<sirius::ast::node>> expressions;
-  for (auto const input_idx : aggregate_input_columns) {
+  for (std::size_t i = 0; i < aggregate_input_columns.size(); ++i) {
     output_types.push_back(sirius::logical_type::make(sirius::type_id::BIGINT));
-    expressions.push_back(make_aggregate_expression(input_idx, function, distinct));
+    expressions.push_back(
+      make_aggregate_expression(aggregate_input_columns[i], functions[i], distinct));
   }
   auto aggregate = duckdb::make_uniq<sirius::op::sirius_physical_grouped_aggregate>(
     std::move(output_types),
@@ -277,6 +283,24 @@ duckdb::unique_ptr<sirius::op::sirius_physical_grouped_aggregate> make_grouped_a
     duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES);
   aggregate->children.push_back(std::move(child));
   return aggregate;
+}
+
+// The same with one @p function for every input.
+duckdb::unique_ptr<sirius::op::sirius_physical_grouped_aggregate> make_grouped_aggregate(
+  std::vector<uint32_t> group_columns,
+  std::vector<uint32_t> aggregate_input_columns,
+  duckdb::unique_ptr<sirius_physical_operator> child,
+  duckdb::vector<duckdb::GroupingSet> grouping_sets = {},
+  sirius::aggregate_id function                     = sirius::aggregate_id::sum,
+  bool distinct                                     = false)
+{
+  std::vector<sirius::aggregate_id> const functions(aggregate_input_columns.size(), function);
+  return make_grouped_aggregate(std::move(group_columns),
+                                std::move(aggregate_input_columns),
+                                std::move(child),
+                                std::move(grouping_sets),
+                                functions,
+                                distinct);
 }
 
 // A two-column scan of `types` carried as `physical`, filtered by the column-versus-column
@@ -477,6 +501,31 @@ TEST_CASE("tier_narrowing_policy - grouped-aggregate keys keep narrow only when 
     REQUIRE(retracted == 0);
     REQUIRE(plan->children[0]->get_physical_types() ==
             std::vector<cudf::data_type>{k_int8, k_int8});
+  }
+
+  SECTION("FIRST makes the aggregate ineligible")
+  {
+    // The mirror of the propagation ladder's FIRST section: no transport for the key, so both
+    // columns retract.
+    auto plan = make_grouped_aggregate(
+      {0}, {1}, make_integer_scan(2, {k_int8, k_int8}), {}, sirius::aggregate_id::first);
+
+    sirius::planner::apply_tier_narrowing_policy(*plan);
+
+    REQUIRE(!plan->children[0]->has_physical_overrides());
+  }
+
+  SECTION("FIRST beside SUM makes the aggregate ineligible")
+  {
+    auto plan = make_grouped_aggregate({0},
+                                       {1, 2},
+                                       make_integer_scan(3, {k_int8, k_int8, k_int8}),
+                                       {},
+                                       {sirius::aggregate_id::first, sirius::aggregate_id::sum});
+
+    sirius::planner::apply_tier_narrowing_policy(*plan);
+
+    REQUIRE(!plan->children[0]->has_physical_overrides());
   }
 
   SECTION("COUNT_VALID does not constrain a counted group key")
@@ -793,67 +842,17 @@ TEST_CASE("tier_narrowing_policy - pair verdicts track the shared eligibility pr
   }
 }
 
-TEST_CASE("tier_narrowing_policy - unmodeled operators and DELIM_JOIN sub-trees are boundaries",
+TEST_CASE("tier_narrowing_policy - an unmodeled operator above the carrier retracts it",
           "[tier_narrowing_policy]")
 {
-  SECTION("an unmodeled operator above the carrier retracts it")
-  {
-    auto boundary = duckdb::make_uniq<sirius_physical_operator>(
-      SiriusPhysicalOperatorType::TOP_N, integer_types(1), /*estimated_cardinality=*/1);
-    boundary->children.push_back(make_integer_scan(1, {k_int8}));
-    duckdb::unique_ptr<sirius_physical_operator> plan = std::move(boundary);
+  auto boundary = duckdb::make_uniq<sirius::op::test_physical_operator>(
+    SiriusPhysicalOperatorType::TOP_N, integer_types(1), /*estimated_cardinality=*/1);
+  boundary->children.push_back(make_integer_scan(1, {k_int8}));
+  duckdb::unique_ptr<sirius_physical_operator> plan = std::move(boundary);
 
-    sirius::planner::apply_tier_narrowing_policy(*plan);
+  sirius::planner::apply_tier_narrowing_policy(*plan);
 
-    REQUIRE(!plan->children[0]->has_physical_overrides());
-  }
-
-  SECTION("a hash join as a DELIM_JOIN sub-root awards no payload transport")
-  {
-    // Propagation restores every child of the sub-root in place, so these payloads never cross
-    // the sub-root join narrow; the would-be transport of its output map must not rescue them.
-    auto sub_join = make_hash_join(duckdb::JoinType::INNER,
-                                   make_integer_scan(2, {k_int8, k_int8}),
-                                   make_integer_scan(2, {k_int8, k_int16}),
-                                   duckdb_integer_types(4));
-    auto delim    = duckdb::make_uniq<sirius::op::sirius_physical_delim_join>(
-      SiriusPhysicalOperatorType::LEFT_DELIM_JOIN,
-      integer_types(4),
-      std::move(sub_join),
-      duckdb::vector<duckdb::const_reference<sirius_physical_operator>>{},
-      /*estimated_cardinality=*/1,
-      duckdb::optional_idx());
-    delim->children.push_back(make_integer_scan(1, {k_int8}));
-    duckdb::unique_ptr<sirius_physical_operator> plan = std::move(delim);
-
-    sirius::planner::apply_tier_narrowing_policy(*plan);
-
-    auto const& delim_ref = plan->Cast<sirius::op::sirius_physical_delim_join>();
-    REQUIRE(!delim_ref.join->children[0]->has_physical_overrides());
-    REQUIRE(!delim_ref.join->children[1]->has_physical_overrides());
-    REQUIRE(!plan->children[0]->has_physical_overrides());
-  }
-
-  SECTION("DELIM_JOIN sub-tree survivors retract")
-  {
-    auto delim = duckdb::make_uniq<sirius::op::sirius_physical_delim_join>(
-      SiriusPhysicalOperatorType::LEFT_DELIM_JOIN,
-      integer_types(1),
-      make_integer_scan(1, {k_int8}),
-      duckdb::vector<duckdb::const_reference<sirius_physical_operator>>{},
-      /*estimated_cardinality=*/1,
-      duckdb::optional_idx());
-    delim->distinct_root = make_integer_scan(1, {k_int8});
-    delim->children.push_back(make_integer_scan(1, {k_int8}));
-    duckdb::unique_ptr<sirius_physical_operator> plan = std::move(delim);
-
-    sirius::planner::apply_tier_narrowing_policy(*plan);
-
-    auto const& delim_ref = plan->Cast<sirius::op::sirius_physical_delim_join>();
-    REQUIRE(!delim_ref.join->has_physical_overrides());
-    REQUIRE(!delim_ref.distinct_root->has_physical_overrides());
-    REQUIRE(!plan->children[0]->has_physical_overrides());
-  }
+  REQUIRE(!plan->children[0]->has_physical_overrides());
 }
 
 TEST_CASE("tier_narrowing_policy - verdicts are per scan and per origin", "[tier_narrowing_policy]")

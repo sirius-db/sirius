@@ -24,8 +24,6 @@
 // headers -- parquet_gpu_ingestible.hpp pulls in DuckDB, which a benchmark has
 // no business including.
 
-#include "io/sirius_datasource.hpp"
-
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_schema.hpp>
@@ -36,6 +34,8 @@
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
+
+#include <cucascade/cudf/datasource.hpp>
 
 #include <memory>
 #include <span>
@@ -48,7 +48,7 @@ namespace sirius::op::scan {
 /// @c row_group_slice that materialization actually needs, without dragging in
 /// the estimate/accounting ones.
 struct parquet_source {
-  std::shared_ptr<io::sirius_datasource> datasource;
+  std::shared_ptr<cucascade::io::datasource> datasource;
   std::shared_ptr<cudf::io::parquet::FileMetaData const> metadata;
   std::vector<cudf::size_type> row_group_indices;
 };
@@ -88,14 +88,14 @@ class column_chunk_range_cache {
 ///
 /// Takes one of two routes, picked from what the backend says it wants:
 ///
-///   bulk    - when every source's backend reports @c prefers_bulk_io().  Each
-///             source's column chunks are read in a single vectored device
-///             request straight into their own device buffers, and the table is
-///             decoded from those buffers by the hybrid scan reader —
-///             @c hybrid_scan_reader for one source, @c hybrid_scan_multifile
-///             for several.  One round trip per file for the whole split
-///             instead of one per chunk, which is what makes this worth doing
-///             against an object store.
+///   bulk    - when every source's backend reports @c prefers_bulk_io().  One
+///             logical vectored read per source, straight into that source's
+///             own device buffers; the backend may serve it from cache or split
+///             it into physical reads.  The table is decoded from those buffers
+///             by the hybrid scan reader — @c hybrid_scan_reader for one
+///             source, @c hybrid_scan_multifile for several.  Handing over a
+///             source's ranges together is what lets an object-store backend
+///             fuse them and keep its connections busy.
 ///
 ///   general - otherwise.  cudf::io::read_parquet over the datasources and
 ///             their pre-parsed footers, which reads as it decodes.

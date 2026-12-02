@@ -27,9 +27,13 @@
 // produces a column that names what it actually read.
 
 #include "operator/operator_test_utils.hpp"
+#include "operator/operator_type_traits.hpp"
 #include "operator/partition_test_utils.hpp"
+#include "utils/data_utils.hpp"
+#include "utils/test_physical_operator.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/table/table.hpp>
 
 #include <rmm/mr/per_device_resource.hpp>
@@ -204,6 +208,40 @@ TEST_CASE("a rowid becomes its columns again, in the batch's own order", "[late_
   REQUIRE(read_back<std::int32_t>(restored->get_column(0).view()) == payload);
 }
 
+TEST_CASE("a carrier passing the port may arrive as strings in some batches",
+          "[late_mat][port][dictionary_carrier]")
+{
+  auto const stream = ::cuda::stream_ref{cudaStream_t{}};
+  auto const mr     = rmm::mr::get_current_device_resource_ref();
+  fake_entry pin({300, 150, 200}, stream);
+
+  auto schema     = riding_schema();
+  schema[0]       = cudf::data_type{cudf::type_id::DICTIONARY32};
+  auto const pair = make_defer_pair(schema, {1, 2}, schema, {1, 2}, {pin.origin(0), pin.origin(1)});
+  REQUIRE(pair.valid());
+
+  std::vector<std::uint64_t> const rowids{420, 7, 300, 0};
+  auto const strings = sirius::test::vector_to_cudf_column<
+    sirius::test::operator_utils::gpu_type_traits<sirius::test::operator_utils::string_tag>>(
+    std::vector<std::string>{"a", "b", "a", "c"});
+  auto const dictionary =
+    cudf::dictionary::encode(strings->view(), cudf::data_type{cudf::type_id::INT32});
+
+  for (auto const* carried : {dictionary.get(), strings.get()}) {
+    auto batch   = riding_batch(rowids, std::vector<std::int32_t>(rowids.size(), 0), stream);
+    auto columns = batch->release();
+    columns[0]   = std::make_unique<cudf::column>(carried->view(), stream, mr);
+    cudf::table const riding(std::move(columns));
+    REQUIRE(port_directive_matches(pair.port, riding.view()));
+
+    auto const restored = materialize_at_port(pair.port, riding.view(), stream, mr);
+    cudaStreamSynchronize(stream.get());
+    CHECK(restored->get_column(0).type() == carried->type());
+    std::vector<std::int32_t> expect(rowids.begin(), rowids.end());
+    CHECK(read_back<std::int32_t>(restored->get_column(1).view()) == expect);
+  }
+}
+
 TEST_CASE("a batch of another shape is declined, not materialized", "[late_mat][port]")
 {
   auto const stream = ::cuda::stream_ref{cudaStream_t{}};
@@ -240,7 +278,7 @@ TEST_CASE(
     sirius::logical_type::make(sirius::type_id::INTEGER),
     sirius::logical_type::make(sirius::type_id::BIGINT),
     sirius::logical_type::make(sirius::type_id::BIGINT)};
-  auto scan = duckdb::make_uniq<sirius_physical_operator>(
+  auto scan = duckdb::make_uniq<sirius::op::test_physical_operator>(
     SiriusPhysicalOperatorType::TABLE_SCAN, scan_types, 4);
   auto* scan_ptr                                    = scan.get();
   duckdb::unique_ptr<sirius_physical_operator> tree = std::move(scan);
@@ -277,7 +315,8 @@ TEST_CASE(
       std::vector<sirius::op::scan::binding>{}));
   auto* endpoint_ptr = endpoint.get();
   endpoint->children.push_back(std::move(projection));
-  sirius_physical_operator later_reader(SiriusPhysicalOperatorType::HASH_GROUP_BY, port_types, 4);
+  sirius::op::test_physical_operator later_reader(
+    SiriusPhysicalOperatorType::HASH_GROUP_BY, port_types, 4);
   later_reader.children.push_back(std::move(endpoint));
   sirius::planner::sirius_physical_plan_generator::set_parent_ops(later_reader, nullptr);
 
@@ -483,7 +522,8 @@ TEST_CASE("decode history survives restoration and keeps conditioned rows out of
     channel,
     sirius::op::scan::consumer_config{},
     sirius::op::scan::identity_bindings(types.size()));
-  sirius_physical_operator scan(sirius::op::SiriusPhysicalOperatorType::TABLE_SCAN, types, 4);
+  sirius::op::test_physical_operator scan(
+    sirius::op::SiriusPhysicalOperatorType::TABLE_SCAN, types, 4);
   sirius::op::scan::sirius_physical_dynamic_filter endpoint(types, 4, consumer);
   REQUIRE(sirius::planner::install_deferral(
     scan,

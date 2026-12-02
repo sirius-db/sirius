@@ -122,7 +122,7 @@ The alternative order is part of the ABI: `std::variant` indexes by position and
 | `function_call` | `sirius::ast::function_call` | Named function (`YEAR`, `UPPER`, `concat`, etc.) and arithmetic (`a + b`, `-x`) — `sirius::function_id` enum |
 | `aggregate` | `sirius::ast::aggregate` | Aggregate function (`SUM`, `COUNT`, etc.) — `sirius::aggregate_id` enum |
 
-**Translation boundary:** `sirius::ast::from_duckdb(expr)` produces a `sirius::ast::node` from a `duckdb::Expression`. This happens once at plan time in the plan builders (and at the scan boundary for pushdown filters); the resulting node is owned by the operator and never re-translated.
+**Translation boundary:** `sirius::ast::from_duckdb(expr)` produces a `sirius::ast::node` from a `duckdb::Expression`. This happens once at plan time in the plan builders (and at the scan boundary for pushdown filters); the resulting node is owned by the operator and never re-translated. A cast between equal DuckDB types that DuckDB bound to a no-op, and that no other rule declines, translates to its child: DuckDB can wrap a literal argument in one (for example a `LIKE` pattern), which the evaluator must still see as a constant.
 
 **Key files:**
 
@@ -377,7 +377,7 @@ The evaluator raises `sirius::invalid_input_exception` for a SQL error it detect
 
 The evaluator's contract relative to DuckDB, which new operators and tests use as their oracle:
 
-1. **Never raise for rows a Row-exact Guard excludes.** CASE, COALESCE and TRY never raise for a row on an operation in a branch that the row does not select. `NVRTC_JIT` also raises for an AND or OR operand that can raise exactly on the rows where DuckDB evaluates it: in an AND or OR reached from the root of a filter predicate or a CASE WHEN condition only through AND and OR, which DuckDB evaluates with `Select`, a later operand counts only on the rows the earlier ones leave undecided (for AND, only where all of them are TRUE); anywhere else every such operand counts on every row, as does every IN list value that can raise, in any position. Among the filters of a Filter Set, a filter counts only on the rows that no other filter of the set excludes, in whatever order they were written. Under `NVRTC_JIT` all of this holds whether one kernel computes the guard and the guarded operation or not: the Overflow Poison of a Nested Kernel reaches the guard as a Poison Mask (see "Poison Scopes" above). TRY guards only inside a kernel; the materialize path does not evaluate it. Two things still compute a guarded branch over every row and may detect such an error there: the `MATERIALIZE` and cuDF AST strategies, and, under every strategy, a materialize-path operation that checks its whole input itself (`abs` and negation of a signed minimum, DATE arithmetic, the checked timestamp and DECIMAL casts, the HUGEINT range checks). Under `NVRTC_JIT` such an operation runs only where no kernel computes it. CPU Replay then returns DuckDB's value; where replay is not available (`enable_duckdb_fallback = false`, an Amazon S3 source, a refused replay), the query fails.
+1. **Never raise for rows a Row-exact Guard excludes.** CASE, COALESCE and TRY never raise for a row on an operation in a branch that the row does not select. `NVRTC_JIT` also raises for an AND or OR operand that can raise exactly on the rows where DuckDB evaluates it: in an AND or OR reached from the root of a filter predicate or a CASE WHEN condition only through AND and OR, which DuckDB evaluates with `Select`, a later operand counts only on the rows the earlier ones leave undecided (for AND, only where all of them are TRUE); anywhere else every such operand counts on every row, as does every IN list value that can raise, in any position. Among the filters of a Filter Set, a filter counts only on the rows that no other filter of the set excludes, in whatever order they were written. Under `NVRTC_JIT` all of this holds whether one kernel computes the guard and the guarded operation or not: the Overflow Poison of a Nested Kernel reaches the guard as a Poison Mask (see "Poison Scopes" above). TRY guards only inside a kernel; the materialize path does not evaluate it. A materialize-path operation that checks its whole input itself (`abs` and negation of a signed minimum, division, DATE arithmetic, the checked timestamp and DECIMAL casts, the HUGEINT range checks) throws instead of reporting Overflow Poison, under every strategy; under `NVRTC_JIT` such an operation runs only where no kernel computes it. A CASE, a COALESCE, and the AND or OR of a FILTER operator's predicate on the materialize path then evaluate again row-selectively (see "Conditional evaluation and row-dependent errors" below), so the query still completes on the GPU. Two guards have no such retry: one inside a kernel whose guarded operation is a Materialization Boundary that throws, and a Filter Set. There CPU Replay returns DuckDB's value; where replay is not available (`enable_duckdb_fallback = false`, an Amazon S3 source, a refused replay), the query fails.
 2. **Raise when an Evaluated Operation overflows** and no guard suppresses it, even if the final value is NULL. TRY_CAST turns only its own conversion failure into NULL; an overflow inside its input still raises.
 3. **Errors that depend on DuckDB's run-time choices may return a value.** Such choices include: DuckDB runs the filters it pushed into a scan cheapest first by a static estimate and skips row groups by zone map, and a LIMIT stops reading input early. Where DuckDB raises only because of such a choice, Sirius may return a value. Among the filters of a scan that is every query in which a filter overflows only on rows excluded by a filter that DuckDB's estimate puts after it: DuckDB raises, every time for the same data and plan, and Sirius returns the rows. No GPU error occurs, so no CPU Replay runs and the rows are the result under every setting. The estimate (`ExpressionHeuristics::Cost`) grows with the width of the column and with every operation on it. It puts the comparison of an integer column with a constant before an integer cast or an `abs` compared with a constant, and after such a cast or `abs` the comparison of a DOUBLE or VARCHAR column, a LIKE, two comparisons on one column, an IN or NOT IN, and any other function call. `CAST(p AS INTEGER) = 100 AND s = 'Alpha'` therefore raises in DuckDB in both written orders when the cast overflows on a row that `s = 'Alpha'` excludes, and so does the same cast with `e < 1.0` over a DOUBLE, with `r <> 3 AND r < 5`, or after `upper(s) = 'ALPHA'`. Sirius returns the rows, as DuckDB does once a zone map of the second column skips the row group or the second filter is a cheaper one. `test_gpu_execution_nvrtc_filter_set.cpp` holds these queries, so a change of DuckDB's estimate or of what it pushes into a scan fails a test. DuckDB's `Select` itself never reorders the AND and OR operands of a FILTER operator or CASE WHEN condition when one of them can raise, so there the written order is exact.
 
@@ -403,6 +403,77 @@ SQL integration tests check results with `GpuExecutionFixture::expect_result_mat
 
 `coalesce` is materialized via `cudf::replace_nulls` iteratively across children: the first child is materialized (scalars are lifted to a column); each subsequent child replaces the residual nulls in the running result. Children are only evaluated when the running result still has nulls. The result is wrapped via `materialize_as_ast_column` so COALESCE composes inside AST-capable parents. `cudf_ast_op_count` returns 0 — `coalesce` always takes the materialize-only path.
 
+### Conditional evaluation and row-dependent errors
+
+DuckDB evaluates a CASE branch only on the rows that select it. A WHEN sees the rows no earlier
+WHEN matched (NULL does not match), a THEN sees the rows its WHEN matched, and ELSE sees the rest.
+A COALESCE argument sees the rows that every earlier argument left NULL. A branch therefore never
+raises an error for a row it does not produce, as in `CASE WHEN n = 1 THEN a + n ELSE a END` where
+`a + n` overflows on rows with other `n`.
+
+`case_expr` and `coalesce` first evaluate eagerly as described above: every CASE branch, and every
+COALESCE argument while nulls remain, over the whole batch. Checked operations reject the batch
+when any row is invalid. They raise `sirius::invalid_input_exception`, or
+`sirius::not_implemented_exception` when DuckDB must produce the error. A branch whose type the
+GPU cannot map, such as a hand-written `error()`, raises `duckdb::InvalidInputException`. On any of
+these, `with_selective_retry` releases the eager pass's temporaries and evaluates the expression
+again with DuckDB's semantics:
+
+- `evaluate_on_selected_rows` compacts the referenced input columns to the rows of a BOOL8 mask
+  and evaluates the branch in a child `expression_evaluator`. The parent's AST tree, temporaries
+  and caches stay intact, and the result has the branch's declared type.
+- A branch that no row reaches is not evaluated, as in DuckDB, so even an expression the GPU
+  cannot evaluate at all may sit there. A CASE stops at the first WHEN that no row reaches.
+- `cudf::boolean_mask_scatter` writes each branch's rows into the result.
+
+Only the outermost conditional retries. A conditional nested in an eager pass runs eagerly and
+leaves its error to the enclosing retry, and one nested in a selective pass runs selectively at
+once. Nested conditionals therefore cost at most one eager and one selective pass at any depth;
+retrying at every level would double the work per level.
+
+An error from this second pass is legitimate and propagates. A query that succeeds eagerly pays
+nothing for the retry, and a new checked operation is covered without a list of fallible
+operations. Other exceptions, such as out-of-memory, propagate without a retry, and so does an
+error over an input without columns, which cannot carry a row count. The eager pass tests an
+`error()` THEN's WHEN on every row, which is exact only for the first WHEN, so a CASE with an
+`error()` THEN after its first WHEN evaluates selectively at once. Only hand-written SQL produces
+one. Tests are tagged `[conditional_errors]`.
+
+In a predicate, DuckDB's Select evaluates an AND operand only on the rows every earlier operand
+passed, and an OR operand only on the rows none passed. Predicates are FILTER conditions and
+WHEN conditions. DuckDB keeps the plan's operand order whenever an operand can raise. So
+`WHERE b - c <> -1 AND n // (b - c) > 1` never divides on a row where `b - c` is -1. The GPU
+matches this in two places:
+
+- `evaluate_predicate` evaluates an AND or OR at the top of a predicate eagerly. If that raises
+  one of the errors above, it evaluates each operand on its rows through
+  `evaluate_on_selected_rows`, and each operand is itself a predicate. The result reads false for
+  rows that do not pass, where an eager AND or OR may read NULL; a predicate does not tell the two
+  apart.
+- A CASE evaluates its WHENs as predicates when it retries. `select()` evaluates its predicate
+  this way only after `enable_short_circuit()`, which the FILTER operator calls.
+
+Scans leave it off. DuckDB orders a scan's filters by estimated cost, and Sirius does not
+reproduce that order. Short-circuiting in another order could return rows where DuckDB raises an
+error. A scan evaluates its predicate as a Filter Set instead (see "SQL errors" above), which
+under `NVRTC_JIT` keeps Overflow Poison only on the rows no other filter excludes. Outside predicates DuckDB evaluates every AND and OR operand on every row, and so does the
+GPU, as in a projection's `SELECT b - c <> -1 AND n // (b - c) > 1`. BETWEEN and IN evaluate every
+operand on every row in both, too.
+
+The planner lowers `agg(x) FILTER (WHERE f)` to `agg(CASE WHEN f THEN x ELSE NULL END)`. DuckDB
+instead computes `x` and `f` on every row and filters afterwards, so their errors raise for rows the
+FILTER drops. The planner marks this CASE `eager`. An eager CASE evaluates its WHEN as a value
+rather than a predicate, evaluates every branch on every row, and does not retry. A CASE inside `x`
+still retries on its own, as DuckDB evaluates it lazily.
+
+DuckDB also computes a derived table's columns on every row in their own projection, so in
+`SELECT CASE WHEN n < 100 THEN x ELSE a END FROM (SELECT a, n, a + n AS x FROM t)` the sum `a + n`
+raises for every row. [Projection folding](physical-plan-generation.md#projection-folding) would
+substitute `a + n` into the THEN, where it sees only some rows. It therefore keeps an inner
+expression other than a column or a constant in its own projection when the outer one reads it in
+a slot that may skip rows: a THEN, an ELSE, a WHEN after the first, a COALESCE argument after the
+first, or an AND or OR operand after the first inside a WHEN.
+
 Handlers that read an operand as a column evaluate it with `evaluate_as_column`, which broadcasts
 a scalar result to the input's row count. These are the date parts (including `millisecond` and
 `microsecond`), `date_trunc`, `round`, the string functions `strlen`, `length`, `upper`, `lower`,
@@ -413,6 +484,15 @@ all-constant calls: statistics propagation reduces `coalesce(<non-null constant>
 constant after constant folding has run, so `month(coalesce(DATE '2020-02-01', d))` reaches the
 GPU as `month(DATE '2020-02-01')`.
 Parameters that must be constants, such as a `LIKE` pattern or `substring` bounds, stay scalars.
+
+`date_trunc` must return the type DuckDB declares: a microsecond `TIMESTAMP`. A DATE input
+normally uses cuDF's day-resolution `TIMESTAMP_DAYS` type. If that type reaches a parent
+`CASE` or `COALESCE`, it cannot be combined with a TIMESTAMP branch.
+
+For a DATE input, every GPU-supported unit is a day or finer, so truncation does not change
+the date. The evaluator converts it to a `TIMESTAMP` with `cast_date_to_timestamp`, which
+preserves infinities. For a TIMESTAMP input, it uses `cudf::datetime::floor_datetimes` to
+round to the requested unit.
 
 `in_list` covers the full numeric set (INT8–INT64, UINT8–UINT64, BOOL8, FLOAT, DOUBLE, DECIMAL32/64/128, all TIMESTAMP precisions, DATE) plus VARCHAR. BOOL8 dispatches via `uint8_t` because `std::vector<bool>::data()` is deleted. `x IN (a, b)` follows SQL semantics: TRUE on any match, otherwise NULL if `x` or any list entry is NULL, otherwise FALSE; NOT IN negates that.
 
@@ -448,31 +528,35 @@ The current contract matches DuckDB: signed epoch ticks reserve exactly `+MAX` a
 normalize their temporal values to this representation before using these helpers;
 the helpers do not depend on DuckDB types or a frontend identity.
 
-`cast_to_microseconds_checked()` converts second, millisecond, and nanosecond
-columns to microseconds. It checks finite values before multiplying, preserves
-infinity, and rounds nanoseconds to the nearest microsecond with ties away from the
-epoch, as DuckDB's `TryCastTimestampBase` does for every precision decrease (the
-`NVRTC_JIT` kernels apply the same rule to every fine-to-coarse timestamp cast, and like DuckDB
-they fail a cast to TIMESTAMP_S or TIMESTAMP_MS whose rounded value does not convert back to a
-microsecond timestamp, which happens within 0.28 s of either end of the range for seconds and
-within 0.31 ms for milliseconds; TRY_CAST returns NULL there). Overflow raises
-`sirius::invalid_input_exception`; reading the overflow result synchronizes the
-supplied stream. The cast evaluator dispatches to this helper for semantic casts.
+`cast_timestamp_checked()` converts a timestamp column to every finer precision
+(seconds to milliseconds, microseconds, or nanoseconds; milliseconds to
+microseconds or nanoseconds; microseconds to nanoseconds) and nanoseconds to
+microseconds. It checks finite values before multiplying, preserves infinity, and
+rounds nanoseconds to the nearest microsecond with ties away from the epoch.
+Overflow raises `sirius::invalid_input_exception`; reading the overflow result
+synchronizes the supplied stream. `has_checked_timestamp_cast()` names the casts it
+implements, and the cast evaluator dispatches to this helper for semantic casts
+among them. The other casts to a coarser precision use `cudf::cast`, which
+neither applies DuckDB's rounding nor preserves infinity.
+The `NVRTC_JIT` kernels round every fine-to-coarse timestamp cast to the nearest coarse tick
+with ties away from the epoch, and like DuckDB they fail a cast to TIMESTAMP_S or TIMESTAMP_MS
+whose rounded value does not convert back to a microsecond timestamp, which happens within
+0.28 s of either end of the range for seconds and within 0.31 ms for milliseconds; TRY_CAST
+returns NULL there.
 
 `finite_mask()` returns a nullable boolean column for DATE or any timestamp
 precision. Both checked conversion and millisecond/microsecond extraction use it,
 so sentinel handling has one implementation. The evaluator boundary regressions
-are tagged `[timestamp_bounds]`; SQL extraction comparisons against DuckDB are
-tagged `[timestamp_extraction]`.
+are tagged `[timestamp_bounds]`; SQL comparisons against DuckDB are tagged
+`[timestamp_extraction]` for extraction and `[timestamp_cast]` for precision casts.
 
 ### HUGEINT
 
 HUGEINT is carried as cuDF DECIMAL128 with scale 0, an exact 128-bit integer with the layout of
 `duckdb::hugeint_t`; its constants are `sirius::decimal128` values with scale 0. Like DECIMAL
 (`logical_type::has_fixed_point_carrier`), HUGEINT arithmetic is materialized rather than lowered
-to the cuDF AST. `//` and `%` with a HUGEINT result run on the GPU only by a nonzero constant
-divisor (cuDF leaves a zero divisor's row undefined, where DuckDB raises an error), and other
-divisors stay on the CPU. A cast from HUGEINT to a narrower integer or DECIMAL first checks the
+to the cuDF AST. `//` and `%` accept column divisors on the GPU after the checks described below.
+A cast from HUGEINT to a narrower integer or DECIMAL first checks the
 column's range and throws `not_implemented_exception` when a value does not fit, so the query falls
 back and DuckDB raises its conversion error (or returns NULL under `TRY_CAST`). Such casts never
 lower to the AST, whose integer casts wrap (`ast_supports_cast`); a cast to DOUBLE does. A cast to
@@ -484,8 +568,9 @@ The helper uses a libcudf JIT transform with public CCCL overflow helpers and er
 collection; DATE inputs are bitcast to day counts without copying. Scalar operands
 use one-row columns broadcast by `cudf::scalar_column_view`, with the output row
 count passed explicitly so scalar-only and empty inputs retain the input shape.
-Offsets preserve NULLs and infinity and reject finite overflow or infinity-sentinel
-collisions. Date differences widen both day counts before subtraction and return
+Offsets preserve NULLs and infinity and reject finite overflow, infinity-sentinel
+collisions, and day counts below -infinity (`INT32_MIN`) as input or result, like
+DuckDB. Date differences widen both day counts before subtraction and return
 BIGINT. These operations materialize under every evaluator strategy; standalone
 cuDF AST translation declines them because it cannot implement the checks.
 The existing reference evaluator restores compressed operands before execution.
@@ -496,6 +581,29 @@ DECIMAL-to-integer casts round to the nearest integer, with ties away from zero,
 destination range. NULLs remain NULL. On overflow, `TRY_CAST` returns NULL and `CAST` replays on
 the CPU. A UHUGEINT result above UINT64 also replays on the CPU, including under `TRY_CAST`.
 Tests are tagged `[decimal_integer_cast]`.
+
+### Division and modulo
+
+`//` and `%` check valid operand pairs for zero divisors and signed-minimum/-1 pairs before
+calling cuDF. NULLs in either operand suppress the check for that row. A zero divisor triggers CPU
+replay, which preserves DuckDB's `error_on_division_by_zero` setting. So does a signed-minimum/-1
+pair under `//`, whose quotient overflows and raises in DuckDB. Its remainder is 0, so `%` stays on
+the GPU and matches DuckDB: when such a pair occurs without a zero divisor, the kernel divides by 1
+wherever the divisor is -1, which leaves every remainder unchanged. A guarded
+`CASE WHEN b = 0 THEN NULL ELSE a // b END` stays on the GPU: the division is retried on the rows
+that ELSE selects (see [Conditional evaluation](#conditional-evaluation-and-row-dependent-errors)).
+With fallback disabled, the GPU reports the unsupported exceptional pair without executing it.
+`TRY(...)` continues to use plan-time CPU fallback.
+
+Integer column divisors, including HUGEINT, first use an exact non-NULL range reduction. A minimum
+above zero or a maximum below -1 rules out both exceptional divisors and skips the row checks.
+Inconclusive ranges retain the exact checks, including their paired-NULL semantics.
+
+A proven nonzero constant divisor other than -1 can use the existing cuDF AST path. Other divisors
+materialize under every evaluation strategy; the standalone translator declines them as well, so
+join and scan predicates cannot bypass the checks. The shared `ast_supports_function` predicate
+keeps those decisions aligned. Ordinary floating-point `/` retains its existing route. Regression
+tests are tagged `[checked_division]`.
 
 ### Arity and negation
 
@@ -516,8 +624,13 @@ from the operand's, stay on the CPU. `negate` is an AST breaker. Tests are tagge
 `round_floating_point` (`src/cuda/sirius_round_floating_point.cu`), one elementwise kernel that
 reproduces DuckDB's `RoundOperatorPrecision`: the value is rounded in double precision as
 `round(x * 10^n) / 10^n`, or `round(x / 10^-n) * 10^-n` for negative `n`, with ties away from
-zero. A non-finite result yields the input for `n >= 0` and 0 for `n < 0`. The output is bit
-identical to DuckDB. The precision must be a constant INTEGER.
+zero. For `n` from 1 to 22 the product `x * 10^n` can round onto a midpoint that `x` itself is not
+on: `2.675 * 100` is `267.5` while the stored `2.675` is just below it. The kernel then takes the
+product's rounding error from `fma(x, 10^n, -product)` and rounds to the side the exact product
+lies on, so `round(2.675::DOUBLE, 2)` is `2.67`; a zero error is a true tie and rounds away from
+zero. The product is computed with `__dmul_rn` so that nvcc cannot contract it into a fused
+multiply-add. A non-finite result yields the input; a negative `n` whose `10^-n` overflows rounds
+finite values to 0. The output is bit identical to DuckDB. The precision must be a constant INTEGER.
 DECIMAL and integer inputs and a column precision fall back to the CPU at plan time.
 
 ### Absolute value
@@ -594,6 +707,7 @@ This is used by `sirius_physical_hash_join` in MIXED_JOIN mode to pass the condi
 | `src/expression_evaluator/expression_evaluator.hpp` | Main evaluator class |
 | `src/expression_evaluator/expression_evaluator.cpp` | Driver: strategy dispatch, AST tree management, temp lifetimes |
 | `src/expression_evaluator/specializations/*.cpp` | Per-Sirius-AST-alternative dispatch (comparison, case, function, …) |
+| `src/expression_evaluator/selective_evaluation.cpp` | Selective retry of CASE, COALESCE, and a predicate's AND and OR on row subsets |
 | `src/expression_evaluator/expression_evaluator_strategy.hpp` | `expression_evaluator_strategy` enum + string conversions |
 | `src/expression_evaluator/ast_supported_types.hpp` | AST-eligible cast targets and functions (`supported_ast_cast_types`, `supported_ast_functions`) |
 | `src/expression_evaluator/gpu_expression_translator_internal.hpp` | Sirius AST → cuDF AST translator (mixed joins, parquet pushdown) |

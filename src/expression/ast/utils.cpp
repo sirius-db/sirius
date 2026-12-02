@@ -77,7 +77,7 @@ std::unique_ptr<node> rebuild(node const& src, Xform const& xform)
           cases.push_back(case_expr::when_then{xform(wt.when_), xform(wt.then_)});
         }
         return std::make_unique<node>(
-          case_expr{std::move(cases), xform(alt.else_), alt.return_type()});
+          case_expr{std::move(cases), xform(alt.else_), alt.return_type(), alt.eager});
       } else if constexpr (std::is_same_v<T, cast>) {
         return std::make_unique<node>(
           cast{xform(alt.child), alt.target_type, alt.try_cast, alt.kind});
@@ -96,7 +96,8 @@ std::unique_ptr<node> rebuild(node const& src, Xform const& xform)
         return std::make_unique<node>(aggregate{alt.function(),
                                                 rebuild_children(alt.arguments(), xform),
                                                 alt.return_type(),
-                                                alt.distinct()});
+                                                alt.distinct(),
+                                                alt.order()});
       } else {
         static_assert(sizeof(T) == 0,
                       "Unhandled sirius::ast alternative in rebuild(node) — add an arm "

@@ -1,7 +1,7 @@
 ---
 name: benchmark
 description: >
-  Run TPC-H benchmarks on Super Sirius or DuckDB CPU baseline — either the regular per-query
+  Run TPC-H or scale_bench benchmarks on Super Sirius or DuckDB CPU baseline — regular per-query
   timing/validation run, or the TPC-H official power run + throughput run (RF1/RF2 refresh
   functions reporting Power@Size / Throughput@Size / QphH@Size). Generate data, execute queries,
   validate results, and compare timings. Trigger when the user mentions benchmarking, TPC-H,
@@ -14,38 +14,38 @@ disable-model-invocation: true
 
 You are running SQL benchmarks for Sirius, a GPU-accelerated SQL query engine built on DuckDB. This skill manages data generation, benchmark execution across two engines (Super Sirius, DuckDB CPU), and result comparison.
 
-Currently this skill covers **TPC-H only**. TPC-DS support has been removed from this skill for now and will be added back later.
+This skill covers **TPC-H and scale_bench** through the existing Python runner.
+TPC-DS retains separate scripts and is outside this skill's current workflow.
 
-## Step 0 — Choose the Benchmark Type (ask first)
+## Choose the Benchmark Type
 
-Before anything else, ask the user (via `AskUserQuestion`) which benchmark they want:
+Use the request to select the workflow. Ask only if the choice remains ambiguous:
 
-- **Regular benchmark**: the per-query timing + GPU-vs-CPU validation runner
-  (`performance_test.py`), running the 22 TPC-H queries × N iterations against a parquet or
-  `.duckdb` dataset, optionally pinned. Follow **Workflow H-B** and complete "Before Running the
-  Regular Benchmark".
-- **TPC-H official (power + throughput run)**: the spec-style refresh-function benchmark
-  (`tpch_power_throughput.py`) that interleaves the RF1 (insert) and RF2 (delete) refresh
-  functions with the query streams and reports Power@Size / Throughput@Size / QphH@Size. Follow
-  **Workflow H-C** and complete "Before Running the Official Run".
+- **Regular benchmark**: per-query timing and GPU-vs-CPU validation with
+  `performance_test.py`: TPC-H is the default (Workflow H-B); select
+  `--benchmark scale_bench` for the named scale workloads (Workflow S-A).
+- **TPC-H official (power + throughput run)**: refresh functions and Power@Size /
+  Throughput@Size / QphH@Size with `tpch_power_throughput.py` (Workflow H-C).
 
-The "Two Engines", "GPU-Compatible Queries", and "Identifying GPU Fallback and Errors" sections
-below apply to both. Do not start either run before completing that path's confirmation gate.
+The official power/throughput workflow is TPC-H-only. Do not apply its scale
+factors, refresh functions, or QphH metrics to scale_bench.
 
 ## Two Engines
 
 | Engine | Entry Point | Config | TPC-H Runner |
 |--------|-------------|--------|--------------|
-| **Super Sirius** | `gpu_execution("...")` | **Requires** `SIRIUS_CONFIG_FILE` | `performance_test.py --engine gpu` (or `both`) |
-| **DuckDB CPU** | Raw SQL (no GPU wrapping) | Unsets `SIRIUS_CONFIG_FILE` | `performance_test.py --engine cpu` (or `both`) |
+| **Super Sirius** | Normal SQL with `gpu_execution=true` | Optional for regular runs | `performance_test.py --engine gpu` (or `both`) |
+| **DuckDB CPU** | Raw SQL (no GPU wrapping) | No explicit `LOAD` | `performance_test.py --engine cpu` (or `both`) |
 
 **Config file behavior:**
-- Super Sirius: `SIRIUS_CONFIG_FILE` must be set and point to a valid file — the script errors if not
-- DuckDB CPU: `SIRIUS_CONFIG_FILE` is automatically unset — pure CPU baseline
+- Regular runner: uses `SIRIUS_CONFIG_FILE` when supplied, otherwise Sirius defaults.
+- Official power/throughput runner: requires `SIRIUS_CONFIG_FILE` pointing to a valid file.
+- DuckDB CPU: the runner does not issue an explicit extension `LOAD`.
 
 ## Working Directory
 
 All commands run from the **project root**. TPC-H scripts live in `test/tpch_performance/`.
+The shared Python runner and scale_bench adapter also live in that directory.
 
 ## GPU-Compatible Queries
 
@@ -53,7 +53,9 @@ A query is **GPU-compatible** when it meets both criteria:
 1. **Executes completely on Super Sirius** — every operator in the query plan runs on the GPU without falling back to DuckDB's CPU engine
 2. **Produces correct results** — the GPU output matches DuckDB CPU output exactly
 
-All 22 TPC-H queries (1-22) are GPU-compatible.
+All 22 TPC-H queries (1-22) are GPU-compatible. For scale_bench, distinguish GPU
+computation from the expected CPU preparation and graph intermediate writes
+described in Workflow S-A; those writes are not a CPU fallback of the SELECT.
 
 ## Identifying GPU Fallback and Errors
 
@@ -73,11 +75,14 @@ Underlying these you'll often see a CUDA / RMM runtime error from the cuDF kerne
 - `"thrust::system_error"` / `"cudaError"` / `"CUDA error:"` — generic catch-all prefixes
 - `"Assertion `...` failed"` — cuDF/libcudf assertion (often a precondition violation)
 
-These messages land in the post-split per-query Sirius logs at `<benchmark_dir>/sirius/q<N>/sirius.log`:
+These messages land in the post-split per-query Sirius logs at
+`<benchmark_dir>/sirius/q<N>/sirius.log` for TPC-H and
+`<benchmark_dir>/sirius/<query-name>/sirius.log` for scale_bench. Use `sirius/*/sirius.log`
+rather than a `q*` glob when inspecting named workloads.
 
 ```bash
 # Queries that fell back to DuckDB CPU
-grep -l "fallback to DuckDB" <benchmark_dir>/sirius/q*/sirius.log
+rg -l "Transparent execution fallback|fallback to DuckDB|falling back to DuckDB" <benchmark_dir>/sirius/q*/sirius.log
 
 # Sirius-level plan / execution errors
 grep -l "Error in SiriusGeneratePhysicalPlan" <benchmark_dir>/sirius/q*/sirius.log
@@ -91,6 +96,58 @@ grep -lE "illegal memory access|out of memory|rmm::bad_alloc|RMM failure|misalig
 A query that **falls back internally** (Sirius fallback enabled — the default) still returns rows to the Python client, so `csv/runtimes.csv` is complete and `<engine>/q<N>/result.txt` is populated; the fallback only shows up in the per-query Sirius log. A query that **errors outright** (fallback disabled, or a non-recoverable CUDA error like illegal memory access) raises a Python exception in `con.execute(...).fetchall()` and aborts the run — `csv/runtimes.csv` is truncated at the failing iteration and the per-query Sirius log captures the underlying error.
 
 **Note on illegal memory access**: once CUDA hits `cudaErrorIllegalAddress`, the device context is poisoned and **every subsequent kernel launch fails** with the same error until the process exits. If you see "illegal memory access" repeating across queries, look at the **first** occurrence — the rest are downstream noise.
+
+## Workflow S-A: scale_bench
+
+Use the existing runner with `--benchmark scale_bench`. Do not create a separate
+runner, map the queries to TPC-H numbers, or pass `--scale-factor`.
+
+```bash
+pixi run python test/tpch_performance/performance_test.py \
+    --benchmark scale_bench --input /path/to/dataset \
+    --queries gb2,workflow --engine gpu --iterations 3 \
+    --config /path/to/sirius.yaml --temp-dir /scratch/scale_work \
+    --output /path/to/results
+```
+
+- Queries: `sort1`, `sort2`, `gb1`, `gb2`, `join1`, `workflow`, `bfs`, `pagerank`;
+  omit `--queries` or use `all` for the complete set. Shuffle is not included.
+- Input is an existing local Parquet dataset. The exact directory mapping,
+  expected types and query definitions are in `test/tpch_performance/scale_bench.py`;
+  use the [scale_bench guide](../../../test/tpch_performance/README.md#scale_bench)
+  for the input layout. No dataset generator is bundled.
+- Defaults to `--result-format fingerprint`: count, numeric sums and VARCHAR
+  length sums, excluding nested columns. A matching fingerprint is not full-value
+  or output-order equality; unused payloads may be pruned. `rows` materializes the
+  full result. `parquet` uses the existing end-to-end query/export path for the six
+  SQL queries; it rejects BFS/PageRank, so select the SQL names explicitly.
+- Workflow prepares a CPU Parquet copy of C, replacing `col_c_11` with VARCHAR
+  under the same name. Preparation is outside timing and shared across engines
+  and iterations. `--temp-dir` is a parent for a unique owned child; defaults to
+  beneath the run directory. The runner removes that child after connections
+  close on completion or handled failure/termination. Reports and result exports
+  are preserved. After SIGKILL/crash, inspect the recorded path before cleanup;
+  never delete the supplied parent or unrelated files.
+  SIGINT, SIGTERM and SIGHUP request active-connection interruption before cleanup;
+  prompt GPU cancellation still depends on engine interruption support.
+- BFS uses `col_b -> col_d` from root 1000. PageRank uses an unordered sample of
+  up to 10,000 edges and ten iterations. Graph timings include CPU intermediate
+  materialization/checkpoints. PageRank validation checks rank invariants instead
+  of exact cross-sample checksums; do not describe it as exhaustive CPU equality.
+  Graph selections reject NULL `col_b`/`col_d` endpoints during untimed preparation.
+  A root-only BFS result passes correctness checks but warns that traversal was
+  not exercised; inspect `expanded`, `reached_beyond_root` and `max_distance` in
+  per-iteration metadata before using its runtime as traversal evidence.
+- `--engine both --validation` enables CPU/GPU comparison with those scope
+  limits. GPU fallback is disabled, but still inspect positive GPU evidence in
+  the named logs, including each graph's explicit `gpu_execution` steps.
+- Existing cache profiles/modes apply. Input pinning, concurrency, S3/native
+  DuckDB inputs and external `--precmd nsys|gdb` are not supported. Do not silently
+  substitute these modes or route named queries through TPC-H profiling scripts.
+- Runs are named `scale_bench_<timestamp>_...`; named query directories and
+  `csv/runtimes.csv` reuse the existing format. Retain preparation timing,
+  skipped columns, graph checks and cleanup status from run metadata. Compare
+  runs only with matched query/result formats, preparation and cache policies.
 
 ---
 
@@ -109,7 +166,12 @@ Scripts are in `test/tpch_performance/`.
 
 ## Workflow H-A: Generate TPC-H Data
 
-**Generation gate — ALWAYS ask before generating.** Before generating anything (via `/dataset-manager` or the script below), ask the user whether the dataset already exists and where. A missing path is not proof the dataset doesn't exist — datasets are typically shared across worktrees (e.g. the main checkout's `test_datasets/`, not the current worktree's) or kept elsewhere on disk, so the user may already have it at a location you haven't checked. Generate only after the user explicitly confirms no existing dataset is available.
+**Dataset generation:** Check the supplied path and plausible shared locations, including the
+main checkout's `test_datasets/`, before concluding data is missing. A missing path alone does not
+mean a dataset must be generated. Generation can consume substantial time and disk, especially at
+large scale factors: use explicit authorization to generate it, or ask if generation is needed and
+not already authorized. For DuckDB generation, resolve whether a plain or clustered dataset is
+needed.
 
 Data generation is owned by the **`/dataset-manager`** skill — the single source of truth for both formats. Prefer delegating to it rather than calling the script directly. It produces:
 
@@ -139,22 +201,14 @@ pixi run python test/tpch_performance/performance_test.py \
 - `--input <path>` — the dataset. A **parquet directory** (with `--data-source parquet`, default) or a single **`.duckdb` file** (with `--data-source duckdb`).
 - `--scale-factor <SF>` — the dataset scale used to render Q11 as `0.0001 / SF`. Always pass it explicitly; omission defaults to SF1 with a warning only for rollout compatibility.
 
-**Most-used flags** — the complete reference lives in `test/tpch_performance/CLAUDE.md` and `performance_test.py --help`; consult it rather than re-deriving flags here:
-- `--data-source {parquet,duckdb}` (default `parquet`) — input source/format. `parquet`: `--input` is a parquet directory (`read_parquet` scan). `duckdb`: `--input` is a single `.duckdb` file (GPU-native `seq_scan`). Works in all modes; `--pin` works for both.
-- `--engine {gpu,cpu,both}` (default `both`) — `gpu`/`both` load the Sirius extension; `cpu` does not.
-- `--iterations <N>` (default `1`) and `--queries 1,3,6-10` (default: all 22).
-- `--execution {cold,lukewarm,hot}` (optional; omit to change nothing) — the cache state to measure. Each value also sets `cache.mode` / `cache.eviction` in the Sirius config, overriding `--config`. `cold` drops the OS page cache and calls `reset_sirius_cache()` before every run (needs the sudo setup below); `lukewarm` drops the OS cache once then lets caches fill under LRU; `hot` runs iterations back-to-back per query.
-- `--precmd none|nsys|gdb` — `none` is the normal in-process benchmark; `nsys` is GPU-only and owned by the `profile-analyzer` skill; `gdb` runs each GPU query under batch-mode GDB. External runners have their own execution model and reject an explicit `--execution`.
-- `--pin {none,gpu,host}` (default `none`) — Sirius cache pre-load tier; rejected with `--engine cpu`.
-- `--pin-compression` (default off) — Simpatico-compressed pins; requires `--pin gpu|host`. Plan dir via `--compression-plan-dir` (defaults to the shipped `plans/tpch_sf1000`).
-- `--validation` — byte-compare GPU vs CPU results after timing (`abs_tol=1e-10` on floats); requires `--engine both`.
-- `--name <NAME>` — label the output subdir instead of the default `tpch_<ts>_<mode>_<engine>_iter<N>`.
-
-The CLAUDE.md is the source of truth for the rest of the surface (`--config`, `--output`, `--duckdb-profiling`, `--query-timeout`), the per-query pin column lists in `tpch_pin_columns.py`, and the shell-runner-only `--pinning-mode` path. (Note: `performance_test.py --data-source` is the harness's own 2-value flag, distinct from the legacy shell `benchmark_and_validate.sh --data-source`.)
+For the available flags and defaults, see `performance_test.py --help` and
+`test/tpch_performance/README.md`. The Python harness's `--data-source` differs from the legacy
+shell `benchmark_and_validate.sh --data-source`; the README also describes the shell-only
+`--pinning-mode` and per-query pin column lists.
 
 **Examples:**
 ```bash
-# SF1, hot cache, both engines, 2 iterations (parquet directory)
+# SF1, both engines, 2 iterations (parquet directory)
 pixi run python test/tpch_performance/performance_test.py \
     --input ~/sirius/test_datasets/tpch_parquet_sf1 \
     --scale-factor 1 \
@@ -188,17 +242,18 @@ pixi run python test/tpch_performance/performance_test.py \
   - *pinned*: `--pin gpu` or `--pin host` pre-loads the referenced columns into the Sirius cache.
 - To confirm a pinned run actually hit the cache, grep `<benchmark_dir>/sirius/q<N>/sirius.log` for `using cached_split_provider` (cache hit) vs `not all the columns are pinned for this query` (fell through to disk).
 
-### Cold-Run Benchmarking (`--execution cold`)
+### Cold-Run Benchmarking (`--profile cold`)
 
-`drop_os_cache()` writes `3` to `/proc/sys/vm/drop_caches` via passwordless `sudo`. Before running `--execution cold`, ask the user to run this one-time setup (do not proceed until the user confirms it is done):
-
-```bash
-echo "$(whoami) ALL=(root) NOPASSWD: /usr/bin/tee /proc/sys/vm/drop_caches" | sudo tee /etc/sudoers.d/drop_caches
-```
+`performance_test.py` advises the OS to evict the dataset's local files with
+`posix_fadvise(DONTNEED)` before every run on either engine. It also resets the Sirius cache
+before each GPU run. Neither requires sudo.
+This is a filesystem hint, so filesystems may ignore it. Pinned table data remains resident;
+S3 input does not use this local-file eviction. Check the run logs and report these limits
+when interpreting cold timings.
 
 ### Output Layout
 
-A timestamped benchmark dir `<output>/tpch_<ts>_<mode>_<engine>_iter<N>/` (or `<output>/<NAME>/`) containing `metadata.json` (including `scale_factor`), effective `queries/q<N>.sql`, `csv/runtimes.csv` (`engine,query,iteration,runtime_s`), per-query `<engine>/q<N>/result.txt`, and per-query `sirius/q<N>/sirius.log`. See `test/tpch_performance/CLAUDE.md` for the full layout.
+A timestamped benchmark dir `<output>/tpch_<ts>_<profile>_<engine>_iter<N>[_<NAME>]/` (`default` profile when unset) containing `metadata.json` (including `scale_factor`), effective `queries/q<N>.sql`, `csv/runtimes.csv` (`engine,query,iteration,runtime_s`), per-query `<engine>/q<N>/result.txt`, and per-query `sirius/q<N>/sirius.log`. See `test/tpch_performance/README.md` for the full layout.
 
 ---
 
@@ -236,25 +291,30 @@ run, QphH, refresh functions, or a "TPC-H official"/"spec" benchmark.
 # One-time per SF: generate refresh sets (num_sets >= streams + 1)
 ./test/tpch_performance/generate_tpch_refresh.sh <SF> <num_sets>   # -> test_datasets/tpch_refresh_sf<SF>/
 
-# Only for varied predicates: per-stream query sets from qgen (streams 0..N)
+# Required for an official/spec run: per-stream query sets from qgen (streams 0..N)
 ./test/tpch_performance/generate_tpch_queries.sh <SF> <streams>    # -> test_datasets/tpch_queries_sf<SF>/
 
 export SIRIUS_CONFIG_FILE=/path/to/config.yaml
 pixi run python test/tpch_performance/tpch_power_throughput.py \
     --sf <SF> --input <base.duckdb> --refresh-dir <refresh_dir> \
-    --mode both --pin gpu|host [--streams N] [--vary-predicates --query-dir <dir>]
+    --mode both --pin gpu|host [--streams N] --vary-predicates --query-dir <dir>
 ```
 
-**Flags** (full reference in `test/tpch_performance/CLAUDE.md`): `--mode power|throughput|both`
+**Flags** (full reference in `test/tpch_performance/README.md`): `--mode power|throughput|both`
 (default `both`), `--streams N` (default: spec minimum for SF — SF1→2, SF10→3, SF30→4, SF100→5),
 `--pin gpu|host` (always one of these), `--pin-compression/--no-pin-compression`
-(Simpatico-compressed pins; plan dir defaults to the shipped TPC-H plans),
-`--compression-plan-dir <dir>`, `--vary-predicates/--no-vary-predicates` (default fixed;
+(Simpatico compression with automatic plans; runs where every pin is skipped by the automatic
+table-size gate continue uncompressed), `--compression-plan-dir <dir>` (optional per-table
+plan overrides), `--vary-predicates/--no-vary-predicates` (default fixed;
 varied runs per-stream qgen parameters and rejects `--validation`), `--query-dir <dir>`,
 `--validation/--no-validation` (fixed predicates only, default on; the power run's post-RF1 and
 post-RF2 GPU rows are diffed against pure DuckDB in a child process after every pinned phase
 completes, with the refresh functions replayed on a fresh copy — it cannot share the benchmark
-process, since the host pool does not return memory to the OS on unpin),
+process, since the host pool does not return memory to the OS on unpin. In `--mode both` the
+throughput streams are validated too: the child re-runs the N throughput RF1/RF2 pairs and
+snapshots the CPU results after the baseline and each commit, and every stream's GPU rows must
+match one of those 2N+1 snapshots — which committed refresh state a concurrent query observed is
+a scheduling accident, but it must be one of them),
 `--baseline-pass/--no-baseline-pass`
 (default on; adds the clean pre-refresh timing pass so delta/mask overhead is attributable),
 `--query-timeout`, `--output`, `--keep-scratch-db`.
@@ -266,95 +326,56 @@ a validation mismatch or an unexpected row-count after a refresh — treat it as
 
 ---
 
-# Before Running the Regular Benchmark (`performance_test.py`) — ALWAYS Confirm Every Parameter First
+# Before Running the Regular Benchmark (`performance_test.py`)
 
-**This is mandatory and must not be skipped.** Before invoking `performance_test.py`, you MUST confirm **every** parameter with the user via the `AskUserQuestion` tool — never silently assume defaults, and never skip this gate even when the request looks complete. Pre-fill any value the user already gave (present it as the recommended option) and ask for the rest, so a `/benchmark` run never starts with an unconfirmed configuration.
+Use parameters supplied by the user and applicable runner defaults. Select the benchmark
+family first; Workflow S-A supplies scale_bench-specific constraints. For TPC-H, check that
+the dataset path, format, and scale factor match; the scale factor controls Q11's threshold. For GPU runs, use the
+provided config or a valid `SIRIUS_CONFIG_FILE`. Ask only for information that cannot be determined
+and materially affects the run. If an input is missing, search for an existing dataset before
+considering generation (Workflow H-A).
 
-Ask in ~3 grouped rounds (`AskUserQuestion` allows up to 4 questions per call). Mark sensible defaults as "(Recommended)".
+Choose the requested execution profile, pin tier, compression plan, iteration count, queries,
+validation, and output location. Preserve the runner's constraints: CPU-only runs cannot pin;
+compression requires a GPU or host pin; validation requires both engines or supplied `--duckdb-results`; nsys and gdb external
+runners reject `--profile`. Verify that the extension is built for GPU runs. For comparisons, match the dataset, scale factor, queries, config, cache and
+pin settings, and execution shape unless the difference is the subject of the comparison.
+Report the exact invocation and the effective config path (or the source config path if no
+derived config was written) with the results.
 
-**Round 1 — data & engine**
-1. **Data source** (`--data-source`) — `parquet` or `duckdb`.
-2. **Dataset** (`--input`) — the parquet **directory** or `.duckdb` **file** path. ALWAYS ask the user where the dataset lives — never assume a path, and never treat a missing path as "needs generating": the dataset may already exist at a different location (see the generation gate in Workflow H-A). If the given path doesn't exist, report that and ask for the correct location; offer generation via `/dataset-manager` only after the user confirms no existing dataset is available (generation can take significant time and disk at large scale factors — **never auto-generate**). For duckdb, clarify plain vs `--cluster` (sorted) if generating.
-3. **Scale factor** (`--scale-factor`) — the dataset's scale factor; this must match the input because it controls Q11's threshold.
-4. **Config** (`--config` / `SIRIUS_CONFIG_FILE`) — which Sirius config YAML to use (required for any GPU engine). Do not guess the path; confirm it.
-5. **Engine** (`--engine`) — `gpu`, `cpu`, or `both` (default `both`).
-
-**Round 2 — execution shape**
-1. **Execution profile** (`--execution`, optional — omitted leaves the config untouched and runs iterations back-to-back) — `hot`, `lukewarm` (OS cache dropped once, LRU retention, round-robin), or `cold` (per-query OS cache drop + `reset_sirius_cache()`; needs the sudo setup below). `--precmd nsys|gdb` selects a separate GPU-only external runner; Nsight is owned by the `profile-analyzer` skill.
-2. **Pin** (`--pin`) — `none` (from disk), `gpu`, or `host` (pinned cache tier; rejected with `--engine cpu`). This is how "from disk vs pinned" is chosen, for either source.
-3. **Pin compression** (`--pin-compression`) — only ask when Pin is `gpu` or `host`; skip it entirely for `none` (the runner rejects the combination). Off (Recommended) or Simpatico-compressed pins. When compression is chosen, always ask which plan directory to use — the shipped `src/compression/simpatico_codegen/plans/tpch_sf1000` (Recommended) or a user-supplied `--compression-plan-dir` path; never assume the default without confirming it.
-4. **Iterations** (`--iterations`) — per-query iteration count (default `1`).
-5. **Queries** (`--queries`) — all 22 (default) or a subset like `1,3,6-10`.
-
-**Round 3 — output**
-1. **Validation** (`--validation`) — byte-compare GPU vs CPU after timing (requires `--engine both`).
-2. **Name** (`--name`) — optional label for the output subdir (e.g. `baseline`, `sf1000-host-pin`); if declined, omit it and let the default `tpch_<ts>_<mode>_<engine>_iter<N>` be used. Do not invent a name unprompted.
-
-After confirming, echo the final `performance_test.py` command back to the user before running it.
-
-**Environment prerequisites** (verify these yourself; they are not user questions):
-- Sirius extension built: `pixi run -e clang make release` (the runner loads `sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension` for any GPU engine).
-- For Super Sirius: `SIRIUS_CONFIG_FILE` set, or `--config <yaml>` passed (confirmed in Round 1).
+Inspect per-query Sirius logs for fallback and errors before describing timings as GPU results;
+check the cache-hit messages when pinning matters (see the sections above). A populated results
+file alone does not establish GPU execution.
 
 ---
 
-# Before Running the Official Run (`tpch_power_throughput.py`) — ALWAYS Confirm Every Parameter First
+# Before Running the Official Run (`tpch_power_throughput.py`)
 
-**Mandatory — do not skip.** Confirm every parameter with `AskUserQuestion` before invoking
-`tpch_power_throughput.py`. Pre-fill anything the user already gave (present it as the recommended
-option) and ask for the rest. Mark sensible defaults "(Recommended)".
+For an explicit official/spec run, use `--vary-predicates` with qgen-generated query streams;
+the runner's fixed-predicate default is not spec-compliant. If streams are missing, resolve
+generation authorization before running. For diagnostic runs, honor the requested predicate mode.
 
-**Round 1 — data (ask for the paths first; never generate before asking)**
-1. **Base dataset** (`--input`): the file-backed `.duckdb` file with native TPC-H tables (parquet
-   is not allowed here). Always ask the user where it lives. Never assume a path, and never treat a
-   missing path as "must generate" — these datasets are usually shared (e.g. the main checkout's
-   `test_datasets/tpch_sf<SF>.duckdb`, not the current worktree's), so one may already exist. Only
-   after the user confirms none exists, offer to generate a duckdb dataset via `/dataset-manager`
-   (or `generate_tpch_data.sh --format duckdb`); generation is slow and large at scale, so never
-   auto-generate.
-2. **Refresh data** (`--refresh-dir`): the directory of `orders.tbl.u*` / `lineitem.tbl.u*` /
-   `delete.*` sets. Always ask where it lives before generating anything. Only after the user
-   confirms it doesn't exist, generate it with `generate_tpch_refresh.sh <SF> <num_sets>` (needs
-   `num_sets >= streams + 1`). Confirm the directory holds at least `streams + 1` sets.
-3. **Config** (`--config` / `SIRIUS_CONFIG_FILE`): the Sirius config YAML, required (the runner
-   refuses to start without one and has no default path). Always ask the user where the config
-   lives. Don't treat an already-set `SIRIUS_CONFIG_FILE` as the answer; present it as the
-   recommended option and confirm it.
-4. **Scale factor** (`--sf`): the SF of the dataset (also the metric's Size).
+Use supplied parameters and applicable runner defaults. Verify the base input is a file-backed
+DuckDB dataset at the requested scale factor, and use a valid supplied config or
+`SIRIUS_CONFIG_FILE`. Check existing shared locations for the base dataset, refresh sets, and,
+when varying predicates, query streams. Generation can be expensive; use explicit authorization
+or ask before generating missing data. Ensure refresh data has at least `streams + 1` sets and
+varied query data has streams 0 through N.
 
-**Round 2 — run shape**
-1. **Mode** (`--mode`): `power`, `throughput`, or `both` (default `both`). In `both` the
-   throughput run continues on the same pinned DB right after the power run, with no unpin/repin.
-2. **Predicates** (`--vary-predicates`): fixed for every stream (Recommended; required for
-   validation) or varied per stream (each stream's own qgen parameters — what an official run
-   requires; validation not supported). Always ask this — it decides whether validation is even
-   possible. Varied also needs a `--query-dir` of `stream<N>.sql` files: ask where it lives, and
-   only generate with `generate_tpch_queries.sh <SF> <num_streams>` once the user confirms none
-   exists.
-3. **Pin tier** (`--pin`): `gpu` or `host`. This run is always pinned; the only choice is the
-   tier. Prefer `host` at large SF, since pinning all 8 tables to GPU can OOM and disk spill is
-   off by default.
-4. **Pin compression** (`--pin-compression`): off (Recommended) or Simpatico-compressed pins.
-   Compression happens at pin time, so it needs the pinned tier from the previous question. When
-   compression is chosen, always ask which plan directory to use — present the shipped
-   `src/compression/simpatico_codegen/plans/tpch_sf1000` as the recommended option (covers 6 of
-   8 tables) against a user-supplied `--compression-plan-dir` path; never assume the default
-   without confirming it.
-5. **Streams** (`--streams`): throughput query-stream count (default: TPC-H spec minimum for the
-   SF). Ensure the refresh dir has `streams + 1` sets.
-6. **Validation** (`--validation`): only ask with fixed predicates (default on there): the
-   post-RF1/post-RF2 GPU rows are diffed against pure DuckDB in a child process once the pinned
-   phases finish, with the refreshes replayed on a fresh copy. It adds one base-DB copy and an
-   untimed CPU pass, but does not compete with the pin for memory. With varied predicates skip
-   the question — the runner rejects `--validation` — and tell the user the run is timing-only.
+Use the requested mode, pin tier, compression, streams, predicates, validation, and output
+settings. The run always pins; host pinning may be needed at large scale to avoid GPU OOM.
+Varied predicates require qgen query streams and cannot be validated by this runner; report that
+such a run is timing-only. Fixed-predicate validation adds a base database copy and an untimed
+CPU pass. Ask when an unresolved choice materially changes cost or the intended measurement.
+For comparisons, match the dataset, scale factor, mode, streams, predicates, pinning, config,
+and other execution settings except the variable under test. Report the exact invocation and
+effective config path with the results.
 
-`--baseline-pass` (clean pre-refresh pass, default on) and `--query-timeout` can take defaults
-unless the user asks otherwise.
+In `--mode both`, validation also captures throughput results and compares them with the
+post-power baseline and each throughput RF1/RF2 committed state (2N+1 CPU snapshots).
+This checks membership in a collected state, not visibility during the query's transaction.
+Throughput-only mode skips this validation with a warning.
 
-After confirming, echo the final command(s), including any `generate_tpch_refresh.sh` call (only
-if generation was confirmed), before running.
-
-**Environment prerequisites** (verify yourself; not user questions):
-- Sirius extension built (`sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension`).
-- `tpch-dbgen` available for refresh and query generation (`test_datasets/tpch-dbgen/`; both
-  scripts auto-unzip and build `dbgen`/`qgen` from `test_datasets/tpch-dbgen.zip` if missing).
+Verify that the Sirius extension is built. Refresh and query generation also need `tpch-dbgen`;
+the generation scripts can build it from `test_datasets/tpch-dbgen.zip`. Inspect Sirius logs for
+fallback and errors before presenting results as GPU execution.

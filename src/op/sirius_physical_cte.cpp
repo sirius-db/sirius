@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-// #include "duckdb/parallel/meta_pipeline.hpp"
-// #include "duckdb/parallel/pipeline.hpp"
-
 #include "op/sirius_physical_cte.hpp"
 
 #include "pipeline/sirius_meta_pipeline.hpp"
@@ -76,7 +73,8 @@ std::unique_ptr<operator_data> sirius_physical_cte::execute(const operator_data&
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_cte::execute"};
   return std::make_unique<pipelineable_operator_data>(
-    dynamic_cast<const pipelineable_operator_data&>(input_data).get_data_batches());
+    dynamic_cast<const pipelineable_operator_data&>(input_data).get_data_batches(),
+    dynamic_cast<const pipelineable_operator_data&>(input_data).get_position());
 }
 
 }  // namespace op

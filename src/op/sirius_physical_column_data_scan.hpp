@@ -19,6 +19,7 @@
 #include "duckdb/common/optionally_owned_ptr.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/execution/physical_operator.hpp"
+#include "op/cte_reader_role.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 namespace sirius {
@@ -30,9 +31,16 @@ class sirius_meta_pipeline;
 
 namespace op {
 
-//! The sirius_physical_column_data_scan scans a ColumnDataCollection
+//! A scan of rows produced elsewhere in the plan. As COLUMN_DATA_SCAN it holds a host
+//! ColumnDataCollection (VALUES), which the plan generator replaces with GPU_VALUES. As CTE_SCAN
+//! it holds nothing: it only marks where the CTE's batches are routed.
 class sirius_physical_column_data_scan : public sirius_physical_operator {
  public:
+  [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
+  {
+    return sirius::OrderPreservationType::INSERTION_ORDER;
+  }
+
   static constexpr const SiriusPhysicalOperatorType TYPE = SiriusPhysicalOperatorType::INVALID;
 
  public:
@@ -52,7 +60,8 @@ class sirius_physical_column_data_scan : public sirius_physical_operator {
 
   std::size_t cte_index;
 
-  duckdb::optional_idx delim_index;
+  //! For a CTE_SCAN of a delim CTE whose rewrite was proven restrictable: which read this is.
+  cte_reader_role reader_role = cte_reader_role::unknown;
 
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;

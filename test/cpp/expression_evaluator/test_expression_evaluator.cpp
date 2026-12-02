@@ -38,7 +38,6 @@
 #include <expression/ast/function_call.hpp>
 #include <expression/ast/in_list.hpp>
 #include <expression/ast/node.hpp>
-#include <expression/ast/reference.hpp>
 #include <expression/ast/unary_op.hpp>
 #include <expression/function_id.hpp>
 #include <expression/join_condition.hpp>
@@ -53,9 +52,9 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
-#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
@@ -2724,6 +2723,36 @@ TEST_CASE("native_ast - cast INTEGER->BIGINT (MATERIALIZE)",
   }
 }
 
+TEST_CASE("native_ast - a carrier restore accepts the carrier's STRING form",
+          "[expression_evaluator_ast_native][cast][dictionary_carrier]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto input =
+    make_input_batch(*space, {cudf::data_type{cudf::type_id::STRING}}, {std::pair<int, int>{1, 5}});
+  auto ro             = input->to_read_only();
+  auto& in_repr       = ro.get_data()->cast<gpu_table_representation>();
+  auto strings        = in_repr.get_table_view();
+  auto const expected = copy_string_column_to_host(strings.column(0));
+  auto const encoded =
+    cudf::dictionary::encode(strings.column(0), cudf::data_type{cudf::type_id::INT32});
+
+  auto hand_ast = std::make_unique<sirius::ast::node>(
+    sirius::ast::cast{ref_node_native(0),
+                      sirius::logical_type::make(sirius::type_id::VARCHAR),
+                      /*try_cast=*/false,
+                      sirius::ast::cast_kind::carrier_restore});
+
+  for (auto const& tv : {strings, cudf::table_view{{encoded->view()}}}) {
+    for (auto const strategy : {MAT, exp_strategy_enum::AST_JIT}) {
+      auto out = run_native_ast(*space, hand_ast.get(), tv, strategy);
+      REQUIRE(out);
+      REQUIRE(out->get_column(0).type().id() == cudf::type_id::STRING);
+      CHECK(copy_string_column_to_host(out->view().column(0)) == expected);
+    }
+  }
+}
+
 TEST_CASE("native_ast - function_call add (MATERIALIZE)",
           "[expression_evaluator_ast_native][function_call]")
 {
@@ -3168,24 +3197,31 @@ TEMPLATE_TEST_CASE("function results narrower than their SQL type compose inside
   }
 }
 
-TEST_CASE("timestamp casts check microsecond overflow", "[expression_evaluator][timestamp_bounds]")
+TEST_CASE("timestamp casts to a finer precision check overflow",
+          "[expression_evaluator][timestamp_bounds]")
 {
-  auto* space            = get_default_gpu_space();
-  auto const strategy    = GENERATE(MAT,
+  auto* space                        = get_default_gpu_space();
+  auto const strategy                = GENERATE(MAT,
                                  exp_strategy_enum::AST_INTERPRET,
                                  exp_strategy_enum::AST_JIT,
                                  exp_strategy_enum::NVRTC_JIT);
-  auto const seconds     = GENERATE(true, false);
-  auto const source      = seconds ? sirius::type_id::TIMESTAMP_SEC : sirius::type_id::TIMESTAMP_MS;
+  auto const [source, target, scale] = GENERATE(table<sirius::type_id, sirius::type_id, int64_t>({
+    {sirius::type_id::TIMESTAMP_SEC, sirius::type_id::TIMESTAMP_MS, 1000},
+    {sirius::type_id::TIMESTAMP_SEC, sirius::type_id::TIMESTAMP, 1000000},
+    {sirius::type_id::TIMESTAMP_SEC, sirius::type_id::TIMESTAMP_NS, 1000000000},
+    {sirius::type_id::TIMESTAMP_MS, sirius::type_id::TIMESTAMP, 1000},
+    {sirius::type_id::TIMESTAMP_MS, sirius::type_id::TIMESTAMP_NS, 1000000},
+    {sirius::type_id::TIMESTAMP, sirius::type_id::TIMESTAMP_NS, 1000},
+  }));
+
   auto const source_type = sirius::logical_type::make(source);
-  int64_t const scale    = seconds ? 1000000 : 1000;
+  auto const target_type = sirius::logical_type::make(target);
   int64_t const max      = std::numeric_limits<int64_t>::max();
   int64_t const min      = std::numeric_limits<int64_t>::min();
-  auto expr              = sirius::ast::node{sirius::ast::cast{
-    make_ref_typed(0, source_type), sirius::logical_type::make(sirius::type_id::TIMESTAMP)}};
-  auto stream            = cudf::get_default_stream();
-  auto mr                = get_resource_ref(*space);
-  auto run               = [&](std::vector<int64_t> const& ticks, bool valid = true) {
+  auto expr   = sirius::ast::node{sirius::ast::cast{make_ref_typed(0, source_type), target_type}};
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+  auto run    = [&](std::vector<int64_t> const& ticks, bool valid = true) {
     auto col =
       cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
                                 ticks.size(),
@@ -3301,6 +3337,43 @@ TEST_CASE("abs on signed integer minimum throws invalid_input_exception",
   check_signed_min.template operator()<int16_t>(sirius::type_id::SMALLINT, cudf::type_id::INT16);
   check_signed_min.template operator()<int32_t>(sirius::type_id::INTEGER, cudf::type_id::INT32);
   check_signed_min.template operator()<int64_t>(sirius::type_id::BIGINT, cudf::type_id::INT64);
+}
+
+TEST_CASE("TIMESTAMP_NS to TIMESTAMP casts round to the nearest microsecond",
+          "[expression_evaluator][timestamp_bounds]")
+{
+  auto* space         = get_default_gpu_space();
+  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const source_type = sirius::logical_type::make(sirius::type_id::TIMESTAMP_NS);
+  auto const target_type = sirius::logical_type::make(sirius::type_id::TIMESTAMP);
+  int64_t const max      = std::numeric_limits<int64_t>::max();
+  // Ties round away from the epoch and infinity sentinels pass through. The last row is NULL.
+  std::vector<int64_t> const ticks = {
+    -1500, -1499, -500, -499, 0, 499, 500, 1499, 1500, -max, max, max - 1, -(max - 1), 0};
+  std::vector<int64_t> const expected = {
+    -2, -1, -1, 0, 0, 0, 1, 1, 2, -max, max, 9223372036854776, -9223372036854776};
+  auto expr   = sirius::ast::node{sirius::ast::cast{make_ref_typed(0, source_type), target_type}};
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+  auto col    = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT64}, ticks.size(), cudf::mask_state::ALL_VALID, stream, mr);
+  REQUIRE(cudaMemcpy(col->mutable_view().data<int64_t>(),
+                     ticks.data(),
+                     ticks.size() * sizeof(int64_t),
+                     cudaMemcpyHostToDevice) == cudaSuccess);
+  cudf::set_null_mask(col->mutable_view().null_mask(), 13, 14, false, stream);
+  col->set_null_count(1);
+  auto view         = cudf::bit_cast(col->view(), sirius::require_cudf_type(source_type));
+  auto out          = run_native_ast(*space, &expr, cudf::table_view{{view}}, strategy);
+  auto const result = out->view().column(0);
+  CHECK(result.type().id() == cudf::type_id::TIMESTAMP_MICROSECONDS);
+  std::vector<bool> expected_valids(expected.size(), true);
+  expected_valids.push_back(false);
+  CHECK(copy_valids_to_host(result) == expected_valids);
+  // The NULL row's payload is unspecified.
+  auto actual = copy_column_to_host<int64_t>(result);
+  actual.resize(expected.size());
+  CHECK(actual == expected);
 }
 
 TEST_CASE("subsecond extraction preserves minimum finite ticks",
@@ -3950,6 +4023,49 @@ TEST_CASE("Floating comparisons order NaN above infinity and preserve NULL",
       std::vector<bool> expected{
         equal, !equal, greater, greater || equal, less, less || equal, !null_equal, null_equal};
       REQUIRE(bool(values[i]) == expected[c]);
+    }
+  }
+}
+
+TEST_CASE("AST_JIT keeps non-null inputs non-null on batches spanning several grid strides",
+          "[expression_evaluator][ast_jit]")
+{
+  auto& space = *get_default_gpu_space();
+  // Row counts that are not a multiple of 32 and exceed the resident grid make one warp diverge
+  // across grid-stride iterations in cuDF < 26.12's null-aware JIT kernel.
+  auto const rows = GENERATE(100, 4'000'000, 1'000'003, 2'000'029, 4'000'003);
+  std::vector<int32_t> left(rows), right(rows);
+  for (int i = 0; i < rows; ++i) {
+    left[i]  = static_cast<int32_t>((int64_t{i} * 7919) % 2000);
+    right[i] = static_cast<int32_t>((int64_t{i} * 104729) % 2000);
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(make_carrier_column(space, cudf::data_type{cudf::type_id::INT32}, left));
+  columns.push_back(make_carrier_column(space, cudf::data_type{cudf::type_id::INT32}, right));
+  auto input = make_batch_from_columns(space, std::move(columns));
+  auto type  = logical_type::make(type_id::INTEGER);
+  // AND lowers to NULL_LOGICAL_AND, which makes cuDF generate its null-aware JIT kernel.
+  std::vector<std::unique_ptr<ast_node>> comparisons;
+  comparisons.push_back(
+    make_cmp(sirius::comparison_type::gt, make_ref_typed(0, type), make_ref_typed(1, type)));
+  comparisons.push_back(
+    make_cmp(sirius::comparison_type::ge, make_ref_typed(0, type), make_ref_typed(1, type)));
+  auto node = make_conj(sirius::ast::conjunction::kind::op_and, std::move(comparisons));
+  exp_executor executor(*node,
+                        get_resource_ref(space),
+                        cudf::get_default_stream(),
+                        sirius::expression_query_policy{exp_strategy_enum::AST_JIT});
+  auto output = executor.evaluate(sirius::get_cudf_table_view(*input));
+  REQUIRE(output != nullptr);
+  CAPTURE(rows);
+  CHECK(executor.ast_jit_evaluation_count_for_testing() > 0);
+  REQUIRE(output->view().column(0).size() == rows);
+  REQUIRE(output->view().column(0).null_count() == 0);
+  auto values = copy_column_to_host<int8_t>(output->view().column(0));
+  for (int i = 0; i < rows; ++i) {
+    if (bool(values[i]) != (left[i] > right[i])) {
+      CAPTURE(i);
+      REQUIRE(bool(values[i]) == (left[i] > right[i]));
     }
   }
 }

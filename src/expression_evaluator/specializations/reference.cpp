@@ -17,7 +17,6 @@
 // sirius
 #include <cudf/cudf_utils.hpp>
 
-#include <expression/ast/node.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <helper/numeric_narrowing.hpp>
 #include <sirius/exception.hpp>
@@ -79,6 +78,10 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::reference const& alt
     if (can_restore_to(source.type(), native)) {
       return get_or_create_restored_reference(alt.column_index, native, mode);
     }
+  }
+  if (source.type().id() == cudf::type_id::DICTIONARY32 && logical.id() == type_id::VARCHAR) {
+    return get_or_create_restored_reference(
+      alt.column_index, cudf::data_type{cudf::type_id::STRING}, mode);
   }
 
   if (mode == evaluation_mode::AST) {

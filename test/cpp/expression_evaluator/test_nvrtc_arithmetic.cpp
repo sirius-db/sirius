@@ -1712,7 +1712,23 @@ TEST_CASE("nvrtc_jit - dividing by a literal power of ten equals the hardware di
         return std::isfinite(rounded) ? rounded : x;
       }
       double const modifier = std::pow(10.0, static_cast<double>(precision));
-      double const rounded  = std::round(x * modifier) / modifier;
+      double const scaled   = x * modifier;
+      double nearest        = std::round(scaled);
+      // The product can round onto a midpoint that x is not on; its exact error then decides.
+      if (precision > 0 && precision <= 22 && std::fabs(scaled - std::trunc(scaled)) == 0.5) {
+        // DuckDB's ProductError: Dekker's algorithm.
+        constexpr double splitter = 134217729.0;  // 2^27 + 1
+        double const x_scaled     = splitter * x;
+        double const x_high       = x_scaled - (x_scaled - x);
+        double const x_low        = x - x_high;
+        double const m_scaled     = splitter * modifier;
+        double const m_high       = m_scaled - (m_scaled - modifier);
+        double const m_low        = modifier - m_high;
+        double const error =
+          ((x_high * m_high - scaled) + x_high * m_low + x_low * m_high) + x_low * m_low;
+        if (error != 0) { nearest = error < 0 ? std::floor(scaled) : std::ceil(scaled); }
+      }
+      double const rounded = nearest / modifier;
       return std::isfinite(rounded) ? rounded : x;
     };
     // 22 is the last precision whose modifier a double holds exactly; 308 is the last finite one,

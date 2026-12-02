@@ -38,9 +38,7 @@
 #include <duckdb/common/types/data_chunk.hpp>
 #include <duckdb/common/types/validity_mask.hpp>
 #include <duckdb/common/types/vector.hpp>
-#include <duckdb/common/vector/array_vector.hpp>
 #include <duckdb/common/vector/flat_vector.hpp>
-#include <duckdb/common/vector/struct_vector.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -422,7 +420,8 @@ std::unique_ptr<operator_data> sirius_physical_gpu_values::execute(const operato
                             schema[i].id() == duckdb::LogicalTypeId::MAP ||
                             schema[i].id() == duckdb::LogicalTypeId::ARRAY;
         columns.push_back(has_physical_overrides() && !nested &&
-                              get_physical_types()[i].id() != cudf::type_id::STRING
+                              get_physical_types()[i].id() != cudf::type_id::STRING &&
+                              get_physical_types()[i].id() != cudf::type_id::DICTIONARY32
                             ? cudf::make_empty_column(get_physical_types()[i])
                             : empty_bound_column(schema[i], stream, mr));
       }

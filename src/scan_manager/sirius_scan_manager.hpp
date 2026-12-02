@@ -21,9 +21,7 @@
 #include "event/query_event_publisher.hpp"
 #include "exec/scoped_dispatcher.hpp"
 #include "exec/thread_pool.hpp"
-#include "io/datasource_factory.hpp"
-#include "io/rest/s3/list_parser.hpp"
-#include "io/sirius_datasource.hpp"
+#include "io/scoped_object_store_configs.hpp"
 #include "late_mat/column_origin.hpp"
 #include "op/scan/gpu_ingestible_types.hpp"
 #include "pin_snapshot_identity.hpp"
@@ -35,25 +33,29 @@
 #include "scan_manager/insert_delta_job.hpp"
 #include "scan_manager/load_balancing_scan_batch_coalescer.hpp"
 #include "scan_manager/memory_prefetcher.hpp"
+#include "scan_manager/metadata_placement.hpp"
 #include "scan_manager/mvcc_mask_cache.hpp"
 #include "scan_manager/mvcc_mask_job.hpp"
 #include "scan_manager/pinned_chunk_stats.hpp"
 #include "scan_manager/preparation_coordinator.hpp"
 #include "scan_manager/readahead_scan_manager.hpp"
 #include "scan_manager/split_provider.hpp"
+#include "scan_manager/uring_gauges_sampler.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
 
 #include <compression/compressed_representation.hpp>
+#include <cucascade/cudf/datasource.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/io/datasource_factory.hpp>
+#include <cucascade/io/rest/s3/list_parser.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <duckdb/common/column_index.hpp>
 #include <duckdb/common/types.hpp>
 #include <duckdb/common/vector.hpp>
 #include <duckdb/storage/statistics/base_statistics.hpp>
 #include <duckdb/storage/storage_lock.hpp>
-#include <io/types.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
 
 namespace cucascade::memory {
@@ -63,38 +65,39 @@ class fixed_size_host_memory_resource;
 #include <atomic>
 #include <concepts>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace cucascade::memory {
 class memory_reservation_manager;
+class topology_index;
 }  // namespace cucascade::memory
 
 namespace sirius::memory {
-class topology_index;
+using cucascade::memory::topology_index;
 }  // namespace sirius::memory
 
-namespace sirius::io {
+namespace cucascade::io {
 class ioctx;
-namespace cache {
-class buffer_pool;
-}  // namespace cache
 namespace rest {
 class rest_ioctx;
 }  // namespace rest
-}  // namespace sirius::io
+}  // namespace cucascade::io
 
 namespace sirius::op::scan {
 class sirius_gpu_scan_operator;
@@ -116,6 +119,9 @@ struct batch_telemetry_info;
 }  // namespace sirius::telemetry
 
 namespace sirius::scan_manager {
+
+/// The backend's name, for log lines and exception text.
+[[nodiscard]] char const* to_string(cucascade::io::io_context_type type) noexcept;
 
 /// Lightweight descriptor of a pinned table's cache identity + column layout,
 /// stored on @ref pinned_entry in place of the read-side ingestible_table_info.
@@ -180,6 +186,16 @@ class cache_entry_info {
   [[nodiscard]] std::vector<std::size_t> column_projection_for(
     duckdb::vector<duckdb::ColumnIndex> const& requested_ids) const;
 
+  /// As above, for a scan whose files name its columns @p scan_names (the scan's schema by
+  /// primary index, under the files' own names and not a query's aliases). A Parquet file is known
+  /// by its path and a column by its position, so a file replaced since the pin may hold another
+  /// column at a requested position: the result is also empty unless the scan knows each requested
+  /// column by the name the pin holds it under. A DuckDB table's pin is matched by table identity
+  /// and needs no such check.
+  [[nodiscard]] std::vector<std::size_t> column_projection_for(
+    duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
+    duckdb::vector<std::string> const& scan_names) const;
+
   /// Column names in @c column_ids order — the keys @c data_batches_by_column uses.
   [[nodiscard]] const std::vector<std::string>& column_names() const { return names; }
 };
@@ -189,6 +205,8 @@ struct pinned_entry_metadata {
   std::optional<duckdb_mvcc_metadata> mvcc;
   // Proofs describe incoming data. Merges apply them only to columns actually stored.
   std::vector<std::string> proven_unique_columns;
+  // Usefulness hints for the incoming cached columns, independent of the proofs above.
+  std::vector<std::string> declared_unique_columns;
 };
 
 /**
@@ -276,6 +294,10 @@ struct pinned_entry {
   /// path appends columns and a positional attach would then describe the wrong
   /// ones.
   std::vector<bool> proven_unique_columns;
+  /// Sorted, distinct column names declared independently unique for dynamic-filter usefulness
+  /// only. These are not correctness proofs for late materialization, distinct joins, or
+  /// deduplication.
+  std::vector<std::string> declared_unique_columns;
   /// Generation-checked handle for late materialization. It points weakly back
   /// to this exact entry, so an unpin/replacement hides it from new queries
   /// without revoking a query that already co-owns it. Null unless the late-mat
@@ -305,7 +327,8 @@ struct pinned_entry {
 /// a nullptr batch as end-of-stream, so a column with fewer chunks (or a null
 /// chunk) would silently end the scan early — fewer rows than requested, no
 /// error. @ref sirius_scan_manager::try_match_cached_entry calls this before
-/// recording the assignment and converts a throw into a disk-read fallback.
+/// recording the assignment; on a throw it tries the next entry, and the scan
+/// reads disk only when no entry can serve it.
 void validate_pinned_entry_for_serving(pinned_entry const& entry,
                                        std::span<std::size_t const> selected_columns);
 
@@ -386,6 +409,22 @@ void validate_recorded_column_storage(sirius::pinned_column_storage_matrix const
  */
 [[nodiscard]] std::optional<cudf::data_type> pinned_column_narrow_carrier(
   pinned_entry const& entry, std::size_t entry_position, cudf::data_type native_type);
+
+/// Whether late materialization can restore the nulls of the pinned column at
+/// @p column_position: its gather shape carries validity through, or the pin
+/// proves the column holds none. A compressed chunk carrying no blob answers
+/// neither, so a pin with one is refused. Deferral admission asks this of every
+/// column a primary bundle or a rider defers.
+[[nodiscard]] bool pinned_column_nulls_restorable(pinned_entry const& entry,
+                                                  std::size_t column_position);
+
+/// True when some chunk of @p entry is Simpatico-compressed and stores the cached column at
+/// @p entry_position with a string `dictionary` value root whose keys take at most
+/// @p max_keys_bytes, so that chunk can decode it straight to a DICTIONARY32 carrier. The other
+/// chunks decode it to STRING, which a carrier's consumers accept. Either tier qualifies.
+[[nodiscard]] bool pinned_column_dictionary_carriable(pinned_entry const& entry,
+                                                      std::size_t entry_position,
+                                                      std::size_t max_keys_bytes);
 
 /// True when every column of @p column_ids that @p entry carries still maps, in
 /// every chunk, to the pin-time native cuDF type @p returned_types declares. A
@@ -488,10 +527,16 @@ class sirius_scan_manager {
   /**
    * @brief Construct a new scan manager.
    *
-   * The scan_manager owns a single io_context (uring_ioctx) and optionally
-   * an S3 backend and a prefetch buffer pool, all created from @p config.
+   * The scan_manager owns a default ioctx for local paths (@c uring_ioctx with
+   * backend=native), built by the
+   * @c cucascade::io::io_context_registry from @p config, plus the backends other
+   * paths route to (e.g. the REST ioctx for @c s3://), built lazily on first use.
+   * Each ioctx carries its own prefetching cache when @c cache.mode is @c cucs.
    *
-   * @param config Scan-manager configuration (thread pool + sirius_datasource toggle).
+   * @throws std::runtime_error when the default ioctx cannot be built; the message
+   *         names the most likely cause.
+   *
+   * @param config Scan-manager configuration (thread pool, IO backend, cache).
    * @param reservation_manager Memory reservation manager for GPU memory.
    * @param topology_index Hardware GPU/NUMA topology index.  Drives round-robin
    *        GPU assignment for scans and is forwarded to the prefetching cache.
@@ -512,10 +557,14 @@ class sirius_scan_manager {
 
   using ingestible_table_info = op::scan::ingestible_table_info;
 
+  using s3_config_snapshot = sirius::io::scoped_object_store_configs::snapshot;
+
   /// Install the immutable S3 configuration resolved for @p path on the
   /// client thread while binding a query. Matching scans and LIST/glob calls
   /// reuse this snapshot; subsequent replacement affects only future lookups.
-  void install_s3_config(std::string_view path, sirius::io::object_store_config config);
+  /// Returns the snapshot now serving @p path, for a read that must open with it.
+  std::optional<s3_config_snapshot> install_s3_config(std::string_view path,
+                                                      cucascade::io::object_store_config config);
 
   /// \brief Prepare per-scan state for the given query.
   ///
@@ -606,7 +655,7 @@ class sirius_scan_manager {
   /// because the cache holds what it holds until something evicts it.
   ///
   /// A no-op for any context the configuration or the backend does not give a
-  /// cache to -- @c cache.mode other than @c sirius, or a backend that cannot
+  /// cache to -- @c cache.mode other than @c cucs, or a backend that cannot
   /// serve vector host reads.  Such a context has nothing to drop and nothing
   /// to rebuild, and this leaves it exactly as it was rather than teaching it
   /// to cache.
@@ -620,6 +669,19 @@ class sirius_scan_manager {
   /// pins ARE chunks in the cache being destroyed, so none of them can survive
   /// this and a registry still listing them would be lying.  Re-pin afterwards.
   void reset_caches();
+
+  /// Test-only: the next @ref reset_caches throws @p error after it destroys the
+  /// default local context's cache and before it builds the new one, as a failed
+  /// rebuild would. Set only while no reset can run.
+  void fail_next_reset_for_testing(std::exception_ptr error) { _reset_fault = std::move(error); }
+
+  /// Test-only: @p probe is called with the name of each pinned entry a scan is about to be
+  /// served from, where a malformed entry would throw. A probe that throws makes that entry fail
+  /// to serve, which fails the query if the entry is an MVCC pin. Set only while no query runs.
+  void probe_pin_serving_for_testing(std::function<void(std::string_view)> probe)
+  {
+    _serve_probe = std::move(probe);
+  }
 
   /// Retain a checkpoint key until this execution window is reset. Pinning may hold
   /// keys without registering scan providers, so their lifetime is tracked separately.
@@ -647,11 +709,13 @@ class sirius_scan_manager {
   ///
   /// Re-insert semantics (keyed by @p name):
   ///   - If no entry exists for @p name, a fresh one is created.
-  ///   - If an entry has the same source and row count, new columns are merged and
-  ///     duplicate columns are dropped. Only column-major GPU entries support this
-  ///     merge; host and device-chunked entries are rejected, even when empty.
-  ///     Chunk placement must also match. Rejection preserves the published entry;
-  ///     UNPIN first to change the storage format of a same-source, same-row-count pin.
+  ///   - If a nonempty device-chunked GPU entry exists, replace it with the raw
+  ///     column-major result, including when automatic compression falls back to raw.
+  ///   - For other entries with the same source and row count, new columns are merged
+  ///     and duplicates dropped. Only column-major GPU entries support this merge;
+  ///     host entries and empty device-chunked entries are rejected. Chunk placement
+  ///     must also match. Rejection preserves the published entry; UNPIN first to
+  ///     change these incompatible storage formats.
   ///   - If the source differs, including a recreated table with the same name, the
   ///     existing entry is replaced.
   ///   - If row counts differ, the existing entry is dropped and replaced. (An
@@ -755,12 +819,17 @@ class sirius_scan_manager {
   ///                      must cover every chunk and cached column. A recorded carrier that
   ///                      contradicts an uncompressed chunk's stored type throws; a compressed
   ///                      chunk's types are unreadable here, so its cells are trusted.
-  void insert_pinned_entry_device(const std::string& name,
-                                  cache_entry_info cache_info,
-                                  std::vector<sirius::device_pin_chunk> chunks,
-                                  cucascade::memory::memory_space& memory_space,
-                                  sirius::pinned_column_storage_matrix column_storage,
-                                  pinned_entry_metadata metadata = {});
+  /// \param column_types Pin-time DuckDB column types for optional zone-map capture.
+  /// \param chunk_stats  Captured native statistics, indexed by chunk and cached column.
+  void insert_pinned_entry_device(
+    const std::string& name,
+    cache_entry_info cache_info,
+    std::vector<sirius::device_pin_chunk> chunks,
+    cucascade::memory::memory_space& memory_space,
+    sirius::pinned_column_storage_matrix column_storage,
+    pinned_entry_metadata metadata                                                   = {},
+    duckdb::vector<duckdb::LogicalType> column_types                                 = {},
+    std::vector<std::vector<duckdb::unique_ptr<duckdb::BaseStatistics>>> chunk_stats = {});
 
   /// \brief Remove the pinned entry for @p name. No-op if absent.
   void remove_pinned_entry(const std::string& name);
@@ -837,7 +906,15 @@ class sirius_scan_manager {
   [[nodiscard]] std::shared_ptr<const pinned_entry> find_pinned_entry_for_parquet_files(
     std::span<std::string const> resolved_file_paths) const;
 
-  parquet_bind_result describe_parquet(std::string const& uri);
+  /// Every pinned entry whose parquet identity matches @p resolved_file_paths, in registry
+  /// order. OWNING, like find_pinned_entry_for_parquet_files. One file set may be pinned under
+  /// several names with different column sets, and the serve-time matcher may use any of them.
+  [[nodiscard]] std::vector<std::shared_ptr<const pinned_entry>>
+  find_pinned_entries_for_parquet_files(std::span<std::string const> resolved_file_paths) const;
+
+  /// @p planned, when set, is the S3 configuration to open with instead of the path's current one.
+  parquet_bind_result describe_parquet(std::string const& uri,
+                                       s3_config_snapshot const* planned = nullptr);
 
   /// \brief Pin @p file_paths' column-chunk bytes into the prefetching cache.
   ///
@@ -846,11 +923,17 @@ class sirius_scan_manager {
   /// serves from them. Nothing is decoded and nothing is materialised on the
   /// GPU, which is what separates this from the gpu/host tiers.
   ///
-  /// Residency is held by keeping each file's @c sirius_datasource -- and so its
+  /// Residency is held by keeping each file's @c cucascade::io::datasource -- and so its
   /// @c cache_handle -- alive under @p name until @ref remove_pinned_entry
   /// drops it. That is load-bearing rather than incidental: the evictor only
   /// considers a request's chunks once its consumer is disposed, so a live
-  /// handle is what keeps them out of the reclaim sweep entirely.
+  /// handle keeps them out of the evictor's and the idle reclaim's sweeps.
+  ///
+  /// Residency is still best-effort: under HOST memory pressure, a HOST downgrade
+  /// executor's forced reclaim (@c reclaim_mode::forced) also takes subscribed chunks
+  /// above the prefetch reservation, whatever the eviction settings. The pin stays
+  /// registered and later scans re-read the missing ranges from storage. The gpu and
+  /// host tiers hold their own memory and are not subject to it.
   ///
   /// Does not survive @ref reset_caches: that destroys the cache holding the
   /// chunks, so it drops these datasources (and warns) rather than leave a pin
@@ -865,13 +948,27 @@ class sirius_scan_manager {
                                  std::vector<std::string> const& file_paths,
                                  std::optional<std::vector<std::string>> const& cols);
 
-  /// \brief Process-wide ioctx used to mint @c sirius_datasource instances.
-  ///        Holds a @c uring_ioctx, or a @c kvikio_context when the manager
-  ///        was configured with @c backend=kvikio.
-  [[nodiscard]] sirius::io::ioctx* io_ctx() const noexcept { return _io_ctx.get(); }
+  /// \brief Process-wide ioctx used to mint @c cucascade::io::datasource instances.
+  ///        Holds the configured local @c uring_ioctx.
+  [[nodiscard]] cucascade::io::ioctx* io_ctx() const noexcept { return _io_ctx.get(); }
+
+  /// \brief Shared ownership of the process-wide ioctx (see @ref io_ctx), for callers
+  ///        that open datasources on it: every datasource co-owns its ioctx.
+  [[nodiscard]] std::shared_ptr<cucascade::io::ioctx> shared_io_ctx() const noexcept
+  {
+    return _io_ctx;
+  }
+
+  /// The context that serves @p path, for a caller that opens datasources on it itself; null
+  /// when no backend supports the path. @p planned as in @ref create_datasource.
+  [[nodiscard]] std::shared_ptr<cucascade::io::ioctx> io_ctx_for(
+    std::string_view path, s3_config_snapshot const* planned = nullptr)
+  {
+    return ioctx_for_path(path, planned);
+  }
 
   /// Aggregate metadata-cache diagnostics across the default and routed ioctxs.
-  [[nodiscard]] sirius::io::cache::metadata_store::counters metadata_cache_statistics() const;
+  [[nodiscard]] cucascade::io::cache::metadata_store::counters metadata_cache_statistics() const;
 
   /// Where the readahead subscribes for execution events.  Set once at startup;
   /// the readahead itself is per-query, so it registers and unregisters around
@@ -881,8 +978,11 @@ class sirius_scan_manager {
     _query_event_publisher = publisher.shared_from_this();
   }
 
-  [[nodiscard]] std::shared_ptr<sirius::io::sirius_datasource> create_datasource(
-    std::string_view path, sirius::io::open_hint hint = sirius::io::open_hint::generic);
+  /// @p planned, when set, is the S3 configuration to open with instead of the path's current one.
+  [[nodiscard]] std::shared_ptr<cucascade::io::datasource> create_datasource(
+    std::string_view path,
+    cucascade::io::open_hint hint     = cucascade::io::open_hint::generic,
+    s3_config_snapshot const* planned = nullptr);
 
   /// \brief Stream ListObjectsV2 pages for @p s3_prefix_uri ("s3://bucket/prefix")
   ///        to @p sink, one call per page; @p sink returns false to stop early.
@@ -891,21 +991,52 @@ class sirius_scan_manager {
   ///        early-stop semantics are the backend's (@c rest_ioctx::list_objects_paged).
   ///        @p max_scanned unset → the backend's configured cap
   ///        (@c rest.list_max_scanned); a value overrides it.
+  ///        @p planned, when set, is the S3 configuration to list with instead of the
+  ///        prefix's current one.
   void list_objects_paged(
     std::string const& s3_prefix_uri,
     std::size_t page_size,
-    std::function<bool(sirius::io::rest::s3::list_objects_v2_page const&)> const& sink,
-    std::optional<std::size_t> max_scanned = std::nullopt);
+    std::function<bool(cucascade::io::rest::s3::list_objects_v2_page const&)> const& sink,
+    std::optional<std::size_t> max_scanned = std::nullopt,
+    s3_config_snapshot const* planned      = nullptr);
 
   /// \brief The configured glob-match cap (@c rest.list_max_matches) for the
   ///        backend @p s3_uri routes to — the glob layer bounds its match set
   ///        with it. Throws a clear error for a non-object-store path.
-  [[nodiscard]] std::size_t s3_list_max_matches(std::string const& s3_uri);
+  [[nodiscard]] std::size_t s3_list_max_matches(std::string const& s3_uri,
+                                                s3_config_snapshot const* planned = nullptr);
+
+  /// REST contexts the manager keeps for S3 configurations, in use or idle.
+  [[nodiscard]] std::size_t rest_context_count() const;
+
+  /// For a reader that may outlive the manager, such as a DuckDB file handle: asks the manager
+  /// to drop its idle REST contexts beyond the bound once that reader is gone.
+  class idle_rest_context_sweeper {
+   public:
+    explicit idle_rest_context_sweeper(sirius_scan_manager& manager) noexcept : _manager(&manager)
+    {
+    }
+    /// The caller must hold none of the manager's locks. Does nothing once the manager is gone.
+    void sweep() noexcept;
+
+   private:
+    friend class sirius_scan_manager;
+    /// Called by the manager's destructor; waits for the sweeps in flight.
+    void detach() noexcept;
+
+    std::shared_mutex _mtx;
+    sirius_scan_manager* _manager;
+  };
+
+  [[nodiscard]] std::shared_ptr<idle_rest_context_sweeper> const& idle_rest_sweeper() const noexcept
+  {
+    return _idle_rest_sweeper;
+  }
 
   /// Resolve only the registered backend type for @p path. This is a planning
   /// query: it does not construct or start an ioctx, open an object, issue a
   /// HEAD, warm a backend, or probe credentials/network.
-  [[nodiscard]] std::optional<sirius::io::io_context_type> planning_io_backend(
+  [[nodiscard]] std::optional<cucascade::io::io_context_type> planning_io_backend(
     std::string_view path) const;
 
  private:
@@ -1044,7 +1175,10 @@ class sirius_scan_manager {
   ///        already pending (a self-join queues ONE job per entry), and
   ///        returns the assignment for the post-mask-run provider handoff.
   ///        Returns nullopt on a miss (the caller then builds the
-  ///        disk-reading split_provider for this operator).
+  ///        disk-reading split_provider for this operator). An entry that
+  ///        throws while it is made ready is skipped and the next one tried,
+  ///        so the scan reads disk only when no entry can serve it; an MVCC
+  ///        entry that throws fails the query.
   ///
   ///        Mask and insert-delta jobs are queued into @p state, and @p state 's
   ///        pruning_enabled decides whether the survivor plan applies zone-map filters. The
@@ -1058,25 +1192,87 @@ class sirius_scan_manager {
   /// memory_prefetcher.hpp). No-op otherwise.
   void maybe_start_memory_prefetcher(query_scan_manager_state& state);
 
+  /// REST contexts taken out of the cache. A context joins its reactors when it is destroyed,
+  /// so a list of them is destroyed only after every lock its owner held is released.
+  using retired_io_ctxs = std::vector<std::shared_ptr<cucascade::io::ioctx>>;
+
   /// Resolve the ioctx that should serve @p path (normalized internally, so callers
   /// — including the scan resolver — may pass a raw `file://` / `s3://` URI),
   /// building it once per backend on first use.  Routes by path through the registry
   /// so an `s3://` URI reaches the rest_ioctx even when the local default `_io_ctx`
-  /// is uring/kvikio.  Returns nullptr when no backend supports the path.
-  std::shared_ptr<sirius::io::ioctx> ioctx_for_path(std::string_view path);
+  /// is uring.  Returns nullptr when no backend supports the path.
+  /// @throws std::invalid_argument for a raw `http://` / `https://` URL (use `s3://`).
+  /// Building a REST context may drop idle ones. They go to @p retired when it is set, for a
+  /// caller that holds a lock of its own across the call and must destroy them after
+  /// releasing it; otherwise they are destroyed before returning, outside the routing locks.
+  std::shared_ptr<cucascade::io::ioctx> ioctx_for_path(std::string_view path,
+                                                       s3_config_snapshot const* planned = nullptr,
+                                                       retired_io_ctxs* retired          = nullptr);
 
   /// Resolve the ioctx of @p type, building and caching it on first use (the
   /// by-path routing above resolves to a type and then lands here).  Returns
-  /// nullptr when the registry cannot build that backend.
-  std::shared_ptr<sirius::io::ioctx> ioctx_for_type(sirius::io::io_context_type type,
-                                                    std::string_view path = {});
+  /// nullptr when the registry cannot build that backend.  A REST context is built
+  /// for @p planned when set, else for the S3 configuration @p path maps to now.
+  /// @p retired as in @ref ioctx_for_path.
+  std::shared_ptr<cucascade::io::ioctx> ioctx_for_type(cucascade::io::io_context_type type,
+                                                       std::string_view path             = {},
+                                                       s3_config_snapshot const* planned = nullptr,
+                                                       retired_io_ctxs* retired          = nullptr);
 
-  /// The REST ioctx, which owns LIST / glob regardless of which backend serves
-  /// object READS (with @c backend=kvikio, `s3://` reads route to kvikIO).
+  /// The contexts one query's scans opened for the S3 configurations its statement planned with.
+  struct planned_s3_io_ctxs {
+    std::mutex mtx;
+    std::unordered_map<std::uint64_t, std::shared_ptr<cucascade::io::ioctx>> by_config;
+  };
+
+  /// The ioctx for @p path of the scan @p info describes: the one for the S3 configuration its
+  /// statement planned with when it recorded one, else the one @p path maps to now.
+  std::shared_ptr<cucascade::io::ioctx> ioctx_for_scan(ingestible_table_info const& info,
+                                                       std::string_view path,
+                                                       planned_s3_io_ctxs& planned);
+
+  /// Why the registry could not build a backend, as far as Sirius can tell.
+  struct ioctx_failure {
+    std::string cause;              ///< the most likely reason, for the log line and exceptions
+    bool by_configuration = false;  ///< absent by configuration (WARN), not broken (ERROR)
+  };
+
+  /// The most likely reason the registry could not build a backend of @p type.
+  /// cuCascade's factories swallow their exceptions and its logging is compiled
+  /// out, so the cause is derived from Sirius's own config and state. @p scoped
+  /// is the path-scoped S3 config the build used, or nullptr for the default.
+  [[nodiscard]] ioctx_failure explain_ioctx_failure(
+    cucascade::io::io_context_type type,
+    cucascade::io::object_store_config const* scoped = nullptr) const;
+
+  /// The outcome of one backend construction: the ioctx, or why there is none.
+  struct ioctx_build {
+    std::shared_ptr<cucascade::io::ioctx> io_ctx;  ///< null when the build failed
+    ioctx_failure failure;                         ///< meaningful only when io_ctx is null
+  };
+
+  /// Build an ioctx of @p type, logging @ref explain_ioctx_failure when that
+  /// returns nullptr and @p explain is set.  Without @p scoped this is
+  /// `_ioctx_registry.make_ioctx(type)`; with a path-scoped S3 config the default
+  /// config's object store is replaced by @p scoped.  An unconfigured object store
+  /// is a WARN, since that is the normal state of a local-only deployment;
+  /// anything else is an ERROR.
+  [[nodiscard]] ioctx_build make_ioctx_or_explain(
+    cucascade::io::io_context_type type,
+    cucascade::io::object_store_config const* scoped = nullptr,
+    bool explain                                     = true);
+
+  /// Give @p io_ctx a prefetching cache when the configuration and the backend
+  /// both allow one, and warn when it could not be built.  Returns whether a cache
+  /// was called for (built or not).
+  bool init_cache_for(cucascade::io::ioctx& io_ctx);
+
+  /// The REST ioctx, which owns object-store LIST / glob (and serves `s3://` reads).
   /// Returns nullptr when the object store is not configured, i.e. the REST
   /// backend cannot be built. The caller shares ownership for the full LIST so
   /// credential rotation cannot retire the context while a request is in flight.
-  std::shared_ptr<sirius::io::rest::rest_ioctx> rest_ioctx_for_list(std::string_view path);
+  std::shared_ptr<cucascade::io::rest::rest_ioctx> rest_ioctx_for_list(
+    std::string_view path, s3_config_snapshot const* planned = nullptr);
 
   exec::query_lifecycle_registry& _query_lifecycle;
   scan_manager_config _config;
@@ -1085,6 +1281,8 @@ class sirius_scan_manager {
   /// the GPU id set fed to the round-robin scan-balancing strategy.
   std::shared_ptr<const sirius::memory::topology_index> _topology_index;
   std::shared_ptr<op::scan::physical_check_counters> _physical_counters;
+  metadata_placement _metadata_placement;
+  std::atomic<size_t> _next_metadata_domain{0};
   exec::static_thread_pool _thread_pool;
   std::shared_ptr<shared_scan_budget> _shared_readahead_budget =
     std::make_shared<shared_scan_budget>();
@@ -1092,9 +1290,12 @@ class sirius_scan_manager {
   // Threads start only when an attempt first admits native readers.
   native_reader_executor _native_readers;
   coordinator_pool _coordinators;
-  std::shared_ptr<sirius::io::ioctx> _io_ctx;
+  std::shared_ptr<cucascade::io::ioctx> _io_ctx;
+  /// `[uring_gauges]` DEBUG sampler of `_io_ctx` when it is a uring ioctx (null
+  /// otherwise).  Stopped in @ref stop, before any ioctx is released.
+  std::unique_ptr<uring_gauges_sampler> _uring_gauges_sampler;
   /// Lazily-built per-backend ioctxs for path-routed datasources (e.g. an s3://
-  /// REST or kvikIO context alongside the local `_io_ctx`). Contexts are keyed
+  /// REST context alongside the local `_io_ctx`). Contexts are keyed
   /// by the immutable resolved-config snapshot, not merely by backend type, so
   /// credentials/endpoints can differ by path. `_routed_io_ctxs_build_mtx` serializes construction
   /// (reactor threads + cache allocation happen outside the map mutex), while
@@ -1104,20 +1305,52 @@ class sirius_scan_manager {
   mutable std::mutex _routed_io_ctxs_mtx;
   sirius::io::scoped_object_store_configs _s3_configs;
   struct routed_ioctx_key {
-    sirius::io::io_context_type type;
+    cucascade::io::io_context_type type;
     std::uint64_t config_id;
     bool operator==(routed_ioctx_key const&) const = default;
   };
   struct routed_ioctx_key_hash {
     std::size_t operator()(routed_ioctx_key const& key) const noexcept
     {
-      auto const type_hash = std::hash<sirius::io::io_context_type>{}(key.type);
+      auto const type_hash = std::hash<cucascade::io::io_context_type>{}(key.type);
       auto const id_hash   = std::hash<std::uint64_t>{}(key.config_id);
       return type_hash ^ (id_hash + 0x9e3779b9 + (type_hash << 6) + (type_hash >> 2));
     }
   };
-  std::unordered_map<routed_ioctx_key, std::shared_ptr<sirius::io::ioctx>, routed_ioctx_key_hash>
+  std::unordered_map<routed_ioctx_key, std::shared_ptr<cucascade::io::ioctx>, routed_ioctx_key_hash>
     _routed_io_ctxs;
+  /// When each of `_routed_io_ctxs` was last handed out, on `_routed_io_ctx_clock`. Guarded by
+  /// `_routed_io_ctxs_mtx`.
+  std::unordered_map<routed_ioctx_key, std::uint64_t, routed_ioctx_key_hash>
+    _routed_io_ctx_last_use;
+  std::uint64_t _routed_io_ctx_clock = 0;
+  /// A config whose paths are never planned again keeps its context, so a catalog that vends
+  /// new credentials on every load would add one per load. Each holds reactor threads and
+  /// connections; a dropped one is rebuilt, on cold connections, when a path of its is opened.
+  static constexpr std::size_t kMaxIdleRestContexts = 32;
+  /// Moves the least recently used REST contexts that only `_routed_io_ctxs` holds into
+  /// @p retired, until `kMaxIdleRestContexts` of them remain. A read holds its context through
+  /// its datasource, so none in use is moved.
+  ///
+  /// Call with `_routed_io_ctxs_mtx` held. @p retired must be declared before every lock the
+  /// caller holds, so that it is destroyed after them: a context joins its reactors when it
+  /// is destroyed. Room for every context to move is reserved before the first one leaves the
+  /// map, so the move cannot fail half way; if that reservation fails, none is moved.
+  void detach_idle_rest_contexts(retired_io_ctxs& retired) noexcept;
+  /// Drops the idle REST contexts beyond the bound, and destroys them on the calling thread
+  /// once the map is unlocked. Called when a query's scans are released (@ref reset), when a
+  /// Parquet pin's datasources are dropped, and through @ref idle_rest_context_sweeper by
+  /// readers outside the manager; a build detaches them under the locks it already holds.
+  void release_idle_rest_contexts() noexcept;
+  std::shared_ptr<idle_rest_context_sweeper> _idle_rest_sweeper =
+    std::make_shared<idle_rest_context_sweeper>(*this);
+  /// Backends that failed to build, keyed like `_routed_io_ctxs`; the value is
+  /// `ioctx_failure::by_configuration`.  A failure the configuration explains is
+  /// final for that key: a config snapshot is immutable, so a retry could only
+  /// fail the same way, and installing a new S3 secret yields a new key.  Any
+  /// other failure is retried on the next lookup and only its explanation is
+  /// suppressed.  Guarded by `_routed_io_ctxs_build_mtx`.
+  std::unordered_map<routed_ioctx_key, bool, routed_ioctx_key_hash> _failed_io_ctxs;
   /// The pin table. Shared across every query and outliving all of them, so entries are
   /// held by shared_ptr rather than by value: a matched scan takes a reference for its
   /// whole duration, and an unpin from another connection drops only the map slot, leaving
@@ -1155,9 +1388,13 @@ class sirius_scan_manager {
   };
   /// Datasources retained by @ref pin_parquet_ranges, keyed by pin name. Holding
   /// them is the pin: each owns the cache_handle whose live consumer keeps
-  /// its chunks out of the evictor's reach.
-  std::unordered_map<std::string, std::vector<std::shared_ptr<sirius::io::sirius_datasource>>>
+  /// its chunks out of the evictor's reach (but not a forced HOST reclaim's).
+  std::unordered_map<std::string, std::vector<std::shared_ptr<cucascade::io::datasource>>>
     _pinned_parquet_sources;
+  /// Consumed by the next @ref reset_caches; see @ref fail_next_reset_for_testing.
+  std::exception_ptr _reset_fault;
+  /// See @ref probe_pin_serving_for_testing. Empty outside tests.
+  std::function<void(std::string_view)> _serve_probe;
   /// Source of pin generations. Never 0 — that value means "invalidated", so
   /// an origin holding it can never resolve.
   std::atomic<late_mat::pin_generation_t> _next_pin_generation{1};
@@ -1189,7 +1426,7 @@ class sirius_scan_manager {
   mutable std::mutex _checkpoint_locks_mutex;
   std::atomic<std::shared_ptr<pipeline::completion_handler>> _execution_completion;
 
-  io::io_context_registry _ioctx_registry;
+  cucascade::io::io_context_registry _ioctx_registry;
 };
 
 }  // namespace sirius::scan_manager

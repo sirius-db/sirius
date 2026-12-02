@@ -38,6 +38,7 @@
 #include <expression/ast/constant.hpp>
 #include <expression/ast/node.hpp>
 #include <expression/ast/unary_op.hpp>
+#include <expression/ast/utils.hpp>
 #include <expression/function_id.hpp>
 #include <expression/value.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
@@ -1023,7 +1024,9 @@ TEST_CASE_METHOD(
       CAPTURE(filter.name);
       REQUIRE(sirius::nvrtc::plan_filter_sink(*filter.predicate, tv).has_value() == filter.fused);
       exp_executor jit(*filter.predicate, mr, stream, nvrtc_policy);
+      // MATERIALIZE raises for a zero divisor, so the oracle short-circuits as a FILTER does.
       exp_executor materialize(*filter.predicate, mr, stream, materialize_policy);
+      materialize.enable_short_circuit();
       std::unique_ptr<cudf::column> survivors;
       std::unique_ptr<cudf::column> expected_survivors;
       auto const selected = jit.select_with_survivors(tv, output, survivors);
@@ -1116,12 +1119,19 @@ constexpr guard_row exposed_zero_divisor{0, 5, 7};
 struct filter_set_test : poison_scope_test {
   /**
    * Requires that the Filter Set @p predicate raises nothing over @p input and selects the rows
-   * that `MATERIALIZE` selects, which wraps an operation on the rows another filter excludes.
+   * that `MATERIALIZE` selects.
+   *
+   * `MATERIALIZE` wraps an overflowing sum but raises for a zero divisor. Every Filter Set here
+   * that divides does so in its first filter, on rows a later filter excludes, so the oracle
+   * short-circuits the filters in reverse order, which selects the same rows.
    */
   void require_selects(ast_node const& predicate, cudf::table_view const& input) const
   {
     std::array<cudf::size_type, 2> const output{1, 3};
-    exp_executor oracle(predicate, mr, stream, materialize_policy);
+    auto const reversed = sirius::ast::clone(predicate);
+    std::ranges::reverse(reversed->get<sirius::ast::conjunction>().children);
+    exp_executor oracle(*reversed, mr, stream, materialize_policy);
+    oracle.enable_short_circuit();
     std::unique_ptr<cudf::column> expected_survivors;
     auto const expected_projection =
       oracle.select_with_survivors(input, output, expected_survivors);

@@ -54,10 +54,13 @@
  * `test_dynamic_filter_source_policy.cpp`.
  */
 
+#include "op/dynamic_filter/bloom_sizing.hpp"
+#include "op/dynamic_filter/cross_rank_filter_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_key_domain.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
 #include "operator_test_utils.hpp"
+#include "utils/log_test_utils.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/filling.hpp>
@@ -83,7 +86,9 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -162,12 +167,12 @@ dynamic_filter_publish_plan::admitted_key make_int64_key(std::size_t condition_i
                                                          std::size_t domain_cardinality = 0)
 {
   return dynamic_filter_publish_plan::admitted_key{
-    .planner_condition_index      = condition_index,
-    .build_key_ordinal            = build_key_ordinal,
-    .storage_type                 = kInt64,
-    .key_shape                    = {},
-    .build_key_domain_cardinality = domain_cardinality,
-    .build_key_proven_unique      = domain_cardinality > 0};
+    .planner_condition_index = condition_index,
+    .build_key_ordinal       = build_key_ordinal,
+    .storage_type            = kInt64,
+    .key_shape               = {},
+    .build_key_domain        = {.cardinality = domain_cardinality},
+    .build_key_proven_unique = domain_cardinality > 0};
 }
 
 // GPU resources and key columns used by publisher tests.
@@ -507,8 +512,11 @@ cucascade::memory::memory_space& host_memory_space(publisher_fixture& fixture)
   return *space;
 }
 
+enum class key_uniqueness : bool { proven, pinned_declaration };
+
 // Verify that coverage gating uses the selected key's domain, build ordinal, and push ordinal.
-void require_domain_gate_skips_only(std::size_t gated_key_index)
+void require_domain_gate_skips_only(std::size_t gated_key_index,
+                                    key_uniqueness uniqueness = key_uniqueness::proven)
 {
   constexpr std::size_t kBuildRows = 3;
   // Coverage 3/3 = 1.0 trips the plan's default threshold; 3/1000 = 0.003 stays far below it.
@@ -537,12 +545,37 @@ void require_domain_gate_skips_only(std::size_t gated_key_index)
                                                   {.admitted_key_index   = 1,
                                                    .channel_push_ordinal = kKey1PushOrdinal,
                                                    .probe_storage_type   = kInt64}}});
+  std::vector<dynamic_filter_publish_plan::admitted_key> keys{make_int64_key(0, 1, domain_of(0)),
+                                                              make_int64_key(1, 0, domain_of(1))};
+  if (uniqueness == key_uniqueness::pinned_declaration) {
+    for (auto& key : keys) {
+      key.build_key_proven_unique = false;
+      key.build_key_domain        = {
+               .cardinality     = key.build_key_domain.cardinality,
+               .source          = sirius::op::dynamic_filter_domain_source::pinned_parquet_exact,
+               .declared_unique = true};
+    }
+  }
   dynamic_filter_publish_plan plan{
-    {make_int64_key(0, 1, domain_of(0)), make_int64_key(1, 0, domain_of(1))},
-    std::move(targets),
-    std::move(fixture.replica_spaces)};
+    std::move(keys), std::move(targets), std::move(fixture.replica_spaces)};
 
+  sirius::test::scoped_recording_log_sink logs{"debug"};
   auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
+
+  if (uniqueness == key_uniqueness::pinned_declaration) {
+    std::size_t decisions = 0;
+    std::size_t skips     = 0;
+    for (auto const& record : logs.records()) {
+      if (!record.message.starts_with("[dynamic_filter_domain] path=ordinary ")) { continue; }
+      INFO(record.message);
+      REQUIRE(record.message.find("provenance=pinned_parquet_exact eligible=1") !=
+              std::string::npos);
+      ++decisions;
+      skips += record.message.ends_with("decision=skip");
+    }
+    REQUIRE(decisions == outcome.keys_considered);
+    REQUIRE(skips == outcome.keys_skipped_domain_gate);
+  }
 
   REQUIRE(outcome.keys_considered == 2);
   REQUIRE(outcome.keys_skipped_domain_gate == 1);
@@ -1403,6 +1436,81 @@ TEST_CASE("dynamic-filter publisher applies the domain-coverage gate to each key
   SECTION("the second admitted key covers its domain") { require_domain_gate_skips_only(1); }
 }
 
+TEST_CASE("declared domain coverage skips only its bound ordinary key and reports the decision",
+          "[dynamic_filter][publisher][domain_evidence]")
+{
+  auto const gated_key = GENERATE(std::size_t{0}, std::size_t{1});
+  require_domain_gate_skips_only(gated_key, key_uniqueness::pinned_declaration);
+}
+
+TEST_CASE("an unknown domain source cannot authorize a declared uniqueness gate",
+          "[dynamic_filter][publisher][domain_evidence]")
+{
+  publisher_fixture fixture;
+  fixture.add_key_column(95);
+  auto const base                      = make_single_replica_plan(fixture);
+  auto keys                            = base.admitted_keys();
+  keys.front().build_key_proven_unique = false;
+  keys.front().build_key_domain        = {.cardinality = 100,
+                                          .source      = sirius::op::dynamic_filter_domain_source::unknown,
+                                          .declared_unique = true};
+  dynamic_filter_publish_plan plan{std::move(keys), base.probe_targets(), base.replica_spaces()};
+  sirius::test::scoped_recording_log_sink logs{"debug"};
+  auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
+  REQUIRE(outcome.keys_considered == 1);
+  REQUIRE(outcome.keys_with_known_domain == 1);
+  REQUIRE(outcome.keys_skipped_domain_gate == 0);
+  REQUIRE(outcome.membership_filters_built == 1);
+  REQUIRE(outcome.filters_pushed == 1);
+  auto const filters =
+    filters_on_column(*plan.probe_targets().front().filter_set, kProbeColumnIndex);
+  REQUIRE(filters.size() == 1);
+  REQUIRE(membership_mask(*filters.front(), fixture.columns.front()->view(), fixture) ==
+          std::vector<std::uint8_t>(95, 1));
+  std::size_t decisions = 0;
+  for (auto const& record : logs.records()) {
+    if (!record.message.starts_with("[dynamic_filter_domain] path=ordinary ")) { continue; }
+    INFO(record.message);
+    REQUIRE(record.message.find("provenance=unknown eligible=0") != std::string::npos);
+    REQUIRE(record.message.ends_with("decision=keep"));
+    ++decisions;
+  }
+  REQUIRE(decisions == outcome.keys_considered);
+}
+
+TEST_CASE("a join wired on an expected filter publishes nothing from an unreduced build",
+          "[dynamic_filter][publisher][filter_target]")
+{
+  // The build holds 95 rows. Its scan held 100 (the expected filter removed next to nothing),
+  // 1000 (it did its work), or the join had other evidence and expects nothing (0).
+  auto const expected_scan_rows = GENERATE(std::size_t{100}, std::size_t{1000}, std::size_t{0});
+  bool const unreduced          = expected_scan_rows == 100;
+  CAPTURE(expected_scan_rows);
+  publisher_fixture fixture;
+  fixture.add_key_column(95);
+  auto const base                         = make_single_replica_plan(fixture);
+  auto keys                               = base.admitted_keys();
+  keys.front().expected_reduced_scan_rows = expected_scan_rows;
+  dynamic_filter_publish_plan plan{std::move(keys), base.probe_targets(), base.replica_spaces()};
+  sirius::test::scoped_recording_log_sink logs{"debug"};
+  auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
+  REQUIRE(outcome.keys_considered == 1);
+  REQUIRE(outcome.keys_skipped_unreduced_build == (unreduced ? 1 : 0));
+  REQUIRE(outcome.keys_skipped_domain_gate == 0);
+  REQUIRE(outcome.membership_filters_built == (unreduced ? 0 : 1));
+  REQUIRE(outcome.filters_pushed == (unreduced ? 0 : 1));
+  std::size_t decisions = 0;
+  for (auto const& record : logs.records()) {
+    if (!record.message.starts_with("[dynamic_filter_domain] path=ordinary ")) { continue; }
+    INFO(record.message);
+    REQUIRE(record.message.find(unreduced ? "gate=unreduced-build" : "gate=none") !=
+            std::string::npos);
+    REQUIRE(record.message.ends_with(unreduced ? "decision=skip" : "decision=keep"));
+    ++decisions;
+  }
+  REQUIRE(decisions == outcome.keys_considered);
+}
+
 TEST_CASE("dynamic-filter publisher suppresses zone maps for floating-point keys",
           "[dynamic_filter][publisher]")
 {
@@ -2095,4 +2203,277 @@ TEST_CASE("the plan reports replica presence per device", "[dynamic_filter][publ
 
   plan.restrict_replicas_to({kDeviceId + 1});
   CHECK_FALSE(plan.has_replica_on_device(kDeviceId));
+}
+
+namespace {
+
+/// Records the calls a publication makes to its cross-rank merge; merges nothing.
+struct recording_merge final : sirius::op::cross_rank_filter_merge {
+  std::size_t merges = 0;
+  std::size_t leaves = 0;
+  /// Per admitted key, whether the last merge() was handed a filter.
+  std::vector<bool> handed;
+  /// Whether merge() drops every key, as when another process sent none.
+  bool drop_all = false;
+
+  void merge(std::span<std::shared_ptr<sirius::op::sirius_dynamic_filter>> membership,
+             ::cuda::stream_ref) override
+  {
+    ++merges;
+    handed.clear();
+    for (auto& filter : membership) {
+      handed.push_back(filter != nullptr);
+      if (drop_all) { filter.reset(); }
+    }
+  }
+  void leave() noexcept override { ++leaves; }
+};
+
+/// The policy a cross-rank merge needs: Blooms only, of one size, no shortcuts, no zone maps.
+sirius::op::dynamic_filter_publication_policy merged_policy(std::size_t bloom_keys)
+{
+  return {.emit_zone_map_filters         = false,
+          .bloom_only                    = true,
+          .fixed_bloom_keys              = bloom_keys,
+          .publish_when_empty_or_drained = true};
+}
+
+/// A one-key INT64 plan publishing to @p channel, merged by @p merge when it is set.
+dynamic_filter_publish_plan one_key_plan(
+  publisher_fixture& fixture,
+  std::shared_ptr<sirius::op::sirius_dynamic_filter_set> channel,
+  std::shared_ptr<recording_merge> merge = nullptr)
+{
+  std::vector<dynamic_filter_publish_plan::probe_target> targets;
+  targets.push_back({.filter_set               = std::move(channel),
+                     .route_class              = dynamic_filter_route_class::scan,
+                     .accepts_zone_map_filters = true,
+                     .key_bindings             = {{.admitted_key_index   = 0,
+                                                   .channel_push_ordinal = kProbeColumnIndex,
+                                                   .probe_storage_type   = kInt64}}});
+  dynamic_filter_publish_plan plan{{make_int64_key(0, 0)},
+                                   std::move(targets),
+                                   std::move(fixture.replica_spaces),
+                                   {.emit_zone_map_filters = true}};
+  if (merge) { plan.set_cross_rank_merge(std::move(merge), merged_policy(4096)); }
+  return plan;
+}
+
+}  // namespace
+
+TEST_CASE("a publication with a cross-rank merge hands it each key's Bloom of the policy's size",
+          "[dynamic_filter][publisher][cross_rank]")
+{
+  publisher_fixture fixture;
+  // Three rows: on its own the publisher would pick the raw small IN-list, and a zone map.
+  fixture.add_key_column(3);
+  auto channel = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+  auto merge   = std::make_shared<recording_merge>();
+  auto plan    = one_key_plan(fixture, channel, merge);
+
+  SECTION("the merged filter is published")
+  {
+    auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
+    CHECK(merge->merges == 1);
+    CHECK(merge->leaves == 0);
+    CHECK(merge->handed == std::vector<bool>{true});
+    CHECK(outcome.filters_pushed == 1);
+    auto const published = filters_on_column(*channel, kProbeColumnIndex);
+    REQUIRE(published.size() == 1);
+    auto const* bloom =
+      dynamic_cast<sirius::op::sirius_dynamic_bloom_filter const*>(published.front().get());
+    REQUIRE(bloom != nullptr);
+    CHECK(bloom->storage_bytes() ==
+          sirius::op::bloom_blocks_for(4096) * sirius::op::bloom_bytes_per_block);
+  }
+
+  SECTION("a key the merge drops publishes nothing")
+  {
+    merge->drop_all    = true;
+    auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
+    CHECK(merge->merges == 1);
+    CHECK(outcome.filters_pushed == 0);
+    CHECK(filters_on_column(*channel, kProbeColumnIndex).empty());
+  }
+}
+
+TEST_CASE("an empty build with a cross-rank merge still takes part in it",
+          "[dynamic_filter][publisher][cross_rank]")
+{
+  publisher_fixture fixture;
+  fixture.add_key_column(0);
+  auto channel = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+  auto merge   = std::make_shared<recording_merge>();
+  auto plan    = one_key_plan(fixture, channel, merge);
+  static_cast<void>(publish_for_test(plan, fixture.build_view(), fixture.stream));
+  // An empty Bloom of the shared size, so the other processes still publish their keys.
+  CHECK(merge->merges == 1);
+  CHECK(merge->handed == std::vector<bool>{true});
+  CHECK(merge->leaves == 0);
+}
+
+TEST_CASE("a session closed before any build leaves its cross-rank merge once",
+          "[dynamic_filter][publisher][cross_rank]")
+{
+  publisher_fixture fixture;
+  auto merge = std::make_shared<recording_merge>();
+
+  SECTION("finish_input leaves once")
+  {
+    sirius::op::dynamic_filter_publication_session session(
+      one_key_plan(fixture, std::make_shared<sirius::op::sirius_dynamic_filter_set>(), merge));
+    session.finish_input();
+    session.finish_input();
+    session.finalize_input();
+    CHECK(merge->leaves == 1);
+    CHECK(merge->merges == 0);
+  }
+
+  SECTION("cancel neither merges nor leaves")
+  {
+    sirius::op::dynamic_filter_publication_session session(
+      one_key_plan(fixture, std::make_shared<sirius::op::sirius_dynamic_filter_set>(), merge));
+    session.cancel();
+    session.finish_input();
+    CHECK(merge->leaves == 0);
+    CHECK(merge->merges == 0);
+  }
+}
+
+// A Parquet scan skips the row groups whose footer statistics lie outside the build's keys, so a
+// whole-build membership filter carries the smallest and largest key it holds, as host integers.
+// The range must cover every key of the filter and is published only where a scan can use it.
+TEST_CASE("dynamic-filter publisher gives a whole-build membership filter its key range",
+          "[dynamic_filter][publisher][key_range]")
+{
+  using sirius::op::dynamic_filter_key_range;
+  using family = sirius::op::membership_key_family;
+
+  struct shape {
+    bool emit = true;
+    // Whether a zone map of the same key is published beside the membership filter.
+    bool zone_map       = false;
+    bool preserve_nulls = false;
+    // Whether the target's consumer asked for a range, as a scan of Parquet files does.
+    bool consumer_asks               = true;
+    dynamic_filter_route_class route = dynamic_filter_route_class::scan;
+    cudf::data_type storage          = kInt64;
+    std::shared_ptr<recording_merge> merge;
+  };
+  publisher_fixture fixture;
+  auto const publish = [&fixture](shape const& s) -> std::optional<dynamic_filter_key_range> {
+    auto channel = std::make_shared<sirius::op::sirius_dynamic_filter_set>();
+    if (s.consumer_asks) { channel->request_key_ranges(); }
+    std::vector<dynamic_filter_publish_plan::probe_target> targets;
+    targets.push_back({.filter_set               = channel,
+                       .route_class              = s.route,
+                       .accepts_zone_map_filters = s.route == dynamic_filter_route_class::scan,
+                       .key_bindings             = {{.admitted_key_index   = 0,
+                                                     .channel_push_ordinal = kProbeColumnIndex,
+                                                     .probe_storage_type   = s.storage}}});
+    auto key           = make_int64_key(0, 0);
+    key.storage_type   = s.storage;
+    key.preserve_nulls = s.preserve_nulls;
+    dynamic_filter_publish_plan plan{
+      {key},
+      std::move(targets),
+      std::move(fixture.replica_spaces),
+      {.emit_zone_map_filters = s.zone_map, .emit_key_ranges = s.emit}};
+    if (s.merge) {
+      auto policy            = merged_policy(4096);
+      policy.emit_key_ranges = s.emit;
+      plan.set_cross_rank_merge(s.merge, policy);
+    }
+    auto const outcome = publish_for_test(plan, fixture.build_view(), fixture.stream);
+    REQUIRE(outcome.membership_filters_built == 1);
+    REQUIRE(outcome.zone_map_filters_built == (s.zone_map ? 1U : 0U));
+    auto const published = filters_on_column(*channel, kProbeColumnIndex);
+    REQUIRE(published.size() == (s.zone_map ? 2U : 1U));
+    auto const membership = std::ranges::find_if(published, [](auto const& filter) {
+      return dynamic_cast<sirius::op::sirius_dynamic_zone_map_filter const*>(filter.get()) ==
+             nullptr;
+    });
+    REQUIRE(membership != published.end());
+    return (*membership)->key_range();
+  };
+
+  SECTION("the bounds of the non-null keys")
+  {
+    // Keys 100..119 with the first five nulled: 105..119 remain.
+    fixture.add_key_column(20, /*first=*/100);
+    fixture.null_last_key_rows(0, 5);
+    CHECK(publish({}) == dynamic_filter_key_range{105, 119, family::signed_int});
+  }
+
+  SECTION("nulls at the upper end are left out as well")
+  {
+    fixture.add_key_column(20, /*first=*/-7);
+    fixture.null_last_key_rows(15, 20);
+    CHECK(publish({}) == dynamic_filter_key_range{-7, 7, family::signed_int});
+  }
+
+  SECTION("a narrowed build carrier gives the same integers")
+  {
+    fixture.add_key_column_as(3, cudf::data_type{cudf::type_id::INT16}, /*first=*/10);
+    CHECK(publish({}) == dynamic_filter_key_range{10, 12, family::signed_int});
+  }
+
+  SECTION("a DATE key counts days since the epoch")
+  {
+    fixture.add_date_key_column(3, /*first_day=*/10957);
+    CHECK(publish({.storage = kDays}) == dynamic_filter_key_range{10957, 10959, family::date_days});
+  }
+
+  SECTION("a zone map of the same key lends its bounds: the range is the same")
+  {
+    // The zone map has reduced the column already; the range is read from its two scalars.
+    fixture.add_key_column(20, /*first=*/100);
+    fixture.null_last_key_rows(0, 5);
+    CHECK(publish({.zone_map = true}) == dynamic_filter_key_range{105, 119, family::signed_int});
+  }
+
+  SECTION("a zone map over a narrowed build carrier lends the same integers")
+  {
+    fixture.add_key_column_as(3, cudf::data_type{cudf::type_id::INT16}, /*first=*/10);
+    CHECK(publish({.zone_map = true}) == dynamic_filter_key_range{10, 12, family::signed_int});
+  }
+
+  SECTION("a zone map of a DATE key lends its days")
+  {
+    fixture.add_date_key_column(3, /*first_day=*/10957);
+    CHECK(publish({.zone_map = true, .storage = kDays}) ==
+          dynamic_filter_key_range{10957, 10959, family::date_days});
+  }
+
+  SECTION("no range unless the policy asks for one")
+  {
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.emit = false}).has_value());
+  }
+
+  SECTION("no range for a key that keeps NULL probe rows")
+  {
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.preserve_nulls = true}).has_value());
+  }
+
+  SECTION("no range for a join-edge target, on whose channel nothing asks")
+  {
+    fixture.add_key_column(3);
+    CHECK_FALSE(
+      publish({.consumer_asks = false, .route = dynamic_filter_route_class::direct}).has_value());
+  }
+
+  SECTION("no range for a scan that did not ask for one")
+  {
+    // A DuckDB-native scan, or a Parquet scan that reads virtual columns, cannot use a range.
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.consumer_asks = false}).has_value());
+  }
+
+  SECTION("no range under a cross-rank merge, which adds the other ranks' keys")
+  {
+    fixture.add_key_column(3);
+    CHECK_FALSE(publish({.merge = std::make_shared<recording_merge>()}).has_value());
+  }
 }

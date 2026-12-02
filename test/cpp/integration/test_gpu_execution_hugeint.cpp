@@ -24,7 +24,6 @@
  */
 
 #include <catch.hpp>
-#include <duckdb.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 
 #include <string>
@@ -128,21 +127,16 @@ TEST_CASE_METHOD(HugeintFixture,
     "c FROM " +
       std::string{sums} + ";",
     sirius::test::execution_path::cpu_replay);
-  // HUGEINT_MIN // -1 overflows, so a -1 divisor stays on the CPU.
-  expect_result_matches_cpu("SELECT k, s // -1 q, s % -1 r FROM " + std::string{sums} + ";",
-                            sirius::test::execution_path::plan_time_fallback);
+  // These sums are not HUGEINT_MIN, so dividing by -1 is safe on the GPU.
+  compare_gpu_vs_cpu("SELECT k, s // -1 q, s % -1 r FROM " + std::string{sums} + ";");
 }
 
 TEST_CASE_METHOD(HugeintFixture,
-                 "hugeint - division by a column stays on the CPU",
-                 "[integration][gpu_execution][hugeint]")
+                 "hugeint - division by a column stays on the GPU",
+                 "[integration][gpu_execution][hugeint][checked_division]")
 {
-  // cuDF leaves a zero divisor's row undefined, so only a nonzero constant divisor runs on the GPU.
-  run_ok("SET enable_duckdb_fallback = true;");
-  expect_result_matches_cpu("SELECT k, SUM(x) // COUNT(*) a FROM h GROUP BY k;",
-                            sirius::test::execution_path::plan_time_fallback);
-  expect_result_matches_cpu("SELECT k, SUM(x) % COUNT(*) a FROM h GROUP BY k;",
-                            sirius::test::execution_path::plan_time_fallback);
+  compare_gpu_vs_cpu("SELECT k, SUM(x) // COUNT(*) a FROM h GROUP BY k;");
+  compare_gpu_vs_cpu("SELECT k, SUM(x) % COUNT(*) a FROM h GROUP BY k;");
 }
 
 TEST_CASE_METHOD(HugeintFixture,

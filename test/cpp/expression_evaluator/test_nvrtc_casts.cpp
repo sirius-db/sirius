@@ -985,7 +985,7 @@ TEST_CASE("nvrtc_jit - HUGEINT casts are integer casts like DuckDB's",
     return exec.evaluate(tv);
   };
 
-  SECTION("FLOAT and DOUBLE round to nearest even and fit strictly inside +/- 2^127")
+  SECTION("FLOAT and DOUBLE round to nearest even and fit in [-2^127, 2^127)")
   {
     double const two_pow_127 = std::ldexp(1.0, 127);
     std::vector<double> const doubles{0.5,
@@ -1027,7 +1027,8 @@ TEST_CASE("nvrtc_jit - HUGEINT casts are integer casts like DuckDB's",
         if (valids[row] && expected) { CHECK(result[row] == *expected); }
       }
     };
-    // DuckDB: 0, 2, 2, 3, 4, -2, -3, then values of 39 digits, then NULL from +/- 2^127 on.
+    // DuckDB: 0, 2, 2, 3, 4, -2, -3, then values of 39 digits, then NULL from 2^127 and below
+    // -2^127.
     check(doubles);
     std::vector<float> floats;
     for (double const v : doubles) {

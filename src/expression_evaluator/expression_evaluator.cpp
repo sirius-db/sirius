@@ -15,6 +15,8 @@
  */
 
 // sirius
+#include "cudf/compute_column_compat.hpp"
+
 #include <cudf/cudf_utils.hpp>
 
 #include <expression/ast/aggregate.hpp>  // sirius::ast::aggregate
@@ -44,7 +46,6 @@
 // standard library
 #include <array>
 #include <memory>
-#include <numeric>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -261,7 +262,8 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_ast(expr_ref root_e
   cudf::table_view combined_table_view(combined_column_views);
   if (_policy.strategy == expression_evaluator_strategy::AST_JIT) {
     ++_ast_jit_evaluation_count;
-    return cudf::compute_column_jit(combined_table_view, root_expr.get(), _stream, _mr);
+    return sirius::cudf_compat::compute_column_jit(
+      combined_table_view, root_expr.get(), _stream, _mr);
   }
   // MATERIALIZE uses a small interpreted AST for floating comparison semantics.
   // Building that AST must not opt a query into the JIT backend.
@@ -301,6 +303,33 @@ void expression_evaluator::release_temporaries(
   }
 }
 
+std::unique_ptr<cudf::column> expression_evaluator::to_owned_column(evaluate_result result)
+{
+  if (result.is_scalar()) {
+    return cudf::make_column_from_scalar(
+      result.get_scalar(), _input_table.num_rows(), _stream, _mr);
+  }
+  if (result.is_column_view()) {
+    return std::make_unique<cudf::column>(result.get_column_view(), _stream, _mr);
+  }
+  return result.release_column();
+}
+
+std::unique_ptr<cudf::column> expression_evaluator::cast_to_type(
+  std::unique_ptr<cudf::column> column, cudf::data_type type)
+{
+  if (column->type() == type) { return column; }
+  // Cast is only valid for fixed-width types (no STRING/LIST/STRUCT/etc.).
+  if (!IsFixedWidth(column->type()) || !IsFixedWidth(type)) {
+    throw internal_exception("[expression_evaluator] Unsupported type conversion: {} to {}",
+                             cudf::type_to_name(column->type()),
+                             cudf::type_to_name(type));
+  }
+  // Final result-type reconciliation is a physical schema restore. The declared output type
+  // provides the provenance needed to restore a narrowed DATE representation.
+  return sirius::cast_through_rep(column->view(), type, _stream, _mr);
+}
+
 std::unique_ptr<cudf::column> expression_evaluator::materialize_result_column(
   sirius::ast::node const& expr, evaluate_result result)
 {
@@ -314,32 +343,9 @@ std::unique_ptr<cudf::column> expression_evaluator::materialize_result_column(
 
   // Cast the `result` from libcudf to the node's return type if `result` has a different
   // type. E.g., `extract(year from col)` from libcudf returns int16_t but the SQL type is
-  // int64_t. Only use cudf::cast when both types are fixed-width (cast does not support
-  // STRING/LIST/STRUCT).
-  auto const cudf_return_type = sirius::require_cudf_type(expr.return_type());
-  std::unique_ptr<cudf::column> result_column;
-  if (result.is_scalar()) {
-    result_column =
-      cudf::make_column_from_scalar(result.get_scalar(), _input_table.num_rows(), _stream, _mr);
-  } else if (result.is_column_view()) {
-    result_column = std::make_unique<cudf::column>(result.get_column_view(), _stream, _mr);
-  } else {
-    result_column = result.release_column();
-  }
-  if (result_column->type() != cudf_return_type) {
-    // Cast is only valid for fixed-width types (no STRING/LIST/STRUCT/etc.).
-    if (IsFixedWidth(result_column->type()) && IsFixedWidth(cudf_return_type)) {
-      // Final result-type reconciliation is a physical schema restore. The declared output
-      // type provides the provenance needed to restore a narrowed DATE representation.
-      result_column =
-        sirius::cast_through_rep(result_column->view(), cudf_return_type, _stream, _mr);
-    } else {
-      throw internal_exception("[expression_evaluator] Unsupported type conversion: {} to {}",
-                               cudf::type_to_name(result_column->type()),
-                               cudf::type_to_name(cudf_return_type));
-    }
-  }
-  return result_column;
+  // int64_t.
+  return cast_to_type(to_owned_column(std::move(result)),
+                      sirius::require_cudf_type(expr.return_type()));
 }
 
 std::optional<expression_evaluator::materialized_boundary_state>
@@ -504,6 +510,13 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_vi
     }
   }
 
+  // With short-circuiting on, a condition whose eager evaluation raises is retried row-selectively.
+  bool const retry_selectively = _short_circuit && position == nvrtc::operand_position::condition;
+  auto const evaluate_root     = [&](sirius::ast::node const& expr) {
+    return retry_selectively ? evaluate_predicate(expr)
+                                 : evaluate(expr, evaluation_mode::MATERIALIZE, position);
+  };
+
   //===----------NVRTC_JIT mode----------===//
   // One fused kernel computes every root it can; a mixed projection list (e.g. top-level VARCHAR
   // or STRUCT expressions beside fixed-width ones) evaluates the remaining roots through the
@@ -517,8 +530,8 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_vi
       }
       for (std::size_t i = 0; i < _ast_expressions.size(); ++i) {
         if (_output_columns[i]) { continue; }
-        auto result        = evaluate(*_ast_expressions[i], evaluation_mode::MATERIALIZE, position);
-        _output_columns[i] = materialize_result_column(*_ast_expressions[i], std::move(result));
+        _output_columns[i] =
+          materialize_result_column(*_ast_expressions[i], evaluate_root(*_ast_expressions[i]));
       }
       _temp_scalars.clear();
       _temp_columns.clear();
@@ -529,8 +542,7 @@ std::unique_ptr<cudf::table> expression_evaluator::evaluate_roots(cudf::table_vi
   // Iterate _ast_expressions and route through the std::visit dispatcher, then
   // post-process each result using the node's native kind + return type.
   for (auto const* ast_expr : _ast_expressions) {
-    auto result = evaluate(*ast_expr, evaluation_mode::MATERIALIZE, position);
-    _output_columns.push_back(materialize_result_column(*ast_expr, std::move(result)));
+    _output_columns.push_back(materialize_result_column(*ast_expr, evaluate_root(*ast_expr)));
   }
 
   _temp_scalars.clear();

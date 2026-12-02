@@ -15,7 +15,6 @@
  */
 
 #include <catch.hpp>
-#include <duckdb.hpp>
 #include <utils/expression_evaluator_strategies.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
@@ -78,11 +77,10 @@ TEST_CASE_METHOD(DecimalIntegerCastFixture,
   run_ok("SET enable_duckdb_fallback = true;");
   expect_error_matches_cpu("SELECT CAST(v AS TINYINT) FROM dec_bounds;",
                            sirius::test::execution_path::cpu_replay);
-  // The cast's invalid rows belong to the unselected branch, so the query returns a value.
-  expect_result_matches_cpu(
+  // The cast's invalid rows select ELSE, so the GPU casts only the rows that fit.
+  compare_gpu_vs_cpu(
     "SELECT CASE WHEN v BETWEEN -128.49 AND 127.49 THEN CAST(v AS TINYINT) ELSE 0::TINYINT END "
-    "FROM dec_bounds;",
-    sirius::test::guarded_error_path(strategy));
+    "FROM dec_bounds;");
 }
 
 TEST_CASE_METHOD(DecimalIntegerCastFixture,

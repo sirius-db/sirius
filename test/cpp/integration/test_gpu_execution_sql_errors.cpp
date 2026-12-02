@@ -33,7 +33,6 @@
 using SqlErrorFixture = sirius::test::GpuExecutionFixture;
 
 using sirius::test::execution_path;
-using sirius::test::guarded_error_path;
 
 namespace {
 
@@ -77,16 +76,16 @@ TEST_CASE_METHOD(SqlErrorFixture,
 
   expect_result_matches_cpu(
     "SELECT id, CASE WHEN x = -2147483648 THEN 0 ELSE abs(x) END FROM guarded;",
-    guarded_error_path(strategy));
-  expect_result_matches_cpu("SELECT id, COALESCE(y, abs(x)) FROM guarded;",
-                            guarded_error_path(strategy));
+    execution_path::gpu);
+  expect_result_matches_cpu("SELECT id, COALESCE(y, abs(x)) FROM guarded;", execution_path::gpu);
   // No strategy fuses DATE + INTEGER, so every strategy, `nvrtc_jit` included, evaluates the ELSE
   // branch over every row. Under `nvrtc_jit` the `abs(x)` inside it runs as a Nested Kernel, which
   // reports the row it overflows on to the CASE instead of raising, and the CASE drops it because
-  // that row selects the THEN branch.
+  // that row selects the THEN branch. Under the other strategies `abs` throws, and the CASE
+  // evaluates again row-selectively.
   expect_result_matches_cpu(
     "SELECT id, CASE WHEN x = -2147483648 THEN d ELSE d + abs(x) END FROM guarded;",
-    guarded_error_path(strategy));
+    execution_path::gpu);
 }
 
 TEST_CASE_METHOD(SqlErrorFixture,
@@ -108,7 +107,7 @@ TEST_CASE_METHOD(SqlErrorFixture,
   // No row selects the THEN branch, so DuckDB never evaluates the overflowing abs(x). The guard
   // depends on the row, so the optimizer cannot fold the branch away.
   expect_result_matches_cpu("SELECT id, CASE WHEN id < 0 THEN abs(x) ELSE 1 END FROM null_sums;",
-                            guarded_error_path(strategy));
+                            execution_path::gpu);
 }
 
 TEST_CASE_METHOD(SqlErrorFixture,
@@ -136,10 +135,10 @@ TEST_CASE_METHOD(SqlErrorFixture,
 
   expect_result_matches_cpu(
     "SELECT id, CASE WHEN d < DATE '200000-01-01' THEN CAST(d AS TIMESTAMP) END FROM far_dates;",
-    guarded_error_path(strategy));
+    execution_path::gpu);
   expect_result_matches_cpu(
     "SELECT id, CASE WHEN id <> 2 THEN CAST(ms AS TIMESTAMP) END FROM far_millis;",
-    guarded_error_path(strategy));
+    execution_path::gpu);
   expect_error_matches_cpu("SELECT id, CAST(ms AS TIMESTAMP) FROM far_millis;",
                            execution_path::cpu_replay);
 }
@@ -188,7 +187,7 @@ TEST_CASE_METHOD(SqlErrorFixture,
                             execution_path::gpu);
   expect_result_matches_cpu(
     "SELECT id, CASE WHEN (x <> m) AND abs(x) > 0 THEN 1 ELSE 0 END FROM operands;",
-    guarded_error_path(strategy));
+    execution_path::gpu);
 }
 
 TEST_CASE_METHOD(SqlErrorFixture,
@@ -319,14 +318,14 @@ TEST_CASE_METHOD(SqlErrorFixture,
     expect_result_matches_cpu(query, execution_path::gpu);
   }
 
-  // `abs` and negation check their whole input under the cuDF strategies, which therefore detect
-  // the overflow on the excluded row 4.
+  // `abs` and negation check their whole input under the cuDF strategies, which detect the
+  // overflow on the excluded row 4. The CASE then evaluates again row-selectively.
   expect_result_matches_cpu(
     "SELECT id, CASE WHEN g = 1 THEN length(upper(CAST(abs(a) AS VARCHAR))) ELSE -1 END FROM t;",
-    guarded_error_path(strategy));
+    execution_path::gpu);
   expect_result_matches_cpu(
     "SELECT id, CASE WHEN g = 1 THEN CAST(-a AS VARCHAR) ELSE 'n' END FROM t;",
-    guarded_error_path(strategy));
+    execution_path::gpu);
 }
 
 TEST_CASE_METHOD(SqlErrorFixture,

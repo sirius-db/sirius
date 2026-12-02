@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <string>
@@ -62,10 +63,13 @@ const std::string& disk_cache_dir()
   return dir;
 }
 
-// Loads the requested module from the disk cache, or compiles it and publishes its cubin there.
-std::shared_ptr<const CompiledModule> load_or_compile(const detail::CompilationRequest& request,
-                                                      const detail::Digest& key,
-                                                      const std::string& entry_symbol)
+// Loads the requested module from the disk cache, or builds it and publishes its cubin there.
+std::shared_ptr<const CompiledModule> load_or_build(
+  const detail::Digest& key,
+  const std::function<detail::Digest()>& environment,
+  const std::string& entry_symbol,
+  const std::string& source,
+  const std::function<std::shared_ptr<const CompiledModule>()>& build)
 {
   // On-disk cache: a shape another process/run already compiled loads from its
   // cubin (skips requested-kernel compilation). Invalid storage records and
@@ -79,7 +83,7 @@ std::shared_ptr<const CompiledModule> load_or_compile(const detail::CompilationR
   std::string path;
   if (cdir && !cdir->empty()) {
     // Do not swallow an NVRTC version error in the storage-miss fallback.
-    const detail::CompilationIdentity identity{detail::cache_environment(), key};
+    const detail::CompilationIdentity identity{environment(), key};
     try {
       // One best-effort maintenance pass per process, including first-use disk
       // hits. The static initializer serializes concurrent cold callers.
@@ -92,7 +96,7 @@ std::shared_ptr<const CompiledModule> load_or_compile(const detail::CompilationR
       std::vector<char> bytes;
       if (detail::read_cubin_file(path, bytes)) {
         try {
-          auto loaded = CompiledModule::load(std::move(bytes), request.source);
+          auto loaded = CompiledModule::load(std::move(bytes), source);
           // The driver validates an image only when a kernel is first resolved from it, so
           // resolving the requested kernel is what completes the load.
           (void)loaded->kernel(entry_symbol);
@@ -108,7 +112,7 @@ std::shared_ptr<const CompiledModule> load_or_compile(const detail::CompilationR
   }
 
   auto _t0   = std::chrono::steady_clock::now();
-  auto fresh = detail::compile_request(request);
+  auto fresh = build();
   auto _us =
     std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - _t0)
       .count();
@@ -182,16 +186,33 @@ class KernelCache::InFlightRegistration {
 std::shared_ptr<const CompiledKernel> KernelCache::get_or_compile_plain(
   const std::string& source, const std::string& entry_symbol, const CompileOptions& opts)
 {
-  return get_or_compile_module(source, entry_symbol, opts)->kernel(entry_symbol);
+  const detail::CompilationRequest request(source, opts);
+  return get_or_build(
+    detail::request_identity(request.identity_view()),
+    [] { return detail::cache_environment(); },
+    entry_symbol,
+    source,
+    [&] { return detail::compile_request(request); });
 }
 
-KernelCache::Module KernelCache::get_or_compile_module(const std::string& source,
-                                                       const std::string& entry_symbol,
-                                                       const CompileOptions& opts)
+std::shared_ptr<const CompiledKernel> KernelCache::get_or_build(
+  const detail::Digest& request,
+  const std::function<detail::Digest()>& environment,
+  const std::string& entry_symbol,
+  const std::string& source,
+  const std::function<Module()>& build)
 {
-  const detail::CompilationRequest request(source, opts);
-  const auto key = detail::request_identity(request.identity_view());
+  return get_or_build_module(request, environment, entry_symbol, source, build)
+    ->kernel(entry_symbol);
+}
 
+KernelCache::Module KernelCache::get_or_build_module(
+  const detail::Digest& key,
+  const std::function<detail::Digest()>& environment,
+  const std::string& entry_symbol,
+  const std::string& source,
+  const std::function<Module()>& build)
+{
   std::unique_lock<std::mutex> lock(mu_);
   if (auto it = table_.find(key); it != table_.end()) {
     ++g_jit_hits;
@@ -209,7 +230,7 @@ KernelCache::Module KernelCache::get_or_compile_module(const std::string& source
   const auto generation = generation_.load(std::memory_order_relaxed);
   std::packaged_task<Module()> work([&] {
     InFlightRegistration registration(*this, key, generation);
-    auto module = load_or_compile(request, key, entry_symbol);
+    auto module = load_or_build(key, environment, entry_symbol, source, build);
     registration.complete(module);
     return module;
   });

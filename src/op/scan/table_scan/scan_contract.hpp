@@ -17,6 +17,7 @@
 #pragma once
 
 #include "op/scan/table_scan/bound_read_view.hpp"
+#include "op/scan/table_scan/mapping_rules.hpp"
 #include "op/scan/table_scan/materializer_capabilities.hpp"
 
 #include <duckdb/common/column_index.hpp>
@@ -53,10 +54,10 @@ struct scan_envelope;
 class reservation_provider;
 struct admission_decision;
 }  // namespace sirius::scan_manager
-namespace sirius::io {
-class sirius_datasource;
+namespace cucascade::io {
+class datasource;
 class io_object_metadata;
-}  // namespace sirius::io
+}  // namespace cucascade::io
 
 namespace sirius::op::scan {
 class scan_info;
@@ -204,7 +205,14 @@ enum class verdict_reason : uint16_t {
   callback_mismatch,
   iceberg_puffin_uri_unsupported,
   iceberg_puffin_remote_eager,
-  iceberg_delete_corrupt
+  iceberg_delete_corrupt,
+  // Equality deletes the GPU path can read in principle but not in this shape.
+  iceberg_equality_plan_unproven,    // applicability cannot be proven from the manifests
+  iceberg_equality_key_unsupported,  // key is dropped, nested, or of an unsupported type
+  iceberg_equality_budget,           // delete set above the plan-time budget
+  iceberg_equality_remote,           // a remote delete file has no backend that reads it
+  iceberg_equality_file_format,      // a delete file is not Parquet
+  provider_admission_refused
 };
 
 struct scan_publication_observation {
@@ -217,11 +225,29 @@ struct scan_publication_observation {
 };
 
 struct physical_check_counters {
+  std::array<std::array<std::atomic<uint64_t>, 11>, 3> mapper_refusals{};
+  void record_mapper_refusal(rule_set_id rules, refusal_rule rule) noexcept
+  {
+    mapper_refusals[static_cast<std::size_t>(rules)][static_cast<std::size_t>(rule)].fetch_add(
+      1, std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::array<std::array<uint64_t, 11>, 3> mapper_refusal_snapshot() const noexcept
+  {
+    std::array<std::array<uint64_t, 11>, 3> result{};
+    for (std::size_t i = 0; i < result.size(); ++i)
+      for (std::size_t j = 0; j < result[i].size(); ++j)
+        result[i][j] = mapper_refusals[i][j].load(std::memory_order_relaxed);
+    return result;
+  }
   std::atomic<uint64_t> split_flushed_for_schema{0};
   std::atomic<uint64_t> arrow_batches_imported{0}, arrow_rows_imported{0};
+  std::atomic<uint64_t> arrow_schema_drift_refusals{0};
   std::atomic<uint64_t> iceberg_manifest_walks{0};
   std::atomic<uint64_t> iceberg_dv_manifest_reads{0};
   std::atomic<uint64_t> iceberg_delete_payload_loads{0};
+  // Data-file entries whose key bounds an equality-delete plan kept, whether or not its read of
+  // them then completed.
+  std::atomic<uint64_t> iceberg_key_bounds_entries_read{0};
   std::atomic<uint64_t> iceberg_delete_reader_io_failures{0};
   std::atomic<uint64_t> iceberg_delete_identity_failures{0};
   std::atomic<uint64_t> descriptor_mismatches{0};
@@ -241,12 +267,27 @@ struct physical_check_counters {
   // Actual cuDF prepend requests, independently for row and source index.
   std::function<void(bool, bool)> parquet_positions_for_testing;
   std::function<void()> after_certify_for_testing;
+  // Once every scan of the statement is lowered. Lowering is where a scan resolves and records
+  // the S3 configuration of its data files, and where Iceberg delete files are read; no scan
+  // has opened a data file yet.
+  std::function<void()> after_lowering_for_testing;
   std::function<void(std::string const&, bool)> iceberg_dv_phase_for_testing;
+  // After a bind, a glob or a file open installed the S3 configuration for its path, before
+  // it reads.
+  std::function<void(std::string const&)> s3_config_installed_for_testing;
+  // Before an equality-delete file is opened.
+  std::function<void(std::string const&)> iceberg_equality_open_for_testing;
+  // Before an equality-delete plan fetches a chunk of data-file key bounds, with the number of
+  // chunks it has fetched. Throwing fails that fetch.
+  std::function<void(std::size_t)> iceberg_key_bounds_fetch_for_testing;
   std::function<void(scan_contract_id, bool)> iceberg_preparation_route_for_testing;
   std::function<void(std::string_view, scan_manager::admission_decision const&)>
     iceberg_statement_route_for_testing;
   std::shared_ptr<scan_manager::reservation_provider> preparation_provider_for_testing;
   std::optional<uint64_t> statement_dv_limit_for_testing;
+  std::optional<int64_t> statement_equality_limit_for_testing;
+  std::optional<std::size_t> equality_files_per_data_file_limit_for_testing;
+  std::optional<std::size_t> idle_rest_context_limit_for_testing;
   std::function<void(scan_manager::scan_envelope&)> preparation_envelope_for_testing;
   void parquet_phase(std::string const& file, bool footer) const
   {
@@ -303,9 +344,13 @@ struct physical_check_counters {
     std::lock_guard lock(units_mutex);
     ++native_decoder_calls[group];
   }
+  // Parquet row groups whose footer bounds were compared with a dynamic filter's key range, and
+  // those of them left out of a read.
+  std::atomic<uint64_t> key_range_row_groups_tested{0};
+  std::atomic<uint64_t> key_range_row_groups_skipped{0};
   std::atomic<uint64_t> checks{0};
   std::array<std::atomic<uint64_t>,
-             static_cast<std::size_t>(verdict_reason::iceberg_delete_corrupt) + 1>
+             static_cast<std::size_t>(verdict_reason::provider_admission_refused) + 1>
     rejections{};
   std::atomic<uint64_t> type_mismatches{0};
   std::atomic<uint64_t> type_refusals{0};
@@ -436,6 +481,34 @@ struct pre_decline {
   std::string text;
 };
 
+// One live equality-delete file that applies to at least one data file.
+struct iceberg_equality_delete_file {
+  std::string file_path;
+  // Field IDs that decide row equality, in manifest order. Never the delete file's column list:
+  // a writer may store the whole deleted row.
+  std::vector<int32_t> equality_ids;
+  int64_t record_count       = 0;
+  int64_t file_size_in_bytes = 0;
+  // Files with the same scope apply, by data sequence number and partition, to the same data
+  // files. Key bounds do not enter it, so files that share keys and scope share a delete group.
+  uint32_t scope = 0;
+};
+
+// Which equality-delete files apply to which data file, by data sequence number and partition.
+struct iceberg_equality_plan {
+  std::vector<iceberg_equality_delete_file> files;
+  // Every data file of the snapshot, keyed as the manifest wrote its path, to the sorted indices
+  // of the `files` that apply and whose recorded key bounds do not rule out a match. A scanned
+  // file absent from this map must be refused.
+  std::unordered_map<std::string, std::vector<uint32_t>> by_data_file;
+  struct key {
+    std::size_t primary_index;  // Index into the bound schema (P-space).
+    duckdb::LogicalType type;   // Bound type; delete-file key columns are normalized to it.
+  };
+  // Field ID of every key in any `equality_ids` -> its bound column. Filled by the plan gate.
+  std::unordered_map<int32_t, key> keys;
+};
+
 // The live metadata rows stay owned by one scan node until Iceberg lowering.
 // S3 populates this from the single inventory query.
 struct iceberg_delete_inventory {
@@ -445,8 +518,14 @@ struct iceberg_delete_inventory {
     int64_t manifest_sequence_number = 0;
     std::string file_format;
     std::string manifest_path;
+    // Inherited data sequence number. Differs from the manifest's after a manifest rewrite.
+    int64_t data_sequence_number = 0;
   };
   std::vector<entry> entries;
+  // Present only when the snapshot has live equality deletes and they were planned.
+  std::optional<iceberg_equality_plan> equality;
+  /// What iceberg_metadata() read these entries by: a path, or a quoted catalog table name.
+  std::string table;
 };
 
 struct pre_capture_result {
@@ -516,12 +595,12 @@ struct split_materializer_certificate {
 struct parquet_input_approval {
   std::size_t footer_bytes = 0;
   std::vector<std::size_t> row_groups;
-  std::shared_ptr<io::io_object_metadata const> metadata_owner;
+  std::shared_ptr<cucascade::io::io_object_metadata const> metadata_owner;
   std::string object_identity;
 };
 struct split_dependencies {
   std::shared_ptr<cudf::io::parquet::FileMetaData const> footer;
-  std::shared_ptr<io::sirius_datasource> datasource;
+  std::shared_ptr<cucascade::io::datasource> datasource;
   std::optional<uint64_t> checkpoint_iteration;
   std::shared_ptr<physical_profile_table> profiles;
   std::shared_ptr<parquet_input_approval const> parquet_approval;

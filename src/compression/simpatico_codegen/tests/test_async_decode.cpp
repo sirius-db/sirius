@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/simpatico_codegen.hpp"
+#include "codegen/bridge/meld_backend.hpp"
 #include "codegen/decode/jit/renderer.hpp"
 #include "codegen/jit/kernel_cache.hpp"
 #include "decode/decode_session.hpp"
@@ -19,7 +20,6 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
-#include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda/memory_resource>
 
@@ -944,6 +944,23 @@ void test_dictionary_width_metadata(rmm::device_async_resource_ref mr)
     {{}, {}, 0},
   }};
   rmm::cuda_stream stream(rmm::cuda_stream::flags::non_blocking);
+  {
+    // The direct codec keeps nulls on the dictionary parent; decode must not take a fast path
+    // that reads the null row's code as a key.
+    for (auto const& values :
+         std::vector<std::vector<std::string>>{{"a", "longer", "", "a"}, {"aa", "bb", "", "aa"}}) {
+      auto input = make_strings_column(values, {true, true, false, true}, stream);
+      auto rep   = simpatico::dictionary_compressor{}.compress(input->view(), stream, mr);
+      auto& dict = dynamic_cast<simpatico::dictionary_compressed_representation&>(*rep);
+      std::array const streams{::cuda::stream_ref{stream}};
+      simpatico::decode_session session(streams, mr);
+      auto out = dict.decompress(simpatico::decode_session_test_access::frame(session));
+      stream.synchronize();
+      expect(out->null_count() == 1, "nullable dictionary lost the null row");
+      expect(strings_equal_completed(input->view(), out->view(), stream),
+             "nullable dictionary roundtrip mismatch");
+    }
+  }
   simpatico::stream_pool pool;
   expect(pool.init(2), "dictionary width pool init");
   for (auto const& fixture : fixtures) {
@@ -1673,11 +1690,21 @@ void test_submission_and_kernel_lifetime(rmm::device_async_resource_ref upstream
   fixture.warm();
 
   auto shape = codegen::jit::FusedTree::make(codegen::OpKind::Bitpack);
-  auto spec =
-    codegen::decode::jit::render(*shape, "int32_t", codegen::num_chunks_for(input->num_rows()));
+  // The fixture's values share no common divisor, so their bitpack carries no
+  // `chunk_divisors` channel and the session renders node 0 undivided.
+  auto spec = codegen::decode::jit::render(*shape,
+                                           "int32_t",
+                                           codegen::num_chunks_for(input->num_rows()),
+                                           codegen::decode::jit::kShapePlain,
+                                           {},
+                                           {0});
   codegen::jit::CompileOptions options;
   options.arch_cc = codegen::jit::arch_cc_for_current_device();
   auto handle     = cache.get_or_compile_plain(spec.source, spec.entry_symbol, options);
+  // The kernel the session launches, which is Meld's where SIMPATICO_CODEGEN_BACKEND says so.
+  if (simpatico::meld::decode_backend() == simpatico::meld::Backend::meld) {
+    handle = simpatico::meld::plain_decode_kernel(*shape, "int32_t").value().kernel;
+  }
   std::weak_ptr<codegen::jit::CompiledKernel const> retained = handle;
   handle.reset();
 
@@ -2218,23 +2245,31 @@ void test_temporaries_released_at_submission(rmm::device_async_resource_ref upst
     char const* plan;
     bool strings;
     bool observes_host;  ///< Needs a host readback, so its stream cannot stay gated.
+    bool temporaries;    ///< Allocates device temporaries besides its output.
   };
   std::array<fixture, 6> const fixtures{{
-    {"input -> bitpack\n", false, false},
-    {"input -> rle -> values, runs\nrle.values -> bitpack\nrle.runs -> bitpack\n", false, false},
-    {"input -> for -> deltas, references\nfor.deltas -> bitpack\nfor.references -> bitpack\n",
+    // An encoded bitpack rep keeps its word offsets, so its decode needs no temporaries.
+    {"input -> bitpack\n", false, false, false},
+    {"input -> rle -> values, runs\nrle.values -> bitpack\nrle.runs -> bitpack\n",
+     false,
      false,
      false},
+    {"input -> for -> deltas, references\nfor.deltas -> bitpack\nfor.references -> bitpack\n",
+     false,
+     false,
+     true},
     {"input -> dictionary -> keys_offsets, keys_chars, indices\ndictionary.indices -> bitpack\n",
+     true,
      true,
      true},
     {"input -> str_split -> offsets, chars\nstr_split.offsets -> delta -> differences\n"
      "str_split.offsets.differences -> bitpack\n",
      true,
+     true,
      true},
     // ANS, like LZ4, exercises nvCOMP's metadata and scratch uploads; nvCOMP's LZ4 path also tries
     // a hardware decompression call that compute-sanitizer reports independently of this code.
-    {"input -> ans\n", false, true},
+    {"input -> ans\n", false, true, true},
   }};
   constexpr int rows = 65549;
   auto const numbers = make_int32_table(1, rows, 113);
@@ -2268,7 +2303,9 @@ void test_temporaries_released_at_submission(rmm::device_async_resource_ref upst
   checked_resource ledger(upstream);
   current_resource_guard current(ledger);
 
-  // Each request's ledger peak and output bytes when it is decoded alone.
+  // Each request's ledger peak and output bytes when it is decoded alone. Shadow mode's second
+  // decode is a temporary of any request Meld decodes.
+  auto const shadow = simpatico::meld::decode_backend() == simpatico::meld::Backend::shadow;
   std::vector<std::size_t> solo_peak(fixtures.size());
   std::vector<std::size_t> output_bytes(fixtures.size());
   for (std::size_t i = 0; i < fixtures.size(); ++i) {
@@ -2278,10 +2315,12 @@ void test_temporaries_released_at_submission(rmm::device_async_resource_ref upst
       session.append(value_request(columns[i]));
       outputs = session.finish();
     }
-    solo_peak[i]    = ledger.observations->peak_live_bytes;
-    output_bytes[i] = ledger.observations->live_bytes;
-    expect(output_bytes[i] > 0 && solo_peak[i] > output_bytes[i],
-           "temporary fixture has no decode temporaries");
+    solo_peak[i]           = ledger.observations->peak_live_bytes;
+    output_bytes[i]        = ledger.observations->live_bytes;
+    auto const temporaries = solo_peak[i] > output_bytes[i];
+    expect(
+      output_bytes[i] > 0 && (temporaries == fixtures[i].temporaries || (shadow && temporaries)),
+      "temporary fixture's decode temporaries differ from what it declares");
     outputs.clear();
     ledger.check();
     ledger.reset();
@@ -2801,7 +2840,15 @@ void test_scan_filter_phase_lanes(rmm::device_async_resource_ref upstream)
 
 void test_resources_and_failures(rmm::device_async_resource_ref upstream)
 {
-  decode_fixture fixture(upstream, "input -> bitpack\n", 8, 65549, 71, 4);
+  // A FOR cascade: an encoded bitpack leaf keeps its word offsets, so alone it allocates no
+  // scratch.
+  decode_fixture fixture(upstream,
+                         "input -> for -> deltas, references\nfor.deltas -> bitpack\n"
+                         "for.references -> bitpack\n",
+                         8,
+                         65549,
+                         71,
+                         4);
   auto& [input, compressed, pool, explicit_resource] = fixture;
   checked_resource default_resource(upstream);
   current_resource_guard current(default_resource);
@@ -2872,7 +2919,6 @@ int main()
     // cuDF intentionally retains its default pinned pool until process exit.
     // Keep this fixture's pinned allocations individually freed and leak-checkable.
     // The scan-filter policy reads its gate once.
-    setenv("SIRIUS_EXP_FUSED_SCAN_FILTER", "1", 1);
     setenv("LIBCUDF_PINNED_POOL_SIZE", "0", 1);
     setenv("LIBCUDF_PINNED_POOL_MAX_SIZE", "0", 1);
     expect(cudf::config_default_pinned_memory_resource({.pool_size = 0}),

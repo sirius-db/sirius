@@ -22,9 +22,9 @@
 #include "utils/ffi_object_store_fixture.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 
-#include <arpa/inet.h>
+#include <arpa/inet.h>  // IWYU pragma: keep
 #include <catch.hpp>
-#include <duckdb.hpp>
+#include <duckdb.hpp>  // IWYU pragma: keep
 #include <duckdb/common/arrow/arrow.hpp>
 #include <poll.h>
 #include <substrait/plan.pb.h>
@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <initializer_list>
 #include <latch>
 #include <limits>
 #include <memory>
@@ -66,6 +67,7 @@ using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
 constexpr char kFixtureUri[] = "s3://bucket/prefix/object";
+constexpr char kS3Item[]     = "s3://<redacted>";
 
 static_assert(std::is_aggregate_v<ObjectStoreConfig>);
 static_assert(std::is_const_v<decltype(ObjectStoreConfig::endpoint)> &&
@@ -624,31 +626,18 @@ TEST_CASE("FFI object store accepts IPv6 literals and decimal endpoint ports",
   }
 }
 
-TEST_CASE("FFI object store backend policy rejects RDMA and kvikIO options",
+TEST_CASE("FFI object store backend policy rejects the RDMA transport",
           "[isolated_context][ffi][object_store]")
 {
-  auto const ca = fixture_path("ffi_object_store_test_ca.pem");
-  REQUIRE(fs::is_regular_file(ca));
-  for (auto const field : {"transport", "signing_mode", "ca_bundle_path"}) {
-    CAPTURE(field);
-    auto const config = std::string_view(field) == "transport"
-                          ? memory_config()
-                          : fixture_path("ffi_object_store_kvikio.yaml").string();
-    object_store_inputs inputs;
-    auto const original = inputs.snapshot();
-    if (std::string_view(field) == "transport") {
-      inputs.transport = Transport::kRdma;
-    } else if (std::string_view(field) == "signing_mode") {
-      inputs.signing_mode = SigningMode::kHeader;
-    } else {
-      inputs.ca_bundle_path = ca.string();
-    }
-    auto const rejected = inputs.snapshot();
-    check_invalid([&] { (void)make_context_from_config(config, rejected); }, field);
-    auto context = make_context_from_config(config, original);
-    check_invalid([&] { context->put_object_store(rejected); }, field);
-    CHECK(context->object_store_config_for(kFixtureUri).get() == original.get());
-  }
+  auto const config = memory_config();
+  object_store_inputs inputs;
+  auto const original = inputs.snapshot();
+  inputs.transport    = Transport::kRdma;
+  auto const rejected = inputs.snapshot();
+  check_invalid([&] { (void)make_context_from_config(config, rejected); }, "transport");
+  auto context = make_context_from_config(config, original);
+  check_invalid([&] { context->put_object_store(rejected); }, "transport");
+  CHECK(context->object_store_config_for(kFixtureUri).get() == original.get());
 }
 
 TEST_CASE("FFI object store factories preserve pointers without network access",
@@ -884,19 +873,17 @@ TEST_CASE("FFI object store scopes remote plans before either entry point binds"
     auto context      = make_context_from_config(memory_config(), inputs.snapshot());
     struct scope_case {
       std::string path;
-      std::string display;
       bool in_scope;
     };
     std::vector<scope_case> const cases{
-      {"s3://bucket/other/k.parquet", "s3://bucket/other/k.parquet", false},
-      {"S3://bucket/allowed/k.parquet", "S3://bucket/allowed/k.parquet", true},
-      {"s3://Bucket/allowed/k.parquet", "s3://Bucket/allowed/k.parquet", false},
-      {"s3://bucket/allowed/../other/k.parquet", "s3://bucket/allowed/../other/k.parquet", false},
-      {"s3://bucket/allowed//k.parquet", "s3://bucket/allowed//k.parquet", false},
-      {"s3://bucket/allowed/%2e%2e/k.parquet", "s3://bucket/allowed/%2e%2e/k.parquet", false},
-      {"s3://bucket/allowed/k.parquet", "s3://bucket/allowed/k.parquet", true},
+      {"s3://bucket/other/k.parquet", false},
+      {"S3://bucket/allowed/k.parquet", true},
+      {"s3://Bucket/allowed/k.parquet", false},
+      {"s3://bucket/allowed/../other/k.parquet", false},
+      {"s3://bucket/allowed//k.parquet", false},
+      {"s3://bucket/allowed/%2e%2e/k.parquet", false},
+      {"s3://bucket/allowed/k.parquet", true},
       {"s3://u:part@" + std::string(object_store_sentinels[2]) + "@bucket/allowed/k@part.parquet",
-       "s3://part.parquet",  // Conservative last-@ redaction.
        false},
     };
     for (auto const& item : cases) {
@@ -905,7 +892,7 @@ TEST_CASE("FFI object store scopes remote plans before either entry point binds"
         auto const plan = read_plan({{item.path + authentication_suffix()}});
         check_refusal([&] { invoke_plan(*context, entry, plan); },
                       item.in_scope ? "object_store_route_unavailable:" : "object_store_scope:",
-                      item.display);
+                      kS3Item);
       }
     }
   }
@@ -945,7 +932,7 @@ TEST_CASE("FFI object store scopes bare empty and trailing object keys",
         auto const plan = read_plan({{item.path}});
         check_refusal([&] { invoke_plan(*context, entry, plan); },
                       item.in_scope ? "object_store_route_unavailable:" : "object_store_scope:",
-                      item.path);
+                      kS3Item);
       }
     }
   }
@@ -993,9 +980,8 @@ TEST_CASE("FFI object store refuses remote plans before range validation without
                       item.length,
                       path);
               auto const plan = read_plan({item});
-              // Last-@ display contract.
-              auto const message = check_refusal(
-                [&] { invoke_plan(*context, entry, plan); }, token, "s3://part.parquet");
+              auto const message =
+                check_refusal([&] { invoke_plan(*context, entry, plan); }, token, kS3Item);
               CHECK(message.find("byte-range splits are only supported") == std::string::npos);
               CHECK(message.find("overflows a 64-bit offset") == std::string::npos);
               CHECK(message.find("path type other than uri_file") == std::string::npos);
@@ -1009,8 +995,7 @@ TEST_CASE("FFI object store refuses remote plans before range validation without
         auto mixed = local;
         mixed.push_back({"s3://bucket/k.parquet" + authentication_suffix()});
         auto const mixed_plan = read_plan(mixed);
-        check_refusal(
-          [&] { invoke_plan(*context, entry, mixed_plan); }, token, "s3://bucket/k.parquet");
+        check_refusal([&] { invoke_plan(*context, entry, mixed_plan); }, token, kS3Item);
         auto const local_plan = read_plan(local);
         auto const message    = check_refusal([&] { invoke_plan(*context, entry, local_plan); },
                                            "a read names",
@@ -1037,11 +1022,11 @@ TEST_CASE("FFI object store failed fragment builds recapture on retry",
     auto fragment   = sirius::ffi::make_fragment(*context);
     auto const plan = read_plan({{"s3://bucket/k.parquet" + authentication_suffix()}});
     auto build      = [&] { fragment->build(plan); };
-    check_refusal(build, "object_store_unconfigured:", "s3://bucket/k.parquet");
+    check_refusal(build, "object_store_unconfigured:", kS3Item);
     context->put_object_store(inputs.snapshot());
-    check_refusal(build, "object_store_route_unavailable:", "s3://bucket/k.parquet");
+    check_refusal(build, "object_store_route_unavailable:", kS3Item);
     context->drop_object_store("");
-    check_refusal(build, "object_store_unconfigured:", "s3://bucket/k.parquet");
+    check_refusal(build, "object_store_unconfigured:", kS3Item);
   }
   observer.finish();
   CHECK(observer.error() == 0);
@@ -1109,12 +1094,12 @@ TEST_CASE("FFI object store preserves captured snapshots across publication chan
             if (pause.failure) { std::rethrow_exception(pause.failure); }
           },
           "object_store_route_unavailable:",
-          "s3://bucket/k.parquet");
+          kS3Item);
         check_refusal([&] { invoke_plan(*context, entry, plan); },
                       action == 1   ? "object_store_scope:"
                       : action == 2 ? "object_store_route_unavailable:"
                                     : "object_store_unconfigured:",
-                      "s3://bucket/k.parquet");
+                      kS3Item);
         CHECK(pause.calls == 1);
       }
     }
@@ -1144,14 +1129,15 @@ TEST_CASE("FFI object store redacts credential-bearing URI forms at both entries
   };
   // Explicit protocol examples, not an oracle computed by the production formatter.
   std::vector<row> const cases{
-    {"s3://u:" + secret + "/with/slash@bucket/k", "s3://bucket/k"},
-    {"s3://u:" + secret + "?x@bucket/k", "<redacted-uri>"},
-    {"s3://u:" + secret + "#x@bucket/k", "<redacted-uri>"},
-    {"//u:" + secret + "@host/k.metadata.json", "<redacted-uri>", true},
-    {"//u:" + secret + "@host/k?next=https://x@y", "<redacted-uri>", true},
-    {"s3://bucket/k@part.parquet", "s3://part.parquet"},
-    {"s3://bucket/k", "s3://bucket/k"},
-    {"s3://bucket/k%40part", "s3://bucket/k%40part", false, "object_store_scope:"},
+    {"s3://u:" + secret + "/with/slash@bucket/k", kS3Item},
+    {"s3://u:" + secret + "?x@bucket/k", kS3Item},
+    {"s3://u:" + secret + "#x@bucket/k", kS3Item},
+    {"//u:" + secret + "@host/k.metadata.json", "<redacted-uri>", true, "object_store_scope:"},
+    {"//u:" + secret + "@host/k?next=https://x@y", "<redacted-uri>", true, "object_store_scope:"},
+    {"https://u:" + secret + "@host/k?query", "https://host/k", false, "object_store_scope:"},
+    {"s3://bucket/k@part.parquet", kS3Item},
+    {"s3://bucket/k", kS3Item},
+    {"s3://bucket/k%40part", kS3Item, false, "object_store_scope:"},
   };
   auto context = make_context_from_config(memory_config());
   for (int state = 0; state != 3; ++state) {
@@ -1205,18 +1191,24 @@ TEST_CASE("FFI object store inventories direct and nested Iceberg metadata befor
     context->drop_object_store("");
     inputs.uri_prefix = state == 1 ? "s3://bucket/allowed/" : "";
     if (state != 0) { context->put_object_store(inputs.snapshot()); }
-    std::string const token = state == 0   ? "object_store_unconfigured:"
-                              : state == 1 ? "object_store_scope:"
-                                           : "object_store_route_unavailable:";
-    for (auto const& uri : std::vector<std::string>{"s3://other-bucket/t/metadata/v1.json",
-                                                    "/tmp/m.json",
-                                                    "file:///tmp/m.json",
-                                                    observer.endpoint() + "/m.json"}) {
+    struct row {
+      std::string uri;
+      std::string display;
+      bool default_hit;
+    };
+    auto const http = observer.endpoint() + "/m.json";
+    for (auto const& item : {row{"S3://other-bucket/t/metadata/v1.json", kS3Item, true},
+                             row{"/tmp/m.json", "/tmp/m.json", false},
+                             row{"file:///tmp/m.json", "file:///tmp/m.json", false},
+                             row{http, http, false}}) {
+      auto token = state == 0                       ? "object_store_unconfigured:"
+                   : state == 2 && item.default_hit ? "object_store_route_unavailable:"
+                                                    : "object_store_scope:";
       for (bool nested : {false, true}) {
-        auto const plan = iceberg_plan(uri, nested);
+        auto const plan = iceberg_plan(item.uri, nested);
         for (auto entry : {entry_point::execute, entry_point::fragment_build}) {
-          CAPTURE(state, uri, nested, entry == entry_point::execute);
-          check_refusal([&] { invoke_plan(*context, entry, plan); }, token, uri);
+          CAPTURE(state, item.uri, nested, entry == entry_point::execute);
+          check_refusal([&] { invoke_plan(*context, entry, plan); }, token, item.display);
         }
       }
     }
@@ -1251,6 +1243,9 @@ TEST_CASE("FFI object store scoped sets preserve longest matches and supplied po
   context->put_object_store(b);
   CHECK(context->object_store_config_for("s3://unclaimed/object") == nullptr);
   context->put_object_store(d);
+  for (auto uri : {"https://other/file", "gs://other/file", "/tmp/m.json"}) {
+    CHECK(context->object_store_config_for(uri) == nullptr);
+  }
   CHECK(context->object_store_config_for("s3://unclaimed/object").get() == d.get());
   CHECK(context->object_store_config_for("s3://b/x/f").get() == a.get());
   CHECK(context->object_store_config_for("s3://b/x/y/f").get() == b.get());
@@ -1343,7 +1338,7 @@ TEST_CASE("FFI object store applies the raw-key gate before selecting a scope",
         if (expected == resolution::refused) {
           check_refusal([&] { (void)context->object_store_config_for(item.uri); },
                         "object_store_scope:",
-                        item.uri);
+                        kS3Item);
         } else {
           ObjectStoreConfig const* snapshot = nullptr;
           if (expected == resolution::scoped) { snapshot = scoped.get(); }
@@ -1360,7 +1355,7 @@ TEST_CASE("FFI object store applies the raw-key gate before selecting a scope",
         for (auto const entry : {entry_point::execute, entry_point::fragment_build}) {
           CAPTURE(entry == entry_point::execute);
           auto const message =
-            check_refusal([&] { invoke_plan(*context, entry, plan); }, token, item.uri);
+            check_refusal([&] { invoke_plan(*context, entry, plan); }, token, kS3Item);
           if (empty) {
             CHECK(message.find("or through an Iceberg metadata path") != std::string::npos);
           }
@@ -1393,10 +1388,11 @@ TEST_CASE("FFI object store getters and execution refuse invalid selected keys w
         std::string const uri = std::string(prefix) + suffix;
         CAPTURE(uri, with_default);
         check_refusal(
-          [&] { (void)context->object_store_config_for(uri); }, "object_store_scope:", uri);
+          [&] { (void)context->object_store_config_for(uri); }, "object_store_scope:", kS3Item);
         auto const plan = read_plan({{uri}});
         for (auto entry : {entry_point::execute, entry_point::fragment_build}) {
-          check_refusal([&] { invoke_plan(*context, entry, plan); }, "object_store_scope:", uri);
+          check_refusal(
+            [&] { invoke_plan(*context, entry, plan); }, "object_store_scope:", kS3Item);
         }
       }
       CHECK(context->object_store_config_for(std::string(prefix) + "good").get() == scoped.get());
@@ -1451,10 +1447,10 @@ TEST_CASE("FFI object store drop validates keys and leaves absent keys unchanged
       if (pause.failure) { std::rethrow_exception(pause.failure); }
     },
     "object_store_route_unavailable:",
-    "s3://bucket/allowed/f");
+    kS3Item);
   check_refusal([&] { invoke_plan(*context, entry_point::execute, plan); },
                 "object_store_route_unavailable:",
-                "s3://bucket/allowed/f");
+                kS3Item);
 }
 
 TEST_CASE("FFI object store concurrent writers have serializable membership and pointer identity",
@@ -1591,10 +1587,17 @@ TEST_CASE("FFI object store checks the full inventory before reporting an unavai
   object_store_inputs inputs;
   inputs.uri_prefix = "s3://bucket/allowed/";
   auto context      = make_context_from_config(memory_config(), inputs.snapshot());
-  for (auto const* bad : {"s3://elsewhere/f", "s3://bucket/allowed/../outside"}) {
+  struct row {
+    char const* uri;
+    char const* reason;
+  };
+  for (auto [bad, reason] : {row{"s3://elsewhere/f", "outside every published"},
+                             row{"s3://bucket/allowed/../outside", "names a key segment"}}) {
     auto const plan = read_plan({{"s3://bucket/allowed/good"}, {bad, 1, 1}});
     for (auto entry : {entry_point::execute, entry_point::fragment_build}) {
-      check_refusal([&] { invoke_plan(*context, entry, plan); }, "object_store_scope:", bad);
+      auto message =
+        check_refusal([&] { invoke_plan(*context, entry, plan); }, "object_store_scope:", kS3Item);
+      CHECK(message.find(reason) != std::string::npos);
     }
   }
 }
@@ -1642,14 +1645,14 @@ TEST_CASE("FFI object store queued binding captures after transaction admission"
         if (queue.first_error) { std::rethrow_exception(queue.first_error); }
       },
       "object_store_route_unavailable:",
-      "s3://b/a/f");
+      kS3Item);
     // A pre-transaction capture would still contain A and produce object_store_scope here.
     check_refusal(
       [&] {
         if (queue.second_error) { std::rethrow_exception(queue.second_error); }
       },
       "object_store_route_unavailable:",
-      "s3://b/b/f");
+      kS3Item);
   }
 }
 
@@ -1709,11 +1712,11 @@ TEST_CASE("FFI object store failed execution attempts release captures before re
         if (pause.failure) { std::rethrow_exception(pause.failure); }
       },
       "object_store_route_unavailable:",
-      "s3://bucket/allowed/f");
+      kS3Item);
     CHECK(deleted);
     CHECK(reentered);
     CHECK(weak_a.expired());
-    check_refusal([&] { invoke(remote); }, "object_store_unconfigured:", "s3://bucket/allowed/f");
+    check_refusal([&] { invoke(remote); }, "object_store_unconfigured:", kS3Item);
     CHECK_THROWS(invoke("not a substrait plan"));
   }
 }
@@ -1766,4 +1769,572 @@ TEST_CASE("FFI object store successful local fragments retain captures through r
   }
   fragment.reset();
   CHECK(retained.expired());
+}
+
+// These guards are appended so the existing suite remains an independent baseline.
+#include "sirius/exception.hpp"
+
+#include <fstream>
+#include <functional>
+#include <typeinfo>
+
+namespace {
+
+template <typename Exception, typename Operation>
+void check_exact_object_store_message(Operation&& operation,
+                                      std::string_view expected,
+                                      std::initializer_list<std::string_view> hidden = {})
+{
+  bool threw = false;
+  try {
+    operation();
+  } catch (std::exception const& error) {
+    threw = true;
+    INFO("expected type: " << typeid(Exception).name() << "; actual: " << typeid(error).name());
+    INFO("exception text: " << error.what());
+    CHECK(typeid(error) == typeid(Exception));
+    CHECK(std::string_view(error.what()) == expected);
+    for (auto canary : hidden) {
+      CAPTURE(canary);
+      CHECK(std::string_view(error.what()).find(canary) == std::string_view::npos);
+    }
+    check_no_sentinels(error.what());
+  } catch (...) {
+    FAIL_CHECK("Expected a standard exception with the pinned dynamic type");
+  }
+  CHECK(threw);
+}
+
+void check_snapshot_identity(std::shared_ptr<ObjectStoreConfig> const& actual,
+                             std::shared_ptr<ObjectStoreConfig> const& expected)
+{
+  CHECK(actual.get() == expected.get());
+  CHECK_FALSE(actual.owner_before(expected));
+  CHECK_FALSE(expected.owner_before(actual));
+}
+
+std::shared_ptr<ObjectStoreConfig> message_snapshot(std::string prefix)
+{
+  object_store_inputs inputs;
+  inputs.uri_prefix = std::move(prefix);
+  return inputs.snapshot();
+}
+
+struct message_registry {
+  explicit message_registry(std::string yaml = memory_config())
+    : config_path(std::move(yaml)),
+      first(object_store_inputs{}.snapshot()),
+      second(message_snapshot("s3://other/prefix/")),
+      context(make_context_from_config(config_path, first))
+  {
+    context->put_object_store(second);
+    check();
+  }
+
+  void check(std::shared_ptr<ObjectStoreConfig> const& fallback = {}) const
+  {
+    check_snapshot_identity(context->object_store_config_for(kFixtureUri), first);
+    check_snapshot_identity(context->object_store_config_for("s3://other/prefix/object"), second);
+    check_snapshot_identity(context->object_store_config_for("s3://missing/object"), fallback);
+    CHECK(first.use_count() == 2);
+    CHECK(second.use_count() == 2);
+  }
+
+  std::string config_path;
+  std::shared_ptr<ObjectStoreConfig> first;
+  std::shared_ptr<ObjectStoreConfig> second;
+  std::unique_ptr<sirius::ffi::Context> context;
+};
+
+void check_rejected_at_both_entries(message_registry const& published,
+                                    object_store_inputs const& inputs,
+                                    std::string_view expected)
+{
+  auto const rejected = inputs.snapshot();
+  // Invalid factory arguments must be rejected before a second engine is brought up.
+  check_exact_object_store_message<std::invalid_argument>(
+    [&] { (void)make_context_from_config(published.config_path, rejected); }, expected);
+  published.check();
+  CHECK(rejected.use_count() == 1);
+  check_exact_object_store_message<std::invalid_argument>(
+    [&] { published.context->put_object_store(rejected); }, expected);
+  published.check();
+  CHECK(rejected.use_count() == 1);
+}
+
+struct message_mutation {
+  char const* name;
+  std::function<void(object_store_inputs&)> change;
+  char const* expected;
+};
+
+void check_message_matrix(message_registry const& published,
+                          std::vector<message_mutation> const& rows)
+{
+  for (auto const& row : rows) {
+    CAPTURE(row.name);
+    object_store_inputs inputs;
+    row.change(inputs);
+    check_rejected_at_both_entries(published, inputs, row.expected);
+  }
+}
+
+struct message_ca_file {
+  message_ca_file()
+  {
+    auto pattern  = (fs::temp_directory_path() / "sirius-object-store-message-XXXXXX").string();
+    auto const fd = ::mkstemp(pattern.data());
+    if (fd < 0) { throw std::system_error(errno, std::generic_category(), "mkstemp"); }
+    ::close(fd);
+    path = std::move(pattern);
+  }
+  ~message_ca_file()
+  {
+    std::error_code ignored;
+    fs::permissions(path, fs::perms::owner_all, fs::perm_options::replace, ignored);
+    fs::remove(path, ignored);
+  }
+  fs::path path;
+};
+
+}  // namespace
+
+TEST_CASE("FFI object store messages pin intrinsic reasons at both entries",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  auto const missing = fixture_path("missing_message_guard_ca.pem");
+  REQUIRE_FALSE(fs::exists(missing));
+  message_registry published;
+  check_message_matrix(
+    published,
+    {{"endpoint required",
+      [](auto& v) { v.endpoint.clear(); },
+      "ObjectStoreConfig.endpoint: required"},
+     {"region required", [](auto& v) { v.region.clear(); }, "ObjectStoreConfig.region: required"},
+     {"access key required",
+      [](auto& v) { v.access_key.clear(); },
+      "ObjectStoreConfig.access_key: required"},
+     {"secret key required",
+      [](auto& v) { v.secret_key.clear(); },
+      "ObjectStoreConfig.secret_key: required"},
+     {"missing scheme",
+      [](auto& v) { v.endpoint = "host:9000"; },
+      "ObjectStoreConfig.endpoint: missing scheme (expected http:// or https://)"},
+     {"bad scheme",
+      [](auto& v) { v.endpoint = "ftp://host"; },
+      "ObjectStoreConfig.endpoint: scheme must be http or https"},
+     {"control byte",
+      [](auto& v) { v.endpoint = "https://host\x01"; },
+      "ObjectStoreConfig.endpoint: must not contain control bytes or spaces"},
+     {"missing host",
+      [](auto& v) { v.endpoint = "https://"; },
+      "ObjectStoreConfig.endpoint: missing host"},
+     {"path",
+      [](auto& v) { v.endpoint = "https://host/path"; },
+      "ObjectStoreConfig.endpoint: must be scheme://host[:port] with no path, query or fragment"},
+     {"user info",
+      [](auto& v) { v.endpoint = "https://" + v.secret_key + "@host"; },
+      "ObjectStoreConfig.endpoint: must not contain user-info"},
+     {"unterminated IPv6",
+      [](auto& v) { v.endpoint = "https://[::1"; },
+      "ObjectStoreConfig.endpoint: unterminated IPv6 literal"},
+     {"malformed IPv6 suffix",
+      [](auto& v) { v.endpoint = "https://[::1]junk"; },
+      "ObjectStoreConfig.endpoint: malformed"},
+     {"bad port",
+      [](auto& v) { v.endpoint = "https://host:65536"; },
+      "ObjectStoreConfig.endpoint: port must be a decimal number in 1..65535"},
+     {"unknown transport",
+      [](auto& v) { v.transport = static_cast<Transport>(3); },
+      "ObjectStoreConfig.transport: must be one of Transport::kAuto, kHttp, kRdma"},
+     {"unknown signing mode",
+      [](auto& v) { v.signing_mode = static_cast<SigningMode>(255); },
+      "ObjectStoreConfig.signing_mode: must be one of SigningMode::kPresigned, kHeader"},
+     {"missing CA",
+      [&](auto& v) { v.ca_bundle_path = missing.string(); },
+      "ObjectStoreConfig.ca_bundle_path: is not a regular file"},
+     {"CA directory",
+      [](auto& v) { v.ca_bundle_path = fixture_path("").string(); },
+      "ObjectStoreConfig.ca_bundle_path: is not a regular file"},
+     {"prefix shape",
+      [](auto& v) { v.uri_prefix = "http://bucket/prefix/"; },
+      "ObjectStoreConfig.uri_prefix: must be s3://bucket/ or s3://bucket/prefix/"},
+     {"prefix terminator",
+      [](auto& v) { v.uri_prefix = "s3://bucket/prefix"; },
+      "ObjectStoreConfig.uri_prefix: must end with '/'"},
+     {"prefix query",
+      [](auto& v) { v.uri_prefix = "s3://bucket/prefix/?token=" + v.session_token + "/"; },
+      "ObjectStoreConfig.uri_prefix: must not contain a query or fragment"},
+     {"prefix segment",
+      [](auto& v) { v.uri_prefix = "s3://bucket/%41/"; },
+      "ObjectStoreConfig.uri_prefix: contains a segment no key can match byte-for-byte (empty, "
+      "'.', '..' or percent-encoded)"}});
+}
+
+TEST_CASE("FFI object store messages pin unreadable CA at both entries",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  if (::geteuid() == 0) { SKIP("Unreadable CA guard requires a non-root process"); }
+  message_ca_file file;
+  fs::permissions(file.path, fs::perms::none, fs::perm_options::replace);
+  REQUIRE(fs::is_regular_file(file.path));
+  if (std::ifstream(file.path).good()) {
+    SKIP("Process can read the permission-denied CA fixture");
+  }
+  message_registry published;
+  object_store_inputs inputs;
+  inputs.ca_bundle_path = file.path.string();
+  check_rejected_at_both_entries(
+    published, inputs, "ObjectStoreConfig.ca_bundle_path: file is not readable");
+  inputs.uri_prefix = "http://invalid/";
+  check_rejected_at_both_entries(
+    published, inputs, "ObjectStoreConfig.ca_bundle_path: file is not readable");
+}
+
+TEST_CASE("FFI object store messages pin backend reasons and precedence",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  {
+    message_registry published;
+    object_store_inputs inputs;
+    inputs.transport = Transport::kRdma;
+    check_rejected_at_both_entries(
+      published,
+      inputs,
+      "ObjectStoreConfig.transport: no S3-over-RDMA backend is registered in this build");
+  }
+  message_registry published;
+  object_store_inputs inputs;
+  inputs.transport      = Transport::kRdma;
+  inputs.signing_mode   = SigningMode::kHeader;
+  inputs.ca_bundle_path = fixture_path("ffi_object_store_test_ca.pem").string();
+  REQUIRE(fs::is_regular_file(inputs.ca_bundle_path));
+  REQUIRE(std::ifstream(inputs.ca_bundle_path).good());
+  inputs.uri_prefix = "http://invalid/";
+  check_rejected_at_both_entries(
+    published, inputs, "ObjectStoreConfig.uri_prefix: must be s3://bucket/ or s3://bucket/prefix/");
+  inputs.uri_prefix = "s3://bucket/prefix/";
+  check_rejected_at_both_entries(
+    published,
+    inputs,
+    "ObjectStoreConfig.transport: no S3-over-RDMA backend is registered in this build");
+}
+
+TEST_CASE("FFI object store messages preserve field validation precedence",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  message_registry published;
+  object_store_inputs inputs;
+  inputs.endpoint.clear();
+  inputs.region.clear();
+  inputs.access_key.clear();
+  inputs.secret_key.clear();
+  inputs.transport      = static_cast<Transport>(255);
+  inputs.signing_mode   = static_cast<SigningMode>(255);
+  inputs.ca_bundle_path = fixture_path("missing_message_guard_ca.pem").string();
+  inputs.uri_prefix     = "http://invalid/";
+  REQUIRE_FALSE(fs::exists(inputs.ca_bundle_path));
+  check_rejected_at_both_entries(published, inputs, "ObjectStoreConfig.endpoint: required");
+  inputs.endpoint = "https://192.0.2.1:9";
+  check_rejected_at_both_entries(published, inputs, "ObjectStoreConfig.region: required");
+  inputs.region = "fixture-region";
+  check_rejected_at_both_entries(published, inputs, "ObjectStoreConfig.access_key: required");
+  inputs.access_key = object_store_sentinels[0];
+  check_rejected_at_both_entries(published, inputs, "ObjectStoreConfig.secret_key: required");
+  inputs.secret_key = object_store_sentinels[1];
+  check_rejected_at_both_entries(
+    published,
+    inputs,
+    "ObjectStoreConfig.transport: must be one of Transport::kAuto, kHttp, kRdma");
+  inputs.transport = Transport::kRdma;
+  check_rejected_at_both_entries(
+    published,
+    inputs,
+    "ObjectStoreConfig.signing_mode: must be one of SigningMode::kPresigned, kHeader");
+  inputs.signing_mode = SigningMode::kHeader;
+  check_rejected_at_both_entries(
+    published, inputs, "ObjectStoreConfig.ca_bundle_path: is not a regular file");
+  inputs.ca_bundle_path = fixture_path("ffi_object_store_test_ca.pem").string();
+  check_rejected_at_both_entries(
+    published, inputs, "ObjectStoreConfig.uri_prefix: must be s3://bucket/ or s3://bucket/prefix/");
+  inputs.uri_prefix = "s3://bucket/prefix/";
+  check_rejected_at_both_entries(
+    published,
+    inputs,
+    "ObjectStoreConfig.transport: no S3-over-RDMA backend is registered in this build");
+  inputs.transport    = Transport::kHttp;
+  auto const accepted = inputs.snapshot();
+  REQUIRE_NOTHROW(published.context->put_object_store(accepted));
+  check_snapshot_identity(published.context->object_store_config_for(kFixtureUri), accepted);
+  check_snapshot_identity(published.context->object_store_config_for("s3://other/prefix/object"),
+                          published.second);
+}
+
+TEST_CASE("FFI object store messages preserve endpoint and prefix validation precedence",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  message_registry published;
+  check_message_matrix(
+    published,
+    {{"empty before missing scheme",
+      [](auto& v) { v.endpoint = ""; },
+      "ObjectStoreConfig.endpoint: required"},
+     {"missing delimiter before bad scheme and space",
+      [](auto& v) { v.endpoint = "ftp: bad@host/path"; },
+      "ObjectStoreConfig.endpoint: missing scheme (expected http:// or https://)"},
+     {"bad scheme before control and authority",
+      [](auto& v) { v.endpoint = "ftp:// :@host/path"; },
+      "ObjectStoreConfig.endpoint: scheme must be http or https"},
+     {"control before missing host",
+      [](auto& v) { v.endpoint = "https://:\x7f"; },
+      "ObjectStoreConfig.endpoint: must not contain control bytes or spaces"},
+     {"missing host before path and user info",
+      [](auto& v) { v.endpoint = "https://:9/path@host"; },
+      "ObjectStoreConfig.endpoint: missing host"},
+     {"path before user info and IPv6",
+      [](auto& v) { v.endpoint = "https://[user@host/path"; },
+      "ObjectStoreConfig.endpoint: must be scheme://host[:port] with no path, query or fragment"},
+     {"user info before unterminated IPv6",
+      [](auto& v) { v.endpoint = "https://[user@host"; },
+      "ObjectStoreConfig.endpoint: must not contain user-info"},
+     {"unterminated IPv6 before port",
+      [](auto& v) { v.endpoint = "https://[::1:bad"; },
+      "ObjectStoreConfig.endpoint: unterminated IPv6 literal"},
+     {"bad suffix before port",
+      [](auto& v) { v.endpoint = "https://[::1]suffix:bad"; },
+      "ObjectStoreConfig.endpoint: malformed"},
+     {"bad port",
+      [](auto& v) { v.endpoint = "https://[::1]:bad"; },
+      "ObjectStoreConfig.endpoint: port must be a decimal number in 1..65535"},
+     {"prefix shape before terminator and query",
+      [](auto& v) { v.uri_prefix = "http://bucket/../object?query"; },
+      "ObjectStoreConfig.uri_prefix: must be s3://bucket/ or s3://bucket/prefix/"},
+     {"prefix terminator before query and segment",
+      [](auto& v) { v.uri_prefix = "s3://bucket/../object?query"; },
+      "ObjectStoreConfig.uri_prefix: must end with '/'"},
+     {"prefix query before segment",
+      [](auto& v) { v.uri_prefix = "s3://bucket/../?query/"; },
+      "ObjectStoreConfig.uri_prefix: must not contain a query or fragment"},
+     {"prefix segment",
+      [](auto& v) { v.uri_prefix = "s3://bucket/../"; },
+      "ObjectStoreConfig.uri_prefix: contains a segment no key can match byte-for-byte (empty, "
+      "'.', '..' or percent-encoded)"}});
+}
+
+TEST_CASE("FFI object store messages pin null publication without changing membership",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  message_registry published;
+  check_exact_object_store_message<std::invalid_argument>(
+    [&] { published.context->put_object_store(nullptr); },
+    "object_store: put_object_store requires a snapshot");
+  published.check();
+}
+
+TEST_CASE("FFI object store messages pin drop errors and empty default semantics",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  message_registry published;
+  struct row {
+    char const* prefix;
+    char const* expected;
+  };
+  for (auto const& item : std::vector<row>{
+         {"S3://bucket/prefix/",
+          "ObjectStoreConfig.uri_prefix: must be s3://bucket/ or s3://bucket/prefix/"},
+         {"s3://bucket/prefix", "ObjectStoreConfig.uri_prefix: must end with '/'"},
+         {"s3://bucket/prefix/?token/",
+          "ObjectStoreConfig.uri_prefix: must not contain a query or fragment"},
+         {"s3://bucket/prefix/#fragment/",
+          "ObjectStoreConfig.uri_prefix: must not contain a query or fragment"},
+         {"s3://bucket//",
+          "ObjectStoreConfig.uri_prefix: contains a segment no key can match byte-for-byte (empty, "
+          "'.', '..' or percent-encoded)"},
+         {"s3://bucket/./",
+          "ObjectStoreConfig.uri_prefix: contains a segment no key can match byte-for-byte (empty, "
+          "'.', '..' or percent-encoded)"},
+         {"s3://bucket/../",
+          "ObjectStoreConfig.uri_prefix: contains a segment no key can match byte-for-byte (empty, "
+          "'.', '..' or percent-encoded)"},
+         {"s3://bucket/%41/",
+          "ObjectStoreConfig.uri_prefix: contains a segment no key can match byte-for-byte (empty, "
+          "'.', '..' or percent-encoded)"}}) {
+    CAPTURE(item.prefix);
+    check_exact_object_store_message<std::invalid_argument>(
+      [&] { published.context->drop_object_store(item.prefix); }, item.expected);
+    published.check();
+  }
+  REQUIRE_NOTHROW(published.context->drop_object_store(""));
+  published.check();
+  REQUIRE_NOTHROW(published.context->drop_object_store("s3://missing/prefix/"));
+  published.check();
+  auto const fallback = message_snapshot("");
+  published.context->put_object_store(fallback);
+  published.check(fallback);
+  REQUIRE_NOTHROW(published.context->drop_object_store(""));
+  published.check();
+  CHECK(fallback.use_count() == 1);
+}
+
+TEST_CASE("FFI object store messages pin lookup refusal and empty registry miss",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  auto const uri = "S3://user:" + std::string(object_store_sentinels[3]) +
+                   "@LookupBucketCanary/prefix/../LookupKeyCanary" + authentication_suffix();
+  {
+    auto context = make_context_from_config(memory_config());
+    CHECK(context->object_store_config_for(uri) == nullptr);
+    CHECK(context->object_store_config_for(kFixtureUri) == nullptr);
+    CHECK(context->object_store_config_for("s3://other/prefix/object") == nullptr);
+  }
+  message_registry published;
+  auto const expected =
+    "object_store_scope: 's3://<redacted>' names a key segment that cannot be matched "
+    "byte-for-byte against the published uri_prefix set";
+  check_exact_object_store_message<sirius::invalid_input_exception>(
+    [&] { (void)published.context->object_store_config_for(uri); },
+    expected,
+    {"LookupBucketCanary", "LookupKeyCanary"});
+  published.check();
+  auto const fallback = message_snapshot("");
+  published.context->put_object_store(fallback);
+  check_exact_object_store_message<sirius::invalid_input_exception>(
+    [&] { (void)published.context->object_store_config_for(uri); },
+    expected,
+    {"LookupBucketCanary", "LookupKeyCanary"});
+  published.check(fallback);
+}
+
+TEST_CASE("FFI object store messages pin all remote refusals at both execution entries",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  auto const auth     = "S3://user:" + std::string(object_store_sentinels[3]) + "@";
+  auto const ordinary = auth + "ReadBucketCanary/prefix/ReadKeyCanary" + authentication_suffix();
+  auto const unstable = auth + "BadBucketCanary/prefix/../BadKeyCanary" + authentication_suffix();
+  {
+    auto context    = make_context_from_config(memory_config());
+    auto const plan = read_plan({{ordinary}});
+    for (auto entry : {entry_point::execute, entry_point::fragment_build}) {
+      CAPTURE(entry == entry_point::execute);
+      check_exact_object_store_message<sirius::invalid_input_exception>(
+        [&] { invoke_plan(*context, entry, plan); },
+        "object_store_unconfigured: the plan reads 's3://<redacted>' from an object "
+        "store or through an Iceberg metadata path, but this Context has no object-store snapshot "
+        "(Context::put_object_store)",
+        {"ReadBucketCanary", "ReadKeyCanary"});
+      CHECK(context->object_store_config_for(kFixtureUri) == nullptr);
+      CHECK(context->object_store_config_for("s3://other/prefix/object") == nullptr);
+      CHECK(context->object_store_config_for("s3://missing/object") == nullptr);
+    }
+  }
+  message_registry published;
+  for (auto entry : {entry_point::execute, entry_point::fragment_build}) {
+    CAPTURE(entry == entry_point::execute);
+    auto const bad_key_plan = read_plan({{unstable}});
+    check_exact_object_store_message<sirius::invalid_input_exception>(
+      [&] { invoke_plan(*published.context, entry, bad_key_plan); },
+      "object_store_scope: 's3://<redacted>' names a key segment that cannot be "
+      "matched byte-for-byte against the published uri_prefix set",
+      {"BadBucketCanary", "BadKeyCanary"});
+    published.check();
+    // A matched first item must not hide a later item outside the published set.
+    auto const outside_plan =
+      read_plan({{"s3://bucket/prefix/MatchedKeyCanary"},
+                 {auth + "OutsideBucketCanary/OutsideKeyCanary" + authentication_suffix()}});
+    check_exact_object_store_message<sirius::invalid_input_exception>(
+      [&] { invoke_plan(*published.context, entry, outside_plan); },
+      "object_store_scope: the plan reads 's3://<redacted>', outside every published uri_prefix",
+      {"bucket", "MatchedKeyCanary", "OutsideBucketCanary", "OutsideKeyCanary"});
+    published.check();
+  }
+  // User-info changes raw prefix matching. A default scope serves that literal URI.
+  auto const fallback = message_snapshot("");
+  published.context->put_object_store(fallback);
+  for (auto entry : {entry_point::execute, entry_point::fragment_build}) {
+    CAPTURE(entry == entry_point::execute);
+    auto const plan = read_plan({{ordinary}});
+    check_exact_object_store_message<sirius::invalid_input_exception>(
+      [&] { invoke_plan(*published.context, entry, plan); },
+      "object_store_route_unavailable: the plan reads 's3://<redacted>' from an "
+      "object store; native object-store reads are not yet served on the FFI path",
+      {"ReadBucketCanary", "ReadKeyCanary"});
+    published.check(fallback);
+  }
+}
+
+TEST_CASE("FFI object store rejects invalid buckets on factory, put and absent drop",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  constexpr auto reason =
+    "ObjectStoreConfig.uri_prefix: bucket must use only ASCII letters, "
+    "digits, '.', '_' or '-' and must not be '.' or '..'";
+  constexpr std::array keys{"s3://../",
+                            "s3://./",
+                            "s3://bad bucket/",
+                            "s3://user:secret@bucket/",
+                            "s3://host:9000/",
+                            "s3://hi\xff/"};
+  connection_observer observer;
+  observer.positive_control();
+  object_store_inputs inputs;
+  inputs.endpoint = observer.endpoint();
+  for (auto key : keys) {
+    inputs.uri_prefix = key;
+    check_exact_object_store_message<std::invalid_argument>(
+      [&] { (void)make_context_from_config(memory_config(), inputs.snapshot()); }, reason);
+  }
+  inputs.uri_prefix.clear();
+  auto fallback     = inputs.snapshot();
+  auto context      = make_context_from_config(memory_config(), fallback);
+  inputs.uri_prefix = "s3://valid/";
+  auto sibling      = inputs.snapshot();
+  context->put_object_store(sibling);
+  for (auto key : keys) {
+    CAPTURE(key);
+    inputs.uri_prefix = key;
+    auto rejected     = inputs.snapshot();
+    // Drop first: the key must be absent even if a broken put would accept it.
+    check_exact_object_store_message<std::invalid_argument>(
+      [&] { context->drop_object_store(key); }, reason);
+    check_exact_object_store_message<std::invalid_argument>(
+      [&] { context->put_object_store(rejected); }, reason);
+    check_snapshot_identity(context->object_store_config_for("s3://valid/x"), sibling);
+    check_snapshot_identity(context->object_store_config_for("s3://other/x"), fallback);
+    CHECK(rejected.use_count() == 1);
+  }
+  context.reset();
+  observer.finish();
+  CHECK(observer.error() == 0);
+  CHECK(observer.accepted() == 1);
+}
+
+TEST_CASE("FFI default reports the first miss or raw-key refusal in a mixed inventory",
+          "[isolated_context][ffi][object_store][object_store_messages]")
+{
+  using error            = sirius::invalid_input_exception;
+  auto context           = make_context_from_config(memory_config(), message_snapshot(""));
+  std::string const good = "S3://MatchedBucketCanary/MatchedKeyCanary";
+  std::string const miss = "https://user:private@h/missing?query";
+  std::string const bad  = "https://h/a%2Fb?query";
+  constexpr auto outside =
+    "object_store_scope: the plan reads 'https://h/missing', "
+    "outside every published uri_prefix";
+  constexpr auto unstable =
+    "object_store_scope: 'https://h/a%2Fb' names a key segment that "
+    "cannot be matched byte-for-byte against the published uri_prefix set";
+  CHECK(context->object_store_config_for(miss) == nullptr);
+  check_exact_object_store_message<error>([&] { (void)context->object_store_config_for(bad); },
+                                          unstable);
+  for (auto entry : {entry_point::execute, entry_point::fragment_build}) {
+    auto verify = [&](std::vector<scan_item> const& items, char const* expected) {
+      auto const plan = read_plan(items);
+      check_exact_object_store_message<error>(
+        [&] { invoke_plan(*context, entry, plan); },
+        expected,
+        {"MatchedBucketCanary", "MatchedKeyCanary", "private", "?query"});
+    };
+    verify({{good}, {miss}}, outside);
+    verify({{good}, {miss}, {bad}}, outside);
+    verify({{good}, {bad}, {miss}}, unstable);
+  }
 }

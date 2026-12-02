@@ -21,10 +21,9 @@
 // passes null_equality::EQUAL when the equi-key condition is null-safe.
 
 #include <catch.hpp>
-#include <duckdb.hpp>
-#include <duckdb/optimizer/optimizer.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 
 #include <string>
 
@@ -62,7 +61,7 @@ class NullSafeJoinFixture : public sirius::test::GpuExecutionFixture {
   }
 };
 
-// A join mixing plain '=' with IS NOT DISTINCT FROM (as delim joins for correlated
+// A join mixing plain '=' with IS NOT DISTINCT FROM (as the joins DuckDB makes of correlated
 // subqueries do). `b` has no NULLs, so the result is independent of null semantics;
 // this fixture guards that the mixed-key join stays on the GPU. NULL-to-NULL matching
 // on the null-safe key is covered by MixedKeyNullSafeJoinFixture below.
@@ -133,7 +132,7 @@ TEST_CASE_METHOD(MixedKeyJoinFixture,
                  "gpu_execution mixed '=' and IS NOT DISTINCT FROM join runs on GPU",
                  "[integration][gpu_execution][join][nulls]")
 {
-  // Keep null-free mixed keys on GPU; rejecting them breaks delim joins.
+  // Keep null-free mixed keys on GPU; rejecting them breaks correlated subquery joins.
   compare_gpu_vs_cpu(
     "SELECT ml.a, ml.b FROM ml JOIN mr ON ml.a = mr.a AND ml.b IS NOT DISTINCT FROM mr.b");
   compare_gpu_vs_cpu(
@@ -283,14 +282,119 @@ TEST_CASE_METHOD(MixedTypeNullSafeJoinFixture,
 
 // A correlated IN is the one MARK shape that genuinely mixes key policies: decorrelation makes
 // the correlated predicate null-safe while the IN operand stays a plain `=`, giving conditions
-// `(a IS NOT DISTINCT FROM a)` AND `(b = #0)`. That mixture is rejected at plan time.
+// `(a IS NOT DISTINCT FROM a)` AND `(b = #0)`. The IN rule then holds within each value of `a`.
 TEST_CASE_METHOD(MixedKeyNullSafeJoinFixture,
-                 "gpu_execution mixed plain + null-safe MARK join falls back at plan time",
+                 "gpu_execution correlated IN MARK join runs on GPU with per-group NULL marks",
+                 "[integration][gpu_execution][join][nulls][mark]")
+{
+  // mnl row 1 matches. Rows 2 and 3 have a NULL `b` against a non-empty group, so they are NULL.
+  // Row 4 misses a group with no NULL `b`, and rows 5 and 6 have an empty group (a NULL `a`
+  // equals nothing), so all three are FALSE, row 5 despite its NULL `b`.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS in_b FROM mnl");
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b NOT IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS not_in_b FROM mnl");
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b = ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS any_b FROM mnl");
+  // As a filter, NOT IN keeps only the definite FALSE marks.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id FROM mnl WHERE mnl.b NOT IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a)");
+  // No `id` matches a `b`. The miss is NULL where the row's own group holds a NULL `b` (rows 1
+  // to 3) and FALSE elsewhere, though other groups hold one.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.id IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS in_b FROM mnl");
+  // A null-safe correlation puts mnr's NULL `a` in a group of its own, which mnl row 6 matches.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b IN (SELECT mnr.b FROM mnr WHERE mnr.a IS NOT DISTINCT FROM mnl.a) "
+    "AS in_b FROM mnl");
+  // Two correlated columns, so each group is one (a, id) pair.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a AND "
+    "mnr.id = mnl.id + 99) AS in_b FROM mnl");
+}
+
+// A correlated `<> ANY` / `= ALL`: the same per-group rule, run as a mixed join hashed on the
+// correlated column with `<>` as its predicate.
+TEST_CASE_METHOD(MixedKeyNullSafeJoinFixture,
+                 "gpu_execution correlated ANY MARK join with an inequality runs on GPU",
+                 "[integration][gpu_execution][join][nulls][mark]")
+{
+  // mnl row 4 (300) differs from its group's 999: TRUE. Row 1 (100) equals its group's 100, and
+  // the group holds a NULL `b`: NULL.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl");
+  // ALL negates an ANY, so an empty group (rows 5 and 6) is TRUE.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b = ALL (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl");
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id FROM mnl WHERE mnl.b = ALL (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a)");
+  // A null-safe correlation gives mnl row 6 the group of mnr's NULL `a`, whose only `b` (500) it
+  // equals: FALSE.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a IS NOT DISTINCT FROM mnl.a) "
+    "AS m FROM mnl");
+}
+
+TEST_CASE_METHOD(MixedKeyNullSafeJoinFixture,
+                 "gpu_execution correlated ANY comparing its correlated column falls back",
+                 "[integration][gpu_execution][join][nulls][mark]")
+{
+  // `mnl.a` is both the correlation key and the compared operand, which a mixed join cannot take.
+  expect_plan_fallback_matches_cpu(
+    "SELECT mnl.id, mnl.a <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl");
+}
+
+TEST_CASE_METHOD(MixedKeyNullSafeJoinFixture,
+                 "gpu_execution correlated IN / ANY on a fixed-size ARRAY falls back",
+                 "[integration][gpu_execution][join][nulls][mark]")
+{
+  // The cuDF AST has no comparison on nested values, and the per-group NULL rule is not built for
+  // them.
+  expect_plan_fallback_matches_cpu(
+    "SELECT mnl.id, array_value(mnl.b, mnl.id) <> ANY (SELECT array_value(mnr.b, mnr.id) FROM mnr "
+    "WHERE mnr.a = mnl.a) AS m FROM mnl");
+  expect_plan_fallback_matches_cpu(
+    "SELECT mnl.id, array_value(mnl.b, mnl.id) IN (SELECT array_value(mnr.b, mnr.id) FROM mnr "
+    "WHERE mnr.a = mnl.a) AS m FROM mnl");
+}
+
+// DuckDB plans an ordered ANY / ALL (`<`, `<=`, `>`, `>=`) as a min/max aggregate under a SINGLE
+// join, so no MARK join is involved, whichever column is compared.
+TEST_CASE_METHOD(MixedKeyNullSafeJoinFixture,
+                 "gpu_execution correlated ordered ANY runs on GPU as an aggregate",
                  "[integration][gpu_execution][join][nulls]")
 {
-  expect_result_matches_cpu(
-    "SELECT mnl.id, mnl.b IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS in_b FROM mnl",
-    sirius::test::execution_path::plan_time_fallback);
+  // mnl row 1 (100) is not above its group's 100, and the group holds a NULL `b`: NULL. Row 4
+  // (300) is not above 999 in a group with no NULL: FALSE.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b > ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl");
+  // Row 1 matches.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b >= ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl");
+  // Row 4 matches.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b < ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl");
+  // ALL negates an ANY, so an empty group (rows 5 and 6) is TRUE.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b <= ALL (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl");
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id FROM mnl WHERE mnl.b <= ALL (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a)");
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.b > ANY (SELECT mnr.b FROM mnr WHERE mnr.a IS NOT DISTINCT FROM mnl.a) "
+    "AS m FROM mnl");
+  // The compared column is the correlated one.
+  compare_gpu_vs_cpu(
+    "SELECT mnl.id, mnl.a > ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl");
+}
+
+TEST_CASE_METHOD(MixedTypeNullSafeJoinFixture,
+                 "gpu_execution correlated IN MARK join with a cast IN operand",
+                 "[integration][gpu_execution][join][nulls][mark]")
+{
+  // The SMALLINT operand is cast to the subquery's INTEGER, so the IN key is a materialized
+  // column on the probe side.
+  compare_gpu_vs_cpu(
+    "SELECT mtl.id, mtl.b IN (SELECT mtr.b FROM mtr WHERE mtr.a = mtl.a) AS in_b FROM mtl");
 }
 
 TEST_CASE_METHOD(MixedKeyNullSafeJoinFixture,
@@ -418,10 +522,193 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
                        ") AS m FROM ppl) GROUP BY m");
   }
 
-  // Correlated IN mixes a null-safe correlation key with the plain IN key; that MARK shape is
-  // rejected at plan time and runs on the CPU (unchanged by partitioning).
-  expect_result_matches_cpu(
+  // A correlated IN mixes a null-safe correlation key with the plain IN key. Its NULL rule is per
+  // value of `g`: 13 large groups here, each holding NULL keys, so every miss is NULL.
+  compare_gpu_vs_cpu(
     "SELECT in_k, count(*) FROM (SELECT ppl.k IN (SELECT ppr_nulls.k FROM ppr_nulls WHERE "
-    "ppr_nulls.g = ppl.g) AS in_k FROM ppl) GROUP BY in_k",
-    sirius::test::execution_path::plan_time_fallback);
+    "ppr_nulls.g = ppl.g) AS in_k FROM ppl) GROUP BY in_k");
+}
+
+// A correlated IN over a build larger than both hash_partition_bytes and
+// max_build_hash_table_bytes. Its MARK join is hash-partitioned on the correlated column alone, so
+// each mark needs only its own partition's build.
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "gpu_execution hash-partitioned correlated IN MARK join matches the CPU",
+                 "[integration][gpu_execution][join][nulls][mark][partition]")
+{
+  // 1000 probe groups; 1 in 101 probe rows has a NULL `g` and 1 in 97 a NULL `k`.
+  run_ok(
+    "CREATE TABLE cpl AS SELECT i AS id, CASE WHEN i % 101 = 0 THEN NULL ELSE i % 1000 END AS g, "
+    "CASE WHEN i % 97 = 0 THEN NULL ELSE (i // 1000) % 40 END AS k FROM range(300000) AS t(i);");
+  // Build groups 0 to 798, plus a NULL group: groups below 100 hold NULL `k`s, the others hold
+  // none, and groups 799 to 999 are empty. Half of the probe `k`s occur in a build group.
+  run_ok(
+    "CREATE TABLE cpr AS SELECT i AS id, "
+    "CASE WHEN i % 1000 = 799 THEN NULL ELSE i % 1000 END AS g, "
+    "CASE WHEN i % 1000 < 100 AND (i // 1000) % 7 = 0 THEN NULL ELSE ((i // 1000) % 30) * 2 END "
+    "AS k FROM range(600000) AS t(i) WHERE i % 1000 < 800;");
+  run_ok("CHECKPOINT;");
+
+  sirius::test::scoped_setting small_partitions(*con, "hash_partition_bytes", 1024 * 1024);
+  sirius::test::scoped_setting small_build(*con, "max_build_hash_table_bytes", 512 * 1024);
+  sirius::test::scoped_setting small_batches(*con, "scan_task_batch_size", 256 * 1024);
+  // Below the per-partition build size: only the planner's whole-build concat (join_concat_all)
+  // folds each partition's build into the one batch a MARK needs.
+  sirius::test::scoped_setting small_concat(*con, "concat_batch_bytes", 64 * 1024);
+
+  // A NULL probe `g` equals nothing under '=', so its group is empty; under IS NOT DISTINCT
+  // FROM it is the build's NULL group.
+  for (std::string const correlation : {"cpr.g = cpl.g", "cpr.g IS NOT DISTINCT FROM cpl.g"}) {
+    CAPTURE(correlation);
+    compare_gpu_vs_cpu(
+      "SELECT in_k, count(*), sum(id) FROM (SELECT cpl.id, cpl.k IN (SELECT cpr.k FROM cpr WHERE " +
+      correlation + ") AS in_k FROM cpl) GROUP BY in_k");
+    compare_gpu_vs_cpu(
+      "SELECT not_in_k, count(*), sum(id) FROM (SELECT cpl.id, cpl.k NOT IN (SELECT cpr.k FROM "
+      "cpr WHERE " +
+      correlation + ") AS not_in_k FROM cpl) GROUP BY not_in_k");
+    // NOT IN as a filter keeps the definite FALSE marks: a miss in a group with no NULL `k`,
+    // and every row of an empty group.
+    compare_gpu_vs_cpu(
+      "SELECT count(*), sum(id) FROM cpl WHERE cpl.k NOT IN (SELECT cpr.k FROM cpr WHERE " +
+      correlation + ")");
+    // `<>` as the mixed-join predicate: every build group holds several `k`s, so a non-NULL
+    // probe `k` differs from one of its group's, and `= ALL` keeps only the empty groups' rows.
+    compare_gpu_vs_cpu(
+      "SELECT m, count(*), sum(id) FROM (SELECT cpl.id, cpl.k <> ANY (SELECT cpr.k FROM cpr "
+      "WHERE " +
+      correlation + ") AS m FROM cpl) GROUP BY m");
+    compare_gpu_vs_cpu(
+      "SELECT count(*), sum(id) FROM cpl WHERE cpl.k = ALL (SELECT cpr.k FROM cpr WHERE " +
+      correlation + ")");
+  }
+}
+
+// Below, every key is IS NOT DISTINCT FROM, the join a set operation lowers to. Each case disables
+// BUILD_SIDE_PROBE_SIDE so the join keeps its left-side type instead of flipping to a RIGHT_ form.
+
+// Two-column keys where a NULL in either column must still match the same NULL on the other side.
+class PartialNullKeyJoinFixture : public sirius::test::GpuExecutionFixture {
+ public:
+  PartialNullKeyJoinFixture()
+  {
+    run_ok("CREATE TABLE pl (id INTEGER, a INTEGER, b INTEGER);");
+    run_ok("CREATE TABLE pr (id INTEGER, a INTEGER, b INTEGER);");
+    run_ok("INSERT INTO pl VALUES (1, 1, NULL), (2, NULL, NULL), (3, 1, 2);");
+    run_ok("INSERT INTO pr VALUES (100, 1, NULL), (101, NULL, NULL), (102, 1, 3);");
+    run_ok("CHECKPOINT;");
+  }
+};
+
+// DuckDB compares -0.0 equal to 0.0 and NaN equal to NaN; the GPU join must too.
+class FloatKeyJoinFixture : public sirius::test::GpuExecutionFixture {
+ public:
+  FloatKeyJoinFixture()
+  {
+    run_ok("CREATE TABLE fl (id INTEGER, k DOUBLE);");
+    run_ok("CREATE TABLE fr (id INTEGER, k DOUBLE);");
+    run_ok("INSERT INTO fl VALUES (1, -(0.0::DOUBLE)), (2, 'NaN'::DOUBLE), (3, 1.5);");
+    run_ok("INSERT INTO fr VALUES (100, 0.0), (101, 'NaN'::DOUBLE), (102, 2.5);");
+    run_ok("CHECKPOINT;");
+  }
+};
+
+TEST_CASE_METHOD(NullSafeJoinFixture,
+                 "gpu_execution all-null-safe SEMI join matches NULL to NULL",
+                 "[integration][gpu_execution][join][nulls]")
+{
+  // Ids 1, 2 and 3 survive: l's NULL keys match r's NULL key.
+  disabled_optimizer_guard guard(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  compare_gpu_vs_cpu("SELECT l.id, l.k FROM l SEMI JOIN r ON l.k IS NOT DISTINCT FROM r.k");
+  compare_gpu_vs_cpu("SELECT count(*) FROM l SEMI JOIN r ON l.k IS NOT DISTINCT FROM r.k");
+}
+
+TEST_CASE_METHOD(PartialNullKeyJoinFixture,
+                 "gpu_execution two-key all-null-safe SEMI join matches partial NULLs",
+                 "[integration][gpu_execution][join][nulls]")
+{
+  // Ids 1 and 2 survive; id 3 differs from (1, 3) in its non-NULL column.
+  disabled_optimizer_guard guard(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  compare_gpu_vs_cpu(
+    "SELECT pl.id, pl.a, pl.b FROM pl SEMI JOIN pr "
+    "ON pl.a IS NOT DISTINCT FROM pr.a AND pl.b IS NOT DISTINCT FROM pr.b");
+  compare_gpu_vs_cpu(
+    "SELECT count(*) FROM pl SEMI JOIN pr "
+    "ON pl.a IS NOT DISTINCT FROM pr.a AND pl.b IS NOT DISTINCT FROM pr.b");
+}
+
+TEST_CASE_METHOD(FloatKeyJoinFixture,
+                 "gpu_execution all-null-safe SEMI join on DOUBLE keys matches signed zero and NaN",
+                 "[integration][gpu_execution][join][nulls]")
+{
+  // The CPU keeps ids 1 and 2. Ids only, so the comparison does not depend on how -0.0 prints.
+  disabled_optimizer_guard guard(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  compare_gpu_vs_cpu("SELECT fl.id FROM fl SEMI JOIN fr ON fl.k IS NOT DISTINCT FROM fr.k");
+  compare_gpu_vs_cpu("SELECT count(*) FROM fl SEMI JOIN fr ON fl.k IS NOT DISTINCT FROM fr.k");
+}
+
+TEST_CASE_METHOD(NullSafeJoinFixture,
+                 "gpu_execution all-null-safe ANTI join removes NULL matched by NULL",
+                 "[integration][gpu_execution][join][nulls]")
+{
+  // Only id 4 survives: l's NULL keys match r's NULL key and are removed.
+  disabled_optimizer_guard guard(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  compare_gpu_vs_cpu("SELECT l.id, l.k FROM l ANTI JOIN r ON l.k IS NOT DISTINCT FROM r.k");
+  compare_gpu_vs_cpu("SELECT count(*) FROM l ANTI JOIN r ON l.k IS NOT DISTINCT FROM r.k");
+}
+
+TEST_CASE_METHOD(PartialNullKeyJoinFixture,
+                 "gpu_execution two-key all-null-safe ANTI join matches partial NULLs",
+                 "[integration][gpu_execution][join][nulls]")
+{
+  // Only id 3 survives.
+  disabled_optimizer_guard guard(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  compare_gpu_vs_cpu(
+    "SELECT pl.id, pl.a, pl.b FROM pl ANTI JOIN pr "
+    "ON pl.a IS NOT DISTINCT FROM pr.a AND pl.b IS NOT DISTINCT FROM pr.b");
+  compare_gpu_vs_cpu(
+    "SELECT count(*) FROM pl ANTI JOIN pr "
+    "ON pl.a IS NOT DISTINCT FROM pr.a AND pl.b IS NOT DISTINCT FROM pr.b");
+}
+
+TEST_CASE_METHOD(FloatKeyJoinFixture,
+                 "gpu_execution all-null-safe ANTI join on DOUBLE keys matches signed zero and NaN",
+                 "[integration][gpu_execution][join][nulls]")
+{
+  // The CPU keeps only id 3.
+  disabled_optimizer_guard guard(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  compare_gpu_vs_cpu("SELECT fl.id FROM fl ANTI JOIN fr ON fl.k IS NOT DISTINCT FROM fr.k");
+  compare_gpu_vs_cpu("SELECT count(*) FROM fl ANTI JOIN fr ON fl.k IS NOT DISTINCT FROM fr.k");
+}
+
+TEST_CASE_METHOD(
+  NullSafeJoinFixture,
+  "gpu_execution all-null-safe ANTI join against an empty right side keeps every row",
+  "[integration][gpu_execution][join][nulls]")
+{
+  run_ok("CREATE TABLE r_empty (id INTEGER, k INTEGER);");
+  run_ok("CHECKPOINT;");
+  disabled_optimizer_guard guard(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  compare_gpu_vs_cpu(
+    "SELECT l.id, l.k FROM l ANTI JOIN r_empty ON l.k IS NOT DISTINCT FROM r_empty.k");
+  compare_gpu_vs_cpu(
+    "SELECT count(*) FROM l ANTI JOIN r_empty ON l.k IS NOT DISTINCT FROM r_empty.k");
+}
+
+TEST_CASE_METHOD(
+  NullSafeJoinFixture,
+  "gpu_execution all-null-safe ANTI join against an empty right side keeps every row without "
+  "BUILD_PROBE",
+  "[integration][gpu_execution][join][nulls]")
+{
+  // A zero budget turns BUILD_PROBE, and with it broadcast, off even for a zero-byte build.
+  run_ok("CREATE TABLE r_empty (id INTEGER, k INTEGER);");
+  run_ok("CHECKPOINT;");
+  disabled_optimizer_guard guard(*con->context, duckdb::OptimizerType::BUILD_SIDE_PROBE_SIDE);
+  sirius::test::scoped_sirius_setting no_build_probe{
+    *con, "max_build_hash_table_bytes", std::uint64_t{0}};
+  compare_gpu_vs_cpu(
+    "SELECT l.id, l.k FROM l ANTI JOIN r_empty ON l.k IS NOT DISTINCT FROM r_empty.k");
+  compare_gpu_vs_cpu(
+    "SELECT count(*) FROM l ANTI JOIN r_empty ON l.k IS NOT DISTINCT FROM r_empty.k");
 }

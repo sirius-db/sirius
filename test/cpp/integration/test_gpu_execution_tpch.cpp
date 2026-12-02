@@ -14,15 +14,11 @@
  * limitations under the License.
  */
 
-#include "op/sirius_physical_partition.hpp"
 #include "util/env_guard.hpp"
-
-#include <cudf/utilities/default_stream.hpp>
 
 #include <cuda_runtime.h>
 
 #include <catch.hpp>
-#include <duckdb.hpp>
 #include <duckdb/common/enums/optimizer_type.hpp>
 #include <duckdb/main/config.hpp>
 #include <utils/dynamic_filter_test_utils.hpp>
@@ -4437,7 +4433,7 @@ TPCH_TEST_CASES(compare_gpu_vs_cpu_for_without_warnings,
                 "gpu_execution - TPC-H Query 20 parquet",
                 "[integration][gpu_execution][parquet][TPC-H][Q20]",
                 sirius::test::kTpchQ20,
-                {"RIGHT_DELIM_JOIN", "output batch"})
+                {"output batch"})
 
 TPCH_TEST_CASES(compare_gpu_vs_cpu_for,
                 GPUExecutionDuckDBFixture,

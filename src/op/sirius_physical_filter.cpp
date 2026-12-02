@@ -16,14 +16,12 @@
 
 #include "op/sirius_physical_filter.hpp"
 
-#include "config.hpp"
 #include "data/data_batch_utils.hpp"
 #include "expression_evaluator/expression_evaluator.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/data/data_batch.hpp>
-#include <duckdb/common/exception.hpp>
 
 namespace sirius {
 namespace op {
@@ -73,6 +71,10 @@ std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_da
   };
   auto evaluator = is_filter_set ? make_evaluator(sirius::filter_set_predicate{expression.get()})
                                  : make_evaluator(expression.get());
+  // The predicate's operands are in plan order, which DuckDB's filter keeps whenever an operand
+  // can raise, so an AND or OR evaluates each operand only on the rows still undecided, as there.
+  // DuckDB runs the filters of a Filter Set in an order of its own instead.
+  if (!is_filter_set) { evaluator.enable_short_circuit(); }
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(input_batches.size());
@@ -92,7 +94,7 @@ std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_da
     output_batches.push_back(sirius::make_data_batch(
       std::move(filtered_table), *batch.get_memory_space(), stream, batch_telemetry()));
   }
-  return std::make_unique<pipelineable_operator_data>(output_batches);
+  return std::make_unique<pipelineable_operator_data>(output_batches, input.get_position());
 }
 
 }  // namespace op

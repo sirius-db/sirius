@@ -14,9 +14,10 @@
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/dictionary/dictionary_factories.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -105,7 +106,8 @@ std::string codegen_kind_for_compressor(std::string const& c)
 // list → unknown kind.
 std::vector<std::string> consumed_slots(std::string const& kind)
 {
-  if (kind == "bitpack") return {"chunk_min", "chunk_count", "chunk_bits", "packed"};
+  if (kind == "bitpack")
+    return {"chunk_min", "chunk_count", "chunk_bits", "packed", "chunk_divisors"};
   if (kind == "delta") return {"delta_first"};
   if (kind == "rle") return {"rle_runs_offsets"};
   if (kind == "for") return {"references"};
@@ -124,7 +126,8 @@ class DecodeWalk {
   DecodeWalk(PlanTree const& tree,
              decode_frame& frame,
              decode_predicate const* pred,
-             decode_selection const* sel);
+             decode_selection const* sel,
+             bool dictionary_output = false);
   // Materialize `consumer` and return the decoded `value` it consumes, for a fused region to bind.
   cudf::column const* bind(NodeId consumer, ValueId value);
   std::unique_ptr<cudf::column> run();
@@ -157,6 +160,13 @@ class DecodeWalk {
   /// full; the precomputed @c sel_target pins the exact consumer.
   [[nodiscard]] bool selection_applies_to(NodeId nid) const;
 
+  /// The encoded dictionary column of @p rep when the caller asked for dictionary output and
+  /// @p nid produces the column's final value; null otherwise. @p owned lets the column move out
+  /// of a representation the walk reconstructed; a plan-owned one is copied.
+  std::unique_ptr<cudf::column> dictionary_output_of(compressed_representation& rep,
+                                                     NodeId nid,
+                                                     bool owned);
+
   PlanTree const& tree;
   decode_frame& frame;
   /// Borrowed; null when the caller wants the column itself.
@@ -165,6 +175,8 @@ class DecodeWalk {
   decode_selection const* sel = nullptr;
   /// The one NodeId selection_applies_to accepts; tree.nodes.size() = none.
   NodeId sel_target;
+  /// Return a string dictionary root as its DICTIONARY32 column instead of gathering its keys.
+  bool dictionary_output = false;
   /// Set once a rep has answered `pred`, so run() knows not to compare again.
   bool predicate_resolved = false;
   // A present entry holding no column was consumed; requesting it again is an error.
@@ -381,6 +393,15 @@ void bind_real_node_buffers(std::int32_t node_id,
     labeled[codegen::jit::buffer_key(node_id, slot)] = {
       ptr, len, elem_size_for_slot(slot, element_size)};
   }
+
+  auto const* fused = dynamic_cast<codegen_fused_representation const*>(repr);
+  if (fused != nullptr && kind == "bitpack") {
+    auto const entries = labeled.at(codegen::jit::buffer_key(node_id, "chunk_count")).length + 1;
+    if (fused->word_offsets.size() == entries * sizeof(std::int32_t)) {
+      labeled[codegen::jit::buffer_key(node_id, "kept_bp_offsets")] = {
+        fused->word_offsets.data(), entries, sizeof(std::int32_t)};
+    }
+  }
 }
 
 // Each fused node's lane width, as both renderers type it: Rle's `runs` are int32 run
@@ -587,7 +608,7 @@ std::unique_ptr<cudf::column> decode_fused_subtree_impl(PlanTree const& tree,
                                        dtype,
                                        num_rows,
                                        hollow,
-                                       row_enumeration{nullptr, sel->rows},
+                                       row_enumeration{nullptr, sel->rows, sel->diagnostics},
                                        out,
                                        frame,
                                        out_dtype);
@@ -600,7 +621,8 @@ std::unique_ptr<cudf::column> decode_fused_subtree_impl(PlanTree const& tree,
     dtype,
     num_rows,
     *sel->mask,
-    row_enumeration{by_index ? sel->survivor_indices.data<std::int32_t>() : nullptr, nullptr},
+    row_enumeration{
+      by_index ? sel->survivor_indices.data<std::int32_t>() : nullptr, nullptr, sel->diagnostics},
     out,
     frame,
     out_dtype);
@@ -785,7 +807,8 @@ void DecodeWalk::materialize(NodeId nid)
     return;
   }
   if (node.rep) {
-    store(key, decode_leaf(*node.rep, nid));
+    auto dictionary = dictionary_output_of(*node.rep, nid, /*owned=*/false);
+    store(key, dictionary ? std::move(dictionary) : decode_leaf(*node.rep, nid));
     return;
   }
   std::vector<std::string> names;
@@ -810,19 +833,41 @@ void DecodeWalk::materialize(NodeId nid)
       channels.push_back(std::move(terminal_entry(value, *channel->second)));
     }
   }
-  auto const rep = reconstruct_decode_representation(node, names, std::move(channels), frame);
-  store(key, decode_leaf(*rep, nid));
+  auto rep        = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  auto dictionary = dictionary_output_of(*rep, nid, /*owned=*/true);
+  store(key, dictionary ? std::move(dictionary) : decode_leaf(*rep, nid));
+}
+
+std::unique_ptr<cudf::column> DecodeWalk::dictionary_output_of(compressed_representation& rep,
+                                                               NodeId nid,
+                                                               bool owned)
+{
+  // A selection this node would consume applies to its gathered strings, not to its codes.
+  if (!dictionary_output || pred != nullptr || selection_applies_to(nid)) { return nullptr; }
+  auto const& sources = tree.nodes[nid].input_sources;
+  if (sources.empty() || !(sources.front() == ValueId{0, 0})) { return nullptr; }
+  auto* const dictionary = dynamic_cast<dictionary_compressed_representation*>(&rep);
+  if (dictionary == nullptr || !dictionary->dict_column) { return nullptr; }
+  auto const recorded   = tree.nodes[nid].dictionary_keys_bytes;
+  auto const keys_bytes = recorded >= 0 ? static_cast<std::size_t>(recorded)
+                                        : dictionary_keys_bytes(*dictionary->dict_column);
+  if (keys_bytes > dictionary_output_max_keys_bytes) { return nullptr; }
+  if (owned) { return std::move(dictionary->dict_column); }
+  return std::make_unique<cudf::column>(
+    dictionary->dict_column->view(), frame.stream(), frame.mr());
 }
 
 DecodeWalk::DecodeWalk(PlanTree const& tree,
                        decode_frame& frame,
                        decode_predicate const* pred,
-                       decode_selection const* sel)
+                       decode_selection const* sel,
+                       bool dictionary_output)
   : tree(tree),
     frame(frame),
     pred(pred && pred->active() ? pred : nullptr),
     sel(sel && sel->active() ? sel : nullptr),
-    sel_target(static_cast<NodeId>(tree.nodes.size()))
+    sel_target(static_cast<NodeId>(tree.nodes.size())),
+    dictionary_output(dictionary_output)
 {
   for (auto const& node : tree.nodes)
     for (auto const& source : node.input_sources)
@@ -972,10 +1017,11 @@ std::optional<str_split_shape> locate_str_split_shape(PlanTree const& tree);
 // width implies. An unknown or variable width, compressed key channels, and a width that
 // contradicts the extent take the general route, which measures or rejects. The caller owns the
 // analytic offsets (j * width) and the strings assembly; the kernel itself emits only the compacted
-// chars. Returns nullptr only when this shape is unsupported. Execution failures throw; nothing
-// shared is mutated before a semantic decline.
+// chars. Without a selection every row is gathered, which needs a bare bitpack code leaf. Returns
+// nullptr only when this shape is unsupported. Execution failures throw; nothing shared is mutated
+// before a semantic decline.
 std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
-                                                        decode_selection const& sel,
+                                                        decode_selection const* sel,
                                                         DecodeWalk& walk,
                                                         decode_frame& frame)
 {
@@ -993,14 +1039,23 @@ std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
   // metadata first, the property reconstruct_decode_representation enforces on the general route.
   auto const keys = static_cast<std::int64_t>(offsets_column->size()) - 1;
   if (keys < 0 || static_cast<std::int64_t>(chars.size()) != keys * width) return nullptr;
-  // The analytic offsets are INT32; a larger output takes the general route.
-  if (sel.survivor_count * width > std::numeric_limits<cudf::size_type>::max()) return nullptr;
   auto codes_nid = static_cast<NodeId>(tree.nodes.size());
   for (auto const& edge : node.children)
     if (edge.channel == "indices") codes_nid = edge.child;
   if (codes_nid >= tree.nodes.size()) return nullptr;
+  std::int64_t rows = 0;
+  if (sel) {
+    rows = sel->survivor_count;
+  } else {
+    auto const* const codes = node_rep(codes_nid, tree);
+    if (!codes || tree.nodes[codes_nid].op != "bitpack" || !tree.nodes[codes_nid].children.empty())
+      return nullptr;
+    rows = codes->num_rows;
+  }
+  // The analytic offsets are INT32; a larger output takes the general route.
+  if (rows * width > std::numeric_limits<cudf::size_type>::max()) return nullptr;
   auto const region    = bind_fused_region(tree, codes_nid, walk, frame.stream());
-  auto const survivors = static_cast<cudf::size_type>(sel.survivor_count);
+  auto const survivors = static_cast<cudf::size_type>(rows);
   std::vector<std::unique_ptr<cudf::column>> children;
   auto const key_width = static_cast<std::int32_t>(width);
   // Built on the device: each cuDF scalar would wait for the stream and upload from the host.
@@ -1017,13 +1072,22 @@ std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr()),
     0,
     std::move(children));
-  if (survivors != 0) {
+  if (survivors != 0 && !sel) {
+    launch_decode_fused_tree_dict_gather_all(*region.built.tree,
+                                             region.labeled,
+                                             region.dtype,
+                                             region.num_rows,
+                                             chars.data<std::uint8_t>(),
+                                             key_width,
+                                             char_data,
+                                             frame);
+  } else if (survivors != 0) {
     launch_decode_fused_tree_dict_gather(*region.built.tree,
                                          region.labeled,
                                          region.dtype,
                                          region.num_rows,
-                                         *sel.mask,
-                                         row_enumeration{},
+                                         *sel->mask,
+                                         row_enumeration{nullptr, nullptr, sel->diagnostics},
                                          chars.data<std::uint8_t>(),
                                          key_width,
                                          char_data,
@@ -1081,7 +1145,7 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
                                             region.dtype,
                                             sel.mask->num_rows,
                                             *sel.mask,
-                                            row_enumeration{},
+                                            row_enumeration{nullptr, nullptr, sel.diagnostics},
                                             static_cast<std::int64_t*>(source_offsets.data()),
                                             lengths->mutable_view().data<std::int32_t>(),
                                             frame);
@@ -1170,8 +1234,10 @@ void validate_request(column_decode_request const& request)
   }
   validate_plan(tree->get());
   // A selection compacts the value rows, while the stored bitmask describes every row of the
-  // chunk, so the decode cannot reattach it; a caller that wants both declines the selection.
-  if (request.selection && !tree->get().validity.empty())
+  // chunk, so the decode cannot reattach it; a caller that wants both either declines the
+  // selection or opts in to compacting the stripped sidecar itself.
+  if (request.selection && !tree->get().validity.empty() &&
+      !request.selection->get().caller_reattaches_validity)
     throw unsupported_nullable_selection("decode: selection on a null-masked column unsupported");
   if (predicate && !predicate->predicate.active())
     throw std::invalid_argument("decode: empty predicate request");
@@ -1213,15 +1279,20 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
           &request.source)) {
     return standalone->get().decompress(frame);
   }
-  auto const& tree = std::get<std::reference_wrapper<PlanTree const>>(request.source).get();
-  namespace sc     = sirius::codegen;
-  DecodeWalk walk{tree, frame, pred, selection};
+  auto const& tree   = std::get<std::reference_wrapper<PlanTree const>>(request.source).get();
+  namespace sc       = sirius::codegen;
+  auto const* values = std::get_if<value_result>(&request.result);
+  bool const dictionary_output = values != nullptr && values->dictionary_output;
+  DecodeWalk walk{tree, frame, pred, selection, dictionary_output};
   std::unique_ptr<cudf::column> output;
   if (selection && selection->route == sc::decode_route::str_split) {
     output = decode_str_split_selected(tree, *selection, walk, frame);
   } else {
-    if (selection && selection->route == sc::decode_route::dict_codes && !predicate) {
-      output = try_dict_gather_fast_path(tree, *selection, walk, frame);
+    if (selection && selection->route == sc::decode_route::dict_codes && !predicate &&
+        !dictionary_output) {
+      output = try_dict_gather_fast_path(tree, selection, walk, frame);
+    } else if (!selection && !predicate && !dictionary_output) {
+      output = try_dict_gather_fast_path(tree, nullptr, walk, frame);
     }
     if (!output && selection && !selection->compacted()) {
       auto const full = walk.run();
@@ -1238,8 +1309,10 @@ std::unique_ptr<cudf::column> decode_request(column_decode_request const& reques
     }
   }
   // Reattach the validity the compress side detached. The walk decodes a null-free column, so this
-  // is the only place the mask re-enters; a selecting request was refused above unless all-valid.
-  attach_validity(*output, tree.validity, frame.stream(), frame.mr());
+  // is the only place the mask re-enters; a selecting request was refused above unless all-valid
+  // or the caller compacts the sidecar itself against the selection it supplied.
+  if (!selection || !selection->caller_reattaches_validity)
+    attach_validity(*output, tree.validity, frame.stream(), frame.mr());
   if (selection && (output->size() != selection->survivor_count || output->null_count() != 0)) {
     throw std::runtime_error("decode: selected output has wrong size or unsupported nulls");
   }
@@ -1433,7 +1506,17 @@ column_decode_caps probe_column(PlanTree const& tree)
     caps.compact_route = sc::decode_route::str_split;
   }
   caps.can_answer_equality = dictionary_value_root(tree);
+  if (caps.can_answer_equality) {
+    auto const bytes = tree.nodes[root_value_producer(tree)].dictionary_keys_bytes;
+    if (bytes >= 0) { caps.dictionary_keys_bytes = static_cast<std::size_t>(bytes); }
+  }
   return caps;
+}
+
+std::size_t dictionary_keys_bytes(cudf::column const& dictionary)
+{
+  if (dictionary.num_children() <= cudf::dictionary_column_view::keys_column_index) { return 0; }
+  return dictionary.child(cudf::dictionary_column_view::keys_column_index).alloc_size();
 }
 
 mask_source_status decode_request(mask_decode_request const& request, decode_frame& frame)

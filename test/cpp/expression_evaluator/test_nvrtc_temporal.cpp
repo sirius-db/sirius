@@ -229,8 +229,9 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
 
     std::vector<std::string> const units = {
       "day", "hour", "minute", "second", "millisecond", "microsecond"};
+    // date_trunc on a DATE returns TIMESTAMP, which the loop after this one covers.
     std::vector<std::pair<std::uint32_t, logical_type>> const col_specs = {
-      {0, date_t}, {1, ts_s_t}, {2, ts_ms_t}, {3, ts_us_t}, {4, ts_ns_t}};
+      {1, ts_s_t}, {2, ts_ms_t}, {3, ts_us_t}, {4, ts_ns_t}};
 
     duckdb::vector<std::unique_ptr<ast_node>> exprs;
     for (auto const& [col_idx, ltype] : col_specs) {

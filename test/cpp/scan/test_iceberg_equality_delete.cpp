@@ -14,35 +14,46 @@
  * limitations under the License.
  */
 
-// Unit tests for the equality-delete machinery: the anti-join mask kernel, the group build, the
-// filter that probes it, and the pipeline's extra-column strip.
-//
-// These exist because NO SQL test can reach this code. read_iceberg_delete_data() refuses live
-// equality-delete entries and the plan gate declines those tables, so every fixture asserts CPU
-// fallback. An inverted keep/discard mask, a wrong strict-inequality in applies_to, or a strip
-// that cuts the wrong end would all stay green until the route is switched on -- which is the
-// one moment the fixtures were built to protect. Driving the components directly is the only way
-// to hold them to their contract in the meantime.
+// Component tests for equality deletes: the anti-join mask kernel, the group build and the filter
+// that probes it. The SQL fixtures in test_gpu_execution_multi_format.cpp cover the route end to
+// end; these use inputs no table produces cheaply -- an inverted mask, keys paired in the wrong
+// order, a key type the join would compare as raw bytes.
 
+#include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/iceberg_delete_filter.hpp"
 #include "op/scan/iceberg_equality_delete_mask.hpp"
 #include "op/scan/iceberg_metadata_reader.hpp"
+#include "operator/operator_test_utils.hpp"
+#include "utils/sirius_test_env.hpp"
 
 #include <cudf/column/column_factories.hpp>
-#include <cudf/copying.hpp>
+#include <cudf/filling.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
+
+#include <cuda_runtime.h>
 
 #include <catch.hpp>
+#include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/memory_space.hpp>
+#include <duckdb.hpp>
+#include <utils/local_ioctx.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 
+#include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -131,18 +142,31 @@ rmm::device_uvector<cudf::size_type> device_indices(std::vector<cudf::size_type>
   return dev;
 }
 
-/// A filter that records how many times it ran and hands the batch straight back.
-class counting_filter : public iceberg_delete_filter {
- public:
-  std::unique_ptr<cudf::table> apply(std::unique_ptr<cudf::table> tbl,
-                                     batch_layout,
-                                     ::cuda::stream_ref,
-                                     rmm::device_async_resource_ref) override
+/// A group built with the test's stream and allocator.
+EqualityDeleteGroup build_group(std::vector<int32_t> key_field_ids,
+                                std::vector<std::size_t> key_primary_indices,
+                                std::vector<cudf::table_view> const& views)
+{
+  return build_equality_group(
+    std::move(key_field_ids), std::move(key_primary_indices), views, test_stream(), test_mr());
+}
+
+/// Adds @p group to the replica of the current device.
+void add_group(IcebergDeleteData& data, EqualityDeleteGroup group)
+{
+  if (data.equality_replicas.empty())
+    data.equality_replicas.push_back({rmm::get_current_cuda_device(), {}});
+  data.equality_replicas.back().groups.push_back(std::move(group));
+}
+
+/// Routes cuDF's default device allocations through @p stats for a scope.
+struct scoped_device_resource {
+  explicit scoped_device_resource(rmm::mr::statistics_resource_adaptor& stats)
+    : previous(cudf::set_current_device_resource(rmm::device_async_resource_ref{stats}))
   {
-    ++calls;
-    return tbl;
   }
-  int calls = 0;
+  ~scoped_device_resource() { cudf::set_current_device_resource(std::move(previous)); }
+  cuda::mr::any_resource<cuda::mr::device_accessible> previous;
 };
 
 }  // namespace
@@ -188,12 +212,12 @@ TEST_CASE("iceberg equality delete - group deduplicates across delete files", "[
   b.push_back(int32_column({2, 3}));
   cudf::table file_b{std::move(b)};
 
-  auto group =
-    build_equality_group({"id"}, {std::optional<int32_t>{1}}, {file_a.view(), file_b.view()});
+  auto group = build_group({1}, {0}, {file_a.view(), file_b.view()});
 
   // {1,2} ∪ {2,3} = three distinct keys, not four rows.
   REQUIRE(group.delete_table->num_rows() == 3);
-  REQUIRE(group.key_names == std::vector<std::string>{"id"});
+  REQUIRE(group.key_field_ids == std::vector<int32_t>{1});
+  REQUIRE(group.key_primary_indices == std::vector<std::size_t>{0});
 }
 
 TEST_CASE("iceberg equality delete - filter removes exactly the matching rows", "[iceberg][scan]")
@@ -203,21 +227,68 @@ TEST_CASE("iceberg equality delete - filter removes exactly the matching rows", 
   cudf::table delete_file{std::move(del)};
 
   auto data = std::make_shared<IcebergDeleteData>();
-  data->equality_delete_groups.push_back(
-    build_equality_group({"id"}, {std::optional<int32_t>{1}}, {delete_file.view()}));
-  // sequence_number 0 means "applies to every data file", which keeps this case about the mask.
-  data->equality_delete_groups.back().sequence_number = 0;
+  add_group(*data, build_group({1}, {0}, {delete_file.view()}));
 
   std::vector<std::unique_ptr<cudf::column>> batch_cols;
   batch_cols.push_back(int32_column({1, 2, 3, 4, 5}));
   auto batch = std::make_unique<cudf::table>(std::move(batch_cols));
 
-  equality_delete_filter filter{data, 0, {0}};
+  equality_delete_filter filter{data, rmm::get_current_cuda_device(), {{0, {0}}}};
   std::vector<batch_row_run> runs{{"data-0.parquet", 0, 0, 5}};
 
   auto out = filter.apply(std::move(batch), batch_layout{runs}, test_stream(), test_mr());
   REQUIRE(out->num_rows() == 3);
   REQUIRE(to_host(out->get_column(0).view()) == std::vector<int32_t>{1, 3, 5});
+}
+
+TEST_CASE("iceberg equality delete - several groups mark one batch and compact it once",
+          "[iceberg][scan]")
+{
+  // Two groups keyed on different columns. Row 2 is deleted by both, rows 1 and 4 by one each.
+  // A filter that keeps only the last group's answer returns {1, 2, 3}; one that drops the last
+  // group returns {2, 3, 5}.
+  std::vector<std::unique_ptr<cudf::column>> first;
+  first.push_back(int32_column({10, 20}));
+  cudf::table first_file{std::move(first)};
+  std::vector<std::unique_ptr<cudf::column>> second;
+  second.push_back(int32_column({200, 400}));
+  cudf::table second_file{std::move(second)};
+
+  auto data = std::make_shared<IcebergDeleteData>();
+  add_group(*data, build_group({1}, {0}, {first_file.view()}));
+  add_group(*data, build_group({2}, {1}, {second_file.view()}));
+
+  std::vector<std::unique_ptr<cudf::column>> batch_cols;
+  batch_cols.push_back(int32_column({10, 20, 30, 40, 50}));
+  batch_cols.push_back(int32_column({100, 200, 300, 400, 500}));
+  batch_cols.push_back(int32_column({1, 2, 3, 4, 5}));
+  auto batch = std::make_unique<cudf::table>(std::move(batch_cols));
+
+  equality_delete_filter filter{data, rmm::get_current_cuda_device(), {{0, {0}}, {1, {1}}}};
+  auto out = filter.apply(std::move(batch), {}, test_stream(), test_mr());
+  REQUIRE(to_host(out->get_column(2).view()) == std::vector<int32_t>{3, 5});
+}
+
+TEST_CASE("iceberg equality delete - a batch no group deletes from is returned uncopied",
+          "[iceberg][scan]")
+{
+  std::vector<std::unique_ptr<cudf::column>> del;
+  del.push_back(int32_column({7, 9}));
+  cudf::table delete_file{std::move(del)};
+
+  auto data = std::make_shared<IcebergDeleteData>();
+  add_group(*data, build_group({1}, {0}, {delete_file.view()}));
+  add_group(*data, build_group({1}, {0}, {delete_file.view()}));
+
+  std::vector<std::unique_ptr<cudf::column>> batch_cols;
+  batch_cols.push_back(int32_column({1, 2, 3}));
+  auto batch          = std::make_unique<cudf::table>(std::move(batch_cols));
+  auto const* decoded = batch.get();
+
+  equality_delete_filter filter{data, rmm::get_current_cuda_device(), {{0, {0}}, {1, {0}}}};
+  auto out = filter.apply(std::move(batch), {}, test_stream(), test_mr());
+  CHECK(out.get() == decoded);
+  REQUIRE(to_host(out->get_column(0).view()) == std::vector<int32_t>{1, 2, 3});
 }
 
 TEST_CASE("iceberg equality delete - a NULL key deletes the NULL rows", "[iceberg][scan]")
@@ -230,15 +301,13 @@ TEST_CASE("iceberg equality delete - a NULL key deletes the NULL rows", "[iceber
   cudf::table delete_file{std::move(del)};
 
   auto data = std::make_shared<IcebergDeleteData>();
-  data->equality_delete_groups.push_back(
-    build_equality_group({"id"}, {std::optional<int32_t>{1}}, {delete_file.view()}));
-  data->equality_delete_groups.back().sequence_number = 0;
+  add_group(*data, build_group({1}, {0}, {delete_file.view()}));
 
   std::vector<std::unique_ptr<cudf::column>> batch_cols;
   batch_cols.push_back(int32_column({1, 0, 3}, {false, true, false}));
   auto batch = std::make_unique<cudf::table>(std::move(batch_cols));
 
-  equality_delete_filter filter{data, 0, {0}};
+  equality_delete_filter filter{data, rmm::get_current_cuda_device(), {{0, {0}}}};
   std::vector<batch_row_run> runs{{"data-0.parquet", 0, 0, 3}};
 
   auto out = filter.apply(std::move(batch), batch_layout{runs}, test_stream(), test_mr());
@@ -255,63 +324,426 @@ TEST_CASE("iceberg equality delete - missing key column throws", "[iceberg][scan
   cudf::table delete_file{std::move(del)};
 
   auto data = std::make_shared<IcebergDeleteData>();
-  data->equality_delete_groups.push_back(
-    build_equality_group({"id"}, {std::optional<int32_t>{1}}, {delete_file.view()}));
-  data->equality_delete_groups.back().sequence_number = 0;
+  add_group(*data, build_group({1}, {0}, {delete_file.view()}));
 
   std::vector<std::unique_ptr<cudf::column>> batch_cols;
   batch_cols.push_back(int32_column({1, 2}));
   auto batch = std::make_unique<cudf::table>(std::move(batch_cols));
 
-  equality_delete_filter filter{data, 0, {3}};  // index past the end of the batch
+  equality_delete_filter filter{
+    data, rmm::get_current_cuda_device(), {{0, {3}}}};  // index past the end of the batch
   std::vector<batch_row_run> runs{{"data-0.parquet", 0, 0, 2}};
 
   REQUIRE_THROWS_AS(filter.apply(std::move(batch), batch_layout{runs}, test_stream(), test_mr()),
                     std::invalid_argument);
 }
 
-//===----------------------------------------------------------------------===//
-// iceberg_delete_pipeline extra-column strip
-//===----------------------------------------------------------------------===//
-
-TEST_CASE("iceberg delete pipeline - strips appended key columns from the tail", "[iceberg][scan]")
+TEST_CASE("iceberg equality delete - a composite key matches on every key column",
+          "[iceberg][scan]")
 {
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(int32_column({1, 2}));    // projected
-  cols.push_back(int32_column({10, 20}));  // projected
-  cols.push_back(int32_column({99, 99}));  // appended key
-  auto batch = std::make_unique<cudf::table>(std::move(cols));
+  // Delete (1, 20) only. A filter that matched on either column alone would also remove
+  // (1, 10) or (2, 20).
+  std::vector<std::unique_ptr<cudf::column>> del;
+  del.push_back(int32_column({1}));
+  del.push_back(int32_column({20}));
+  cudf::table delete_file{std::move(del)};
 
-  auto counter = std::make_shared<counting_filter>();
-  iceberg_delete_pipeline pipeline;
-  pipeline.add_filter(counter);
-  pipeline.set_extra_column_count(1);
+  auto data = std::make_shared<IcebergDeleteData>();
+  add_group(*data, build_group({1, 2}, {0, 1}, {delete_file.view()}));
 
-  std::vector<batch_row_run> runs{{"data-0.parquet", 0, 0, 2}};
-  auto out = pipeline.apply(std::move(batch), batch_layout{runs}, test_stream(), test_mr());
+  // The batch holds the keys at positions 2 and 0, with an unrelated column between them: the
+  // filter must pair them with the group's key ORDER, not with batch order.
+  std::vector<std::unique_ptr<cudf::column>> batch_cols;
+  batch_cols.push_back(int32_column({10, 20, 20}));  // second key
+  batch_cols.push_back(int32_column({7, 8, 9}));     // payload
+  batch_cols.push_back(int32_column({1, 1, 2}));     // first key
+  auto batch = std::make_unique<cudf::table>(std::move(batch_cols));
 
-  REQUIRE(counter->calls == 1);
-  REQUIRE(out->num_columns() == 2);
-  // The tail is what gets cut: the surviving columns must be the first two, in order.
-  REQUIRE(to_host(out->get_column(0).view()) == std::vector<int32_t>{1, 2});
-  REQUIRE(to_host(out->get_column(1).view()) == std::vector<int32_t>{10, 20});
+  equality_delete_filter filter{data, rmm::get_current_cuda_device(), {{0, {2, 0}}}};
+  auto out = filter.apply(std::move(batch), {}, test_stream(), test_mr());
+  REQUIRE(out->num_rows() == 2);
+  REQUIRE(to_host(out->get_column(1).view()) == std::vector<int32_t>{7, 9});
 }
 
-TEST_CASE("iceberg delete pipeline - refuses a batch that is all appended keys", "[iceberg][scan]")
+TEST_CASE("iceberg equality delete - a composite key with a NULL member matches NULL",
+          "[iceberg][scan]")
 {
-  // Nothing left after the strip means the pipeline's extra-column count and the projection the
-  // scan produced disagree. Skipping the strip would return the key columns as query output.
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(int32_column({1, 2}));
-  auto batch = std::make_unique<cudf::table>(std::move(cols));
+  // `id = 4 AND category IS NULL` from the spec's example: (4, NULL) deletes (4, NULL) and
+  // leaves (4, 5) and (NULL, NULL) alone.
+  std::vector<std::unique_ptr<cudf::column>> del;
+  del.push_back(int32_column({4}));
+  del.push_back(int32_column({0}, {true}));
+  cudf::table delete_file{std::move(del)};
 
-  iceberg_delete_pipeline pipeline;
-  pipeline.add_filter(std::make_shared<counting_filter>());
-  pipeline.set_extra_column_count(1);
+  auto data = std::make_shared<IcebergDeleteData>();
+  add_group(*data, build_group({1, 2}, {0, 1}, {delete_file.view()}));
 
-  std::vector<batch_row_run> runs{{"data-0.parquet", 0, 0, 2}};
-  REQUIRE_THROWS_AS(pipeline.apply(std::move(batch), batch_layout{runs}, test_stream(), test_mr()),
+  std::vector<std::unique_ptr<cudf::column>> batch_cols;
+  batch_cols.push_back(int32_column({4, 4, 0}, {false, false, true}));
+  batch_cols.push_back(int32_column({0, 5, 0}, {true, false, true}));
+  auto batch = std::make_unique<cudf::table>(std::move(batch_cols));
+
+  equality_delete_filter filter{data, rmm::get_current_cuda_device(), {{0, {0, 1}}}};
+  auto out = filter.apply(std::move(batch), {}, test_stream(), test_mr());
+  REQUIRE(out->num_rows() == 2);
+  REQUIRE(out->get_column(0).view().null_count() == 1);
+  REQUIRE(out->get_column(1).view().null_count() == 1);
+}
+
+TEST_CASE("iceberg equality delete - key count and key type mismatches throw", "[iceberg][scan]")
+{
+  std::vector<std::unique_ptr<cudf::column>> del;
+  del.push_back(int32_column({1}));
+  cudf::table delete_file{std::move(del)};
+  auto data = std::make_shared<IcebergDeleteData>();
+  add_group(*data, build_group({1}, {0}, {delete_file.view()}));
+
+  auto make_batch = [] {
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(int32_column({1, 2}));
+    cols.push_back(cudf::make_fixed_width_column(
+      cudf::data_type{cudf::type_id::INT64}, 2, cudf::mask_state::UNALLOCATED, test_stream()));
+    return std::make_unique<cudf::table>(std::move(cols));
+  };
+
+  // Two batch columns offered for a one-key group.
+  equality_delete_filter too_many{data, rmm::get_current_cuda_device(), {{0, {0, 1}}}};
+  REQUIRE_THROWS_AS(too_many.apply(make_batch(), {}, test_stream(), test_mr()),
                     std::invalid_argument);
+  // An INT64 batch column against INT32 delete keys: the join would compare raw bytes.
+  equality_delete_filter wrong_type{data, rmm::get_current_cuda_device(), {{0, {1}}}};
+  REQUIRE_THROWS_AS(wrong_type.apply(make_batch(), {}, test_stream(), test_mr()),
+                    std::invalid_argument);
+  // A batch on a device no tables were built on. Another device's tables need not be
+  // addressable from it, and passing the batch through would return the deleted row.
+  rmm::cuda_device_id const other{rmm::get_current_cuda_device().value() + 1};
+  equality_delete_filter other_device{data, other, {{0, {0}}}};
+  REQUIRE_THROWS_WITH(
+    other_device.apply(make_batch(), {}, test_stream(), test_mr()),
+    Catch::Matchers::ContainsSubstring("no equality-delete tables were built on GPU"));
+  // A group needs keys and matching tables.
+  REQUIRE_THROWS_AS(build_group({1, 2}, {0, 1}, {delete_file.view()}), std::invalid_argument);
+}
+
+TEST_CASE("iceberg equality delete - a group retains a bounded number of bytes per key row",
+          "[iceberg][scan]")
+{
+  // The statement ceilings in iceberg_metadata_reader.hpp assume about 24 retained device bytes
+  // per INT64 key row (keys plus hash table). If the build starts retaining more, the ceilings
+  // admit more device memory than they say.
+  constexpr cudf::size_type rows = 1 << 20;
+  auto init                      = cudf::make_fixed_width_scalar<int64_t>(1000000007);
+  auto step                      = cudf::make_fixed_width_scalar<int64_t>(7919);
+  auto keys                      = cudf::sequence(rows, *init, *step);
+
+  // The group is charged to the allocator it is handed. The ambient one belongs to whichever
+  // device the calling thread has current, which on a planning thread need not be the scan's.
+  cuda::mr::any_resource<cuda::mr::device_accessible> const upstream{
+    cudf::get_current_device_resource_ref()};
+  rmm::mr::statistics_resource_adaptor handed{upstream};
+  rmm::mr::statistics_resource_adaptor ambient{upstream};
+  scoped_device_resource restore{ambient};
+  auto group          = build_equality_group({1},
+                                             {0},
+                                             {cudf::table_view{{keys->view()}}},
+                                    test_stream(),
+                                    rmm::device_async_resource_ref{handed});
+  auto const retained = handed.get_bytes_counter().value;
+  REQUIRE(group.delete_table->num_rows() == rows);
+  CHECK(retained >= int64_t{8} * rows);
+  CHECK(retained <= int64_t{32} * rows);
+  // cuDF keeps the join's column descriptors, tens of bytes, with the ambient resource.
+  CHECK(ambient.get_bytes_counter().value < 1024);
+}
+
+TEST_CASE("iceberg equality delete - probing a batch stays within the row-group estimate",
+          "[iceberg][scan]")
+{
+  // attach_delete_set budgets one copy of the batch plus 9 B/row for a probe, however many
+  // groups apply. Each of the two groups here deletes one row, so the compacted copy is all but
+  // the whole batch: the largest a probe allocates.
+  constexpr cudf::size_type rows = 1 << 20;
+  auto zero                      = cudf::make_fixed_width_scalar<int64_t>(0);
+  auto one                       = cudf::make_fixed_width_scalar<int64_t>(1);
+  auto last                      = cudf::make_fixed_width_scalar<int64_t>(rows - 1);
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(cudf::sequence(rows, *zero, *one));  // key
+  columns.push_back(cudf::sequence(rows, *zero, *one));  // payload
+  auto batch             = std::make_unique<cudf::table>(std::move(columns));
+  auto const batch_bytes = std::size_t{2} * rows * sizeof(int64_t);
+
+  auto first  = cudf::sequence(1, *zero, *one);
+  auto second = cudf::sequence(1, *last, *one);
+  auto data   = std::make_shared<IcebergDeleteData>();
+  add_group(*data, build_group({1}, {0}, {cudf::table_view{{first->view()}}}));
+  add_group(*data, build_group({1}, {0}, {cudf::table_view{{second->view()}}}));
+
+  rmm::mr::statistics_resource_adaptor stats{
+    cuda::mr::any_resource<cuda::mr::device_accessible>{cudf::get_current_device_resource_ref()}};
+  scoped_device_resource restore{stats};
+  equality_delete_filter filter{data, rmm::get_current_cuda_device(), {{0, {0}}, {1, {0}}}};
+  auto out =
+    filter.apply(std::move(batch), {}, test_stream(), rmm::device_async_resource_ref{stats});
+  REQUIRE(out->num_rows() == rows - 2);
+  auto const peak = static_cast<std::size_t>(stats.get_bytes_counter().peak);
+  CAPTURE(peak, batch_bytes);
+  CHECK(peak <= batch_bytes + std::size_t{9} * rows);
+}
+
+TEST_CASE("iceberg equality delete - key bounds are compared as the manifest serializes them",
+          "[iceberg][scan]")
+{
+  using duckdb::LogicalType;
+  // A value in the little-endian width a manifest writes it in.
+  auto const le = [](int64_t value, std::size_t width) {
+    std::string bytes(width, '\0');
+    for (std::size_t i = 0; i < width; ++i)
+      bytes[i] = static_cast<char>(static_cast<uint64_t>(value) >> (8 * i));
+    return bytes;
+  };
+  auto const ints = [&](LogicalType const& type,
+                        std::size_t width,
+                        std::pair<int64_t, int64_t> a,
+                        std::pair<int64_t, int64_t> b) {
+    return equality_key_ranges_disjoint(
+      type, le(a.first, width), le(a.second, width), le(b.first, width), le(b.second, width));
+  };
+
+  CHECK(ints(LogicalType::INTEGER, 4, {10, 30}, {31, 35}));
+  CHECK_FALSE(ints(LogicalType::INTEGER, 4, {10, 30}, {30, 35}));  // the bounds are inclusive
+  // Unsigned, -5 sorts above 20. Big-endian, 1 sorts above 256.
+  CHECK_FALSE(ints(LogicalType::BIGINT, 8, {-5, 15}, {10, 20}));
+  CHECK_FALSE(ints(LogicalType::INTEGER, 4, {-5, 15}, {10, 20}));
+  CHECK_FALSE(ints(LogicalType::BIGINT, 8, {1, 300}, {256, 256}));
+  CHECK(ints(LogicalType::DATE, 4, {-3, -1}, {0, 2}));
+  CHECK(ints(LogicalType::TIMESTAMP, 8, {1, 2}, {3, 4}));
+  CHECK(ints(LogicalType::TIMESTAMP_NS, 8, {1, 2}, {3, 4}));
+  CHECK(ints(LogicalType::BOOLEAN, 1, {0, 0}, {1, 1}));
+  // A file written before the key was promoted from int records 4-byte bounds.
+  CHECK(
+    equality_key_ranges_disjoint(LogicalType::BIGINT, le(10, 4), le(30, 4), le(40, 8), le(50, 8)));
+  // Any other width is not how the type is serialized, and proves nothing.
+  CHECK_FALSE(ints(LogicalType::BIGINT, 3, {10, 30}, {40, 50}));
+  CHECK_FALSE(ints(LogicalType::INTEGER, 8, {10, 30}, {40, 50}));
+  CHECK_FALSE(ints(LogicalType::TIMESTAMP, 4, {1, 2}, {3, 4}));
+  CHECK_FALSE(ints(LogicalType::DOUBLE, 8, {10, 30}, {40, 50}));
+
+  CHECK(equality_key_ranges_disjoint(LogicalType::VARCHAR, "a", "c", "d", "f"));
+  CHECK_FALSE(equality_key_ranges_disjoint(LogicalType::VARCHAR, "a", "c", "c", "f"));
+  // An empty bound is one the manifest did not record.
+  CHECK_FALSE(equality_key_ranges_disjoint(LogicalType::VARCHAR, "", "", "d", "f"));
+  // Beyond ASCII a writer may order by UTF-16 code units, which bytes do not follow.
+  CHECK_FALSE(equality_key_ranges_disjoint(LogicalType::VARCHAR, "a", "c", "\xC3\xA9", "\xC3\xA9"));
+}
+
+TEST_CASE("iceberg equality delete - each ceiling refuses the charge", "[iceberg][scan]")
+{
+  using files  = std::vector<std::pair<int64_t, int64_t>>;  // (record_count, file_size_in_bytes)
+  auto plan_of = [](files const& entries) {
+    iceberg_equality_plan plan;
+    for (auto [rows, bytes] : entries)
+      plan.files.push_back({"delete.parquet", {1}, rows, bytes});
+    return plan;
+  };
+  auto fits = [&](files const& entries, int64_t row_limit = kMaxEqualityDeleteRowsPerStatement) {
+    equality_delete_charge total;
+    return charge_equality_deletes(plan_of(entries), total, row_limit);
+  };
+  CHECK(fits({{kMaxEqualityDeleteRowsPerFile, 1}}));
+  CHECK_FALSE(fits({{kMaxEqualityDeleteRowsPerFile + 1, 1}}));
+  CHECK(fits({{2, 1}, {1, 1}}, 3));
+  CHECK_FALSE(fits({{2, 1}, {2, 1}}, 3));
+  CHECK(fits({{1, kMaxEqualityDeleteBytesPerStatement}}));
+  CHECK_FALSE(fits({{1, kMaxEqualityDeleteBytesPerStatement}, {1, 1}}));
+  // A count the manifest did not supply cannot be charged.
+  CHECK_FALSE(fits({{-1, 1}}));
+  CHECK_FALSE(fits({{1, -1}}));
+
+  // The total carries across the scans of one statement.
+  equality_delete_charge total;
+  CHECK(charge_equality_deletes(plan_of({{2, 1}}), total, 3));
+  CHECK_FALSE(charge_equality_deletes(plan_of({{2, 1}}), total, 3));
+}
+
+TEST_CASE("iceberg equality delete - a delete file must match its manifest and key types",
+          "[iceberg][scan]")
+{
+  sirius::test::scoped_sirius_disable disable;
+  sirius::test::scratch_dir directory("equality_delete_keys");
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto written = con.Query("COPY (SELECT 1::INTEGER AS id, 'a' AS name) TO " +
+                           directory.file_literal("delete.parquet") +
+                           " (FORMAT PARQUET, FIELD_IDS {id: 1, name: 2})");
+  REQUIRE(written);
+  REQUIRE_FALSE(written->HasError());
+
+  cuda::mr::any_resource<cuda::mr::device_accessible> const upstream{
+    cudf::get_current_device_resource_ref()};
+  rmm::mr::statistics_resource_adaptor handed{upstream};
+  auto const path  = directory.file("delete.parquet");
+  auto const bytes = static_cast<int64_t>(std::filesystem::file_size(path));
+  auto load_from   = [&](std::string const& file,
+                       int32_t field_id,
+                       duckdb::LogicalTypeId bound,
+                       int64_t rows,
+                       int64_t size,
+                       std::size_t devices = 1) {
+    iceberg_delete_discovery discovery;
+    discovery.equality_delete_entries.emplace_back();
+    auto& plan = discovery.equality_plan.emplace();
+    plan.files.push_back({file, {field_id}, rows, size});
+    plan.by_data_file.emplace("data.parquet", std::vector<uint32_t>{0});
+    plan.keys.emplace(field_id, iceberg_equality_plan::key{0, bound});
+    return load_delete_payload(
+      *con.context,
+      "table",
+      sirius::test::make_test_local_ioctx(),
+      discovery,
+      std::vector<equality_build_resources>(
+        devices,
+        {rmm::get_current_cuda_device(), test_stream(), rmm::device_async_resource_ref{handed}}));
+  };
+  auto load = [&](int32_t field_id, duckdb::LogicalTypeId bound, int64_t rows, int64_t size) {
+    return load_from(path, field_id, bound, rows, size);
+  };
+  CHECK_THROWS_WITH(load(1, duckdb::LogicalTypeId::INTEGER, 1, bytes - 1),
+                    Catch::Matchers::ContainsSubstring("size differs from its manifest entry"));
+  CHECK_THROWS_WITH(
+    load(1, duckdb::LogicalTypeId::INTEGER, 0, bytes),
+    Catch::Matchers::ContainsSubstring("row count differs from its manifest entry"));
+  // The manifest lists a key the delete file does not store.
+  CHECK_THROWS_WITH(load(3, duckdb::LogicalTypeId::INTEGER, 1, bytes),
+                    Catch::Matchers::ContainsSubstring("has no top-level column with field id 3"));
+  CHECK(handed.get_allocations_counter().total == 0);
+  // A string stored for a BIGINT key: the join would compare unrelated bytes. Nothing is built
+  // from it, so the allocations made so far are the file reader's own.
+  CHECK_THROWS_WITH(
+    load(2, duckdb::LogicalTypeId::BIGINT, 1, bytes),
+    Catch::Matchers::ContainsSubstring("which cannot be compared with the bound BIGINT column"));
+  CHECK(handed.get_allocations_counter().total > 0);
+  // Equality deletes without a stream and an allocator to build them with are refused.
+  iceberg_delete_discovery unbuilt;
+  unbuilt.equality_delete_entries.emplace_back();
+  unbuilt.equality_plan.emplace();
+  CHECK_THROWS_WITH(
+    load_delete_payload(*con.context, "table", sirius::test::make_test_local_ioctx(), unbuilt),
+    Catch::Matchers::ContainsSubstring("no stream and allocator"));
+  // So is a delete file under s3:// with no context to read it through. Going on as if it
+  // deleted nothing would return the rows it removes.
+  CHECK_THROWS_WITH(
+    load_from("s3://bucket/delete.parquet", 1, duckdb::LogicalTypeId::INTEGER, 1, bytes),
+    Catch::Matchers::ContainsSubstring("no S3 backend is available to read equality-delete file"));
+  // Deletes that apply to no data file build nothing on any device: the payload is empty, and a
+  // scan is not refused for groups that no data file maps to.
+  CHECK(load_delete_payload(
+          *con.context,
+          "table",
+          sirius::test::make_test_local_ioctx(),
+          unbuilt,
+          {equality_build_resources{
+            rmm::get_current_cuda_device(), test_stream(), rmm::device_async_resource_ref{handed}}})
+          ->empty());
+  // INT32 stored for a BIGINT key is the one accepted difference.
+  auto const data    = load(1, duckdb::LogicalTypeId::BIGINT, 1, bytes);
+  auto const& groups = data->equality_groups_on(rmm::get_current_cuda_device());
+  REQUIRE(groups.size() == 1);
+  CHECK(groups[0].delete_table->view().column(0).type().id() == cudf::type_id::INT64);
+  // Every device after the first indexes a copy of the first one's keys. The three entries name
+  // this device, since the machine may have no other: what is covered is that each of them, not
+  // only the first to be copied to, holds the key.
+  auto const thrice = load_from(path, 1, duckdb::LogicalTypeId::BIGINT, 1, bytes, 3);
+  REQUIRE(thrice->equality_replicas.size() == 3);
+  for (auto const& replica : thrice->equality_replicas) {
+    REQUIRE(replica.groups.size() == 1);
+    auto const keys = replica.groups[0].delete_table->view().column(0);
+    REQUIRE(keys.type().id() == cudf::type_id::INT64);
+    REQUIRE(keys.size() == 1);
+    int64_t key = 0;
+    CUDF_CUDA_TRY(cudaMemcpy(&key, keys.data<int64_t>(), sizeof(key), cudaMemcpyDeviceToHost));
+    CHECK(key == 1);
+  }
+}
+
+TEST_CASE("iceberg equality delete - a second device probes keys held in its own memory",
+          "[iceberg][scan][multi_gpu]")
+{
+  if (!sirius::test::has_gpus(2)) SKIP("Requires two visible GPUs");
+  sirius::test::scoped_sirius_disable disable;
+  sirius::test::scratch_dir directory("equality_delete_two_devices");
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto written =
+    con.Query("COPY (SELECT 2::INTEGER AS id) TO " + directory.file_literal("delete.parquet") +
+              " (FORMAT PARQUET, FIELD_IDS {id: 1})");
+  REQUIRE(written);
+  REQUIRE_FALSE(written->HasError());
+  auto const path = directory.file("delete.parquet");
+
+  // What a misplaced allocation looks like depends on the spaces. With pools, memory from the
+  // other device's allocator is on the other GPU. Without, every allocation is a cudaMalloc, so
+  // memory allocated with the other device current is, and no device can read another's.
+  bool const pooled = GENERATE(true, false);
+  sirius::test::operator_utils::memory_manager_options options;
+  if (!pooled) {
+    options.gpu_resource_factory = [](int device, std::size_t) {
+      rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
+      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+        rmm::mr::cuda_memory_resource{}};
+    };
+  }
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(2, std::move(options));
+  // The first device's space is left out, so its keys reach the second through HOST staging
+  // whether or not the second could read them where they are.
+  std::vector<equality_build_resources> resources;
+  for (auto const device : {0, 1}) {
+    auto const* space = manager->get_memory_space(cucascade::memory::Tier::GPU, device);
+    REQUIRE(space);
+    rmm::cuda_set_device_raii guard{rmm::cuda_device_id{device}};
+    resources.push_back({rmm::cuda_device_id{device},
+                         space->acquire_stream(),
+                         space->get_default_allocator(),
+                         {},
+                         device == 0 ? nullptr : space});
+  }
+  auto const* staging =
+    sirius::memory::sirius_memory_reservation_manager::host_staging_space(*resources[1].space);
+  REQUIRE(staging);
+  auto const* staged =
+    staging->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
+  REQUIRE(staged);
+  REQUIRE(staged->get_peak_total_allocated_bytes() == 0);
+
+  iceberg_delete_discovery discovery;
+  discovery.equality_delete_entries.emplace_back();
+  auto& plan = discovery.equality_plan.emplace();
+  plan.files.push_back({path, {1}, 1, static_cast<int64_t>(std::filesystem::file_size(path))});
+  plan.by_data_file.emplace("data.parquet", std::vector<uint32_t>{0});
+  plan.keys.emplace(1, iceberg_equality_plan::key{0, duckdb::LogicalTypeId::INTEGER});
+  auto const data = load_delete_payload(
+    *con.context, "table", sirius::test::make_test_local_ioctx(), discovery, resources);
+  REQUIRE(data->equality_replicas.size() == 2);
+  CHECK(staged->get_peak_total_allocated_bytes() > 0);
+
+  rmm::cuda_device_id const second{1};
+  cudaPointerAttributes keys{};
+  REQUIRE(cudaPointerGetAttributes(
+            &keys, data->equality_groups_on(second).at(0).delete_table->view().column(0).head()) ==
+          cudaSuccess);
+  CHECK(keys.device == second.value());
+
+  // With the first device's tables gone, the second still removes the matching row and no other.
+  std::array<int, 1> const kept{second.value()};
+  data->release_equality_replicas_outside(kept);
+  REQUIRE(data->equality_replicas.size() == 1);
+  rmm::cuda_set_device_raii guard{second};
+  std::vector<std::unique_ptr<cudf::column>> batch_cols;
+  batch_cols.push_back(int32_column({1, 2}));
+  equality_delete_filter filter{data, second, {{0, {0}}}};
+  auto out = filter.apply(
+    std::make_unique<cudf::table>(std::move(batch_cols)), {}, resources[1].stream, resources[1].mr);
+  resources[1].stream.sync();
+  REQUIRE(to_host(out->get_column(0).view()) == std::vector<int32_t>{1});
 }
 
 TEST_CASE("Iceberg per-file positional filters preserve multi-file row positions",

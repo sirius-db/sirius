@@ -39,12 +39,12 @@
 #include <cucascade/memory/topology_discovery.hpp>
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
-#include <duckdb.hpp>
 #include <duckdb/execution/execution_context.hpp>
 #include <duckdb/main/client_config.hpp>
 #include <duckdb/main/settings.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
 #include <utils/utils.hpp>
+#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <array>
@@ -55,7 +55,6 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
-#include <iostream>
 #include <limits>
 #include <optional>
 #include <set>
@@ -151,6 +150,186 @@ TEST_CASE("like_swar_fastpath is isolated between connections",
   REQUIRE(duckdb::like_swar_fastpath_enabled(*con_a.context));
 }
 
+TEST_CASE("optimization switches default on and remain connection-local query snapshots",
+          "[sirius][config][optimization_settings][isolated_context]")
+{
+  sirius::util::env_guard const disable_sirius{"SIRIUS_DISABLE", "1"};
+  sirius::util::env_guard const normal_settings{"SIRIUS_ENABLE_TEST_OPTIONS", "0"};
+  // Retired environment gates must not override either the default or a session SET.
+  sirius::util::env_guard const old_late{"SIRIUS_EXP_LATE_MAT", "0"};
+  sirius::util::env_guard const old_fused{"SIRIUS_EXP_FUSED_SCAN_FILTER", "0"};
+  sirius::util::env_guard const old_groupby{"SIRIUS_EXP_LOWCARD_GROUPBY", "0"};
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection a(db), b(db);
+  using params = sirius::operator_params;
+  std::array const settings{
+    std::pair{"enable_late_materialization", &params::enable_late_materialization},
+    std::pair{"enable_fused_scan_filter", &params::enable_fused_scan_filter},
+    std::pair{"enable_low_cardinality_groupby", &params::enable_low_cardinality_groupby}};
+  for (auto const& [name, member] : settings) {
+    CAPTURE(name);
+    auto const before = duckdb::query_operator_options(*a.context);
+    REQUIRE(before.get()->*member);
+    auto result = a.Query("SELECT current_setting('" + std::string(name) + "')");
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->Collection().GetValue(0, 0).GetValue<bool>());
+    REQUIRE_FALSE(a.Query("SET " + std::string(name) + " = false")->HasError());
+    REQUIRE_FALSE(duckdb::query_operator_options(*a.context).get()->*member);
+    REQUIRE(duckdb::query_operator_options(*b.context).get()->*member);
+    REQUIRE(before.get()->*member);
+    // Reject NULL without changing either DuckDB's value or the next query's snapshot.
+    auto const disabled = duckdb::query_operator_options(*a.context);
+    REQUIRE(a.Query("SET " + std::string(name) + " = NULL")->HasError());
+    auto unchanged = a.Query("SELECT current_setting('" + std::string(name) + "')");
+    REQUIRE_FALSE(unchanged->HasError());
+    REQUIRE_FALSE(unchanged->Collection().GetValue(0, 0).IsNull());
+    REQUIRE_FALSE(unchanged->Collection().GetValue(0, 0).GetValue<bool>());
+    REQUIRE_FALSE(duckdb::query_operator_options(*a.context).get()->*member);
+    REQUIRE_FALSE(disabled.get()->*member);
+    REQUIRE(a.Query("SET GLOBAL " + std::string(name) + " = false")->HasError());
+    REQUIRE_FALSE(a.Query("RESET " + std::string(name))->HasError());
+    REQUIRE(duckdb::query_operator_options(*a.context).get()->*member);
+    REQUIRE(a.Query("SET " + std::string(name) + " = NULL")->HasError());
+    REQUIRE(duckdb::query_operator_options(*a.context).get()->*member);
+    auto restored = a.Query("SELECT current_setting('" + std::string(name) + "')");
+    REQUIRE_FALSE(restored->HasError());
+    REQUIRE_FALSE(restored->Collection().GetValue(0, 0).IsNull());
+    REQUIRE(restored->Collection().GetValue(0, 0).GetValue<bool>());
+  }
+}
+
+TEST_CASE("experimental thresholds are ordinary connection-local immutable settings",
+          "[sirius][config][optimization_settings][isolated_context]")
+{
+  sirius::util::env_guard const disable_sirius{"SIRIUS_DISABLE", "1"};
+  sirius::util::env_guard const normal_settings{"SIRIUS_ENABLE_TEST_OPTIONS", "0"};
+  sirius::util::env_guard const retired_boundaries{"SIRIUS_EXP_LATE_MAT_MIN_BOUNDARIES", "99"};
+  sirius::util::env_guard const retired_value{"SIRIUS_EXP_LATE_MAT_MIN_VALUE_X_BOUNDARIES", "99"};
+  sirius::util::env_guard const retired_count{"SIRIUS_EXP_LATE_MAT_COUNT_DEFER", "1"};
+  sirius::util::env_guard const retired_compressed{"SIRIUS_EXP_LATE_MAT_MIN_VALUE_COMPRESSED",
+                                                   "99"};
+  sirius::util::env_guard const retired_diag{"SIRIUS_EXP_FUSED_SCAN_DIAG", "1"};
+  sirius::util::env_guard const retired_selectivity{"SIRIUS_EXP_FUSED_SCAN_MAX_SEL", "0.99"};
+  sirius::util::env_guard const retired_full{"SIRIUS_EXP_FUSED_SCAN_TIERB_MAX_SEL", "0.99"};
+  sirius::util::env_guard const retired_index{"SIRIUS_EXP_FUSED_SCAN_K4_MAX_SEL", "0.99"};
+  sirius::util::env_guard const retired_members{"SIRIUS_EXP_FUSED_SCAN_MAX_MEMBER", "99"};
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection a(db), b(db);
+  auto check = [&](char const* name, auto default_value, auto changed_value, auto getter) {
+    using value_type = decltype(default_value);
+    CAPTURE(name);
+    auto const before = duckdb::query_operator_options(*a.context);
+    REQUIRE(getter(*before) == default_value);
+    auto read = [&](duckdb::Connection& connection) {
+      auto result = connection.Query("SELECT current_setting('" + std::string(name) + "')");
+      REQUIRE_FALSE(result->HasError());
+      return result->Collection().GetValue(0, 0).template GetValue<value_type>();
+    };
+    REQUIRE(read(a) == default_value);
+    auto const changed_sql = std::to_string(changed_value);
+    REQUIRE_FALSE(a.Query("SET " + std::string(name) + " = " + changed_sql)->HasError());
+    REQUIRE(read(a) == changed_value);
+    REQUIRE(getter(*duckdb::query_operator_options(*a.context)) == changed_value);
+    REQUIRE(read(b) == default_value);
+    REQUIRE(getter(*duckdb::query_operator_options(*b.context)) == default_value);
+    REQUIRE(getter(*before) == default_value);
+    REQUIRE(a.Query("SET GLOBAL " + std::string(name) + " = " + changed_sql)->HasError());
+    REQUIRE(a.Query("SET " + std::string(name) + " = NULL")->HasError());
+    REQUIRE(read(a) == changed_value);
+    REQUIRE_FALSE(a.Query("RESET " + std::string(name))->HasError());
+    REQUIRE(read(a) == default_value);
+    REQUIRE(getter(*duckdb::query_operator_options(*a.context)) == default_value);
+  };
+  check("late_materialization_min_boundaries", int64_t{4}, int64_t{0}, [](auto const& p) {
+    return p.late_materialization_min_boundaries;
+  });
+  check("late_materialization_min_value_x_boundaries", int64_t{128}, int64_t{0}, [](auto const& p) {
+    return p.late_materialization_min_value_x_boundaries;
+  });
+  check("late_materialization_count_defer", false, true, [](auto const& p) {
+    return p.late_materialization_count_defer;
+  });
+  check("late_materialization_min_value_compressed", int64_t{1}, int64_t{0}, [](auto const& p) {
+    return p.late_materialization_min_value_compressed;
+  });
+  check(
+    "fused_scan_diagnostics", false, true, [](auto const& p) { return p.fused_scan.diagnostics; });
+  check("fused_scan_max_selectivity", 0.35, 1.5, [](auto const& p) {
+    return p.fused_scan.max_selectivity;
+  });
+  check("fused_scan_full_route_max_selectivity", 0.10, 1.5, [](auto const& p) {
+    return p.fused_scan.full_route_max_selectivity;
+  });
+  check("fused_scan_index_walk_max_selectivity", 0.15, 1.5, [](auto const& p) {
+    return p.fused_scan.index_walk_max_selectivity;
+  });
+  check("fused_scan_max_membership_sources", uint64_t{1}, uint64_t{0}, [](auto const& p) {
+    return p.fused_scan.max_membership_sources;
+  });
+
+  for (auto const* name : {"late_materialization_min_boundaries",
+                           "late_materialization_min_value_x_boundaries",
+                           "late_materialization_min_value_compressed",
+                           "fused_scan_max_membership_sources"}) {
+    CAPTURE(name);
+    REQUIRE(a.Query("SET " + std::string(name) + " = -1")->HasError());
+  }
+  for (auto const* name : {"fused_scan_max_selectivity",
+                           "fused_scan_full_route_max_selectivity",
+                           "fused_scan_index_walk_max_selectivity"}) {
+    for (auto const* invalid : {"0", "-0.1", "'NaN'", "'Infinity'", "'-Infinity'"}) {
+      CAPTURE(name, invalid);
+      REQUIRE(a.Query("SET " + std::string(name) + " = " + invalid)->HasError());
+    }
+  }
+}
+
+TEST_CASE("YAML accepts optimization policy overrides before hardware resolution",
+          "[sirius][config][optimization_settings]")
+{
+  auto const config = sirius::parsed_sirius_config::from_node(YAML::Load(R"(
+sirius:
+  operator_params:
+    enable_late_materialization: false
+    enable_fused_scan_filter: false
+    enable_low_cardinality_groupby: false
+    late_materialization_min_boundaries: 2
+    late_materialization_min_value_x_boundaries: 64
+    late_materialization_count_defer: true
+    late_materialization_min_value_compressed: 3
+    fused_scan_diagnostics: true
+    fused_scan_max_selectivity: 0.25
+    fused_scan_full_route_max_selectivity: 0.05
+    fused_scan_index_walk_max_selectivity: 0.08
+    fused_scan_max_membership_sources: 4
+)"));
+  REQUIRE_FALSE(config.get_operator_params().enable_late_materialization);
+  REQUIRE_FALSE(config.get_operator_params().enable_fused_scan_filter);
+  REQUIRE_FALSE(config.get_operator_params().enable_low_cardinality_groupby);
+  auto const& p = config.get_operator_params();
+  CHECK(p.late_materialization_min_boundaries == 2);
+  CHECK(p.late_materialization_min_value_x_boundaries == 64);
+  CHECK(p.late_materialization_count_defer);
+  CHECK(p.late_materialization_min_value_compressed == 3);
+  CHECK(p.fused_scan.diagnostics);
+  CHECK(p.fused_scan.max_selectivity == 0.25);
+  CHECK(p.fused_scan.full_route_max_selectivity == 0.05);
+  CHECK(p.fused_scan.index_walk_max_selectivity == 0.08);
+  CHECK(p.fused_scan.max_membership_sources == 4);
+  for (auto const* invalid : {"late_materialization_min_boundaries: -1",
+                              "late_materialization_min_value_x_boundaries: -1",
+                              "late_materialization_min_value_compressed: -1",
+                              "fused_scan_max_membership_sources: -1",
+                              "fused_scan_max_selectivity: 0",
+                              "fused_scan_full_route_max_selectivity: -0.1",
+                              "fused_scan_index_walk_max_selectivity: .nan",
+                              "fused_scan_max_selectivity: .inf"}) {
+    CAPTURE(invalid);
+    REQUIRE_THROWS(sirius::parsed_sirius_config::from_node(
+      YAML::Load("sirius:\n  operator_params:\n    " + std::string(invalid))));
+  }
+}
+
 TEST_CASE("Test-only settings require explicit process opt-in",
           "[sirius][config][test-settings][isolated_context]")
 {
@@ -189,6 +368,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "enable_dynamic_filter_multi_partition") == 0);
     REQUIRE(setting_count(con, "max_dynamic_filter_bloom_bytes_per_gpu") == 0);
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 0);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 0);
     REQUIRE(setting_count(con, "scan_task_batch_size") == 0);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 0);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 0);
@@ -198,6 +378,12 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "concat_batch_bytes") == 0);
     REQUIRE(setting_count(con, "cross_join_task_bytes") == 0);
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 0);
+    REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 0);
+    REQUIRE(setting_count(con, "partial_aggregate_max_extra_keys") == 0);
+    REQUIRE(setting_count(con, "partial_aggregate_min_rows_per_key") == 0);
+    REQUIRE(con.Query("SET partial_aggregate_min_kept_share = 0.5")->HasError());
+    REQUIRE(con.Query("SET partial_aggregate_max_extra_keys = 2")->HasError());
+    REQUIRE(con.Query("SET partial_aggregate_min_rows_per_key = 4")->HasError());
     REQUIRE(con.Query("SET enable_dynamic_filter_multi_partition = true")->HasError());
     REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 1024")->HasError());
     auto native_option = con.Query("SET sirius_test_sync_native_checkpoint = true");
@@ -257,6 +443,8 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(con.Query("SET enable_dynamic_filter_multi_partition = true")->HasError());
     REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 1024")->HasError());
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 0);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 0);
+    REQUIRE(con.Query("SET enable_dynamic_filter_row_group_pruning = false")->HasError());
     REQUIRE(setting_count(con, "scan_task_batch_size") == 0);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 0);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 0);
@@ -266,6 +454,9 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "concat_batch_bytes") == 0);
     REQUIRE(setting_count(con, "cross_join_task_bytes") == 0);
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 0);
+    REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 0);
+    REQUIRE(setting_count(con, "partial_aggregate_max_extra_keys") == 0);
+    REQUIRE(setting_count(con, "partial_aggregate_min_rows_per_key") == 0);
   }
 
   setenv("SIRIUS_ENABLE_TEST_OPTIONS", "1", 1);
@@ -278,8 +469,10 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "enable_pinned_zone_map_pruning") == 1);
     REQUIRE(setting_count(con, "enable_dynamic_filter") == 1);
     REQUIRE(setting_count(con, "enable_dynamic_filter_multi_partition") == 1);
-    REQUIRE(setting_count(con, "max_dynamic_filter_bloom_bytes_per_gpu") == 1);
+    REQUIRE(setting_count(con, "max_dynamic_filter_bloom_bytes_per_gpu") == 0);
+    REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 1024")->HasError());
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 1);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 1);
     REQUIRE(setting_count(con, "scan_task_batch_size") == 1);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 1);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 1);
@@ -289,6 +482,9 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "concat_batch_bytes") == 1);
     REQUIRE(setting_count(con, "cross_join_task_bytes") == 1);
     REQUIRE(setting_count(con, "enable_decimal_sum_stats_bound") == 1);
+    REQUIRE(setting_count(con, "partial_aggregate_min_kept_share") == 1);
+    REQUIRE(setting_count(con, "partial_aggregate_max_extra_keys") == 1);
+    REQUIRE(setting_count(con, "partial_aggregate_min_rows_per_key") == 1);
     duckdb::Value native_enabled;
     auto native_setting =
       con.context->TryGetCurrentSetting("sirius_test_sync_native_checkpoint", native_enabled);
@@ -357,6 +553,34 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(result->HasError());
     REQUIRE_THAT(result->GetError(), Catch::Matchers::ContainsSubstring("must be in (0.0, 1.0]"));
     result = con.Query("RESET dense_count_join_memory_fraction");
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    // 0 turns the gate off rather than being rejected.
+    result = con.Query("SET partial_aggregate_min_kept_share = 0");
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    result = con.Query("SET partial_aggregate_min_kept_share = 1.5");
+    REQUIRE(result != nullptr);
+    REQUIRE(result->HasError());
+    REQUIRE_THAT(result->GetError(), Catch::Matchers::ContainsSubstring("must be in [0.0, 1.0]"));
+    result = con.Query("RESET partial_aggregate_min_kept_share");
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    result = con.Query("SET partial_aggregate_max_extra_keys = 2");
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    result = con.Query("RESET partial_aggregate_max_extra_keys");
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    // 0 leaves the statistics out rather than being rejected.
+    result = con.Query("SET partial_aggregate_min_rows_per_key = 0");
+    REQUIRE(result != nullptr);
+    REQUIRE_FALSE(result->HasError());
+    result = con.Query("SET partial_aggregate_min_rows_per_key = -1");
+    REQUIRE(result != nullptr);
+    REQUIRE(result->HasError());
+    REQUIRE_THAT(result->GetError(), Catch::Matchers::ContainsSubstring("must be 0 or more"));
+    result = con.Query("RESET partial_aggregate_min_rows_per_key");
     REQUIRE(result != nullptr);
     REQUIRE_FALSE(result->HasError());
     result = con.Query("SET concat_batch_bytes = 1048576");
@@ -674,28 +898,6 @@ TEST_CASE("Sirius configuration rejects zero scan task batch bytes", "[sirius][c
                         Catch::Matchers::ContainsSubstring("greater than zero"));
 }
 
-TEST_CASE("Sirius configuration validates telemetry exporters before initialization",
-          "[sirius][config]")
-{
-  std::source_location loc = std::source_location::current();
-  auto const data_dir      = fs::path(loc.file_name()).parent_path() / "data";
-  // Reject unsupported formats before initialization, even with telemetry disabled.
-  for (auto const* fixture : {"invalid_telemetry_exporter.yaml",
-                              "invalid_telemetry_exporter_msgpack.yaml",
-                              "invalid_telemetry_exporter_postcard.yaml"}) {
-    sirius::sirius_config rejected;
-    auto const default_exporter = rejected.get_telemetry_config().exporter;
-    REQUIRE_THROWS_WITH(rejected.load_from_file(data_dir / fixture),
-                        Catch::Matchers::ContainsSubstring("telemetry.exporter") &&
-                          Catch::Matchers::ContainsSubstring("must be ndjson"));
-    REQUIRE(rejected.get_telemetry_config().exporter == default_exporter);
-  }
-
-  sirius::sirius_config accepted;
-  REQUIRE_NOTHROW(accepted.load_from_file(data_dir / "valid_telemetry_exporter_ndjson.yaml"));
-  REQUIRE(accepted.get_telemetry_config().exporter == sirius::QUENT_NDJSON_EXPORTER);
-}
-
 TEST_CASE("Sirius configuration keeps NVTX capture off unless telemetry.enable_nvtx is set",
           "[sirius][config]")
 {
@@ -704,7 +906,7 @@ TEST_CASE("Sirius configuration keeps NVTX capture off unless telemetry.enable_n
 
   sirius::sirius_config config;
   REQUIRE_FALSE(config.get_telemetry_config().enable_nvtx);
-  REQUIRE_NOTHROW(config.load_from_file(data_dir / "valid_telemetry_exporter_ndjson.yaml"));
+  REQUIRE_NOTHROW(config.load_from_file(data_dir / "valid_telemetry_quent_disabled.yaml"));
   REQUIRE_FALSE(config.get_telemetry_config().enable_nvtx);
 
   sirius::sirius_config enabled;
@@ -819,7 +1021,7 @@ TEST_CASE("Sirius configuration rejects invalid GPU topology selections", "[siri
     {"invalid_topology_negative_gpu_id.yaml", "only non-negative device ids"},
     {"invalid_topology_duplicate_gpu_ids.yaml", "duplicate device ids"},
     {"invalid_topology_gpu_ids_and_num_gpus.yaml", "mutually exclusive"},
-    {"invalid_topology_negative_num_gpus.yaml", "num_gpus must be non-negative"},
+    {"invalid_topology_negative_num_gpus.yaml", "num_gpus': must be a nonnegative integer"},
   };
 
   std::source_location loc = std::source_location::current();
@@ -828,7 +1030,7 @@ TEST_CASE("Sirius configuration rejects invalid GPU topology selections", "[siri
     INFO("fixture=" << invalid.fixture);
     sirius::sirius_config config;
     REQUIRE_THROWS_WITH(config.load_from_file(data_dir / invalid.fixture),
-                        Catch::Matchers::ContainsSubstring("topology") &&
+                        Catch::Matchers::ContainsSubstring("'sirius.topology") &&
                           Catch::Matchers::ContainsSubstring(invalid.expected));
   }
 }
@@ -862,6 +1064,21 @@ TEST_CASE("Sirius configuration accepts intentional compression retention fracti
 
   require_fraction("valid_compression_fraction_zero.yaml", 0.0);
   require_fraction("valid_compression_fraction_above_one.yaml", 1.5);
+}
+
+TEST_CASE("Sirius configuration loads the pin compression table size gate", "[sirius][config]")
+{
+  std::source_location loc = std::source_location::current();
+  auto const data_dir      = fs::path(loc.file_name()).parent_path() / "data";
+
+  sirius::sirius_config config;
+  REQUIRE_NOTHROW(config.load_from_file(data_dir / "valid_pin_min_table_device_fraction.yaml"));
+  REQUIRE(config.get_compression_config().min_table_device_fraction == Approx(0.05));
+
+  sirius::sirius_config negative;
+  REQUIRE_THROWS_WITH(
+    negative.load_from_file(data_dir / "invalid_pin_min_table_device_fraction.yaml"),
+    Catch::Matchers::ContainsSubstring("min_table_device_fraction"));
 }
 
 TEST_CASE("Sirius configuration loads spill compression settings", "[sirius][config]")
@@ -941,6 +1158,7 @@ void require_shared_operator_defaults(const sirius::operator_params& params, uin
   REQUIRE(params.sort_sample_bytes == batch);
   REQUIRE(params.max_build_hash_table_bytes == 8 * batch);
   REQUIRE(params.max_build_probe_resident_bytes == 8 * batch);
+  REQUIRE(params.max_dynamic_filter_bloom_bytes_per_gpu() == 4 * batch);
 }
 
 fs::path config_fixture(std::string const& name)
@@ -968,9 +1186,9 @@ uint64_t expected_effective_batch(const sirius::sirius_config& config)
 TEST_CASE("Sirius derives GPU pipeline affinity from hardware topology", "[sirius][config]")
 {
   sirius::sirius_config config;
-  REQUIRE_THROWS_WITH(
-    config.load_from_file(config_fixture("invalid_pipeline_cpu_affinity.yaml")),
-    Catch::Matchers::ContainsSubstring("unknown config key: 'cpu_affinity' in thread_pool"));
+  REQUIRE_THROWS_WITH(config.load_from_file(config_fixture("invalid_pipeline_cpu_affinity.yaml")),
+                      Catch::Matchers::ContainsSubstring(
+                        "unknown config key: 'cpu_affinity' in sirius.executor.pipeline"));
 }
 
 TEST_CASE("operator batch defaults use the smallest low-level GPU capacity",
@@ -1015,10 +1233,12 @@ TEST_CASE("Sirius keeps executor thread-name prefixes internal", "[sirius][confi
     const char* context;
   };
   constexpr std::array cases{
-    invalid_prefix{"invalid_task_creator_thread_name_prefix.yaml", "task_creator"},
-    invalid_prefix{"invalid_pipeline_thread_name_prefix.yaml", "thread_pool"},
-    invalid_prefix{"invalid_downgrade_thread_name_prefix.yaml", "downgrade"},
-    invalid_prefix{"invalid_scan_manager_thread_name_prefix.yaml", "scan_manager"},
+    invalid_prefix{"invalid_task_creator_thread_name_prefix.yaml",
+                   "in sirius.executor.task_creator"},
+    invalid_prefix{"invalid_pipeline_thread_name_prefix.yaml", "in sirius.executor.pipeline"},
+    invalid_prefix{"invalid_downgrade_thread_name_prefix.yaml", "in sirius.executor.downgrade"},
+    invalid_prefix{"invalid_scan_manager_thread_name_prefix.yaml",
+                   "in sirius.executor.scan_manager"},
   };
 
   for (auto const& test : cases) {
@@ -1111,6 +1331,49 @@ TEST_CASE("startup BUILD_PROBE budgets remain independent through SET and RESET"
   execute("RESET hash_partition_bytes");
   REQUIRE(duckdb::session_operator_params(*con.context).hash_partition_bytes == 3 * mib);
   require_budgets(index_default, resident_default);
+}
+
+TEST_CASE("dynamic-filter Bloom budget follows scan size through SET and RESET",
+          "[sirius][config][operator_defaults][dynamic_filter][isolated_context]")
+{
+  std::optional<std::string> original_test_options;
+  if (auto const* value = std::getenv("SIRIUS_ENABLE_TEST_OPTIONS")) {
+    original_test_options = value;
+  }
+  finally cleanup_env{[&]() {
+    unsetenv("SIRIUS_CONFIG_FILE");
+    setenv("SIRIUS_DISABLE", "1", 1);
+    if (original_test_options) {
+      setenv("SIRIUS_ENABLE_TEST_OPTIONS", original_test_options->c_str(), 1);
+    } else {
+      unsetenv("SIRIUS_ENABLE_TEST_OPTIONS");
+    }
+  }};
+  auto const cfg = config_fixture("operator_defaults_scan_only.yaml");
+  unsetenv("SIRIUS_DISABLE");
+  setenv("SIRIUS_CONFIG_FILE", cfg.string().c_str(), 1);
+  setenv("SIRIUS_ENABLE_TEST_OPTIONS", "1", 1);
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto execute = [&](char const* sql) {
+    auto result = con.Query(sql);
+    REQUIRE(result != nullptr);
+    if (result->HasError()) { INFO(result->GetError()); }
+    REQUIRE_FALSE(result->HasError());
+  };
+  auto require_budget = [&](uint64_t expected) {
+    CHECK(duckdb::session_operator_params(*con.context).max_dynamic_filter_bloom_bytes_per_gpu() ==
+          expected);
+  };
+  constexpr uint64_t startup_budget = 32ULL << 20;
+  require_budget(startup_budget);
+  execute("SET scan_task_batch_size = 99");
+  require_budget(4 * 99);
+  REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 123")->HasError());
+  REQUIRE(con.Query("RESET max_dynamic_filter_bloom_bytes_per_gpu")->HasError());
+  execute("RESET scan_task_batch_size");
+  require_budget(startup_budget);
+  CHECK(duckdb::session_operator_params(*con.context).scan_task_batch_size == (8ULL << 20));
 }
 
 TEST_CASE("ordinary defaults stay physical-memory-derived without an explicit GPU cap",
@@ -1305,7 +1568,7 @@ TEST_CASE("Sirius high-level GPU config keeps per-stream tracking internal", "[s
   REQUIRE_THROWS_WITH(
     config.load_from_file(config_fixture("invalid_memory_gpu_per_stream_reservation.yaml")),
     Catch::Matchers::ContainsSubstring(
-      "unknown config key: 'track_per_stream_reservation' in memory.gpu"));
+      "unknown config key: 'track_per_stream_reservation' in sirius.memory.gpu"));
 }
 
 TEST_CASE("Sirius configuration rejects conflicting memory budget forms", "[sirius][config]")
@@ -1512,12 +1775,19 @@ TEST_CASE("YAML-backed operator and compression settings are DuckDB defaults",
       current_setting('pin_table_compression_max_compressed_fraction')::DOUBLE,
       current_setting('dynamic_filter_inlist_max_l2_fraction')::DOUBLE,
       current_setting('enable_dynamic_filter_multi_partition')::BOOLEAN,
-      current_setting('max_dynamic_filter_bloom_bytes_per_gpu')::UBIGINT,
       current_setting('max_build_probe_resident_bytes')::UBIGINT,
-      current_setting('spill_compression')::BOOLEAN
+      current_setting('spill_compression')::BOOLEAN,
+      current_setting('pin_table_prove_unique_keys')::BOOLEAN,
+      current_setting('pin_table_unique_exact_max_bytes')::UBIGINT,
+      current_setting('enable_dictionary_carrier')::BOOLEAN,
+      current_setting('iceberg_equality_key_bounds_max_bytes')::UBIGINT,
+      current_setting('iceberg_equality_key_bounds_max_comparisons')::UBIGINT,
+      current_setting('iceberg_equality_key_bound_max_length')::UBIGINT,
+      current_setting('enable_dynamic_filter_row_group_pruning')::BOOLEAN
   )");
   REQUIRE(settings != nullptr);
   REQUIRE_FALSE(settings->HasError());
+  REQUIRE_FALSE(settings->Collection().GetValue(29, 0).GetValue<bool>());
 
   constexpr uint64_t mib = 1024ULL * 1024;
   REQUIRE(settings->Collection().GetValue(0, 0).GetValue<uint64_t>() == 1 * mib);
@@ -1542,8 +1812,57 @@ TEST_CASE("YAML-backed operator and compression settings are DuckDB defaults",
   REQUIRE(settings->Collection().GetValue(18, 0).GetValue<double>() == Approx(0.6));
   REQUIRE(settings->Collection().GetValue(19, 0).GetValue<double>() == Approx(0.4));
   REQUIRE(settings->Collection().GetValue(20, 0).GetValue<bool>());
-  REQUIRE(settings->Collection().GetValue(21, 0).GetValue<uint64_t>() == 17 * mib);
-  REQUIRE(settings->Collection().GetValue(22, 0).GetValue<uint64_t>() == 9 * mib);
+  REQUIRE(settings->Collection().GetValue(21, 0).GetValue<uint64_t>() == 9 * mib);
+  REQUIRE(settings->Collection().GetValue(26, 0).GetValue<uint64_t>() == 10 * mib);
+  REQUIRE(settings->Collection().GetValue(27, 0).GetValue<uint64_t>() == 1234);
+  REQUIRE(settings->Collection().GetValue(28, 0).GetValue<uint64_t>() == 48);
+  // The three limits have no NULL, and a refused SET leaves the value as it was.
+  for (auto const* name : {"iceberg_equality_key_bounds_max_bytes",
+                           "iceberg_equality_key_bounds_max_comparisons",
+                           "iceberg_equality_key_bound_max_length"}) {
+    CAPTURE(name);
+    REQUIRE(con.Query("SET " + std::string(name) + " = NULL")->HasError());
+  }
+  REQUIRE(duckdb::session_operator_params(*con.context).iceberg_equality_key_bound_max_length ==
+          48);
+  REQUIRE(duckdb::session_operator_params(*con.context).max_dynamic_filter_bloom_bytes_per_gpu() ==
+          4 * mib);
+  for (auto const* name : {"enable_late_materialization",
+                           "enable_fused_scan_filter",
+                           "enable_low_cardinality_groupby"}) {
+    CAPTURE(name);
+    auto check = [&] {
+      auto value = con.Query("SELECT current_setting('" + std::string(name) + "')");
+      REQUIRE_FALSE(value->HasError());
+      REQUIRE_FALSE(value->Collection().GetValue(0, 0).GetValue<bool>());
+    };
+    check();
+    REQUIRE_FALSE(con.Query("SET " + std::string(name) + " = true")->HasError());
+    REQUIRE_FALSE(con.Query("RESET " + std::string(name))->HasError());
+    check();
+  }
+  // A YAML override is the registered default restored by RESET for every new threshold.
+  for (auto const& [name, initial] :
+       {std::pair{"late_materialization_min_boundaries", "2"},
+        std::pair{"late_materialization_min_value_x_boundaries", "64"},
+        std::pair{"late_materialization_count_defer", "true"},
+        std::pair{"late_materialization_min_value_compressed", "3"},
+        std::pair{"fused_scan_diagnostics", "true"},
+        std::pair{"fused_scan_max_selectivity", "0.25"},
+        std::pair{"fused_scan_full_route_max_selectivity", "0.05"},
+        std::pair{"fused_scan_index_walk_max_selectivity", "0.08"},
+        std::pair{"fused_scan_max_membership_sources", "4"}}) {
+    CAPTURE(name);
+    auto check = [&] {
+      auto result = con.Query("SELECT current_setting('" + std::string(name) + "') = " + initial);
+      REQUIRE_FALSE(result->HasError());
+      REQUIRE(result->Collection().GetValue(0, 0).GetValue<bool>());
+    };
+    check();
+    REQUIRE_FALSE(con.Query("SET " + std::string(name) + " = 1")->HasError());
+    REQUIRE_FALSE(con.Query("RESET " + std::string(name))->HasError());
+    check();
+  }
   auto require_resident_budget = [&](uint64_t value) {
     auto result = con.Query("SELECT current_setting('max_build_probe_resident_bytes')::UBIGINT");
     REQUIRE(result != nullptr);
@@ -1559,19 +1878,19 @@ TEST_CASE("YAML-backed operator and compression settings are DuckDB defaults",
   REQUIRE(resident_reset != nullptr);
   REQUIRE_FALSE(resident_reset->HasError());
   require_resident_budget(9 * mib);
-  REQUIRE(settings->Collection().GetValue(23, 0).GetValue<bool>());
+  REQUIRE(settings->Collection().GetValue(22, 0).GetValue<bool>());
+  REQUIRE_FALSE(settings->Collection().GetValue(23, 0).GetValue<bool>());
+  REQUIRE(settings->Collection().GetValue(24, 0).GetValue<uint64_t>() == 9 * mib);
+  REQUIRE(settings->Collection().GetValue(25, 0).GetValue<bool>());
 
   for (auto const* invalid_budget : {"-1", "0", "18446744073709551616"}) {
     auto rejected =
       con.Query(std::string{"SET max_dynamic_filter_bloom_bytes_per_gpu = "} + invalid_budget);
     REQUIRE(rejected != nullptr);
     REQUIRE(rejected->HasError());
-    if (std::string_view{invalid_budget} == "0") {
-      REQUIRE_THAT(rejected->GetError(),
-                   Catch::Matchers::ContainsSubstring("enable_dynamic_filter_multi_partition"));
-    }
-    REQUIRE(duckdb::session_operator_params(*con.context).max_dynamic_filter_bloom_bytes_per_gpu ==
-            17 * mib);
+    REQUIRE(
+      duckdb::session_operator_params(*con.context).max_dynamic_filter_bloom_bytes_per_gpu() ==
+      4 * mib);
   }
 
   auto zero_partition = con.Query("SET hash_partition_bytes = 0");
@@ -1677,21 +1996,14 @@ TEST_CASE("YAML-backed operator and compression settings are DuckDB defaults",
   REQUIRE(sirius_ctx->get_config().get_operator_params().enable_dynamic_filter_multi_partition);
   require_ok("RESET enable_dynamic_filter_multi_partition");
   REQUIRE(duckdb::session_operator_params(*con.context).enable_dynamic_filter_multi_partition);
-  require_ok("SET max_dynamic_filter_bloom_bytes_per_gpu = 18446744073709551615");
-  REQUIRE(duckdb::session_operator_params(*con.context).max_dynamic_filter_bloom_bytes_per_gpu ==
-          std::numeric_limits<uint64_t>::max());
-  REQUIRE(sirius_ctx->get_config().get_operator_params().max_dynamic_filter_bloom_bytes_per_gpu ==
-          17 * mib);
-  require_ok("RESET max_dynamic_filter_bloom_bytes_per_gpu");
-  REQUIRE(duckdb::session_operator_params(*con.context).max_dynamic_filter_bloom_bytes_per_gpu ==
-          17 * mib);
-  auto multi_reset = con.Query(
-    "SELECT current_setting('enable_dynamic_filter_multi_partition')::BOOLEAN, "
-    "current_setting('max_dynamic_filter_bloom_bytes_per_gpu')::UBIGINT");
+  REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 1024")->HasError());
+  REQUIRE(duckdb::session_operator_params(*con.context).max_dynamic_filter_bloom_bytes_per_gpu() ==
+          4 * mib);
+  auto multi_reset =
+    con.Query("SELECT current_setting('enable_dynamic_filter_multi_partition')::BOOLEAN");
   REQUIRE(multi_reset != nullptr);
   REQUIRE_FALSE(multi_reset->HasError());
   REQUIRE(multi_reset->Collection().GetValue(0, 0).GetValue<bool>());
-  REQUIRE(multi_reset->Collection().GetValue(1, 0).GetValue<uint64_t>() == 17 * mib);
   require_ok("SET dynamic_filter_domain_coverage_threshold = 1.5");
   require_ok("RESET dynamic_filter_domain_coverage_threshold");
   require_ok("SET dynamic_filter_keep_threshold = 0.0");
@@ -2582,7 +2894,7 @@ TEST_CASE("Sirius configuration enables dense count join by default and accepts 
   REQUIRE_THROWS_WITH(
     invalid_type.load_from_file(data_dir / "invalid_dense_count_join_enable_type.yaml"),
     Catch::Matchers::ContainsSubstring("operator_params.enable_dense_count_join") &&
-      Catch::Matchers::ContainsSubstring("bad conversion"));
+      Catch::Matchers::ContainsSubstring("expected a scalar, got a sequence"));
 
   sirius::sirius_config invalid_budget;
   REQUIRE_THROWS_WITH(
@@ -2590,6 +2902,25 @@ TEST_CASE("Sirius configuration enables dense count join by default and accepts 
     Catch::Matchers::ContainsSubstring("sirius.operator_params.dense_count_join_max_bytes") &&
       Catch::Matchers::ContainsSubstring("internal engine policy") &&
       Catch::Matchers::ContainsSubstring("remove this key"));
+}
+
+TEST_CASE("failed initialization releases a newly installed converter registry",
+          "[sirius][context][public_context][isolated_context]")
+{
+  sirius::converter_registry::reset_for_testing();
+  finally restore_registry{[] { sirius::converter_registry::initialize(); }};
+  auto root = YAML::LoadFile(
+    (fs::path(__FILE__).parent_path() / "data" / "init_failure_pinned_rollback.yaml").string());
+  root["sirius"]["executor"]["downgrade"]["copy_chunk_bytes"] = "2Mi";
+  auto config = sirius::parsed_sirius_config::from_node(root);
+  duckdb::SiriusContext engine;
+  REQUIRE_THROWS(engine.initialize(config));
+  CHECK_FALSE(sirius::converter_registry::is_initialized());
+
+  // Reuse the same engine object with a different converter configuration.
+  root["sirius"]["executor"]["scan_manager"]["uring_n_reactors"] = 1;
+  root["sirius"]["executor"]["downgrade"]["copy_chunk_bytes"]    = "1Gi";
+  REQUIRE_NOTHROW(engine.initialize(sirius::parsed_sirius_config::from_node(root)));
 }
 
 TEST_CASE("Sirius query options stay local and snapshots remain immutable",
@@ -2675,16 +3006,8 @@ TEST_CASE("Sirius admission configuration has one authoritative limit",
     return cfg;
   };
   CHECK(load("sirius: {max_concurrent_queries: 4}").max_concurrent_queries() == 4);
-  CHECK(load("sirius: {executor: {scan_manager: {max_concurrent_queries: 2}}}")
-          .max_concurrent_queries() == 2);
-  CHECK(
-    load(
-      "sirius: {max_concurrent_queries: 2, executor: {scan_manager: {max_concurrent_queries: 2}}}")
-      .max_concurrent_queries() == 2);
-  REQUIRE_THROWS_WITH(
-    load(
-      "sirius: {max_concurrent_queries: 2, executor: {scan_manager: {max_concurrent_queries: 3}}}"),
-    Catch::Matchers::ContainsSubstring("conflicting"));
+  REQUIRE_THROWS_WITH(load("sirius: {executor: {scan_manager: {max_concurrent_queries: 2}}}"),
+                      Catch::Matchers::ContainsSubstring("unknown config key"));
   REQUIRE_THROWS(load("sirius: {max_concurrent_queries: 0}"));
   CHECK(load("sirius: {}").max_concurrent_queries() == 1);
 }

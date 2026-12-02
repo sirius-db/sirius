@@ -17,11 +17,9 @@
 #include "planner/connector_registry.hpp"
 
 #include "exec/stream_plan_bindings.hpp"
-#include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
 #include "op/scan/duckdb_native_metadata.hpp"
 #include "op/scan/dynamic_filter_merge.hpp"
-#include "op/scan/field_id_mapping.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_reference_cache.hpp"
 #include "planner/duckdb_host.hpp"
@@ -50,13 +48,17 @@
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/storage/single_file_block_manager.hpp>
 #include <duckdb/storage/storage_manager.hpp>
-#include <link.h>
 #include <parquet_extension.hpp>
 #include <parquet_multi_file_info.hpp>
 
+#include <algorithm>
 #include <array>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string_view>
 #include <tuple>
+#include <typeinfo>
 #include <unordered_set>
 
 extern "C" int32_t duckdb_extension_parquet_describe(duckdb_extension_descriptor*);
@@ -150,6 +152,28 @@ op::scan::certification_result supported_iceberg(op::scan::bound_table_scan cons
   }
   result.later_checks |= op::scan::check_bit(op::scan::later_check::schema_per_file);
   return result;
+}
+
+// A path scan carries no function_info, like the registered function. A catalog table's scan
+// carries the extension's scan info: accept that type only, and only on a binding the extension
+// reports as a catalog table. Lookup calls this after the callbacks matched the reference
+// definition, so get_bind_info is the extension's.
+//
+// This is the whole guarantee (see connector::verify_binding): the info's type and the kind of
+// binding it sits on. Two catalog tables carry info of the same type, and nothing here tells
+// one from the other. That is sound because the GPU path takes nothing from the info: the
+// table, its UUID, snapshot, schema and files all come from the bind data, through
+// get_table_entry, get_bind_info and the delete inventory, none of which is handed the info.
+bool verify_iceberg_binding(duckdb::BaseTableFunction const& function,
+                            duckdb::FunctionData const* bind,
+                            duckdb::ClientContext& context)
+{
+  if (!function.function_info) return true;
+  if (!function.get_bind_info || !bind) return false;
+  auto const& info = *function.function_info;
+  if (std::string_view(typeid(info).name()) != "N6duckdb15IcebergScanInfoE") return false;
+  duckdb::TableFunctionGetBindInfoInput input(context, const_cast<duckdb::FunctionData*>(bind));
+  return function.get_bind_info(input).type == duckdb::ScanType::TABLE;
 }
 
 op::scan::certification_result supported_native(op::scan::bound_table_scan const&,
@@ -338,7 +362,8 @@ connector make_iceberg_scan_connector()
           .selector_outside_bind_data = true,
           .decline_reason             = registered_iceberg_decline_reason,
           .provider                   = std::nullopt,
-          .certify                    = supported_iceberg};
+          .certify                    = supported_iceberg,
+          .verify_binding             = verify_iceberg_binding};
 }
 
 connector make_sirius_stream_source_connector()
@@ -518,6 +543,7 @@ struct verified_callbacks {
                     reference.pushdown_expression,
                     reference.get_partition_data,
                     reference.get_bind_info,
+                    reference.get_table_entry,
                     reference.projection_expression_pushdown,
                     reference.get_multi_file_reader,
                     reference.supports_pushdown_type,
@@ -555,6 +581,7 @@ struct verified_callbacks {
                                                        candidate.pushdown_expression,
                                                        candidate.get_partition_data,
                                                        candidate.get_bind_info,
+                                                       candidate.get_table_entry,
                                                        candidate.projection_expression_pushdown,
                                                        candidate.get_multi_file_reader,
                                                        candidate.supports_pushdown_type,
@@ -670,6 +697,32 @@ class scan_source_extension_callback final : public duckdb::ExtensionCallback {
     if (name == "iceberg") initialize_iceberg_callbacks(db);
   }
 };
+#ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
+struct connector_override_scope {
+  duckdb::DatabaseInstance const* db;
+  std::shared_ptr<std::vector<connector> const> overrides;
+};
+std::mutex override_scopes_mutex;
+std::vector<connector_override_scope> override_scopes;
+
+// Retain the immutable override set under the lock, then release the lock before
+// verification or callbacks.
+std::shared_ptr<std::vector<connector> const> overrides_for(duckdb::DatabaseInstance const& db)
+{
+  std::lock_guard lock(override_scopes_mutex);
+  for (auto const& scope : override_scopes)
+    if (scope.db == &db) return scope.overrides;
+  return nullptr;
+}
+
+connector const* override_for(std::vector<connector> const* overrides, std::string const& name)
+{
+  if (!overrides) return nullptr;
+  for (auto const& candidate : *overrides)
+    if (candidate.function_name == name) return &candidate;
+  return nullptr;
+}
+#endif
 }  // namespace
 
 std::span<connector const> registered_connectors() { return entries; }
@@ -736,10 +789,21 @@ lookup_outcome lookup_connector_classified_impl(Function const& function,
                                                 duckdb::ClientContext& context)
 {
   bool function_known = false;
+#ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
+  auto const scoped_overrides = overrides_for(duckdb::DatabaseInstance::GetDatabase(context));
+#endif
   for (size_t i = 0; i < entries.size(); ++i) {
-    auto const& entry = entries[i];
-    if (entry.function_name != function.GetName()) continue;
+    auto const& registered = entries[i];
+    if (registered.function_name != function.GetName()) continue;
     function_known = true;
+#ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
+    // An installed override supplies the policy and hooks; trust verification below still
+    // uses the registered entry's reference cache.
+    auto const* overriding = override_for(scoped_overrides.get(), registered.function_name);
+    auto const& entry      = overriding ? *overriding : registered;
+#else
+    auto const& entry = registered;
+#endif
 
     if (!entry.bind_data_matches(bind)) continue;
     // The catalog's destructor identifies its host without a loader lookup per scan.
@@ -763,8 +827,9 @@ lookup_outcome lookup_connector_classified_impl(Function const& function,
         if (entry.function_name == "seq_scan" || entry.function_name == "parquet_scan" ||
             entry.function_name == "read_parquet") {
           requirement =
-            "An external DuckDB host must export "
-            "TableScanFunction::GetFunction and duckdb_extension_parquet_describe.";
+            "An external DuckDB host must provide TableScanFunction::GetFunction and "
+            "duckdb_extension_parquet_describe through its dynamic exports or its static "
+            "symbol table (a stripped host has neither).";
         }
         SIRIUS_LOG_WARN(
           "GPU scan source '{}' has no trusted reference definition; GPU lowering "
@@ -774,13 +839,15 @@ lookup_outcome lookup_connector_classified_impl(Function const& function,
       }
       return {nullptr, lookup_decline::no_trusted_reference};
     }
-    if (entry.verify_binding && !entry.verify_binding(function, bind, context))
-      return {nullptr, lookup_decline::bind_data_mismatch};
     for (auto const& reference : references) {
       verified_callbacks const callbacks(reference);
       if (!callbacks.matches(function, 0, entry.verify_binding != nullptr)) continue;
       for (auto const& registered : catalog_entry->functions.functions) {
-        if (callbacks.matches(*registered)) return {&entry, lookup_decline::none};
+        if (!callbacks.matches(*registered)) continue;
+        // The hook may call the candidate's callbacks: they are the trusted ones by now.
+        if (entry.verify_binding && !entry.verify_binding(function, bind, context))
+          return {nullptr, lookup_decline::bind_data_mismatch};
+        return {&entry, lookup_decline::none};
       }
     }
     return {nullptr, lookup_decline::callback_mismatch};
@@ -819,4 +886,42 @@ connector const* lookup_connector(duckdb::PhysicalTableScan const& get,
 {
   return lookup_connector(get.function, get.bind_data.get(), context);
 }
+
+#ifdef SIRIUS_TEST_CONNECTOR_OVERRIDES
+namespace testing {
+scoped_connector_overrides::scoped_connector_overrides(duckdb::DatabaseInstance const& db,
+                                                       std::vector<connector> overrides)
+  : db_(&db)
+{
+  for (auto const& candidate : overrides) {
+    auto const known = std::ranges::any_of(
+      entries, [&](auto const& entry) { return entry.function_name == candidate.function_name; });
+    if (!known)
+      throw std::invalid_argument("connector override names an unregistered function: " +
+                                  candidate.function_name);
+    if (!candidate.bind_data_matches)
+      throw std::invalid_argument("connector override requires a bind-data matcher: " +
+                                  candidate.function_name);
+    auto const duplicates = std::ranges::count_if(
+      overrides, [&](auto const& other) { return other.function_name == candidate.function_name; });
+    if (duplicates != 1)
+      throw std::invalid_argument("connector override repeats function: " +
+                                  candidate.function_name);
+  }
+  std::lock_guard lock(override_scopes_mutex);
+  if (std::ranges::any_of(override_scopes, [&](auto const& scope) { return scope.db == db_; }))
+    throw std::logic_error("a connector override scope is already installed for this database");
+  override_scopes.push_back(
+    {db_, std::make_shared<std::vector<connector> const>(std::move(overrides))});
+}
+
+scoped_connector_overrides::~scoped_connector_overrides()
+{
+  std::lock_guard lock(override_scopes_mutex);
+  std::erase_if(override_scopes, [&](auto const& scope) { return scope.db == db_; });
+}
+
+bool connector_overrides_linked() { return true; }
+}  // namespace testing
+#endif
 }  // namespace sirius::planner

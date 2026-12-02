@@ -16,11 +16,10 @@
 
 #include "utils/s3_backend.hpp"
 
-#include "io/rest/s3/sigv4.hpp"
-
-#include <arpa/inet.h>
+#include <arpa/inet.h>  // IWYU pragma: keep
+#include <cucascade/io/rest/s3/sigv4.hpp>
 #include <curl/curl.h>
-#include <duckdb.hpp>
+#include <duckdb.hpp>  // IWYU pragma: keep
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -403,9 +402,10 @@ void create_edge_types_fixture(fs::path const& fixture_dir)
   }
 }
 
-// Write the SeaweedFS S3 identities file (the -s3.config payload) granting our
-// single test identity full access under the static access/secret keys, so the
-// SigV4-signed requests the [s3] tests issue are actually authenticated.
+// Write the SeaweedFS S3 identities file (the -s3.config payload) granting the
+// test identity full access under the static access/secret keys, so the
+// SigV4-signed requests the [s3] tests issue are actually authenticated. Each of
+// s3_prefix_readers may only read the objects under its own prefix.
 void write_s3_identities_config(fs::path const& path)
 {
   std::ofstream out(path, std::ios::trunc);
@@ -418,7 +418,22 @@ void write_s3_identities_config(fs::path const& path)
       << kAccessKey << "\", \"secretKey\": \"" << kSecretKey
       << "\"}],\n"
          "      \"actions\": [\"Admin\", \"Read\", \"Write\", \"List\", \"Tagging\"]\n"
-         "    }\n"
+         "    }";
+  for (auto const& reader : s3_prefix_readers) {
+    out << ",\n"
+           "    {\n"
+           "      \"name\": \""
+        << reader.access_key
+        << "\",\n"
+           "      \"credentials\": [{\"accessKey\": \""
+        << reader.access_key << "\", \"secretKey\": \"" << reader.secret_key
+        << "\"}],\n"
+           "      \"actions\": [\"Read:"
+        << kBucket << "/" << reader.prefix
+        << "*\"]\n"
+           "    }";
+  }
+  out << "\n"
          "  ]\n"
          "}\n";
   if (!out) throw std::runtime_error("failed writing S3 identities config: " + path.string());
@@ -444,7 +459,7 @@ long s3_put(s3_endpoint const& ep,
             std::optional<fs::path> const& ca_bundle,
             long timeout_seconds = 0)
 {
-  sirius::io::rest::s3::sigv4_signer_config creds;
+  cucascade::io::rest::s3::sigv4_signer_config creds;
   creds.access_key = kAccessKey;
   creds.secret_key = kSecretKey;
   creds.region     = kRegion;
@@ -452,14 +467,14 @@ long s3_put(s3_endpoint const& ep,
 
   // UNSIGNED-PAYLOAD lets us stream arbitrarily large bodies (e.g. the SF10
   // lineitem fixture) without hashing them; SeaweedFS accepts it.
-  auto signed_req = sirius::io::rest::s3::sign_request("PUT",
-                                                       ep.authority,
-                                                       canonical_uri,
-                                                       /*query=*/"",
-                                                       "UNSIGNED-PAYLOAD",
-                                                       /*extra_headers=*/{},
-                                                       creds,
-                                                       std::time(nullptr));
+  auto signed_req = cucascade::io::rest::s3::sign_request("PUT",
+                                                          ep.authority,
+                                                          canonical_uri,
+                                                          /*query=*/"",
+                                                          "UNSIGNED-PAYLOAD",
+                                                          /*extra_headers=*/{},
+                                                          creds,
+                                                          std::time(nullptr));
 
   CURL* curl = curl_easy_init();
   if (curl == nullptr) return -1;
@@ -505,8 +520,8 @@ long s3_put(s3_endpoint const& ep,
 
 std::string uri_path_for(std::string const& bucket, std::string const& key)
 {
-  std::string p = "/" + sirius::io::rest::s3::uri_encode(bucket, false);
-  if (!key.empty()) p += "/" + sirius::io::rest::s3::uri_encode(key, false);
+  std::string p = "/" + cucascade::io::rest::s3::uri_encode(bucket, false);
+  if (!key.empty()) p += "/" + cucascade::io::rest::s3::uri_encode(key, false);
   return p;
 }
 

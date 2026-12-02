@@ -27,7 +27,6 @@
  */
 
 #include <catch.hpp>
-#include <duckdb.hpp>
 #include <utils/expression_evaluator_strategies.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 
@@ -160,7 +159,7 @@ TEST_CASE_METHOD(NegateFixture,
     // CASE excludes the smallest value from the negation.
     expect_result_matches_cpu(
       "SELECT id, CASE WHEN id = 2 THEN 0 ELSE -" + column + " END FROM neg_min",
-      sirius::test::guarded_error_path(strategy));
+      sirius::test::execution_path::gpu);
   }
 }
 

@@ -170,11 +170,15 @@ The residency gate decides what can be narrow; `apply_tier_narrowing_policy` —
 HOST-tier serve pays a host→GPU upload per batch that
 narrowing always shrinks, so host-tier-backed sidecars are never touched: only scans stamped
 `sidecar_from_gpu_tier_pin` at sidecar install time seed the analysis, making unpinned,
-pinned-native, and host-tier scans structurally invisible to the pass. A GPU-tier serve has no
+pinned-native, and host-tier scans structurally invisible to the pass. A host-tier pin's
+[dictionary carriers](optimizations.md#dictionary-carrier) are the exception and are judged: its
+chunks upload the same compressed bytes whether or not the decode keeps the dictionary. So is a
+fresh DuckDB-native scan stamped `sidecar_from_source_dictionaries`, whose only targets
+are dictionary carriers and which has no upload term either. A GPU-tier serve has no
 upload term, so each narrow column must justify itself through the plan.
 
 The pass walks the physical tree bottom-up with the same traversal and per-operator column maps
-the propagation pass uses (including DELIM_JOIN sub-trees), tracing each candidate column's
+the propagation pass uses, tracing each candidate column's
 carrier from its scan upward and accumulating four use flags:
 
 - **transport** — the carrier survives into a hash-join payload output (the feeder
@@ -190,9 +194,8 @@ carrier from its scan upward and accumulating four use flags:
 - **evaluator restore** — any other reference occurrence inside an evaluated expression, which
   the evaluator restores unconditionally;
 - **boundary restore** — the carrier dies where propagation inserts a restore projection: join
-  keys, value-sensitive aggregate inputs, ineligible aggregates, unmodeled operators, entry into
-  a DELIM_JOIN sub-root (propagation restores the sub-root's children in place, so sub-root
-  operators award no transport), or survival to the plan root.
+  keys, value-sensitive aggregate inputs, ineligible aggregates, unmodeled operators, or survival
+  to the plan root.
 
 The verdict per column is: keep narrow iff transport, or (no boundary restore and (narrow
 comparison or no evaluator restore)). Every other column's sidecar entry is flipped back to
@@ -322,7 +325,14 @@ the finished sidecars at wrap time rather than through a propagation case:
   goes native; unused child columns may remain narrow until the aggregate discards them. Shapes whose
   partial batch layout deviates from the declared output — multiple grouping sets, grouping
   functions, AVG (SUM + COUNT decomposition adds a partial column), COUNT(DISTINCT) (LIST partial
-  column) — keep the native boundary.
+  column) — keep the native boundary. So does any `FIRST`: its carried columns are copied out of
+  the chosen row rather than aggregated, which this model does not describe. A
+  [dictionary carrier](optimizations.md#dictionary-carrier) key is the exception: the partial
+  aggregate groups on its codes and emits STRING keys, so its PARTITION and MERGE_GROUP_BY never
+  see a dictionary.
+- A dictionary carrier is a hint: a batch may carry it as STRING. Any PARTITION decodes a carrier
+  key before hashing, and decodes a carrier payload when its keys bytes times the partition count
+  exceed an eighth of the batch's bytes, since every partition would copy the keys.
 - Distinct- and sort-side exchanges are native because their inputs are restored at the
   boundary.
 
@@ -331,7 +341,6 @@ the finished sidecars at wrap time rather than through a propagation case:
 | PARTITION / CONCAT (hash-join feeder) | `wrap_join_child` | Keys native, payloads narrow (sidecar copied from the join child) |
 | PARTITION (NLJ feeder) | `wrap_join_child` | Native (NLJ children are restored at the boundary) |
 | PARTITION / MERGE_GROUP_BY (grouped aggregate) | `wrap_hash_group_by` | Group keys narrow, aggregate states native (sidecar copied from the aggregate) |
-| PARTITION (DELIM distinct) | `wrap_delim_distinct` | Native (`distinct_root` is restored in place) |
 | MERGE_AGGREGATE / TOP_N chain / sort chain | other wraps | Native boundaries |
 | GPU_SCAN + DYNAMIC_FILTER leaf pair | `wrap_table_scan_source` | Planned dynamic-filter targets native, payloads narrow (both stamped with the scan sidecar) |
 
@@ -392,9 +401,10 @@ Two consequences are worth stating plainly. A chunk pinned narrow and queried at
 target — the stacking happy path — issues no cast and is charged no conversion destination, where
 charging by "storage is narrow" would have reserved a full native destination for a conversion
 that never runs. And the estimate no longer consults the zone-map sidecar at all, so a table
-pinned with `enable_pinned_zone_map_pruning = false`, or a GPU-tier compression-enabled pin (which
-stores no zone-map sidecar), uses the same carrier-based sizing path as any other pin. The former
-8×-bound limitation on those pins is gone.
+pinned with `enable_pinned_zone_map_pruning = false`, or with types for which capture provides no
+usable statistics, uses the same carrier-based sizing path as any other pin. Compressed GPU pins
+retain supported native statistics when capture is enabled; compression itself does not make a
+pin statless. The former 8×-bound limitation on those pins is gone.
 
 Rows come from whichever form stores the chunk — a Simpatico-compressed chunk reports its row
 count from the representation and always contributes the validity-mask term, since per-column
@@ -516,8 +526,9 @@ basis unchanged.
 
 - Compression on, narrowing off: native blobs, all-native metadata, no sidecars — compression-only
   behavior unchanged.
-- Narrowing on, compression off (no plan file, plan does not cover the pinned columns, or
-  compression is disabled): narrow carriers use uncompressed storage.
+- Narrowing on, compression off (compression is disabled, a selected explicit plan does not cover
+  the pinned columns, or compression is declined): narrow carriers use uncompressed storage.
+  A missing plan file selects plans automatically rather than disabling compression.
 - Both on: narrow, then compress; the gate reads the recorded carriers and the serve decompresses
   straight into them. Chunks stored at the plan target need no normalization cast; narrower chunks
   widen to it.

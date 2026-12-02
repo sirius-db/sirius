@@ -29,6 +29,7 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   ORDER_BY,
   LIMIT,
   STREAMING_LIMIT,
+  UNORDERED_STREAMING_LIMIT,
   LIMIT_PERCENT,
   TOP_N,
   WINDOW,
@@ -57,7 +58,6 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   RECURSIVE_CTE_SCAN,
   RECURSIVE_RECURRING_CTE_SCAN,
   CTE_SCAN,
-  DELIM_SCAN,
   EXPRESSION_SCAN,
   POSITIONAL_SCAN,
   // -----------------------------
@@ -69,8 +69,6 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   CROSS_PRODUCT,
   PIECEWISE_MERGE_JOIN,
   IE_JOIN,
-  LEFT_DELIM_JOIN,
-  RIGHT_DELIM_JOIN,
   POSITIONAL_JOIN,
   ASOF_JOIN,
   // -----------------------------
@@ -153,7 +151,9 @@ enum class SiriusPhysicalOperatorType : uint8_t {
   STREAMING_SINK,
   DENSE_COUNT_JOIN,
   BUILD_FILTER,
-  REPLICATE
+  REPLICATE,
+  EXCHANGE_SINK,
+  EXCHANGE_SOURCE
 };
 
 std::string SiriusPhysicalOperatorToString(SiriusPhysicalOperatorType type);

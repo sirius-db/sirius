@@ -367,6 +367,10 @@ __device__ __forceinline__ bool is_finite_double(double x) { return (x - x) == 0
 /**
  * @brief DuckDB's `round(x, n)` (`RoundOperatorPrecision`) for the literal @p modifier 10^|n|,
  *        which is infinite for |n| >= 39.
+ *
+ * For n from 1 to 22 the product `x * modifier` can round onto a midpoint that `x` itself is not
+ * on: 2.675 * 100 becomes 267.5 while the stored 2.675 is below it. The sign of the product's
+ * rounding error, which fma yields exactly, then decides the direction instead of the tie rule.
  */
 template <typename T, bool NegativePrecision>
 __device__ __forceinline__ reg_val<T> eval_round(reg_val<T> in, double modifier)
@@ -383,7 +387,15 @@ __device__ __forceinline__ reg_val<T> eval_round(reg_val<T> in, double modifier)
       rounded               = is_finite_double(multiple) ? multiple : x;
     }
   } else {
-    double const scaled = ::round(x * modifier);
+    // __dmul_rn is never contracted into a fused multiply-add, so the midpoint test sees the
+    // rounded product.
+    double const product = __dmul_rn(x, modifier);
+    double scaled        = ::round(product);
+    // 10^22 is the largest modifier that is exact. The test folds for a literal modifier.
+    if (modifier > 1.0 && modifier <= 1e22 && ::fabs(product - ::trunc(product)) == 0.5) {
+      double const error = ::fma(x, modifier, -product);
+      if (error != 0.0) { scaled = error < 0.0 ? ::floor(product) : ::ceil(product); }
+    }
     double const quotient =
       modifier > div_by_pow10_max
         ? scaled / modifier  // If the modifier is too large, use direct division.

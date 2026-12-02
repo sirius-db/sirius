@@ -91,19 +91,20 @@ __device__ __forceinline__ reg_val<DstRep> eval_cast_float_to_dec(reg_val<SrcFlo
  * @brief FLOAT or DOUBLE to HUGEINT, as DuckDB's integer cast converts it.
  *
  * The value is rounded to the nearest integer with ties to even, as `eval_cast_float_to_int`
- * rounds, and DuckDB's `ConvertFloatingToBigint` then requires it to lie strictly between -2^127
- * and 2^127: -2^127 overflows although the type holds it, and so do a NaN and an infinity. A DOUBLE
- * of that size is an integer, so the unrounded magnitude decides.
+ * rounds, and DuckDB's `ConvertFloatingToBigint` then requires it to lie in [-2^127, 2^127), the
+ * range of the type: 2^127 overflows, and so do a NaN and an infinity. A DOUBLE of that size is an
+ * integer, so the unrounded magnitude decides.
  */
 template <typename SrcFloat>
 __device__ __forceinline__ reg_val<__int128_t> eval_cast_float_to_hugeint(reg_val<SrcFloat> in)
 {
-  double const value  = static_cast<double>(in.val);
-  uint64_t const bits = magnitude_bits(value);
-  bool const outside  = bits >= magnitude_bits(170141183460469231731687303715884105728.0);
+  double const value   = static_cast<double>(in.val);
+  uint64_t const bits  = magnitude_bits(value);
+  uint64_t const bound = magnitude_bits(170141183460469231731687303715884105728.0);
+  bool const negative  = __double_as_longlong(value) < 0;
+  bool const outside   = bits > bound || (bits == bound && !negative);
   unsigned __int128 const magnitude =
     rounded_magnitude<unsigned __int128, true>(outside ? 0 : bits);
-  bool const negative = __double_as_longlong(value) < 0;
   return operation_result<__int128_t>(
     static_cast<__int128_t>(negative ? 0 - magnitude : magnitude), in.valid, in.overflow, outside);
 }

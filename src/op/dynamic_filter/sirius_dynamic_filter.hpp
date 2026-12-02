@@ -36,6 +36,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <unordered_map>
@@ -58,10 +59,25 @@ class sirius_dynamic_filter {
  public:
   virtual ~sirius_dynamic_filter() = default;
 
+  // Set only before publication, and only on a filter that holds every key of the build: a range
+  // narrower than the key set would make a consumer skip rows that match.
+  void set_key_range(dynamic_filter_key_range value) noexcept { _key_range = value; }
+  [[nodiscard]] std::optional<dynamic_filter_key_range> const& key_range() const noexcept
+  {
+    return _key_range;
+  }
+
   // Set only before publication; consumers see an immutable flag. Keeping all NULLs is safe
   // even when the build contains none: the exact join still evaluates the original condition.
   void set_preserve_nulls(bool value) noexcept { _preserve_nulls = value; }
   [[nodiscard]] bool preserves_nulls() const noexcept { return _preserve_nulls; }
+
+  // Set only before publication: a static estimate of the share of probe rows the filter keeps.
+  void set_estimated_selectivity(double value) noexcept { _estimated_selectivity = value; }
+  [[nodiscard]] std::optional<double> estimated_selectivity() const noexcept
+  {
+    return _estimated_selectivity;
+  }
 
   [[nodiscard]] virtual sirius_dynamic_filter_kind kind() const = 0;
 
@@ -72,6 +88,8 @@ class sirius_dynamic_filter {
 
  private:
   bool _preserve_nulls = false;
+  std::optional<double> _estimated_selectivity;
+  std::optional<dynamic_filter_key_range> _key_range;
 };
 
 /**
@@ -455,6 +473,16 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
   sirius_dynamic_bloom_filter(cudf::column_view const& keys,
                               ::cuda::stream_ref stream,
                               rmm::device_async_resource_ref mr);
+
+  /**
+   * @brief Builds a Bloom filter sized for @p capacity_keys keys (0: for the non-null rows of
+   * @p keys), whatever @p keys holds, so filters built apart with the same capacity can be ORed
+   * together (merge_from()).
+   */
+  sirius_dynamic_bloom_filter(cudf::column_view const& keys,
+                              std::size_t capacity_keys,
+                              ::cuda::stream_ref stream,
+                              rmm::device_async_resource_ref mr);
   ~sirius_dynamic_bloom_filter() override;
 
   sirius_dynamic_bloom_filter(sirius_dynamic_bloom_filter const&)            = delete;
@@ -491,6 +519,23 @@ class sirius_dynamic_bloom_filter final : public sirius_dynamic_filter,
   [[nodiscard]] membership_key_domain const& domain() const noexcept { return _domain; }
   [[nodiscard]] static bool supports(cudf::data_type t) noexcept;
   [[nodiscard]] static std::size_t estimated_bytes(std::size_t num_keys) noexcept;
+
+  /// The source replica's bit storage on the device: equal sizes and domains mean the same layout.
+  [[nodiscard]] void const* storage() const;
+  [[nodiscard]] std::size_t storage_bytes() const;
+
+  /**
+   * @brief ORs another filter's bit storage into the source replica, which then also holds that
+   * filter's keys. Call before replicate_to_devices().
+   *
+   * @param words Device storage of a filter of this size and domain, as storage() gives it.
+   * @param bytes The size of @p words; must equal storage_bytes().
+   * @param stream The stream the OR runs on, after whatever wrote @p words.
+   * @throw std::invalid_argument when @p bytes is not this filter's storage_bytes(), or @p words
+   * is on another GPU
+   * @throw std::logic_error when this filter is on more than one GPU
+   */
+  void merge_from(void const* words, std::size_t bytes, ::cuda::stream_ref stream);
 
  private:
   [[nodiscard]] std::unique_ptr<cudf::column> compute_mask_impl(
@@ -627,6 +672,16 @@ class sirius_dynamic_filter_set {
    * Call before publication.
    */
   void ignore_columns(std::vector<std::size_t> const& cols);
+
+  /**
+   * @brief Says that this channel's consumer can skip input by a membership filter's key range
+   *
+   * A range costs its producer one more reduction over the build keys, so a producer computes one
+   * only for a channel whose consumer asked. Call before publication.
+   */
+  void request_key_ranges() noexcept;
+
+  [[nodiscard]] bool key_ranges_requested() const noexcept;
 
   /// Filters one key binding publishes at most: one zone map and one membership filter.
   static constexpr std::size_t FILTERS_PER_BINDING = 2;

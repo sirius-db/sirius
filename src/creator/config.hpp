@@ -32,7 +32,7 @@ namespace sirius::creator {
  */
 enum class request_type { active, lookahead };
 
-/// ADL-discoverable string conversion so yaml_reader can parse request_type values.
+/// ADL-discoverable string conversion for request_type values.
 inline bool string_to_enum(std::string_view sv, request_type& out)
 {
   static const std::unordered_map<std::string_view, request_type> map = {
@@ -64,7 +64,7 @@ inline bool enum_to_string(request_type type, std::string& s)
  */
 enum class priority_order { sink, source };
 
-/// ADL-discoverable string conversion so yaml_reader can parse priority_order values.
+/// ADL-discoverable string conversion for priority_order values.
 inline bool string_to_enum(std::string_view sv, priority_order& out)
 {
   static const std::unordered_map<std::string_view, priority_order> map = {
@@ -86,9 +86,8 @@ inline bool enum_to_string(priority_order order, std::string& s)
   }
 }
 
-/// Default task-creator pool size; counted in the scan-manager sizing budget
-/// (see scan_manager::default_scan_manager_num_threads).
-inline constexpr int default_task_creator_num_threads = 1;
+/// Fixed task-creator default, unless YAML explicitly sets the count.
+inline constexpr int default_task_creator_num_threads = 4;
 
 /// Configuration for the task creator.
 /// Embeds the thread pool config plus internal scheduling policy.

@@ -55,7 +55,7 @@ inline constexpr char const* narrowing_cast_site = "CAST(BIGINT AS INTEGER)";
   auto params                 = std::make_shared<sirius::operator_params>();
   params->expression_strategy = sirius::expression_evaluator_strategy::NVRTC_JIT;
   return std::make_shared<sirius::pipeline::sirius_pipeline>(
-    sirius::pipeline::pipeline_build_context{nullptr, true, 1, std::move(params)});
+    sirius::pipeline::pipeline_build_context{nullptr, 1, std::move(params)});
 }
 
 /** @brief Returns `CAST(#column AS INTEGER) = 100` over the BIGINT column at @p column. */

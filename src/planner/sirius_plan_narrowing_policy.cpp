@@ -18,8 +18,7 @@
 #include "expression/ast/constant_range.hpp"
 #include "expression/ast/node.hpp"
 #include "expression/ast/utils.hpp"
-#include "helper/numeric_narrowing.hpp"
-#include "op/sirius_physical_delim_join.hpp"
+#include "op/aggregate/aggregate_op_util.hpp"
 #include "op/sirius_physical_dense_count_join.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
@@ -33,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -40,12 +40,13 @@
 // The tier narrowing policy: the analysis-only first pass of `apply_compressed_schema_passes`. It
 // walks the pre-propagation tree with the same traversal skeleton and per-operator column maps as
 // `propagate_compressed_schema`, tracing each candidate narrow scan column (a non-native sidecar
-// entry of a scan marked `sidecar_from_gpu_tier_pin`) upward and accumulating four use flags per
+// entry of a scan marked `sidecar_from_gpu_tier_pin`, or any dictionary carrier) upward and
+// accumulating four use flags per
 // column: transport (survives into a hash-join payload output or an eligible grouped-aggregate key
 // output), narrow_comparison (engages a narrow-domain comparison or BETWEEN), evaluator_restore
 // (any other reference occurrence inside an expression), and boundary_restore (dies where
 // propagation would insert a restore projection: join keys, value-sensitive aggregate inputs,
-// ineligible or unmodeled operators, entry into a DELIM_JOIN sub-root, the plan root). The verdict
+// ineligible or unmodeled operators, the plan root). The verdict
 // per column is `keep iff transport or (not boundary_restore and (narrow_comparison or not
 // evaluator_restore))`.
 //
@@ -87,16 +88,38 @@ struct policy_state {
 // empty slot means that output column carries no candidate narrow carrier.
 using carried_columns = std::vector<std::optional<std::size_t>>;
 
-bool is_delim_join(sirius::op::sirius_physical_operator const& op) noexcept
-{
-  return op.type == sirius::op::SiriusPhysicalOperatorType::LEFT_DELIM_JOIN ||
-         op.type == sirius::op::SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN;
-}
-
 void mark_boundary_restore(policy_state& state, carried_columns const& columns)
 {
   for (auto const& candidate : columns) {
     if (candidate) { state.candidates[*candidate].boundary_restore = true; }
+  }
+}
+
+// The native-boundary aggregate of propagation's admit_dictionary_group_keys: a DICTIONARY32
+// group key read by nothing else enters the aggregate unrestored, which earns transport; every
+// other carried child column is a boundary restore.
+void admit_dictionary_group_keys(policy_state& state,
+                                 sirius::op::sirius_physical_grouped_aggregate const& aggregate,
+                                 carried_columns const& inputs)
+{
+  auto const read_by_values = aggregate.value_read_inputs();
+  std::unordered_set<std::size_t> dictionary_keys;
+  for (auto const key_idx : aggregate.group_idx) {
+    if (key_idx < 0 || static_cast<std::size_t>(key_idx) >= inputs.size()) { continue; }
+    auto const child_idx = static_cast<std::size_t>(key_idx);
+    if (inputs[child_idx] && !read_by_values.contains(child_idx) &&
+        state.candidates[*inputs[child_idx]].carrier.id() == cudf::type_id::DICTIONARY32) {
+      dictionary_keys.insert(child_idx);
+    }
+  }
+  for (std::size_t child_idx = 0; child_idx < inputs.size(); ++child_idx) {
+    if (!inputs[child_idx]) { continue; }
+    auto& candidate = state.candidates[*inputs[child_idx]];
+    if (dictionary_keys.contains(child_idx)) {
+      candidate.transport = true;
+    } else {
+      candidate.boundary_restore = true;
+    }
   }
 }
 
@@ -264,30 +287,6 @@ void classify_expression(sirius::ast::node const& expr,
     expr.v);
 }
 
-carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy_state& state);
-
-// Analyze one DELIM_JOIN sub-tree. Propagation restores every child of @p sub_root in place and
-// clears the sub-root's own sidecar, so the sub-root's operator case never runs here: it can
-// award no transport and forward no carrier, and every carried column reaching the sub-root's
-// input boundary is a boundary restore. A TABLE_SCAN sub-root has no inputs; its own seeded
-// outputs die at the cleared sub-root output instead. A DELIM_JOIN sub-root recurses into its
-// internal sub-trees the same way.
-void analyze_delim_subtree(sirius::op::sirius_physical_operator& sub_root, policy_state& state)
-{
-  if (sub_root.type == sirius::op::SiriusPhysicalOperatorType::TABLE_SCAN) {
-    mark_boundary_restore(state, analyze_subtree(sub_root, state));
-    return;
-  }
-  for (auto& child : sub_root.children) {
-    if (child) { mark_boundary_restore(state, analyze_subtree(*child, state)); }
-  }
-  if (is_delim_join(sub_root)) {
-    auto& delim = sub_root.Cast<sirius::op::sirius_physical_delim_join>();
-    if (delim.join) { analyze_delim_subtree(*delim.join, state); }
-    if (delim.distinct_root) { analyze_delim_subtree(*delim.distinct_root, state); }
-  }
-}
-
 // Bottom-up walk returning the carried-column map of @p op 's output. Each case mirrors the
 // propagation case of the same operator: a use is recorded on the origin candidate, then the map
 // is transformed the way propagation forwards carriers. Falling out of the switch is the native
@@ -298,12 +297,6 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
   child_maps.reserve(op.children.size());
   for (auto& child : op.children) {
     child_maps.push_back(child ? analyze_subtree(*child, state) : carried_columns{});
-  }
-
-  if (is_delim_join(op)) {
-    auto& delim = op.Cast<sirius::op::sirius_physical_delim_join>();
-    if (delim.join) { analyze_delim_subtree(*delim.join, state); }
-    if (delim.distinct_root) { analyze_delim_subtree(*delim.distinct_root, state); }
   }
 
   // The policy runs before propagation, so scans own the only sidecars in the tree.
@@ -319,13 +312,17 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
       // case marks boundary restores anyway.
       auto& scan = op.Cast<sirius::op::sirius_physical_table_scan>();
       carried_columns map(op.types.size());
-      if (!scan.sidecar_from_gpu_tier_pin || !op.has_physical_overrides()) { return map; }
-      auto const native    = native_physical_schema(op);
-      auto const& physical = op.get_physical_types();
+      if (!op.has_physical_overrides()) { return map; }
+      // A host-tier pin keeps its narrow numeric columns, which shrink the upload, but its
+      // dictionary carriers upload the same compressed bytes either way and are judged.
+      bool const judge_narrow = scan.sidecar_from_gpu_tier_pin;
+      auto const native       = native_physical_schema(op);
+      auto const& physical    = op.get_physical_types();
       D_ASSERT(native.size() == physical.size());
       if (native.size() != physical.size()) { return map; }
       for (std::size_t column_idx = 0; column_idx < physical.size(); ++column_idx) {
         if (physical[column_idx] == native[column_idx]) { continue; }
+        if (!judge_narrow && physical[column_idx].id() != cudf::type_id::DICTIONARY32) { continue; }
         map[column_idx] = state.candidates.size();
         state.candidates.push_back({&scan, column_idx, physical[column_idx]});
       }
@@ -382,6 +379,7 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
     }
 
     case sirius::op::SiriusPhysicalOperatorType::LIMIT:
+    case sirius::op::SiriusPhysicalOperatorType::UNORDERED_STREAMING_LIMIT:
     case sirius::op::SiriusPhysicalOperatorType::STREAMING_LIMIT: {
       if (op.children.size() != 1 || op.children[0]->types != op.types) { break; }
       return child_maps[0];
@@ -462,11 +460,10 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
       if (op.children.size() != 1) { break; }
       auto const& aggregate = op.Cast<sirius::op::sirius_physical_grouped_aggregate>();
       if (aggregate.has_grouping_sets()) { break; }
-      if (aggregate.has_avg || aggregate.has_count_distinct || aggregate.has_stddev_samp()) {
-        break;
-      }
-      if (op.types.size() != aggregate.group_idx.size() + aggregate.aggregate_slots.size()) {
-        break;
+      if (!sirius::op::all_slots_plain(aggregate.aggregate_slots) ||
+          op.types.size() != aggregate.group_idx.size() + aggregate.aggregate_slots.size()) {
+        admit_dictionary_group_keys(state, aggregate, child_maps[0]);
+        return carried_columns(op.types.size());
       }
       auto const child_width = op.children[0]->types.size();
       bool consistent        = true;
@@ -507,14 +504,18 @@ carried_columns analyze_subtree(sirius::op::sirius_physical_operator& op, policy
       }
 
       // Group keys earn transport: the aggregate's PARTITION/MERGE_GROUP_BY exchange moves narrow
-      // key bytes. Other carried columns are unused by the aggregate and die free.
+      // key bytes. Other carried columns are unused by the aggregate and die free. A dictionary
+      // carrier key earns it by grouping on its codes, and ends here: the aggregate emits strings.
       carried_columns map(op.types.size());
       for (std::size_t key_pos = 0; key_pos < aggregate.group_idx.size(); ++key_pos) {
         if (key_pos >= map.size()) { break; }
         auto const child_idx = static_cast<std::size_t>(aggregate.group_idx[key_pos]);
         if (child_idx < inputs.size() && inputs[child_idx]) {
-          state.candidates[*inputs[child_idx]].transport = true;
-          map[key_pos]                                   = inputs[child_idx];
+          auto& candidate     = state.candidates[*inputs[child_idx]];
+          candidate.transport = true;
+          if (candidate.carrier.id() != cudf::type_id::DICTIONARY32) {
+            map[key_pos] = inputs[child_idx];
+          }
         }
       }
       return map;

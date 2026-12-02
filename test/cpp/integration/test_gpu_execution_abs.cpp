@@ -25,7 +25,6 @@
  */
 
 #include <catch.hpp>
-#include <duckdb.hpp>
 #include <utils/expression_evaluator_strategies.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 
@@ -130,7 +129,7 @@ TEST_CASE_METHOD(AbsFixture,
     // CASE excludes the smallest value from abs.
     expect_result_matches_cpu(
       "SELECT CASE WHEN " + column + " > 0 THEN abs(" + column + ") ELSE 0 END AS a FROM abs_min",
-      sirius::test::guarded_error_path(strategy));
+      sirius::test::execution_path::gpu);
   }
 }
 

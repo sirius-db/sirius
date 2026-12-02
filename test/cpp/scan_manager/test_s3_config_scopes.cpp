@@ -6,14 +6,14 @@
  */
 
 #include "catch.hpp"
-#include "io/datasource_factory.hpp"
+#include "io/scoped_object_store_configs.hpp"
 
 TEST_CASE("S3 config scopes isolate paths and publish immutable replacement snapshots",
           "[s3][routing]")
 {
   sirius::io::scoped_object_store_configs scopes;
 
-  sirius::io::object_store_config alpha;
+  cucascade::io::object_store_config alpha;
   alpha.endpoint   = "http://127.0.0.1:19001";
   alpha.region     = "us-east-1";
   alpha.access_key = "alpha-key";
@@ -79,4 +79,22 @@ TEST_CASE("S3 config scopes isolate paths and publish immutable replacement snap
   auto const beta_superseded = scopes.install("s3://beta-bucket/table/*.parquet", beta);
   REQUIRE(beta_superseded.has_value());
   CHECK(*beta_superseded == beta_file->id);
+}
+
+TEST_CASE("S3 config scopes report whether a path still maps to a snapshot", "[s3][routing]")
+{
+  sirius::io::scoped_object_store_configs scopes;
+  cucascade::io::object_store_config first;
+  first.endpoint  = "http://127.0.0.1:19001";
+  auto second     = first;
+  second.endpoint = "http://127.0.0.1:19002";
+
+  CHECK_FALSE(scopes.install("s3://bucket/table/data.parquet", first).has_value());
+  auto const planned = scopes.resolve("s3://bucket/table/data.parquet");
+  REQUIRE(planned.has_value());
+  CHECK(scopes.contains(planned->id));
+  // The last path leaves the config; a read that planned with it keeps its own copy.
+  CHECK(scopes.install("s3://bucket/table/data.parquet", second) == planned->id);
+  CHECK_FALSE(scopes.contains(planned->id));
+  CHECK(planned->config->endpoint == first.endpoint);
 }

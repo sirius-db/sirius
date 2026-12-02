@@ -35,6 +35,7 @@
 #include <duckdb.hpp>
 #include <expression_evaluator/expression_evaluator_strategy.hpp>
 #include <unistd.h>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -51,21 +52,6 @@
 #include <vector>
 
 namespace sirius::test {
-
-/**
- * @brief The path of a query that returns a value although a branch excluded by a Row-exact Guard
- * raises a SQL error on some row.
- *
- * Under `nvrtc_jit` the query completes on the GPU: a fused kernel evaluates a branch only for the
- * rows that select it, and a Nested Kernel reports the rows it poisons to the guard, which drops
- * those the guard excludes. The other Expression Evaluator Strategies evaluate the branch over
- * every row, detect the error, and recover through CPU Replay.
- */
-[[nodiscard]] inline execution_path guarded_error_path(expression_evaluator_strategy strategy)
-{
-  return strategy == expression_evaluator_strategy::NVRTC_JIT ? execution_path::gpu
-                                                              : execution_path::cpu_replay;
-}
 
 /// Collects stringified result rows, sorted by default for order-insensitive comparison;
 /// pass `sort = false` to preserve emitted order (e.g. to verify ORDER BY).
@@ -162,6 +148,16 @@ class GpuExecutionFixture {
     REQUIRE_FALSE(result->HasError());
   }
 
+  /// The error @p sql fails with; requires that it fails.
+  std::string query_error(const std::string& sql)
+  {
+    auto result = con->Query(sql);
+    REQUIRE(result);
+    if (!result->HasError()) { UNSCOPED_INFO("expected an error, got: " << result->ToString()); }
+    REQUIRE(result->HasError());
+    return result->GetError();
+  }
+
   /// @copydoc sirius::test::collect_rows
   static std::vector<std::vector<std::string>> collect_rows(duckdb::QueryResult& result,
                                                             bool sort = true)
@@ -255,6 +251,16 @@ class GpuExecutionFixture {
     compare_gpu_vs_cpu_impl(query, false, {}, 0.0, canonicalize);
   }
 
+  /// GPU-vs-CPU comparison, order-insensitive, of the row count and the cells of `columns`
+  /// (0-based) alone, each canonicalized first. Use where the other columns may legitimately differ
+  /// between engines, such as a `DISTINCT ON` column carried from an arbitrary row of its group.
+  void compare_gpu_vs_cpu_on_columns(const std::string& query,
+                                     const std::vector<size_t>& columns,
+                                     cell_canonicalizer canonicalize = canonical_float_key)
+  {
+    compare_gpu_vs_cpu_impl(query, false, {}, 0.0, canonicalize, columns);
+  }
+
   /// Asserts the query does NOT run purely on the GPU: it triggers a runtime
   /// fallback to DuckDB CPU (which still produces the correct result). Use for
   /// operations that are unsupported on-device -- this is a coverage fact, not a
@@ -301,6 +307,18 @@ class GpuExecutionFixture {
     require_matches_cpu(query, *result);
   }
 
+  /// expect_result_matches_cpu() for a query Sirius declines to plan.
+  void expect_plan_fallback_matches_cpu(const std::string& query)
+  {
+    expect_result_matches_cpu(query, execution_path::plan_time_fallback);
+  }
+
+  /// expect_result_matches_cpu() for a query that fails on the GPU at runtime and is replayed.
+  void expect_runtime_fallback_matches_cpu(const std::string& query)
+  {
+    expect_result_matches_cpu(query, execution_path::cpu_replay);
+  }
+
   /// Requires that @p query takes @p expected and fails with DuckDB's CPU error type and message.
   void expect_error_matches_cpu(const std::string& query, execution_path expected)
   {
@@ -314,6 +332,39 @@ class GpuExecutionFixture {
     REQUIRE(cpu_result->HasError());
     CHECK(result->GetErrorType() == cpu_result->GetErrorType());
     REQUIRE(result->GetError() == cpu_result->GetError());
+  }
+
+  /// DuckDB's physical plan for @p query with GPU execution off and physical-only EXPLAIN.
+  std::string cpu_plan_text(std::string const& query)
+  {
+    scoped_sirius_setting const gpu_execution(*con, "gpu_execution", false);
+    scoped_sirius_setting const explain_output(*con, "explain_output", "physical_only");
+    return explain_text(query);
+  }
+
+  /// DuckDB's optimized logical plan for @p query (`explain_output = 'optimized_only'`) with GPU
+  /// execution on or off.
+  std::string optimized_plan_text(std::string const& query, bool gpu)
+  {
+    scoped_sirius_setting const gpu_execution(*con, "gpu_execution", gpu);
+    scoped_sirius_setting const explain_output(*con, "explain_output", "optimized_only");
+    return explain_text(query);
+  }
+
+ private:
+  /// Runs `EXPLAIN` @p query and joins the rendered plans, one per line.
+  std::string explain_text(std::string const& query)
+  {
+    auto result = con->Query("EXPLAIN " + query);
+    REQUIRE(result);
+    if (result->HasError()) { UNSCOPED_INFO("EXPLAIN error: " << result->GetError()); }
+    REQUIRE_FALSE(result->HasError());
+    std::string text;
+    for (auto const& row : collect_rows(*result, /*sort=*/false)) {
+      text += row.back();
+      text += '\n';
+    }
+    return text;
   }
 
  protected:
@@ -335,9 +386,10 @@ class GpuExecutionFixture {
  private:
   void compare_gpu_vs_cpu_impl(const std::string& query,
                                bool ordered,
-                               const std::set<size_t>& approx_cols = {},
-                               double rel_tol                      = 0.0,
-                               cell_canonicalizer canonicalize     = nullptr)
+                               const std::set<size_t>& approx_cols      = {},
+                               double rel_tol                           = 0.0,
+                               cell_canonicalizer canonicalize          = nullptr,
+                               const std::vector<size_t>& compared_cols = {})
   {
     INFO(query);
     // Run on GPU (transparent, plain SQL goes through the Sirius optimizer hook).
@@ -373,6 +425,17 @@ class GpuExecutionFixture {
     auto cpu_rows = collect_rows(cpu_mat, false);
     // Canonicalize before sorting: two members of one class can sort apart.
     for (auto* rows : {&gpu_rows, &cpu_rows}) {
+      if (!compared_cols.empty()) {
+        for (auto& row : *rows) {
+          std::vector<std::string> kept;
+          kept.reserve(compared_cols.size());
+          for (auto const col : compared_cols) {
+            REQUIRE(col < row.size());
+            kept.push_back(row[col]);
+          }
+          row = std::move(kept);
+        }
+      }
       if (canonicalize != nullptr) {
         for (auto& row : *rows) {
           for (auto& cell : row) {
