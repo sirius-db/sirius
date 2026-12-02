@@ -28,6 +28,8 @@ LOAD {literal(args.extension.resolve())};
 SET sirius_log_backend = 'duckdb';
 CALL enable_logging(storage='stdout');
 SET gpu_execution = false;
+SELECT 'profiler_start', typeof(ok), * FROM profiler_start();
+SELECT 'profiler_stop', typeof(ok), * FROM profiler_stop();
 CREATE TABLE numbers AS SELECT i::BIGINT AS id FROM range(100000) t(i);
 CHECKPOINT;
 COPY numbers TO {literal(parquet)} (FORMAT PARQUET, COMPRESSION ZSTD);
@@ -38,6 +40,7 @@ SELECT SUM(id) FROM read_parquet({literal(parquet)}) WHERE id > 10;
 """
         print(sql, file=sys.stderr, flush=True)
         results = completed = 0
+        profiler_rows = []
         # Check known sums and GPU completions; forward diagnostics as they arrive.
         expected = str(sum(range(11, 100000)))
         with subprocess.Popen(
@@ -59,10 +62,17 @@ SELECT SUM(id) FROM read_parquet({literal(parquet)}) WHERE id > 10;
                 pass
             for line in process.stdout:
                 print(line, end="", file=sys.stderr, flush=True)
+                if line.startswith(("profiler_start|", "profiler_stop|")):
+                    profiler_rows.append(line.strip())
                 results += line.strip() == expected
                 completed += "Transparent GPU execution: query completed" in line
             if process.wait():
                 raise RuntimeError(f"DuckDB exited {process.returncode}")
+        if profiler_rows != [
+            "profiler_start|BOOLEAN|true",
+            "profiler_stop|BOOLEAN|true",
+        ]:
+            raise AssertionError(f"Unexpected profiler results: {profiler_rows}")
         if results != 2 or completed != 2:
             raise AssertionError(
                 f"Expected 2 correct results and 2 GPU executions; got {results} and {completed}"
