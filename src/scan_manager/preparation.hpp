@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 
 namespace sirius::scan_manager {
@@ -90,12 +91,20 @@ struct preparation_gate {
   size_t callbacks = 0;
   std::function<void(std::exception_ptr)> report_error;
   std::function<void(preparation_failure const&)> report_failure;
+  // Set by the attempt before sources are registered.
+  std::stop_token reader_stop;
 };
 // A resource owner can signal readiness, but cannot install arbitrary cleanup callbacks.
 class preparation_wakeup {
  public:
   preparation_wakeup() = default;
   explicit preparation_wakeup(std::weak_ptr<preparation_gate> gate) : gate_(std::move(gate)) {}
+  // A reader can observe the attempt stop as soon as it binds its wakeup.
+  std::stop_token reader_stop_token() const noexcept
+  {
+    if (auto gate = gate_.lock()) return gate->reader_stop;
+    return {};
+  }
   void operator()() const noexcept
   {
     if (auto gate = gate_.lock()) {

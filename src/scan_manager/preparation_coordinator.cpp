@@ -311,6 +311,7 @@ struct preparation_coordinator::state : std::enable_shared_from_this<state> {
         native_reader_executor* native)
     : options(o), completion(&c), dispatcher(&d), native_executor(native)
   {
+    gate->reader_stop = reader_stop.get_token();
   }
 
   bool can_emit(size_t source_id) const

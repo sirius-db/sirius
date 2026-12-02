@@ -26,7 +26,7 @@ GROUPS = {
         {
             "Paimon independent cancellations survive a coordinator normal stop",
             "Paimon honors an already stopped token on first producer entry",
-            "Paimon driver preserves an independent cancel before first entry",
+            "Paimon driver preserves the first cancel origin at either entry gate",
         },
     ),
     "gpu": (

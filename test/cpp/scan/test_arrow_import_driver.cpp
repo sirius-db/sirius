@@ -3292,43 +3292,93 @@ TEST_CASE("Paimon honors an already stopped token on first producer entry",
   check_native_ledger(h);
 }
 
-TEST_CASE("Paimon driver preserves an independent cancel before first entry",
+namespace {
+class first_next_gate final : public arrow_batch_producer {
+ public:
+  first_next_gate(std::shared_ptr<paimon_arrow_producer> producer,
+                  sirius::test::preparation::hold* gate,
+                  bool& reached)
+    : producer_(std::move(producer)), gate_(gate), reached_(reached)
+  {
+  }
+
+  sm::preparation_execution_domain execution_domain() const noexcept override
+  {
+    return producer_->execution_domain();
+  }
+  arrow_producer_limits limits() const override { return producer_->limits(); }
+  void preflight() override { producer_->preflight(); }
+  arrow_readiness readiness() const noexcept override { return producer_->readiness(); }
+  void bind_wakeup(sm::preparation_wakeup wake) override
+  {
+    producer_->bind_wakeup(std::move(wake));
+  }
+  arrow_production next(admitted_arrow_input input, sm::preparation_stop_token stop) override
+  {
+    reached_ = true;
+    if (gate_) gate_->wait();
+    return producer_->next(std::move(input), std::move(stop));
+  }
+  void close() override { producer_->close(); }
+  void cancel() noexcept override { producer_->cancel(); }
+  void stop_from_driver() noexcept override { producer_->stop_from_driver(); }
+  void check_status() const override { producer_->check_status(); }
+
+ private:
+  std::shared_ptr<paimon_arrow_producer> producer_;
+  sirius::test::preparation::hold* gate_;
+  bool& reached_;
+};
+}  // namespace
+
+TEST_CASE("Paimon driver preserves the first cancel origin at either entry gate",
           "[paimon_maintainer_review][paimon_cancel_origin]")
 {
-  bool const independent = GENERATE(false, true);
-  auto script            = std::make_shared<native_read_script>();
-  auto producer          = scripted_paimon(script);
-  harness h(producer, integer_program(), false);
+  enum order { token_only, external_first, token_first };
+  auto const scenario  = GENERATE(token_only, external_first, token_first);
+  bool const at_native = GENERATE(false, true);
+  CAPTURE(scenario, at_native);
+  auto script             = std::make_shared<native_read_script>();
+  auto producer           = scripted_paimon(script);
+  bool reached_first_next = false;
+  sirius::test::preparation::hold entry;
+  auto gated =
+    std::make_shared<first_next_gate>(producer, at_native ? &entry : nullptr, reached_first_next);
+  harness h(gated, integer_program(), false);
   unsigned publications = 0;
-  sirius::test::preparation::hold entering_driver;
   native_worker_run run;
   struct unblock {
     sirius::test::preparation::hold& entry;
     ~unblock() { entry.release(); }
-  } unblocker{entering_driver};
-  auto source      = run.source(*h.driver);
-  source.try_claim = [&, claim = std::move(source.try_claim)]() mutable {
-    auto result = claim();
-    if (auto* work = std::get_if<sm::preparation_job>(&result)) {
-      *work = sm::preparation_job{[&, work = std::move(*work)](auto stop) mutable {
-        entering_driver.wait();
-        return work.run(stop);
-      }};
-    }
-    return result;
-  };
+  } unblocker{entry};
+  auto source = run.source(*h.driver);
+  if (!at_native) {
+    source.try_claim = [&, claim = std::move(source.try_claim)]() mutable {
+      auto result = claim();
+      if (auto* work = std::get_if<sm::preparation_job>(&result)) {
+        *work = sm::preparation_job{[&, work = std::move(*work)](auto stop) mutable {
+          entry.wait();
+          return work.run(stop);
+        }};
+      }
+      return result;
+    };
+  }
   run.coordinator.add_source(std::move(source));
   run.coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
   run.start();
   REQUIRE(run.until([&] {
-    std::lock_guard lock(entering_driver.mutex);
-    return entering_driver.entered;
+    std::lock_guard lock(entry.mutex);
+    return entry.entered;
   }));
-  if (independent) producer->cancel();
+  CHECK(reached_first_next == at_native);
+  if (scenario == external_first) producer->cancel();
   run.coordinator.request_stop(sm::stop_reason::normal_eos);
-  entering_driver.release();
+  if (scenario == token_first) producer->cancel();
+  h.driver->stop_preparation();
+  entry.release();
   run.coordinator.drain();
-  if (independent) {
+  if (scenario == external_first) {
     REQUIRE(run.completion.terminal_error());
     CHECK_THROWS_AS(std::rethrow_exception(run.completion.terminal_error()),
                     arrow_producer_interrupted);

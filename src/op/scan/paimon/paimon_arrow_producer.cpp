@@ -105,8 +105,8 @@ struct paimon_arrow_producer::impl {
 
   void bind_stop(std::stop_token stop)
   {
-    // The serialized worker is the sole writer. Jobs on the same attempt
-    // already share this token, so ordinary batches need no mutex acquisition.
+    // The attempt registers before its serialized worker starts. Jobs on that
+    // attempt share the registered token and do not need the mutex.
     if (attempt_stop && *attempt_stop == stop) return;
     std::lock_guard lock(cancel_mutex);
     attempt_stop = std::move(stop);
@@ -173,7 +173,11 @@ arrow_producer_limits paimon_arrow_producer::limits() const
 }
 void paimon_arrow_producer::preflight() {}
 arrow_readiness paimon_arrow_producer::readiness() const noexcept { return arrow_readiness::ready; }
-void paimon_arrow_producer::bind_wakeup(sm::preparation_wakeup) {}
+void paimon_arrow_producer::bind_wakeup(sm::preparation_wakeup wake)
+{
+  auto stop = wake.reader_stop_token();
+  if (stop.stop_possible()) impl_->bind_stop(std::move(stop));
+}
 arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
                                              sm::preparation_stop_token stop)
 {
