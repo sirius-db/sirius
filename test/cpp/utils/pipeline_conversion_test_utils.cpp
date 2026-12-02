@@ -167,6 +167,22 @@ void with_conversion_result(
   const std::string& query,
   const std::function<void(pipeline::pipeline_conversion_result&)>& consume)
 {
+  with_converted_plan(
+    con,
+    query,
+    [](op::sirius_physical_operator const&) {},
+    [&](op::sirius_physical_operator const&, pipeline::pipeline_conversion_result& result) {
+      consume(result);
+    });
+}
+
+void with_converted_plan(
+  duckdb::Connection& con,
+  const std::string& query,
+  const std::function<void(op::sirius_physical_operator const&)>& before_conversion,
+  const std::function<void(op::sirius_physical_operator const&,
+                           pipeline::pipeline_conversion_result&)>& consume)
+{
   auto& context = *con.context;
 
   // The optimizer's catalog reads and the GPU-native seq_scan ingestible construction require
@@ -187,6 +203,7 @@ void with_conversion_result(
     // Apply fusion before conversion; this path has no RESULT_COLLECTOR wrapper.
     sirius::planner::sirius_physical_plan_generator::mark_fusable_merge_pipelines(context,
                                                                                   *sirius_plan);
+    before_conversion(*sirius_plan);
 
     auto sirius_ctx_ptr = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
     if (!sirius_ctx_ptr) {
@@ -222,7 +239,7 @@ void with_conversion_result(
     // Consume *here*, while the plan tree and pipelines are in scope: the result's pipelines
     // reference operators owned by the plan tree, so a result that escaped to the caller
     // would read dangling pointers.
-    consume(result);
+    consume(*sirius_plan, result);
     con.Rollback();
   } catch (...) {
     con.Rollback();

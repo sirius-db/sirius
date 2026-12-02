@@ -105,6 +105,16 @@ void with_conversion_result(
   const std::string& query,
   const std::function<void(pipeline::pipeline_conversion_result&)>& consume);
 
+//! Like `with_conversion_result`, but also exposes the `create_plan` root: to
+//! `before_conversion` before the converter numbers its operators, then to `consume` with the
+//! result. Neither may let the root escape.
+void with_converted_plan(
+  duckdb::Connection& con,
+  const std::string& query,
+  const std::function<void(op::sirius_physical_operator const&)>& before_conversion,
+  const std::function<void(op::sirius_physical_operator const&,
+                           pipeline::pipeline_conversion_result&)>& consume);
+
 //! Initialize an engine for `query` and invoke `consume` while its plan is alive.
 //!
 //! By default mints its own synthetic query id via `scoped_test_query` (for callers that build
