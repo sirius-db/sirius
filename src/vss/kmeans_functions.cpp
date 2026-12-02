@@ -261,7 +261,7 @@ kmeans_fit_result run_kmeans_fit(duckdb::SiriusContext& ctx, const kmeans_fit_re
       if (take <= 0) { break; }
       samples.push_back(sample_vector_rows(staged.view, take, req.spec.seed, stream, mr));
       // The sample borrows the staged chunk, which this iteration is about to release.
-      stream.synchronize();
+      stream.sync();
       sampled += take;
     }
     if (samples.empty()) {
@@ -317,8 +317,8 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(
   auto const c                = resolve_context(ctx, fn, req.catalog, req.schema, req.table);
   device_context_guard device_guard{c.target_gpu};
   rmm::cuda_stream stream_owner;
-  auto stream   = stream_owner.view();
-  auto const mr = c.space->get_default_allocator();
+  ::cuda::stream_ref stream = stream_owner;
+  auto const mr             = c.space->get_default_allocator();
 
   const auto* entry = find_clustering_entry(ctx, req.clustering);
   if (entry == nullptr) {
@@ -354,7 +354,7 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_assign(
     auto assignment = assign_to_centroids(
       res, staged.view, centroids->view(), req.dim, req.spec, base, entry->meta.metric, stream, mr);
     // The assignment reads the staged chunk, which is released at the end of this iteration.
-    stream.synchronize();
+    stream.sync();
     row_ids.push_back(std::move(assignment.row_ids));
     cluster_ids.push_back(std::move(assignment.cluster_ids));
     distances.push_back(std::move(assignment.distances));
@@ -480,9 +480,9 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   // do); per-chunk scratch uses the owned one.
   auto const persistent = cudf::get_default_stream();
   rmm::cuda_stream stream_owner;
-  auto stream       = stream_owner.view();
-  auto const mr     = c.space->get_default_allocator();
-  auto& index_cache = ctx.get_cuvs_index_cache();
+  ::cuda::stream_ref stream = stream_owner;
+  auto const mr             = c.space->get_default_allocator();
+  auto& index_cache         = ctx.get_cuvs_index_cache();
 
   const auto* entry     = find_clustering_entry(ctx, req.clustering);
   const auto* centroids = find_clustering_centroids(ctx, req.clustering);
@@ -531,7 +531,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   auto phase_t0  = std::chrono::steady_clock::now();
   auto phase     = [&](const char* name) {
     if (!dbg) { return; }
-    stream.synchronize();
+    stream.sync();
     auto const now = std::chrono::steady_clock::now();
     std::fprintf(stderr,
                  "[vecjoin-lists] %-18s %8.3f s\n",
@@ -549,7 +549,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
     !unit_rows && (storage == list_storage::automatic || storage == list_storage::uint8 ||
                    storage == list_storage::exact);
   rmm::device_uvector<unsigned long long> non_uint8(1, stream, mr);
-  CUDF_CUDA_TRY(cudaMemsetAsync(non_uint8.data(), 0, sizeof(unsigned long long), stream.value()));
+  CUDF_CUDA_TRY(cudaMemsetAsync(non_uint8.data(), 0, sizeof(unsigned long long), stream.get()));
   // INT8 codes need each component's range over every row, taken while the chunks are resident.
   bool const want_int8 = storage == list_storage::int8;
   std::optional<rmm::device_uvector<unsigned int>> col_min, col_max;
@@ -560,7 +560,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   auto const rotated_rows = [&](float const* x, std::int64_t rows) -> float const* {
     if (!rotation) { return x; }
     if (!rotated || rotated->size() < static_cast<std::size_t>(rows * dim)) {
-      if (rotated) { stream.synchronize(); }  // the old buffer may still be read by queued work
+      if (rotated) { stream.sync(); }  // the old buffer may still be read by queued work
       rotated.emplace(static_cast<std::size_t>(rows * dim), stream, mr);
     }
     rotate_rows(x, rows, dim, static_cast<float const*>(rotation->data()), rotated->data(), stream);
@@ -570,9 +570,9 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
     col_min.emplace(static_cast<std::size_t>(dim), stream, mr);
     col_max.emplace(static_cast<std::size_t>(dim), stream, mr);
     CUDF_CUDA_TRY(cudaMemsetAsync(
-      col_min->data(), 0xff, static_cast<std::size_t>(dim) * sizeof(unsigned int), stream.value()));
+      col_min->data(), 0xff, static_cast<std::size_t>(dim) * sizeof(unsigned int), stream.get()));
     CUDF_CUDA_TRY(cudaMemsetAsync(
-      col_max->data(), 0, static_cast<std::size_t>(dim) * sizeof(unsigned int), stream.value()));
+      col_max->data(), 0, static_cast<std::size_t>(dim) * sizeof(unsigned int), stream.get()));
     auto const* env = std::getenv("SIRIUS_VSS_INT8_ROTATE");
     if (env == nullptr || std::string_view{env} != "0") {
       auto const host =
@@ -582,8 +582,8 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                     host.data(),
                                     host.size() * sizeof(float),
                                     cudaMemcpyHostToDevice,
-                                    stream.value()));
-      stream.synchronize();  // `host` goes out of scope
+                                    stream.get()));
+      stream.sync();  // `host` goes out of scope
     }
   }
   {
@@ -630,9 +630,9 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                       chunk_labels.data(),
                                       static_cast<std::size_t>(rows) * sizeof(std::int32_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
+                                      stream.get()));
       }
-      stream.synchronize();
+      stream.sync();
       base += rows;
     }
     if (base != n_rows) {
@@ -648,8 +648,8 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                 non_uint8.data(),
                                 sizeof(non_uint8_host),
                                 cudaMemcpyDeviceToHost,
-                                stream.value()));
-  stream.synchronize();
+                                stream.get()));
+  stream.sync();
   if (storage == list_storage::uint8 && non_uint8_host != 0) {
     throw duckdb::InvalidInputException(fn + ": storage => 'uint8' needs every value of '" +
                                         req.column + "' to be an integer in [0, 255]; " +
@@ -691,13 +691,13 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                   col_min->data(),
                                   lo.size() * sizeof(unsigned int),
                                   cudaMemcpyDeviceToHost,
-                                  stream.value()));
+                                  stream.get()));
     CUDF_CUDA_TRY(cudaMemcpyAsync(hi.data(),
                                   col_max->data(),
                                   hi.size() * sizeof(unsigned int),
                                   cudaMemcpyDeviceToHost,
-                                  stream.value()));
-    stream.synchronize();
+                                  stream.get()));
+    stream.sync();
     code_offset_host.resize(static_cast<std::size_t>(dim));
     float half_range = 0.f;
     for (std::size_t j = 0; j < lo.size(); ++j) {
@@ -937,7 +937,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                     device_ptrs.data(),
                                     device_ptrs.size() * sizeof(float const*),
                                     cudaMemcpyHostToDevice,
-                                    persistent.value()));
+                                    persistent.get()));
     }
   }
   if (lists.has_exact_rows()) {
@@ -948,7 +948,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
     }
     max_norm_bits.emplace(1, persistent, persistent_mr);
     CUDF_CUDA_TRY(
-      cudaMemsetAsync(max_norm_bits->data(), 0, sizeof(unsigned int), persistent.value()));
+      cudaMemsetAsync(max_norm_bits->data(), 0, sizeof(unsigned int), persistent.get()));
   }
   lists.list_offsets = std::make_unique<rmm::device_buffer>(
     static_cast<std::size_t>(lists.chunk_rows + 1) * sizeof(std::int32_t),
@@ -956,13 +956,12 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
     persistent_mr);
   fill_list_offsets(
     static_cast<std::int32_t*>(lists.list_offsets->data()), lists.chunk_rows, dim, persistent);
-  persistent.synchronize();
+  persistent.sync();
 
   std::optional<rmm::device_uvector<unsigned int>> code_error_bits, half_error_bits;
   if (encoding == list_encoding::float16 && lists.has_exact_rows()) {
     half_error_bits.emplace(1, stream, mr);
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(half_error_bits->data(), 0, sizeof(unsigned int), stream.value()));
+    CUDF_CUDA_TRY(cudaMemsetAsync(half_error_bits->data(), 0, sizeof(unsigned int), stream.get()));
   }
   if (encoding == list_encoding::int8) {
     lists.code_scale  = code_scale;
@@ -972,15 +971,14 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                   code_offset_host.data(),
                                   code_offset_host.size() * sizeof(float),
                                   cudaMemcpyHostToDevice,
-                                  persistent.value()));
+                                  persistent.get()));
     if (rotation) {
       lists.code_rotation = std::make_unique<rmm::device_buffer>(
         rotation->data(), rotation->size(), persistent, persistent_mr);
     }
     code_error_bits.emplace(1, stream, mr);
-    CUDF_CUDA_TRY(
-      cudaMemsetAsync(code_error_bits->data(), 0, sizeof(unsigned int), stream.value()));
-    persistent.synchronize();
+    CUDF_CUDA_TRY(cudaMemsetAsync(code_error_bits->data(), 0, sizeof(unsigned int), stream.get()));
+    persistent.sync();
   }
 
   phase("allocate");
@@ -1046,7 +1044,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                       src + at,
                                       std::min(block_bytes, bytes - at),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
+                                      stream.get()));
       }
     };
     auto const copy_threads =
@@ -1136,17 +1134,17 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                     order.data(),
                                     static_cast<std::size_t>(rows) * sizeof(std::int64_t),
                                     cudaMemcpyHostToDevice,
-                                    stream.value()));
+                                    stream.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(chunk_dest.data(),
                                     dest.data() + base,
                                     static_cast<std::size_t>(rows) * sizeof(std::int64_t),
                                     cudaMemcpyHostToDevice,
-                                    stream.value()));
+                                    stream.get()));
       CUDF_CUDA_TRY(cudaMemcpyAsync(grouped_dest_d.data(),
                                     grouped_dest.data(),
                                     static_cast<std::size_t>(rows) * sizeof(std::int64_t),
                                     cudaMemcpyHostToDevice,
-                                    stream.value()));
+                                    stream.get()));
       // Per-row values of the grouped chunk into a device-resident part of the layout.
       auto const scatter = [&](void const* src, std::size_t width, void* out) {
         scatter_rows(static_cast<std::byte const*>(src),
@@ -1231,7 +1229,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
       walk.prefetch_after(i);
       // The staged chunk, the grouped rows and the pageable sources of the copies above are
       // released or reused once this iteration ends.
-      stream.synchronize();
+      stream.sync();
       if (lists.exact_vectors) { copy_out(exact_stage, runs_owner, exact_row_bytes, exact_at); }
       if (!on_device) { copy_out(row_stage, runs_owner, row_bytes_v, chunk_at); }
       base += rows;
@@ -1334,7 +1332,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
 
 cucascade::read_only_data_batch lock_host_list_chunk(const cluster_lists& lists,
                                                      std::size_t chunk,
-                                                     rmm::cuda_stream_view stream)
+                                                     ::cuda::stream_ref stream)
 {
   auto const& batch = lists.chunk_batches.at(chunk);
   {
@@ -1344,7 +1342,7 @@ cucascade::read_only_data_batch lock_host_list_chunk(const cluster_lists& lists,
   }
   // The downgrade executor moved it on; the engine brings it back to the lists' host space.
   auto prepared =
-    pipeline::lock_and_prepare_batch(batch, lists.host_space, ::cuda::stream_ref{stream.value()});
+    pipeline::lock_and_prepare_batch(batch, lists.host_space, ::cuda::stream_ref{stream.get()});
   if (!prepared) {
     throw std::runtime_error("[vss] cluster list chunk " + std::to_string(chunk) +
                              " could not be brought back to host memory");
@@ -1357,7 +1355,7 @@ void copy_host_list_rows(const cluster_lists& lists,
                          std::int64_t row0,
                          std::int64_t rows,
                          std::byte* dst,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   auto const* data = ro.get_data();
   if (data == nullptr) { throw std::runtime_error("[vss] cluster list chunk has no data"); }
@@ -1371,7 +1369,7 @@ void copy_host_list_rows(const cluster_lists& lists,
     auto const in_block = offset % block_bytes;
     auto const bytes    = std::min(remaining, block_bytes - in_block);
     CUDF_CUDA_TRY(cudaMemcpyAsync(
-      dst, alloc.at(block).data() + in_block, bytes, cudaMemcpyHostToDevice, stream.value()));
+      dst, alloc.at(block).data() + in_block, bytes, cudaMemcpyHostToDevice, stream.get()));
     dst += bytes;
     offset += bytes;
     remaining -= bytes;
@@ -1392,8 +1390,8 @@ std::unique_ptr<cucascade::host_data_representation> run_kmeans_centroids(
   auto* space = const_cast<cucascade::memory::memory_space*>(gpu_spaces.front());
   device_context_guard device_guard{space->get_device_id()};
   rmm::cuda_stream stream_owner;
-  auto stream   = stream_owner.view();
-  auto const mr = space->get_default_allocator();
+  ::cuda::stream_ref stream = stream_owner;
+  auto const mr             = space->get_default_allocator();
 
   const auto* entry = find_clustering_entry(ctx, clustering);
   if (entry == nullptr) {

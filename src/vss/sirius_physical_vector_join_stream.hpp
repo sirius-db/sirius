@@ -104,14 +104,14 @@ class vector_chunk_source {
   /// Make chunk @p i device-resident in @p space. Called once per chunk per left batch.
   virtual staged_vector_chunk stage(std::size_t i,
                                     ::cucascade::memory::memory_space& space,
-                                    rmm::cuda_stream_view stream) = 0;
+                                    ::cuda::stream_ref stream) = 0;
 
   /// As stage(), for the chunk a task holds for its whole run (its probe batch). The copy is
   /// allocated on @p stream, the task's own, so it draws on the reservation the task was admitted
   /// with -- the memory estimate already counts this chunk -- rather than committing a second.
   virtual staged_vector_chunk stage_for_task(std::size_t i,
                                              ::cucascade::memory::memory_space& space,
-                                             rmm::cuda_stream_view stream)
+                                             ::cuda::stream_ref stream)
   {
     return stage(i, space, stream);
   }
@@ -358,7 +358,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// because reading the cluster column needs a memory space, which only a running task
   /// supplies.
   void ensure_cluster_index(::cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream,
+                            ::cuda::stream_ref stream,
                             rmm::device_async_resource_ref mr);
 
   /// Whether the build port is wired and its producing pipeline has finished. Always true on
@@ -368,7 +368,7 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// Read the corpus's `earlier_by` column onto the device on first use, as INT64 per pin row
   /// and, over lists, per layout row. Deferred out of init for the reason the cluster index is.
   void ensure_earlier_keys(::cucascade::memory::memory_space& space,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr);
 
   /// Peak bytes for one left batch's task: the accumulator, the partial being folded

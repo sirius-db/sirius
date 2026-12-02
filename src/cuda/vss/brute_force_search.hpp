@@ -220,7 +220,6 @@ knn_result gemm_int8_topk(
  * norms @p x_sq are borrowed for the call; cuVS computes the queries' norms. The products are
  * exact and summed in FP32, so the ranking is that of the rounded vectors: an FP32 re-score is
  * the caller's when the rounding matters. Returns exactly @p k columns per row, nearest first.
- * Requires NVIDIA/cuvs#3041 for k <= 64 to take the tensor-core path.
  */
 knn_result brute_force_f16_topk(
   raft::device_resources const& res,

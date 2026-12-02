@@ -114,7 +114,7 @@ cucascade::read_only_data_batch host_or_device_resident(
 std::optional<std::vector<std::unique_ptr<cudf::column>>> read_spilled_columns(
   cucascade::read_only_data_batch const& ro,
   std::vector<std::size_t> const& cols,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   auto const* disk = dynamic_cast<cucascade::disk_data_representation const*>(ro.get_data());
@@ -185,7 +185,7 @@ sirius_physical_vector_join_materialize::sirius_physical_vector_join_materialize
 std::vector<std::unique_ptr<cudf::column>>
 sirius_physical_vector_join_materialize::build_side_output_columns(
   std::size_t num_output_columns,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   ::cucascade::memory::memory_space& space)
 {
   // The fold numbered neighbour ids by walking this snapshot, so concatenating in the same
@@ -231,14 +231,14 @@ sirius_physical_vector_join_materialize::build_side_output_columns(
       }
     }
     ro = host_or_device_resident(
-      batch, std::move(ro), _sirius_ctx, ::cuda::stream_ref{stream.value()}, "a build-side batch");
+      batch, std::move(ro), _sirius_ctx, ::cuda::stream_ref{stream.get()}, "a build-side batch");
     if (ro.get_current_tier() == cucascade::memory::Tier::GPU) {
       auto const table = sirius::get_cudf_table_view(ro);
       for (std::size_t c = 0; c < num_output_columns; ++c) {
         parts[c].push_back(std::make_unique<cudf::column>(
           table.column(static_cast<cudf::size_type>(c + 1)), stream, mr));
       }
-      stream.synchronize();
+      stream.sync();
       continue;
     }
 
@@ -275,7 +275,7 @@ sirius_physical_vector_join_materialize::build_side_output_columns(
       parts[c].push_back(
         std::make_unique<cudf::column>(table.column(static_cast<cudf::size_type>(c)), stream, mr));
     }
-    stream.synchronize();
+    stream.sync();
   }
 
   std::vector<std::unique_ptr<cudf::column>> cols;
@@ -299,7 +299,7 @@ sirius_physical_vector_join_materialize::build_side_output_columns(
 std::vector<std::vector<cudf::column_view>>
 sirius_physical_vector_join_materialize::probe_side_output_views(
   std::size_t num_output_columns,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   ::cucascade::memory::memory_space& space)
 {
   auto const ids = _probe_side->batch_ids();
@@ -336,7 +336,7 @@ sirius_physical_vector_join_materialize::probe_side_output_views(
       }
     }
     ro = host_or_device_resident(
-      batch, std::move(ro), _sirius_ctx, ::cuda::stream_ref{stream.value()}, "a probe-side batch");
+      batch, std::move(ro), _sirius_ctx, ::cuda::stream_ref{stream.get()}, "a probe-side batch");
     cudf::table_view table;
     bool resident = false;
     if (ro.get_current_tier() == cucascade::memory::Tier::GPU) {
@@ -381,7 +381,7 @@ sirius_physical_vector_join_materialize::probe_side_output_views(
 }
 
 void sirius_physical_vector_join_materialize::ensure_initialized(
-  rmm::cuda_stream_view stream, ::cucascade::memory::memory_space& space)
+  ::cuda::stream_ref stream, ::cucascade::memory::memory_space& space)
 {
   std::lock_guard<std::mutex> lg(_init_mutex);
   if (_initialized) { return; }
@@ -451,7 +451,7 @@ void sirius_physical_vector_join_materialize::ensure_initialized(
 }
 
 std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_right_on_host(
-  cudf::column_view neighbors, rmm::cuda_stream_view stream, cucascade::memory::memory_space& space)
+  cudf::column_view neighbors, ::cuda::stream_ref stream, cucascade::memory::memory_space& space)
 {
   // Random reads of pinned host memory, one per value: cheap for thousands, slower than copying
   // chunks in for millions.
@@ -498,8 +498,8 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
                                   neighbors.data<std::int64_t>(),
                                   n * sizeof(std::int64_t),
                                   cudaMemcpyDeviceToHost,
-                                  stream.value()));
-    stream.synchronize();
+                                  stream.get()));
+    stream.sync();
   }
   // Each row's chunk and its row within it.
   std::vector<std::pair<std::size_t, std::int64_t>> where(n);
@@ -535,9 +535,9 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
                                     values.data(),
                                     values.size(),
                                     cudaMemcpyHostToDevice,
-                                    stream.value()));
+                                    stream.get()));
       // The next column reuses the host buffer.
-      stream.synchronize();
+      stream.sync();
     }
     out.push_back(std::move(column));
   }
@@ -545,7 +545,7 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
 }
 
 std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_right_from_pin(
-  cudf::column_view neighbors, rmm::cuda_stream_view stream, cucascade::memory::memory_space& space)
+  cudf::column_view neighbors, ::cuda::stream_ref stream, cucascade::memory::memory_space& space)
 {
   if (_right_pin->tier != cucascade::memory::Tier::GPU) {
     if (auto on_host = gather_right_on_host(neighbors, stream, space)) { return on_host; }
@@ -560,7 +560,7 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
                                 _right_chunk_ends.data(),
                                 _right_chunk_ends.size() * sizeof(std::int64_t),
                                 cudaMemcpyHostToDevice,
-                                stream.value()));
+                                stream.get()));
   auto const chunk_of   = cudf::upper_bound(cudf::table_view{{ends->view()}},
                                           cudf::table_view{{neighbors}},
                                             {cudf::order::ASCENDING},
@@ -581,8 +581,8 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
                                   needed_col->view().column(0).data<cudf::size_type>(),
                                   needed.size() * sizeof(cudf::size_type),
                                   cudaMemcpyDeviceToHost,
-                                  stream.value()));
-    stream.synchronize();
+                                  stream.get()));
+    stream.sync();
   }
   std::sort(needed.begin(), needed.end());
   // No neighbours still needs typed columns to gather nothing from.
@@ -603,7 +603,7 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::gather_rig
                                 shift.data(),
                                 shift.size() * sizeof(std::int64_t),
                                 cudaMemcpyHostToDevice,
-                                stream.value()));
+                                stream.get()));
   auto const shift_of = cudf::gather(cudf::table_view{{shifts->view()}},
                                      chunk_of->view(),
                                      cudf::out_of_bounds_policy::DONT_CHECK,
@@ -662,9 +662,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_materialize::get_next
 }
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_materialize::execute(
-  const operator_data& input_data, ::cuda::stream_ref stream_ref)
+  const operator_data& input_data, ::cuda::stream_ref stream)
 {
-  rmm::cuda_stream_view stream{stream_ref};
   nvtx3::scoped_range nvtx_range{"sirius_physical_vector_join_materialize::execute"};
 
   auto const& input        = dynamic_cast<const partitioned_operator_data&>(input_data);
@@ -686,7 +685,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_materialize::execute(
   input_batches.reserve(piece_ptrs.size());
   for (auto const& ptr : piece_ptrs) {
     input_batches.push_back(host_or_device_resident(
-      ptr, ptr->to_read_only(), _sirius_ctx, stream_ref, "a join output piece"));
+      ptr, ptr->to_read_only(), _sirius_ctx, stream, "a join output piece"));
   }
 
   if (input_batches.empty()) {
@@ -743,7 +742,7 @@ std::unique_ptr<cudf::table> sirius_physical_vector_join_materialize::materializ
   std::size_t partition_idx,
   cudf::table_view pairs,
   cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream)
+  ::cuda::stream_ref stream)
 {
   auto const mr                         = space.get_default_allocator();
   cudf::column_view const left_row_view = pairs.column(0);  // INT32 row index into the left batch

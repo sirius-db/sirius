@@ -163,7 +163,7 @@ class gpu_pinned_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& /*space*/,
-                            rmm::cuda_stream_view /*stream*/) override
+                            ::cuda::stream_ref /*stream*/) override
   {
     return staged_vector_chunk{_views.at(i), nullptr, nullptr};
   }
@@ -213,13 +213,13 @@ class host_pinned_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream) override
+                            ::cuda::stream_ref stream) override
   {
     return copy_in(i, space, stream, /*own_reservation=*/true);
   }
   staged_vector_chunk stage_for_task(std::size_t i,
                                      cucascade::memory::memory_space& space,
-                                     rmm::cuda_stream_view stream) override
+                                     ::cuda::stream_ref stream) override
   {
     return copy_in(i, space, stream, /*own_reservation=*/false);
   }
@@ -227,7 +227,7 @@ class host_pinned_chunk_source : public vector_chunk_source {
  private:
   staged_vector_chunk copy_in(std::size_t i,
                               cucascade::memory::memory_space& space,
-                              rmm::cuda_stream_view stream,
+                              ::cuda::stream_ref stream,
                               bool own_reservation)
   {
     auto const& chunk = _pin.host_chunks.at(i);
@@ -321,7 +321,7 @@ cudf::column_view read_spilled_column(cucascade::read_only_data_batch const& ro,
                                       std::size_t column,
                                       spilled_column_layout const& layout,
                                       rmm::device_buffer& buffer,
-                                      rmm::cuda_stream_view stream)
+                                      ::cuda::stream_ref stream)
 {
   auto const& path = dynamic_cast<cucascade::disk_data_representation const&>(*ro.get_data())
                        .get_disk_table()
@@ -438,13 +438,13 @@ class materialized_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream) override
+                            ::cuda::stream_ref stream) override
   {
     return resident(i, space, stream, /*own_reservation=*/true);
   }
   staged_vector_chunk stage_for_task(std::size_t i,
                                      cucascade::memory::memory_space& space,
-                                     rmm::cuda_stream_view stream) override
+                                     ::cuda::stream_ref stream) override
   {
     return resident(i, space, stream, /*own_reservation=*/false);
   }
@@ -452,7 +452,7 @@ class materialized_chunk_source : public vector_chunk_source {
  private:
   staged_vector_chunk resident(std::size_t i,
                                cucascade::memory::memory_space& space,
-                               rmm::cuda_stream_view stream,
+                               ::cuda::stream_ref stream,
                                bool own_reservation)
   {
     auto batch = fetch(_batch_ids.at(i));
@@ -580,9 +580,9 @@ class materialized_chunk_source : public vector_chunk_source {
         "[sirius_physical_vector_join_stream] build-side batch is on disk and no HOST memory "
         "space is available to restore it");
     }
-    std::ignore   = cucascade::data_batch::to_idle(std::move(ro));
-    auto prepared = pipeline::lock_and_prepare_batch(
-      batch, _host_space, ::cuda::stream_ref{rmm::cuda_stream_per_thread.value()});
+    std::ignore = cucascade::data_batch::to_idle(std::move(ro));
+    auto prepared =
+      pipeline::lock_and_prepare_batch(batch, _host_space, ::cuda::stream_ref{cudaStreamPerThread});
     if (!prepared) {
       throw std::runtime_error(
         "[sirius_physical_vector_join_stream] could not restore a disk-resident build batch");
@@ -625,7 +625,7 @@ class materialized_chunk_source : public vector_chunk_source {
 /// A pushed-down predicate's constant, as the cuDF scalar its column compares against.
 std::unique_ptr<cudf::scalar> predicate_scalar(duckdb::Value const& v,
                                                cudf::data_type type,
-                                               rmm::cuda_stream_view stream)
+                                               ::cuda::stream_ref stream)
 {
   switch (type.id()) {
     case cudf::type_id::BOOL8:
@@ -696,7 +696,7 @@ filtered_chunk filter_corpus_chunk(const scan_manager::pinned_entry& pin,
                                    vss::dataset_matrix_view vectors,
                                    std::int64_t row_base,
                                    cucascade::memory::memory_space& space,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    telemetry::batch_telemetry_info const& telemetry_info)
 {
@@ -740,7 +740,7 @@ filtered_chunk filter_corpus_chunk(const scan_manager::pinned_entry& pin,
                    stream);
   out.row_ids = std::move(kept->release()[1]);
   // The staged predicate columns are released on return; the mask read them.
-  stream.synchronize();
+  stream.sync();
   return out;
 }
 
@@ -749,7 +749,7 @@ filtered_chunk filter_corpus_chunk(const scan_manager::pinned_entry& pin,
 void copy_earlier_keys(cudf::column_view const& keys,
                        std::int64_t* out,
                        std::string const& name,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr)
 {
   if (!cudf::is_integral_not_bool(keys.type())) {
@@ -771,9 +771,9 @@ void copy_earlier_keys(cudf::column_view const& keys,
                                 view.data<std::int64_t>(),
                                 static_cast<std::size_t>(view.size()) * sizeof(std::int64_t),
                                 cudaMemcpyDeviceToDevice,
-                                stream.value()));
+                                stream.get()));
   // The caller drops the staged chunk, and this drops the widened copy, once it returns.
-  stream.synchronize();
+  stream.sync();
 }
 
 /// Whether the GEMM-ranked kernels replace cuVS where they can; SIRIUS_VSS_GEMM_TOPK=0 is the
@@ -840,7 +840,7 @@ void ensure_device_headroom(duckdb::SiriusContext* ctx,
 /// Keeping the last few in flight is what lets a corpus larger than the pool stream at all.
 class borrow_window {
  public:
-  explicit borrow_window(rmm::cuda_stream_view stream) : _stream(stream) {}
+  explicit borrow_window(::cuda::stream_ref stream) : _stream(stream) {}
   borrow_window(const borrow_window&)            = delete;
   borrow_window& operator=(const borrow_window&) = delete;
   ~borrow_window()
@@ -854,7 +854,7 @@ class borrow_window {
   {
     cudaEvent_t done = nullptr;
     CUDF_CUDA_TRY(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-    CUDF_CUDA_TRY(cudaEventRecord(done, _stream.value()));
+    CUDF_CUDA_TRY(cudaEventRecord(done, _stream.get()));
     _held.push_back(held{done, std::move(reader)});
     while (_held.size() > kInFlight) {
       release_front();
@@ -877,7 +877,7 @@ class borrow_window {
     _held.pop_front();
   }
 
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   std::deque<held> _held;
 };
 
@@ -915,7 +915,7 @@ class cluster_lists_chunk_source : public vector_chunk_source {
 
   staged_vector_chunk stage(std::size_t i,
                             cucascade::memory::memory_space& space,
-                            rmm::cuda_stream_view stream) override
+                            ::cuda::stream_ref stream) override
   {
     auto const rows    = static_cast<std::int64_t>(chunk_rows(i));
     auto const first   = static_cast<std::int64_t>(i) * _lists.chunk_rows;
@@ -974,7 +974,7 @@ class cluster_lists_chunk_source : public vector_chunk_source {
     // Synchronous like the pin converter: the caller overlaps "host waits on this copy" with
     // the compute it already issued, and the view must be complete before it is searched. It is
     // also what lets the byte staging buffer go at the end of this call.
-    stream.synchronize();
+    stream.sync();
     auto view = list_view(static_cast<const float*>(buffer->data()), rows);
     staged_vector_chunk staged{view, nullptr, std::move(reservation)};
     staged.buffer = std::move(buffer);
@@ -1014,8 +1014,8 @@ class cluster_lists_chunk_source : public vector_chunk_source {
 staged_vector_chunk stage_for_fold(vector_chunk_source& source,
                                    std::size_t j,
                                    cucascade::memory::memory_space& space,
-                                   rmm::cuda_stream_view stage_on,
-                                   rmm::cuda_stream_view stream)
+                                   ::cuda::stream_ref stage_on,
+                                   ::cuda::stream_ref stream)
 {
   try {
     return source.stage(j, space, stage_on);
@@ -1497,7 +1497,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::get_next_task
 //===----------------------------------------------------------------------===//
 void sirius_physical_vector_join_stream::ensure_cluster_index(
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> const lock(_op_mutex);
@@ -1627,8 +1627,8 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
                                   labels_view.data<std::int32_t>(),
                                   rows * sizeof(std::int32_t),
                                   cudaMemcpyDeviceToHost,
-                                  stream.value()));
-    stream.synchronize();
+                                  stream.get()));
+    stream.sync();
     row_base += static_cast<std::int64_t>(rows);
 
     // A chunk is read as runs of one cluster each, and a cluster may come as several runs --
@@ -1702,8 +1702,8 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
                                     values.data<float>(),
                                     nvals * sizeof(float),
                                     cudaMemcpyDeviceToHost,
-                                    stream.value()));
-      stream.synchronize();
+                                    stream.get()));
+      stream.sync();
       for (auto const value : host_centroids) {
         std::uint32_t bits;
         std::memcpy(&bits, &value, sizeof(bits));
@@ -1725,7 +1725,7 @@ void sirius_physical_vector_join_stream::ensure_cluster_index(
 
 void sirius_physical_vector_join_stream::ensure_earlier_keys(
   ::cucascade::memory::memory_space& space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   std::lock_guard<std::mutex> const lock(_op_mutex);
@@ -1795,8 +1795,8 @@ void sirius_physical_vector_join_stream::ensure_earlier_keys(
     // would drop pairs otherwise.
     std::vector<std::int64_t> host(static_cast<std::size_t>(_right_total_rows));
     CUDF_CUDA_TRY(
-      cudaMemcpyAsync(host.data(), layout_keys, bytes, cudaMemcpyDefault, stream.value()));
-    stream.synchronize();
+      cudaMemcpyAsync(host.data(), layout_keys, bytes, cudaMemcpyDefault, stream.get()));
+    stream.sync();
     bool ascending = true;
     for (std::size_t c = 0; ascending && c + 1 < _lists->offsets.size(); ++c) {
       auto const first = host.begin() + _lists->offsets[c];
@@ -1811,9 +1811,8 @@ void sirius_physical_vector_join_stream::ensure_earlier_keys(
 }
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
-  const operator_data& input_data, ::cuda::stream_ref stream_ref)
+  const operator_data& input_data, ::cuda::stream_ref stream)
 {
-  rmm::cuda_stream_view stream{stream_ref};
   nvtx3::scoped_range nvtx_range{"sirius_physical_vector_join_stream::execute"};
   {
     std::lock_guard<std::mutex> lg(_op_mutex);
@@ -2102,8 +2101,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                       probe_keys->data(),
                                       host.size() * sizeof(std::int64_t),
                                       cudaMemcpyDeviceToHost,
-                                      stream.value()));
-        stream.synchronize();
+                                      stream.get()));
+        stream.sync();
         probe_key_max = *std::max_element(host.begin(), host.end());
       }
       earlier_cut = _layout_key_host.data();
@@ -2187,7 +2186,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     auto phase_t0  = std::chrono::steady_clock::now();
     auto phase     = [&](const char* name) {
       if (!dbg) { return; }
-      stream.synchronize();
+      stream.sync();
       auto const now = std::chrono::steady_clock::now();
       std::fprintf(
         stderr,
@@ -2246,8 +2245,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                   assignment.cluster_ids->view().data<std::int32_t>(),
                                   host_edges.size() * sizeof(std::int32_t),
                                   cudaMemcpyDeviceToHost,
-                                  stream.value()));
-    stream.synchronize();
+                                  stream.get()));
+    stream.sync();
     std::vector<bool> wanted(static_cast<std::size_t>(_n_clusters), false);
     std::vector<std::int64_t> edge_begin(static_cast<std::size_t>(_n_clusters) + 1, 0);
     for (std::int64_t r = 0; r < n_left; ++r) {
@@ -2368,7 +2367,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     // compute, exactly as in the exhaustive fold below.
     std::optional<rmm::cuda_stream> staging_stream;
     if (_corpus->is_streaming()) { staging_stream.emplace(); }
-    auto const stage_on = staging_stream ? staging_stream->view() : stream;
+    auto const stage_on = staging_stream ? *staging_stream : stream;
     borrow_window borrowed{stream};
     auto release_staged = [&](staged_vector_chunk& chunk) {
       if (chunk.owner) {
@@ -2413,16 +2412,15 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     std::optional<rmm::device_uvector<float>> probe_code_error, rotated_probe;
     if (int8_search && !codes_int8) {
       rmm::device_uvector<unsigned long long> non_bytes(1, stream, mr);
-      CUDF_CUDA_TRY(
-        cudaMemsetAsync(non_bytes.data(), 0, sizeof(unsigned long long), stream.value()));
+      CUDF_CUDA_TRY(cudaMemsetAsync(non_bytes.data(), 0, sizeof(unsigned long long), stream.get()));
       vss::count_non_uint8(search_queries.data_handle(), n_left * dim, non_bytes.data(), stream);
       unsigned long long non_bytes_host = 0;
       CUDF_CUDA_TRY(cudaMemcpyAsync(&non_bytes_host,
                                     non_bytes.data(),
                                     sizeof(non_bytes_host),
                                     cudaMemcpyDeviceToHost,
-                                    stream.value()));
-      stream.synchronize();
+                                    stream.get()));
+      stream.sync();
       int8_search = non_bytes_host == 0;
     }
     if (int8_search) {
@@ -2644,7 +2642,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     double rescore_seconds = 0, take_seconds = 0;
     auto debug_mark = [&] {
       if (!dbg) { return std::chrono::steady_clock::time_point{}; }
-      stream.synchronize();
+      stream.sync();
       return std::chrono::steady_clock::now();
     };
     auto flush = [&] {
@@ -2657,7 +2655,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
       auto const* c_dist = candidates->distances.data();
       auto const done    = [&] {
         CUDF_CUDA_TRY(
-          cudaMemsetAsync(candidates->count.data(), 0, sizeof(unsigned long long), stream.value()));
+          cudaMemsetAsync(candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
         pending = 0;
         if (dbg) { rescore_seconds += std::chrono::duration<double>(debug_mark() - t0).count(); }
       };
@@ -2816,7 +2814,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
           note_radius_part(pairs);
         }
         CUDF_CUDA_TRY(
-          cudaMemsetAsync(candidates->count.data(), 0, sizeof(unsigned long long), stream.value()));
+          cudaMemsetAsync(candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
         pending = 0;
         if (dbg) { take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
         return;
@@ -2832,7 +2830,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                   mr);
       refresh_code_limit(bound->data());
       CUDF_CUDA_TRY(
-        cudaMemsetAsync(candidates->count.data(), 0, sizeof(unsigned long long), stream.value()));
+        cudaMemsetAsync(candidates->count.data(), 0, sizeof(unsigned long long), stream.get()));
       pending = 0;
       if (dbg) { take_seconds += std::chrono::duration<double>(debug_mark() - t1).count(); }
     };
@@ -2900,14 +2898,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     auto read_count = [&] {
       unsigned long long total = 0;
       CUDF_CUDA_TRY(cudaMemcpyAsync(
-        &total, candidates->count.data(), sizeof(total), cudaMemcpyDeviceToHost, stream.value()));
-      stream.synchronize();
+        &total, candidates->count.data(), sizeof(total), cudaMemcpyDeviceToHost, stream.get()));
+      stream.sync();
       return static_cast<std::int64_t>(total);
     };
     auto rollback = [&] {
       auto const keep = static_cast<unsigned long long>(pending);
       CUDF_CUDA_TRY(cudaMemcpyAsync(
-        candidates->count.data(), &keep, sizeof(keep), cudaMemcpyHostToDevice, stream.value()));
+        candidates->count.data(), &keep, sizeof(keep), cudaMemcpyHostToDevice, stream.get()));
     };
     auto check_group = [&] {
       if (group.empty()) { return; }
@@ -2992,12 +2990,12 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
             static_cast<std::size_t>(static_cast<std::int64_t>(j) * _lists->chunk_rows) * 4,
           static_cast<std::size_t>(rows) * 4,
           cudaMemcpyDefault,
-          stage_on.value()));
+          stage_on.get()));
       }
       // As the chunk sources do: the host waits on the copy while the device runs what the
       // previous chunk issued, and the copy is complete before anything reads it. The read lock
       // ends with it.
-      stage_on.synchronize();
+      stage_on.sync();
       staged_vector_chunk staged{cudf::column_view{}, nullptr, std::move(reservation)};
       staged.buffer = std::move(buffer);
       return staged;
@@ -3064,38 +3062,29 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
         count[static_cast<std::size_t>(r)] =
           static_cast<std::int32_t>(seed_rows(_lists->offsets[c + 1] - lo));
       }
-      if (f16_bounded && one_sample && n_left > 0) {
-        // One sample for every probe row: cuVS half brute force over it runs on the tensor cores,
-        // 4-5x (d=96) to 25-33x (d=768) faster than seed_bound_f16's warp per probe row on an
-        // H100 (16K-1M probe rows, 1024-row sample, k = 10 and 64), with the same seeds. With
-        // several clusters it would take a cuVS call per cluster (~20 us each), so those stay on
-        // seed_bound_f16. float16_seed_upper_bound below allows any FP32 summation order, and cuVS
-        // clamping a negative distance to 0 only raises the seed.
-        if (count[0] < k_join) {
-          // As seed_bound_f16: a sample smaller than k seeds nothing.
-          vss::fill_bound(bound->data(), n_left, std::numeric_limits<float>::infinity(), stream);
-        } else {
-          auto const* x =
-            static_cast<std::uint16_t const*>(_lists->device_vectors->data()) + first[0] * dim;
-          auto const* x_sq = static_cast<float const*>(_lists->row_sq_f32->data()) + first[0];
-          // Probe rows in chunks keep the k-column outputs to ~50 MB.
-          constexpr std::int64_t seed_chunk = 65536;
-          for (std::int64_t q0 = 0; q0 < n_left; q0 += seed_chunk) {
-            auto const rows = std::min(seed_chunk, n_left - q0);
-            auto const knn  = vss::brute_force_f16_topk(res,
-                                                       x,
-                                                       x_sq,
-                                                       count[0],
-                                                       probe_f16->data() + q0 * dim,
-                                                       rows,
-                                                       dim,
-                                                       k_join,
-                                                       /*take_sqrt=*/false,
-                                                       mr);
-            CUDF_EXPECTS(knn.k == k_join, "FP16 seed: cuVS returned the wrong number of columns");
-            vss::kth_distance_bound(
-              knn.distances->view().data<float>(), rows, k_join, bound->data() + q0, stream);
-          }
+      if (f16_bounded && one_sample && n_left > 0 && count[0] >= k_join) {
+        // One cuVS half brute-force call over the shared sample, on the tensor cores, instead of
+        // seed_bound_f16's warp per probe row. Several clusters would take a call each, so those
+        // stay on seed_bound_f16. cuVS clamping a negative distance to 0 only raises the seed.
+        auto const* x =
+          static_cast<std::uint16_t const*>(_lists->device_vectors->data()) + first[0] * dim;
+        auto const* x_sq = static_cast<float const*>(_lists->row_sq_f32->data()) + first[0];
+        // Probe rows go in chunks to bound the k-column outputs.
+        constexpr std::int64_t seed_chunk = 65536;
+        for (std::int64_t q0 = 0; q0 < n_left; q0 += seed_chunk) {
+          auto const rows = std::min(seed_chunk, n_left - q0);
+          auto const knn  = vss::brute_force_f16_topk(res,
+                                                     x,
+                                                     x_sq,
+                                                     count[0],
+                                                     probe_f16->data() + q0 * dim,
+                                                     rows,
+                                                     dim,
+                                                     k_join,
+                                                     /*take_sqrt=*/false,
+                                                     mr);
+          vss::kth_distance_bound(
+            knn.distances->view().data<float>(), rows, k_join, bound->data() + q0, stream);
         }
       } else {
         // Probe rows by nearest cluster, so the kernel reads one cluster's sample at a time.
@@ -3117,19 +3106,19 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                       order.data(),
                                       order.size() * sizeof(std::int64_t),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
+                                      stream.get()));
         rmm::device_uvector<std::int64_t> first_d(first.size(), stream, mr);
         rmm::device_uvector<std::int32_t> count_d(count.size(), stream, mr);
         CUDF_CUDA_TRY(cudaMemcpyAsync(first_d.data(),
                                       first.data(),
                                       first.size() * sizeof(std::int64_t),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
+                                      stream.get()));
         CUDF_CUDA_TRY(cudaMemcpyAsync(count_d.data(),
                                       count.data(),
                                       count.size() * sizeof(std::int32_t),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
+                                      stream.get()));
         if (f16_bounded) {
           vss::seed_bound_f16(static_cast<std::uint16_t const*>(_lists->device_vectors->data()),
                               static_cast<float const*>(_lists->row_sq_f32->data()),
@@ -3156,14 +3145,6 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                static_cast<int>(k_join),
                                bound->data(),
                                stream);
-          if (codes_int8) {
-            vss::int8_seed_upper_bound(bound->data(),
-                                       probe_code_error->data(),
-                                       _lists->code_error,
-                                       _lists->code_scale,
-                                       n_left,
-                                       stream);
-          }
         }
       }
       if (f16_bounded) {
@@ -3175,6 +3156,13 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                       dim,
                                       n_left,
                                       stream);
+      } else if (codes_int8) {
+        vss::int8_seed_upper_bound(bound->data(),
+                                   probe_code_error->data(),
+                                   _lists->code_error,
+                                   _lists->code_scale,
+                                   n_left,
+                                   stream);
       }
       if (rescore) {
         code_limit.emplace(static_cast<std::size_t>(n_left), stream, mr);
@@ -3310,7 +3298,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                       tasks.data(),
                                       tasks.size() * sizeof(vss::nearest_task),
                                       cudaMemcpyHostToDevice,
-                                      stream.value()));
+                                      stream.get()));
         bool const f16 = !int8_search;
         vss::nearest_cluster_topk(
           device_tasks.data(),
@@ -3396,7 +3384,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                         bases.data(),
                                         bases.size() * sizeof(float const*),
                                         cudaMemcpyHostToDevice,
-                                        stream.value()));
+                                        stream.get()));
           if (sweep == 1) {
             // The chunk as the FLOAT16 lists would hold it: rounded rows, their norms, and the
             // largest rounding error and norm, which this chunk's filter limit allows for.
@@ -3404,7 +3392,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
             scan_sqf.emplace(static_cast<std::size_t>(chunk_n), stream, mr);
             rmm::device_uvector<unsigned int> maxima(2, stream, mr);
             CUDF_CUDA_TRY(
-              cudaMemsetAsync(maxima.data(), 0, 2 * sizeof(unsigned int), stream.value()));
+              cudaMemsetAsync(maxima.data(), 0, 2 * sizeof(unsigned int), stream.get()));
             vss::narrow_to_float16(chunk_data, chunk_n * dim, scan_f16_rows->data(), stream);
             vss::half_rows_norms(chunk_data,
                                  scan_f16_rows->data(),
@@ -3417,8 +3405,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                                  stream);
             unsigned int bits[2] = {0, 0};
             CUDF_CUDA_TRY(cudaMemcpyAsync(
-              bits, maxima.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.value()));
-            stream.synchronize();
+              bits, maxima.data(), sizeof(bits), cudaMemcpyDeviceToHost, stream.get()));
+            stream.sync();
             float max_sq = 0;
             std::memcpy(&row_half_error, &bits[0], sizeof(float));
             std::memcpy(&max_sq, &bits[1], sizeof(float));
@@ -3786,7 +3774,7 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
     // the corpus actually streams; a GPU-tier pin stages nothing.
     std::optional<rmm::cuda_stream> staging_stream;
     if (_corpus->is_streaming()) { staging_stream.emplace(); }
-    auto const stage_on = staging_stream ? staging_stream->view() : stream;
+    auto const stage_on = staging_stream ? *staging_stream : stream;
 
     auto prefetched = n_chunks > 0 ? stage_for_fold(*_corpus, 0, *mem_space, stage_on, stream)
                                    : staged_vector_chunk{};

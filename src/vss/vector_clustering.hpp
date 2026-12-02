@@ -23,8 +23,9 @@
 
 #include <raft/core/device_resources.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cuvs/distance/distance.hpp>
 
@@ -135,7 +136,7 @@ struct strided_rows {
 [[nodiscard]] std::unique_ptr<cudf::column> sample_vector_rows(cudf::column_view const& vectors,
                                                                std::int64_t take,
                                                                std::uint64_t seed,
-                                                               rmm::cuda_stream_view stream,
+                                                               ::cuda::stream_ref stream,
                                                                rmm::device_async_resource_ref mr);
 
 /**
@@ -162,7 +163,7 @@ struct strided_rows {
   std::vector<cudf::column_view> const& chunks,
   std::int64_t dim,
   clustering_spec const& spec,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /**
@@ -190,7 +191,7 @@ struct strided_rows {
                                                      assignment_spec const& spec,
                                                      std::int64_t row_id_base,
                                                      cuvs::distance::DistanceType metric,
-                                                     rmm::cuda_stream_view stream,
+                                                     ::cuda::stream_ref stream,
                                                      rmm::device_async_resource_ref mr);
 
 /**

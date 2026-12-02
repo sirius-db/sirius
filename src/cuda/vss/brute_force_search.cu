@@ -35,7 +35,6 @@
 #include <cuvs/neighbors/brute_force.hpp>
 
 #include <cstdlib>
-#include <optional>
 #include <string_view>
 
 namespace sirius::vss {
@@ -82,7 +81,7 @@ void trim_to_k(std::unique_ptr<cudf::column>& neighbors_col,
                int64_t n_queries,
                int64_t k,
                int64_t k_search,
-               rmm::cuda_stream_view stream,
+               ::cuda::stream_ref stream,
                rmm::device_async_resource_ref mr)
 {
   auto const kept = column_size(n_queries * k, "vector search top-k");
@@ -275,7 +274,7 @@ knn_result brute_force_f16_topk(raft::device_resources const& res,
   bf::index<half, float> const index{
     res,
     raft::make_device_matrix_view<const half, int64_t>(reinterpret_cast<half const*>(x), n, d),
-    std::make_optional(raft::make_device_vector_view<const float, int64_t>(x_sq, n)),
+    raft::make_device_vector_view<const float, int64_t>(x_sq, n),
     metric};
   bf::search(
     res,

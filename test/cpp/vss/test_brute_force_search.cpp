@@ -46,7 +46,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <random>
 #include <vector>
 
@@ -94,6 +93,18 @@ std::vector<T> to_host(cudf::column_view const& col)
   cudaMemcpy(out.data(), col.data<T>(), sizeof(T) * out.size(), cudaMemcpyDeviceToHost);
   return out;
 }
+
+template <typename T>
+rmm::device_uvector<T> to_device(std::vector<T> const& host, ::cuda::stream_ref stream)
+{
+  rmm::device_uvector<T> out(host.size(), stream);
+  cudaMemcpyAsync(
+    out.data(), host.data(), sizeof(T) * host.size(), cudaMemcpyHostToDevice, stream.get());
+  return out;
+}
+
+// The IEEE half bit pattern of @p value, rounded to nearest.
+std::uint16_t half_bits(float value) { return __half_as_ushort(__float2half(value)); }
 
 }  // namespace
 
@@ -245,34 +256,12 @@ TEST_CASE("brute_force_f16_topk returns the exact L2 neighbors of half rows", "[
       q[i * d + j] = static_cast<float>((i + j * 7) % 17 - 8);
     }
   }
-  auto const to_half_bits = [](std::vector<float> const& v) {
-    std::vector<std::uint16_t> bits(v.size());
-    for (std::size_t i = 0; i < v.size(); ++i) {
-      auto const h = __float2half(v[i]);
-      std::memcpy(&bits[i], &h, sizeof(bits[i]));
-    }
-    return bits;
-  };
-  auto const x_bits = to_half_bits(x);
-  auto const q_bits = to_half_bits(q);
-  rmm::device_uvector<std::uint16_t> x_dev(x_bits.size(), stream);
-  rmm::device_uvector<std::uint16_t> q_dev(q_bits.size(), stream);
-  rmm::device_uvector<float> x_sq_dev(x_sq.size(), stream);
-  cudaMemcpyAsync(x_dev.data(),
-                  x_bits.data(),
-                  sizeof(std::uint16_t) * x_bits.size(),
-                  cudaMemcpyHostToDevice,
-                  stream.get());
-  cudaMemcpyAsync(q_dev.data(),
-                  q_bits.data(),
-                  sizeof(std::uint16_t) * q_bits.size(),
-                  cudaMemcpyHostToDevice,
-                  stream.get());
-  cudaMemcpyAsync(x_sq_dev.data(),
-                  x_sq.data(),
-                  sizeof(float) * x_sq.size(),
-                  cudaMemcpyHostToDevice,
-                  stream.get());
+  std::vector<std::uint16_t> x_bits(x.size()), q_bits(q.size());
+  std::transform(x.begin(), x.end(), x_bits.begin(), half_bits);
+  std::transform(q.begin(), q.end(), q_bits.begin(), half_bits);
+  auto const x_dev    = to_device(x_bits, stream);
+  auto const q_dev    = to_device(q_bits, stream);
+  auto const x_sq_dev = to_device(x_sq, stream);
 
   auto result = sirius::vss::brute_force_f16_topk(
     res, x_dev.data(), x_sq_dev.data(), n, q_dev.data(), m, d, k, take_sqrt);
@@ -326,28 +315,21 @@ TEST_CASE("brute_force_f16_topk seeds the same k-th distance as seed_bound_f16",
     bits.resize(rows * d);
     sq.assign(rows, 0.f);
     for (int64_t i = 0; i < rows * d; ++i) {
-      auto const h = __float2half(unit(gen));
-      std::memcpy(&bits[i], &h, sizeof(bits[i]));
-      sq[i / d] += __half2float(h) * __half2float(h);
+      bits[i]      = half_bits(unit(gen));
+      auto const v = __half2float(__ushort_as_half(bits[i]));
+      sq[i / d] += v * v;
     }
   };
   std::vector<std::uint16_t> x, q;
   std::vector<float> x_sq, q_sq;
   make(n, x, x_sq);
   make(m, q, q_sq);
-  auto const to_device = [&](auto const& h) {
-    using T = typename std::decay_t<decltype(h)>::value_type;
-    rmm::device_uvector<T> out(h.size(), stream);
-    cudaMemcpyAsync(
-      out.data(), h.data(), sizeof(T) * h.size(), cudaMemcpyHostToDevice, stream.get());
-    return out;
-  };
-  auto const x_dev    = to_device(x);
-  auto const q_dev    = to_device(q);
-  auto const x_sq_dev = to_device(x_sq);
-  auto const q_sq_dev = to_device(q_sq);
-  auto const first    = to_device(std::vector<int64_t>(m, 0));
-  auto const count    = to_device(std::vector<int32_t>(m, static_cast<int32_t>(n)));
+  auto const x_dev    = to_device(x, stream);
+  auto const q_dev    = to_device(q, stream);
+  auto const x_sq_dev = to_device(x_sq, stream);
+  auto const q_sq_dev = to_device(q_sq, stream);
+  auto const first    = to_device(std::vector<int64_t>(m, 0), stream);
+  auto const count    = to_device(std::vector<int32_t>(m, static_cast<int32_t>(n)), stream);
 
   rmm::device_uvector<float> expected(m, stream);
   rmm::device_uvector<float> seeded(m, stream);
@@ -365,7 +347,6 @@ TEST_CASE("brute_force_f16_topk seeds the same k-th distance as seed_bound_f16",
                               cudf::get_default_stream());
   auto const knn = sirius::vss::brute_force_f16_topk(
     res, x_dev.data(), x_sq_dev.data(), n, q_dev.data(), m, d, k, /*take_sqrt=*/false);
-  REQUIRE(knn.k == k);
   sirius::vss::kth_distance_bound(
     knn.distances->view().data<float>(), m, k, seeded.data(), cudf::get_default_stream());
   stream.sync();

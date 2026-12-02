@@ -16,9 +16,10 @@
 
 #pragma once
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstdint>
 
@@ -37,7 +38,7 @@ void gather_rows(float const* src,
                  int64_t const* rows,
                  int64_t m,
                  float* out,
-                 rmm::cuda_stream_view stream);
+                 ::cuda::stream_ref stream);
 
 /**
  * @brief Fold one slice's per-row top-k into a running [n x k] accumulator, in place.
@@ -59,7 +60,7 @@ void fold_topk_rows(float* acc_distances,
                     int64_t const* rows,
                     int64_t m,
                     int64_t id_base,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     int64_t const* id_map = nullptr);
 
 /// Probe rows one task of nearest_cluster_topk serves, one warp each.
@@ -98,7 +99,7 @@ void nearest_cluster_topk(nearest_task const* tasks,
                           int64_t k,
                           float* acc_distances,
                           int64_t* acc_neighbors,
-                          rmm::cuda_stream_view stream);
+                          ::cuda::stream_ref stream);
 
 /**
  * @brief Map a slice's radius edges back to probe rows and corpus rows, in place of a cast.
@@ -112,7 +113,7 @@ void remap_radius_edges(int64_t const* query_rows,
                         int64_t* neighbors,
                         int64_t n_edges,
                         int64_t id_base,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         int64_t const* id_map = nullptr);
 
 // A threshold join may be asked for less than every pair within the radius: only the pairs whose
@@ -149,7 +150,7 @@ kept_pairs take_pairs(int32_t const* rows,
                       float max_distance,
                       int64_t const* id_map,
                       bool take_sqrt,
-                      rmm::cuda_stream_view stream,
+                      ::cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr);
 
 // A best-match join keeps, per probe row, only its nearest corpus row within the radius. The
@@ -160,7 +161,7 @@ kept_pairs take_pairs(int32_t const* rows,
 void best_match_reset(uint32_t* best_order,
                       int64_t* best_ids,
                       int64_t n_rows,
-                      rmm::cuda_stream_view stream);
+                      ::cuda::stream_ref stream);
 
 /**
  * @brief Fold @p n pairs into each probe row's best match.
@@ -181,7 +182,7 @@ void best_match_fold(int32_t const* rows,
                      uint32_t* scratch,
                      int64_t n_rows,
                      float* bound,
-                     rmm::cuda_stream_view stream);
+                     ::cuda::stream_ref stream);
 
 /**
  * @brief winner[r] = the index of row r's pair with the smallest distance among the @p n pairs
@@ -199,7 +200,7 @@ void best_match_winners(int32_t const* rows,
                         uint32_t* scratch,
                         int64_t* winner,
                         int64_t n_rows,
-                        rmm::cuda_stream_view stream);
+                        ::cuda::stream_ref stream);
 
 /**
  * @brief The winners (@p winners) or, without it, every other pair that @p keys keep and
@@ -213,7 +214,7 @@ kept_pairs best_match_take(int32_t const* rows,
                            float const* limit,
                            int64_t const* winner,
                            bool winners,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr);
 
 /**
@@ -226,7 +227,7 @@ kept_pairs best_match_emit(uint32_t const* best_order,
                            int64_t n_rows,
                            int64_t const* id_map,
                            bool take_sqrt,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::vss
