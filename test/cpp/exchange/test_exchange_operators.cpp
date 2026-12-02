@@ -241,6 +241,11 @@ struct stub_operator : sirius::op::sirius_physical_operator {
   {
     return sirius::OrderPreservationType::NO_ORDER;
   }
+  [[nodiscard]] bool observes_pushed_gpu_batches(std::string_view) const override
+  {
+    return observes_gpu;
+  }
+  bool observes_gpu = false;
 };
 
 }  // namespace
@@ -714,6 +719,50 @@ TEST_CASE("an exchange source queues arrivals where they can be spilled, while i
   REQUIRE(source.get_next_task_input_data() != nullptr);
   sink.finalize_operator();
   CHECK(source.all_ports_empty());
+}
+
+TEST_CASE("an exchange source alone in its pipeline leaves an arrival in the tier it is in",
+          "[exchange][operators]")
+{
+  ranks c(1);
+  rmm::cuda_stream stream;
+  // The tier of an arrival that was moved to host memory, once the source's task has prepared its
+  // input.
+  enum class shape { alone, operator_behind, observed };
+  auto const tier_after_prepare = [&](stream_id id, shape plan) {
+    sirius_physical_exchange_source source(key_value_types(), 0, c.all[0].service, id, {0}, false);
+    sirius_physical_exchange_sink sink(
+      key_value_types(), 0, c.all[0].service, id, exchange_spec{.routing = mode::broadcast});
+    stub_operator next{sirius::op::SiriusPhysicalOperatorType::PROJECTION, key_value_types(), 0};
+    auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(
+      sirius::pipeline::pipeline_build_context{nullptr, true});
+    sirius::pipeline::sirius_pipeline_build_state build;
+    build.add_pipeline_operator(*pipeline, source);
+    if (plan == shape::operator_behind) { build.add_pipeline_operator(*pipeline, next); }
+    source.set_pipeline(pipeline);
+    if (plan == shape::observed) {
+      next.observes_gpu = true;
+      source.add_next_port_after_sink({&next, "default"});
+    }
+
+    sink_batch(sink, key_value_batch(0, 0));
+    auto input = source.get_next_task_input_data();
+    REQUIRE(input != nullptr);
+    auto& data = dynamic_cast<pipelineable_operator_data&>(*input);
+    REQUIRE(data.get_data_batches().size() == 1);
+    data.get_data_batches()[0]->to_mutable().convert_to<cucascade::host_data_representation>(
+      sirius::converter_registry::get(), env().host, stream);
+    data.prepare_for_processing(env().gpu, stream);
+    auto const tier = data.get_data_batches()[0]->to_read_only().get_data()->get_current_tier();
+    sink.finalize_operator();
+    return tier;
+  };
+  // Alone, the source's task only passes the batch to the next operator's port.
+  CHECK(tier_after_prepare(17, shape::alone) == Tier::HOST);
+  // An operator behind the source in the same task reads the batch on the GPU.
+  CHECK(tier_after_prepare(18, shape::operator_behind) == Tier::GPU);
+  // So does a consumer that reads each batch as it is pushed to its port.
+  CHECK(tier_after_prepare(19, shape::observed) == Tier::GPU);
 }
 
 TEST_CASE("an aborted query fails its streams on every rank, and only its streams",

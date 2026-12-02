@@ -776,6 +776,13 @@ class sirius_physical_operator {
     return {};
   }
 
+  /// Whether on_input_batch_pushed() reads a batch pushed to @p port_id as a GPU table. A producer
+  /// that could pass on a batch from another tier brings it to the GPU first. Default: no.
+  [[nodiscard]] virtual bool observes_pushed_gpu_batches(std::string_view /*port_id*/) const
+  {
+    return false;
+  }
+
   /// Whether so much input is waiting on @p port_id that its producer should be given no further
   /// task for now. The task creator asks before every task it creates for the producing
   /// pipeline. An operator that answers true must call `task_creator::schedule(this)` whenever a

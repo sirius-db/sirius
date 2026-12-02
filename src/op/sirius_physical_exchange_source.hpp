@@ -131,6 +131,11 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// Unordered: queues arrivals in the port's repository from now on. Under the state mutex.
   void bind_repository();
 
+  /// Whether a task of this source only passes its batches to the next operator's port: the source
+  /// is alone in its pipeline, restores no deferred column, and no consumer reads a pushed batch
+  /// as a GPU table. Such a task leaves each batch in the tier it is in.
+  [[nodiscard]] bool forwards_in_place() const;
+
   std::shared_ptr<exchange::exchange_service> _service;
   exchange::stream_id _stream;
   std::shared_ptr<state> _state;

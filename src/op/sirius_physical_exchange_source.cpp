@@ -381,7 +381,27 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_in
       make_data_batch(std::move(empty), *empty_on, cudf::get_default_stream(), batch_telemetry()));
   }
   if (batches.empty()) { return nullptr; }
-  return std::make_unique<pipelineable_operator_data>(std::move(batches));
+  auto input = std::make_unique<pipelineable_operator_data>(std::move(batches));
+  // An arrival that landed in host memory because the GPU was full stays there until its
+  // consumer's task reads it. Brought to the GPU by this task, it is evicted again before then,
+  // and on a full GPU this task retries while this rank's senders wait behind it.
+  input->set_materialize_on_gpu(!forwards_in_place());
+  return input;
+}
+
+bool sirius_physical_exchange_source::forwards_in_place() const
+{
+  std::shared_ptr<pipeline::sirius_pipeline> pipeline;
+  {
+    std::lock_guard lock{_state->mutex};
+    pipeline = _state->pipeline.lock();
+  }
+  if (!pipeline || !port_directive().empty()) { return false; }
+  auto const operators = pipeline->get_operators();
+  if (operators.size() != 1 || &operators.front().get() != this) { return false; }
+  return std::ranges::none_of(next_port_after_sink, [](auto const& next) {
+    return next.next_operator->observes_pushed_gpu_batches(next.next_operator_port_name);
+  });
 }
 
 std::unique_ptr<operator_data> sirius_physical_exchange_source::execute(
@@ -394,7 +414,8 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::execute(
 std::size_t sirius_physical_exchange_source::no_history_peak_memory_estimate(
   const input_stats& stats) const
 {
-  return stats.bytes;
+  // Zero would be read as "no estimate" and replaced by twice the input.
+  return forwards_in_place() ? std::size_t{1} << 20 : stats.bytes;
 }
 
 }  // namespace sirius::op

@@ -85,6 +85,12 @@ class sirius_physical_partition : public sirius_physical_operator {
   {
     _input_observer = std::move(observer);
   }
+  /// The GPU memory limit that input groups are sized against. Without it the limit is learned
+  /// from the first input that is on a GPU, which an input that arrives in host memory is not.
+  void set_gpu_limit(uint64_t bytes) noexcept
+  {
+    _gpu_limit_bytes.store(bytes, std::memory_order_relaxed);
+  }
   /// Makes this partition drain rows that its producer still holds in operator state when the
   /// producer's pipeline ends (see pending_state_source). Once that pipeline has finished, the
   /// partition claims one input-free task per unit of state; the task turns the unit into batches
@@ -137,6 +143,12 @@ class sirius_physical_partition : public sirius_physical_operator {
     return _received_bytes.load(std::memory_order_relaxed);
   }
   void count_received_bytes() noexcept { _count_received = true; }
+
+  /// The input observer certifies a join's build input from the GPU tables pushed to it.
+  [[nodiscard]] bool observes_pushed_gpu_batches(std::string_view) const override
+  {
+    return _input_observer != nullptr;
+  }
 
  protected:
   void on_finalize_operator() override;

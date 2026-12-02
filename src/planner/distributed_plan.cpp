@@ -575,6 +575,8 @@ struct rewriter {
     spec.key_cast_types          = partition.specification().key_cast_types;
     spec.null_keys_to_every_rank = null_keys_to_every_rank;
     auto& sink                   = insert(partition.children[0], std::move(spec), false);
+    // An arrival that landed in host memory reaches the partition without visiting the GPU.
+    partition.set_gpu_limit(gpu->get_max_memory());
     // What the producer still holds when its input ends (a table aggregation's groups) has to
     // cross the exchange like its other output: the sink drains it, not this rank's PARTITION.
     sink.set_pending_state_source(partition.take_pending_state_source());
