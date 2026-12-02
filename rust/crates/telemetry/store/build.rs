@@ -28,8 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     generate(
         &parsed.schema,
         &Options {
-            filesystem: cfg!(feature = "filesystem"),
-            ..Options::default()
+            filesystem: std::env::var_os("CARGO_FEATURE_FILESYSTEM").is_some(),
+            ..Default::default()
         },
     )?;
 
