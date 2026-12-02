@@ -51,6 +51,7 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/dictionary/encode.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/unary.hpp>
@@ -4517,6 +4518,36 @@ TEMPLATE_TEST_CASE("MATERIALIZE floating IN with only NULL constants returns NUL
   auto output = evaluator.evaluate(cudf::table_view{{input->view()}});
   REQUIRE(output->num_rows() == 3);
   REQUIRE(copy_valids_to_host(output->view().column(0)) == std::vector<bool>{false, false, false});
+}
+
+TEST_CASE("list_transform only evaluates elements in the input slice",
+          "[expression_evaluator][list]")
+{
+  auto& space       = *get_default_gpu_space();
+  auto const mr     = get_resource_ref(space);
+  auto const stream = cudf::get_default_stream();
+  auto const i32    = cudf::data_type{cudf::type_id::INT32};
+  auto input        = cudf::make_lists_column(2,
+                                       make_carrier_column<int32_t>(space, i32, {0, 2, 3}),
+                                       make_carrier_column<int32_t>(space, i32, {10, 11, 20}),
+                                       0,
+                                       rmm::device_buffer{});
+
+  auto const list_type = sirius::logical_type::make(sirius::type_id::LIST);
+  auto const int_type  = sirius::logical_type::make(sirius::type_id::INTEGER);
+  std::vector<std::unique_ptr<sirius::ast::node>> args;
+  args.push_back(std::make_unique<sirius::ast::node>(sirius::ast::reference{0, list_type}));
+  args.push_back(std::make_unique<sirius::ast::node>(sirius::ast::reference{0, int_type}));
+  sirius::ast::node expr{
+    sirius::ast::function_call{sirius::function_id::list_transform, std::move(args), list_type}};
+  auto [begin, end, expected] =
+    GENERATE(table<int, int, std::vector<int32_t>>({{0, 0, {}}, {0, 1, {10, 11}}, {1, 2, {20}}}));
+  auto const slice = cudf::slice(input->view(), {begin, end}, stream).front();
+  sirius::expression_evaluator evaluator{expr, mr, stream};
+  auto const output = evaluator.evaluate(cudf::table_view{{slice}});
+  auto const lists  = cudf::lists_column_view{output->view().column(0)};
+  CHECK(lists.size() == end - begin);
+  CHECK(copy_column_to_host<int32_t>(lists.parent().child(1)) == expected);
 }
 
 TEST_CASE("a constant of an unsupported scalar type names the type",

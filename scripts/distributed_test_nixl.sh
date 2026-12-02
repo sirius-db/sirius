@@ -14,11 +14,13 @@ for ((i = 0; i < workers; i++)); do peers+="${peers:+,}127.0.0.1:$((port + i))";
 
 IFS=, read -r -a gpus <<< "${GPUS:-$(seq -s, 0 $((workers - 1)))}"
 if ((${#gpus[@]} < workers)); then echo "GPUS lists ${#gpus[@]} GPUs for $workers workers" >&2; exit 2; fi
-# A crashed worker leaves its receive mirror in /dev/shm: remove those whose process is gone.
+# A crashed worker leaves its receive mirror in /dev/shm: remove those whose process is gone and
+# whose lock is free (see remove_dead_mirrors in sirius_worker.sh).
 for f in /dev/shm/sirius-exchange-*; do
-  [[ -e $f ]] || continue
+  [[ -f $f ]] || continue
   pid=${f#/dev/shm/sirius-exchange-}
-  [[ -d /proc/${pid%%-*} ]] || rm -f "$f"
+  [[ -d /proc/${pid%%-*} ]] && continue
+  (exec 9< "$f" && flock -n 9 && [[ $f -ef /dev/fd/9 ]] && rm -f "$f") 2> /dev/null || true
 done
 
 pids=()

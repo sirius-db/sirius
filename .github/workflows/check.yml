@@ -63,6 +63,9 @@ jobs:
       - name: Test the DuckDB revision check
         run: cmake -P test/cmake/duckdb_revision/test.cmake
 
+      - name: Test Rust notices with vendored sources
+        run: cmake -P test/cmake/rust_third_party/test.cmake
+
       - name: Test thread sweep harness
         run: |
           set -o pipefail

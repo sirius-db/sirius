@@ -4,9 +4,9 @@
 # GPU; to run one yourself (systemd, srun, tmux):
 #   pixi run scripts/sirius_worker.sh [--config <file>] [--cluster <name>] <gpu> <quack port> \
 #     <exchange port> [listen host=$(hostname -f)] [dir=/tmp/sirius_worker_<quack port>]
-# <gpu> "slurm" keeps the CUDA_VISIBLE_DEVICES the worker inherits. The config file (see
-# sirius_worker.conf.example) is sourced and may set every argument, as gpu, quack_port,
-# exchange_port, listen_host, dir; arguments given here win over it. It may also set:
+# <gpu> "slurm" keeps the CUDA_VISIBLE_DEVICES the worker inherits. The config file is sourced by
+# bash and may set every argument, as gpu, quack_port, exchange_port, listen_host, dir; arguments
+# given here win over it. sirius_node.sh writes one per GPU. It may also set:
 #   ucx_tls, ucx_net_devices  UCX_TLS, UCX_NET_DEVICES, unless exported
 #                      (defaults: scripts/launcher_env.sh)
 #   ucx_rails          SIRIUS_UCX_RAILS, unless exported: 1 puts UCX on the GPU rail NICs
@@ -20,7 +20,8 @@
 #   gateway_conf       the gateway's file (--cluster <name> means ~/.sirius/gateways/<name>/
 #                      gateway.conf): its address, token, TLS fingerprint, id and networks. The
 #                      script waits for it, and re-reads it to follow a restarted gateway
-#   gateway, gateway_token, gateway_fingerprint  or these, for a node without that file
+#   gateway, gateway_token, gateway_fingerprint  or these, for a node without that file (then
+#                      keep the config file mode 600: it holds the token)
 # Once the worker listens, the script writes the sirius_gateway_add_worker call that registers it to
 # <dir>/add_worker.sql. With a gateway, it runs that call itself after every start of the worker,
 # retrying until it succeeds, and again whenever gateway.conf names a new gateway_id; the gateway
@@ -90,7 +91,7 @@ fi
 host=${4:-${listen_host:-$(hostname -f)}}
 dir=${5:-${dir:-/tmp/sirius_worker_$port}}
 build="$here/../sirius-duckdb/build/release"
-duckdb="$build/duckdb"
+duckdb="$here/../gateway/build/release/duckdb"
 # Under Slurm the task's own binding is already in CUDA_VISIBLE_DEVICES.
 [ "$gpu" = slurm ] || export CUDA_VISIBLE_DEVICES=$gpu
 mkdir -p "$dir"
@@ -241,6 +242,23 @@ reap()
   done
 }
 
+# Removes the receive mirrors /dev/shm/sirius-exchange-$1* whose worker is gone: its process id is
+# not in /proc here, and the lock that a worker holds on its mirror is free. The process id alone
+# does not say it: launchers that share /dev/shm may not share a PID namespace, and another one's
+# worker is then not in /proc here, or has the id of this one's.
+remove_dead_mirrors()
+{
+  local f owner
+  for f in /dev/shm/sirius-exchange-"$1"*; do
+    [ -f "$f" ] || continue
+    owner=${f#/dev/shm/sirius-exchange-}
+    [ -d "/proc/${owner%%-*}" ] && continue
+    # The name is removed only while it still names the object that is locked: another launcher
+    # may have removed that one, and a new worker taken the name, since the open.
+    (exec 9< "$f" && flock -n 9 && [ "$f" -ef /dev/fd/9 ] && rm -f "$f") 2> /dev/null || true
+  done
+}
+
 # Stops the announcer (and its registration client) and the worker, and waits for the worker, so that
 # its shared-memory mirrors can be removed.
 stop()
@@ -257,7 +275,7 @@ stop()
     killer=$!
     reap "$child"
     kill "$killer" 2> /dev/null || true
-    rm -f /dev/shm/sirius-exchange-"$child"-*
+    remove_dead_mirrors "$child-"
   fi
   exit 0
 }
@@ -265,13 +283,8 @@ if [ -n "${SIRIUS_WORKER_LOG_ROOT:-}" ]; then
   export SIRIUS_LOG_DIR=$SIRIUS_WORKER_LOG_ROOT/$(hostname -s)-$port
   mkdir -p "$SIRIUS_LOG_DIR"
 fi
-# A worker killed together with its launcher leaves its mirrors too: remove those whose process is
-# gone.
-for f in /dev/shm/sirius-exchange-*; do
-  [ -e "$f" ] || continue
-  owner=${f#/dev/shm/sirius-exchange-}
-  [ -d "/proc/${owner%%-*}" ] || rm -f "$f" 2> /dev/null || true
-done
+# A worker killed together with its launcher leaves its mirrors too.
+remove_dead_mirrors ''
 # SIRIUS_GDS=1 (set it with scan_manager.backend: gds): give the worker a cuFile configuration
 # that cannot fall back to POSIX reads, with its log in the worker's node-local folder.
 if [ "${SIRIUS_GDS:-0}" = 1 ]; then
@@ -292,7 +305,7 @@ while :; do
   rc=0
   wait "$child" || rc=$?
   # A worker that crashed leaves its shared-memory mirrors behind.
-  rm -f /dev/shm/sirius-exchange-"$child"-*
+  remove_dead_mirrors "$child-"
   # Reaped: a TERM from here on must not signal whatever has its pid by then.
   child=
   kill "$announcer" 2> /dev/null || true

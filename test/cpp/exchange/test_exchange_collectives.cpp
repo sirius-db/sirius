@@ -34,6 +34,7 @@
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "operator/partitioned_join_test_utils.hpp"
+#include "operator/sort_range_test_utils.hpp"
 #include "planner/distributed_plan.hpp"
 #include "sirius/exception.hpp"
 
@@ -233,6 +234,14 @@ sirius::op::sample_all_gather_boundaries const& gathering(sirius_physical_sort_s
     *sample.cross_worker_boundaries());
 }
 
+/// As a worker's SORT_KEY_SAMPLE does: keeps the key rows of each sorted batch of @p input for
+/// @p sample.
+void hand_over(sirius_physical_sort_sample& sample,
+               std::vector<std::shared_ptr<cucascade::data_batch>> const& input)
+{
+  sirius::test::sort_range::keep_key_rows(sample, input, utils::default_stream());
+}
+
 using sirius::op::dynamic_filter_publish_plan;
 
 /// A join's filter plan on INT64 key column 0, publishing to @p channel.
@@ -399,9 +408,13 @@ TEST_CASE("a merged Bloom's size keeps every worker's copy within one GPU's Bloo
   // A budget with room to spare leaves the size the build asks for, up to 2^30 keys.
   CHECK(merged_bloom_keys(1'000'000, 17 * GiB, 16, 1) == 1'000'000);
   CHECK(merged_bloom_keys(rows, 64 * GiB, 8, 1) == GiB);
-  // Never under 2^16 keys, whatever the build or the budget.
+  // Never under 2^16 keys, whatever the build.
   CHECK(merged_bloom_keys(100, 17 * GiB, 16, 1) == std::size_t{1} << 16);
-  CHECK(merged_bloom_keys(rows, 1024, 16, 1) == std::size_t{1} << 16);
+  // 2 workers hold 3 Blooms of a key, 128 KiB each at 2^16 keys: 384 KiB hold them, 256 KiB do
+  // not, and the join then merges nothing rather than take more than the budget.
+  CHECK(merged_bloom_keys(rows, 384 << 10, 2, 1) == std::size_t{1} << 16);
+  CHECK_FALSE(merged_bloom_keys(rows, 256 << 10, 2, 1).has_value());
+  CHECK_FALSE(merged_bloom_keys(rows, 1024, 16, 1).has_value());
   CHECK(merged_bloom_keys(rows, std::numeric_limits<std::uint64_t>::max(), 16, 1) == GiB);
 }
 
@@ -637,6 +650,7 @@ TEST_CASE("an aborted query wakes a SORT_SAMPLE waiting on its peer's sample",
     c.all[1].service->abort(sirius::exchange::query_of(stream), "injected failure");
   });
   std::vector<std::shared_ptr<cucascade::data_batch>> const input{keys_batch(0, 1, 20'000)};
+  hand_over(*sample, input);
   pipelineable_operator_data data{input};
   auto const start = std::chrono::steady_clock::now();
   CHECK_THROWS_WITH(sample->execute(data, utils::default_stream()),
@@ -656,6 +670,7 @@ TEST_CASE("a SORT_SAMPLE gives up on a worker that sends no sample within its wa
                              [](std::shared_ptr<cudf::table const>) {},
                              std::chrono::milliseconds{200}});
   std::vector<std::shared_ptr<cucascade::data_batch>> const input{keys_batch(0, 1, 20'000)};
+  hand_over(*sample, input);
   pipelineable_operator_data data{input};
   auto const start = std::chrono::steady_clock::now();
   CHECK_THROWS_AS(sample->execute(data, utils::default_stream()), sirius::internal_exception);
@@ -782,6 +797,7 @@ TEST_CASE("distributed SORT_SAMPLE sets the same exchange boundaries on every wo
   inputs[0] = {keys_batch(0, 1, 20'000), keys_batch(20'000, 1, 20'000)};
   inputs[1] = {keys_batch(0, 7, 20'000)};
   on_every_worker(world, [&](worker_t r) {
+    hand_over(*samples[r], inputs[r]);
     pipelineable_operator_data data{inputs[r]};
     static_cast<void>(samples[r]->execute(data, utils::default_stream()));
   });
@@ -836,6 +852,7 @@ TEST_CASE("an OOM after the boundary all-gather retries without gathering again"
   inputs[1]        = {keys_batch(0, 7, 20'000)};
   auto const start = std::chrono::steady_clock::now();
   on_every_worker(world, [&](worker_t r) {
+    hand_over(*samples[r], inputs[r]);
     pipelineable_operator_data data{inputs[r]};
     if (r == 0) {
       CHECK_THROWS_AS(samples[r]->execute(data, utils::default_stream()), rmm::out_of_memory);
@@ -891,6 +908,7 @@ TEST_CASE("a DESC NULLS LAST range exchange keeps worker order and puts NULLs on
     auto sample =
       make_local_sample(duckdb::OrderType::DESCENDING, duckdb::OrderByNullType::NULLS_LAST);
     sirius::planner::install_sort_boundaries(*sample, sink, c.all[r].service, 34, *env().gpu);
+    hand_over(*sample, inputs[r]);
     pipelineable_operator_data data{inputs[r]};
     auto out    = sample->execute(data, utils::default_stream());
     auto routed = sink.execute(*out, utils::default_stream());
@@ -961,6 +979,7 @@ TEST_CASE("a range exchange on gathered boundaries leaves every worker a sorted 
     sirius::op::sirius_physical_exchange_sink sink(key_types(), 0, c.all[r].service, 31, spec);
     auto sample = make_local_sample();
     sirius::planner::install_sort_boundaries(*sample, sink, c.all[r].service, 32, *env().gpu);
+    hand_over(*sample, inputs[r]);
     pipelineable_operator_data data{inputs[r]};
     auto out    = sample->execute(data, utils::default_stream());
     auto routed = sink.execute(*out, utils::default_stream());
