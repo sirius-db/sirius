@@ -15,14 +15,15 @@ CONDA_OVERRIDE_CUDA=13 pixi exec --spec rattler-build -- rattler-build build \
   --config-file conda.recipe/rattler-build.toml \
   --recipe conda.recipe/recipe.yaml \
   --variant-config conda.recipe/variants.yaml \
-  --variant cuda_version=13 \
   --output-dir output
 ```
 
-Use `cuda_version=12` for the CUDA 12 packages. `rapids_version` (see
-`variants.yaml`) selects the RAPIDS release; for a nightly build, add
+This builds both CUDA versions. `cuda_version` and `cuda_archs` are zipped, so
+select one version by overriding both, for example
+`--variant cuda_version=13 --variant "cuda_archs=80-real"` (a single architecture
+makes for a fast local build). `rapids_version` selects the RAPIDS release; for
+a nightly build, add
 `--variant rapids_version=26.12 --channel rapidsai-nightly --channel rapidsai --channel conda-forge`.
-The `rapidsai` channel is required: conda-forge does not carry libcudf or libcuvs.
 
 The static package builds RAPIDS and the other dependencies from source with
 vcpkg, which takes hours; dependency builds can be cached across runs by setting

@@ -2,10 +2,9 @@ schema_version: 1
 
 context:
   version: "0.0.0"
-  # Mirrors the CUDAARCHS values in pixi.toml.
-  cuda_archs: ${{ "75-real;80-real;86-real;89-real;90a-real;100-real;120-real" if cuda_version == "12" else "75-real;80-real;86-real;89-real;90a-real;100f-real;120f-real" }}
   # The source copy has no git history; give the DuckDB checkout the commit it
-  # was copied from, so the revision is recorded in the package.
+  # was copied from, so the revision is recorded in the package, and DuckDB's
+  # build can read it.
   record_duckdb_revision: |
     record_duckdb_revision() {
       local dir="$1"
@@ -16,6 +15,7 @@ context:
       duckdb_revision="$(git -C "${RECIPE_DIR}/../${dir}" rev-parse HEAD)"
       git -C "${SRC_DIR}/${dir}" init -q
       echo "${duckdb_revision}" > "$(git -C "${SRC_DIR}/${dir}" rev-parse --absolute-git-dir)/HEAD"
+      export DUCKDB_COMMIT="${duckdb_revision}"
     }
 
 recipe:
@@ -48,10 +48,6 @@ outputs:
         - set -euo pipefail
         - ${{ record_duckdb_revision }}
         - record_duckdb_revision duckdb
-        # bindgen (nvtx-sys in the telemetry bridge) needs libclang and a clang binary.
-        - export LIBCLANG_PATH="${BUILD_PREFIX}/lib" CLANG_PATH="${BUILD_PREFIX}/bin/clang"
-        # DuckDB cannot read the commit from the synthetic checkout.
-        - export DUCKDB_COMMIT="${duckdb_revision}"
         - |
           cmake -S "${SRC_DIR}" -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -149,7 +145,6 @@ outputs:
           - set -euo pipefail
           - ${{ record_duckdb_revision }}
           - |
-            export LIBCLANG_PATH="${BUILD_PREFIX}/lib" CLANG_PATH="${BUILD_PREFIX}/bin/clang"
             case "$(uname -m)" in
               x86_64) triplet=x64-linux-release ;;
               aarch64) triplet=arm64-linux-release ;;
@@ -161,7 +156,6 @@ outputs:
           # The overlay port enumerates its source inputs with git.
           - for repository in . cucascade substrait; do git -C "${SRC_DIR}/${repository}" init -q; done
           - record_duckdb_revision sirius-duckdb/duckdb
-          - export DUCKDB_COMMIT="${duckdb_revision}"
           # vcpkg's builtin baseline needs the history the source copy lacks.
           - |
             vcpkg_commit="$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' "${wrapper}/vcpkg.json")"
@@ -214,10 +208,14 @@ outputs:
               "${dest}/share/sirius/"
             sed -e "s/@DUCKDB_REVISION@/${duckdb_revision}/" -e "s/@CUDA_VERSION@/${{ cuda_version }}/" \
               "${RECIPE_DIR}/sirius-static-config.cmake.in" > "${dest}/share/sirius/sirius-config.cmake"
+          # Notices of the bundled dependencies, as installed by their vcpkg ports.
           - |
-            mkdir -p "${PREFIX}/share/licenses/libsirius-static"
             for copyright in "${installed}"/share/*/copyright; do
-              cp "${copyright}" "${PREFIX}/share/licenses/libsirius-static/$(basename "$(dirname "${copyright}")").txt"
+              port="$(dirname "${copyright}")"
+              licenses="${PREFIX}/share/licenses/libsirius-static/$(basename "${port}")"
+              mkdir -p "${licenses}"
+              cp "${copyright}" "${licenses}/"
+              if [ -d "${port}/third_party" ]; then cp -r "${port}/third_party/." "${licenses}/"; fi
             done
         env:
           # Set it to reuse dependency builds, e.g. clear;files,/path/to/cache,readwrite
@@ -314,6 +312,6 @@ outputs:
 about:
   homepage: https://github.com/sirius-db/sirius
   repository: https://github.com/sirius-db/sirius
-  license: Apache-2.0 AND MIT
+  license: Apache-2.0
   license_file: LICENSE
   summary: GPU-native SQL engine library
