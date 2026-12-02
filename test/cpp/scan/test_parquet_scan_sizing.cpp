@@ -1754,9 +1754,7 @@ TEST_CASE_METHOD(carrier_file_fixture,
   // Empty when preparation accepts the file, else the refusal's text. A file without a first
   // row id has no row lineage. A mapped scan reads the file by field id; none of the scan's
   // fields is in these files, so the mapping reads one column of its choice for the row count.
-  auto refusal = [&](std::string const& file,
-                     std::optional<int64_t> first_row_id,
-                     bool mapped = false) -> std::string {
+  auto scan_of = [&](std::string const& file, std::optional<int64_t> first_row_id, bool mapped) {
     auto const id = duckdb::COLUMN_IDENTIFIER_ROW_ID;
     auto info     = make_info({});
     if (mapped) {
@@ -1784,7 +1782,12 @@ TEST_CASE_METHOD(carrier_file_fixture,
                                      scan::scan_plan::parquet_virtual_column_kind::ROW_ID}};
     info->resolved_file_lineage.emplace_back();
     if (first_row_id) info->resolved_file_lineage.back() = scan::file_row_lineage{*first_row_id, 1};
-    auto reader = scan::make_ingestible(std::move(info));
+    return scan::make_ingestible(std::move(info));
+  };
+  auto refusal = [&](std::string const& file,
+                     std::optional<int64_t> first_row_id,
+                     bool mapped = false) -> std::string {
+    auto reader = scan_of(file, first_row_id, mapped);
     try {
       (void)read_file(*reader);
     } catch (scan::unsupported_physical_input const& error) {
@@ -1811,6 +1814,18 @@ TEST_CASE_METHOD(carrier_file_fixture,
   // row count: cuDF returns a column once however often it is selected.
   CHECK(refusal(scratch.file("BIGINT.parquet"), 0, true) == "");
   CHECK(contains(refusal(scratch.file("FIRST.parquet"), 0, true), "row-count carrier"));
+  // Over plain Parquet a scan of virtual columns alone runs no reader, and the rows it makes
+  // from the footer have no lineage: file indexes would be handed out as row ids.
+  auto reader = scan_of(path("a"), 0, false);
+  std::vector<std::unique_ptr<scan::parquet_file_scan_info>> files;
+  files.push_back(read_file(*reader));
+  auto splits       = coalesce_files(*reader, std::move(files));
+  auto manager      = sirius::test::operator_utils::initialize_memory_manager();
+  auto const* space = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+  CHECK_THROWS_WITH(reader->materialize_metadata_to_table(
+                      *splits.front(), *space, cudf::get_default_stream(), false, nullptr),
+                    Catch::Matchers::ContainsSubstring("does not produce row lineage"));
 }
 
 TEST_CASE("parquet coalescer gives a file that stores row lineage batches of its own",

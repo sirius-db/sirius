@@ -4,6 +4,9 @@
     python3 test/cpp/integration/data/generate_sequence_lineage_fixtures.py --out DIR
 
 The test runs this once per process, into a scratch directory. Nothing it writes is committed.
+With `--location URI` the metadata records the files under URI and not under DIR, for the
+tables that are read from an object store DIR is copied to. The tables built on a committed
+fixture or on a path that ends in another keep local paths, and are not for that.
 
   position_order (V2)
       Three data files of five rows and one position-delete file committed at sequence 2:
@@ -47,6 +50,57 @@ The test runs this once per process, into a scratch directory. Nothing it writes
       a.parquet of the table above, listed by two manifests whose first row ids are 100 and
       300, which a scan that keeps one lineage a path cannot serve.
 
+  position_partition (V2)
+      Spec 0 partitions by identity(fruit); spec 1 does not partition. Three data files of five
+      rows at data sequence 1, and two position-delete files committed at sequence 2:
+
+        q.parquet  spec 0, fruit=q   count 1..5
+        x.parquet  spec 0, fruit=x   count 6..10
+        r.parquet  spec 1            count 11..15, added by snapshot 3 at its old sequence 1
+        pos-delete.parquet    spec 0, fruit=q   names q row 0, x rows 1 and 3, r row 2
+        plain-delete.parquet  spec 1            names r row 4
+
+      A position delete applies within its partition, the same spec and the same partition
+      tuple, so the first applies to q.parquet alone; one stored under a spec that does not
+      partition applies to the files it names. 13 rows. By sequence number alone x.parquet
+      and r.parquet lose three more rows: 10.
+
+  position_suffix (V2)
+      a.parquet (count 1..5) and a data file whose path ends in "/" plus the whole path of
+      a.parquet (count 101..105), at data sequences 1 and 3, and a delete at sequence 2 that names
+      rows 1 and 3 of a.parquet. The delete names a.parquet and not the other file, which a
+      scan that matches the name to its files by path suffix cannot tell: 8 rows. The manifest
+      records the range of `count` in each file, so `count > 100` reads the second alone: 5
+      rows, not 3.
+
+  position_dangling (V2)
+      The second data file of position_suffix at data sequence 1, and its delete. a.parquet is
+      no data file of this table, as after a rewrite that left its delete behind, so the delete
+      applies to nothing: 5 rows. A scan that matches the name by path suffix returns 3.
+
+  vector_suffix (V3)
+      The data file and deletion vector of iceberg_v3_deletion_vector, and a second data file
+      (count 101..105) whose path ends in "/" plus the first's. The vector names the first:
+      8 rows, and 5 for `count > 100`.
+
+  vector_dangling (V3)
+      The second data file of vector_suffix and its deletion vector, which names a file that
+      is no data file of this table: 5 rows, not 3. The vector's entry records the size of its
+      Puffin file, so a scan may read it while the statement runs.
+
+  vector_partition, vector_partition_same (V3)
+      The data file and deletion vector of iceberg_v3_deletion_vector under a spec that
+      partitions by bucket[4](count). In the first the vector is stored under another partition
+      than the data file and does not apply: 5 rows. In the second it shares the partition: 3.
+      The data file's first row id is 100, so the rows the vector leaves read `_row_id` 100,
+      102 and 104: a row id counts the rows of the file, not the ones a delete leaves.
+
+  partition_zero, partition_types, partition_no_spec (V2)
+      One data file of five rows and a delete of its row 1, whose partitions cannot be
+      compared: the delete is stored under a floating-point zero, the two manifests write the
+      tuple of one spec in different types, or the delete manifest's header names no spec.
+      DuckDB's reader refuses the last, whose delete manifest alone is read.
+
 Hand-forged from the Avro schemas of iceberg_v2_delete and iceberg_v3_deletion_vector, with the
 row-lineage fields laid out as DuckDB 2.0.1 writes them through a REST catalog: `next-row-id`
 in the table metadata, `first-row-id` and `added-rows` in the snapshot, and `first_row_id` in
@@ -60,6 +114,7 @@ import copy
 import json
 import pathlib
 import shutil
+import struct
 
 import fastavro
 import pyarrow as pa
@@ -72,6 +127,18 @@ ADDED, EXISTING = 1, 0
 # Field ids the spec reserves for lineage a data file stores.
 ROW_ID_FIELD = 2147483540
 SEQUENCE_NUMBER_FIELD = 2147483539
+
+
+# (DIR, URI) when the metadata records the files written under DIR as being under URI.
+LOCATION = None
+
+
+def recorded(path):
+    """The path the metadata records for the file or directory written at `path`."""
+    if LOCATION is None:
+        return str(path)
+    directory, uri = LOCATION
+    return f"{uri}/{pathlib.Path(path).relative_to(directory).as_posix()}"
 
 
 def snapshot(sequence):
@@ -100,7 +167,7 @@ def entry(base, path, sequence, status=ADDED):
     result["status"], result["snapshot_id"] = status, snapshot(sequence)
     result["sequence_number"] = result["file_sequence_number"] = sequence
     result["data_file"].update(
-        file_path=str(path),
+        file_path=recorded(path),
         record_count=pq.ParquetFile(path).metadata.num_rows,
         file_size_in_bytes=path.stat().st_size,
         split_offsets=None,
@@ -108,12 +175,33 @@ def entry(base, path, sequence, status=ADDED):
     return result
 
 
-def write_table(root, source, uuid, sequence, manifests, first_row_ids=False):
+def partitioned(schema, fields):
+    """`schema` of a manifest with `fields` as those of an entry's partition tuple."""
+    schema = copy.deepcopy(schema)
+    data = next(f for f in schema["fields"] if f["name"] == "data_file")["type"]
+    next(f for f in data["fields"] if f["name"] == "partition")["type"][
+        "fields"
+    ] = fields
+    return schema
+
+
+def under_spec(metadata, spec_id, fields):
+    """`metadata` of a manifest whose entries are stored under partition spec `spec_id`."""
+    return dict(
+        metadata,
+        **{"partition-spec-id": str(spec_id), "partition-spec": json.dumps(fields)},
+    )
+
+
+def write_table(
+    root, source, uuid, sequence, manifests, first_row_ids=False, specs=None
+):
     """Write the manifests, manifest list and metadata of the table at `root`.
 
     `manifests` is (file, content, sequence, schema, metadata, entries, first row id) per
     manifest; the last is the one the current snapshot added. `source` supplies the manifest
-    list's schema and the table metadata.
+    list's schema and the table metadata. `specs` are the table's partition specs when it has
+    more than the one that does not partition.
     """
     (root / "metadata").mkdir(parents=True, exist_ok=True)
     list_schema, list_meta, (list_row, _) = template(source, "snap-")
@@ -134,7 +222,7 @@ def write_table(root, source, uuid, sequence, manifests, first_row_ids=False):
         existing = [e for e in entries if e["status"] == EXISTING]
         row = copy.deepcopy(list_row)
         row.update(
-            manifest_path=str(path),
+            manifest_path=recorded(path),
             manifest_length=write_avro(path, schema, metadata, entries),
             content=content,
             sequence_number=at,
@@ -144,7 +232,11 @@ def write_table(root, source, uuid, sequence, manifests, first_row_ids=False):
             existing_files_count=len(existing),
             added_rows_count=sum(e["data_file"]["record_count"] for e in added),
             existing_rows_count=sum(e["data_file"]["record_count"] for e in existing),
+            partition_spec_id=int(metadata.get("partition-spec-id", 0)),
         )
+        if json.loads(metadata["partition-spec"]):
+            # No field summaries: a reader then prunes no manifest by partition.
+            row["partitions"] = None
         if first_row_ids:
             row["first_row_id"] = first_row_id
         listed.append(row)
@@ -152,7 +244,7 @@ def write_table(root, source, uuid, sequence, manifests, first_row_ids=False):
     write_avro(manifest_list, list_schema, list_meta, listed)
 
     meta = json.loads((source / "metadata" / "v1.metadata.json").read_text())
-    meta["location"] = str(root)
+    meta["location"] = recorded(root)
     meta["table-uuid"] = uuid
     meta["last-sequence-number"] = sequence
     meta["current-snapshot-id"] = snapshot(sequence)
@@ -161,13 +253,17 @@ def write_table(root, source, uuid, sequence, manifests, first_row_ids=False):
         {"snapshot-id": snapshot(sequence), "timestamp-ms": 1700000000000}
     ]
     current = {
-        "manifest-list": str(manifest_list),
+        "manifest-list": recorded(manifest_list),
         "schema-id": 0,
         "sequence-number": sequence,
         "snapshot-id": snapshot(sequence),
         "summary": {"added-data-files": "1", "operation": "append"},
         "timestamp-ms": 1700000000000,
     }
+    if specs:
+        meta["partition-specs"] = specs
+        meta["default-spec-id"] = specs[-1]["spec-id"]
+        meta["last-partition-id"] = 1000
     if first_row_ids:
         meta["format-version"] = 3
         meta["next-row-id"] = first_row_id + listed[-1]["added_rows_count"]
@@ -205,7 +301,7 @@ def position_order_tables(out):
         data.append(
             entry(data_entry, path, sequence, ADDED if sequence == 3 else EXISTING)
         )
-        deleted_paths += [str(path)] * len(positions)
+        deleted_paths += [recorded(path)] * len(positions)
         deleted_positions += positions
     delete_file = root / "data" / "pos-delete.parquet"
     pq.write_table(
@@ -254,6 +350,319 @@ def vector_order_table(out):
         [
             ("data.avro", 0, 2, data_schema, data_meta, [data_entry], None),
             ("deletes.avro", 1, 1, delete_schema, delete_meta, [delete_entry], None),
+        ],
+    )
+
+
+def position_scope_tables(out):
+    schema, data_meta, (data_entry,) = template(V2, "-m0")
+    _, delete_meta, (delete_entry,) = template(V2, "-m1")
+    data_schema = pq.read_schema(next((V2 / "data").glob("0*.parquet")))
+    delete_schema = pq.read_schema(next((V2 / "data").glob("delete-*.parquet")))
+
+    def data_file(path, fruit, counts):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table(
+                {"fruit": [fruit] * len(counts), "count": counts}, schema=data_schema
+            ),
+            path,
+        )
+        return path
+
+    def delete_file(path, rows):
+        pq.write_table(
+            pa.table(
+                {
+                    "file_path": [recorded(name) for name, _ in rows],
+                    "pos": [pos for _, pos in rows],
+                },
+                schema=delete_schema,
+            ),
+            path,
+        )
+        return path
+
+    def stored(base, path, sequence, partition, status=EXISTING):
+        result = entry(base, path, sequence, status)
+        result["data_file"]["partition"] = partition
+        return result
+
+    def field(name, kind):
+        return {"name": name, "type": ["null", kind], "default": None, "field-id": 1000}
+
+    def spec(name, transform, source):
+        return [
+            {
+                "name": name,
+                "transform": transform,
+                "source-id": source,
+                "field-id": 1000,
+            }
+        ]
+
+    # position_partition
+    root = out / "position_partition"
+    by_fruit = spec("fruit", "identity", 1)
+    fruits = partitioned(schema, [field("fruit", "string")])
+    q = data_file(root / "data" / "q.parquet", "q", [1, 2, 3, 4, 5])
+    x = data_file(root / "data" / "x.parquet", "x", [6, 7, 8, 9, 10])
+    r = data_file(root / "data" / "r.parquet", "r", [11, 12, 13, 14, 15])
+    scoped = delete_file(
+        root / "data" / "pos-delete.parquet", [(q, 0), (x, 1), (x, 3), (r, 2)]
+    )
+    plain = delete_file(root / "data" / "plain-delete.parquet", [(r, 4)])
+    # r.parquet was added by snapshot 3 with the data sequence number it had before.
+    again = stored(data_entry, r, 3, {}, ADDED)
+    again["sequence_number"] = 1
+    write_table(
+        root,
+        V2,
+        "2a6f9d1c-8b3e-4f70-b5a2-1c7e9d3f5b17",
+        3,
+        [
+            (
+                "data.avro",
+                0,
+                1,
+                fruits,
+                under_spec(data_meta, 0, by_fruit),
+                [
+                    stored(data_entry, q, 1, {"fruit": "q"}),
+                    stored(data_entry, x, 1, {"fruit": "x"}),
+                ],
+                None,
+            ),
+            (
+                "deletes.avro",
+                1,
+                2,
+                fruits,
+                under_spec(delete_meta, 0, by_fruit),
+                [stored(delete_entry, scoped, 2, {"fruit": "q"})],
+                None,
+            ),
+            (
+                "plain-deletes.avro",
+                1,
+                2,
+                schema,
+                under_spec(delete_meta, 1, []),
+                [stored(delete_entry, plain, 2, {})],
+                None,
+            ),
+            (
+                "again.avro",
+                0,
+                3,
+                schema,
+                under_spec(data_meta, 1, []),
+                [again],
+                None,
+            ),
+        ],
+        specs=[{"spec-id": 0, "fields": by_fruit}, {"spec-id": 1, "fields": []}],
+    )
+
+    # position_suffix
+    root = out / "position_suffix"
+    a = data_file(root / "data" / "a.parquet", "a", [1, 2, 3, 4, 5])
+    # `a` is absolute, so this name holds "//": the file is one directory level below.
+    longer = f"{root}/nested/{a}"
+    b = data_file(pathlib.Path(longer), "b", [101, 102, 103, 104, 105])
+    entries = []
+    for path, name, low, high, sequence in (
+        (a, str(a), 1, 5, 1),
+        (b, longer, 101, 105, 3),
+    ):
+        listed = entry(data_entry, path, sequence, EXISTING)
+        listed["data_file"].update(
+            file_path=name,
+            lower_bounds=[{"key": 2, "value": struct.pack("<q", low)}],
+            upper_bounds=[{"key": 2, "value": struct.pack("<q", high)}],
+        )
+        entries.append(listed)
+    deletes = [
+        entry(
+            delete_entry,
+            delete_file(root / "data" / "pos-delete.parquet", [(a, 1), (a, 3)]),
+            2,
+        )
+    ]
+    write_table(
+        root,
+        V2,
+        "7c1e5a9d-3f2b-4d86-a0c4-5e8b1d3f7a29",
+        3,
+        [
+            ("data.avro", 0, 3, schema, data_meta, entries, None),
+            ("deletes.avro", 1, 2, schema, delete_meta, deletes, None),
+        ],
+    )
+    # The second file alone, older than the delete: a.parquet is no data file of this table.
+    alone = copy.deepcopy(entries[1])
+    alone["sequence_number"] = alone["file_sequence_number"] = 1
+    write_table(
+        out / "position_dangling",
+        V2,
+        "4e8a2c6f-0b3d-4a71-9c5e-7f1b3d5a9c42",
+        2,
+        [
+            ("data.avro", 0, 1, schema, data_meta, [alone], None),
+            ("deletes.avro", 1, 2, schema, delete_meta, deletes, None),
+        ],
+    )
+
+    # Partitions that cannot be compared.
+    def uncomparable(name, uuid, kind, value, data_kind=None, spec_id=True):
+        root = out / name
+        by_weight = spec("weight", "identity", 2)
+        file = data_file(root / "data" / "d.parquet", "d", [1, 2, 3, 4, 5])
+        deleted = delete_file(root / "data" / "pos-delete.parquet", [(file, 1)])
+        delete_header = under_spec(delete_meta, 0, by_weight)
+        if not spec_id:
+            del delete_header["partition-spec-id"]
+        write_table(
+            root,
+            V2,
+            uuid,
+            2,
+            [
+                (
+                    "data.avro",
+                    0,
+                    1,
+                    partitioned(schema, [field("weight", data_kind or kind)]),
+                    under_spec(data_meta, 0, by_weight),
+                    [stored(data_entry, file, 1, {"weight": value})],
+                    None,
+                ),
+                (
+                    "deletes.avro",
+                    1,
+                    2,
+                    partitioned(schema, [field("weight", kind)]),
+                    delete_header,
+                    [stored(delete_entry, deleted, 2, {"weight": value}, ADDED)],
+                    None,
+                ),
+            ],
+            specs=[{"spec-id": 0, "fields": by_weight}],
+        )
+
+    uncomparable(
+        "partition_zero", "9e3b7d5f-1a4c-4e62-8d0b-6f2a4c8e0b31", "double", 0.0
+    )
+    uncomparable(
+        "partition_types", "1f5a9c3e-7b2d-4c84-9e6f-8a0d2b4c6e53", "int", 7, "long"
+    )
+    uncomparable(
+        "partition_no_spec",
+        "6b0d4f8a-2c5e-4b95-a7c1-3e5f7a9b1d64",
+        "long",
+        7,
+        spec_id=False,
+    )
+
+
+def vector_partition_tables(out):
+    data_schema, data_meta, (data_entry,) = template(V3, "-m0")
+    delete_schema, delete_meta, (delete_entry,) = template(V3, "-m1")
+    by_bucket = [
+        {"name": "bucket", "transform": "bucket[4]", "source-id": 2, "field-id": 1000}
+    ]
+    bucket = [
+        {"name": "bucket", "type": ["null", "int"], "default": None, "field-id": 1000}
+    ]
+    data_entry["data_file"]["partition"] = {"bucket": 1}
+    for name, uuid, stored_under in (
+        ("vector_partition", "8a2c6e0b-4d7f-4b19-9c3a-5e7b9d1f3a75", 2),
+        ("vector_partition_same", "3e7b1d5f-9a2c-4c60-8e4b-7d9f1b3c5e86", 1),
+    ):
+        vector = copy.deepcopy(delete_entry)
+        vector["data_file"]["partition"] = {"bucket": stored_under}
+        write_table(
+            out / name,
+            V3,
+            uuid,
+            1,
+            [
+                (
+                    "deletes.avro",
+                    1,
+                    1,
+                    partitioned(delete_schema, bucket),
+                    under_spec(delete_meta, 0, by_bucket),
+                    [vector],
+                    None,
+                ),
+                # The data manifest last: write_table() takes the table's row ids from it.
+                (
+                    "data.avro",
+                    0,
+                    1,
+                    partitioned(data_schema, bucket),
+                    under_spec(data_meta, 0, by_bucket),
+                    [data_entry],
+                    100,
+                ),
+            ],
+            first_row_ids=True,
+            specs=[{"spec-id": 0, "fields": by_bucket}],
+        )
+
+
+def vector_suffix_table(out):
+    root = out / "vector_suffix"
+    data_schema, data_meta, (data_entry,) = template(V3, "-m0")
+    delete_schema, delete_meta, (delete_entry,) = template(V3, "-m1")
+    # The first data file is the fixture's, named relative to the repository root.
+    first = data_entry["data_file"]["file_path"]
+    longer = pathlib.Path(f"{root}/nested/{first}")
+    longer.parent.mkdir(parents=True)
+    source = next((V3 / "data").glob("*.parquet"))
+    pq.write_table(
+        pa.table(
+            {"fruit": ["b"] * 5, "count": [101, 102, 103, 104, 105]},
+            schema=pq.read_schema(source),
+        ),
+        longer,
+    )
+    second = copy.deepcopy(data_entry)
+    second["data_file"].update(
+        file_path=str(longer),
+        file_size_in_bytes=longer.stat().st_size,
+        split_offsets=None,
+    )
+    for listed, low, high in ((data_entry, 1, 5), (second, 101, 105)):
+        listed["data_file"].update(
+            lower_bounds=[{"key": 2, "value": struct.pack("<q", low)}],
+            upper_bounds=[{"key": 2, "value": struct.pack("<q", high)}],
+        )
+    write_table(
+        root,
+        V3,
+        "9d4f8b2e-6a1c-4e37-b5d9-0c2e4a6f8b08",
+        1,
+        [
+            ("data.avro", 0, 1, data_schema, data_meta, [data_entry, second], None),
+            ("deletes.avro", 1, 1, delete_schema, delete_meta, [delete_entry], None),
+        ],
+    )
+    # The second file alone: the vector names a file that is no data file of this table. Its
+    # entry records the Puffin file's size, which the fixture's does not, so that the vector
+    # qualifies to be read while the statement runs.
+    vector = copy.deepcopy(delete_entry)
+    puffin = next((V3 / "data").glob("*.puffin"))
+    vector["data_file"]["file_size_in_bytes"] = puffin.stat().st_size
+    write_table(
+        out / "vector_dangling",
+        V3,
+        "5a9c3e7b-1d4f-4c82-b6e0-8f2a4c6e0b53",
+        1,
+        [
+            ("data.avro", 0, 1, data_schema, data_meta, [second], None),
+            ("deletes.avro", 1, 1, delete_schema, delete_meta, [vector], None),
         ],
     )
 
@@ -345,11 +754,21 @@ def main():
     parser.add_argument(
         "--out", required=True, help="directory the tables are written to"
     )
-    out = pathlib.Path(parser.parse_args().out).resolve()
+    parser.add_argument(
+        "--location", help="URI the metadata records the tables under, if not --out"
+    )
+    arguments = parser.parse_args()
+    out = pathlib.Path(arguments.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    if arguments.location:
+        global LOCATION
+        LOCATION = (out, arguments.location.rstrip("/"))
     position_order_tables(out)
     vector_order_table(out)
     row_lineage_tables(out)
+    position_scope_tables(out)
+    vector_partition_tables(out)
+    vector_suffix_table(out)
 
 
 if __name__ == "__main__":

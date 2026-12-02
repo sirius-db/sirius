@@ -2482,6 +2482,8 @@ std::unique_ptr<cudf::table> synthesize_metadata_rows(scan_plan const& plan,
   }
   std::unique_ptr<cudf::column> repetitions;
   for (auto const& column : plan.virtual_columns) {
+    if (scan_plan::is_row_lineage(column.kind))
+      throw sirius::internal_exception("parquet metadata scan does not produce row lineage");
     auto const type = column.kind == scan_plan::parquet_virtual_column_kind::FILENAME
                         ? cudf::type_id::STRING
                       : column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER

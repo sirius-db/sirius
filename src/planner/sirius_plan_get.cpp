@@ -505,14 +505,6 @@ std::optional<pre_decline> iceberg_gpu_scan_decline_reason(
         return decline;
       }
     }
-    // Position deletes are ordered here, where a table that cannot be ordered still declines.
-    if (result.inventory) {
-      try {
-        result.inventory->position_order = op::scan::order_position_deletes(*result.inventory);
-      } catch (op::scan::position_order_error const& e) {
-        return iceberg_decline(scan_reason::iceberg_position_order, e.what());
-      }
-    }
     timer.stop();
 
     inventory = std::move(result.inventory);

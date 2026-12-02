@@ -523,6 +523,23 @@ void widen_scan_for_equality_keys(sirius::op::scan::parquet_ingestible_table_inf
 
 namespace {
 
+//! Runs @p read, which reads a scan's position deletes. One whose data files cannot be decided
+//! declines the scan under its own reason.
+template <typename Read>
+auto reading_position_deletes(duckdb::SiriusContext& sirius_ctx,
+                              sirius::op::scan::scan_contract_id contract,
+                              Read const& read)
+{
+  using namespace sirius::op::scan;
+  try {
+    return read();
+  } catch (position_order_error const& error) {
+    sirius_ctx.record_semantic_decline(verdict_reason::iceberg_position_order);
+    throw scan_verdict_declined(std::string("iceberg_scan declines the GPU path: ") + error.what(),
+                                {{contract, verdict_reason::iceberg_position_order}});
+  }
+}
+
 //! Load a scan's delete payload. Equality-delete tables are built here, at plan time, once for
 //! each GPU the query can be admitted to: on its device, from its memory space, on one of its
 //! streams. A scan's batches land on any of those GPUs.
@@ -591,6 +608,23 @@ std::shared_ptr<const sirius::op::scan::IcebergDeleteData> load_scan_delete_payl
   }
   return sirius::op::scan::load_delete_payload(
     context, table_path, ioctx, discovery, std::move(resources));
+}
+
+//! load_scan_delete_payload(), refusing a position delete whose name fits a file the scan reads
+//! by path suffix alone.
+std::shared_ptr<const sirius::op::scan::IcebergDeleteData> load_named_delete_payload(
+  duckdb::ClientContext& context,
+  duckdb::SiriusContext& sirius_ctx,
+  sirius::op::scan::iceberg_ingestible_table_info const& info,
+  sirius::op::scan::iceberg_delete_discovery const& discovery)
+{
+  auto data = load_scan_delete_payload(context, sirius_ctx, info, discovery);
+  std::vector<std::string_view> names;
+  for (auto const& [name, positions] : data->positional_deletes)
+    if (!positions.empty()) names.push_back(name);
+  sirius::op::scan::refuse_suffix_named_files(
+    names, info.resolved_file_paths, data->exact_data_files);
+  return data;
 }
 
 //! Build an `iceberg_ingestible_table_info`: the parquet bind data plus the table's delete
@@ -709,8 +743,10 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
   if (info->field_mapping_requirements)
     info->files_without_partition_values =
       sirius::op::scan::iceberg_files_without_partition_values(context, inventory);
-  auto discovery =
-    sirius::op::scan::discover_from_manifests(context, info->table_path, std::move(inventory));
+  auto discovery = reading_position_deletes(*sirius_ctx, scan_op.contract_id, [&] {
+    return sirius::op::scan::discover_from_manifests(
+      context, info->table_path, std::move(inventory));
+  });
   // Deletion vectors and equality-delete files are opened by path after this. Install the
   // credential this statement resolves for them now, as for the data files. A caller that
   // takes the discovery prunes the vectors to the files it scans first and installs theirs
@@ -725,10 +761,13 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
       plan_s3_config(*info, file.file_path, context, *sirius_ctx);
     }
   }
-  if (supplied_discovery)
+  if (supplied_discovery) {
     *supplied_discovery = std::move(discovery);
-  else
-    info->delete_data = load_scan_delete_payload(context, *sirius_ctx, *info, discovery);
+  } else {
+    info->delete_data = reading_position_deletes(*sirius_ctx, scan_op.contract_id, [&] {
+      return load_named_delete_payload(context, *sirius_ctx, *info, discovery);
+    });
+  }
   auto const delete_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - delete_started)
                                 .count();
@@ -815,6 +854,12 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     auto& descriptors = c.discovery->deletion_vector_entries;
     std::erase_if(descriptors, [&](auto const& dv) {
       return !descriptor_targets_selected_file(dv, c.info->resolved_file_paths);
+    });
+    reading_position_deletes(*sirius_ctx, c.scan->contract_id, [&] {
+      std::vector<std::string_view> names;
+      for (auto const& dv : descriptors)
+        names.push_back(dv.referenced_data_file);
+      refuse_suffix_named_files(names, c.info->resolved_file_paths, c.discovery->exact_data_files);
     });
     uint64_t total = 0;
     for (auto const& dv : descriptors) {
@@ -1002,7 +1047,9 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     if (!c.info->deferred) {
       duckdb::SiriusContext::InternalQueryGuard guard(context);
       auto started        = std::chrono::steady_clock::now();
-      c.info->delete_data = load_scan_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
+      c.info->delete_data = reading_position_deletes(*sirius_ctx, c.scan->contract_id, [&] {
+        return load_named_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
+      });
       auto us             = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - started)
                   .count();

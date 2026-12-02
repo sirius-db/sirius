@@ -188,7 +188,10 @@ iceberg_dv_preparation::iceberg_dv_preparation(
           return basename(f->path) < key;
         });
       for (; it != sorted.end() && basename((*it)->path) == name; ++it)
-        if (same_file(dv.referenced_data_file, (*it)->path)) {
+        // Two data files whose paths end in one another are not one file spelled two ways.
+        if (same_file(dv.referenced_data_file, (*it)->path) &&
+            !different_data_files(
+              dv.referenced_data_file, (*it)->path, inventory_->exact_data_files)) {
           if (match)
             throw duckdb::NotImplementedException(
               "iceberg table '{}': delete file entry '{}' matches more than one scanned data file, "

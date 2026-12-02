@@ -352,6 +352,20 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
   CHECK(ordered("other.parquet", 3)->positional_deletes.at("data.parquet").size() == 10000);
   CHECK(ordered("/t/data.parquet", 2)->positional_deletes.at("data.parquet").size() == 10000);
   CHECK_THROWS_AS(ordered("/t/data.parquet", 3), position_order_error);
+  // Stored under partition 1, the delete file applies to the data files of that partition
+  // alone. One whose path the name only fits leaves open which partition is the file's.
+  auto const stored = [&](std::string const& data_file, uint32_t partition) {
+    discovery.position_order = position_delete_order{{2}, {}, {}, {1}, {{data_file, partition}}};
+    return load_delete_payload(*f.connection.context, "test-table", io, discovery);
+  };
+  CHECK(stored("data.parquet", 1)->positional_deletes.at("data.parquet").size() == 10000);
+  CHECK(stored("data.parquet", 2)->positional_deletes.empty());
+  CHECK(stored("other.parquet", 1)->positional_deletes.empty());
+  CHECK_THROWS_AS(stored("/t/data.parquet", 1), position_order_error);
+  // Named exactly, the file is a data file of another partition, whatever its name fits.
+  discovery.exact_data_files = {"data.parquet", "/t/data.parquet"};
+  CHECK(stored("/t/data.parquet", 1)->positional_deletes.empty());
+  discovery.exact_data_files.clear();
   discovery.position_order.reset();
 
   for (auto expression : {"NULL::BIGINT", "'bad'::VARCHAR"}) {
