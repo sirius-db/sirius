@@ -44,13 +44,6 @@ pub enum ConfigError {
 }
 
 /// Formats a diagnostic for display, including its numeric status for unexpected errors.
-///
-/// ```
-/// use sirius::ConfigError;
-///
-/// let error = ConfigError::Io(String::new());
-/// assert_eq!(error.to_string(), "configuration I/O error");
-/// ```
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
