@@ -3335,9 +3335,10 @@ TEST_CASE("Paimon driver preserves the first cancel origin at either entry gate"
           "[paimon_maintainer_review][paimon_cancel_origin]")
 {
   enum order { token_only, external_first, token_first };
-  auto const scenario  = GENERATE(token_only, external_first, token_first);
-  bool const at_native = GENERATE(false, true);
-  CAPTURE(scenario, at_native);
+  auto const scenario            = GENERATE(token_only, external_first, token_first);
+  bool const at_native           = GENERATE(false, true);
+  bool const early_driver_notice = GENERATE(false, true);
+  CAPTURE(scenario, at_native, early_driver_notice);
   auto script             = std::make_shared<native_read_script>();
   auto producer           = scripted_paimon(script);
   bool reached_first_next = false;
@@ -3375,9 +3376,10 @@ TEST_CASE("Paimon driver preserves the first cancel origin at either entry gate"
   if (scenario == external_first) producer->cancel();
   run.coordinator.request_stop(sm::stop_reason::normal_eos);
   if (scenario == token_first) producer->cancel();
-  h.driver->stop_preparation();
+  if (early_driver_notice) h.driver->stop_preparation();
   entry.release();
   run.coordinator.drain();
+  if (!early_driver_notice) h.driver->stop_preparation();
   if (scenario == external_first) {
     REQUIRE(run.completion.terminal_error());
     CHECK_THROWS_AS(std::rethrow_exception(run.completion.terminal_error()),
