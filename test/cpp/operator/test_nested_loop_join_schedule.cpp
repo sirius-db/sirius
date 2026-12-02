@@ -27,7 +27,9 @@
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 
 #include <array>
+#include <future>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 
@@ -576,10 +578,18 @@ TEST_CASE("CONCAT reports a partition complete only after its last group is push
   // The CONCAT pipeline itself has not been marked finished.
   CHECK_FALSE(f.producers[1]->is_pipeline_finished());
   // A busy CONCAT lock reads as not complete rather than blocking the caller.
-  {
+  std::promise<void> locked;
+  std::promise<void> release;
+  std::thread holder([&] {
     std::lock_guard<std::mutex> busy(f.concat(1).lock);
-    CHECK_FALSE(f.side_complete(1));
-  }
+    locked.set_value();
+    release.get_future().wait();
+  });
+  locked.get_future().wait();
+  CHECK_FALSE(f.side_complete(1));
+  release.set_value();
+  holder.join();
+  CHECK(f.side_complete(1));
 }
 
 TEST_CASE("NLJ releases a batch once the opposite CONCAT is done, before its pipeline finishes",
