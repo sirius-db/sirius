@@ -419,6 +419,11 @@ std::unique_ptr<node> translate_function(duckdb::BoundFunctionExpression const& 
     if (expr.GetReturnType().id() != duckdb::LogicalTypeId::LIST) { return nullptr; }
     for (auto const& child : children) {
       if (child->GetReturnType().id() != duckdb::LogicalTypeId::LIST) { return nullptr; }
+      // A typed NULL LIST literal cannot be materialized as a GPU scalar.
+      if (child->GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONSTANT &&
+          child->Cast<duckdb::BoundConstantExpression>().GetValue().IsNull()) {
+        return nullptr;
+      }
     }
   }
   if (*func_id_opt == function_id::length &&

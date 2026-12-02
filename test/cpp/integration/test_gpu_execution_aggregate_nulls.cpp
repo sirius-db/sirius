@@ -279,6 +279,7 @@ TEST_CASE_METHOD(AggNullFixture,
   expect_plan_fallback_matches_cpu("SELECT list(allnull) FILTER (WHERE v < 20) FROM agg_n");
   expect_plan_fallback_matches_cpu("SELECT list([v]) FROM agg_n WHERE g = 3");
   expect_plan_fallback_matches_cpu("SELECT list_avg(list(v::DECIMAL(29,0))) FROM agg_n");
+  expect_plan_fallback_matches_cpu("SELECT list_zip(list(v), NULL::INTEGER[]) FROM agg_n");
   expect_plan_fallback_matches_cpu("SELECT g, list(v) FROM agg_n GROUP BY ROLLUP(g)");
 }
 
