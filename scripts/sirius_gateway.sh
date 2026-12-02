@@ -194,7 +194,7 @@ allow_join=${SIRIUS_GATEWAY_ALLOW_JOIN:-$([ "$workers" -eq 0 ] && echo 1 || echo
 }
 init="$logs/gateway.init.sql"
 {
-  echo "SET GLOBAL sirius_gateway_duckdb_binary = $(sirius_sql_quote "$build/duckdb");"
+  echo "SET GLOBAL sirius_gateway_duckdb_binary = $(sirius_sql_quote "$gateway");"
   echo "SET GLOBAL sirius_gateway_sirius_extension = $(sirius_sql_quote "$build/extension/sirius/sirius.duckdb_extension");"
   echo "SET GLOBAL sirius_gateway_log_dir = $(sirius_sql_quote "$logs");"
   echo "SET GLOBAL sirius_gateway_state_dir = $(sirius_sql_quote "$state");"

@@ -859,8 +859,8 @@ S3 credentials are not YAML-loadable. Use `CREATE SECRET (TYPE SIRIUS_S3, ...)` 
 
 **File:** `src/sirius_config.hpp` — `operator_params` struct
 
-The five batch/partition sizes (`scan_task_batch_size`, `hash_partition_bytes`,
-`concat_batch_bytes`, `cross_join_task_bytes`, `sort_sample_bytes`) share one built-in default. Without an
+The four batch/partition sizes (`scan_task_batch_size`, `hash_partition_bytes`,
+`concat_batch_bytes`, `cross_join_task_bytes`) share one built-in default. Without an
 explicit GPU capacity in YAML, it is computed at startup as
 `clamp(smallest visible physical GPU memory / 40, 512 MiB, 5 GiB)` (800 MiB when no
 GPU is visible). When the active YAML memory path explicitly caps GPU capacity, the
@@ -888,7 +888,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys; must be greater than zero |
 | `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition |
 | `cross_join_task_bytes` | Shared physical/effective GPU batch default described above | Target output size of each cross product task; a larger pair of input batches is split into tasks over row ranges of the left batch |
-| `sort_sample_bytes` | Shared physical/effective GPU batch default described above | Bytes sampled before computing sort partition boundaries |
+| `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort partition boundaries. 0 waits for all the input. In a distributed plan, a sort whose rows are exchanged between workers and that is left at 0 takes one `scan_task_batch_size`; a sort that stays on worker 0 still waits for all its input |
 | `max_build_hash_table_bytes` | 8× startup-resolved `hash_partition_bytes` | Max per-GPU estimated BUILD_PROBE hash-table bytes (measured build rows x 16 B; unavailable row counts decline admission). 0 disables BUILD_PROBE. |
 | `max_build_probe_resident_bytes` | 8× batch default | Max per-GPU decoded folded build-side payload a BUILD_PROBE join may keep GPU-resident (un-spillable) for the whole probe stream. 0 disables BUILD_PROBE. |
 | `max_broadcast_join_size` | 256 MiB | Max build-side size eligible for a broadcast join. A build below this size is replicated to every GPU (instead of hash-partitioned) when it is tiny, or when the DuckDB-estimated probe-to-build row ratio is at least `num_gpus * 1.25`. |
@@ -1155,7 +1155,8 @@ Each file's statistics are read once per process for each set of Parquet reader 
 such as `can_have_nan` change the bounds a footer reads as). They are reused while a local file's
 size, inode and modification time are unchanged, but never while that time is less than 10 seconds
 old (the rule DuckDB's own file caches use), and while an S3 object's size and strong ETag are
-unchanged; an object without a strong ETag is read on every query. The glob's listing supplies
+unchanged; an object without a strong ETag counts as a miss on each eligible scan. The glob's
+listing supplies
 these, so checking costs no request; a local file listed without them (an explicit file list) costs
 one `stat`. A scan's merged statistics are kept with the ids of the per-file statistics they were
 made from and reused while the cache still answers every file with those statistics,
@@ -1172,7 +1173,7 @@ read ahead or a read limit skips the scan:
 those of any path or glob, including `s3://` globs, returning the number of files read (an error when nothing matches).
 Reading ahead moves the cost, about 0.2 s for the 60 `lineitem` files at SF1000, from the first
 query to table loading. Footers read ahead use DuckDB's default Parquet options, so only scans
-with those options reuse them; a scan with other options reads the footers again.
+with those options reuse them; other reader options need their own records, subject to admission.
 
 Reading the footers costs planning time in proportion to the number of files, and remote footer
 work can require network requests. The two read limits bound it: by default one scan reads at most
@@ -1184,17 +1185,17 @@ at the first miss that exceeds the local limit: the admission pass does not chec
 files of such a scan. It is all or nothing because the
 statistics of some files are not statistics of the scan. A remote file named in an explicit list,
 which the listing did not describe, counts as a read even when cached, since checking it takes a
-request. `sirius_analyze_parquet` and `pin_table` are not limited: they process every file, so
-reading ahead is how a scan over a limit gets its statistics. Once they are read, a scan in the
-same process with the default reader options, whose listing identifies the unchanged files, finds
-them cached, and cached files do not count. The
+request. Explicit analysis and pin-time footer warming are exempt from the two limits. An eligible
+later scan can reuse warmed records in the same process when its reader options and the files'
+validated versions match. The
 two SQL settings are per connection; `SET GLOBAL` and `RESET GLOBAL` are refused, and the
 engine-wide values come from the YAML.
 
 The statistics of every file read stay cached, for each set of reader options, so the cache grows
-with the number of distinct files scanned. They have no capacity limit: a limit would make scans
-that together use more files than it holds miss the excess at every planning, and a miss is read
-again or counts against a read limit. A read limit bounds misses, not the total scan size. A scan's
+with the number of distinct files scanned. The per-file cache has no capacity limit. A bounded
+cache could turn a previously warmed file into a miss; that miss counts toward admission, and an
+admitted scan may need to read the footer again. A read limit bounds misses, not the total scan
+size. A scan's
 footer row count belongs to the plan whose planning
 covered the scan, and to the copies Sirius makes of that plan; another statement over the same
 paths does not supply it. It is unknown when `parquet_footer_statistics` is off, when a limit is
@@ -1249,7 +1250,7 @@ also accept connection-level `SET` overrides using the same names.
 | `max_sort_partition_bytes` | 0 (auto) | Max sort partition bytes |
 | `max_sort_partition_memory_fraction` | 0.33 | Auto sort-partition fraction when `max_sort_partition_bytes` is 0 |
 | `hash_partition_bytes` | Shared physical/effective GPU batch default | Hash partition target size; must be greater than zero |
-| `sort_sample_bytes` | Shared physical/effective GPU batch default | Bytes sampled before computing sort boundaries |
+| `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort boundaries. In a distributed plan, 0 means one `scan_task_batch_size` for a sort whose rows are exchanged between workers |
 | `max_build_hash_table_bytes` | 8× startup-resolved `hash_partition_bytes` | Max per-GPU estimated BUILD_PROBE hash-table bytes (measured build rows × 16 B) |
 | `max_build_probe_resident_bytes` | 8× batch default | Max per-GPU decoded folded build payload kept GPU-resident by a BUILD_PROBE join |
 | `max_broadcast_join_size` | 256 MiB | Max build-side size eligible for a broadcast join |
@@ -1327,6 +1328,8 @@ registered.
 ### Distributed Execution
 
 Distributed execution is experimental: these settings can change or go away between releases.
+They exist in builds from source only: a released extension (built with
+`SIRIUS_DISTRIBUTION_DEFAULTS`) does not register them.
 
 See [Distributed Execution](distributed-sirius.md). The exchange belongs to the process, not the
 connection: with `sirius_exchange_peers` already set, `SET sirius_exchange_worker` connects it and

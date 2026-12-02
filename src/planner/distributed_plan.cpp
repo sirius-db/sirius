@@ -93,7 +93,7 @@ enum class placement {
 /// A join's Bloom filters are sized for its estimated build rows, within these bounds and
 /// merged_bloom_keys()'s budget: the same size on every worker, since every worker plans the same
 /// estimate and, with like GPUs and settings, the same budget. Where the budgets differ the sizes
-/// do, and the key publishes nothing.
+/// do, and the key publishes nothing. A budget under the smallest size merges no filters.
 constexpr std::size_t min_bloom_keys = std::size_t{1} << 16;
 constexpr std::size_t max_bloom_keys = std::size_t{1} << 30;
 /// A hash join whose estimated build has fewer rows publishes no merged Bloom filters.
@@ -219,6 +219,8 @@ struct rewriter {
   cucascade::memory::memory_space* gpu;
   std::uint64_t query;
   exec::query_lifecycle_registry* lifecycle;
+  /// What a range-exchanged sort left at all input sees before its boundaries; 0 changes nothing.
+  std::uint64_t sort_sample_bytes;
   std::uint32_t next_stream{1};
   /// The plan's shape, compared across workers.
   std::string shape;
@@ -597,17 +599,24 @@ struct rewriter {
       shape += "f";
       return;
     }
+    auto const keys       = join.dynamic_filter_plan().admitted_keys().size();
+    auto const bloom_keys = merged_bloom_keys(build_rows,
+                                              join.dynamic_filter_plan().max_bloom_bytes_per_gpu(),
+                                              service->world_size(),
+                                              keys);
+    // The filter is optional, so it does not take more than the budget. A worker with another
+    // budget may decide otherwise: the shapes then differ, and the query fails on every worker.
+    if (!bloom_keys) {
+      join.cancel_dynamic_filter_publication();
+      shape += "f";
+      return;
+    }
     // One stream per admitted key: key k merges on first + k. The keys are fixed while planning,
     // so every worker reserves the same streams.
     auto const first = exchange::make_stream_id(query, next_stream);
-    auto const keys  = join.dynamic_filter_plan().admitted_keys().size();
     next_stream += static_cast<std::uint32_t>(keys);
-    install_filter_merge(join,
-                         std::make_shared<op::bloom_all_gather_merge>(service, first, keys, *gpu),
-                         merged_bloom_keys(build_rows,
-                                           join.dynamic_filter_plan().max_bloom_bytes_per_gpu(),
-                                           service->world_size(),
-                                           keys));
+    install_filter_merge(
+      join, std::make_shared<op::bloom_all_gather_merge>(service, first, keys, *gpu), *bloom_keys);
     shape += "F";
   }
 
@@ -761,12 +770,13 @@ struct rewriter {
       }
 
       case T::MERGE_SORT: {
-        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY → input: rows range-exchanged
-        // after the sample, on boundaries every worker's sample agrees on.
+        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY → input: rows
+        // range-exchanged after the sample, on boundaries every worker's sample agrees on.
         auto& partition = expect(*node.children[0], T::SORT_PARTITION);
         auto& sample =
           expect(*partition.children[0], T::SORT_SAMPLE).Cast<op::sirius_physical_sort_sample>();
-        auto& order = expect(*sample.children[0], T::ORDER_BY);
+        auto& key_sample = expect(*sample.children[0], T::SORT_KEY_SAMPLE);
+        auto& order      = expect(*key_sample.children[0], T::ORDER_BY);
         if (visit(order.children[0]) == placement::worker0) { return done(placement::worker0); }
         exchange_spec spec;
         spec.routing = exchange_spec::mode::range;
@@ -783,7 +793,7 @@ struct rewriter {
         // Its own statement: the exchange takes its stream id before the all-gather takes one.
         auto& sink = insert(partition.children[0], std::move(spec), false);
         // The sample, now below the sink, takes its boundaries from every worker's sample.
-        install_sort_boundaries(sample, sink, service, stream(), *gpu);
+        install_sort_boundaries(sample, sink, service, stream(), *gpu, sort_sample_bytes);
         return done(placement::ranged);
       }
 
@@ -853,10 +863,11 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
+                     std::uint64_t sort_sample_bytes,
                      parquet_footer_reader footers,
                      deferred_scan_policy deferred)
 {
-  rewriter r{service, &gpu, query, &lifecycle};
+  rewriter r{service, &gpu, query, &lifecycle, sort_sample_bytes};
   r.footers  = std::move(footers);
   r.deferred = std::move(deferred);
   try {
@@ -996,16 +1007,16 @@ void check_distributed_scan(op::sirius_physical_table_scan const& scan,
   }
 }
 
-std::size_t merged_bloom_keys(std::size_t build_rows,
-                              std::uint64_t budget_bytes,
-                              std::size_t world,
-                              std::size_t keys)
+std::optional<std::size_t> merged_bloom_keys(std::size_t build_rows,
+                                             std::uint64_t budget_bytes,
+                                             std::size_t world,
+                                             std::size_t keys)
 {
   constexpr std::size_t bytes_per_key = op::bloom_target_bits_per_key / 8;
   auto const within_budget =
     static_cast<std::size_t>(budget_bytes / ((world + 1) * keys) / bytes_per_key);
-  return std::clamp(
-    build_rows, min_bloom_keys, std::clamp(within_budget, min_bloom_keys, max_bloom_keys));
+  if (within_budget < min_bloom_keys) { return std::nullopt; }
+  return std::clamp(build_rows, min_bloom_keys, std::min(within_budget, max_bloom_keys));
 }
 
 void install_filter_merge(op::sirius_physical_hash_join& join,
@@ -1024,14 +1035,17 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              op::sirius_physical_exchange_sink& sink,
                              std::shared_ptr<exchange::exchange_service> service,
                              exchange::stream_id stream,
-                             cucascade::memory::memory_space& gpu)
+                             cucascade::memory::memory_space& gpu,
+                             std::uint64_t sort_sample_bytes)
 {
-  sample.set_cross_worker_boundaries(std::make_shared<op::sample_all_gather_boundaries>(
-    std::move(service),
-    stream,
-    gpu,
-    sink.spec().column_order,
-    sink.spec().null_precedence,
-    [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }));
+  sample.set_cross_worker_boundaries(
+    std::make_shared<op::sample_all_gather_boundaries>(
+      std::move(service),
+      stream,
+      gpu,
+      sink.spec().column_order,
+      sink.spec().null_precedence,
+      [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }),
+    sort_sample_bytes);
 }
 }  // namespace sirius::planner

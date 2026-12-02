@@ -68,9 +68,10 @@ if(VCPKG_BUILD)
   find_package(cuco CONFIG REQUIRED)
 else()
   include(FetchContent)
+  set(_cuco_ref 4b26118c99866221f99f35f4e3bc74afdbe063bc)
   FetchContent_Declare(
     cuco
-    URL https://github.com/NVIDIA/cuCollections/archive/4b26118c99866221f99f35f4e3bc74afdbe063bc.tar.gz
+    URL https://github.com/NVIDIA/cuCollections/archive/${_cuco_ref}.tar.gz
     URL_HASH
       SHA256=cfff0dfe8552ca2a8e3c53d04c26ab4d95364d14c159aaf8a37b3971b78b609d
     SOURCE_SUBDIR do-not-build FIND_PACKAGE_ARGS CONFIG)
@@ -80,6 +81,10 @@ else()
     add_library(cuco::cuco INTERFACE IMPORTED)
     set_target_properties(cuco::cuco PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
                                                 "${cuco_SOURCE_DIR}/include")
+    set(SIRIUS_CUCO_SOURCE_DIR "${cuco_SOURCE_DIR}")
+    if(NOT FETCHCONTENT_SOURCE_DIR_CUCO)
+      set(SIRIUS_CUCO_SOURCE_REF "${_cuco_ref}")
+    endif()
   endif()
 endif()
 
@@ -209,5 +214,4 @@ if(VCPKG_BUILD)
   endif()
 endif()
 
-# Rust telemetry instrumentation (C++ FFI via Corrosion)
-add_subdirectory(rust/crates/telemetry/bridge)
+add_subdirectory(rust)

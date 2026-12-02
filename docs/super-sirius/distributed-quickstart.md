@@ -43,6 +43,9 @@ pixi run sirius-client            # a DuckDB shell whose statements go to the ga
 `pixi run build-distributed` builds Sirius, which includes NIXL, and the gateway
 (`make -C gateway release`). See [Settings and build](distributed-sirius.md#settings-and-build).
 
+Distributed execution needs a build from source. The released extension (`INSTALL sirius`) does
+not register the settings and functions of distributed execution, so it cannot be a worker.
+
 ## Configure
 
 One file, `~/.sirius/sirius.yaml`, configures every machine when `$HOME` is shared. The launch
@@ -413,19 +416,13 @@ started without Sirius, is a plain DuckDB on the CPU:
 ```bash
 sed '$d' "$OUT/run.sql" > "$OUT/ref.sql"                            # without the gateway status
 cd "$CHECKOUT" && pixi run sirius-duckdb/build/release/duckdb -no-agent < "$OUT/ref.sql" > "$OUT/ref.txt" 2>&1
-python3 scripts/compare_answers.py "$OUT/client.txt" --ref-client "$OUT/ref.txt" \
-  --ties 3:revenue,o_orderdate --ties 18:o_totalprice,o_orderdate
 ```
 
-It prints one line per run and exits 1 unless every run is `match` or `match up to a LIMIT
-tie`; a query the reference has and the run does not is `NOT RUN`, and also exits 1. Rows
-compare in any order, numbers within `1e-12` relative or within the rounding of the one printed
-with fewer decimals (at most `0.01`); a text
-`diff` does not work, because float digits and the order of equal rows differ. Q3 and Q18 end
-in `ORDER BY ... LIMIT` and may return different rows that tie at the cut: `--ties` names their
-order columns. At SF10000 the plain DuckDB needs about 15 minutes for 22 queries and 1 TB of
-memory; with answers kept as one CSV file per query, use `--ref-dir DIR --ref-pattern
-"q{n:02d}.csv"` instead of `--ref-client`.
+Compare the rows after each `Q<n> run <k>` marker of `client.txt` with those of `ref.txt`, in any
+order and with numbers as numbers: a text `diff` does not work, because float digits and the
+order of equal rows differ between engines. Q3 and Q18 end in `ORDER BY ... LIMIT` and may return
+different rows that tie at the cut. At SF10000 the plain DuckDB needs about 15 minutes for 22
+queries and 1 TB of memory.
 
 With every number, report the commit (`env.txt`), the config, the machines, the dataset and its
 lineitem layout, cold and warm seconds per query, and how the answers were checked. Row-group
@@ -440,7 +437,7 @@ FROM (SELECT DISTINCT file_name, row_group_id, row_group_num_rows
 **LIMIT ties in Q3 and Q18 are expected, not rare.** TPC-H's generator repeats its random
 streams after 2^31 - 2 orders, so above about SF1430 whole orders repeat with identical line
 items (order keys about 2^33 apart). Rows that tie at the cut can differ between Sirius and the
-reference, and between a cold and a warm run. `--ties` accepts a difference only when the
+reference, and between a cold and a warm run. Such a difference is a tie only when the
 differing rows have the order-column values of the last row.
 
 ### Variations
@@ -469,7 +466,7 @@ differing rows have the order-column values of the last row.
 | A `FAIL` line from the node check | The line under it names the fix |
 | `client.txt`: `the gateway starts once 4 workers are registered ...; 3 are` | Fewer workers than `SIRIUS_GATEWAY_MIN_WORKERS` joined within `SIRIUS_GATEWAY_JOIN_WAIT`. `worker exited` in `node.out` means a worker dies at start (usually the config): read `/tmp/sirius_node_<user>_bench/worker_<port>/worker.log` |
 | The script was killed with `kill -9` | Its gateway and workers still run and hold the GPUs: [stop them](#stop-what-a-killed-run-left) |
-| Q3 or Q18 differ from the reference | A LIMIT tie: name the query's order columns with `--ties` |
+| Q3 or Q18 differ from the reference | A LIMIT tie, when the differing rows have the order-column values of the last row |
 | Q11 returns no or too few rows | `frac` in step 2 must be `0.0001 / SF` |
 
 ### Stop what a killed run left
@@ -509,6 +506,7 @@ cluster of yours, from this checkout or not, keeps running.
 | `worker <name>'s exchange address 127.x.x.x is a loopback address, which the other workers cannot reach` | The node's name resolves to a loopback address, which happens with `--gateway` and no networks. Pass `--networks` (or set `node.networks`) to pick a routable address |
 | `worker N failed its session setup: ...` | Usually the exchange: the workers could not connect to each other. Check that the exchange ports are open, and `ucx.tls` and `ucx.net_devices` |
 | `Endpoint timeout` in a worker's log | UCX picked a port that the workers cannot connect through. Keep the default `ucx.tls` and `ucx.net_devices`, or set `ucx.net_devices` to ports that reach every node |
+| `unrecognized configuration parameter "sirius_exchange_peers"` in a worker's log (or `sirius_exchange_worker`, `sirius_distributed_query_id`) | That worker runs a released Sirius, which has no distributed settings. Build from source with `pixi run build-distributed` |
 | `unknown key sirius.distributed.<key>`, `sirius.distributed.<key> must be a string, a number or a list of them` | Fix that key in `sirius.yaml`; the scripts apply none of the section until it is right. The first message lists the known keys |
 
 `sirius_gateway_status()` has a `last_error` column with each worker's last failure to join, to

@@ -30,8 +30,11 @@
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -49,6 +52,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -227,6 +231,22 @@ std::pair<std::unique_ptr<nixl_worker>, std::unique_ptr<nixl_worker>> two_worker
   return {std::move(r0), std::move(r1)};
 }
 
+/// The receive mirror of @p worker of this process.
+std::string mirror_path(worker_t worker)
+{
+  return "/dev/shm/sirius-exchange-" + std::to_string(::getpid()) + "-" + std::to_string(worker);
+}
+
+/// Whether the lock on @p path is free, as the launchers ask before they remove a mirror.
+bool lock_is_free(std::string const& path)
+{
+  int const fd = ::open(path.c_str(), O_RDONLY);
+  REQUIRE(fd >= 0);
+  bool const free = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+  ::close(fd);
+  return free;
+}
+
 }  // namespace
 
 TEST_CASE("two workers in one process exchange batches over NIXL or through host staging",
@@ -240,6 +260,11 @@ TEST_CASE("two workers in one process exchange batches over NIXL or through host
   bool const staged = staging == nixl_fabric::host_staging::always;
   REQUIRE(r0->fab->host_staged(1) == staged);
   REQUIRE(r1->fab->host_staged(0) == staged);
+  // A live worker holds the lock on its mirror: that is how a launcher knows not to remove it.
+  if (staged) {
+    CHECK_FALSE(lock_is_free(mirror_path(0)));
+    CHECK_FALSE(lock_is_free(mirror_path(1)));
+  }
   r0->start();
   r1->start();
 
@@ -276,8 +301,39 @@ TEST_CASE("a fabric that cannot reach its peer leaves nothing in /dev/shm", "[ex
   cfg.staging         = nixl_fabric::host_staging::always;
   frame_ring send(4, 64 * KiB);
   frame_ring recv(4, 64 * KiB);
-  auto const mirror = "/dev/shm/sirius-exchange-" + std::to_string(::getpid()) + "-0";
+  auto const mirror = mirror_path(0);
   CHECK_THROWS_AS(nixl_fabric(cfg, send, recv), sirius::internal_exception);
+  CHECK_FALSE(std::filesystem::exists(mirror));
+}
+
+TEST_CASE("a fabric leaves a mirror of its name that a live process holds", "[exchange][nixl]")
+{
+  // What a worker with this process id in another PID namespace that shares /dev/shm looks like.
+  auto const mirror = mirror_path(0);
+  int theirs        = ::open(mirror.c_str(), O_CREAT | O_RDWR, 0600);
+  REQUIRE(theirs >= 0);
+  absl::Cleanup tidy = [&] {
+    if (theirs >= 0) { ::close(theirs); }
+    ::unlink(mirror.c_str());
+  };
+  REQUIRE(::flock(theirs, LOCK_EX | LOCK_NB) == 0);
+  REQUIRE(::ftruncate(theirs, 4096) == 0);
+
+  nixl_fabric::config cfg{0, two_free_peers()};
+  cfg.connect_timeout = std::chrono::milliseconds{500};
+  cfg.staging         = nixl_fabric::host_staging::always;
+  frame_ring send(4, 64 * KiB);
+  frame_ring recv(4, 64 * KiB);
+  CHECK_THROWS_WITH(nixl_fabric(cfg, send, recv),
+                    Catch::Matchers::ContainsSubstring("live worker"));
+  REQUIRE(std::filesystem::exists(mirror));
+  CHECK(std::filesystem::file_size(mirror) == 4096);
+
+  // Once that process is gone the fabric takes the name, fails later for its peer, and the
+  // name goes with it.
+  ::close(std::exchange(theirs, -1));
+  CHECK_THROWS_WITH(nixl_fabric(cfg, send, recv),
+                    !Catch::Matchers::ContainsSubstring("live worker"));
   CHECK_FALSE(std::filesystem::exists(mirror));
 }
 

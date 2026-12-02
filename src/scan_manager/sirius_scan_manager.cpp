@@ -3157,7 +3157,7 @@ std::vector<std::size_t> cache_entry_info::can_serve_with_columns(
     // Cached parquet batches have no per-row file provenance.
     if (p->has_requested_user_virtual_columns()) { return {}; }
     if (!matches_parquet_files(p->resolved_file_paths)) { return {}; }
-    return column_projection_for(p->column_ids);
+    return column_projection_for(p->column_ids, p->names);
   }
   if (auto const* d = dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&other)) {
     if (!matches_duckdb_table(d->catalog_name, d->schema_name, d->table_name, d->table_identity)) {
@@ -3230,6 +3230,23 @@ std::vector<std::size_t> cache_entry_info::column_projection_for(
     }
   }
   return column_superset_projection(column_ids, requested_ids);
+}
+
+std::vector<std::size_t> cache_entry_info::column_projection_for(
+  duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
+  duckdb::vector<std::string> const& scan_names) const
+{
+  auto projection = column_projection_for(requested_ids);
+  // An empty projection is already a miss, and may hold an id that has no position to name.
+  if (projection.empty() || !table_name.empty()) { return projection; }
+  // A column without a recorded name, on either side, has the empty name.
+  auto const requested_names = aligned_column_names(scan_names, requested_ids);
+  for (std::size_t i = 0; i < projection.size(); ++i) {
+    auto const pinned =
+      projection[i] < names.size() ? std::string_view{names[projection[i]]} : std::string_view{};
+    if (pinned != requested_names[i]) { return {}; }
+  }
+  return projection;
 }
 
 namespace {
@@ -4396,9 +4413,10 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
       }
       // Serve-time defense: a malformed entry would end the cached batch stream
       // early (nullptr mid-stream reads as end-of-stream) and silently truncate
-      // the scan; validate up front so it throws here and the catch below falls
-      // back to the disk read instead.
+      // the scan; validate up front so it throws here and the catch below moves
+      // on to the next entry instead.
       validate_pinned_entry_for_serving(entry, cols);
+      if (_serve_probe) { _serve_probe(pinned_name); }
       // Zone-map survivor plan
       auto const filter_view =
         state.pruning_enabled ? extract_scan_filters(table_info) : scan_filter_view{};
@@ -4538,19 +4556,19 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
                                    "' matched operator '" + std::to_string(op->get_operator_id()) +
                                    "' but cannot serve from the cache: ");
       }
+      // Another pinned entry may still serve the scan. The planner counted on one doing so when
+      // it used a fact proven at pin time, so the scan reads disk only when none can.
       SIRIUS_LOG_ERROR(
-        "[sirius_scan_manager] error while trying to assign cached entries to "
-        "operator '{}': {}",
+        "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next: {}",
+        pinned_name,
         op->get_operator_id(),
         e.what());
-      return std::nullopt;
     } catch (...) {
       if (mvcc_strict) { throw; }
       SIRIUS_LOG_ERROR(
-        "[sirius_scan_manager] error while trying to assign cached entries to "
-        "operator '{}'",
+        "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next",
+        pinned_name,
         op->get_operator_id());
-      return std::nullopt;
     }
   }
   return std::nullopt;

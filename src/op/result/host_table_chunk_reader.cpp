@@ -64,6 +64,8 @@ host_table_chunk_reader::column_reader::column_reader(
   if (null_count > 0) { mask_accessor.initialize(col.null_mask_offset, allocation); }
 
   if (cudf_type_id == cudf::type_id::STRING) {
+    // cuDF can omit offsets from a zero-row STRING, such as the child of a NULL list.
+    if (size == 0 && col.children.empty()) { return; }
     if (col.children.size() != 1) {
       throw std::runtime_error(
         "[host_table_chunk_reader::column_reader::initialize_accessors] STRING type must have one "
@@ -153,6 +155,7 @@ void host_table_chunk_reader::column_reader::copy_fixed_width(
 
   // We are copying into a flat vector
   vector.SetVectorType(duckdb::VectorType::FLAT_VECTOR);
+  assert(count <= duckdb::FlatVector::GetCapacity(vector));
 
   // Do the data copy — the vector's physical type must match the source data element size.
   // Type widening (when cudf type is narrower than DuckDB type) is handled in get_next_chunk()
@@ -526,7 +529,7 @@ void host_table_chunk_reader::column_reader::read_into(
       if (src_type.id() == duckdb::LogicalTypeId::SQLNULL || src_type == vector.GetType()) {
         copy_fixed_width(vector, row_offset, count, allocation);
       } else {
-        duckdb::Vector temp_vec(src_type);
+        duckdb::Vector temp_vec(src_type, count);
         copy_fixed_width(temp_vec, row_offset, count, allocation);
         duckdb::VectorOperations::Cast(client_ctx, temp_vec, vector, count);
       }
