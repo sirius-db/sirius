@@ -356,7 +356,7 @@ TEST_CASE("gpu_execution - opaque-build and build-block routes preserve results"
     REQUIRE(deltas.on.producers_enabled == deltas.off.producers_enabled);
   }
 
-  SECTION("TPC-H q17: a delim-scan build wires only through opaque-build evidence")
+  SECTION("TPC-H q17: a build on the delim CTE's keys wires through opaque-build evidence")
   {
     auto const deltas =
       require_switch_result_equivalence(con,
@@ -390,7 +390,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   run_ok("INSERT INTO items VALUES (3000, NULL, 1), (3001, 1, NULL);");
   run_ok("CHECKPOINT;");
 
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   sirius::test::coverage_gate_disable_guard gate_off(*con);
   std::string query;
 
@@ -471,7 +470,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   run_ok("INSERT INTO items VALUES (3000, NULL, 1), (3001, 1, NULL), (3002, NULL, NULL);");
   run_ok("CHECKPOINT;");
 
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   // Each outer query filters its rows so that DuckDB keeps the delim CTE.
   std::string query;
 
@@ -538,7 +536,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   run_ok("INSERT INTO items VALUES (30000, NULL, 1), (30001, 1, NULL), (30002, NULL, NULL);");
   run_ok("CHECKPOINT;");
 
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   sirius::test::scoped_sirius_setting accumulation(
     *con, "enable_dynamic_filter_multi_partition", true);
   // TPC-Havoc Q05_V01 shape: the correlated scalar subquery makes a delim CTE of the outer rows,
@@ -576,7 +573,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   run_ok("INSERT INTO person VALUES (NULL, '1', true, 3), (17, NULL, true, NULL);");
   run_ok("CHECKPOINT;");
 
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   compare_gpu_vs_cpu(
     "WITH o AS MATERIALIZED (SELECT * FROM person WHERE selected) "
     "SELECT count(*), sum(q.m) FROM o JOIN (SELECT p.id, p.tag, "
@@ -596,7 +592,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   run_ok("CREATE TABLE t3 AS SELECT i::INTEGER AS b, (i % 4)::INTEGER AS g FROM range(10) t(i);");
   run_ok("CHECKPOINT;");
 
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   compare_gpu_vs_cpu(
     "SELECT count(*), sum(s.n), min(s.n), max(s.n) FROM ("
     "WITH __duckdb_delim_9 AS MATERIALIZED (SELECT b, x FROM t1) "
@@ -644,7 +639,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     "SELECT depth + 1 FROM walk WHERE depth < 7) SELECT depth FROM walk) expanded "
     "JOIN vertices target ON target.id = expanded.depth + 1;");
 
-  sirius::test::scoped_sirius_setting native_cte(*con, "delim_join_as_cte", true);
   std::string const walk = "SELECT count(*) FROM joined_walk WHERE id = 3";
   std::string const selected =
     "WITH o AS MATERIALIZED (SELECT * FROM person WHERE selected) "
@@ -1027,4 +1021,80 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   CHECK(deltas.on.producers_enabled > 0);
   CHECK(deltas.on.filters_pushed > 0);
   compare_gpu_vs_cpu(query);
+}
+
+namespace {
+
+// chain_top's filter reaches chain_mid through the upper join. chain_mid has no filter of its own
+// and is the lower join's build side, so only the filter expected on it lets the lower join
+// publish to chain_fact.
+void create_chain_tables(sirius::test::GpuExecutionFixture& fixture)
+{
+  fixture.run_ok("SET gpu_execution = false");
+  fixture.run_ok(
+    "CREATE TABLE chain_fact AS SELECT (range % 1000)::INTEGER sk, range::INTEGER v "
+    "FROM range(100000)");
+  fixture.run_ok(
+    "CREATE TABLE chain_mid AS SELECT range::INTEGER sk, (range % 50)::INTEGER nk "
+    "FROM range(1000)");
+  fixture.run_ok(
+    "CREATE TABLE chain_top AS SELECT range::INTEGER nk, (range < 5)::INTEGER keep "
+    "FROM range(50)");
+  fixture.run_ok("CHECKPOINT");
+}
+
+// Keeps (chain_fact JOIN chain_mid) JOIN chain_top as written. Left to itself DuckDB joins
+// chain_mid with chain_top first, and that build is filtered, so nothing would depend on the
+// expected filter.
+constexpr auto k_keep_chain_shape = "statistics_propagation,join_order,build_side_probe_side";
+
+std::string chain_query(std::string const& predicate)
+{
+  return "SELECT sum(f.v), count(*) FROM chain_fact f JOIN chain_mid m ON f.sk = m.sk "
+         "JOIN chain_top t ON m.nk = t.nk WHERE " +
+         predicate;
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "gpu_execution - a chain of joins filters each scan in turn",
+                 "[integration][gpu_execution][dynamic_filter][filter_target]")
+{
+  create_chain_tables(*this);
+  sirius::test::disabled_optimizers_guard shape(*con, k_keep_chain_shape);
+  auto const query  = chain_query("t.keep = 1");
+  auto const before = sirius::test::get_dynamic_filter_stats_snapshot(*con);
+  auto const deltas = require_switch_result_equivalence(*con, query);
+  auto const after  = sirius::test::get_dynamic_filter_stats_snapshot(*con);
+  // Both joins are wired; on the lower one, only the expected filter counts as evidence.
+  CHECK(deltas.on.producers_enabled == 2);
+  CHECK(after.expected_targets_unbound == before.expected_targets_unbound);
+  // The lower join publishes, unless chain_mid was read before the upper filter arrived, in
+  // which case the unreduced-build gate declines it. Either way it was wired to publish.
+  auto const lower_join_declined =
+    after.keys_skipped_unreduced_build - before.keys_skipped_unreduced_build;
+  CHECK(deltas.on.filters_pushed + lower_join_declined >= 2);
+  compare_gpu_vs_cpu(query);
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "gpu_execution - a join publishes nothing from a build its expected filter left "
+                 "whole",
+                 "[integration][gpu_execution][dynamic_filter][filter_target]")
+{
+  create_chain_tables(*this);
+  sirius::test::disabled_optimizers_guard shape(*con, k_keep_chain_shape);
+  // Turning the coverage gate off must not turn this check off.
+  sirius::test::coverage_gate_disable_guard coverage_gate_off(*con);
+  // Every chain_top row passes its filter, so chain_mid arrives whole whenever its scan runs.
+  auto const query = chain_query("t.keep >= 0");
+  run_ok("SET gpu_execution = true");
+  dynamic_filter_switch_guard switch_on(*con, /*enabled=*/true);
+  auto const before = sirius::test::get_dynamic_filter_stats_snapshot(*con);
+  compare_gpu_vs_cpu(query);
+  auto const after = sirius::test::get_dynamic_filter_stats_snapshot(*con);
+  CHECK(after.expected_targets_unbound == before.expected_targets_unbound);
+  CHECK(after.keys_skipped_unreduced_build > before.keys_skipped_unreduced_build);
+  CHECK(after.keys_skipped_domain_gate == before.keys_skipped_domain_gate);
 }

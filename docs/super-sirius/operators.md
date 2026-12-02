@@ -32,7 +32,7 @@ An operator's position in a pipeline is determined by `sirius_engine::initialize
 | `execute(input_data, stream)` | Called on **every** operator during `compute_task()`; task delivery metadata is available through `input_data.delivery()` |
 | `sink(output_data, stream)` | Called on the **last** operator after `compute_task()` to push results downstream |
 | `is_source()` | Whether this operator can produce data (has scan state or owns accumulated data) |
-| `is_sink()` | Whether this operator has a `sink()` implementation for pushing data to downstream ports — true for unconditional sinks, or when the tree parent is a sink parent (PARTITION, RIGHT_DELIM_JOIN, DENSE_COUNT_JOIN) |
+| `is_sink()` | Whether this operator has a `sink()` implementation for pushing data to downstream ports — true for unconditional sinks, or when the tree parent is a sink parent (PARTITION, BUILD_FILTER, DENSE_COUNT_JOIN) |
 | `get_next_task_hint()` | Checks port readiness, returns `READY` or `WAITING_FOR_INPUT_DATA` |
 | `get_next_task_input_data()` | Pops one data batch from each input port |
 | `can_create_more_tasks()` / `has_processed_all_tasks()` | Signals task exhaustion |
@@ -71,19 +71,19 @@ publication separates them for LIMIT's one-batch claims.
 | Operator | `output_order_preservation()` |
 |---|---|
 | MERGE_SORT, MERGE_TOP_N | `FIXED_ORDER` |
-| ORDER_BY (local sort), TOP_N (local top-N), SORT_SAMPLE, SORT_PARTITION | `NO_ORDER` |
+| ORDER_BY (local sort), TOP_N (local top-N), SORT_KEY_SAMPLE, SORT_SAMPLE, SORT_PARTITION | `NO_ORDER` |
 | PARTITION, CONCAT, UNION | `NO_ORDER` |
 | WINDOW, REPLICATE | `NO_ORDER` |
-| HASH_JOIN, NESTED_LOOP_JOIN, DENSE_COUNT_JOIN, LEFT_DELIM_JOIN, RIGHT_DELIM_JOIN | `NO_ORDER` |
+| HASH_JOIN, NESTED_LOOP_JOIN, DENSE_COUNT_JOIN | `NO_ORDER` |
 | HASH_GROUP_BY, UNGROUPED_AGGREGATE, MERGE_GROUP_BY, MERGE_AGGREGATE | `NO_ORDER` |
 | GPU_SCAN, UNORDERED_STREAMING_LIMIT | `NO_ORDER` |
 | PROJECTION, FILTER, DYNAMIC_FILTER, BUILD_FILTER, STREAMING_LIMIT | `INSERTION_ORDER` |
 | PASSTHROUGH_SINK, CTE, materialized RESULT_COLLECTOR | `INSERTION_ORDER` |
-| TABLE_SCAN, COLUMN_DATA_SCAN (including CTE_SCAN / DELIM_SCAN), GPU_VALUES | `INSERTION_ORDER` |
+| TABLE_SCAN, COLUMN_DATA_SCAN (including CTE_SCAN), GPU_VALUES | `INSERTION_ORDER` |
 | DUMMY_SCAN, EMPTY_RESULT | `INSERTION_ORDER` |
 | STREAMING_SOURCE, STREAMING_SINK (all routing modes) | `NO_ORDER` |
 
-Abstract intermediates (partition consumer, delim join, result collector) leave the declaration
+Abstract intermediates (partition consumer, result collector) leave the declaration
 pure virtual so concrete implementations must choose. Test-only structural placeholders use an
 explicit `NO_ORDER` test double. A subclass of a concrete operator can inherit its declared
 behavior; C++ pure virtual methods enforce the decision at the first concrete implementation,
@@ -230,10 +230,13 @@ Key design facts:
 
 Generates a single empty row for constant queries (e.g., `SELECT 1+2`).
 
-### `sirius_physical_column_data_scan` — `COLUMN_DATA_SCAN` / `CTE_SCAN` / `DELIM_SCAN`
+### `sirius_physical_column_data_scan` — `COLUMN_DATA_SCAN` / `CTE_SCAN`
 **File:** `src/op/sirius_physical_column_data_scan.hpp`
 
-Scans a pre-materialized `ColumnDataCollection`. Used for CTE results, correlated subquery intermediates, and expression-generated data.
+A scan of rows produced elsewhere in the plan. What it holds depends on its type:
+
+- `COLUMN_DATA_SCAN` holds a host `ColumnDataCollection` of constant rows (`VALUES`). The plan generator replaces it with `GPU_VALUES`, so it never executes.
+- `CTE_SCAN` holds no data. It is routing-only: the pipeline builder wires the CTE's batches to the scan's parent, and the scan is never added to a pipeline's operator list.
 
 ## Streaming Operators
 
@@ -318,11 +321,11 @@ Three execution modes:
 | `BUILD_PROBE` | Up to one partition per GPU; per-GPU estimated hash-table bytes (measured build rows × 16 B) under `max_build_hash_table_bytes` AND per-GPU decoded folded build payload under `max_build_probe_resident_bytes`, build foldable to one batch | `cudf::hash_join`, `cudf::distinct_hash_join`, or `cudf::filtered_join` — built once per partition, probed many times |
 | `MIXED_JOIN` | Equality plus either inequality conditions or a null-safe `IS NOT DISTINCT FROM` key (mixed with a plain `=`), on disjoint columns | `cudf::mixed_join()` with cuDF AST |
 
-Partition count, broadcast, and BUILD_PROBE are decided together by the free function `compute_hash_join_partition_strategy()` (member wrapper: `get_partition_strategy()`), which returns a single `partition_strategy {num_partitions, broadcast, build_probe, placement}`; `placement` names the GPU each partition runs on (see [multi-GPU architecture](multi-gpu-architecture.md#partition-device-pin-for-cuco-backed-operators)). BUILD_PROBE is selected when `num_partitions <= num_gpus` (one hash table per partition, at most one partition per GPU — this reduces to the historical single-partition rule when `num_gpus == 1`), the per-GPU estimated hash table fits `max_build_hash_table_bytes`, the decoded build payload fits `max_build_probe_resident_bytes`, all build rows are measured and the full row count fits `cudf::size_type`, and the build folds to a single batch, and the join is not RIGHT-family (`RIGHT`, `RIGHT_SEMI`, `RIGHT_ANTI`), `MIXED_JOIN`, or full `OUTER` (kept-build RIGHT_SEMI/RIGHT_ANTI joins, below, take their own BUILD_PROBE rule). INNER, LEFT, MARK, SEMI, and ANTI joins are eligible (SEMI/ANTI/MARK build a persistent `cudf::filtered_join` on the right and stream left probe batches); MARK follows the SEMI rule (see [MARK joins](#mark-joins) for how its global NULL rule survives partitioning). Full outer is excluded because BUILD_PROBE streams probe batches and calls `full_join` per batch, which would re-emit unmatched build rows on every batch (and, under broadcast/partitioning, on every GPU) with no global accumulation — full outer joins use the STANDARD path. For a broadcast join the **full** replicated build rows and decoded bytes are charged against the two budgets (each GPU builds the entire table); a hash-partitioned build charges rounded-up per-partition averages.
+Partition count, broadcast, and BUILD_PROBE are decided together by the free function `compute_hash_join_partition_strategy()` (member wrapper: `get_partition_strategy()`), which returns a single `partition_strategy {num_partitions, broadcast, build_probe, placement}`; `placement` names the GPU each partition runs on (see [multi-GPU architecture](multi-gpu-architecture.md#partition-device-pin-for-cuco-backed-operators)). BUILD_PROBE is selected when `num_partitions <= num_gpus` (one hash table per partition, at most one partition per GPU — this reduces to the historical single-partition rule when `num_gpus == 1`), the per-GPU estimated hash table fits `max_build_hash_table_bytes`, the decoded build payload fits `max_build_probe_resident_bytes`, all build rows are measured and the full row count fits `cudf::size_type`, and the build folds to a single batch, and the join is not RIGHT-family (`RIGHT`, `RIGHT_SEMI`, `RIGHT_ANTI`), `MIXED_JOIN`, or full `OUTER` (kept-build RIGHT_SEMI/RIGHT_ANTI joins, below, take their own BUILD_PROBE rule). INNER, LEFT, MARK, SEMI, and ANTI joins are eligible (SEMI/ANTI/MARK build a persistent `cudf::filtered_join` on the right and stream left probe batches); MARK follows the SEMI rule (see [MARK joins](#mark-joins) for how its global NULL rule survives partitioning). A correlated MARK slot can hold three tables over its build rows and a copy of up to its whole build (see [MARK joins](#mark-joins)), so both budgets charge it three tables per row and the build twice. Full outer is excluded because BUILD_PROBE streams probe batches and calls `full_join` per batch, which would re-emit unmatched build rows on every batch (and, under broadcast/partitioning, on every GPU) with no global accumulation — full outer joins use the STANDARD path. For a broadcast join the **full** replicated build rows and decoded bytes are charged against the two budgets (each GPU builds the entire table); a hash-partitioned build charges rounded-up per-partition averages.
 
 By execution time every equality-condition side is a plain column reference: a complex equality-key expression is materialized into a real column by a planner-inserted projection below the join (`materialize_expression_join_keys()`), because PARTITION — the first key consumer — hashes by column index and cannot evaluate expressions. Inequality sides stay inline as the mixed-join AST predicate.
 
-**NULL comparison for keys.** `compare_nulls()` picks the `null_equality` flag threaded through every cuDF join call (including the build helpers and `filtered_join`/`mark_join`): `EQUAL` only when *every* equi-key is `IS NOT DISTINCT FROM`, `UNEQUAL` otherwise (any plain `=`, delim joins, and MARK). A null-safe key *mixed* with plain `=` is instead routed through MIXED_JOIN (see below).
+**NULL comparison for keys.** `compare_nulls()` picks the `null_equality` flag threaded through every cuDF join call (including the build helpers and `filtered_join`/`mark_join`): `EQUAL` only when *every* equi-key is `IS NOT DISTINCT FROM`, `UNEQUAL` otherwise (any plain `=`, including correlated subquery joins that mix it with null-safe keys, and MARK). The exception is a correlated MARK (see [MARK joins](#mark-joins)), which hashes every key under `EQUAL`. A null-safe key *mixed* with plain `=` is instead routed through MIXED_JOIN (see below).
 
 Before physical lowering, catalog `NOT NULL` constraints can prove null-safe keys equivalent to ordinary equality for matching rows. Normalization changes all null-safe equality keys together only when every key has a proven non-null operand; it uses no data statistics and excludes MARK joins. This can admit ordinary equality dynamic filters without changing the join's matching behavior. See [dynamic-filter null handling](dynamic-filters.md#nulls).
 
@@ -349,17 +352,19 @@ The following table summarizes, per join type, what concat folds, which side str
 | LEFT | build → 1 | probe | ✅ | ✅ | ✅ (small build) | STANDARD, BUILD_PROBE, MIXED_JOIN† |
 | SEMI | build → 1 | probe | ✅ | ✅ | ✅ (small build) | STANDARD, BUILD_PROBE, MIXED_JOIN† |
 | ANTI | build → 1 | probe | ✅ | ✅ | ✅ (small build) | STANDARD, BUILD_PROBE, MIXED_JOIN† |
-| MARK | build → 1 | probe (pairs wait for the whole build) | ✅ | ✅ | ✅ (small build) | STANDARD, BUILD_PROBE |
+| MARK | build → 1 | probe (pairs wait for the whole build; a correlated MARK does not) | ✅ | ✅ | ✅ (small build) | STANDARD, BUILD_PROBE, MIXED_JOIN (correlated `ANY` / `ALL` only) |
 | OUTER (FULL) | both → 1 | neither (stays 1×1) | ✅ degenerate | ✅ natural count | ❌ | STANDARD, MIXED_JOIN† |
 | RIGHT | probe → 1 | build | ✅ | ✅ (probe-driven) | ❌ | STANDARD, MIXED_JOIN† |
 | RIGHT_SEMI | probe → 1 (kept build: build → 1) | build (kept build: probe) | ✅ | ✅ | ✅ (kept build only) | STANDARD, MIXED_JOIN†, BUILD_PROBE (kept build) |
 | RIGHT_ANTI | probe → 1 (kept build: build → 1) | build (kept build: probe) | ✅ | ✅ | ✅ (kept build only) | STANDARD, MIXED_JOIN†, BUILD_PROBE (kept build) |
 | SINGLE | — | — | — | — | — | unsupported (throws) |
 
-† MIXED_JOIN applies to any of these types when the join carries equality conditions **plus** either an inequality condition or a null-safe `IS NOT DISTINCT FROM` key mixed with a plain `=` (the null-safe key is routed to the AST predicate as `NULL_EQUAL`, since cuDF's single `null_equality` flag can't give `=` and null-safe keys opposite semantics). MARK is never routed to MIXED_JOIN: MARK + inequality is rejected at construction, and a MARK + null-safe key stays a `UNEQUAL` hash key (a known null-safe limitation). "Streams multi-batch" describes the STANDARD/MIXED partial-barrier behavior; BUILD_PROBE already streamed its probe side. Join wrapping chooses the initial `concat_all` flag from the join type; partition / broadcast / mode eligibility remains in `compute_hash_join_partition_strategy`. Runtime partition negotiation strengthens the build CONCAT requirement before publishing input.
+† MIXED_JOIN applies to any of these types when the join carries equality conditions **plus** either an inequality condition or a null-safe `IS NOT DISTINCT FROM` key mixed with a plain `=` (the null-safe key is routed to the AST predicate as `NULL_EQUAL`, since cuDF's single `null_equality` flag can't give `=` and null-safe keys opposite semantics). A MARK join runs as MIXED_JOIN only as a correlated `ANY` / `ALL` with an inequality (see [MARK joins](#mark-joins)). Any other MARK + inequality is rejected at construction, and any other MARK mixing a null-safe key with a plain key is rejected at plan time. "Streams multi-batch" describes the STANDARD/MIXED partial-barrier behavior; BUILD_PROBE already streamed its probe side. Join wrapping chooses the initial `concat_all` flag from the join type; partition / broadcast / mode eligibility remains in `compute_hash_join_partition_strategy`. Runtime partition negotiation strengthens the build CONCAT requirement before publishing input.
 
 #### MARK joins
-A MARK join emits every left row plus a `BOOL8` mark column with SQL three-valued semantics: **true** for a match, **false** for a non-match when the probe key is non-NULL and the build side has no NULL key, and **NULL** otherwise (NULL probe key, or no match while a NULL build key exists — the row *might* have matched it). Both build strategies funnel through `resolve_mark_join_result`, which scatters left-row match indices into the mark column and attaches the null mask: when the build side has a NULL key, validity equals the match flags (`cudf::bools_to_mask`); otherwise validity is the probe keys' row validity (`cudf::bitmask_and`). MARK partitions like SEMI (STANDARD at the natural count when either BUILD_PROBE budget is exceeded, each partition's build concat-folded). When every key is null-safe (`IS NOT DISTINCT FROM`, the usual delim-join shape) no comparison is UNKNOWN and every mark is definite, so partitioning needs nothing more. With a null-propagating (`=`) key the NULL rule is global — a NULL build key in *any* partition makes an unmatched mark NULL, and a NULL probe key is NULL whenever the build is non-empty anywhere — so resolution goes through `resolve_mark_null_state`: when the build is one slot or broadcast it uses the task's own build (BUILD_PROBE records it in `_build_has_null`); when the build is hash-partitioned (`_mark_build_partitioned`, set at sizing) it uses join-wide facts that the build PARTITION's `hash_join_partition_observer` records for every build batch before scattering (`observe_partitioned_build_batch`: any row, any NULL key). Those facts are final before any build batch reaches the join, because the build CONCAT folds each partition only after the PARTITION pipeline finishes; STANDARD additionally schedules no MARK pair until the whole build pipeline has finished (`mark_waits_for_whole_build`).
+A MARK join emits every left row plus a `BOOL8` mark column with SQL three-valued semantics: **true** for a match, **false** for a non-match when the probe key is non-NULL and the build side has no NULL key, and **NULL** otherwise (NULL probe key, or no match while a NULL build key exists — the row *might* have matched it). Both build strategies funnel through `resolve_mark_join_result`, which scatters left-row match indices into the mark column and attaches the null mask: when the build side has a NULL key, validity equals the match flags (`cudf::bools_to_mask`); otherwise validity is the probe keys' row validity (`cudf::bitmask_and`). MARK partitions like SEMI (STANDARD at the natural count when either BUILD_PROBE budget is exceeded, each partition's build concat-folded). When every key is null-safe (`IS NOT DISTINCT FROM`, the usual shape of a correlated subquery's join) no comparison is UNKNOWN and every mark is definite, so partitioning needs nothing more. With a null-propagating (`=`) key the NULL rule is global — a NULL build key in *any* partition makes an unmatched mark NULL, and a NULL probe key is NULL whenever the build is non-empty anywhere — so resolution goes through `resolve_mark_null_state`: when the build is one slot or broadcast it uses the task's own build (BUILD_PROBE records it in `_build_has_null`); when the build is hash-partitioned (`_mark_build_partitioned`, set at sizing) it uses join-wide facts that the build PARTITION's `hash_join_partition_observer` records for every build batch before scattering (`observe_partitioned_build_batch`: any row, any NULL key). Those facts are final before any build batch reaches the join, because the build CONCAT folds each partition only after the PARTITION pipeline finishes; STANDARD additionally schedules no MARK pair until the whole build pipeline has finished (`mark_waits_for_whole_build`).
+
+**Correlated MARK.** A correlated `IN` / `ANY` / `ALL` that is not a bare `WHERE` conjunct (`NOT IN`, `IN` in a projection or under `OR`, `<> ANY`, `= ALL`) arrives as a MARK join with one `IS NOT DISTINCT FROM` key per correlated column (DuckDB's `mark_types`, kept as `delim_types`) followed by the quantified comparison, the IN key. `is_correlated_mark` recognizes it the way DuckDB's hash join does (`delim_types.size() + 1 == conditions.size()`), and both the planner and the operator call it. The correlated columns split the build into groups and the rule applies within the probe row's group: **true** on a match, **false** for an empty group, otherwise **NULL** when the probe IN key or one of the group's IN keys is NULL. Every hash key uses `null_equality::EQUAL`. An `=` IN key is a hash key; an inequality IN key makes the join a MIXED_JOIN whose predicate is the inequality (`cudf::mixed_left_semi_join`). `resolve_correlated_mark_join_result` builds the null mask from at most two more `filtered_join`s on the correlation keys, held in `correlated_mark_build`: one over the groups that hold a NULL IN key, built when the build has one, and one over every group, built by the first probe batch that has a NULL IN key. In BUILD_PROBE the first is built with the slot's primary filter, and the two are published to the slot together after the build stream syncs; the second is built lazily under a mutex and stays in the slot until the operator is finalized. STANDARD and MIXED_JOIN tasks build whichever they need per task. In MIXED_JOIN the conditional tables are the IN key's two operand columns only, not the full inputs, and a nested IN key (`STRUCT`, `LIST`, `MAP` or `ARRAY`) falls back at plan time. Any other MARK whose condition count is DuckDB's per-group shape (`mark_types.size() + 1`) also falls back, because DuckDB applies the per-group rule to it. `prepared_keys` lists the correlation keys only, so both inputs are hash-partitioned on them and a group never spans partitions; the join therefore needs no join-wide build facts and does not wait for the whole build. An inequality IN key whose operand is also a correlation key column is rejected at plan time, because cuDF's mixed join needs disjoint key and predicate columns and the nested loop join has no per-group rule. DuckDB plans an ordered correlated `ANY` / `ALL` (`<`, `<=`, `>`, `>=`) as a min/max aggregate under a SINGLE join, so only `=` and `<>` reach this path from SQL.
 
 - **STANDARD mode (adaptive build side):** by default the filter (right) side is built into a `cudf::filtered_join` and probed with the left, whose `semi_join` yields left-row match indices. When the right (probe) side is much larger than the left (output) side, Sirius instead builds the smaller left side into a `cudf::mark_join` and probes with the right. The switch is gated by `mark_join_build_switch_ratio` (build on left when `right_rows >= ratio * left_rows`; `0` disables). Both paths produce identical output.
 - **BUILD_PROBE mode:** a `cudf::filtered_join` is built once per partition slot on the right (filter) keys and persisted in that slot's build state; each streamed left probe batch calls `semi_join` against it, reusing the hash table across probes.
@@ -376,7 +381,7 @@ Uniqueness is detected by walking the DuckDB logical plan:
 
 Only PRIMARY KEY is considered (not plain UNIQUE) due to NULL handling semantics with `null_equality::UNEQUAL`. For a parquet scan of a pinned table, a column proven distinct at pin time (no nulls, no repeats) also counts, unless `pin_table_prove_unique_keys` is off; see [Pin-Proven Unique Join Keys](optimizations.md#pin-proven-unique-join-keys). IS NOT DISTINCT FROM joins are excluded since they require `null_equality::EQUAL`.
 
-**Kept-build RIGHT_SEMI / RIGHT_ANTI.** DuckDB flips SEMI/ANTI to RIGHT_SEMI/RIGHT_ANTI when the kept (output) side is the smaller one, and the default plan then concat-folds the large probe side whole per partition and hashes it. When the kept side's estimated rows × `estimate_bytes_per_row` fit under `max_build_probe_resident_bytes` × the GPU count, `set_kept_build_streaming(true)` inverts that for non-delim joins (the kept rows stay resident until the probe finishes and cannot spill, so a larger kept side keeps the probe-driven plan): the kept side (`children[1]`) is concat-folded and sizes the partitioning, and the probe PARTITION gets a PARTIAL barrier so probe batches stream. The partition strategy is always BUILD_PROBE without broadcast (replicas would hold partial match flags), with up to one slot per GPU, or the natural count when the folded build exceeds `max_build_hash_table_bytes` / `max_build_probe_resident_bytes` (all slots stay resident until the probe finishes). Each slot keeps its prepared kept keys and a per-row `uint8` matched-flag vector. Without a residual, each probe task hashes its probe batch into a `cudf::filtered_join` and `semi_join`s the kept keys against it, the same work the probe-driven path does once over the folded probe. With a residual (for example Q21's `l_suppkey <> outer.l_suppkey`), the slot also builds a `cudf::hash_join` on the kept keys, and each probe task sizes its equality pairs with `inner_join_size`. Up to 8 pairs per probe row (and 2^28 in total), it runs `inner_join` and filters the pairs with `cudf::filter_join_indices` over the mixed join's AST. Beyond that, where duplicate keys would multiply the pairs, it runs `cudf::mixed_left_semi_join` with the kept rows on the left and the AST's table sides swapped, which never materializes pairs. Either way the task scatters `1` into the flags of matched kept rows and emits an empty batch; the scatter is idempotent, so OOM retries are safe. After the probe pipeline finishes and the slot's in-flight probe count reaches zero, one emit task per slot (`EMIT_SCHEDULED`) applies the flags (RIGHT_SEMI) or their negation (RIGHT_ANTI) with `cudf::apply_boolean_mask`. A never-probed slot emits all of its rows for RIGHT_ANTI and is reclaimed for RIGHT_SEMI; a slot that received no build batch keeps nothing and drops its probe batches. `all_ports_empty()` stays false until every slot has issued its emit task, and the last probe task re-schedules the join, since nothing else polls it after its inputs close. An empty kept side resolves to STANDARD and emits an empty batch. Delim joins and kept sides over budget keep the probe-driven path, and the build-side Bloom filter stage is unchanged.
+**Kept-build RIGHT_SEMI / RIGHT_ANTI.** DuckDB flips SEMI/ANTI to RIGHT_SEMI/RIGHT_ANTI when the kept (output) side is the smaller one, and the default plan then concat-folds the large probe side whole per partition and hashes it. When the kept side's estimated rows × `estimate_bytes_per_row` fit under `max_build_probe_resident_bytes` × the GPU count, `set_kept_build_streaming(true)` inverts that (the kept rows stay resident until the probe finishes and cannot spill, so a larger kept side keeps the probe-driven plan): the kept side (`children[1]`) is concat-folded and sizes the partitioning, and the probe PARTITION gets a PARTIAL barrier so probe batches stream. The partition strategy is always BUILD_PROBE without broadcast (replicas would hold partial match flags), with up to one slot per GPU, or the natural count when the folded build exceeds `max_build_hash_table_bytes` / `max_build_probe_resident_bytes` (all slots stay resident until the probe finishes). Each slot keeps its prepared kept keys and a per-row `uint8` matched-flag vector. Without a residual, each probe task hashes its probe batch into a `cudf::filtered_join` and `semi_join`s the kept keys against it, the same work the probe-driven path does once over the folded probe. With a residual (for example Q21's `l_suppkey <> outer.l_suppkey`), the slot also builds a `cudf::hash_join` on the kept keys, and each probe task sizes its equality pairs with `inner_join_size`. Up to 8 pairs per probe row (and 2^28 in total), it runs `inner_join` and filters the pairs with `cudf::filter_join_indices` over the mixed join's AST. Beyond that, where duplicate keys would multiply the pairs, it runs `cudf::mixed_left_semi_join` with the kept rows on the left and the AST's table sides swapped, which never materializes pairs. Either way the task scatters `1` into the flags of matched kept rows and emits an empty batch; the scatter is idempotent, so OOM retries are safe. After the probe pipeline finishes and the slot's in-flight probe count reaches zero, one emit task per slot (`EMIT_SCHEDULED`) applies the flags (RIGHT_SEMI) or their negation (RIGHT_ANTI) with `cudf::apply_boolean_mask`. A never-probed slot emits all of its rows for RIGHT_ANTI and is reclaimed for RIGHT_SEMI; a slot that received no build batch keeps nothing and drops its probe batches. `all_ports_empty()` stays false until every slot has issued its emit task, and the last probe task re-schedules the join, since nothing else polls it after its inputs close. An empty kept side resolves to STANDARD and emits an empty batch. Kept sides over budget keep the probe-driven path, and the build-side Bloom filter stage is unchanged.
 
 Build/probe state machine for BUILD_PROBE mode (one instance per partition slot, driven by `build_probe_action`):
 ```mermaid
@@ -471,6 +476,21 @@ Local sort of each data batch.
 
 - **GPU execution:** `gpu_order_impl::local_order_by()` using `cudf::order_by()`
 - **Key members:** `orders` (sort keys with ASC/DESC and null ordering), `projections` (output columns), `is_index_sort`
+- **Pipeline role:** under a SORT_KEY_SAMPLE, which is where the planner puts it, it is neither a sink nor a source and runs inside that operator's pipeline. On its own it ends its pipeline.
+
+### `sirius_physical_sort_key_sample` — `SORT_KEY_SAMPLE`
+**File:** `src/op/sirius_physical_sort_key_sample.hpp`
+
+Runs after ORDER_BY and ends its pipeline. It keeps evenly spaced sort-key rows of every sorted
+batch in the `sort_key_sample` store (`src/op/sort_key_sample.hpp`) that the plan's SORT_SAMPLE
+reads, and passes the batches on unchanged.
+
+- The store keeps the rows in host memory: one stride for all batches, a power of two that doubles until at most about 1M rows and 256 MiB are kept. Only wide keys, such as long strings, reach the byte limit.
+- A batch with rows keeps at least one, however large the stride, so an input never ends up with no key rows. The limits give way to that: more batches than the row limit, or keys wider than their share of the byte limit, keep one row a batch.
+- The rows of a batch are packed on the GPU and copied to the host once. At stride 1 the key columns are packed as they are. A batch whose key columns are over the byte limit starts at the stride their size gives, so it is not packed whole first.
+- `no_history_peak_memory_estimate()` is the batch plus the key rows beside it on the GPU: this batch's, gathered and packed, and held rows of earlier batches brought back to be thinned. Those are within twice the byte limit.
+- A batch is named by its original ID, so a retried task replaces its earlier rows, also when the retry runs on another GPU and gets clones of its input.
+- It keeps nothing once SORT_SAMPLE has chosen the boundaries and closed the store.
 
 ### `sirius_physical_top_n` — `TOP_N`
 **File:** `src/op/sirius_physical_top_n.hpp`
@@ -485,9 +505,10 @@ Combined ORDER + LIMIT: selects and sorts the top N rows.
 Aggregate without GROUP BY (e.g., `SELECT COUNT(*), SUM(x) FROM t`).
 
 - **GPU execution:** `gpu_aggregate_impl::local_ungrouped_aggregate()` using `cudf::reduce()`
-- **Supported:** SUM, MIN, MAX, COUNT (of valid values), COUNT(*), AVG, FIRST, and COUNT(DISTINCT) on a single non-nested column
+- **Supported:** SUM, MIN, MAX, COUNT (of valid values), COUNT(*), AVG, FIRST, COUNT(DISTINCT), and `list()` on a single non-nested column.
 - **FILTER clause:** Handled entirely at plan time for SUM (incl. `sum_no_overflow`), MIN, MAX, COUNT, COUNT(DISTINCT), COUNT(*), and AVG over non-nested inputs — filtered inputs are mask-wrapped to NULL in the projection below the operator, identical safe generated masks reuse a single projected column, safe nontrivial complete predicates still repeated across distinct masks share a lower BOOLEAN column, and the planner rebinds `count(*) FILTER` to `count(mask)` before generic translation; other DISTINCT aggregates, FIRST, nested inputs (such as the STRUCT of `COUNT(DISTINCT (a, b))`), and any aggregate outside this set fall back to CPU when filtered. See [Aggregate Planning](physical-plan-generation.md).
 - **COUNT(DISTINCT) handling:** each batch reduces the column to a one-row LIST with `COLLECT_SET` (NULLs excluded), `MERGE_AGGREGATE` unions the lists with `MERGE_SETS` and counts the elements. Other DISTINCT aggregates fall back to the CPU at plan time.
+- **`list()` handling:** NULL input values are included. `list()` with `ORDER BY`, `DISTINCT`, or nested input values falls back to DuckDB.
 - **AVG handling:** Decomposed into SUM + COUNT and finalized on-device. `make_avg_column()` divides the single-row merged sum/count columns with `cudf::binary_operation` — DECIMAL output divides directly in fixed point to preserve precision; DOUBLE output goes through `average_as_double()` (`op/aggregate/average.cu`). A DECIMAL sum there is divided as DuckDB divides it, the unscaled integer sum over `count * P`, where P is 10^scale rounded to DOUBLE the way DuckDB rounds it. Rounding the scaled sum, the sum, the count or `count * P` to one FLOAT64 first would make equal averages over different counts differ in the last bit, so the sum and count are each split into two DOUBLEs, `count * P` is kept as two DOUBLEs, and the quotient is formed in double-double and rounded once. Its relative error before that rounding stays below 2^-102 across the DECIMAL128 sum and INT64 count range, so the result is correctly rounded except for quotients that close to a midpoint between two DOUBLEs. DuckDB's own `long double` (or DOUBLE, for DECIMAL inputs of width 4 or less) quotient can still differ in the last bit where it is not correctly rounded. Other sums are cast to FLOAT64 and divided. This keeps AVG off the host `long double` path, avoiding both the device→host sync and the precision loss of decimal round-trips. The denominator is the count of *non-null* values (matching SUM, which skips NULLs), computed with a NULL-excluding COUNT reduction; when the column has no NULLs the row count is used directly.
 - **DECIMAL overflow handling:** a DECIMAL32/DECIMAL64 SUM or AVG input is reduced over DECIMAL128 only when the batch could overflow its storage width, i.e. when `rows × max|value|` can exceed 2^31-1 or 2^63-1 (`sums_to_widen`). The magnitude bound comes from base-table statistics resolved at plan time (`planner::resolve_sum_input_bounds`) when the input is a scan column that reaches the aggregate unchanged, otherwise from a per-batch `cudf::minmax` scan (`sums_needing_widening`). A batch that cannot overflow is reduced at the input width and only its one-row partial is widened. Conversely, a DECIMAL128 SUM or AVG input whose batch provably sums within 64 bits (`rows × max|value|` ≤ 2^63-1, `decimal_sums_to_narrow`) is reduced over DECIMAL64 at the same scale and its one-row partial is cast back to DECIMAL128, so the merge sees the same types and combines the partials at 128 bits.
 - **Integer SUM/AVG overflow handling:** DuckDB accumulates `sum` and `avg` over INTEGER and BIGINT in 128 bits and returns HUGEINT for SUM (`is_wide_integer_sum`), unless its statistics proved the total fits INT64 and planned `sum_no_overflow`, which keeps the plain INT64 path. On the GPU HUGEINT is carried as DECIMAL128 with scale 0. Each batch sums the INTEGER or BIGINT input in 128 bits in a single pass (`wide_integer_sum`, a CUB reduction over INT32/INT64 that skips NULLs). That needs no magnitude scan and no widening copy, so it reads the input once like the INT64 reduction it replaces. The one-row partial is an exact DECIMAL128 with scale 0 (`wide_integer_sum_type()`), so the merge cannot overflow. After the merge, AVG divides the 128-bit sum with `average_as_double()` as a DECIMAL with scale 0 (P = 1), so it is rounded once from the exact quotient; DuckDB divides in `long double`, so the last bit can still differ where its quotient is not correctly rounded. An aggregate whose result is HUGEINT (`AggregateSlot::returns_hugeint`) is finalized to DECIMAL128 (`to_hugeint_carrier`): an INT64 sum, from `sum_no_overflow`, a narrower input, or a grouped partial that stayed INT64, is widened, and a DECIMAL128 one passes through. So a total past BIGINT, and DuckDB's `SUM(x) / COUNT(x)` rewrite of AVG (ClickBench Q03's `AVG(UserID)`), stay on the GPU with exact results. A SUM over a HUGEINT input takes the decimal SUM path.
@@ -498,6 +519,7 @@ Aggregate without GROUP BY (e.g., `SELECT COUNT(*), SUM(x) FROM t`).
 Hash-based GROUP BY.
 
 - **GPU execution:** `gpu_aggregate_impl::local_grouped_aggregate()` using `cudf::groupby()`
+- **`list()` handling:** `COLLECT_LIST` includes NULL values, and `MERGE_LISTS` combines batch partials. `list()` with `ORDER BY`, `DISTINCT`, nested input values, or grouping sets such as `ROLLUP` and `CUBE` falls back to DuckDB.
 - **AVG handling:** Decomposed into SUM + COUNT_VALID via `AggregateSlot`; after the merge a DOUBLE AVG is finalized by `average_as_double()`, the same rounding as the ungrouped aggregate
 - **STDDEV_SAMP:** Each local group emits a STRUCT of valid count (INT64), mean (DOUBLE), and M2 (DOUBLE, the sum of squared deviations). Local grouping sorts keys and values to select cuDF's centered M2 implementation; its hash implementation uses a cancellation-prone difference of large sums. Merge uses cuDF `MERGE_M2`, then computes `sqrt(M2 / (count - 1))`. NULL inputs are skipped; fewer than two valid values yield NULL. Non-finite finalized results raise an out-of-range error. DISTINCT remains unsupported. The local and PARTITION schemas carry the STRUCT; the merge schema carries the final DOUBLE. Ungrouped aggregation uses the same state and finalization, obtaining local M2 from population variance times count because cuDF has no M2 reduction API.
 - **COUNT(DISTINCT):** Implemented via `COLLECT_SET` aggregation with struct column synthesis
@@ -506,7 +528,7 @@ Hash-based GROUP BY.
 - **DECIMAL overflow handling:** the same gate as the ungrouped aggregate (`sums_to_widen`): a DECIMAL32/DECIMAL64 SUM whose batch could overflow is widened to the next decimal width before `cudf::groupby`; a SUM proven safe runs at the input width and its per-group result is cast afterwards, so the merge sees one type either way. The plan-time bounds arrive in `cudf_aggregate_input_max_abs`. A DECIMAL128 SUM that provably fits 64 bits in the batch is computed over DECIMAL64 and cast back the same way (`decimal_sums_to_narrow`).
 - **Integer SUM/AVG overflow handling:** a wide integer SUM over BIGINT (see the ungrouped aggregate; flagged in `cudf_aggregate_is_wide_integer_sum`) is gated the same way. A batch that could overflow INT64 produces a DECIMAL128 per-group partial with scale 0. While the previous batch had at most 64K groups (`split_wide_sum_max_groups`), it sums the high and low 32-bit halves of each value as two INT64 SUMs and combines them (`split_int64_halves`, `combine_int64_halves`); otherwise it groups over DECIMAL128 directly. A batch proven safe stays INT64 and is not widened, so high-cardinality GROUP BYs keep INT64 partials. `gpu_merge_impl::merge_grouped_aggregate()` therefore sees INT64 or DECIMAL128 partials per batch. Once any batch carries DECIMAL128 it widens the rest, and it also widens all-INT64 partials whose total magnitude reaches 2^62 (`partial_sums_may_overflow`). Otherwise it merges in INT64. The planner records DECIMAL128 as the alternate carrier of those columns on HASH_GROUP_BY and PARTITION (`wide_integer_sum_partial_types`, `set_alternate_physical_types`), so the task-level output-type check accepts either width. The merge's post-processing widens INT64 SUM results to HUGEINT's DECIMAL128 carrier (`to_hugeint_carrier`), passes DECIMAL128 through, and finalizes AVG with `average_as_double()`. A SUM or AVG over a HUGEINT input falls back to DuckDB when its total could pass 2^127, which cuDF would wrap: per batch when rows x max |v| could (`decimal_sums_to_narrow`), and at the merge when the partials' bound could (`require_decimal128_partial_sums_in_range`).
 - **Label-encoded group keys:** when a COLLECT_SET aggregation is present, the input has at least 1,048,576 rows, the non-nested key is not already a single null-free fixed-width column, and an HLL estimate puts group cardinality below 1% of rows, distinct key rows are sorted lexicographically with nulls last and installed as the build side of a `cudf::distinct_hash_join`. Probing the original rows yields their dense sorted-key indices, so cuDF's `stable_sorted_order` takes its single-column INT32 radix path; representative keys are recovered by a gather at group cardinality. A single nullable or variable-width key can therefore qualify, as can a multi-column key. Non-fatal label construction failures fall back to the original key columns, and an active label path bypasses STRING dictionary encoding.
-- **FIRST:** each `FIRST` is a carried column, not a cuDF request. The local batch is `[keys..., partials..., carried...]`: one `MIN` over row positions rides the same `cudf::groupby()` call and every carried column is gathered at its result, so all of them come from one row of each group. With carried columns, at least one key and no cuDF request (every all-`FIRST` list, including `SELECT DISTINCT ON (k)` with carried columns), `local_grouped_aggregate()` runs `cudf::distinct` on `[keys..., carried...]` instead. A `FIRST` over several grouping sets or beside `GROUPING()` is refused by `create_plan(LogicalAggregate&)`
+- **FIRST:** each `FIRST` is a carried column, not a cuDF request. The local batch is `[keys..., partials..., carried...]`: one `MIN` over row positions rides the same `cudf::groupby()` call and every carried column is gathered at its result, so all of them come from one row of each group. Under an `ORDER BY` (`first(v ORDER BY t)`, `last(v ORDER BY t)` decoded as a `first` under the reversed order, or a `DISTINCT ON` under an `ORDER BY`) the order-key columns follow the `FIRST` columns in the carried block, the `MIN` runs over each row's rank in `cudf::sorted_order` of those keys, and the minimum rank is mapped back to its row through the sort permutation; the merge ranks the partials again on the carried keys. With carried columns, at least one key, no cuDF request and no `ORDER BY` (an unordered all-`FIRST` list, including `SELECT DISTINCT ON (k)` with carried columns), `local_grouped_aggregate()` and the merge run `cudf::distinct` on `[keys..., carried...]` instead. A `FIRST` over several grouping sets or beside `GROUPING()` is refused by `create_plan(LogicalAggregate&)`
 - **Sorted-key path:** a batch whose single fixed-width, null-free key is verified ascending (`keys_ascending()`) is grouped with `cudf::sorted::YES` (run detection and segmented reductions instead of hashing). Unsorted batches keep the hash path. See [Sorted-Key Grouped Aggregation](optimizations.md#sorted-key-grouped-aggregation).
 - **Low-cardinality kernel (enabled by default, `enable_low_cardinality_groupby`):** tried before the cuDF path for batches with one or two non-null one-character STRING keys and at most 64 groups, aggregating SUM/COUNT over non-null DECIMAL64 or INT64 inputs. Kernels in `src/cuda/low_cardinality_groupby.cu` map keys to dense group ids and accumulate per thread in registers (up to 8 groups) or per warp in shared memory (9-64 groups), combining into DECIMAL128 sums and INT64 counts. Any other batch returns `nullptr` and takes the cuDF path. See [Low-Cardinality Grouped Aggregation](optimizations.md#low-cardinality-grouped-aggregation).
 - **Key members:** `group_idx`, `cudf_aggregates`, `cudf_aggregate_idx`, `cudf_aggregate_input_max_abs`, `cudf_aggregate_is_wide_integer_sum`, `aggregate_slots`, `has_avg`, `has_count_distinct`, `has_first`
@@ -525,11 +547,11 @@ dense-versus-sparse gate and the dense fast paths.
 
 DENSE_COUNT_JOIN is a sink parent: each direct child reports `is_sink()` and terminates its own
 pipeline through the generic `build_pipelines()` protocol, so scans, streaming chains, joins,
-aggregates and sorts can feed either input; the counted producer is built first. Delim-join,
-materialized-CTE and delim/CTE scan roots are declined at plan time because their output does not
-arrive through a child-owned pipeline, and a delim join is declined at any depth of an input
-because the operator's task hint can poll a MARK hash join inside the delim subtree before its
-sizing partitions have run.
+aggregates and sorts can feed either input; the counted producer is built first. Materialized-CTE
+and CTE scan roots are declined at plan time because their output does not arrive through a
+child-owned pipeline, and a materialized CTE is declined at any depth of an input because the
+operator's task hint can poll a MARK hash join inside that subtree before its sizing partitions
+have run.
 
 ### Whole-partition window evaluator
 **File:** `src/op/window/whole_partition.hpp`, `src/op/window/whole_partition.cpp`
@@ -620,13 +642,23 @@ neither half of.
 ### `sirius_physical_sort_sample` — `SORT_SAMPLE`
 **File:** `src/op/sirius_physical_sort_sample.hpp`
 
-Samples input batches to compute P-1 partition boundary rows for range partitioning. Sampling is byte-based: it accumulates batches until `sort_sample_bytes` worth of input is available, rather than a fixed batch count.
+Computes P-1 partition boundary rows for range partitioning from key rows of every sorted batch.
+The SORT_KEY_SAMPLE that ends the producing pipeline adds the key rows of each batch to the
+store this operator shares with it (`key_sample()`) before the batch reaches the input port.
+
+`sort_sample_bytes` is the input to see before the boundaries are chosen. The default, 0, waits
+for all of it. Input that ends before a nonzero value is reached is used whole. In a distributed
+plan, a sort whose rows are exchanged between ranks and that is left at 0 takes one scan batch,
+because ranks weight their samples by this budget (`set_cross_rank_boundaries()`). A sort that
+stays on rank 0 still waits for all its input.
 
 Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`.
-- `get_next_task_hint()` waits in `NOT_DONE` until enough sample bytes are available (or the upstream finishes), then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.
-- `get_next_task_input_data()` (overridden) claims the accumulated sample batches and moves the state to `SCHEDULED`, handing them to `execute()` as a single multi-batch input.
-- `execute()` merges the pre-sorted sample batches, computes the boundaries, and moves to `DONE`. If a GPU allocation throws (e.g. OOM), the state stays `SCHEDULED` and the rescheduled task retries with the same input, preventing a duplicate boundary task.
+- `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.
+- `get_next_task_input_data()` (overridden) claims one waiting batch for the boundary task and moves the state to `SCHEDULED`.
+- The boundary task's peak is set by the key rows of the whole input, not by its one batch. Its input therefore excludes the task from the pipeline's memory history (`operator_data::exclude_from_memory_history()`): `no_history_peak_memory_estimate()` sizes the task (twice its batch plus twice the kept key rows, which are on the GPU copied and merged), and the task's peak is not recorded, so the later one-batch tasks are not sized by it.
+- `execute()` copies the kept key rows to its GPU, merges them, computes boundaries, and moves to `DONE`. Range sizing uses measured input when upstream is finished, otherwise the runtime byte estimate when available, then the planner estimate. It also caps expected rows per range at half cuDF's column limit. If a GPU allocation throws (e.g. OOM), the state stays `SCHEDULED`, the key rows stay, and the rescheduled task retries with the same input, preventing a duplicate boundary task.
 - Once `DONE`, the operator falls back to default scheduling and passes through remaining batches unchanged.
+- Counting repeated boundaries is best-effort: a GPU allocation failure or a retryable CUDA launch error records `repeated_boundaries=unavailable` and keeps the completed boundaries. The task is not retried for it, because the distributed hook rejects a second run and the query would fail. Any other error propagates.
 
 ### `sirius_physical_sort_partition` — `SORT_PARTITION`
 **File:** `src/op/sirius_physical_sort_partition.hpp`
@@ -635,6 +667,10 @@ Range-partitions data according to boundaries computed by SORT_SAMPLE. Links to 
 
 Each range slice is published to its original repository partition, retaining indices even when
 intermediate ranges are empty. A FULL barrier separates SORT_PARTITION from MERGE_SORT.
+The operator counts rows, data bytes, and slices per range when `sink()` publishes each slice.
+At finalization, `Sort ranges:` logs the claimed input batch count, sample size, key-row
+count, stride, target and observed range sizes, while
+`Sort range sizes:` lists each range's row and byte counts at DEBUG level.
 
 ### `sirius_physical_merge_sort` — `MERGE_SORT`
 **File:** `src/op/sirius_physical_merge_sort.hpp`
@@ -649,7 +685,7 @@ Merges pre-sorted partitions using `gpu_merge_impl::merge_order_by()` (multi-way
 
 Merges grouped aggregate results from multiple partitions. Drains one partition per task, similar to MERGE_SORT.
 
-- **FIRST:** `merge_grouped_aggregate()` picks one partial row per group with `MIN` over row positions and gathers the carried columns from it, or runs `cudf::distinct` when there is no cuDF request. `partials_are_output()` decides whether the merged partial layout is already the declared output; a list whose `FIRST`s all follow its other aggregates passes through, and any other mix is reordered into the declared order
+- **FIRST:** `merge_grouped_aggregate()` picks one partial row per group with `MIN` over row positions, or under an `ORDER BY` over each row's rank on the carried order keys, and gathers the carried columns from it; with no cuDF request and no `ORDER BY` it runs `cudf::distinct` instead. `partials_are_output()` decides whether the merged partial layout is already the declared output; a list whose `FIRST`s all follow its other aggregates and carry no `ORDER BY` passes through, and any other mix is reordered into the declared order
 
 **Row floor on the partition count.** The merge concatenates its partition's input, and a cuDF column holds fewer than 2^31 rows. Its `get_partition_strategy` raises the byte-based count to at least `ceil(rows / 2^30)` partitions (saturating at `INT_MAX`), using the row count that PARTITION reports next to the byte total (`partition_sizing_input::total_rows`, measured from batch metadata or projected at the received row width). This targets at most 2^30 rows per partition on average; hash skew and row-count estimation can still leave an individual partition over cuDF's limit. The floor is a sizing safeguard for configurations with large `hash_partition_bytes` targets. Before it existed, a 122 GB, 3.4 billion-row merge input at a 1 TiB target failed with "Total number of concatenated rows exceeds the column size limit".
 
@@ -667,24 +703,16 @@ An empty input may contain zero batches or a batch with zero rows. After its pro
 
 Merges local top-N results from multiple partitions. The final output batch is assigned position zero.
 
-## CTE / Delim Join Operators
+## CTE Operators
 
 ### `sirius_physical_cte` — `CTE`
 **File:** `src/op/sirius_physical_cte.hpp`
 
-Materializes Common Table Expression results into a `ColumnDataCollection` for later scanning by CTE_SCAN operators.
+Sink of a materialized CTE's definition pipeline. `execute()` forwards the definition's GPU batches unchanged, and the pipeline converter gives the CTE one repository edge per `CTE_SCAN`, into the pipeline of that scan's parent. Every reader therefore receives the same batches; nothing is copied to the host.
 
-- **Key members:** `working_table`, `cte_scans`, `ctename`, `table_index`
-
-### `sirius_physical_left_delim_join` — `LEFT_DELIM_JOIN`
-### `sirius_physical_right_delim_join` — `RIGHT_DELIM_JOIN`
-**File:** `src/op/sirius_physical_delim_join.hpp`
-
-Handle correlated subqueries via duplicate elimination. Wrap an inner join (hash or nested loop) and embed a `sirius_physical_grouped_aggregate` for DISTINCT on duplicate-eliminated columns.
-
-- `join` — the actual join operator
-- `distinct` — embedded aggregate for duplicate elimination
-- `delim_scans` — downstream scan operators that receive the deduplicated data
+- `children[0]` is the definition and `children[1]` the consumer that holds the `CTE_SCAN`s. The operator's `types` are the consumer's, since that is what its parent reads.
+- A CTE that no `CTE_SCAN` reads is not planned at all (see [Physical Plan Generation](physical-plan-generation.md)).
+- **Key members:** `cte_scans`, `ctename`, `table_index`
 
 ### `sirius_physical_partition_consumer_operator`
 **File:** `src/op/sirius_physical_partition_consumer_operator.hpp`
@@ -717,7 +745,7 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | GPU_SCAN | Scan | Unified GPU scan source served by `sirius_scan_manager` via a per-format `gpu_ingestible` |
 | STREAMING_SOURCE | Scan | Exchange-input source; drains an `exec::batch_stream` |
 | DUMMY_SCAN | Scan | Generates 1 row |
-| COLUMN_DATA_SCAN | Scan | Reads ColumnDataCollection |
+| COLUMN_DATA_SCAN | Scan | Constant rows; replaced by GPU_VALUES at plan time |
 | FILTER | Relational | `expression_evaluator::select()` |
 | PROJECTION | Relational | `expression_evaluator::evaluate()` |
 | UNORDERED_STREAMING_LIMIT | Relational | Inline claims, retry-safe slices, early pipeline completion |
@@ -725,7 +753,8 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | REPLICATE | Relational | `gpu_replicate_impl::plan_slices()` + `materialize()`; one `cudf::gather` per output batch |
 | ORDER_BY | Sort | `gpu_order_impl::local_order_by()` |
 | TOP_N | Sort | Order + limit |
-| SORT_SAMPLE | Sort | Sample + boundary computation |
+| SORT_KEY_SAMPLE | Sort | Key rows of each sorted batch, kept in host memory |
+| SORT_SAMPLE | Sort | Boundary computation from the kept key rows |
 | SORT_PARTITION | Sort | Range partition by boundaries |
 | MERGE_SORT | Sort | `gpu_merge_impl::merge_order_by()` |
 | UNGROUPED_AGGREGATE | Agg | `gpu_aggregate_impl::local_ungrouped_aggregate()` |
@@ -735,15 +764,13 @@ After pipeline finalization, `source` and `sink` are just aliases for the first 
 | HASH_JOIN | Join | `cudf::{inner,left,right,outer}_join()`, `cudf::distinct_hash_join`, or `cudf::{filtered,mark}_join` (MARK) |
 | DENSE_COUNT_JOIN | Join+Agg | Fused dense/sparse COUNT over an outer join |
 | NESTED_LOOP_JOIN | Join | Fallback nested loops |
-| LEFT_DELIM_JOIN | Join | Correlated subquery wrapper |
-| RIGHT_DELIM_JOIN | Join | Correlated subquery wrapper |
 | UNION | Set op | N-ary identity fan-in, no data touched; distinct `UNION` is a DISTINCT over it; also merges the tagged inputs of `EXCEPT ALL` / `INTERSECT ALL` |
 | PARTITION | Pipeline | Hash/range partitioning |
 | BUILD_FILTER | Pipeline | Complete-build Bloom publication; forwards batches unchanged |
 | CONCAT | Pipeline | Partition reassembly |
 | PASSTHROUGH_SINK | Pipeline | UNION arm terminator; forwards batches unpartitioned |
 | MERGE_TOP_N | Pipeline | Merge per-partition top-N |
-| CTE | CTE | Materialize to ColumnDataCollection |
+| CTE | CTE | Forward the definition's batches to every CTE_SCAN's parent |
 | RESULT_COLLECTOR | Result | Final result materialization |
 | EMPTY_RESULT | Result | Empty result set |
 | STREAMING_SINK | Result | Terminal operator of a streaming fragment |

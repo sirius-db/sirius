@@ -1,26 +1,23 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "c_api/handle_internal.hpp"
+
 #include <sirius-c/plan/plan.h>
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace sirius::c_api::plan {
 template <class T>
-void retain(T* value) noexcept
-{
-  if (value) { value->references.fetch_add(1, std::memory_order_relaxed); }
-}
-template <class T>
 struct release {
-  void operator()(T* value) const noexcept
-  {
-    if (value && value->references.fetch_sub(1, std::memory_order_acq_rel) == 1) { delete value; }
-  }
+  void operator()(T* value) const noexcept { c_api::release(value); }
 };
 template <class T>
 using owner = std::unique_ptr<T, release<T>>;
@@ -28,7 +25,7 @@ template <class T>
 owner<T> acquire(const T* value) noexcept
 {
   auto* handle = const_cast<T*>(value);
-  retain(handle);
+  c_api::retain(handle);
   return owner<T>{handle};
 }
 struct field {
@@ -44,8 +41,22 @@ struct comparison {
   owner<sirius_expression> right;
   sirius_comparison operation;
 };
-struct parquet_scan {
+struct local_file {
   std::string path;
+};
+struct s3_object {
+  std::string uri;
+  std::size_t bucket_end;
+};
+class parquet_scan {
+ public:
+  using source_type = std::variant<local_file, s3_object>;
+  static parquet_scan parse_scan_source(char const* location, std::size_t location_size);
+  source_type const& source() const noexcept { return source_; }
+
+ private:
+  explicit parquet_scan(source_type source) : source_(std::move(source)) {}
+  source_type source_;
 };
 struct filter {
   owner<sirius_plan_node> input;

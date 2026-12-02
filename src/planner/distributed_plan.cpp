@@ -27,7 +27,6 @@
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/scan/scan_plan.hpp"
 #include "op/sirius_physical_cte.hpp"
-#include "op/sirius_physical_delim_join.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_gpu_values.hpp"
@@ -120,6 +119,8 @@ struct rewriter {
   cucascade::memory::memory_space* gpu;
   std::uint64_t query;
   exec::query_lifecycle_registry* lifecycle;
+  /// What a range-exchanged sort left at all input sees before its boundaries; 0 changes nothing.
+  std::uint64_t sort_sample_bytes;
   std::uint32_t next_stream{1};
   /// The plan's shape, compared across ranks.
   std::string shape;
@@ -145,7 +146,8 @@ struct rewriter {
                                             bool ordered)
   {
     // Refused before any rank runs: the wire would refuse the first batch. Grouped STDDEV_SAMP
-    // partials are STRUCT columns, an ungrouped COUNT(DISTINCT) partial a LIST.
+    // partials are STRUCT columns, an ungrouped COUNT(DISTINCT) partial a LIST. A distributed plan
+    // has no dictionary carrier (see dictionary_carrier_enabled).
     for (auto const& type : slot->has_physical_overrides() ? slot->get_physical_types()
                                                            : physical_types_of(slot->types)) {
       if (!exchange::sendable(type)) {
@@ -277,44 +279,6 @@ struct rewriter {
         return done(placement::spread);
       }
 
-      case T::LEFT_DELIM_JOIN:
-      case T::RIGHT_DELIM_JOIN: {
-        // A delim join fans one input out to a side of its inner join (LEFT: the probe, RIGHT:
-        // the build) and to the DISTINCT that the DELIM_SCANs replay. That input is hashed on the
-        // delim columns before the fan-out, exactly as its join side would be: each rank's
-        // DISTINCT then holds keys no other rank holds, and that join side needs no exchange.
-        auto& delim = node.Cast<op::sirius_physical_delim_join>();
-        if (!delim.join || delim.join->type != T::HASH_JOIN || delim.distinct == nullptr) {
-          throw sirius::not_implemented_exception(
-            "distributed execution: a delim join without a hash join");
-        }
-        auto& join  = delim.join->Cast<op::sirius_physical_hash_join>();
-        auto& probe = expect(*expect(*join.children[0], T::CONCAT).children[0], T::PARTITION)
-                        .Cast<op::sirius_physical_partition>();
-        auto& build = expect(*expect(*join.children[1], T::CONCAT).children[0], T::PARTITION)
-                        .Cast<op::sirius_physical_partition>();
-        bool const left  = node.type == T::LEFT_DELIM_JOIN;
-        auto& fanned     = left ? probe : build;
-        auto& other      = left ? build : probe;
-        auto const& keys = fanned.partition_keys();
-        if (std::set<int>(keys.begin(), keys.end()) !=
-            std::set<int>(delim.distinct->group_idx.begin(), delim.distinct->group_idx.end())) {
-          throw sirius::not_implemented_exception(
-            "distributed execution: a delim join whose join keys are not its delim columns");
-        }
-        visit(node.children[0]);
-        exchange_spec spec;
-        spec.key_columns    = keys;
-        spec.key_cast_types = fanned.specification().key_cast_types;
-        insert(node.children[0], std::move(spec), false);
-        merge_filters_across_ranks(join);
-        hash_below(other);
-        return done(placement::spread);
-      }
-
-      // A rank's share of its delim join's DISTINCT (see LEFT_DELIM_JOIN).
-      case T::DELIM_SCAN: return done(placement::spread);
-
       // A literal table (VALUES, or a count DuckDB took from Parquet metadata): every rank planned
       // the same rows, so rank 0 keeps them and the other ranks emit none.
       case T::GPU_VALUES: {
@@ -406,12 +370,13 @@ struct rewriter {
       }
 
       case T::MERGE_SORT: {
-        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY → input: rows range-exchanged
-        // after the sample, on boundaries every rank's sample agrees on.
+        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY → input: rows
+        // range-exchanged after the sample, on boundaries every rank's sample agrees on.
         auto& partition = expect(*node.children[0], T::SORT_PARTITION);
         auto& sample =
           expect(*partition.children[0], T::SORT_SAMPLE).Cast<op::sirius_physical_sort_sample>();
-        auto& order = expect(*sample.children[0], T::ORDER_BY);
+        auto& key_sample = expect(*sample.children[0], T::SORT_KEY_SAMPLE);
+        auto& order      = expect(*key_sample.children[0], T::ORDER_BY);
         if (visit(order.children[0]) == placement::rank0) { return done(placement::rank0); }
         exchange_spec spec;
         spec.routing = exchange_spec::mode::range;
@@ -428,7 +393,7 @@ struct rewriter {
         // Its own statement: the exchange takes its stream id before the all-gather takes one.
         auto& sink = insert(partition.children[0], std::move(spec), false);
         // The sample, now below the sink, takes its boundaries from every rank's sample.
-        install_sort_boundaries(sample, sink, service, stream(), *gpu);
+        install_sort_boundaries(sample, sink, service, stream(), *gpu, sort_sample_bytes);
         return done(placement::ranged);
       }
 
@@ -497,9 +462,10 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::shared_ptr<exchange::exchange_service> service,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
-                     exec::query_lifecycle_registry& lifecycle)
+                     exec::query_lifecycle_registry& lifecycle,
+                     std::uint64_t sort_sample_bytes)
 {
-  rewriter r{service, &gpu, query, &lifecycle};
+  rewriter r{service, &gpu, query, &lifecycle, sort_sample_bytes};
   try {
     auto const where = r.visit(plan);
     if (where != placement::rank0) {
@@ -643,14 +609,17 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              op::sirius_physical_exchange_sink& sink,
                              std::shared_ptr<exchange::exchange_service> service,
                              exchange::stream_id stream,
-                             cucascade::memory::memory_space& gpu)
+                             cucascade::memory::memory_space& gpu,
+                             std::uint64_t sort_sample_bytes)
 {
-  sample.set_cross_rank_boundaries(std::make_shared<op::sample_all_gather_boundaries>(
-    std::move(service),
-    stream,
-    gpu,
-    sink.spec().column_order,
-    sink.spec().null_precedence,
-    [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }));
+  sample.set_cross_rank_boundaries(
+    std::make_shared<op::sample_all_gather_boundaries>(
+      std::move(service),
+      stream,
+      gpu,
+      sink.spec().column_order,
+      sink.spec().null_precedence,
+      [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }),
+    sort_sample_bytes);
 }
 }  // namespace sirius::planner

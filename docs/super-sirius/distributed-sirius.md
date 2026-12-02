@@ -43,7 +43,7 @@ flowchart BT
     OP --> J
     LB -. "Bloom, ORed across ranks" .-> OS
     J --> GX["EXCHANGE hash(l_shipmode)"]
-    GX --> M["PARTITION → MERGE_GROUP_BY → ORDER_BY"]
+    GX --> M["PARTITION → MERGE_GROUP_BY → ORDER_BY → SORT_KEY_SAMPLE"]
     M --> SS["SORT_SAMPLE<br/>(samples gathered: same boundaries everywhere)"]
     SS --> RX["EXCHANGE range"]
     RX --> SP["SORT_PARTITION → MERGE_SORT"]
@@ -170,7 +170,10 @@ arrived. It is used three ways:
 - **`SORT_SAMPLE` in distributed mode.** Each rank shares up to 1024 evenly spaced rows of its
   sorted sample, and every rank merges them all in rank order. From the same global sample each
   rank derives the same world − 1 range boundaries for the exchange after it, and its own
-  `SORT_PARTITION` boundaries from inside its range. A rank with no input still runs its boundary
+  `SORT_PARTITION` boundaries from inside its range. A rank's say is scaled by how much of
+  `sort_sample_bytes` its sample reached, so a range-exchanged sort left at the default (0, all
+  input) takes one scan batch instead; a sort that stays on rank 0 has no exchange and still
+  waits for all its input. A rank with no input still runs its boundary
   task (`runs_without_input()`), since the others wait for it. `distribute_plan()` sets a
   `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE` (`set_cross_rank_boundaries()`),
   which the operator asks for its boundaries instead of cutting its own sample. It cannot be set
@@ -196,12 +199,11 @@ single-process plan already partitions:
 | the same, with a small build side | `broadcast` of the build side; the probe side stays where it is |
 | `NESTED_LOOP_JOIN`, each side `CONCAT → PARTITION → input` | `broadcast` of the build side; the probe side stays where it is |
 | `DENSE_COUNT_JOIN`, each side `PARTITION → input` | `hash` on the join key, both sides |
-| `LEFT/RIGHT_DELIM_JOIN` | `hash` on the delim columns, before the input fans out to the inner join and the `DISTINCT`; `hash` on the inner join's other side |
 | `MERGE_GROUP_BY → PARTITION → HASH_GROUP_BY` | `hash` on the group keys, between `PARTITION` and `HASH_GROUP_BY` |
 | the same, with `COUNT(DISTINCT)` | `hash` on the group keys, below `HASH_GROUP_BY`: partial distinct sets are LIST columns, which the wire does not carry |
 | `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to rank 0, between them |
 | `MERGE_TOP_N → TOP_N` | `gather` to rank 0, between them; a row outside its rank's top N is outside the overall top N |
-| `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
+| `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
 | the result | `gather` to rank 0, ordered after a distributed sort |
 
 `GPU_SCAN`, `FILTER`, `PROJECTION` and `DYNAMIC_FILTER` keep their input's placement. A `CTE`
@@ -221,8 +223,7 @@ row matches nothing off its home rank, since every probe row with its key hashes
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every rank holds the whole build.
 
-Refused with `not_implemented_exception`: a delim join whose join keys are not its delim columns,
-`COUNT(DISTINCT)` with grouping sets, `ORDER BY` on an expression, a DuckDB table (#2374), a
+Refused with `not_implemented_exception`: `COUNT(DISTINCT)` with grouping sets, `ORDER BY` on an expression, a DuckDB table (#2374), a
 `read_parquet` of one remote URI (#2377), `filename` or `file_index` of a split table, byte
 ranges carried by the plan itself, a nested column crossing an exchange (grouped `STDDEV_SAMP`
 and ungrouped `COUNT(DISTINCT)` partials), and any other operator. Only Parquet tables read through
@@ -353,8 +354,8 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
 
 ## Limits
 
-- **Joins:** a nested-loop join that emits unmatched build rows, and a delim join whose join
-  keys are not its delim columns, are refused rather than run per rank.
+- **Joins:** a nested-loop join that emits unmatched build rows is refused rather than run per
+  rank.
 - **Remote files:** an S3 table needs at least as many files as there are ranks; local files
   split by byte range have no such limit (#2377).
 - **Query start:** every rank must run the same statements in the same order, which is what
