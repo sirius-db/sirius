@@ -3387,8 +3387,8 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
 
   // A delete stored under fruit=q names rows of q.parquet, of x.parquet in fruit=x and of
   // r.parquet in a spec that does not partition: it applies to q.parquet alone. A delete of
-  // the spec that does not partition applies to the row of r.parquet it names. By sequence
-  // number alone counts 7, 9 and 13 are lost too.
+  // the spec that does not partition applies to the row of r.parquet, a file of that spec, it
+  // names. By sequence number alone counts 7, 9 and 13 are lost too.
   auto const table = sequence_lineage_fixture("position_partition");
   require_delete_files(table, 2);
   auto before = stats();
@@ -3408,17 +3408,20 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                        {"13"},
                        {"14"}});
   CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 2);
-  // Each delete manifest is read for where its deletes are stored, and each data manifest for
-  // its partitions because one delete is stored under a partition.
-  CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 4);
+  // Each delete manifest is read for the tuples its deletes are stored under, and the data
+  // manifest of the spec that has such a tuple for those of its files. The other data manifest
+  // is not: its spec, which the manifest list names, is the partition.
+  CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 3);
 
-  // Only q.parquet shares a partition with a delete, and only it is kept.
+  // q.parquet and r.parquet each share a partition with a delete; x.parquet shares none.
   auto const stored = discover(table, [](entries&) {});
   REQUIRE(stored.position_order);
-  CHECK(stored.position_order->delete_partitions == std::vector<uint32_t>{1, 0});
-  REQUIRE(stored.position_order->data_partitions.size() == 1);
-  CHECK(stored.position_order->data_partitions.begin()->first.ends_with("/q.parquet"));
-  CHECK(stored.position_order->data_partitions.begin()->second == 1);
+  CHECK(stored.position_order->delete_partitions == std::vector<uint32_t>{1, 2});
+  std::vector<uint32_t> of_data_files;
+  for (auto const& file : stored.position_order->data_files)
+    of_data_files.push_back(file.second);
+  std::sort(of_data_files.begin(), of_data_files.end());
+  CHECK(of_data_files == std::vector<uint32_t>{0, 1, 2});
 
   // What the manifests and the inventory say must agree before a partition is compared: a
   // data file one of them misses would read as a file of another partition.
@@ -3433,7 +3436,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   std::vector<std::pair<std::function<void(entries&)>, std::string>> const refused{
     {[&](entries& all) { listed(all, "POSITION_DELETES", "/pos-delete.parquet").file_path += "x"; },
      "as live, which the inventory lists there"},
-    {stored_in("partition_no_spec"), "its header names no partition spec"},
+    {stored_in("partition_types"), "the manifest list names no partition spec for manifest"},
     {[&](entries& all) { all.erase(all.begin() + (&listed(all, "DATA", "/x.parquet") - &all[0])); },
      "as live, which the inventory does not list there"},
     {[&](entries& all) {
@@ -3448,16 +3451,67 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     CAPTURE(why);
     REQUIRE_THROWS_WITH(discover(table, change), Catch::Matchers::ContainsSubstring(why));
   }
+  // Nor is a data file two manifests list in two partitions given the deletes of either.
+  REQUIRE_THROWS_WITH(
+    discover(sequence_lineage_fixture("position_other_spec"),
+             [&](entries& all) {
+               auto twin = listed(all, "DATA", "/d.parquet");
+               twin.manifest_path =
+                 listed(all, "POSITION_DELETES", "/pos-delete.parquet").manifest_path;
+               all.push_back(std::move(twin));
+             }),
+    Catch::Matchers::ContainsSubstring("is listed in two partitions"));
   // Nor is a tuple the two manifests of one spec write in different types compared.
   REQUIRE_THROWS_WITH(discover(sequence_lineage_fixture("partition_types"), [](entries&) {}),
                       Catch::Matchers::ContainsSubstring("differ in type"));
 
-  // A delete stored under a floating-point zero declines the scan at plan time: DuckDB reads
-  // the table, and applies the delete.
-  auto const zero = sequence_lineage_fixture("partition_zero");
-  auto undecided  = declines(reason::iceberg_position_order);
-  expect_iceberg_rows(counts(zero), gpu_route::plan_fallback, {{"1"}, {"3"}, {"4"}, {"5"}});
-  CHECK(declines(reason::iceberg_position_order) == undecided + 1);
+  // A data manifest as format version 1 writes it names no spec in its header. The manifest
+  // list does, so the delete of row 1 applies; reading the header declines the scan.
+  expect_iceberg_rows(counts(sequence_lineage_fixture("partition_v1_manifest")),
+                      gpu_route::gpu,
+                      {{"1"}, {"3"}, {"4"}, {"5"}});
+
+  // The manifest list is read after the entries. One that does not list a manifest the entries
+  // name is of a table that replaced this one between the two reads: the plan declines.
+  {
+    auto const unconfirmed = declines(reason::evidence_missing);
+    REQUIRE_FALSE(con->Query("SET sirius_test_inject_iceberg_discovery='replaced'")->HasError());
+    expect_iceberg_rows(counts(sequence_lineage_fixture("partition_v1_manifest")),
+                        gpu_route::plan_fallback,
+                        {{"1"}, {"3"}, {"4"}, {"5"}});
+    REQUIRE_FALSE(con->Query("SET sirius_test_inject_iceberg_discovery=''")->HasError());
+    CHECK(declines(reason::evidence_missing) == unconfirmed + 1);
+  }
+
+  // Where the extension this build loads departs from the specification, the GPU returns the
+  // specification's rows and DuckDB its own.
+  using table_rows         = std::vector<std::vector<std::string>>;
+  auto const unlike_duckdb = [&](char const* name, table_rows const& rows, table_rows const& its) {
+    auto const query = counts(sequence_lineage_fixture(name));
+    INFO("query: " << query);
+    auto const start = stats();
+    auto on_gpu      = con->Query(query);
+    REQUIRE_FALSE(on_gpu->HasError());
+    require_route(start, stats(), gpu_route::gpu);
+    CHECK(collect_rows(*on_gpu) == rows);
+    con->Query("SET gpu_execution = false;");
+    auto on_cpu = con->Query(query);
+    con->Query("SET gpu_execution = true;");
+    REQUIRE_FALSE(on_cpu->HasError());
+    CHECK(collect_rows(*on_cpu) == its);
+  };
+  table_rows const all{{"1"}, {"2"}, {"3"}, {"4"}, {"5"}};
+  // A spec that does not partition is one partition: its delete does not apply to a data file
+  // of another spec. DuckDB's reader applies it across specs, which leaves rows 1, 3 and 5.
+  unlike_duckdb("position_other_spec", all, {{"1"}, {"3"}, {"5"}});
+
+  // Floating-point partition values compare by their bits. A delete stored under 0.0 applies to
+  // the data file stored under 0.0. One stored under -0.0 does not; the extension compares the
+  // values and applies it.
+  expect_iceberg_rows(counts(sequence_lineage_fixture("partition_zero")),
+                      gpu_route::gpu,
+                      {{"1"}, {"3"}, {"4"}, {"5"}});
+  unlike_duckdb("partition_zeros", all, {{"1"}, {"3"}, {"4"}, {"5"}});
 
   // A deletion vector is compared the same way: stored under another partition than the data
   // file it names it is not loaded, and under the same one it removes rows 1 and 3.
@@ -3492,21 +3546,35 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   auto const vectors = sequence_lineage_fixture("vector_suffix");
   require_delete_files(vectors, 1);
   expect_iceberg_rows(counts(vectors), gpu_route::gpu, both);
-  expect_iceberg_rows(counts(vectors, " WHERE count > 100"), gpu_route::gpu, second);
 
-  // The same delete once a.parquet is no data file of the table. Its name still fits the one
-  // data file by path suffix, and whether it means that file is unknown: the plan declines.
-  // DuckDB compares whole paths and applies the delete to nothing; by suffix 3 rows are left.
-  // The vector is refused before the statement is admitted to read it while it runs.
-  auto const counters = sirius::test::get_registered_sirius_context(*con)->physical_counters();
-  for (auto const* dangling : {"position_dangling", "vector_dangling"}) {
-    CAPTURE(dangling);
-    preparation_test_state admitted(counters, true);
-    undecided = declines(reason::iceberg_position_order);
-    expect_iceberg_rows(
-      counts(sequence_lineage_fixture(dangling)), gpu_route::plan_fallback, second);
-    CHECK(declines(reason::iceberg_position_order) == undecided + 1);
+  // Only the second file is read: the vector of the first is not kept for the scan, so the
+  // statement has no vector to resolve a credential or a backend for, or to admit.
+  {
+    preparation_test_state observed(
+      sirius::test::get_registered_sirius_context(*con)->physical_counters());
+    expect_iceberg_rows(counts(vectors, " WHERE count > 100"), gpu_route::gpu, second);
+    REQUIRE(observed.admissions.size() == 1);
+    CHECK(observed.admissions.front().route_reason == "no_deferred_dv_work");
   }
+
+  // The same deletes once a.parquet is no data file of the table, as after a rewrite that left
+  // them behind. A name that is no data file of the snapshot names nothing, whatever path it
+  // fits by suffix: the vector is dropped, and of the delete file only the row it names in
+  // the file that is left applies. By suffix that file loses rows 1 and 3 as well.
+  expect_iceberg_rows(counts(sequence_lineage_fixture("position_dangling")),
+                      gpu_route::gpu,
+                      {{"102"}, {"103"}, {"104"}, {"105"}});
+  before = stats();
+  expect_iceberg_rows(counts(sequence_lineage_fixture("vector_dangling")), gpu_route::gpu, second);
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads);
+
+  // A table with equality deletes alone has its data files told apart the same way: by suffix
+  // the plan entry of one file fits the other too, which leaves the GPU.
+  auto const equality = sequence_lineage_fixture("equality_suffix");
+  auto kept           = second;
+  kept.insert(kept.end(), {{"1"}, {"3"}, {"5"}});
+  expect_iceberg_rows(counts(equality), gpu_route::gpu, kept);
+  expect_iceberg_rows(counts(equality, " WHERE count > 100"), gpu_route::gpu, second);
 }
 
 //===----------------------------------------------------------------------===//

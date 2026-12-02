@@ -341,31 +341,23 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
   REQUIRE(positions.front() == 0);
   REQUIRE(positions.back() == 9999);
 
-  // With an order, this delete file at sequence 2 skips the data file it names when that file
-  // is newer. A newer file whose path only may be the one named leaves the answer open.
-  auto const ordered = [&](std::string const& newer_file, int64_t sequence) {
-    discovery.position_order = position_delete_order{{2}, {{newer_file, sequence}}};
+  // With an order, this delete file at sequence 2, stored under partition 1, keeps the positions
+  // of a live data file of that partition that is not newer than it.
+  auto const ordered = [&](std::string const& live, uint32_t partition, int64_t newer = 0) {
+    position_delete_order order;
+    order.delete_files      = {2};
+    order.delete_partitions = {1};
+    order.data_files        = {{live, partition}};
+    if (newer) order.newer_data_files.emplace(live, newer);
+    discovery.position_order = std::move(order);
     return load_delete_payload(*f.connection.context, "test-table", io, discovery);
   };
-  CHECK(ordered("data.parquet", 3)->positional_deletes.empty());
-  CHECK(ordered("data.parquet", 2)->positional_deletes.at("data.parquet").size() == 10000);
-  CHECK(ordered("other.parquet", 3)->positional_deletes.at("data.parquet").size() == 10000);
-  CHECK(ordered("/t/data.parquet", 2)->positional_deletes.at("data.parquet").size() == 10000);
-  CHECK_THROWS_AS(ordered("/t/data.parquet", 3), position_order_error);
-  // Stored under partition 1, the delete file applies to the data files of that partition
-  // alone. One whose path the name only fits leaves open which partition is the file's.
-  auto const stored = [&](std::string const& data_file, uint32_t partition) {
-    discovery.position_order = position_delete_order{{2}, {}, {}, {1}, {{data_file, partition}}};
-    return load_delete_payload(*f.connection.context, "test-table", io, discovery);
-  };
-  CHECK(stored("data.parquet", 1)->positional_deletes.at("data.parquet").size() == 10000);
-  CHECK(stored("data.parquet", 2)->positional_deletes.empty());
-  CHECK(stored("other.parquet", 1)->positional_deletes.empty());
-  CHECK_THROWS_AS(stored("/t/data.parquet", 1), position_order_error);
-  // Named exactly, the file is a data file of another partition, whatever its name fits.
-  discovery.exact_data_files = {"data.parquet", "/t/data.parquet"};
-  CHECK(stored("/t/data.parquet", 1)->positional_deletes.empty());
-  discovery.exact_data_files.clear();
+  CHECK(ordered("data.parquet", 1)->positional_deletes.at("data.parquet").size() == 10000);
+  CHECK(ordered("data.parquet", 1, 2)->positional_deletes.at("data.parquet").size() == 10000);
+  CHECK(ordered("data.parquet", 1, 3)->positional_deletes.empty());
+  CHECK(ordered("data.parquet", 2)->positional_deletes.empty());
+  // No live data file has the name, whatever path it fits by suffix: the positions are dropped.
+  CHECK(ordered("/t/data.parquet", 1)->positional_deletes.empty());
   discovery.position_order.reset();
 
   for (auto expression : {"NULL::BIGINT", "'bad'::VARCHAR"}) {

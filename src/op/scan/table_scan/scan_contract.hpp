@@ -246,7 +246,7 @@ struct physical_check_counters {
   std::atomic<uint64_t> arrow_schema_drift_refusals{0};
   std::atomic<uint64_t> iceberg_manifest_walks{0};
   // Manifests delete discovery reads again: each that lists a position delete, and each data
-  // manifest when a position delete is stored under a partition.
+  // manifest of a spec under which a position delete is stored with a partition tuple.
   std::atomic<uint64_t> iceberg_dv_manifest_reads{0};
   std::atomic<uint64_t> iceberg_delete_payload_loads{0};
   // Data-file entries whose key bounds an equality-delete plan kept, whether or not its read of
@@ -528,6 +528,9 @@ struct iceberg_delete_inventory {
   std::vector<entry> entries;
   // Present only when the snapshot has live equality deletes and they were planned.
   std::optional<iceberg_equality_plan> equality;
+  /// The partition spec the manifest list names for each manifest, when the snapshot has live
+  /// position deletes.
+  std::unordered_map<std::string, int32_t> manifest_specs;
   /// What iceberg_metadata() read these entries by: a path, or a quoted catalog table name.
   std::string table;
 };

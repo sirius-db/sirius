@@ -61,9 +61,14 @@ fixture or on a path that ends in another keep local paths, and are not for that
         plain-delete.parquet  spec 1            names r row 4
 
       A position delete applies within its partition, the same spec and the same partition
-      tuple, so the first applies to q.parquet alone; one stored under a spec that does not
-      partition applies to the files it names. 13 rows. By sequence number alone x.parquet
-      and r.parquet lose three more rows: 10.
+      tuple, so the first applies to q.parquet alone; a spec that does not partition is one
+      partition, so the second applies to r.parquet. 13 rows. By sequence number alone
+      x.parquet and r.parquet lose three more rows: 10.
+
+  position_other_spec (V2)
+      d.parquet (count 1..5) under a spec that partitions by fruit, and a delete of its rows 1
+      and 3 stored under a spec that does not partition. The delete is of another spec, so it
+      does not apply: 5 rows. DuckDB's reader applies such a delete across specs: 3 rows.
 
   position_suffix (V2)
       a.parquet (count 1..5) and a data file whose path ends in "/" plus the whole path of
@@ -74,9 +79,10 @@ fixture or on a path that ends in another keep local paths, and are not for that
       rows, not 3.
 
   position_dangling (V2)
-      The second data file of position_suffix at data sequence 1, and its delete. a.parquet is
-      no data file of this table, as after a rewrite that left its delete behind, so the delete
-      applies to nothing: 5 rows. A scan that matches the name by path suffix returns 3.
+      The second data file of position_suffix at data sequence 1, and a delete that names rows
+      1 and 3 of a.parquet and row 0 of that file. a.parquet is no data file of this table, as
+      after a rewrite that left its delete behind, so only the last applies: 4 rows. A scan
+      that matches the name by path suffix returns 2.
 
   vector_suffix (V3)
       The data file and deletion vector of iceberg_v3_deletion_vector, and a second data file
@@ -85,8 +91,7 @@ fixture or on a path that ends in another keep local paths, and are not for that
 
   vector_dangling (V3)
       The second data file of vector_suffix and its deletion vector, which names a file that
-      is no data file of this table: 5 rows, not 3. The vector's entry records the size of its
-      Puffin file, so a scan may read it while the statement runs.
+      is no data file of this table: 5 rows, not 3.
 
   vector_partition, vector_partition_same (V3)
       The data file and deletion vector of iceberg_v3_deletion_vector under a spec that
@@ -95,11 +100,22 @@ fixture or on a path that ends in another keep local paths, and are not for that
       The data file's first row id is 100, so the rows the vector leaves read `_row_id` 100,
       102 and 104: a row id counts the rows of the file, not the ones a delete leaves.
 
-  partition_zero, partition_types, partition_no_spec (V2)
-      One data file of five rows and a delete of its row 1, whose partitions cannot be
-      compared: the delete is stored under a floating-point zero, the two manifests write the
-      tuple of one spec in different types, or the delete manifest's header names no spec.
-      DuckDB's reader refuses the last, whose delete manifest alone is read.
+  partition_zero, partition_zeros (V2)
+      One data file of five rows stored under weight 0.0 and a delete of its row 1. Partition
+      values compare by their bits: stored under 0.0 the delete applies, 4 rows; stored under
+      -0.0 it is of another partition, 5 rows. A reader that compares the values returns 4.
+
+  partition_types (V2)
+      The same, with a tuple the two manifests of one spec write in different types, which
+      cannot be compared.
+
+  equality_suffix (V2)
+      The data file and equality delete of iceberg_v2_equality_delete, and a second data file
+      (count 101..105) whose path ends in "/" plus the first's: 8 rows, 5 for `count > 100`.
+
+  partition_v1_manifest (V2)
+      The same with tuples that compare, and a data manifest as format version 1 writes it:
+      its header names no `partition-spec-id`, which the manifest list supplies. 4 rows.
 
 Hand-forged from the Avro schemas of iceberg_v2_delete and iceberg_v3_deletion_vector, with the
 row-lineage fields laid out as DuckDB 2.0.1 writes them through a REST catalog: `next-row-id`
@@ -464,6 +480,38 @@ def position_scope_tables(out):
         specs=[{"spec-id": 0, "fields": by_fruit}, {"spec-id": 1, "fields": []}],
     )
 
+    # position_other_spec
+    root = out / "position_other_spec"
+    d = data_file(root / "data" / "d.parquet", "d", [1, 2, 3, 4, 5])
+    other = delete_file(root / "data" / "pos-delete.parquet", [(d, 1), (d, 3)])
+    write_table(
+        root,
+        V2,
+        "0c4e8a2f-6b1d-4f93-a7c5-9e1b3d5f7a08",
+        2,
+        [
+            (
+                "data.avro",
+                0,
+                1,
+                fruits,
+                under_spec(data_meta, 1, by_fruit),
+                [stored(data_entry, d, 1, {"fruit": "d"})],
+                None,
+            ),
+            (
+                "deletes.avro",
+                1,
+                2,
+                schema,
+                under_spec(delete_meta, 0, []),
+                [stored(delete_entry, other, 2, {}, ADDED)],
+                None,
+            ),
+        ],
+        specs=[{"spec-id": 0, "fields": []}, {"spec-id": 1, "fields": by_fruit}],
+    )
+
     # position_suffix
     root = out / "position_suffix"
     a = data_file(root / "data" / "a.parquet", "a", [1, 2, 3, 4, 5])
@@ -502,6 +550,9 @@ def position_scope_tables(out):
     # The second file alone, older than the delete: a.parquet is no data file of this table.
     alone = copy.deepcopy(entries[1])
     alone["sequence_number"] = alone["file_sequence_number"] = 1
+    left_behind = delete_file(
+        root / "data" / "left-behind.parquet", [(a, 1), (a, 3), (longer, 0)]
+    )
     write_table(
         out / "position_dangling",
         V2,
@@ -509,19 +560,28 @@ def position_scope_tables(out):
         2,
         [
             ("data.avro", 0, 1, schema, data_meta, [alone], None),
-            ("deletes.avro", 1, 2, schema, delete_meta, deletes, None),
+            (
+                "deletes.avro",
+                1,
+                2,
+                schema,
+                delete_meta,
+                [entry(delete_entry, left_behind, 2)],
+                None,
+            ),
         ],
     )
 
-    # Partitions that cannot be compared.
-    def uncomparable(name, uuid, kind, value, data_kind=None, spec_id=True):
+    # One file and a delete of its row 1 under a partition, in manifests that write it apart.
+    def weighed(name, uuid, kind, value, data_kind=None, v1_data=False, under=None):
         root = out / name
         by_weight = spec("weight", "identity", 2)
         file = data_file(root / "data" / "d.parquet", "d", [1, 2, 3, 4, 5])
         deleted = delete_file(root / "data" / "pos-delete.parquet", [(file, 1)])
-        delete_header = under_spec(delete_meta, 0, by_weight)
-        if not spec_id:
-            del delete_header["partition-spec-id"]
+        data_header = under_spec(data_meta, 0, by_weight)
+        if v1_data:
+            for key in ("partition-spec-id", "format-version", "content"):
+                del data_header[key]
         write_table(
             root,
             V2,
@@ -533,7 +593,7 @@ def position_scope_tables(out):
                     0,
                     1,
                     partitioned(schema, [field("weight", data_kind or kind)]),
-                    under_spec(data_meta, 0, by_weight),
+                    data_header,
                     [stored(data_entry, file, 1, {"weight": value})],
                     None,
                 ),
@@ -542,26 +602,37 @@ def position_scope_tables(out):
                     1,
                     2,
                     partitioned(schema, [field("weight", kind)]),
-                    delete_header,
-                    [stored(delete_entry, deleted, 2, {"weight": value}, ADDED)],
+                    under_spec(delete_meta, 0, by_weight),
+                    [
+                        stored(
+                            delete_entry,
+                            deleted,
+                            2,
+                            {"weight": value if under is None else under},
+                            ADDED,
+                        )
+                    ],
                     None,
                 ),
             ],
             specs=[{"spec-id": 0, "fields": by_weight}],
         )
 
-    uncomparable(
-        "partition_zero", "9e3b7d5f-1a4c-4e62-8d0b-6f2a4c8e0b31", "double", 0.0
+    weighed("partition_zero", "9e3b7d5f-1a4c-4e62-8d0b-6f2a4c8e0b31", "double", 0.0)
+    weighed(
+        "partition_zeros",
+        "2d6f0a4c-8e1b-4d73-b9a5-1c3e5f7a9b20",
+        "double",
+        0.0,
+        under=-0.0,
     )
-    uncomparable(
-        "partition_types", "1f5a9c3e-7b2d-4c84-9e6f-8a0d2b4c6e53", "int", 7, "long"
-    )
-    uncomparable(
-        "partition_no_spec",
+    weighed("partition_types", "1f5a9c3e-7b2d-4c84-9e6f-8a0d2b4c6e53", "int", 7, "long")
+    weighed(
+        "partition_v1_manifest",
         "6b0d4f8a-2c5e-4b95-a7c1-3e5f7a9b1d64",
         "long",
         7,
-        spec_id=False,
+        v1_data=True,
     )
 
 
@@ -649,12 +720,7 @@ def vector_suffix_table(out):
             ("deletes.avro", 1, 1, delete_schema, delete_meta, [delete_entry], None),
         ],
     )
-    # The second file alone: the vector names a file that is no data file of this table. Its
-    # entry records the Puffin file's size, which the fixture's does not, so that the vector
-    # qualifies to be read while the statement runs.
-    vector = copy.deepcopy(delete_entry)
-    puffin = next((V3 / "data").glob("*.puffin"))
-    vector["data_file"]["file_size_in_bytes"] = puffin.stat().st_size
+    # The second file alone: the vector names a file that is no data file of this table.
     write_table(
         out / "vector_dangling",
         V3,
@@ -662,7 +728,46 @@ def vector_suffix_table(out):
         1,
         [
             ("data.avro", 0, 1, data_schema, data_meta, [second], None),
-            ("deletes.avro", 1, 1, delete_schema, delete_meta, [vector], None),
+            ("deletes.avro", 1, 1, delete_schema, delete_meta, [delete_entry], None),
+        ],
+    )
+
+
+def equality_suffix_table(out):
+    root = out / "equality_suffix"
+    equality = DATA / "iceberg_v2_equality_delete"
+    data_schema, data_meta, (data_entry,) = template(equality, "-m0")
+    delete_schema, delete_meta, (delete_entry,) = template(equality, "-m1")
+    first = data_entry["data_file"]["file_path"]
+    longer = pathlib.Path(f"{root}/nested/{first}")
+    longer.parent.mkdir(parents=True)
+    source = equality / "data" / pathlib.Path(first).name
+    pq.write_table(
+        pa.table(
+            {"fruit": ["b"] * 5, "count": [101, 102, 103, 104, 105]},
+            schema=pq.read_schema(source),
+        ),
+        longer,
+    )
+    second = copy.deepcopy(data_entry)
+    second["data_file"].update(
+        file_path=str(longer),
+        file_size_in_bytes=longer.stat().st_size,
+        split_offsets=None,
+    )
+    for listed, low, high in ((data_entry, 1, 5), (second, 101, 105)):
+        listed["data_file"].update(
+            lower_bounds=[{"key": 2, "value": struct.pack("<q", low)}],
+            upper_bounds=[{"key": 2, "value": struct.pack("<q", high)}],
+        )
+    write_table(
+        root,
+        equality,
+        "7e1b5d9f-3a6c-4f08-8b2d-4a6c8e0f2b64",
+        2,
+        [
+            ("data.avro", 0, 1, data_schema, data_meta, [data_entry, second], None),
+            ("deletes.avro", 1, 2, delete_schema, delete_meta, [delete_entry], None),
         ],
     )
 
@@ -769,6 +874,7 @@ def main():
     position_scope_tables(out)
     vector_partition_tables(out)
     vector_suffix_table(out)
+    equality_suffix_table(out)
 
 
 if __name__ == "__main__":

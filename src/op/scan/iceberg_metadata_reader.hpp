@@ -88,22 +88,21 @@ struct IcebergDeleteFileEntry {
 };
 
 /// What decides which data files a table's position deletes, Parquet files and deletion vectors
-/// alike, apply to: a delete applies to a data file it names whose data sequence number is not
-/// greater than its own, in its own partition unless its spec does not partition.
+/// alike, apply to: a delete applies to a live data file it names whose data sequence number is
+/// not greater than its own, in its own partition. A spec without fields is one partition.
 struct position_delete_order {
   /// One per Parquet position-delete entry of the inventory, in that order.
   std::vector<int64_t> delete_files;
   /// The live data files newer than the oldest live position delete, by manifest path without a
   /// `file:` scheme. By sequence number a delete applies to every other data file it names.
   std::unordered_map<std::string, int64_t> newer_data_files;
-  /// The live data files whose path ends in "/" plus another's, and those others, spelled as the
-  /// keys above. A delete that names one of them names that file, whatever else the name fits.
-  std::unordered_set<std::string> exact_data_files;
-  /// The partition each of `delete_files` is stored under, a number per (spec, partition tuple),
-  /// or 0 under a spec that does not partition.
+  /// The partition each of `delete_files` is stored under: a number from 1 per spec and
+  /// partition tuple.
   std::vector<uint32_t> delete_partitions;
-  /// The partition of each live data file that shares one with a position delete, keyed as above.
-  std::unordered_map<std::string, uint32_t> data_partitions;
+  /// Every live data file by manifest path without a `file:` scheme, with its partition
+  /// numbered as above, 0 when no position delete is stored there. A name that is none of
+  /// them names no data file.
+  std::unordered_map<std::string, uint32_t> data_files;
 };
 
 struct iceberg_delete_discovery {
@@ -112,8 +111,9 @@ struct iceberg_delete_discovery {
   /// are parallel to @ref positional_delete_files. Without it, as in a discovery a test
   /// assembles, those files apply by path alone.
   std::optional<position_delete_order> position_order;
-  /// @ref position_delete_order::exact_data_files of the table, for the scan: it matches a
-  /// delete's name to its files by path suffix, and must not take two of these for one file.
+  /// The live data files whose path ends in "/" plus another's, and those others, without a
+  /// `file:` scheme. The scan matches a name to its files by path suffix, and must not take two
+  /// of these for one file.
   std::unordered_set<std::string> exact_data_files;
   /// Live equality-delete entries of the snapshot. Non-empty selects eager loading.
   std::vector<IcebergDeleteFileEntry> equality_delete_entries;
@@ -243,13 +243,6 @@ struct position_order_error : std::runtime_error {
 [[nodiscard]] bool different_data_files(std::string_view name,
                                         std::string_view path,
                                         std::unordered_set<std::string> const& exact_data_files);
-
-/// Throws @ref position_order_error when one of @p names, which deletes give their data files,
-/// fits one of @p scanned_paths by path suffix and is no data file of the snapshot: neither a
-/// scanned path nor one of @p exact_data_files. Whether it means the file it fits is unknown.
-void refuse_suffix_named_files(std::span<std::string_view const> names,
-                               std::span<std::string const> scanned_paths,
-                               std::unordered_set<std::string> const& exact_data_files);
 
 /// The delete files of @p inventory, without the deletion vectors that do not apply to the data
 /// file they name. Throws @ref position_order_error when a position delete cannot be ordered

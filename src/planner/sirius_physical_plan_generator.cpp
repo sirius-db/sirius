@@ -210,7 +210,8 @@ std::string_view bare_path(std::string_view path)
 }
 
 bool descriptor_targets_selected_file(sirius::op::scan::IcebergDeleteFileEntry const& descriptor,
-                                      std::vector<std::string> const& selected_paths)
+                                      std::vector<std::string> const& selected_paths,
+                                      std::unordered_set<std::string> const& exact_data_files)
 {
   auto const target = bare_path(descriptor.referenced_data_file);
   for (auto const& selected : selected_paths) {
@@ -219,7 +220,8 @@ bool descriptor_targets_selected_file(sirius::op::scan::IcebergDeleteFileEntry c
     auto const longer  = target.size() >= path.size() ? target : path;
     auto const shorter = target.size() >= path.size() ? path : target;
     if (!shorter.empty() && longer.ends_with(shorter) && longer.size() > shorter.size() &&
-        longer[longer.size() - shorter.size() - 1] == '/')
+        longer[longer.size() - shorter.size() - 1] == '/' &&
+        !sirius::op::scan::different_data_files(target, path, exact_data_files))
       return true;
   }
   return false;
@@ -611,23 +613,6 @@ std::shared_ptr<const sirius::op::scan::IcebergDeleteData> load_scan_delete_payl
     context, table_path, ioctx, discovery, std::move(resources));
 }
 
-//! load_scan_delete_payload(), refusing a position delete whose name fits a file the scan reads
-//! by path suffix alone.
-std::shared_ptr<const sirius::op::scan::IcebergDeleteData> load_named_delete_payload(
-  duckdb::ClientContext& context,
-  duckdb::SiriusContext& sirius_ctx,
-  sirius::op::scan::iceberg_ingestible_table_info const& info,
-  sirius::op::scan::iceberg_delete_discovery const& discovery)
-{
-  auto data = load_scan_delete_payload(context, sirius_ctx, info, discovery);
-  std::vector<std::string_view> names;
-  for (auto const& [name, positions] : data->positional_deletes)
-    if (!positions.empty()) names.push_back(name);
-  sirius::op::scan::refuse_suffix_named_files(
-    names, info.resolved_file_paths, data->exact_data_files);
-  return data;
-}
-
 //! Build an `iceberg_ingestible_table_info`: the parquet bind data plus the table's delete
 //! data, resolved here at plan time.
 //!
@@ -766,7 +751,7 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
     *supplied_discovery = std::move(discovery);
   } else {
     info->delete_data = reading_position_deletes(*sirius_ctx, scan_op.contract_id, [&] {
-      return load_named_delete_payload(context, *sirius_ctx, *info, discovery);
+      return load_scan_delete_payload(context, *sirius_ctx, *info, discovery);
     });
   }
   auto const delete_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -854,13 +839,8 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     // later get opened by an otherwise valid plan.
     auto& descriptors = c.discovery->deletion_vector_entries;
     std::erase_if(descriptors, [&](auto const& dv) {
-      return !descriptor_targets_selected_file(dv, c.info->resolved_file_paths);
-    });
-    reading_position_deletes(*sirius_ctx, c.scan->contract_id, [&] {
-      std::vector<std::string_view> names;
-      for (auto const& dv : descriptors)
-        names.push_back(dv.referenced_data_file);
-      refuse_suffix_named_files(names, c.info->resolved_file_paths, c.discovery->exact_data_files);
+      return !descriptor_targets_selected_file(
+        dv, c.info->resolved_file_paths, c.discovery->exact_data_files);
     });
     uint64_t total = 0;
     for (auto const& dv : descriptors) {
@@ -1049,7 +1029,7 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
       duckdb::SiriusContext::InternalQueryGuard guard(context);
       auto started        = std::chrono::steady_clock::now();
       c.info->delete_data = reading_position_deletes(*sirius_ctx, c.scan->contract_id, [&] {
-        return load_named_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
+        return load_scan_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
       });
       auto us             = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - started)
