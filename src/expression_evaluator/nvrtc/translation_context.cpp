@@ -35,6 +35,7 @@
 #include <format>
 #include <iterator>
 #include <limits>
+#include <ranges>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -858,6 +859,43 @@ register_value translation_context::produce_case_expr(sirius::ast::case_expr con
                      type_str,
                      arm.var_name));
   };
+  auto const is_error_arm = [](sirius::ast::node const& arm) {
+    return arm.holds<sirius::ast::function_call>() &&
+           arm.get<sirius::ast::function_call>().function() == sirius::function_id::error;
+  };
+
+  if (expr.eager) {
+    // Aggregate FILTER evaluates both its arguments and predicates before selecting any rows.
+    std::string poison;
+    auto const eager_operand = [&](sirius::ast::node const& operand) {
+      auto reg = produce(operand);
+      if (reg.can_overflow) {
+        if (!poison.empty()) { poison += " || "; }
+        poison += reg.var_name + ".overflow";
+      }
+      return reg;
+    };
+
+    auto const else_rv = eager_operand(*expr.else_);
+    assign_arm(else_rv);
+    bool all_non_null = else_rv.is_statically_non_null;
+    // Assign in reverse order so the first matching WHEN supplies the result.
+    for (auto const& c : std::views::reverse(expr.cases)) {
+      auto const when_rv = eager_operand(*c.when_);
+      if (is_error_arm(*c.then_)) {
+        ++_subquery_error_checks;
+        emit_line("row_subquery_error = true;");
+        continue;
+      }
+      auto const then_rv = eager_operand(*c.then_);
+      all_non_null       = all_non_null && then_rv.is_statically_non_null;
+      emit_line(format("if ({0}.valid && {0}.val) {{", when_rv.var_name));
+      assign_arm(then_rv);
+      emit_line("}");
+    }
+    if (!poison.empty()) { emit_line(format("{}.overflow = {};", var_name, poison)); }
+    return register_value{var_name, ret_type, all_non_null, !poison.empty()};
+  }
 
   bool can_ovf      = false;
   bool all_non_null = true;
@@ -868,8 +906,7 @@ register_value translation_context::produce_case_expr(sirius::ast::case_expr con
     emit_line(format("if ({}.overflow) {{", when_rv.var_name));
     emit_line(format("{0} = reg_val<{1}>{{{1}{{}}, true, true}};", var_name, type_str));
     emit_line(format("}} else if ({0}.valid && {0}.val) {{", when_rv.var_name));
-    if (c.then_->holds<sirius::ast::function_call>() &&
-        c.then_->get<sirius::ast::function_call>().function() == sirius::function_id::error) {
+    if (is_error_arm(*c.then_)) {
       ++_subquery_error_checks;
       all_non_null = false;
       emit_line("row_subquery_error = true;");
@@ -1319,18 +1356,19 @@ register_value translation_context::produce_date_trunc(sirius::ast::function_cal
   auto const child      = produce(*args[1]);
   auto const src_type   = child.device_type;
   std::string trunc_var = child.var_name;
+  bool op_can_ovf       = false;
   if (src_type.id() != cudf::type_id::TIMESTAMP_DAYS) {
     std::int64_t const div = date_trunc_divisor(src_type.id(), *unit);
     if (div > 1LL) {
       trunc_var = next_var_name();
       emit_reg_val_assign(
         "int64_t", trunc_var, format("eval_date_trunc<{}LL>({})", div, child.var_name));
+      op_can_ovf = true;
     }
   }
 
   // Reconcile the truncated value with the declared return type; the value is a whole multiple
   // of the coarser unit, so scaling down is exact.
-  bool op_can_ovf = false;
   if (ret_type == src_type) {
     emit_reg_val_assign(type_str, var_name, trunc_var);
   } else if (src_type.id() == cudf::type_id::TIMESTAMP_DAYS) {

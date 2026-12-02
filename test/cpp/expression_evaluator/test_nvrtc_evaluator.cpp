@@ -82,6 +82,33 @@ TEST_CASE("expression_evaluator_strategy - nvrtc_jit round-trip",
         "nvrtc_jit");
 }
 
+TEST_CASE("nvrtc_jit - a projection that exceeds the kernel ABI budget materializes its outputs",
+          "[expression_evaluator][nvrtc_jit]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  auto const type      = logical_type::make(type_id::INTEGER);
+  auto const input_col = make_bulk_column(
+    cudf::data_type{cudf::type_id::INT32}, std::vector<std::int32_t>{0, 2047}, {}, stream, mr);
+  // The sink arguments alone fit. The input and constants push the signature over the limit.
+  constexpr std::int32_t outputs = 2046;
+  duckdb::vector<std::unique_ptr<ast_node>> exprs;
+  for (std::int32_t i = 0; i < outputs; ++i) {
+    exprs.push_back(
+      make_cmp(sirius::comparison_type::gt, make_ref_typed(0, type), make_int_const(i)));
+  }
+  exp_executor exec(exprs, mr, stream, nvrtc_policy);
+  auto const result = exec.evaluate(cudf::table_view{{input_col->view()}});
+  REQUIRE(result->num_columns() == outputs);
+  for (auto const index : {0, outputs - 1}) {
+    CHECK(copy_bool_column_to_host(result->view().column(index)) ==
+          std::vector<std::uint8_t>{0, 1});
+  }
+}
+
 TEST_CASE("nvrtc_jit - Carrier Restoration inline in registers without temporary cast columns",
           "[expression_evaluator][nvrtc_jit][compressed_materialization]")
 {

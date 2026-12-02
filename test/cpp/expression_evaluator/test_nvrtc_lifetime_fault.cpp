@@ -38,18 +38,87 @@
 #include <catch.hpp>
 #include <expression_evaluator/nvrtc/constant_pool_cache.hpp>
 #include <expression_evaluator/nvrtc/nvrtc_project_sink.hpp>
-#include <utils/stream_gate.hpp>
 
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
 #include <memory>
-#include <stdexcept>
+#include <semaphore>
 #include <string>
-#include <thread>
+#include <utility>
 
 using sirius::test::scoped_cuda_status_fault;
 using namespace sirius::expr_test;
+
+TEST_CASE("constant_pool_cache - acquisitions with a pending upload retry after it fails",
+          "[nvrtc_jit][constant_pool_cache][cuda_status_fault]")
+{
+  using namespace std::chrono_literals;
+  using sirius::nvrtc::constant_pool_cache;
+  std::string const pool = "a pool of string constants";
+  std::array<rmm::cuda_stream, 3> streams;
+  constant_pool_cache const cache;
+  std::binary_semaphore upload_claimed{0};
+  std::binary_semaphore fail_upload{0};
+  std::counting_semaphore<2> pending_found{0};
+  bool uploader_released     = false;
+  auto const wait_for_worker = [](auto const& worker) {
+    if (worker.wait_for(10s) != std::future_status::ready) {
+      std::fputs("constant_pool_cache test: an acquisition did not finish\n", stderr);
+      std::abort();
+    }
+  };
+
+  auto uploader = std::async(std::launch::async, [&] {
+    scoped_cuda_status_fault fault(
+      scoped_cuda_status_fault::create_event, cudaErrorMemoryAllocation, 0, nullptr, {}, [&] {
+        upload_claimed.release();
+        uploader_released = fail_upload.try_acquire_for(30s);
+      });
+    return cache.acquire(pool, streams[0]);
+  });
+  if (!upload_claimed.try_acquire_for(10s)) {
+    fail_upload.release();
+    wait_for_worker(uploader);
+    FAIL("the uploader did not claim the pool");
+  }
+
+  auto const acquire_pending = [&](int index) {
+    // Each consumer creates its first last-use event after retaining the pending entry.
+    scoped_cuda_status_fault observe(
+      scoped_cuda_status_fault::create_event, cudaSuccess, 0, nullptr, {}, [&] {
+        pending_found.release();
+      });
+    return cache.acquire(pool, streams[index]);
+  };
+  auto first  = std::async(std::launch::async, acquire_pending, 1);
+  auto second = std::async(std::launch::async, acquire_pending, 2);
+  auto const acquired_pending =
+    pending_found.try_acquire_for(10s) && pending_found.try_acquire_for(10s);
+  fail_upload.release();
+  wait_for_worker(uploader);
+  wait_for_worker(first);
+  wait_for_worker(second);
+  REQUIRE(acquired_pending);
+  CHECK(uploader_released);
+  CHECK_THROWS_WITH(uploader.get(), Catch::Matchers::ContainsSubstring("event create"));
+
+  auto const first_copy  = first.get();
+  auto const second_copy = second.get();
+  CHECK(first_copy.data() == second_copy.data());
+  CHECK(cache.upload_count_for_testing() == 1);
+  std::string actual(pool.size(), '\0');
+  REQUIRE(cudaMemcpyAsync(actual.data(),
+                          first_copy.data(),
+                          actual.size(),
+                          cudaMemcpyDeviceToHost,
+                          streams[1].value()) == cudaSuccess);
+  streams[1].synchronize();
+  CHECK(actual == pool);
+}
 
 TEST_CASE(
   "constant_pool_cache - an acquisition that fails before its upload starts leaves no "
@@ -93,15 +162,6 @@ std::unique_ptr<ast_node> greater_than(std::int32_t threshold)
                   make_int_const(threshold));
 }
 
-/** Opens @p gate after 100 ms: while a sink that waits for its stream is still waiting. */
-[[nodiscard]] std::jthread open_later(sirius::test::stream_gate& gate)
-{
-  return std::jthread{[&gate] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    gate.open();
-  }};
-}
-
 }  // namespace
 
 TEST_CASE(
@@ -122,24 +182,15 @@ TEST_CASE(
       *predicate, input, input, /*want_survivors=*/false, stream, mr);
   };
 
-  // A kernel's first launch loads its code, which would wait for the gated stream below.
   REQUIRE(filter().table->num_rows() == num_rows - 4501);
 
-  sirius::test::stream_gate gate(stream);
-  auto const opener = open_later(gate);
   scoped_cuda_status_fault fault{
     scoped_cuda_status_fault::launch_kernel, cudaErrorInvalidResourceHandle, 1, stream.value()};
-  bool predicate_completed_first = false;
-  try {
-    (void)filter();
-  } catch (std::runtime_error const& error) {
-    predicate_completed_first = gate.passed();
-    CHECK_THAT(error.what(),
-               Catch::Matchers::ContainsSubstring("sirius_nvrtc_filter_scatter_kernel"));
-  }
+  CHECK_THROWS_WITH(filter(),
+                    Catch::Matchers::ContainsSubstring("sirius_nvrtc_filter_scatter_kernel"));
   CHECK(fault.consumed());
-  CHECK(predicate_completed_first);
-  stream.synchronize();
+  CHECK(fault.observed_stream_count() == 1);
+  CHECK(fault.all_submitted_streams_joined());
 }
 
 TEST_CASE(
@@ -157,26 +208,18 @@ TEST_CASE(
   auto const expression = greater_than(500);
   std::array<sirius::ast::node const*, 1> const expressions{expression.get()};
   auto const project = [&] {
-    return sirius::nvrtc::evaluate_project_sink(expressions, input, stream, mr);
+    auto result = sirius::nvrtc::evaluate_project_sink(expressions, input, stream, mr);
+    REQUIRE(result);
+    return std::move(*result);
   };
 
   REQUIRE(project().table->num_rows() == num_rows);
   stream.synchronize();
 
-  sirius::test::stream_gate gate(stream);
-  auto const opener = open_later(gate);
-  // Keeps the completion event of the launches above in use, so the next evaluation needs a new
-  // one.
-  auto const queued = project();
-  scoped_cuda_status_fault fault{scoped_cuda_status_fault::create_event, cudaErrorMemoryAllocation};
-  bool kernel_completed_first = false;
-  try {
-    (void)project();
-  } catch (std::runtime_error const& error) {
-    kernel_completed_first = gate.passed();
-    CHECK_THAT(error.what(), Catch::Matchers::ContainsSubstring("kernel retire"));
-  }
+  scoped_cuda_status_fault fault{
+    scoped_cuda_status_fault::record_event, cudaErrorInvalidResourceHandle, 0, stream.value()};
+  CHECK_THROWS_WITH(project(), Catch::Matchers::ContainsSubstring("kernel retire"));
   CHECK(fault.consumed());
-  CHECK(kernel_completed_first);
-  stream.synchronize();
+  CHECK(fault.observed_stream_count() == 1);
+  CHECK(fault.all_submitted_streams_joined());
 }

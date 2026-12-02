@@ -382,12 +382,12 @@ filter_sink_result evaluate_filter_sink(sirius::ast::node const& predicate,
   //                    [1] = total survivors (written by the predicate kernel for a single tile, by
   //                                           the scatter kernel otherwise).
   kernel_abi abi(ctx);
-  abi.add_sink_parameter("int32_t", "num_rows");
-  abi.add_sink_parameter("uint32_t* __restrict__", "status_and_counts");
-  abi.add_sink_parameter("uint32_t* __restrict__", "group_counts");
-  abi.add_sink_parameter("uint32_t* __restrict__", "tile_counts");
-  abi.add_sink_parameter("uint32_t* __restrict__", "ballots");
-  abi.add_sink_parameter("int32_t* __restrict__", "survivors");
+  abi.add_sink_parameter<std::int32_t>("int32_t", "num_rows");
+  abi.add_sink_parameter<void*>("uint32_t* __restrict__", "status_and_counts");
+  abi.add_sink_parameter<void*>("uint32_t* __restrict__", "group_counts");
+  abi.add_sink_parameter<void*>("uint32_t* __restrict__", "tile_counts");
+  abi.add_sink_parameter<void*>("uint32_t* __restrict__", "ballots");
+  abi.add_sink_parameter<void*>("int32_t* __restrict__", "survivors");
 
   auto const grid_dim_x  = utils::ceil_div(static_cast<std::uint32_t>(num_rows),
                                           static_cast<std::uint32_t>(filter_tile.tile_rows()));

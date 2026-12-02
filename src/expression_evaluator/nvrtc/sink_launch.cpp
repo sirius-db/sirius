@@ -24,6 +24,7 @@
 #include <expression_evaluator/nvrtc/device_runtime.hpp>
 #include <expression_evaluator/nvrtc/device_runtime/abi_constants.cuh>
 #include <expression_evaluator/nvrtc/sink_launch.hpp>
+#include <expression_evaluator/subquery_error.hpp>
 #include <sirius/exception.hpp>
 #include <unistd.h>
 
@@ -364,11 +365,7 @@ bool kernel_launches::read_status_words(std::span<std::uint32_t> host, std::uint
 {
   simpatico::read_device_bytes_completed(host.data(), device, host.size_bytes(), _stream);
   _pending = false;
-  if ((host[0] & abi::status_subquery_error_bit) != 0U) {
-    throw invalid_input_exception(
-      "[expression_evaluator:case]: More than one row returned by a subquery used as an "
-      "expression.");
-  }
+  if ((host[0] & abi::status_subquery_error_bit) != 0U) { raise_subquery_error(); }
   return (host[0] & abi::status_overflow_bit) != 0U;
 }
 

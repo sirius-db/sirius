@@ -19,7 +19,6 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
-#include <cudf/utilities/traits.hpp>
 
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
@@ -33,9 +32,7 @@
 #include <expression_evaluator/nvrtc/sink_launch.hpp>
 #include <expression_evaluator/nvrtc/supportability.hpp>
 #include <expression_evaluator/nvrtc/translation_context.hpp>
-#include <sirius/exception.hpp>
 
-#include <array>
 #include <format>
 #include <optional>
 #include <string>
@@ -47,53 +44,6 @@ namespace {
 
 constexpr tile_config project_tile{256, 4};
 constexpr char const* project_entry = "sirius_nvrtc_project_kernel";
-
-[[nodiscard]] std::unique_ptr<cudf::column> make_unallocated_fixed_width_output_column(
-  cudf::data_type type,
-  cudf::size_type num_rows,
-  ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
-{
-  if (cudf::is_numeric(type) || cudf::is_boolean(type)) {
-    return cudf::make_numeric_column(type, num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
-  }
-  if (cudf::is_timestamp(type)) {
-    return cudf::make_timestamp_column(type, num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
-  }
-  if (cudf::is_fixed_point(type)) {
-    return cudf::make_fixed_point_column(type, num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
-  }
-  throw not_implemented_exception("[nvrtc] Cannot allocate output column for type: {}",
-                                  cudf::type_to_name(type));
-}
-
-[[nodiscard]] void* output_data_pointer(cudf::mutable_column_view& col)
-{
-  switch (col.type().id()) {
-    case cudf::type_id::INT8: return col.data<std::int8_t>();
-    case cudf::type_id::INT16: return col.data<std::int16_t>();
-    case cudf::type_id::INT32: return col.data<std::int32_t>();
-    case cudf::type_id::INT64: return col.data<std::int64_t>();
-    case cudf::type_id::UINT8: return col.data<std::uint8_t>();
-    case cudf::type_id::UINT16: return col.data<std::uint16_t>();
-    case cudf::type_id::UINT32: return col.data<std::uint32_t>();
-    case cudf::type_id::UINT64: return col.data<std::uint64_t>();
-    case cudf::type_id::FLOAT32: return col.data<float>();
-    case cudf::type_id::FLOAT64: return col.data<double>();
-    case cudf::type_id::BOOL8: return col.data<bool>();
-    case cudf::type_id::TIMESTAMP_DAYS: return col.data<std::int32_t>();
-    case cudf::type_id::TIMESTAMP_SECONDS:
-    case cudf::type_id::TIMESTAMP_MILLISECONDS:
-    case cudf::type_id::TIMESTAMP_MICROSECONDS:
-    case cudf::type_id::TIMESTAMP_NANOSECONDS: return col.data<std::int64_t>();
-    case cudf::type_id::DECIMAL32: return col.data<std::int32_t>();
-    case cudf::type_id::DECIMAL64: return col.data<std::int64_t>();
-    case cudf::type_id::DECIMAL128: return col.data<__int128_t>();
-    default:
-      throw not_implemented_exception("[nvrtc] Unsupported column type: {}",
-                                      cudf::type_to_name(col.type()));
-  }
-}
 
 /**
  * @brief Kernel body for one projection list: one output column per register.
@@ -233,20 +183,21 @@ constexpr char const* project_entry = "sirius_nvrtc_project_kernel";
 
 }  // namespace
 
-project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* const> expressions,
-                                          cudf::table_view const& input,
-                                          ::cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr,
-                                          sink_options const& options,
-                                          project_sink_mode mode)
+std::optional<project_sink_result> evaluate_project_sink(
+  std::span<sirius::ast::node const* const> expressions,
+  cudf::table_view const& input,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  sink_options const& options,
+  project_sink_mode mode)
 {
   auto const num_rows = input.num_rows();
   if (num_rows == 0) {
     std::vector<std::unique_ptr<cudf::column>> empty_cols;
     empty_cols.reserve(expressions.size());
     for (auto const* expr : expressions) {
-      empty_cols.push_back(make_unallocated_fixed_width_output_column(
-        resolve_output_cudf_type(*expr, input), 0, stream, mr));
+      empty_cols.push_back(cudf::make_fixed_width_column(
+        resolve_output_cudf_type(*expr, input), 0, cudf::mask_state::UNALLOCATED, stream, mr));
     }
     return project_sink_result{std::make_unique<cudf::table>(std::move(empty_cols)), 0, {}};
   }
@@ -270,13 +221,14 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
 
   kernel_abi abi(ctx);
   for (std::size_t k = 0; k < out_regs.size(); ++k) {
-    abi.add_sink_parameter(cuda_type_name(out_regs[k].device_type) + "* __restrict__",
-                           std::format("out_{}_data", k));
-    abi.add_sink_parameter("uint32_t* __restrict__", std::format("out_{}_mask", k));
+    abi.add_sink_parameter<void*>(cuda_type_name(out_regs[k].device_type) + "* __restrict__",
+                                  std::format("out_{}_data", k));
+    abi.add_sink_parameter<void*>("uint32_t* __restrict__", std::format("out_{}_mask", k));
   }
-  abi.add_sink_parameter("int32_t", "num_rows");
-  abi.add_sink_parameter("uint32_t* __restrict__", "status_and_null_counts");
-  if (reports_poison) { abi.add_sink_parameter("uint32_t* __restrict__", "out_poison"); }
+  abi.add_sink_parameter<std::int32_t>("int32_t", "num_rows");
+  abi.add_sink_parameter<void*>("uint32_t* __restrict__", "status_and_null_counts");
+  if (reports_poison) { abi.add_sink_parameter<void*>("uint32_t* __restrict__", "out_poison"); }
+  if (!abi.fits_parameter_budget()) { return std::nullopt; }
 
   auto compiled = compile_sink_kernel(
     project_entry,
@@ -297,9 +249,9 @@ project_sink_result evaluate_project_sink(std::span<sirius::ast::node const* con
       stg.null_mask = cudf::create_null_mask(num_rows, cudf::mask_state::UNINITIALIZED, stream, mr);
       stg.mask_ptr  = static_cast<std::uint32_t*>(stg.null_mask.data());
     }
-    stg.col    = make_unallocated_fixed_width_output_column(reg.device_type, num_rows, stream, mr);
-    auto mview = stg.col->mutable_view();
-    stg.data_ptr = output_data_pointer(mview);
+    stg.col = cudf::make_fixed_width_column(
+      reg.device_type, num_rows, cudf::mask_state::UNALLOCATED, stream, mr);
+    stg.data_ptr = stg.col->mutable_view().head();
     outputs.push_back(std::move(stg));
   }
 

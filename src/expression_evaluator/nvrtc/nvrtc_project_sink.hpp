@@ -33,6 +33,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -114,11 +115,12 @@ struct filter_sink_result {
  *             reported. Reporting changes the kernel only when an output can carry Overflow Poison:
  *             it then writes one more bitmask, and is a different kernel from the raising one.
  * @return The projected table, the translation statistics, and under `poison_delivery::report` the
- *         poisoned rows, at which the table's values are unspecified.
+ *         poisoned rows, at which the table's values are unspecified. An oversized kernel
+ *         signature returns `std::nullopt` so the caller can materialize each expression.
  * @throws invalid_input_exception under `poison_delivery::raise` when an output carries Overflow
  *         Poison, and in either mode when a scalar subquery produced more than one row.
  */
-[[nodiscard]] project_sink_result evaluate_project_sink(
+[[nodiscard]] std::optional<project_sink_result> evaluate_project_sink(
   std::span<sirius::ast::node const* const> expressions,
   cudf::table_view const& input,
   ::cuda::stream_ref stream,

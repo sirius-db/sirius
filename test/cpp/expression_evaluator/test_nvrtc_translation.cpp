@@ -430,6 +430,29 @@ TEST_CASE("nvrtc_codegen - the LIKE policy selects the matcher and bounds the de
   }
 }
 
+TEST_CASE("nvrtc_codegen - the kernel parameter budget includes inputs, constants and padding",
+          "[expression_evaluator][nvrtc_codegen]")
+{
+  fake_table table;
+  auto const predicate =
+    make_cmp(sirius::comparison_type::gt, make_ref_typed(0, int_t), make_int_const(1));
+  sirius::nvrtc::translation_context ctx(table.view);
+  (void)ctx.produce(*predicate);
+
+  auto const fits = [&](std::size_t outputs) {
+    sirius::nvrtc::kernel_abi abi(ctx);
+    for (std::size_t i = 0; i < outputs; ++i) {
+      abi.add_sink_parameter<void*>("bool*", "data_" + std::to_string(i));
+      abi.add_sink_parameter<void*>("uint32_t*", "mask_" + std::to_string(i));
+    }
+    abi.add_sink_parameter<std::int32_t>("int32_t", "num_rows");
+    abi.add_sink_parameter<void*>("uint32_t*", "status");
+    return abi.fits_parameter_budget();
+  };
+  CHECK(fits(2045));
+  CHECK_FALSE(fits(2046));
+}
+
 TEST_CASE("nvrtc_codegen - the kernel ABI table drives the signature and the device prelude",
           "[expression_evaluator][nvrtc_codegen]")
 {
@@ -446,8 +469,8 @@ TEST_CASE("nvrtc_codegen - the kernel ABI table drives the signature and the dev
   sirius::nvrtc::translation_context ctx(table.view, nullptr, sirius::nvrtc::like_policy{true});
   (void)ctx.produce(*pred);
   sirius::nvrtc::kernel_abi abi(ctx);
-  abi.add_sink_parameter("int32_t", "num_rows");
-  abi.add_sink_parameter("uint32_t* __restrict__", "status");
+  abi.add_sink_parameter<std::int32_t>("int32_t", "num_rows");
+  abi.add_sink_parameter<void*>("uint32_t* __restrict__", "status");
 
   std::vector<std::string> names;
   for (auto const& p : abi.parameters()) {
@@ -1047,7 +1070,7 @@ TEST_CASE("nvrtc_codegen - a longer IN list is one Constant List lookup",
     sirius::nvrtc::translation_context both(table.view);
     (void)both.produce(*pred);
     sirius::nvrtc::kernel_abi abi(both);
-    abi.add_sink_parameter("int32_t", "num_rows");
+    abi.add_sink_parameter<std::int32_t>("int32_t", "num_rows");
 
     std::vector<std::string> tail;
     for (auto const& p : abi.parameters().last(6)) {

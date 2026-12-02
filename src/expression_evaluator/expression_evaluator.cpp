@@ -447,11 +447,12 @@ expression_evaluator::try_evaluate_nvrtc_with_boundaries(
         _poison_scope != nullptr ? nvrtc::poison_delivery::report : nvrtc::poison_delivery::raise};
       auto result = nvrtc::evaluate_project_sink(
         roots, kernel_input, _stream, _mr, nvrtc_sink_options(boundary_map), mode);
-      _narrow_domain_comparison_count += result.narrow_domain_comparison_count;
-      deliver_poison(std::move(result.poison));
-      return std::move(result.table);
+      if (!result) { return std::unique_ptr<cudf::table>{}; }
+      _narrow_domain_comparison_count += result->narrow_domain_comparison_count;
+      deliver_poison(std::move(result->poison));
+      return std::move(result->table);
     });
-  if (!table) { return std::nullopt; }
+  if (!table || !*table) { return std::nullopt; }
   return nvrtc_projection{std::move(plan->roots), std::move(*table)};
 }
 
@@ -555,6 +556,8 @@ std::optional<std::unique_ptr<cudf::table>> expression_evaluator::try_select_nvr
   cudf::table_view projected_input,
   std::unique_ptr<cudf::column>* out_survivors)
 {
+  if (_policy.strategy != expression_evaluator_strategy::NVRTC_JIT) { return std::nullopt; }
+
   D_ASSERT(_ast_expressions.size() == 1);
   D_ASSERT(_ast_expressions[0] != nullptr);
   D_ASSERT(_ast_expressions[0]->return_type().id() == sirius::type_id::BOOLEAN);
@@ -614,10 +617,8 @@ std::unique_ptr<cudf::table> expression_evaluator::select(
       "all-columns select() overload for count(*)-style filters with no output columns");
   }
   auto const projected_input = input.select(output_indices.begin(), output_indices.end());
-  if (_policy.strategy == expression_evaluator_strategy::NVRTC_JIT) {
-    if (auto out = try_select_nvrtc_with_boundaries(input, projected_input, nullptr)) {
-      return std::move(*out);
-    }
+  if (auto out = try_select_nvrtc_with_boundaries(input, projected_input, nullptr)) {
+    return std::move(*out);
   }
   auto mask = compute_mask(input);
   return sirius::apply_retention_mask(projected_input, mask->view(), _stream, _mr);
@@ -633,10 +634,8 @@ std::unique_ptr<cudf::table> expression_evaluator::select_with_survivors(
       "[expression_evaluator] select_with_survivors(): output_indices must be non-empty");
   }
   auto const projected_input = input.select(output_indices.begin(), output_indices.end());
-  if (_policy.strategy == expression_evaluator_strategy::NVRTC_JIT) {
-    if (auto out = try_select_nvrtc_with_boundaries(input, projected_input, &survivors)) {
-      return std::move(*out);
-    }
+  if (auto out = try_select_nvrtc_with_boundaries(input, projected_input, &survivors)) {
+    return std::move(*out);
   }
   // ONE mask, used twice: the survivors must be exactly the rows the output
   // holds, so computing the predicate a second time would risk two answers.
@@ -658,10 +657,8 @@ std::unique_ptr<cudf::table> expression_evaluator::select_with_survivors(
 std::unique_ptr<cudf::table> expression_evaluator::select(cudf::table_view input)
 {
   nvtx_scoped_range nvtx_range{"expression_evaluator::select"};
-  if (_policy.strategy == expression_evaluator_strategy::NVRTC_JIT) {
-    if (auto out = try_select_nvrtc_with_boundaries(input, input, nullptr)) {
-      return std::move(*out);
-    }
+  if (auto out = try_select_nvrtc_with_boundaries(input, input, nullptr)) {
+    return std::move(*out);
   }
   auto mask = compute_mask(input);
   return sirius::apply_retention_mask(input, mask->view(), _stream, _mr);

@@ -66,6 +66,28 @@ namespace {
     if (_r != NVRTC_SUCCESS) throw_nvrtc(#call, _r); \
   } while (0)
 
+class NvrtcProgram {
+ public:
+  NvrtcProgram() = default;
+  ~NvrtcProgram()
+  {
+    if (program_) { (void)close(); }
+  }
+  NvrtcProgram(const NvrtcProgram&)            = delete;
+  NvrtcProgram& operator=(const NvrtcProgram&) = delete;
+
+  [[nodiscard]] nvrtcProgram get() const noexcept { return program_; }
+  [[nodiscard]] nvrtcProgram* out() noexcept { return &program_; }
+  [[nodiscard]] nvrtcResult close() noexcept
+  {
+    auto program = std::exchange(program_, nullptr);
+    return nvrtcDestroyProgram(&program);
+  }
+
+ private:
+  nvrtcProgram program_ = nullptr;
+};
+
 struct StageCounters {
   std::atomic<std::uint64_t> compiles{0};
   std::atomic<std::uint64_t> source_bytes{0};
@@ -132,8 +154,6 @@ const detail::Digest& detail::cache_environment()
 
 CUfunction CompiledKernel::func_for_current_device() const
 {
-  if (!kern_) return nullptr;
-
   // cuKernelGetFunction binds the kernel to the calling thread's current context,
   // and cuLaunchKernel rejects the result from any other context
   // (CUDA_ERROR_INVALID_HANDLE). Threads on one device can hold different
@@ -238,10 +258,10 @@ std::shared_ptr<const CompiledModule> detail::compile_request(const CompilationR
     }
   }
 
-  nvrtcProgram prog = nullptr;
+  NvrtcProgram prog;
   {
     const StageTimer timer(g_stage_counters.create_program_us);
-    NVRTC_OR_THROW(nvrtcCreateProgram(&prog,
+    NVRTC_OR_THROW(nvrtcCreateProgram(prog.out(),
                                       source.c_str(),
                                       CompilationRequest::program_name,
                                       static_cast<int>(hdr_names.size()),
@@ -252,25 +272,24 @@ std::shared_ptr<const CompiledModule> detail::compile_request(const CompilationR
   nvrtcResult compile_result = NVRTC_SUCCESS;
   {
     const StageTimer timer(g_stage_counters.compile_program_us);
-    compile_result =
-      nvrtcCompileProgram(prog, static_cast<int>(request.options.size()), request.options.data());
+    compile_result = nvrtcCompileProgram(
+      prog.get(), static_cast<int>(request.options.size()), request.options.data());
   }
 
   // Capture the log unconditionally so warnings on success and errors
   // on failure surface to callers symmetrically.
   std::size_t log_size = 0;
-  NVRTC_OR_THROW(nvrtcGetProgramLogSize(prog, &log_size));
+  NVRTC_OR_THROW(nvrtcGetProgramLogSize(prog.get(), &log_size));
   std::string log;
   if (log_size > 0) {
     log.resize(log_size);
-    NVRTC_OR_THROW(nvrtcGetProgramLog(prog, log.data()));
+    NVRTC_OR_THROW(nvrtcGetProgramLog(prog.get(), log.data()));
     if (!log.empty() && log.back() == '\0') log.pop_back();
   }
 
   if (compile_result != NVRTC_SUCCESS) {
     std::string what =
       std::string("nvrtcCompileProgram failed: ") + nvrtcGetErrorString(compile_result);
-    nvrtcDestroyProgram(&prog);
     g_stage_counters.failed_compiles.fetch_add(1, std::memory_order_relaxed);
     throw CompileError(std::move(what), std::move(log), source);
   }
@@ -280,15 +299,14 @@ std::shared_ptr<const CompiledModule> detail::compile_request(const CompilationR
   {
     const StageTimer timer(g_stage_counters.get_cubin_us);
     std::size_t cubin_size = 0;
-    NVRTC_OR_THROW(nvrtcGetCUBINSize(prog, &cubin_size));
+    NVRTC_OR_THROW(nvrtcGetCUBINSize(prog.get(), &cubin_size));
     if (cubin_size == 0) {
-      nvrtcDestroyProgram(&prog);
       g_stage_counters.failed_compiles.fetch_add(1, std::memory_order_relaxed);
       throw CompileError("nvrtc produced empty cubin", std::move(log), source);
     }
     cubin.resize(cubin_size);
-    NVRTC_OR_THROW(nvrtcGetCUBIN(prog, cubin.data()));
-    NVRTC_OR_THROW(nvrtcDestroyProgram(&prog));
+    NVRTC_OR_THROW(nvrtcGetCUBIN(prog.get(), cubin.data()));
+    NVRTC_OR_THROW(prog.close());
   }
   g_stage_counters.compiles.fetch_add(1, std::memory_order_relaxed);
   g_stage_counters.source_bytes.fetch_add(source.size(), std::memory_order_relaxed);

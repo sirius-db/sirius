@@ -54,6 +54,7 @@ struct thread_fault {
   std::size_t skip;
   cudaStream_t matching_stream;
   std::chrono::milliseconds delay;
+  std::function<void()> on_match;
   bool consumed     = false;
   bool invalid_join = false;
   std::vector<submitted_stream> streams;
@@ -84,6 +85,7 @@ cudaError_t take_status(int operation, cudaStream_t stream = nullptr)
     return cudaSuccess;
   }
   armed_fault->consumed = true;
+  if (armed_fault->on_match) { armed_fault->on_match(); }
   if (armed_fault->delay.count() != 0 && stream != nullptr) {
     struct held_delay {
       std::chrono::milliseconds duration;
@@ -150,16 +152,21 @@ scoped_cuda_status_fault::scoped_cuda_status_fault(operation op,
                                                    cudaError_t status,
                                                    std::size_t skip,
                                                    cudaStream_t matching_stream,
-                                                   std::chrono::milliseconds delay)
+                                                   std::chrono::milliseconds delay,
+                                                   std::function<void()> on_match)
   : operation_(op)
 {
-  REQUIRE((status != cudaSuccess || delay.count() != 0));
+  if (status == cudaSuccess && delay.count() == 0 && !on_match) {
+    throw std::invalid_argument("CUDA fault must inject an error, delay, or callback");
+  }
   if (op == acquire_stream) {
-    REQUIRE(skip == 0);
-    REQUIRE(matching_stream == nullptr);
-    REQUIRE(delay.count() == 0);
+    if (skip != 0 || matching_stream != nullptr || delay.count() != 0 || on_match) {
+      throw std::invalid_argument("CUDA stream acquisition fault only accepts an error");
+    }
     auto expected = cudaSuccess;
-    REQUIRE(acquisition_status.compare_exchange_strong(expected, status));
+    if (!acquisition_status.compare_exchange_strong(expected, status)) {
+      throw std::logic_error("a CUDA stream acquisition fault is already armed");
+    }
     return;
   }
   if (armed_fault) { throw std::logic_error("a CUDA status fault is already armed"); }
@@ -167,7 +174,8 @@ scoped_cuda_status_fault::scoped_cuda_status_fault(operation op,
                                    .status          = status,
                                    .skip            = skip,
                                    .matching_stream = matching_stream,
-                                   .delay           = delay});
+                                   .delay           = delay,
+                                   .on_match        = std::move(on_match)});
 }
 scoped_cuda_status_fault::~scoped_cuda_status_fault()
 {
@@ -327,17 +335,23 @@ extern "C" CUresult __wrap_cuLaunchKernel(CUfunction function,
       status != cudaSuccess) {
     return static_cast<CUresult>(status);
   }
-  return __real_cuLaunchKernel(function,
-                               grid_x,
-                               grid_y,
-                               grid_z,
-                               block_x,
-                               block_y,
-                               block_z,
-                               shared_bytes,
-                               stream,
-                               parameters,
-                               extra);
+  auto const observe = armed_fault && armed_fault->operation == status_fault::launch_kernel;
+  if (observe) { armed_fault->streams.reserve(armed_fault->streams.size() + 1); }
+  auto const result = __real_cuLaunchKernel(function,
+                                            grid_x,
+                                            grid_y,
+                                            grid_z,
+                                            block_x,
+                                            block_y,
+                                            block_z,
+                                            shared_bytes,
+                                            stream,
+                                            parameters,
+                                            extra);
+  if (result == CUDA_SUCCESS && observe) {
+    record_submission(reinterpret_cast<cudaStream_t>(stream));
+  }
+  return result;
 }
 
 extern "C" cudaError_t __real_cudaMemcpyAsync(

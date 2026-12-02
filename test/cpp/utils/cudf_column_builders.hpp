@@ -49,6 +49,18 @@
 
 namespace sirius::test {
 
+// Wait for the copy before the caller can release its host storage.
+inline void upload_column_buffer(void* device,
+                                 void const* host,
+                                 std::size_t bytes,
+                                 ::cuda::stream_ref stream)
+{
+  if (bytes == 0) { return; }
+  REQUIRE(cudaMemcpyAsync(device, host, bytes, cudaMemcpyHostToDevice, stream.get()) ==
+          cudaSuccess);
+  REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
+}
+
 // Build the column buffers on the host and copy each buffer to the device once.
 inline rmm::device_buffer make_mask_from_valids(std::vector<bool> const& valids,
                                                 cudf::size_type& null_count,
@@ -68,10 +80,7 @@ inline rmm::device_buffer make_mask_from_valids(std::vector<bool> const& valids,
     }
   }
   rmm::device_buffer mask(host.size() * sizeof(cudf::bitmask_type), stream, mr);
-  REQUIRE(cudaMemcpy(mask.data(),
-                     host.data(),
-                     host.size() * sizeof(cudf::bitmask_type),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
+  upload_column_buffer(mask.data(), host.data(), host.size() * sizeof(cudf::bitmask_type), stream);
   return mask;
 }
 
@@ -97,15 +106,11 @@ std::unique_ptr<cudf::column> make_bulk_column(cudf::data_type type,
   // `std::vector<bool>` has no contiguous storage.
   if constexpr (std::is_same_v<T, bool>) {
     std::vector<std::uint8_t> const bytes(vals.begin(), vals.end());
-    REQUIRE(cudaMemcpy(col->mutable_view().head<std::uint8_t>(),
-                       bytes.data(),
-                       bytes.size(),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    upload_column_buffer(
+      col->mutable_view().head<std::uint8_t>(), bytes.data(), bytes.size(), stream);
   } else {
-    REQUIRE(cudaMemcpy(col->mutable_view().head<T>(),
-                       vals.data(),
-                       vals.size() * sizeof(T),
-                       cudaMemcpyHostToDevice) == cudaSuccess);
+    upload_column_buffer(
+      col->mutable_view().head<T>(), vals.data(), vals.size() * sizeof(T), stream);
   }
   return col;
 }
@@ -126,10 +131,7 @@ inline std::unique_ptr<cudf::column> make_bulk_strings(std::vector<std::string> 
   auto offsets_col =
     make_bulk_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, offsets, {}, stream, mr);
   rmm::device_buffer chars_buf(chars.size(), stream, mr);
-  if (!chars.empty()) {
-    REQUIRE(cudaMemcpy(chars_buf.data(), chars.data(), chars.size(), cudaMemcpyHostToDevice) ==
-            cudaSuccess);
-  }
+  upload_column_buffer(chars_buf.data(), chars.data(), chars.size(), stream);
   cudf::size_type null_count = 0;
   rmm::device_buffer mask =
     valids.empty() ? rmm::device_buffer{} : make_mask_from_valids(valids, null_count, stream, mr);

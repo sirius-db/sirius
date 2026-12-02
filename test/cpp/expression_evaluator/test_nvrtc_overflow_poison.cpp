@@ -894,6 +894,44 @@ TEST_CASE_METHOD(poison_scope_test,
 }
 
 TEST_CASE_METHOD(poison_scope_test,
+                 "nvrtc_jit - an eager CASE keeps poison on rows its WHEN discards",
+                 "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
+{
+  auto const table = table_of(guard_rows_with(40, {33}, guarded_poison));
+
+  SECTION("fused CASE")
+  {
+    auto expr = case_of(g_is_1(), a_plus_b(), make_null_const(guard_int_t), guard_int_t);
+    require_no_raise(*expr, table.view());
+    expr->get<sirius::ast::case_expr>().eager = true;
+    require_raises(*expr, table.view(), sum_site);
+  }
+
+  SECTION("materialized VARCHAR CASE")
+  {
+    auto expr = guard_on_materialize_path();
+    require_no_raise(*expr, table.view());
+    expr->get<sirius::ast::case_expr>().eager = true;
+    require_raises(*expr, table.view(), sum_site);
+  }
+
+  SECTION("a WHEN evaluates both operands of AND")
+  {
+    using kind = sirius::ast::conjunction::kind;
+    for (auto const& type : {guard_int_t, guard_varchar_t}) {
+      auto then_value = type == guard_int_t ? make_int_const(1) : make_str_const("selected");
+      auto expr       = case_of(conjunction_of(kind::op_and, g_is_not_0(), a_mod_g_is_1()),
+                          std::move(then_value),
+                          make_null_const(type),
+                          type);
+      require_no_raise(*expr, table.view());
+      expr->get<sirius::ast::case_expr>().eager = true;
+      require_raises(*expr, table.view(), "INTEGER % INTEGER");
+    }
+  }
+}
+
+TEST_CASE_METHOD(poison_scope_test,
                  "nvrtc_jit - TRY turns the Overflow Poison of a boundary into NULL",
                  "[expression_evaluator][nvrtc_jit][sql_errors][poison_scope]")
 {

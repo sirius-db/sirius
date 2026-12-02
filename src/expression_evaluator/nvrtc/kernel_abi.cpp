@@ -15,6 +15,7 @@
  */
 
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/types.hpp>
 
 #include <rmm/aligned.hpp>
 
@@ -31,34 +32,6 @@
 namespace sirius::nvrtc {
 
 namespace {
-
-[[nodiscard]] void const* input_data_pointer(cudf::column_view const& col)
-{
-  switch (col.type().id()) {
-    case cudf::type_id::INT8: return col.data<std::int8_t>();
-    case cudf::type_id::INT16: return col.data<std::int16_t>();
-    case cudf::type_id::INT32: return col.data<std::int32_t>();
-    case cudf::type_id::INT64: return col.data<std::int64_t>();
-    case cudf::type_id::UINT8: return col.data<std::uint8_t>();
-    case cudf::type_id::UINT16: return col.data<std::uint16_t>();
-    case cudf::type_id::UINT32: return col.data<std::uint32_t>();
-    case cudf::type_id::UINT64: return col.data<std::uint64_t>();
-    case cudf::type_id::FLOAT32: return col.data<float>();
-    case cudf::type_id::FLOAT64: return col.data<double>();
-    case cudf::type_id::BOOL8: return col.data<bool>();
-    case cudf::type_id::TIMESTAMP_DAYS: return col.data<std::int32_t>();
-    case cudf::type_id::TIMESTAMP_SECONDS:
-    case cudf::type_id::TIMESTAMP_MILLISECONDS:
-    case cudf::type_id::TIMESTAMP_MICROSECONDS:
-    case cudf::type_id::TIMESTAMP_NANOSECONDS: return col.data<std::int64_t>();
-    case cudf::type_id::DECIMAL32: return col.data<std::int32_t>();
-    case cudf::type_id::DECIMAL64: return col.data<std::int64_t>();
-    case cudf::type_id::DECIMAL128: return col.data<__int128_t>();
-    default:
-      throw not_implemented_exception("[nvrtc] Unsupported column type: {}",
-                                      cudf::type_to_name(col.type()));
-  }
-}
 
 /** @brief Stores the kernel argument of the non-NULL, non-string constant @p binding at @p bytes.
  */
@@ -111,67 +84,76 @@ kernel_abi::kernel_abi(translation_context const& ctx)
     auto const id = in_col.binding_id;
     if (in_col.physical_type.id() == cudf::type_id::STRING) {
       _string_input_bindings.push_back(id);
-      add(source::INPUT_OFFSETS,
-          id,
-          cuda_type_name(in_col.offset_type) + " const* __restrict__",
-          input_param_name(id, "offsets"));
-      add(source::INPUT_CHARS, id, "char const* __restrict__", input_param_name(id, "chars"));
+      add<void const*>(source::INPUT_OFFSETS,
+                       id,
+                       cuda_type_name(in_col.offset_type) + " const* __restrict__",
+                       input_param_name(id, "offsets"));
+      add<void const*>(
+        source::INPUT_CHARS, id, "char const* __restrict__", input_param_name(id, "chars"));
     } else {
-      add(source::INPUT_DATA,
-          id,
-          cuda_type_name(in_col.physical_type) + " const* __restrict__",
-          input_param_name(id, "data"));
+      add<void const*>(source::INPUT_DATA,
+                       id,
+                       cuda_type_name(in_col.physical_type) + " const* __restrict__",
+                       input_param_name(id, "data"));
     }
-    add(source::INPUT_MASK, id, "uint32_t const* __restrict__", input_param_name(id, "mask"));
-    add(source::INPUT_BIT_OFFSET, id, "int32_t", input_param_name(id, "bit_offset"));
+    add<void const*>(
+      source::INPUT_MASK, id, "uint32_t const* __restrict__", input_param_name(id, "mask"));
+    add<std::int32_t>(source::INPUT_BIT_OFFSET, id, "int32_t", input_param_name(id, "bit_offset"));
     if (in_col.poison != nullptr) {
-      add(source::INPUT_POISON, id, "uint32_t const* __restrict__", input_param_name(id, "poison"));
+      add<void const*>(
+        source::INPUT_POISON, id, "uint32_t const* __restrict__", input_param_name(id, "poison"));
     }
   }
   for (auto const& pat : ctx.like_patterns()) {
-    add(source::LIKE_PATTERN,
-        pat.binding_id,
-        "like_pattern_desc",
-        like_pattern_param_name(pat.binding_id));
+    add<decltype(pat.descriptor)>(source::LIKE_PATTERN,
+                                  pat.binding_id,
+                                  "like_pattern_desc",
+                                  like_pattern_param_name(pat.binding_id));
   }
   for (auto const& cst : ctx.constants()) {
     if (!cst.is_valid) { continue; }
     auto const id = cst.binding_id;
     if (cst.device_type.id() == cudf::type_id::STRING) {
-      add(source::CONSTANT_STRING_PTR,
-          id,
-          "char const* __restrict__",
-          constant_param_name(id, "ptr"));
-      add(source::CONSTANT_STRING_LEN, id, "int32_t", constant_param_name(id, "len"));
+      add<void const*>(source::CONSTANT_STRING_PTR,
+                       id,
+                       "char const* __restrict__",
+                       constant_param_name(id, "ptr"));
+      add<std::int32_t>(source::CONSTANT_STRING_LEN, id, "int32_t", constant_param_name(id, "len"));
     } else {
-      add(source::CONSTANT_VALUE,
-          id,
-          cuda_type_name(cst.device_type),
-          constant_param_name(id, "val"));
+      std::visit(
+        [&]<typename T>(T const&) {
+          add<T>(source::CONSTANT_VALUE,
+                 id,
+                 cuda_type_name(cst.device_type),
+                 constant_param_name(id, "val"));
+        },
+        to_kernel_scalar(cst.device_type, cst.payload));
     }
   }
   for (auto const& list : ctx.constant_lists()) {
     auto const id = list.binding_id;
-    add(source::CONSTANT_LIST_PTR,
-        id,
-        (list.element_type.id() == cudf::type_id::STRING ? std::string{"str_list_entry"}
-                                                         : cuda_type_name(list.element_type)) +
-          " const* __restrict__",
-        constant_list_param_name(id, "ptr"));
-    add(source::CONSTANT_LIST_LEN, id, "int32_t", constant_list_param_name(id, "len"));
+    add<void const*>(
+      source::CONSTANT_LIST_PTR,
+      id,
+      (list.element_type.id() == cudf::type_id::STRING ? std::string{"str_list_entry"}
+                                                       : cuda_type_name(list.element_type)) +
+        " const* __restrict__",
+      constant_list_param_name(id, "ptr"));
+    add<std::int32_t>(
+      source::CONSTANT_LIST_LEN, id, "int32_t", constant_list_param_name(id, "len"));
   }
 }
 
-void kernel_abi::add(source from, std::size_t index, std::string cuda_type, std::string identifier)
+void kernel_abi::add_parameter(source from,
+                               std::size_t index,
+                               std::string cuda_type,
+                               std::string identifier,
+                               std::size_t size,
+                               std::size_t alignment)
 {
   _parameters.push_back(kernel_parameter{std::move(cuda_type), std::move(identifier)});
   _slots.push_back(slot{from, index});
-}
-
-void kernel_abi::add_sink_parameter(std::string cuda_type, std::string identifier)
-{
-  add(source::SINK, 0, std::move(cuda_type), std::move(identifier));
-  ++_sink_parameter_count;
+  _parameter_bytes = rmm::align_up(_parameter_bytes, alignment) + size;
 }
 
 void kernel_abi::emit_parameter_list(std::string& out) const
@@ -228,7 +210,9 @@ kernel_arguments::kernel_arguments(kernel_abi const& abi,
         }
       }
     } else {
-      _inputs[i].data_ptr = input_data_pointer(col_view);
+      auto const offset =
+        static_cast<std::size_t>(col_view.offset()) * cudf::size_of(col_view.type());
+      _inputs[i].data_ptr = col_view.head<std::uint8_t>() + offset;
     }
     _inputs[i].mask_ptr   = binding.is_nullable ? col_view.null_mask() : nullptr;
     _inputs[i].bit_offset = static_cast<std::int32_t>(col_view.offset());

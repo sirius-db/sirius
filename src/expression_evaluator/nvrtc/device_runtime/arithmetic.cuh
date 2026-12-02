@@ -201,8 +201,7 @@ __device__ __forceinline__ reg_val<T> eval_mul(reg_val<L> l, reg_val<R> r)
 }
 
 /**
- * @brief Whether an integer division or modulo of @p dividend by @p divisor is the lowest value by
- *        -1, for which DuckDB raises an overflow: the quotient is one past the largest value.
+ * @brief Whether @p dividend is the lowest signed value and @p divisor is -1.
  */
 template <typename T>
 __device__ __forceinline__ bool divides_lowest_by_minus_one(T dividend, T divisor)
@@ -219,7 +218,8 @@ __device__ __forceinline__ bool divides_lowest_by_minus_one(T dividend, T diviso
  *        the hardware operation is undefined (a zero divisor, the lowest value by -1), @p divisor
  *        elsewhere.
  *
- * A valid row with such operands carries Overflow Poison, so the substitution changes no result.
+ * Integer division poisons both cases. Modulo poisons only a zero divisor and returns zero
+ * for the lowest value modulo -1, which is also the remainder with the substituted divisor.
  */
 template <typename T>
 __device__ __forceinline__ T defined_divisor(T dividend, T divisor)
@@ -287,10 +287,8 @@ __device__ __forceinline__ reg_val<T> eval_mod(reg_val<L> l, reg_val<R> r)
       return reg_val<T>{::fmod(lv, rv), valid, poison};
     }
   } else {
-    return operation_result<T>(static_cast<T>(lv % defined_divisor(lv, rv)),
-                               valid,
-                               poison,
-                               rv == T{0} || divides_lowest_by_minus_one(lv, rv));
+    return operation_result<T>(
+      static_cast<T>(lv % defined_divisor(lv, rv)), valid, poison, rv == T{0});
   }
 }
 

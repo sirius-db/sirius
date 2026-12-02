@@ -33,6 +33,7 @@
 #include <expression/function_id.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <helper/logical_type.hpp>
+#include <sirius/exception.hpp>
 
 // standard library
 #include <cstdint>
@@ -69,6 +70,27 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
   auto const date_min = std::numeric_limits<std::int32_t>::lowest();
   auto const ts_inf   = std::numeric_limits<std::int64_t>::max();
   auto const ts_min   = std::numeric_limits<std::int64_t>::lowest();
+
+  SECTION("the earliest timestamp has a date, but truncating to midnight underflows")
+  {
+    std::vector<std::int64_t> const ticks{ts_min + 2};
+    auto const input_col = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ticks, {}, stream, mr);
+    cudf::table_view const input{{input_col->view()}};
+
+    auto const cast = make_cast(make_ref_typed(0, ts_us_t), date_t, false);
+    exp_executor cast_exec(*cast, mr, stream, nvrtc_policy);
+    auto const dates = cast_exec.evaluate(input);
+    CHECK(copy_column_to_host<std::int32_t>(dates->view().column(0)) ==
+          std::vector<std::int32_t>{-106751992});
+
+    std::vector<std::unique_ptr<ast_node>> args;
+    args.push_back(make_str_const("day"));
+    args.push_back(make_ref_typed(0, ts_us_t));
+    auto const trunc = make_func(sirius::function_id::date_trunc, std::move(args), ts_us_t);
+    exp_executor trunc_exec(*trunc, mr, stream, nvrtc_policy);
+    CHECK_THROWS_AS(trunc_exec.evaluate(input), sirius::invalid_input_exception);
+  }
 
   SECTION("datetime extraction (year..microsecond) across DATE and all TIMESTAMP precisions")
   {

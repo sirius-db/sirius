@@ -182,11 +182,8 @@ __device__ __forceinline__ reg_val<OutRep> eval_dec_mod(reg_val<L> l,
   auto const sl     = rescale(static_cast<__int128_t>(l.val), f_l);
   auto const sr     = rescale(static_cast<__int128_t>(r.val), f_r);
   auto const out    = checked_narrow<OutRep>(sl.value % defined_divisor(sl.value, sr.value));
-  return operation_result<OutRep>(out.value,
-                                  valid,
-                                  poison,
-                                  sl.overflow || sr.overflow || sr.value == 0 || out.overflow ||
-                                    divides_lowest_by_minus_one(sl.value, sr.value));
+  return operation_result<OutRep>(
+    out.value, valid, poison, sl.overflow || sr.overflow || sr.value == 0 || out.overflow);
 }
 
 //===----------DECIMAL COMPARISON----------===//

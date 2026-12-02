@@ -16,48 +16,137 @@
 
 #pragma once
 
-#include <rmm/cuda_stream.hpp>
-
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
-#include <catch.hpp>
-
-#include <atomic>
 #include <chrono>
-#include <thread>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+
+#if defined(__SANITIZE_THREAD__)
+#define SIRIUS_TEST_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define SIRIUS_TEST_TSAN 1
+#endif
+#endif
+#ifndef SIRIUS_TEST_TSAN
+#define SIRIUS_TEST_TSAN 0
+#endif
+#if SIRIUS_TEST_TSAN
+#include <sanitizer/tsan_interface.h>
+#endif
 
 namespace sirius::test {
 
 /**
- * Host work that holds a stream until @c open is called or ten seconds pass.
+ * @brief Tells ThreadSanitizer that everything the calling thread did so far happens before the
+ * host callback that receives @p handoff.
  *
- * The driver holds two things back on every thread while a stream is held: a kernel's first launch
- * in the process, which loads its code, and the unloading of a kernel's library. Launch a kernel
- * once before queuing it behind a gate, and give up no kernel's last owner until the gate has
- * opened.
+ * `cudaLaunchHostFunc` provides that ordering inside the uninstrumented CUDA driver, whose callback
+ * thread ThreadSanitizer cannot otherwise relate to the enqueueing thread.
+ */
+inline void announce_host_callback_handoff([[maybe_unused]] void* handoff) noexcept
+{
+#if SIRIUS_TEST_TSAN
+  __tsan_release(handoff);
+#endif
+}
+
+/**
+ * @brief The host callback's side of `announce_host_callback_handoff`.
+ */
+inline void observe_host_callback_handoff([[maybe_unused]] void* handoff) noexcept
+{
+#if SIRIUS_TEST_TSAN
+  __tsan_acquire(handoff);
+#endif
+}
+
+/**
+ * @brief Holds a stream at a host callback until `open()` runs, so tests can observe whether later
+ * work waited on the host.
+ *
+ * The gate also opens by itself after `timeout`, so a caller that waits on the gated stream before
+ * opening it (for example `cudaStreamDestroy` under compute-sanitizer) fails the test through
+ * `timed_out()` instead of hanging.
+ *
+ * CUDA can defer a kernel's first launch and library unload until the gate opens. Warm the
+ * kernel before enqueuing it behind the gate, and keep the library alive until the gate opens.
  */
 class stream_gate {
  public:
-  explicit stream_gate(rmm::cuda_stream const& stream)
+  static constexpr std::chrono::seconds timeout{10};
+
+  /**
+   * @brief Enqueues the gate on @p stream.
+   *
+   * Usable on any thread: it reports failure by throwing rather than through a Catch2 assertion.
+   *
+   * @throw std::runtime_error if the host callback cannot be enqueued
+   */
+  explicit stream_gate(::cuda::stream_ref stream) : _state{std::make_shared<state>()}
   {
-    REQUIRE(cudaLaunchHostFunc(stream.value(), &stream_gate::wait, this) == cudaSuccess);
+    auto retained = std::make_unique<std::shared_ptr<state>>(_state);
+    announce_host_callback_handoff(retained.get());
+    if (cudaLaunchHostFunc(stream.get(), &hold, retained.get()) != cudaSuccess) {
+      (void)cudaGetLastError();
+      throw std::runtime_error{"stream_gate: cudaLaunchHostFunc failed"};
+    }
+    (void)retained.release();  // The host callback owns it from here on.
   }
-  void open() { _open.store(true); }
-  [[nodiscard]] bool passed() const { return _passed.load(); }
+  ~stream_gate() { open(); }
+  stream_gate(stream_gate const&)            = delete;
+  stream_gate& operator=(stream_gate const&) = delete;
+
+  void open()
+  {
+    std::scoped_lock lock(_state->mutex);
+    _state->opened = true;
+    _state->changed.notify_all();
+  }
+
+  /**
+   * @brief Whether the gate had to open itself because `open()` did not run within `timeout`.
+   */
+  [[nodiscard]] bool timed_out() const
+  {
+    std::scoped_lock lock(_state->mutex);
+    return _state->timed_out;
+  }
+
+  /** @brief Whether the callback has released the stream. */
+  [[nodiscard]] bool passed() const
+  {
+    std::scoped_lock lock(_state->mutex);
+    return _state->passed;
+  }
 
  private:
-  static void wait(void* self)
+  struct state {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool opened    = false;
+    bool timed_out = false;
+    bool passed    = false;
+  };
+
+  static void CUDART_CB hold(void* argument)
   {
-    auto* const gate      = static_cast<stream_gate*>(self);
-    auto const give_up_at = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!gate->_open.load() && std::chrono::steady_clock::now() < give_up_at) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    observe_host_callback_handoff(argument);
+    std::unique_ptr<std::shared_ptr<state>> retained{
+      static_cast<std::shared_ptr<state>*>(argument)};
+    auto& gate = **retained;
+    std::unique_lock lock(gate.mutex);
+    if (!gate.changed.wait_for(lock, timeout, [&] { return gate.opened; })) {
+      gate.timed_out = true;
     }
-    gate->_passed.store(true);
+    gate.passed = true;
   }
 
-  std::atomic<bool> _open{false};
-  std::atomic<bool> _passed{false};
+  std::shared_ptr<state> _state;
 };
 
 }  // namespace sirius::test

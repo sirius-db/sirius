@@ -124,7 +124,7 @@ class constant_pool_cache::lease {
   lease& operator=(lease const&) = delete;
   ~lease();
 
-  /** @brief Returns the device address of the first byte of the copy. */
+  /** @brief Returns the copy's device address, or null after moving from this lease. */
   [[nodiscard]] char const* data() const noexcept { return _data; }
 
  private:

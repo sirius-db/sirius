@@ -64,14 +64,14 @@ class CompiledKernel {
   CompiledKernel(const CompiledKernel&)            = delete;
   CompiledKernel& operator=(const CompiledKernel&) = delete;
 
-  // Device-independent kernel handle (valid on all devices sharing this library).
+  // Non-null device-independent kernel handle, valid on devices sharing the library.
   // Use func_for_current_device() to get a context-specific CUfunction for launch.
   [[nodiscard]] CUkernel kern() const noexcept { return kern_; }
 
   // Returns the CUfunction for the CUDA context current on the calling thread,
   // deriving and caching it on first use in that context. A CUfunction can only be
   // launched from the context it was derived in, so the cache is keyed by context,
-  // not device. Returns nullptr if kern is null or derivation fails.
+  // not device. Returns nullptr if derivation fails.
   CUfunction func_for_current_device() const;
 
   /** @brief Returns the module this kernel belongs to. */

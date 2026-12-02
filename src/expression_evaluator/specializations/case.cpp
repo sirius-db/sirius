@@ -20,6 +20,7 @@
 #include <expression/ast/node.hpp>
 #include <expression/function_id.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
+#include <expression_evaluator/subquery_error.hpp>
 #include <sirius/exception.hpp>
 
 // cudf
@@ -42,13 +43,6 @@ bool is_error_branch(sirius::ast::node const& then)
 {
   return then.holds<sirius::ast::function_call>() &&
          then.get<sirius::ast::function_call>().function() == sirius::function_id::error;
-}
-
-[[noreturn]] void raise_subquery_error()
-{
-  throw internal_exception(
-    "[expression_evaluator:case]: More than one row returned by a subquery used as an "
-    "expression.");
 }
 
 }  // namespace
@@ -84,10 +78,9 @@ evaluate_result expression_evaluator::evaluate_case_eagerly(sirius::ast::case_ex
 {
   std::unique_ptr<cudf::column> output;
 
-  // DuckDB evaluates each WHEN on the rows no earlier WHEN took, each THEN on the rows its WHEN
-  // takes, and the ELSE on the rest. Every part is evaluated here over all rows, in a Poison Scope
-  // of its own, and `poison` keeps a part's Overflow Poison only on the rows DuckDB evaluates it
-  // for.
+  // Every part is evaluated over all rows, in a Poison Scope of its own. For an ordinary CASE,
+  // keep each part's poison only on the rows where DuckDB evaluates it. An aggregate FILTER's
+  // eager CASE keeps poison from every part.
 
   // First, evaluate the ELSE
   auto [else_value, poison] = evaluate_guarded(*alt.else_);
@@ -98,14 +91,17 @@ evaluate_result expression_evaluator::evaluate_case_eagerly(sirius::ast::case_ex
   // first matching WHEN wins.
   for (auto const& case_check : std::views::reverse(alt.cases)) {
     // Execute the WHEN expression to get a boolean array intermediate.
-    auto [current_mask, when_poison] =
-      evaluate_guarded(*case_check.when_, nvrtc::operand_position::condition);
+    auto [current_mask, when_poison] = evaluate_guarded(
+      *case_check.when_,
+      alt.eager ? nvrtc::operand_position::value : nvrtc::operand_position::condition);
 
     // Check for the implicit error() function that DuckDB inserts as a CASE THEN.
     if (is_error_branch(*case_check.then_)) {
-      // If the THEN is true anywhere, raise the error eagerly.
+      // An eager CASE evaluates the error on every row. An ordinary CASE uses its WHEN mask.
       bool throw_error = false;
-      if (current_mask.is_scalar()) {
+      if (alt.eager) {
+        throw_error = _input_table.num_rows() > 0;
+      } else if (current_mask.is_scalar()) {
         auto const& bool_scalar =
           static_cast<cudf::scalar_type_t<bool> const&>(current_mask.get_scalar());
         if (bool_scalar.is_valid(_stream)) { throw_error = bool_scalar.value(_stream); }
@@ -130,10 +126,13 @@ evaluate_result expression_evaluator::evaluate_case_eagerly(sirius::ast::case_ex
 
     // Otherwise, evaluate the THEN and selectively copy to the output.
     auto [current_then, then_poison] = evaluate_guarded(*case_check.then_);
-    // The rows this WHEN takes evaluate its THEN and none of the later cases. The WHEN itself was
-    // evaluated on every row that reaches this case, so its own poison stays on all of them.
-    poison = select_poison(
-      current_mask, nvrtc::row_test::is_true, std::move(then_poison), std::move(poison));
+    if (alt.eager) {
+      poison.merge(std::move(then_poison), _stream, _mr);
+    } else {
+      // The rows this WHEN takes keep its THEN's poison in place of any later case's poison.
+      poison = select_poison(
+        current_mask, nvrtc::row_test::is_true, std::move(then_poison), std::move(poison));
+    }
     poison.merge(std::move(when_poison), _stream, _mr);
     if (current_result.is_scalar()) {
       // This can only possibly happen when i = num_checks - 1

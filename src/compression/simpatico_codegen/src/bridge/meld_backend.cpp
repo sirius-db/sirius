@@ -369,9 +369,6 @@ std::optional<DecodeKernel> plain_decode_kernel(jit::FusedTree const& tree, char
     decoder->request, meld_environment, decoder->entry, decoder->scheme, [&] {
       return compile(*decoder);
     });
-  if (!launch.kernel || !launch.kernel->kern()) {
-    throw std::runtime_error("simpatico meld: null compiled kernel");
-  }
   g_meld_kernel_requests.fetch_add(1, std::memory_order_relaxed);
   launch.parameters       = decoder->parameters;
   launch.block_threads    = decoder->block_threads;

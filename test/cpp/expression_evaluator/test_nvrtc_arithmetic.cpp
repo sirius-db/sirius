@@ -250,7 +250,7 @@ TEST_CASE(
     CHECK(try_vals[2] == -3);
   }
 
-  SECTION("signed sub, mul, INT_MIN / -1, INT_MIN % -1 and abs(INT_MIN) overflow")
+  SECTION("signed sub, mul, INT_MIN / -1 and abs(INT_MIN) overflow")
   {
     auto sub_expr = make_bin(sirius::function_id::sub);
     REQUIRE_THROWS_AS(eval_two_col({int_min}, {true}, {1}, {true}, *sub_expr),
@@ -268,13 +268,10 @@ TEST_CASE(
     REQUIRE_THROWS_AS(eval_two_col({int_min}, {true}, {-1}, {true}, *idiv_expr),
                       sirius::invalid_input_exception);
 
-    // DuckDB raises for INT_MIN % -1 as it does for INT_MIN / -1, although the remainder is 0; the
-    // hardware % must not trap either way.
+    // DuckDB returns zero for INT_MIN % -1.
     auto mod_expr = make_bin(sirius::function_id::mod);
-    REQUIRE_THROWS_AS(eval_two_col({int_min}, {true}, {-1}, {true}, *mod_expr),
-                      sirius::invalid_input_exception);
     auto mod_out =
-      eval_two_col({int_min, int_min + 1}, {true, true}, {1, -1}, {true, true}, *mod_expr);
+      eval_two_col({int_min, int_min + 1}, {true, true}, {-1, -1}, {true, true}, *mod_expr);
     CHECK(mod_out->view().column(0).null_count() == 0);
     CHECK(copy_column_to_host<std::int32_t>(mod_out->view().column(0)) ==
           std::vector<std::int32_t>{0, 0});
@@ -601,10 +598,7 @@ TEST_CASE("nvrtc_jit - integer arithmetic under TRY is exact up to the edges of 
   using sirius::function_id;
   // The exact result of each operation, or nothing where DuckDB raises an error or returns NULL.
   struct exact {
-    static std::optional<__int128_t> apply(function_id fid,
-                                           __int128_t a,
-                                           __int128_t b,
-                                           __int128_t lowest)
+    static std::optional<__int128_t> apply(function_id fid, __int128_t a, __int128_t b)
     {
       __int128_t result = 0;
       switch (fid) {
@@ -617,8 +611,7 @@ TEST_CASE("nvrtc_jit - integer arithmetic under TRY is exact up to the edges of 
           if (b == 0) { return std::nullopt; }
           return a / b;
         case function_id::mod:
-          // DuckDB raises for the lowest value modulo -1 as it does for their quotient.
-          if (b == 0 || (a == lowest && b == -1)) { return std::nullopt; }
+          if (b == 0) { return std::nullopt; }
           return a % b;
         case function_id::negate: return -a;
         default: return a < 0 ? -a : a;
@@ -692,7 +685,7 @@ TEST_CASE("nvrtc_jit - integer arithmetic under TRY is exact up to the edges of 
       auto const valids = copy_valids_to_host(column);
       auto const values = copy_column_to_host<T>(column);
       for (std::size_t row = 0; row < lhs.size(); ++row) {
-        auto const expected = exact::apply(operations[op], lhs[row], rhs[row], lowest);
+        auto const expected = exact::apply(operations[op], lhs[row], rhs[row]);
         bool const fits     = expected && *expected >= lowest && *expected <= max;
         if (valids[row] != fits || (fits && values[row] != static_cast<T>(*expected))) {
           FAIL("operation " << static_cast<int>(operations[op]) << " on row " << row << ": lhs "
@@ -1024,8 +1017,7 @@ TEST_CASE("nvrtc_jit - arithmetic and casts are exact up to the limits of their 
       for (function_id const operation : {function_id::int_div, function_id::mod}) {
         std::vector<std::optional<int128>> expected;
         for (int128 const v : values) {
-          // The lowest value by -1 raises for the quotient and for the remainder.
-          if (v == int32.lowest() && divisor == -1) {
+          if (operation == function_id::int_div && v == int32.lowest() && divisor == -1) {
             expected.emplace_back(std::nullopt);
           } else {
             expected.emplace_back(operation == function_id::mod ? v % divisor : v / divisor);
@@ -1437,20 +1429,14 @@ TEST_CASE("nvrtc_jit - arithmetic and casts are exact up to the limits of their 
                      dec18,
                      {999999999, 1000000001},
                      {pow10(9), pow10(9)});
-    raises_only_past(
-      columns(function_id::mod, int32, int32), int32, {int32.lowest(), 1}, {int32.lowest(), -1});
-    raises_only_past(columns(function_id::mod, bigint, bigint),
-                     bigint,
-                     {bigint.lowest(), 1},
-                     {bigint.lowest(), -1});
-    raises_only_past(columns(function_id::mod, hugeint, hugeint),
-                     hugeint,
-                     {hugeint.lowest(), 1},
-                     {hugeint.lowest(), -1});
-    raises_only_past(columns(function_id::mod, hugeint, hugeint),
-                     hugeint,
-                     {hugeint.lowest() + 1, -1},
-                     {hugeint.lowest(), -1});
+    for (auto const& type : {int32, bigint, hugeint}) {
+      auto const lhs = upload(type, {type.lowest()});
+      auto const rhs = upload(type, {-1});
+      check(
+        columns(function_id::mod, type, type), cudf::table_view{{lhs->view(), rhs->view()}}, {0});
+      raises_only_past(
+        columns(function_id::mod, type, type), type, {type.lowest(), -1}, {type.lowest(), 0});
+    }
     // A HUGEINT sum and difference raise only past the 128-bit carrier, far beyond 38 digits.
     raises_only_past(
       columns(function_id::add, hugeint, hugeint), hugeint, {hugeint.max(), 0}, {hugeint.max(), 1});

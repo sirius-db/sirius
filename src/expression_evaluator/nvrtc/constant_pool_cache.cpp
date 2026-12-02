@@ -396,7 +396,7 @@ constant_pool_cache::lease::lease(device_copies& copies,
 
 constant_pool_cache::lease::lease(lease&& other) noexcept
   : _copies(std::exchange(other._copies, nullptr)),
-    _data(other._data),
+    _data(std::exchange(other._data, nullptr)),
     _last_use(other._last_use),
     _stream(other._stream)
 {
@@ -407,7 +407,7 @@ constant_pool_cache::lease& constant_pool_cache::lease::operator=(lease&& other)
   if (this != &other) {
     release();
     _copies   = std::exchange(other._copies, nullptr);
-    _data     = other._data;
+    _data     = std::exchange(other._data, nullptr);
     _last_use = other._last_use;
     _stream   = other._stream;
   }

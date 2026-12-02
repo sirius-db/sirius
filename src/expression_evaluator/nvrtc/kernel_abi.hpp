@@ -30,6 +30,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 /**
@@ -79,8 +80,22 @@ class kernel_abi {
  public:
   explicit kernel_abi(translation_context const& ctx);
 
-  /** @brief Appends a sink-owned parameter after the translation-owned ones. */
-  void add_sink_parameter(std::string cuda_type, std::string identifier);
+  /**
+   * @brief Appends a sink-owned parameter after the translation-owned ones.
+   * @tparam T A host type with the same size and alignment as @p cuda_type.
+   */
+  template <typename T>
+  void add_sink_parameter(std::string cuda_type, std::string identifier)
+  {
+    add<T>(source::SINK, 0, std::move(cuda_type), std::move(identifier));
+    ++_sink_parameter_count;
+  }
+
+  /** @brief Whether the whole signature fits CUDA's kernel parameter space. */
+  [[nodiscard]] bool fits_parameter_budget() const noexcept
+  {
+    return _parameter_bytes <= max_parameter_bytes;
+  }
 
   /** @brief Appends the parenthesized parameter list of the kernel signature to @p out. */
   void emit_parameter_list(std::string& out) const;
@@ -101,6 +116,9 @@ class kernel_abi {
 
  private:
   friend class kernel_arguments;
+
+  // CUDA's kernel parameter memory limit on Volta and later with CUDA 12.1 or newer.
+  static constexpr std::size_t max_parameter_bytes = 32'764;
 
   /** @brief The source of a parameter. */
   enum class source : std::uint8_t {
@@ -126,12 +144,24 @@ class kernel_abi {
   };
 
   /** @brief Adds a parameter to the table. */
-  void add(source from, std::size_t index, std::string cuda_type, std::string identifier);
+  template <typename T>
+  void add(source from, std::size_t index, std::string cuda_type, std::string identifier)
+  {
+    add_parameter(from, index, std::move(cuda_type), std::move(identifier), sizeof(T), alignof(T));
+  }
+
+  void add_parameter(source from,
+                     std::size_t index,
+                     std::string cuda_type,
+                     std::string identifier,
+                     std::size_t size,
+                     std::size_t alignment);
 
   std::vector<kernel_parameter> _parameters;        ///< The parameters in table order.
   std::vector<slot> _slots;                         ///< The slots in table order.
   std::vector<std::size_t> _string_input_bindings;  ///< The string input bindings.
   std::size_t _sink_parameter_count{0};             ///< The number of sink-owned parameters.
+  std::size_t _parameter_bytes{0};  ///< Size of the ABI, including alignment padding.
 };
 
 /**
@@ -142,7 +172,7 @@ class kernel_abi {
  * constants. The string constants are concatenated, in table order, into one pool whose device copy
  * comes from a @c constant_pool_cache; the object holds a lease on that copy, so it must be
  * destroyed only after the launch is queued. The object, the @c translation_context, and the input
- * table must outlive the launch.
+ * table must outlive the launch. The ABI must outlive the argument storage.
  *
  * The pool also holds the Constant Lists, each as the block `encode_constant_list` gives, after the
  * string constants and in table order, behind the zero bytes that bring it to its alignment.
@@ -160,6 +190,10 @@ class kernel_arguments {
                    cudf::table_view const& input,
                    constant_pool_cache const* constant_pools,
                    ::cuda::stream_ref stream);
+
+  kernel_arguments(kernel_arguments const&)            = delete;
+  kernel_arguments& operator=(kernel_arguments const&) = delete;
+  kernel_arguments(kernel_arguments&&) noexcept        = default;
 
   /** @brief Supplies the next sink-owned parameter value; @p host_value must outlive the launch. */
   void add_sink_argument(void* host_value);

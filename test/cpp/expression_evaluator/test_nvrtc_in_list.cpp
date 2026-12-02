@@ -197,8 +197,9 @@ void check_in_list(element_type<T> const& type, list_shape const& shape, device_
   sirius::ast::node const* const roots[] = {expr.get()};
   auto const projected =
     sirius::nvrtc::evaluate_project_sink(roots, input, gpu.stream, gpu.mr, gpu.options());
+  REQUIRE(projected);
   gpu.stream.synchronize();
-  auto const result = projected.table->view().column(0);
+  auto const result = projected->table->view().column(0);
   REQUIRE(result.size() == static_cast<cudf::size_type>(rows));
   auto const values = copy_bool_column_to_host(result);
   auto const valid  = copy_valids_to_host(result);
@@ -436,12 +437,13 @@ TEST_CASE("nvrtc_jit - the Constant Lists of a kernel share its constant pool wi
   }
   auto const projected =
     sirius::nvrtc::evaluate_project_sink(roots, input, gpu.stream, gpu.mr, gpu.options());
+  REQUIRE(projected);
   gpu.stream.synchronize();
 
-  auto const is_s17      = copy_bool_column_to_host(projected.table->view().column(0));
-  auto const in_wides    = copy_bool_column_to_host(projected.table->view().column(1));
-  auto const in_strings  = copy_bool_column_to_host(projected.table->view().column(2));
-  auto const not_in_ints = copy_bool_column_to_host(projected.table->view().column(3));
+  auto const is_s17      = copy_bool_column_to_host(projected->table->view().column(0));
+  auto const in_wides    = copy_bool_column_to_host(projected->table->view().column(1));
+  auto const in_strings  = copy_bool_column_to_host(projected->table->view().column(2));
+  auto const not_in_ints = copy_bool_column_to_host(projected->table->view().column(3));
   for (cudf::size_type row = 0; row < rows; ++row) {
     CAPTURE(row);
     auto const i = static_cast<std::size_t>(row);
@@ -488,8 +490,9 @@ TEST_CASE("nvrtc_jit - a long IN list raises and is guarded like any other opera
     sirius::ast::node const* const roots[] = {&expr};
     auto result =
       sirius::nvrtc::evaluate_project_sink(roots, input, gpu.stream, gpu.mr, gpu.options());
+    REQUIRE(result);
     gpu.stream.synchronize();
-    return result;
+    return std::move(*result);
   };
   auto const survivors = [&](ast_node const& expr) {
     auto const result = sirius::nvrtc::evaluate_filter_sink(

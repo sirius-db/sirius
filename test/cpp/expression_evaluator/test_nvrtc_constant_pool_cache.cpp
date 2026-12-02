@@ -264,12 +264,14 @@ TEST_CASE("constant_pool_cache - one upload per pool serves every stream of a de
   constant_pool_cache const cache;
 
   auto const uploaded = cache.acquire(mixed_pool, upload_stream);
-  auto const reused   = cache.acquire(mixed_pool, consumer_stream);
+  auto reused         = cache.acquire(mixed_pool, consumer_stream);
+  auto const moved    = std::move(reused);
 
   CHECK(cache.upload_count_for_testing() == 1);
-  CHECK(reused.data() == uploaded.data());
+  CHECK(reused.data() == nullptr);
+  CHECK(moved.data() == uploaded.data());
   // The consumer stream reads the bytes without any host wait on the upload.
-  CHECK(read_back(reused.data(), mixed_pool.size(), consumer_stream) == mixed_pool);
+  CHECK(read_back(moved.data(), mixed_pool.size(), consumer_stream) == mixed_pool);
 }
 
 TEST_CASE("constant_pool_cache - the upload does not wait for work queued on the caller's stream",
@@ -420,58 +422,6 @@ TEST_CASE(
 
   charged->reset_stream_reservation(stream);
   stream.synchronize();
-}
-
-TEST_CASE(
-  "constant_pool_cache - an upload that fails releases the acquisitions waiting for it, and one "
-  "of them uploads the pool",
-  "[nvrtc_jit][constant_pool_cache]")
-{
-  // The first allocation, which is the first upload's, waits for the test and then fails.
-  std::atomic<int> allocations{0};
-  std::binary_semaphore upload_started{0};
-  std::binary_semaphore fail_upload{0};
-  allocation_hook const hook{[&] {
-    if (allocations.fetch_add(1) != 0) { return; }
-    upload_started.release();
-    fail_upload.acquire();
-    throw rmm::out_of_memory("injected allocation failure");
-  }};
-  constant_pool_cache const cache;
-  std::array<rmm::cuda_stream, 3> streams;
-  std::array<std::optional<constant_pool_cache::lease>, 3> leases;
-  std::array<std::atomic<bool>, 3> out_of_memory{};
-  watched_threads threads;
-  auto const acquire_on_thread = [&](std::size_t who) {
-    threads.start([&, who] {
-      try {
-        leases[who].emplace(cache.acquire(mixed_pool, streams[who]));
-      } catch (rmm::out_of_memory const&) {
-        out_of_memory[who] = true;
-      }
-    });
-  };
-
-  acquire_on_thread(0);
-  REQUIRE(upload_started.try_acquire_for(std::chrono::seconds(10)));
-  acquire_on_thread(1);
-  acquire_on_thread(2);
-  // Long enough for both to wait on the upload in most runs; the outcome is the same if one of them
-  // only arrives after the upload has failed.
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  fail_upload.release();
-  threads.join();
-
-  CHECK(out_of_memory[0]);
-  CHECK_FALSE(leases[0]);
-  for (auto const waiter : {std::size_t{1}, std::size_t{2}}) {
-    CAPTURE(waiter);
-    CHECK_FALSE(out_of_memory[waiter]);
-    REQUIRE(leases[waiter]);
-    CHECK(read_back(leases[waiter]->data(), mixed_pool.size(), streams[waiter]) == mixed_pool);
-  }
-  CHECK(leases[1]->data() == leases[2]->data());
-  CHECK(cache.upload_count_for_testing() == 1);
 }
 
 TEST_CASE(

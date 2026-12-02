@@ -610,7 +610,8 @@ class expression_evaluator {
 
   // Attempt to evaluate, via a single fused NVRTC_JIT kernel, every expression of `expressions`
   // that such a kernel can compute, evaluating the Materialization Boundaries of its plan first.
-  // Returns std::nullopt without any GPU work when no kernel can compute any of the expressions.
+  // Returns std::nullopt if no fused kernel can compute the projection, including when the
+  // signature exceeds CUDA's parameter budget. Boundary evaluation may already have run.
   // The kernel translates the expressions for `position`, and its Overflow Poison goes where
   // deliver_poison() sends it.
   std::optional<nvrtc_projection> try_evaluate_nvrtc_with_boundaries(
@@ -647,7 +648,8 @@ class expression_evaluator {
 
   // Attempt to evaluate a single boolean filter predicate via the NVRTC_JIT FilterSink kernel
   // (using Sparse-to-Dense Compaction), evaluating the Materialization Boundaries of its plan
-  // first. Returns std::nullopt without any GPU work when no kernel can compute the predicate.
+  // first. Returns std::nullopt if no kernel can compute the predicate. Boundary evaluation may
+  // already have run.
   std::optional<std::unique_ptr<cudf::table>> try_select_nvrtc_with_boundaries(
     cudf::table_view input,
     cudf::table_view projected_input,

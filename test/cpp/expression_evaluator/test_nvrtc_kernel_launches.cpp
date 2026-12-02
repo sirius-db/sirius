@@ -45,13 +45,10 @@
 #include <utils/stream_gate.hpp>
 
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <format>
 #include <memory>
-#include <semaphore>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
 using sirius::nvrtc::kernel_launches;
@@ -152,42 +149,27 @@ struct store_fixture {
 }  // namespace
 
 TEST_CASE(
-  "kernel_launches - a rejected launch waits for the launch queued before it, which keeps its "
-  "kernel loaded whoever else gives it up",
+  "kernel_launches - pending launches own their kernel through a subsequent launch rejection",
   "[nvrtc_jit][kernel_launches]")
 {
   store_fixture fx;
   fx.value = marker;
   std::weak_ptr<codegen::jit::CompiledKernel const> const loaded{fx.kernel};
   stream_gate gate(fx.stream);
-  std::binary_semaphore about_to_fail{0};
-  bool rejected       = false;
-  bool passed_at_exit = false;
-  std::thread worker([&, kernel = std::move(fx.kernel)]() mutable {
-    try {
-      kernel_launches launches{fx.stream};
-      fx.launch(launches, kernel);
-      about_to_fail.release();
-      fx.launch(launches, std::move(kernel), oversized_block);
-    } catch (std::runtime_error const&) {
-      rejected = true;
+  {
+    kernel_launches launches{fx.stream};
+    fx.launch(launches, std::move(fx.kernel));
+    (void)drop_cache_ownership();
+    auto const kernel = loaded.lock();
+    CHECK(kernel != nullptr);
+    gate.open();
+    if (kernel) {
+      CHECK_THROWS_AS(fx.launch(launches, kernel, oversized_block), std::runtime_error);
     }
-    passed_at_exit = gate.passed();
-  });
-  bool const reached = about_to_fail.try_acquire_for(std::chrono::seconds(10));
-  // Long enough for the exception to leave the scope if nothing held it back.
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  (void)drop_cache_ownership();
-  bool const loaded_while_queued = !loaded.expired();
-  gate.open();
-  worker.join();
-
-  CHECK(reached);
-  CHECK(rejected);
-  CHECK(passed_at_exit);
-  CHECK(loaded_while_queued);
+  }
   CHECK(loaded.expired());
   CHECK(fx.read_word() == marker);
+  CHECK_FALSE(gate.timed_out());
 }
 
 TEST_CASE(

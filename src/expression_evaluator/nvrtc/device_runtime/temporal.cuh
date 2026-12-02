@@ -38,6 +38,14 @@
 
 using extract_component = sirius::nvrtc::abi::extract_component;
 
+template <int64_t Divisor>
+__device__ __forceinline__ int64_t floor_timestamp_ticks(int64_t ticks)
+{
+  static_assert(Divisor > 0, "floor division needs a positive divisor");
+  // Shift toward zero before dividing so even the lowest timestamp can be floored.
+  return ticks >= 0 ? ticks / Divisor : (ticks + 1LL) / Divisor - 1LL;
+}
+
 //===----------DATE <-> TIMESTAMP CASTS----------===//
 template <int64_t TicksPerSecond>
 __device__ __forceinline__ reg_val<int64_t> eval_cast_date_to_timestamp(reg_val<int32_t> in)
@@ -100,8 +108,7 @@ __device__ __forceinline__ reg_val<int64_t> eval_cast_ts_scale_down(reg_val<int6
   constexpr int64_t ts_inf = limits<int64_t>::max();
   int64_t const t          = in.val;
   if (t == ts_inf || t == -ts_inf) { return reg_val<int64_t>{t, true, false}; }
-  int64_t const q = (t >= 0) ? (t / Scale) : ((t - Scale + 1LL) / Scale);
-  return reg_val<int64_t>{q, true, false};
+  return reg_val<int64_t>{floor_timestamp_ticks<Scale>(t), true, false};
 }
 
 template <int64_t TicksPerSecond>
@@ -120,8 +127,7 @@ __device__ __forceinline__ reg_val<int32_t> eval_cast_timestamp_to_date(reg_val<
     int64_t const t                 = in.val;
     if (t == ts_inf) { return reg_val<int32_t>{date_inf, true, false}; }
     if (t == -ts_inf) { return reg_val<int32_t>{-date_inf, true, false}; }
-    int64_t const days =
-      (t >= 0) ? (t / ticks_per_day) : ((t - ticks_per_day + 1LL) / ticks_per_day);
+    int64_t const days = floor_timestamp_ticks<ticks_per_day>(t);
     if (days < static_cast<int64_t>(limits<int32_t>::lowest()) ||
         days >= static_cast<int64_t>(date_inf)) {
       return reg_val<int32_t>{0, true, true};
@@ -264,9 +270,8 @@ __device__ __forceinline__ reg_val<int64_t> eval_date_trunc(reg_val<int64_t> in)
     constexpr int64_t ts_inf = limits<int64_t>::max();
     int64_t const t          = in.val;
     if (t == ts_inf || t == -ts_inf) { return in; }
-    int64_t q       = t / Divisor;
-    int64_t const r = t % Divisor;
-    if (r < 0) { q -= 1LL; }
+    int64_t const q = floor_timestamp_ticks<Divisor>(t);
+    if (q < limits<int64_t>::lowest() / Divisor) { return reg_val<int64_t>{0, true, true}; }
     return reg_val<int64_t>{q * Divisor, true, false};
   }
 }
