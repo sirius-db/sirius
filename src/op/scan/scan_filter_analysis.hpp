@@ -51,6 +51,12 @@ namespace sirius::op {
  * @c sirius::decompression_pushdown_scan) — this speaks only for filter shapes and constant
  * types.
  */
+/// A column's whole filter as one SQL LIKE pattern (no escape character), negated for NOT LIKE.
+struct like_answer {
+  std::string pattern;
+  bool negated = false;
+};
+
 struct scan_filter_analysis {
   /// Columns whose ENTIRE filter is an equality / IN over non-null string
   /// constants (an ANDed IS NOT NULL is absorbed — an equality already rejects
@@ -58,6 +64,11 @@ struct scan_filter_analysis {
   /// @c scan_decode_request::column_entry::equals_any, which states what the
   /// decoder does with them and why only unprojected columns qualify.
   std::unordered_map<std::size_t, std::vector<std::string>> equality_sets;
+
+  /// Like @c equality_sets, for columns whose whole filter is a LIKE / NOT LIKE / contains /
+  /// prefix / suffix test against a constant. Feeds
+  /// @c pushdown_request::column_entry::like.
+  std::unordered_map<std::size_t, like_answer> like_patterns;
 
   /// Inclusive bounds per filtered column. Always a sound conjunctive
   /// over-approximation of that column's filter: every row the bounds reject is

@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -59,6 +60,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -139,6 +141,11 @@ constexpr char const* kStringSplitPlan =
   "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kStringSplitRawCharsPlan =
   "input -> str_split -> offsets, chars\n"
+  "str_split.offsets -> delta -> differences\n"
+  "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+constexpr char const* kStringSplitOnPairStringsPlan =
+  "input -> str_split -> offsets, chars\n"
+  "str_split.chars -> onpair_strings\n"
   "str_split.offsets -> delta -> differences\n"
   "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kStoredPlan = "input -> identity\n";
@@ -284,6 +291,17 @@ struct string_plan_choice {
   bool onpair_candidate;
 };
 
+/// Prototype toggle: pin high-cardinality strings as string-aligned OnPair codes, which
+/// answer equality and LIKE without decoding, instead of raw chars.
+bool pin_onpair_strings()
+{
+  static bool const enabled = [] {
+    char const* value = std::getenv("SIRIUS_PIN_ONPAIR_STRINGS");
+    return value != nullptr && std::string_view{value} == "1";
+  }();
+  return enabled;
+}
+
 string_plan_choice choose_string_plan(cudf::column_view const& column,
                                       ::cuda::stream_ref stream,
                                       plan_use use)
@@ -309,8 +327,9 @@ string_plan_choice choose_string_plan(cudf::column_view const& column,
     sample, cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID, stream);
   return {static_cast<double>(distinct) <= kMaxDictionaryDistinctFraction * sample_rows
             ? kDictionaryPlan
-          : use == plan_use::pin ? kStringSplitRawCharsPlan
-                                 : kStringSplitPlan,
+          : use == plan_use::pin
+            ? (pin_onpair_strings() ? kStringSplitOnPairStringsPlan : kStringSplitRawCharsPlan)
+            : kStringSplitPlan,
           true};
 }
 

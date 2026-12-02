@@ -275,7 +275,7 @@ std::vector<simpatico::decode_predicate> to_decode_predicates(pushdown_request c
                                                               std::size_t count)
 {
   bool const any = std::any_of(request.columns.begin(), request.columns.end(), [](auto const& c) {
-    return !c.equals_any.empty();
+    return !c.equals_any.empty() || c.like.has_value();
   });
   if (!any) { return {}; }
   if (request.columns.size() > count) {
@@ -284,7 +284,9 @@ std::vector<simpatico::decode_predicate> to_decode_predicates(pushdown_request c
   }
   std::vector<simpatico::decode_predicate> predicates(count);
   for (std::size_t i = 0; i < request.columns.size(); ++i) {
-    predicates[i].equals_any = request.columns[i].equals_any;
+    predicates[i].equals_any   = request.columns[i].equals_any;
+    predicates[i].like         = request.columns[i].like;
+    predicates[i].like_negated = request.columns[i].like_negated;
   }
   return predicates;
 }
@@ -389,6 +391,11 @@ std::unique_ptr<cudf::table> decompress_with_pushdown(simpatico::compressed_tabl
   // answered off a dictionary, and the join filters. Collected first because
   // planning needs to know they exist — they let a chunk with no usable range
   // still be worth filtering.
+  if (std::any_of(request.columns.begin(), request.columns.end(), [](auto const& c) {
+        return c.like.has_value();
+      })) {
+    return nullptr;
+  }
   std::vector<selection_source> sources;
   for (std::size_t i = 0; i < request.columns.size() && i < selected.size(); ++i) {
     if (!request.columns[i].equals_any.empty()) {
@@ -581,7 +588,8 @@ decompression_pushdown_scan::without_row_selection() const
   narrowed.fused_scan               = _request.fused_scan;
   narrowed.columns.reserve(_request.columns.size());
   for (auto const& column : _request.columns) {
-    narrowed.columns.push_back({column.equals_any, std::nullopt, {}});
+    narrowed.columns.push_back(
+      {column.equals_any, column.like, column.like_negated, std::nullopt, {}});
   }
   if (narrowed.empty() && narrowed.enable_fused_scan_filter && !narrowed.fused_scan.diagnostics) {
     return nullptr;
@@ -637,6 +645,10 @@ std::shared_ptr<const decompression_pushdown_scan> decompression_pushdown_scan::
         (i >= selected.size() || !probe_column(chunk, selected[i]).decode.can_answer_equality)) {
       column.equals_any.clear();
     }
+    if (column.like &&
+        (i >= selected.size() || !probe_column(chunk, selected[i]).decode.can_answer_like)) {
+      column.like.reset();
+    }
     any_asked = any_asked || !column.empty();
   }
   if (!any_asked && narrowed.enable_fused_scan_filter && !narrowed.fused_scan.diagnostics) {
@@ -667,6 +679,7 @@ decompression_pushdown_scan::compaction_forecast decompression_pushdown_scan::fo
       any_range = true;
       ++total_sources;
     }
+    if (column.like) { return forecast; }
     if (!column.equals_any.empty()) { ++total_sources; }
     total_sources += column.membership.size();
   }

@@ -115,8 +115,13 @@ struct compressible_output {
 struct decode_predicate {
   /// String values to test membership against. Empty ⇒ no directive.
   std::vector<std::string> equals_any;
+  /// A SQL LIKE pattern (no escape character) to test instead, negated for NOT LIKE. A
+  /// str_split over `onpair_strings` chars answers it from the codes
+  /// (@c column_decode_caps::can_answer_like); every other plan decodes, then matches.
+  std::optional<std::string> like;
+  bool like_negated = false;
 
-  [[nodiscard]] bool active() const noexcept { return !equals_any.empty(); }
+  [[nodiscard]] bool active() const noexcept { return !equals_any.empty() || like.has_value(); }
 };
 
 /// Storage/metadata base for all compressed representations.

@@ -167,6 +167,10 @@ std::unique_ptr<compressor> make_compressor(std::string const& name)
     case OpId::OnPair: {
       auto onpair                   = std::make_unique<onpair_compressor>();
       onpair->config.string_aligned = name == "onpair_strings";
+      // A cached dictionary passes the reuse probe against its own training fit, so a small
+      // one trained on another column can be reused at a fraction of a fresh dictionary's
+      // bytes per code; per-row answers pay for every extra code.
+      if (onpair->config.string_aligned) { onpair->config.reuse_dictionaries = false; }
       return onpair;
     }
     case OpId::Lz4: return std::make_unique<lz4_compressor>();

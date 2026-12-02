@@ -27,7 +27,9 @@
 
 #include <cuda_runtime.h>
 
+#include <api/simpatico_codegen.hpp>
 #include <catch.hpp>
+#include <codegen/plan/plan_interpreter.hpp>
 #include <expression_evaluator/like_multiliteral.hpp>
 #include <operators/onpair_representation.hpp>
 
@@ -142,14 +144,23 @@ TEST_CASE("onpair like matches cudf like from the codes", "[compression][onpair_
                                     "the quickly%pending"}) {
     CAPTURE(pattern);
     auto const got =
-      rep->like(row_offsets, pattern, stream, cudf::get_current_device_resource_ref());
+      rep->like(row_offsets, pattern, false, stream, cudf::get_current_device_resource_ref());
     REQUIRE(got);
     auto const want = cudf_like(strings->view(), pattern, stream);
-    REQUIRE(to_host(got->view(), stream) == to_host(want->view(), stream));
+    auto const hits = to_host(want->view(), stream);
+    REQUIRE(to_host(got->view(), stream) == hits);
+    auto const negated =
+      rep->like(row_offsets, pattern, true, stream, cudf::get_current_device_resource_ref());
+    REQUIRE(negated);
+    auto misses = to_host(negated->view(), stream);
+    for (auto& m : misses)
+      m ^= 1;
+    REQUIRE(misses == hits);
   }
   for (std::string const pattern : {"a_b", "%", ""}) {
     CAPTURE(pattern);
-    REQUIRE_FALSE(rep->like(row_offsets, pattern, stream, cudf::get_current_device_resource_ref()));
+    REQUIRE_FALSE(
+      rep->like(row_offsets, pattern, false, stream, cudf::get_current_device_resource_ref()));
   }
 }
 
@@ -245,7 +256,7 @@ TEST_CASE("onpair like benchmark on string dumps", "[.onpair_like_bench]")
                 rep->code_bits,
                 rep->dict_size);
     for (auto const& pattern : c.patterns) {
-      auto const got  = rep->like(row_offsets, pattern, stream, mr);
+      auto const got  = rep->like(row_offsets, pattern, false, stream, mr);
       auto const want = cudf_like(strings->view(), pattern, stream);
       REQUIRE(got);
       auto const hits = to_host(want->view(), stream);
@@ -301,7 +312,76 @@ TEST_CASE("onpair like benchmark on string dumps", "[.onpair_like_bench]")
                  stream));
       }
       report("onpair codes",
-             median_ms([&] { return rep->like(row_offsets, pattern, stream, mr); }, stream));
+             median_ms([&] { return rep->like(row_offsets, pattern, false, stream, mr); }, stream));
+    }
+  }
+}
+
+// The pin path end to end on more than 2 GiB of chars: INT64 offsets, str_split's widened chars
+// and their padding, and the predicated decode answering LIKE from the codes.
+TEST_CASE("onpair_strings LIKE decode on large strings", "[.onpair_like_large]")
+{
+  if (no_gpu()) { return; }
+  char const* dir_env             = std::getenv("SIRIUS_ONPAIR_LIKE_DUMPS");
+  std::filesystem::path const dir = dir_env ? dir_env : "/tmp/strcmp/dump";
+  auto const path                 = dir / "o_comment.strings.bin";
+  if (!std::filesystem::exists(path)) { return; }
+  auto const d = read_dump(path);
+  // Repeat the dump past 2 GiB, then trim to a length that leaves widened-chars padding.
+  std::vector<std::int64_t> offsets{0};
+  std::vector<std::uint8_t> chars;
+  std::size_t const target = (std::size_t{5} << 29) + 3;
+  while (chars.size() < target) {
+    for (std::size_t r = 0; r + 1 < d.offsets.size() && chars.size() < target; ++r) {
+      chars.insert(chars.end(), d.chars.begin() + d.offsets[r], d.chars.begin() + d.offsets[r + 1]);
+      offsets.push_back(static_cast<std::int64_t>(chars.size()));
+    }
+  }
+  rmm::cuda_stream stream;
+  auto mr      = cudf::get_current_device_resource_ref();
+  auto const n = static_cast<cudf::size_type>(offsets.size() - 1);
+  rmm::device_buffer d_offsets(offsets.data(), offsets.size() * sizeof(std::int64_t), stream);
+  auto offsets_col = std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::INT64}, n + 1, std::move(d_offsets), rmm::device_buffer{}, 0);
+  rmm::device_buffer d_chars(chars.data(), chars.size(), stream);
+  auto strings = cudf::make_strings_column(n, std::move(offsets_col), std::move(d_chars), 0, {});
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(std::move(strings));
+  cudf::table const tbl(std::move(cols));
+
+  std::string const plan =
+    "input -> str_split -> offsets, chars\n"
+    "str_split.chars -> onpair_strings\n"
+    "str_split.offsets -> delta -> differences\n"
+    "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+  auto const ct    = simpatico::compress_with_plan(tbl.view(), plan, stream, mr);
+  auto const& tree = *ct.columns[0].plan_tree;
+  REQUIRE(simpatico::probe_column(tree).can_answer_like);
+  for (bool const negated : {false, true}) {
+    for (std::string const pattern : {"%special%requests%", "%requests", "furiously%"}) {
+      CAPTURE(pattern, negated);
+      simpatico::decode_predicate pred;
+      pred.like         = pattern;
+      pred.like_negated = negated;
+      std::string error;
+      auto const got = simpatico::decompress_column(tree, stream, mr, &error, &pred);
+      REQUIRE(got);
+      auto want = cudf_like(tbl.view().column(0), pattern, stream);
+      auto hits = to_host(want->view(), stream);
+      if (negated) {
+        for (auto& h : hits)
+          h ^= 1;
+      }
+      auto const answer = to_host(got->view(), stream);
+      std::size_t wrong = 0, first = answer.size();
+      for (std::size_t i = 0; i < answer.size(); ++i) {
+        if (answer[i] != hits[i]) {
+          ++wrong;
+          first = std::min(first, i);
+        }
+      }
+      CAPTURE(wrong, first, answer.size());
+      REQUIRE(wrong == 0);
     }
   }
 }

@@ -17,9 +17,12 @@
 #include <cudf/copying.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
+#include <cudf/strings/contains.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -712,7 +715,7 @@ cudf::column const* DecodeWalk::bind(NodeId consumer, ValueId value)
 std::unique_ptr<cudf::column> DecodeWalk::decode_leaf(compressed_representation const& rep,
                                                       NodeId nid)
 {
-  if (predicate_applies_to(nid)) {
+  if (predicate_applies_to(nid) && !pred->like) {
     if (auto const* dict = dynamic_cast<dictionary_compressed_representation const*>(&rep)) {
       if (auto hits = dict->decompress_predicate(*pred, frame)) {
         predicate_resolved = true;
@@ -746,6 +749,10 @@ std::unique_ptr<cudf::column> DecodeWalk::answer_from_codes(NodeId nid)
     auto const channel = node.channels.find(node.output_paths[port]);
     if (channel == node.channels.end() || !channel->second) return nullptr;
     offsets = std::move(terminal_entry(value, *channel->second));
+  }
+  if (pred->like) {
+    return chars->like(
+      offsets->view(), *pred->like, pred->like_negated, frame.stream(), frame.mr());
   }
   return chars->equal_any(offsets->view(), pred->equals_any, frame.stream(), frame.mr());
 }
@@ -939,7 +946,14 @@ std::unique_ptr<cudf::column> DecodeWalk::run()
   auto const* value = find_memo(key);
   if (!value) throw std::runtime_error("decode: input column was not reconstructed");
   std::unique_ptr<cudf::column> result;
-  if (pred && !predicate_resolved) {
+  if (pred && !predicate_resolved && pred->like) {
+    result = cudf::strings::like(
+      cudf::strings_column_view(value->view()), *pred->like, "", frame.stream(), frame.mr());
+    if (pred->like_negated) {
+      result = cudf::unary_operation(
+        result->view(), cudf::unary_operator::NOT, frame.stream(), frame.mr());
+    }
+  } else if (pred && !predicate_resolved) {
     auto const bool_type = cudf::data_type{cudf::type_id::BOOL8};
     for (auto const& text : pred->equals_any) {
       // Each needle waits for the stream while cuDF allocates its pinned validity buffer. Its
@@ -1536,8 +1550,9 @@ column_decode_caps probe_column(PlanTree const& tree)
   } else if (str_split_selection_root(tree)) {
     caps.compact_route = sc::decode_route::str_split;
   }
-  caps.can_answer_equality =
-    dictionary_value_root(tree) || string_aligned_chars(tree, root_value_producer(tree)) != nullptr;
+  bool const aligned_chars = string_aligned_chars(tree, root_value_producer(tree)) != nullptr;
+  caps.can_answer_equality = dictionary_value_root(tree) || aligned_chars;
+  caps.can_answer_like     = aligned_chars;
   return caps;
 }
 

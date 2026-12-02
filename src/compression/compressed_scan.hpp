@@ -155,6 +155,11 @@ struct pushdown_request {
     /// answers it off its key set, so the column arrives as the BOOL8 ANSWER
     /// rather than its declared type (see @ref pushdown_outcome::predicate_columns).
     std::vector<std::string> equals_any;
+    /// Set ⇒ this column's whole filter is `value [NOT] LIKE like` instead, answered the same
+    /// way by a str_split over `onpair_strings` chars. Such a chunk decodes plainly: the fused
+    /// row selection carries no LIKE source.
+    std::optional<std::string> like;
+    bool like_negated = false;
     /// Row-restricting bounds on this column, evaluated while it decodes.
     std::optional<decode_range> range;
     /// Join filters to test this column against while it decodes. Dynamic:
@@ -163,7 +168,7 @@ struct pushdown_request {
 
     [[nodiscard]] bool empty() const noexcept
     {
-      return equals_any.empty() && !range.has_value() && membership.empty();
+      return equals_any.empty() && !like.has_value() && !range.has_value() && membership.empty();
     }
   };
 

@@ -389,6 +389,7 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::equal_any(
   if (lit_codes.empty()) { lit_codes.push_back(0); }  // only empty literals
   rmm::device_buffer d_codes(
     lit_codes.data(), lit_codes.size() * sizeof(std::uint16_t), stream, mr);
+  stream.sync();  // as in like(): the pageable sources are freed on return
   dd::code_literals const list{static_cast<std::uint32_t const*>(d_bytes.data()),
                                static_cast<std::uint32_t const*>(d_first.data()),
                                static_cast<std::uint16_t const*>(d_codes.data()),
@@ -406,6 +407,7 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::equal_any(
 std::unique_ptr<cudf::column> onpair_compressed_representation::like(
   cudf::column_view offsets,
   std::string_view pattern,
+  bool negated,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr) const
 {
@@ -414,8 +416,12 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::like(
       (id != cudf::type_id::INT32 && id != cudf::type_id::INT64)) {
     return nullptr;
   }
-  auto const fa = build_like_automaton(pattern);
+  auto fa = build_like_automaton(pattern);
   if (!fa) { return nullptr; }
+  if (negated) {
+    for (auto& a : fa->accept)
+      a ^= 1;
+  }
   auto const n_rows = static_cast<cudf::size_type>(offsets.size() - 1);
   auto result       = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::BOOL8},
                                                n_rows,
@@ -450,6 +456,9 @@ std::unique_ptr<cudf::column> onpair_compressed_representation::like(
   }
   rmm::device_buffer d_next(next.data(), next.size(), stream, mr);
   rmm::device_buffer d_accept(fa->accept.data(), fa->accept.size(), stream, mr);
+  // The uploads read pageable host memory that is freed on return; with coherent host
+  // access the copy may still be reading it.
+  stream.sync();
   dd::code_automaton const automaton{static_cast<std::uint8_t const*>(d_next.data()),
                                      static_cast<std::uint8_t const*>(d_accept.data()),
                                      n_codes,

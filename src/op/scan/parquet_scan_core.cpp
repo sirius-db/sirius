@@ -1062,7 +1062,8 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
                                                           filter_only);
       for (auto const batch_pos : _plan->filter_only_batch_positions()) {
         auto const primary_idx = _plan->data_columns.at(batch_pos).primary_idx;
-        if (_filter_analysis.equality_sets.count(primary_idx)) {
+        if (_filter_analysis.equality_sets.count(primary_idx) ||
+            _filter_analysis.like_patterns.count(primary_idx)) {
           answerable_positions.insert(batch_pos);
         }
       }

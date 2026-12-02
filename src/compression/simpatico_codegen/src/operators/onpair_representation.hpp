@@ -156,9 +156,10 @@ struct onpair_compressed_representation : standalone_compressed_representation {
   /// BOOL8 per row: whether row r, as for equal_any, matches the SQL LIKE @p pattern
   /// (no escape character), from the codes alone. Takes patterns of literals separated by
   /// '%' and returns nullptr for any other, such as one holding '_'. Needs a string_aligned
-  /// encoding.
+  /// encoding. @p negated answers NOT LIKE.
   std::unique_ptr<cudf::column> like(cudf::column_view offsets,
                                      std::string_view pattern,
+                                     bool negated,
                                      ::cuda::stream_ref stream,
                                      rmm::device_async_resource_ref mr) const;
 

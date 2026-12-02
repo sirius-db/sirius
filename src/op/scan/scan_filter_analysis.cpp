@@ -117,6 +117,65 @@ bool collect_equality_values(duckdb::Expression const& expr, std::vector<std::st
   return false;
 }
 
+/// The LIKE pattern of a `~~` / `!~~` / contains / prefix / suffix call on the filtered
+/// column against a string constant, or nullopt. A contains / prefix / suffix literal
+/// holding a wildcard has no '%'-only pattern and is refused, as is `_` anywhere.
+std::optional<like_answer> like_of_function(duckdb::BoundFunctionExpression const& fn)
+{
+  auto const& children = fn.GetChildren();
+  if (children.size() != 2 || !is_filter_reference(*children[0]) ||
+      children[1]->GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) {
+    return std::nullopt;
+  }
+  auto const& value = children[1]->Cast<duckdb::BoundConstantExpression>().GetValue();
+  if (value.IsNull() || value.type().id() != duckdb::LogicalTypeId::VARCHAR) {
+    return std::nullopt;
+  }
+  auto const& text = duckdb::StringValue::Get(value);
+  if (text.find('_') != std::string::npos) { return std::nullopt; }
+  auto const name = fn.Function().GetName().GetIdentifierName();
+  if (name == "~~" || name == "!~~") { return like_answer{text, name == "!~~"}; }
+  if (text.find('%') != std::string::npos) { return std::nullopt; }
+  if (name == "contains") { return like_answer{"%" + text + "%", false}; }
+  if (name == "prefix") { return like_answer{text + "%", false}; }
+  if (name == "suffix") { return like_answer{"%" + text, false}; }
+  return std::nullopt;
+}
+
+/// The LIKE answer of @p expr when it is wholly one LIKE-family test on the filtered column,
+/// under any number of NOTs and with an ANDed IS NOT NULL absorbed (the test rejects nulls).
+std::optional<like_answer> collect_like(duckdb::Expression const& expr)
+{
+  using duckdb::ExpressionType;
+  if (expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_FUNCTION) {
+    return like_of_function(expr.Cast<duckdb::BoundFunctionExpression>());
+  }
+  if (expr.GetExpressionType() == ExpressionType::OPERATOR_NOT &&
+      expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_OPERATOR) {
+    auto const& children = expr.Cast<duckdb::BoundOperatorExpression>().GetChildren();
+    if (children.size() != 1) { return std::nullopt; }
+    auto inner = collect_like(*children[0]);
+    if (inner) { inner->negated = !inner->negated; }
+    return inner;
+  }
+  if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND &&
+      expr.GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONJUNCTION) {
+    std::optional<like_answer> found;
+    for (auto const& child : expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
+      if (child->GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL &&
+          child->GetExpressionClass() == duckdb::ExpressionClass::BOUND_OPERATOR) {
+        auto const& args = child->Cast<duckdb::BoundOperatorExpression>().GetChildren();
+        if (args.size() == 1 && is_filter_reference(*args[0])) { continue; }
+      }
+      if (found) { return std::nullopt; }
+      found = collect_like(*child);
+      if (!found) { return std::nullopt; }
+    }
+    return found;
+  }
+  return std::nullopt;
+}
+
 //===----------------------------------------------------------------------===//
 // Numeric ranges
 //===----------------------------------------------------------------------===//
@@ -475,6 +534,8 @@ scan_filter_analysis analyze_scan_filters(
       std::vector<std::string> values;
       if (collect_equality_values(*filter.expr, values) && !values.empty()) {
         result.equality_sets.emplace(primary_idx, std::move(values));
+      } else if (auto like = collect_like(*filter.expr)) {
+        result.like_patterns.emplace(primary_idx, std::move(*like));
       }
     }
 
@@ -501,10 +562,11 @@ scan_filter_analysis analyze_scan_filters(
   }
 
   SIRIUS_LOG_DEBUG(
-    "TABLE_SCAN filter analysis: {} range(s), {} equality set(s), "
+    "TABLE_SCAN filter analysis: {} range(s), {} equality set(s), {} LIKE pattern(s), "
     "ranges_cover_whole_filter={}",
     result.ranges.size(),
     result.equality_sets.size(),
+    result.like_patterns.size(),
     result.ranges_cover_whole_filter);
   return result;
 }
@@ -514,7 +576,9 @@ sirius::pushdown_request build_pushdown_request(scan_filter_analysis const& anal
                                                 std::optional<std::size_t> output_prefix_width)
 {
   sirius::pushdown_request request;
-  if (analysis.equality_sets.empty() && analysis.ranges.empty()) { return request; }
+  if (analysis.equality_sets.empty() && analysis.like_patterns.empty() && analysis.ranges.empty()) {
+    return request;
+  }
 
   request.columns.resize(primary_index_by_slot.size());
   bool any = false;
@@ -524,6 +588,12 @@ sirius::pushdown_request build_pushdown_request(scan_filter_analysis const& anal
         it != analysis.equality_sets.end()) {
       request.columns[slot].equals_any = it->second;
       any                              = true;
+    }
+    if (auto const it = analysis.like_patterns.find(primary_idx);
+        it != analysis.like_patterns.end()) {
+      request.columns[slot].like         = it->second.pattern;
+      request.columns[slot].like_negated = it->second.negated;
+      any                                = true;
     }
     if (auto const it = analysis.ranges.find(primary_idx); it != analysis.ranges.end()) {
       request.columns[slot].range = it->second;

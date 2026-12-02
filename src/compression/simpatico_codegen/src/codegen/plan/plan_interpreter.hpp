@@ -229,6 +229,10 @@ struct column_decode_caps {
   /// comparison.
   bool can_answer_equality = false;
 
+  /// The plan answers a LIKE predicate from codes: a str_split whose chars are an
+  /// `onpair_strings` leaf.
+  bool can_answer_like = false;
+
   /// The root decodes into a lane of at most 64 bits. The range ballot compares in int64, so a
   /// wider lane (DECIMAL128) can decode compacted but cannot ballot a range.
   bool range_comparable_lane = true;
