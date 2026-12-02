@@ -760,6 +760,23 @@ std::unique_ptr<op::operator_data> meld_unit::execute(
 {
   auto const& batches = dynamic_cast<op::pipelineable_operator_data const&>(input);
   std::vector<std::shared_ptr<cucascade::data_batch>> answers;
+  if (!_build_column_names.empty()) {
+    auto const& pair = batches.get_read_only_batches();
+    if (pair.size() != 2) {
+      throw internal_exception("a unit that joins runs over a probe and a build batch, not {}",
+                               pair.size());
+    }
+    auto* space   = pair[0].get_memory_space();
+    auto table_of = [](cucascade::read_only_data_batch const& batch) {
+      return batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
+    };
+    answers.push_back(make_data_batch(
+      run(table_of(pair[0]), table_of(pair[1]), stream, space->get_default_allocator()),
+      *space,
+      stream,
+      telemetry));
+    return std::make_unique<op::pipelineable_operator_data>(answers);
+  }
   for (auto const& batch : batches.get_read_only_batches()) {
     auto* space = batch.get_memory_space();
     if (!space) { continue; }

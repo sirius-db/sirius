@@ -59,6 +59,10 @@
 #include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#ifdef SIRIUS_WITH_MELD_UNITS
+#include "meld/meld_unit.hpp"
+#endif
+
 #include <rmm/cuda_device.hpp>
 #include <rmm/error.hpp>
 
@@ -2541,6 +2545,9 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                                   ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius_physical_hash_join::execute"};
+#ifdef SIRIUS_WITH_MELD_UNITS
+  if (meld) { return meld->execute(input_data, stream, batch_telemetry()); }
+#endif
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
 

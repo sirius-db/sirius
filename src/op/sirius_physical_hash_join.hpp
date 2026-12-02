@@ -59,6 +59,10 @@
 
 namespace sirius {
 
+namespace meld {
+class meld_unit;
+}  // namespace meld
+
 namespace pipeline {
 class sirius_pipeline;
 class sirius_meta_pipeline;
@@ -262,6 +266,10 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
 
   //! DuckDB's `mark_types` of a MARK join; empty for other join types
   duckdb::vector<sirius::logical_type> delim_types;
+
+  /// When set, answers the rows in place of this join and the filters and projections it absorbed
+  /// above it, from each pair of probe and build batches (see meld::place_meld_units).
+  std::shared_ptr<meld::meld_unit const> meld;
 
   mutable bool unique_build_keys = false;
 
