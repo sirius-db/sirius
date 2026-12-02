@@ -559,6 +559,11 @@ void iceberg_gpu_ingestible::build_delete_key_map(
         bucket != scanned_by_basename.end()) {
       for (auto const index : bucket->second) {
         if (!same_data_file(key_stripped, stripped[index])) { continue; }
+        // Two data files whose paths end in one another are not one file spelled two ways.
+        if (legacy &&
+            different_data_files(key_stripped, stripped[index], legacy->exact_data_files)) {
+          continue;
+        }
         if (match != nullptr) {
           throw duckdb::NotImplementedException(
             "iceberg table '{}': delete file entry '{}' matches more than one scanned data file, "

@@ -245,6 +245,8 @@ struct physical_check_counters {
   std::atomic<uint64_t> arrow_batches_imported{0}, arrow_rows_imported{0};
   std::atomic<uint64_t> arrow_schema_drift_refusals{0};
   std::atomic<uint64_t> iceberg_manifest_walks{0};
+  // Manifests delete discovery reads again: each that lists a position delete, and each data
+  // manifest when a position delete is stored under a partition.
   std::atomic<uint64_t> iceberg_dv_manifest_reads{0};
   std::atomic<uint64_t> iceberg_delete_payload_loads{0};
   // Data-file entries whose key bounds an equality-delete plan kept, whether or not its read of
@@ -511,17 +513,6 @@ struct iceberg_equality_plan {
   std::unordered_map<int32_t, key> keys;
 };
 
-// Data sequence numbers that order a table's position deletes, Parquet files and deletion
-// vectors alike, against its data files: a delete applies to the data files it names whose
-// number is not greater than its own.
-struct position_delete_order {
-  // One per Parquet position-delete entry of the inventory, in that order.
-  std::vector<int64_t> delete_files;
-  // The live data files newer than the oldest live position delete, by manifest path without a
-  // `file:` scheme. A delete applies to every other data file it names.
-  std::unordered_map<std::string, int64_t> newer_data_files;
-};
-
 // The live metadata rows stay owned by one scan node until Iceberg lowering.
 // S3 populates this from the single inventory query.
 struct iceberg_delete_inventory {
@@ -537,8 +528,6 @@ struct iceberg_delete_inventory {
   std::vector<entry> entries;
   // Present only when the snapshot has live equality deletes and they were planned.
   std::optional<iceberg_equality_plan> equality;
-  // Present when the snapshot has live position deletes and the plan gate ordered them.
-  std::optional<position_delete_order> position_order;
   /// What iceberg_metadata() read these entries by: a path, or a quoted catalog table name.
   std::string table;
 };
