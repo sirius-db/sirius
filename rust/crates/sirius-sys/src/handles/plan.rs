@@ -101,13 +101,14 @@ impl Schema {
 }
 
 impl PlanNode {
-    /// Create a local Parquet scan using a native-byte path and an explicit schema.
-    pub fn scan_parquet(path: &[u8], schema: &Schema) -> Result<Self, Error> {
+    /// Describe a local path or S3 object using the supplied location bytes and schema.
+    /// See [`c_api::sirius_plan_scan_parquet`] for URI and preparation rules.
+    pub fn scan_parquet(location: &[u8], schema: &Schema) -> Result<Self, Error> {
         // SAFETY: the immutable borrowed bytes and schema live through the call.
         factory(|out, err| unsafe {
             c_api::sirius_plan_scan_parquet(
-                path.as_ptr().cast(),
-                path.len(),
+                location.as_ptr().cast(),
+                location.len(),
                 schema.0.as_ptr(),
                 out,
                 err,

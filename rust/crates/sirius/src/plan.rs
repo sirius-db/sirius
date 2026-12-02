@@ -1,8 +1,8 @@
-//! Construct and inspect immutable plans for local Parquet scans and filters.
+//! Construct and inspect immutable plans for Parquet scans and filters.
 //!
-//! Supply the file's schema, build expressions from a scan's columns, then finish
-//! the plan with [`Plan::from_root`]. This requires neither file access nor a GPU.
-//! Construction checks types and input scopes. Binding the file and checking engine
+//! Supply the source schema, build expressions from a scan's columns, then finish
+//! the plan with [`Plan::from_root`]. Construction requires no file or network access and no GPU.
+//! It checks types and input scopes. Opening the source and checking engine
 //! support belong to preparation.
 
 use sirius_sys::{
@@ -31,7 +31,7 @@ use std::path::Path;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PlanError {
-    /// Invalid field, local path, expression, scope, or operator argument.
+    /// Invalid field, scan location, expression, scope, or operator argument.
     InvalidArgument(String),
     /// The bindings or native library could not allocate required storage.
     AllocationFailure(String),
@@ -223,7 +223,8 @@ impl Schema {
     ///
     /// # Panics
     ///
-    /// Panics if the native library reports success with a null handle.
+    /// Panics if the native library reports success with a null handle. Debug builds
+    /// also panic if it returns a handle on failure.
     ///
     /// # Examples
     ///
@@ -314,28 +315,33 @@ impl Schema {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PlanNodeKind {
-    /// A scan of a single local Parquet file.
+    /// A scan of one Parquet source (a local file or an S3 object).
     ParquetScan,
     /// A predicate applied to one input node.
     Filter,
 }
 
 impl PlanNode {
-    /// Describe a scan of one local Parquet file with the supplied output schema.
-    /// The caller may obtain the schema from Parquet metadata or already know it.
-    /// Construction copies the literal path, retains the schema and leaves the file unopened.
-    /// Relative paths are resolved at preparation time. Glob characters are literal.
+    /// Describe a scan of a local Parquet file or an S3 object with an explicit schema.
+    /// Construction copies the location and retains the schema. Opening the source and
+    /// checking its schema are deferred to future preparation. Relative paths use the
+    /// working directory at preparation time. Descriptions redact accepted S3 URIs and
+    /// display local paths with escaping. A leading space or quote makes an S3-looking
+    /// location a literal local path.
+    /// See [the C API](sirius_sys::c_api::sirius_plan_scan_parquet) for the accepted
+    /// URI grammar and preparation restrictions.
     ///
     /// # Errors
     ///
-    /// Returns [`PlanError::InvalidArgument`] for an empty path, a NUL byte, or a URI
-    /// scheme prefix. Use `./data:1.parquet` for a local filename shaped like a URI.
-    /// On non-Unix platforms the path must also be representable as UTF-8.
+    /// Returns [`PlanError::InvalidArgument`] for an empty location, an embedded NUL,
+    /// a malformed S3 URI, or an unsupported scheme. Use `./data:1.parquet` for a
+    /// local filename with a scheme-shaped prefix.
     /// See [`PlanError`] for other failures.
     ///
     /// # Panics
     ///
-    /// Panics if the native library reports success with a null handle.
+    /// Panics if the native library reports success with a null handle. Debug builds
+    /// also panic if it returns a handle on failure.
     ///
     /// # Examples
     ///
@@ -351,8 +357,8 @@ impl PlanNode {
     /// assert_eq!(scan.schema().field(0)?.name, "id");
     /// # Ok::<(), sirius::PlanError>(())
     /// ```
-    pub fn scan_parquet(path: impl AsRef<Path>, schema: &Schema) -> Result<Self, PlanError> {
-        let path = path.as_ref();
+    pub fn scan_parquet(location: impl AsRef<Path>, schema: &Schema) -> Result<Self, PlanError> {
+        let path = location.as_ref();
         #[cfg(unix)]
         let path = {
             use std::os::unix::ffi::OsStrExt;
@@ -377,7 +383,8 @@ impl PlanNode {
     ///
     /// # Panics
     ///
-    /// Panics if the native library reports success with a null handle.
+    /// Panics if the native library reports success with a null handle. Debug builds
+    /// also panic if it returns a handle on failure.
     ///
     /// # Examples
     ///
@@ -408,7 +415,8 @@ impl PlanNode {
     ///
     /// # Panics
     ///
-    /// Panics if the native library reports success with a null handle.
+    /// Panics if the native library reports success with a null handle. Debug builds
+    /// also panic if it returns a handle on failure.
     ///
     /// # Examples
     ///
@@ -536,7 +544,8 @@ impl Expression {
     ///
     /// # Panics
     ///
-    /// Panics if the native library reports success with a null handle.
+    /// Panics if the native library reports success with a null handle. Debug builds
+    /// also panic if it returns a handle on failure.
     ///
     /// # Examples
     ///
@@ -560,7 +569,8 @@ impl Expression {
     ///
     /// # Panics
     ///
-    /// Panics if the native library reports success with a null handle.
+    /// Panics if the native library reports success with a null handle. Debug builds
+    /// also panic if it returns a handle on failure.
     ///
     /// # Examples
     ///
@@ -589,7 +599,8 @@ impl Expression {
     ///
     /// # Panics
     ///
-    /// Panics if the native library reports success with a null handle.
+    /// Panics if the native library reports success with a null handle. Debug builds
+    /// also panic if it returns a handle on failure.
     ///
     /// # Examples
     ///
@@ -654,7 +665,8 @@ impl Plan {
     ///
     /// # Panics
     ///
-    /// Panics if the native library reports success with a null handle.
+    /// Panics if the native library reports success with a null handle. Debug builds
+    /// also panic if it returns a handle on failure.
     ///
     /// # Examples
     ///
@@ -698,7 +710,9 @@ impl Plan {
     pub fn root(&self) -> PlanNode {
         PlanNode(self.0.root())
     }
-    /// Borrow the plan's human-readable diagnostic text. Names and paths are escaped.
+    /// Borrow the plan's human-readable diagnostic text. Names and local paths are escaped.
+    /// Accepted S3 URIs appear as `s3://<redacted>`. A local path such as
+    /// `./s3://bucket/key` stays visible. See [`PlanNode::scan_parquet`] for location rules.
     /// The format can change between releases. Use [`Self::root`] for structured inspection.
     ///
     /// # Panics

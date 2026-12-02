@@ -22,7 +22,22 @@ fn retained_children_and_schema_survive_their_parents() {
     assert_eq!(predicate.data_type(), DataType::Boolean);
     assert!(predicate.nullable());
     let plan = Plan::from_root(&scan.filter(&predicate).unwrap()).unwrap();
-    assert!(plan.describe().contains("missing.parquet"));
+    let description = plan.describe();
+    assert!(description.contains("missing.parquet"));
+    // Resolve the printer's labels so this checks operand order independently of numbering.
+    let expression_label = |value| {
+        description
+            .lines()
+            .find_map(|line| line.strip_suffix(value))
+            .expect("expression definition in plan description")
+    };
+    let column = expression_label(" = $0");
+    let literal = expression_label(" = 10");
+    let comparison = format!(" = {column} > {literal}");
+    assert!(
+        description.lines().any(|line| line.ends_with(&comparison)),
+        "{description}"
+    );
     let root = plan.root();
     drop((plan, predicate, rhs, scan, schema));
     assert_eq!(root.kind(), PlanNodeKind::Filter);
@@ -58,4 +73,25 @@ fn columns_are_scoped_to_the_node_that_created_them() {
     assert!(
         matches!(right.filter(&predicate), Err(PlanError::InvalidArgument(message)) if !message.is_empty())
     );
+}
+
+#[test]
+fn s3_scans_redact_the_location_and_reject_unsupported_schemes() {
+    let schema = Schema::new(&[Field {
+        name: "id",
+        data_type: DataType::Int64,
+        nullable: false,
+    }])
+    .unwrap();
+    let scan = PlanNode::scan_parquet("S3://probe-bucket/data.parquet", &schema).unwrap();
+    let plan = Plan::from_root(&scan).unwrap();
+    let description = plan.describe();
+    assert!(description.contains("s3://<redacted>"));
+    assert!(!description.contains("probe-bucket"));
+    assert!(!description.contains("data.parquet"));
+
+    let error =
+        PlanNode::scan_parquet("https://probe-bucket/rejected-key.parquet", &schema).unwrap_err();
+    assert!(matches!(error, PlanError::InvalidArgument(message)
+        if !message.is_empty() && !message.contains("probe-bucket") && !message.contains("rejected-key.parquet")));
 }
