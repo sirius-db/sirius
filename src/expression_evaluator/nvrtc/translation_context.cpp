@@ -1029,14 +1029,12 @@ register_value translation_context::produce_cast(sirius::ast::cast const& expr)
     if (src_type.id() == dst_type.id()) {
       emit_reg_val_assign(dst_str, var_name, c);
     } else if (src_type.id() == cudf::type_id::TIMESTAMP_DAYS) {
-      call(format("eval_cast_date_to_timestamp<{}LL>({})",
-                  timestamp_ticks_per_second(dst_type.id()) * 86'400LL,
-                  c));
+      call(format(
+        "eval_cast_date_to_timestamp<{}LL>({})", timestamp_ticks_per_second(dst_type.id()), c));
       op_can_ovf = true;
     } else if (dst_type.id() == cudf::type_id::TIMESTAMP_DAYS) {
-      call(format("eval_cast_timestamp_to_date<{}LL>({})",
-                  timestamp_ticks_per_second(src_type.id()) * 86'400LL,
-                  c));
+      call(format(
+        "eval_cast_timestamp_to_date<{}LL>({})", timestamp_ticks_per_second(src_type.id()), c));
       op_can_ovf = true;
     } else {
       std::int64_t const src_tps = timestamp_ticks_per_second(src_type.id());
@@ -1336,19 +1334,17 @@ register_value translation_context::produce_date_trunc(sirius::ast::function_cal
   if (ret_type == src_type) {
     emit_reg_val_assign(type_str, var_name, trunc_var);
   } else if (src_type.id() == cudf::type_id::TIMESTAMP_DAYS) {
-    emit_reg_val_assign(
-      type_str,
-      var_name,
-      format("eval_cast_ts_scale_up<{0}LL>(reg_val<int64_t>{{static_cast<int64_t>({1}.val), "
-             "{1}.valid, {1}.overflow}})",
-             timestamp_ticks_per_second(ret_type.id()) * 86'400LL,
-             trunc_var));
+    emit_reg_val_assign(type_str,
+                        var_name,
+                        format("eval_cast_date_to_timestamp<{}LL>({})",
+                               timestamp_ticks_per_second(ret_type.id()),
+                               trunc_var));
     op_can_ovf = true;
   } else if (ret_type.id() == cudf::type_id::TIMESTAMP_DAYS) {
     emit_reg_val_assign(type_str,
                         var_name,
                         format("eval_cast_timestamp_to_date<{}LL>({})",
-                               timestamp_ticks_per_second(src_type.id()) * 86'400LL,
+                               timestamp_ticks_per_second(src_type.id()),
                                trunc_var));
     op_can_ovf = true;
   } else {

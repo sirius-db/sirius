@@ -493,6 +493,9 @@ For a DATE input, every GPU-supported unit is a day or finer, so truncation does
 the date. The evaluator converts it to a `TIMESTAMP` with `cast_date_to_timestamp`, which
 preserves infinities. For a TIMESTAMP input, it uses `cudf::datetime::floor_datetimes` to
 round to the requested unit.
+An `nvrtc_jit` kernel returns an infinite input, DATE or timestamp, as the infinity of its
+result type, as DuckDB does; `floor_datetimes` truncates an infinite timestamp like any other
+value.
 
 `in_list` covers the full numeric set (INT8–INT64, UINT8–UINT64, BOOL8, FLOAT, DOUBLE, DECIMAL32/64/128, all TIMESTAMP precisions, DATE) plus VARCHAR. BOOL8 dispatches via `uint8_t` because `std::vector<bool>::data()` is deleted. `x IN (a, b)` follows SQL semantics: TRUE on any match, otherwise NULL if `x` or any list entry is NULL, otherwise FALSE; NOT IN negates that.
 
@@ -543,6 +546,12 @@ with ties away from the epoch, and like DuckDB they fail a cast to TIMESTAMP_S o
 whose rounded value does not convert back to a microsecond timestamp, which happens within
 0.28 s of either end of the range for seconds and within 0.31 ms for milliseconds; TRY_CAST
 returns NULL there.
+A TIMESTAMP_NS cast to DATE takes the date of the value rounded to microseconds, as DuckDB does,
+so `23:59:59.9999995` is the next day.
+
+DuckDB has no cast from TIMESTAMP_NS to TIMESTAMP_S (CAST raises, TRY_CAST returns NULL for
+every row). Expression translation declines it, so the query falls back at plan time under
+every strategy.
 
 `finite_mask()` returns a nullable boolean column for DATE or any timestamp
 precision. Both checked conversion and millisecond/microsecond extraction use it,

@@ -217,3 +217,34 @@ TEST_CASE_METHOD(NvrtcCastFixture,
   expect_error_matches_cpu("SELECT id, CAST(ts AS TIMESTAMP_MS) FROM stamps;",
                            execution_path::cpu_replay);
 }
+
+TEST_CASE_METHOD(NvrtcCastFixture,
+                 "nvrtc_jit casts TIMESTAMP_NS and truncates infinite timestamps like DuckDB",
+                 "[integration][gpu_execution][nvrtc_jit][cast][timestamp_ns][date_trunc]")
+{
+  // DuckDB takes the date of a TIMESTAMP_NS from its value rounded to microseconds, so rows 1, 2
+  // and 4 fall on the day after the one their nanoseconds are in.
+  run_ok(
+    "CREATE TABLE stamps AS SELECT id, make_timestamp_ns(ns) AS ns, make_timestamp(ns // 1000) AS"
+    " us, DATE '2020-01-01' + id AS d FROM (VALUES"
+    " (0, 86399999999499), (1, 86399999999500), (2, -499), (3, -500), (4, -86400000000499),"
+    " (5, -86400000000500), (6, 1700000000123456789), (7, 499500), (8, -499500)) v(id, ns)"
+    " UNION ALL SELECT 9, 'infinity'::TIMESTAMP_NS, 'infinity'::TIMESTAMP, 'infinity'::DATE"
+    " UNION ALL SELECT 10, '-infinity'::TIMESTAMP_NS, '-infinity'::TIMESTAMP, '-infinity'::DATE"
+    " UNION ALL SELECT 11, NULL, NULL, NULL;");
+  start_gpu();
+
+  expect_result_matches_cpu(
+    "SELECT id, CAST(ns AS DATE), CAST(ns AS TIMESTAMP), CAST(ns AS TIMESTAMP_MS) FROM stamps;",
+    execution_path::gpu);
+  // An infinite timestamp truncates to itself.
+  expect_result_matches_cpu(
+    "SELECT id, date_trunc('day', us), date_trunc('hour', us), date_trunc('second', us),"
+    " date_trunc('hour', ns), date_trunc('day', d) FROM stamps;",
+    execution_path::gpu);
+  // DuckDB has no cast from TIMESTAMP_NS to TIMESTAMP_S.
+  expect_error_matches_cpu("SELECT id, CAST(ns AS TIMESTAMP_S) FROM stamps;",
+                           execution_path::plan_time_fallback);
+  expect_result_matches_cpu("SELECT id, TRY_CAST(ns AS TIMESTAMP_S) FROM stamps;",
+                            execution_path::plan_time_fallback);
+}

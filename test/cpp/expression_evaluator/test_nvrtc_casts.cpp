@@ -467,6 +467,30 @@ TEST_CASE(
       CHECK(out_vals[1] == 100'000'000LL);
       CHECK(out_vals[3] == ts_inf);
     }
+
+    // 5. TIMESTAMP_NS -> DATE takes the date of the value rounded to microseconds
+    {
+      constexpr std::int64_t ns_per_day = 86'400'000'000'000LL;
+      auto const date_inf               = std::numeric_limits<std::int32_t>::max();
+      std::vector<std::int64_t> ns_vals = {ns_per_day - 501,
+                                           ns_per_day - 500,
+                                           -499,
+                                           -500,
+                                           -ns_per_day - 499,
+                                           -ns_per_day - 500,
+                                           ts_inf,
+                                           -ts_inf};
+      auto col_ns                       = make_bulk_column<std::int64_t>(
+        cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, ns_vals, {}, stream, mr);
+      cudf::table_view tv{{col_ns->view()}};
+
+      auto expr = make_cast(make_ref_typed(0, ts_ns_t), logical_type::make(type_id::DATE), false);
+      exp_executor jit_exec(*expr, mr, stream, nvrtc_policy);
+      auto const out = jit_exec.evaluate(tv);
+      CHECK(out->view().column(0).null_count() == 0);
+      CHECK(copy_column_to_host<std::int32_t>(out->view().column(0)) ==
+            std::vector<std::int32_t>{0, 1, 0, -1, -1, -2, date_inf, -date_inf});
+    }
   }
 }
 

@@ -26,11 +26,12 @@
  *   - fine -> coarse precision (@c eval_cast_ts_round_down): round to the nearest coarse tick with
  *     ties away from the epoch, for every pair (ns -> us, us -> ms, us -> s, ...). A result in
  *     seconds or milliseconds that does not convert back to a microsecond timestamp is poisoned;
- *   - TIMESTAMP -> DATE (@c eval_cast_timestamp_to_date): floor, so 1969-12-31 23:00 is 1969-12-31;
+ *   - TIMESTAMP -> DATE (@c eval_cast_timestamp_to_date): floor, so 1969-12-31 23:00 is 1969-12-31.
+ *     Nanoseconds round to microseconds first;
  *   - @c date_trunc result reconciliation (@c eval_cast_ts_scale_down): floor division. It is only
  *     applied to values already truncated to a whole unit of the coarser type, so no rounding
  *     decision is involved.
- * @note +/-infinity (INT64_MAX and INT64_MIN) pass through every conversion unchanged.
+ * @note +/-infinity (INT64_MAX and -INT64_MAX) pass through every conversion unchanged.
  *
  * Fragment 6 of the NVRTC expression evaluator device runtime.
  */
@@ -38,19 +39,21 @@
 using extract_component = sirius::nvrtc::abi::extract_component;
 
 //===----------DATE <-> TIMESTAMP CASTS----------===//
-template <int64_t Scale>
+template <int64_t TicksPerSecond>
 __device__ __forceinline__ reg_val<int64_t> eval_cast_date_to_timestamp(reg_val<int32_t> in)
 {
   if (!in.valid || in.overflow) { return reg_val<int64_t>{0, in.valid, in.overflow}; }
   constexpr int32_t date_inf       = limits<int32_t>::max();
   constexpr int64_t ts_inf         = limits<int64_t>::max();
+  constexpr int64_t ticks_per_day  = TicksPerSecond * 86400LL;
   constexpr int64_t micros_per_day = 86400000000LL;
-  constexpr int64_t max_days       = ts_inf / (Scale > micros_per_day ? Scale : micros_per_day);
-  int32_t const day                = in.val;
+  constexpr int64_t max_days =
+    ts_inf / (ticks_per_day > micros_per_day ? ticks_per_day : micros_per_day);
+  int32_t const day = in.val;
   if (day == date_inf) { return reg_val<int64_t>{ts_inf, true, false}; }
   if (day == -date_inf) { return reg_val<int64_t>{-ts_inf, true, false}; }
   if (day < -max_days || day > max_days) { return reg_val<int64_t>{0, true, true}; }
-  return reg_val<int64_t>{static_cast<int64_t>(day) * Scale, true, false};
+  return reg_val<int64_t>{static_cast<int64_t>(day) * ticks_per_day, true, false};
 }
 
 template <int64_t Scale>
@@ -101,21 +104,30 @@ __device__ __forceinline__ reg_val<int64_t> eval_cast_ts_scale_down(reg_val<int6
   return reg_val<int64_t>{q, true, false};
 }
 
-template <int64_t Scale>
+template <int64_t TicksPerSecond>
 __device__ __forceinline__ reg_val<int32_t> eval_cast_timestamp_to_date(reg_val<int64_t> in)
 {
-  if (!in.valid || in.overflow) { return reg_val<int32_t>{0, in.valid, in.overflow}; }
-  constexpr int32_t date_inf = limits<int32_t>::max();
-  constexpr int64_t ts_inf   = limits<int64_t>::max();
-  int64_t const t            = in.val;
-  if (t == ts_inf) { return reg_val<int32_t>{date_inf, true, false}; }
-  if (t == -ts_inf) { return reg_val<int32_t>{-date_inf, true, false}; }
-  int64_t const days = (t >= 0) ? (t / Scale) : ((t - Scale + 1LL) / Scale);
-  if (days < static_cast<int64_t>(limits<int32_t>::lowest()) ||
-      days >= static_cast<int64_t>(date_inf)) {
-    return reg_val<int32_t>{0, true, true};
+  constexpr int64_t micros_per_second = sirius::nvrtc::abi::microsecond_ticks_per_second();
+  if constexpr (TicksPerSecond > micros_per_second) {
+    // DuckDB takes the date of the microsecond timestamp, so 23:59:59.9999995 is the next day.
+    return eval_cast_timestamp_to_date<micros_per_second>(
+      eval_cast_ts_round_down<TicksPerSecond, micros_per_second>(in));
+  } else {
+    if (!in.valid || in.overflow) { return reg_val<int32_t>{0, in.valid, in.overflow}; }
+    constexpr int64_t ticks_per_day = TicksPerSecond * 86400LL;
+    constexpr int32_t date_inf      = limits<int32_t>::max();
+    constexpr int64_t ts_inf        = limits<int64_t>::max();
+    int64_t const t                 = in.val;
+    if (t == ts_inf) { return reg_val<int32_t>{date_inf, true, false}; }
+    if (t == -ts_inf) { return reg_val<int32_t>{-date_inf, true, false}; }
+    int64_t const days =
+      (t >= 0) ? (t / ticks_per_day) : ((t - ticks_per_day + 1LL) / ticks_per_day);
+    if (days < static_cast<int64_t>(limits<int32_t>::lowest()) ||
+        days >= static_cast<int64_t>(date_inf)) {
+      return reg_val<int32_t>{0, true, true};
+    }
+    return reg_val<int32_t>{static_cast<int32_t>(days), true, false};
   }
-  return reg_val<int32_t>{static_cast<int32_t>(days), true, false};
 }
 
 //===----------DATE/TIMESTAMP EXTRACTION----------===//
@@ -249,7 +261,9 @@ __device__ __forceinline__ reg_val<int64_t> eval_date_trunc(reg_val<int64_t> in)
   if constexpr (Divisor <= 1LL) {
     return in;
   } else {
-    int64_t const t = in.val;
+    constexpr int64_t ts_inf = limits<int64_t>::max();
+    int64_t const t          = in.val;
+    if (t == ts_inf || t == -ts_inf) { return in; }
     int64_t q       = t / Divisor;
     int64_t const r = t % Divisor;
     if (r < 0) { q -= 1LL; }

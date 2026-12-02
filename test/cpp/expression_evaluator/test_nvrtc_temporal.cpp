@@ -39,6 +39,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -260,6 +261,55 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
     expect_tables_equal(jit_out->view(), mat_out->view());
   }
 
+  SECTION("date_trunc returns an infinite DATE or timestamp as the infinity of its result type")
+  {
+    auto const date_inf                       = std::numeric_limits<std::int32_t>::max();
+    std::vector<std::int32_t> const date_vals = {date_inf, -date_inf};
+    std::vector<std::int64_t> const ts_vals   = {ts_inf, -ts_inf};
+    auto col_d =
+      make_bulk_column(cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, date_vals, {}, stream, mr);
+    auto col_s =
+      make_bulk_column(cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS}, ts_vals, {}, stream, mr);
+    auto col_ms = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS}, ts_vals, {}, stream, mr);
+    auto col_us = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS}, ts_vals, {}, stream, mr);
+    auto col_ns = make_bulk_column(
+      cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS}, ts_vals, {}, stream, mr);
+    cudf::table_view tv{
+      {col_d->view(), col_s->view(), col_ms->view(), col_us->view(), col_ns->view()}};
+
+    // Expected values are explicit: MATERIALIZE truncates an infinite timestamp like any other
+    // value. The result type is the source's or, as DuckDB returns, TIMESTAMP.
+    std::vector<std::tuple<std::uint32_t, logical_type, logical_type>> const col_specs = {
+      {0, date_t, ts_us_t},
+      {1, ts_s_t, ts_s_t},
+      {1, ts_s_t, ts_us_t},
+      {2, ts_ms_t, ts_ms_t},
+      {2, ts_ms_t, ts_us_t},
+      {3, ts_us_t, ts_us_t},
+      {4, ts_ns_t, ts_ns_t},
+      {4, ts_ns_t, ts_us_t}};
+    duckdb::vector<std::unique_ptr<ast_node>> exprs;
+    for (auto const& [col_idx, source, result] : col_specs) {
+      for (auto const* unit : {"day", "hour", "second", "microsecond"}) {
+        std::vector<std::unique_ptr<ast_node>> args;
+        args.push_back(make_str_const(unit));
+        args.push_back(make_ref_typed(col_idx, source));
+        exprs.push_back(make_func(sirius::function_id::date_trunc, std::move(args), result));
+      }
+    }
+
+    exp_executor jit_exec(exprs, mr, stream, nvrtc_policy);
+    auto const out = jit_exec.evaluate(tv);
+    REQUIRE(out != nullptr);
+    for (cudf::size_type c = 0; c < out->num_columns(); ++c) {
+      CAPTURE(c);
+      CHECK(out->view().column(c).null_count() == 0);
+      CHECK(copy_column_to_host<std::int64_t>(out->view().column(c)) == ts_vals);
+    }
+  }
+
   SECTION(
     "compound expressions combining temporal extraction and date_trunc with arithmetic, "
     "comparisons, and CASE")
@@ -269,7 +319,7 @@ TEST_CASE("nvrtc_jit - temporal extraction and date_trunc match MATERIALIZE and 
       0LL,                                          // 1970-01-01 00:00:00.000000
       11016LL * 86400'000'000LL + 45296'789'123LL,  // 2000-02-29 12:34:56.789123
       19782LL * 86400'000'000LL + 86399'999'999LL,  // 2024-02-29 23:59:59.999999
-      ts_inf,
+      -1LL,                                         // 1969-12-31 23:59:59.999999
       0LL};
     std::vector<bool> valids = {true, true, true, true, true, false};
     auto col_us              = make_bulk_column(
