@@ -10,6 +10,12 @@ on the GPU — no special syntax needed.
 **The default branch is `main`** — branch and open PRs against it. If your local clone or a
 stack still references `dev`, see `CONTRIBUTING.md`'s "Migrating your local clone" section.
 
+Before substantial implementation, search for an existing issue and record the proposed approach
+there, following [Issue before PR](CONTRIBUTING.md#issue-before-pr). Open or identify the issue
+before opening any non-exempt PR, including a draft. Link every implementing PR (including each
+PR in a stack); use `Refs #NNN` for partial work and `Closes #NNN` only when it completes the issue.
+For an exempt human-authored PR, explain the applicable exception in its description.
+
 Before opening a PR, read `CONTRIBUTING.md`'s "PR branching strategy" section to determine which
 of the three approved paths applies — most work is **Self-contained** (push to a personal fork,
 not `origin`); dependent changes use **Stacked PRs**; CI/critical changes that need same-repo
@@ -51,8 +57,8 @@ Logs go to `build/release/test/cpp/log/<process>/`.
 **Python API**: the default Pixi environment includes DuckDB's Python package. Load the built
 Sirius extension from Python as shown in [docs/README.md](docs/README.md#python-api).
 
-**Worktrees**: submodules are not auto-initialized — after creating one, run
-`git submodule update --init --recursive`.
+**Worktrees**: after creating a worktree, run the submodule initialization command in
+the [source quick start](docs/README.md#quick-start).
 
 **Agent-assisted SQL fuzzing**: use the repository's
 [sirius-fuzz skill](.agents/skills/sirius-fuzz/SKILL.md) for requests to run the fuzzer or check
@@ -76,9 +82,6 @@ documented in the doc comments of cuCascade's headers under `cucascade/include/c
 
 All new work targets Super Sirius. Memory spilling / CPU fallback is handled by the downgrade executor
 (`src/downgrade/`, `src/creator/`); see `docs/super-sirius/memory-management.md`.
-
-Before implementing operators / memory / expression / I/O work, run `/module-context <task>` to
-load accurate cudf/rmm/duckdb/cucascade API docs.
 
 ## Usage
 

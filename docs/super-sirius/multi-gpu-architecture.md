@@ -114,15 +114,19 @@ After `initialize()`, the engine has per-GPU memory pools, the default backend's
 Tables that benefit from being resident in GPU memory get **pinned** via the SQL surface:
 
 ```sql
-CALL pin_table('lineitem');                    -- distribute chunks across GPU memory spaces (default)
-CALL pin_table('lineitem', tier => 'host');    -- pin into host memory only
+-- distribute chunks across GPU memory spaces
+CALL pin_table('/data/lineitem/*.parquet', name => 'lineitem', tier => 'gpu');
+-- pin into host memory only
+CALL pin_table('/data/lineitem/*.parquet', name => 'lineitem', tier => 'host');
 ```
+
+`tier` and `name` are required. The format is inferred from a `.parquet`, `.db` or `.duckdb` path, or given with `format =>`. A DuckDB table is named by `name` and resolved from the catalog of an attached database, typically with `format => 'duckdb'` and no path; see [Pinned Tables](scan.md#pinned-tables).
 
 The pin pipeline (`src/pin_table.cpp`, `src/scan_manager/`):
 
 1. **Open the parquet files.** `PinTableFunction` reads every file of the pin through the scan manager's ioctx.
 2. **Enumerate and coalesce.** Parquet metadata yields row groups. The coalescer bundles them into batches sized to `scan_task_batch_size`. A large file spans several batches; small files share one.
-3. **Distribute round-robin per batch.** `round_robin_strategy` assigns each batch the next GPU memory space from an atomic cursor. The unit is a batch, so one file's row groups can land on different GPUs. Each pin call starts the round-robin cursor at 0. Identical batch sequences therefore produce the same device sequence. Batch boundaries depend on the projected column set, so pinning the same table with different columns can slice it differently. The merge path rejects different batch layouts.
+3. **Distribute round-robin per batch.** The unit is a batch, so one file's row groups can land on different GPUs. GPU-tier pins build a fresh `round_robin_strategy` for each call, starting at 0, so identical batch sequences produce the same device sequence. Host-tier pins instead use the scan manager's persistent `host_pin_placement` cursor, which interleaves GPUs across NUMA host spaces and continues across calls and tables. Batch boundaries depend on the projected column set, so pinning the same table with different columns can slice it differently. The merge path rejects different batch layouts.
 4. **Materialize each batch into its target space.** The pin path makes the target GPU current (`cuda_set_device_raii`), takes a stream from that GPU's memory space, and passes the space's allocator to `read_parquet`. The decoded columns land on the owning GPU.
 5. **Record the pinned entry.** Raw column-major GPU entries store `data_batches_by_column` and `chunk_memory_spaces`; `chunk_memory_spaces[i]` is the owning space for chunk `i` across columns. Compression-enabled entries can instead store raw and compressed batches in `device_chunks`, with each chunk recording where it is stored.
 
@@ -137,10 +141,10 @@ The storage layouts record placement differently. A column-major GPU entry fills
 When a query selects from a pinned table, `cached_databatch_provider` walks `pinned_entry`'s chunks. For each chunk:
 
 1. **Attach the chunk's recorded memory space** to the emitted batch: `chunk_memory_spaces[i]` on the GPU tier, the chunk's host representation on the HOST tier. The provider sets no device id.
-2. **`task_creator` derives `preferred_device_id`** from that memory space. A GPU-tier space yields its own device id. A HOST-tier space yields a NUMA-local GPU, round-robin across the GPUs on that node.
+2. **`task_creator` derives `preferred_device_id`** from that memory space. A GPU-tier space yields its own device id, or the next admitted GPU in rotation when the query was not admitted to that device. A HOST-tier space yields a NUMA-local GPU, round-robin across the admitted GPUs on that node.
 3. **The scheduler routes the task** to that GPU's worker thread.
 
-GPU-tier chunks run on their owning GPU without a peer copy. HOST-tier chunks are copied to a NUMA-local GPU when the task starts. `task_creator` applies this rule last, after upstream-split, partition-pin, and byte-locality preferences.
+GPU-tier chunks run on their owning GPU without a peer copy when the query was admitted to it; a chunk on an excluded GPU is copied to the admitted GPU the rotation names. HOST-tier chunks are copied to a NUMA-local GPU when the task starts. `task_creator` applies this rule last, after upstream-split, partition-pin, and byte-locality preferences.
 
 ## Task Scheduling: Ready Devices and Locality
 
@@ -243,7 +247,7 @@ After a downgrade frees enough space, the rescheduled task retries. The reservat
 | `_per_thread_init` in `downgrade_executor` gated on `tier == GPU` | `src/downgrade/downgrade_executor.cpp` (Phase 22.2 K.6) | HOST-tier workers must not call `cudaSetDevice(-1)` |
 | `chunk_memory_spaces[i]` parallel to `data_batches_by_column[col][i]` | `src/scan_manager/sirius_scan_manager.hpp` | Pin-table merge must preserve owning-space per chunk (Phase 22 Pitfall 3) |
 | All tasks of a pinned partition run on the one admitted GPU its consumer's `partition_strategy::placement` names, stamped on the `partitioned_operator_data` by its emitter; pin preserved across OOM reschedule | `src/op/partition_placement.hpp`, `src/op/sirius_physical_partition.cpp`, `src/pipeline/gpu_pipeline_executor.cpp` | A cuco hash table is valid only on the GPU it was built on; cross-device access trips `cudaErrorInvalidValue`. Placements drawn from the admitted set avoid phantom pins when `num_gpus` < physical GPU count, and keep a query off devices it was not admitted onto |
-| Locality-derived device preferences (operator hint, GPU-resident bytes, NUMA `gpus_of()`, cached-chunk home) clamped into `_active_gpu_ids` | `src/creator/task_creator.cpp` | These are computed from where data lives, not from the admitted set, so any of them can name an excluded device — and the scheduler treats a preference as binding |
+| Locality-derived device preferences (GPU-resident bytes, NUMA `gpus_of()`, cached-chunk home) are picked among the admitted GPUs; anything that still names an excluded device (operator hint) is clamped into `_active_gpu_ids` | `src/creator/task_creator.cpp`, `src/creator/admission_clamp.hpp`, `src/memory/resident_gpu_placement.hpp`, `src/memory/numa_affinity.hpp` | These are computed from where data lives, which can be an excluded device, and the scheduler treats a preference as binding. Picking among the admitted GPUs first keeps the moved tasks, taken together, evenly spread; the clamp's counter is shared with every unpreferred task |
 | HYG-02 invariant: 0 new `rmm::cuda_stream_default` in `src/` outside `legacy/` | grep gate | Default-stream usage breaks per-task-device contract under SCHED-RR |
 | Accumulated Bloom contributions fold into an exclusive per-GPU partial stream (`cudaStreamWaitEvent` on a transient event) instead of waiting on the host | `src/cuda/sirius_dynamic_bloom_filter.cu` (`accumulated_bloom_builder::enqueue_add`) | Every later copy out of, or free of, a partial array is ordered after all inserts into it, with no per-task host sync |
 | Accumulated Bloom publication checks actual-pool grants when preparing `finish` to select direct copies or bounded HOST staging | `src/cuda/sirius_dynamic_bloom_filter.cu` (`accumulated_bloom_builder::finish`) | Direct copies require pool capability; unavailable capability selects HOST fallback, while CUDA errors propagate |

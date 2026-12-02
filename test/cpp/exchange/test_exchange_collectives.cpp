@@ -34,6 +34,7 @@
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "operator/partitioned_join_test_utils.hpp"
+#include "operator/sort_range_test_utils.hpp"
 #include "planner/distributed_plan.hpp"
 #include "sirius/exception.hpp"
 
@@ -139,8 +140,7 @@ template <typename Pred>
 void null_rows(cudf::column& column, Pred is_null)
 {
   auto const rows = column.size();
-  std::vector<std::uint32_t> words(
-    cudf::bitmask_allocation_size_bytes(rows) / sizeof(std::uint32_t), 0);
+  std::vector<std::uint32_t> words(cudf::num_bitmask_words(rows), 0);
   cudf::size_type nulls = 0;
   for (cudf::size_type i = 0; i < rows; ++i) {
     if (is_null(i)) {
@@ -149,10 +149,15 @@ void null_rows(cudf::column& column, Pred is_null)
       words[static_cast<std::size_t>(i) / 32] |= 1u << (i % 32);
     }
   }
-  rmm::device_buffer mask(words.data(),
-                          words.size() * sizeof(std::uint32_t),
-                          utils::default_stream(),
-                          utils::get_resource_ref(*env().gpu));
+  auto stream = utils::default_stream();
+  auto mask   = cudf::create_null_mask(
+    rows, cudf::mask_state::UNINITIALIZED, stream, utils::get_resource_ref(*env().gpu));
+  RMM_CUDA_TRY(cudaMemcpyAsync(mask.data(),
+                               words.data(),
+                               words.size() * sizeof(std::uint32_t),
+                               cudaMemcpyHostToDevice,
+                               stream.get()));
+  stream.sync();
   column.set_null_mask(std::move(mask), nulls);
 }
 
@@ -225,6 +230,14 @@ sirius::op::sample_all_gather_boundaries const& gathering(sirius_physical_sort_s
 {
   return dynamic_cast<sirius::op::sample_all_gather_boundaries const&>(
     *sample.cross_rank_boundaries());
+}
+
+/// As a rank's SORT_KEY_SAMPLE does: keeps the key rows of each sorted batch of @p input for
+/// @p sample.
+void hand_over(sirius_physical_sort_sample& sample,
+               std::vector<std::shared_ptr<cucascade::data_batch>> const& input)
+{
+  sirius::test::sort_range::keep_key_rows(sample, input, utils::default_stream());
 }
 
 using sirius::op::dynamic_filter_publish_plan;
@@ -609,6 +622,7 @@ TEST_CASE("an aborted query wakes a SORT_SAMPLE waiting on its peer's sample",
     c.all[1].service->abort(sirius::exchange::query_of(stream), "injected failure");
   });
   std::vector<std::shared_ptr<cucascade::data_batch>> const input{keys_batch(0, 1, 20'000)};
+  hand_over(*sample, input);
   pipelineable_operator_data data{input};
   auto const start = std::chrono::steady_clock::now();
   CHECK_THROWS_WITH(sample->execute(data, utils::default_stream()),
@@ -628,6 +642,7 @@ TEST_CASE("a SORT_SAMPLE gives up on a rank that sends no sample within its wait
                              [](std::shared_ptr<cudf::table const>) {},
                              std::chrono::milliseconds{200}});
   std::vector<std::shared_ptr<cucascade::data_batch>> const input{keys_batch(0, 1, 20'000)};
+  hand_over(*sample, input);
   pipelineable_operator_data data{input};
   auto const start = std::chrono::steady_clock::now();
   CHECK_THROWS_AS(sample->execute(data, utils::default_stream()), sirius::internal_exception);
@@ -754,6 +769,7 @@ TEST_CASE("distributed SORT_SAMPLE sets the same exchange boundaries on every ra
   inputs[0] = {keys_batch(0, 1, 20'000), keys_batch(20'000, 1, 20'000)};
   inputs[1] = {keys_batch(0, 7, 20'000)};
   on_every_rank(world, [&](rank_t r) {
+    hand_over(*samples[r], inputs[r]);
     pipelineable_operator_data data{inputs[r]};
     static_cast<void>(samples[r]->execute(data, utils::default_stream()));
   });
@@ -808,6 +824,7 @@ TEST_CASE("an OOM after the boundary all-gather retries without gathering again"
   inputs[1]        = {keys_batch(0, 7, 20'000)};
   auto const start = std::chrono::steady_clock::now();
   on_every_rank(world, [&](rank_t r) {
+    hand_over(*samples[r], inputs[r]);
     pipelineable_operator_data data{inputs[r]};
     if (r == 0) {
       CHECK_THROWS_AS(samples[r]->execute(data, utils::default_stream()), rmm::out_of_memory);
@@ -863,6 +880,7 @@ TEST_CASE("a DESC NULLS LAST range exchange keeps rank order and puts NULLs on t
     auto sample =
       make_local_sample(duckdb::OrderType::DESCENDING, duckdb::OrderByNullType::NULLS_LAST);
     sirius::planner::install_sort_boundaries(*sample, sink, c.all[r].service, 34, *env().gpu);
+    hand_over(*sample, inputs[r]);
     pipelineable_operator_data data{inputs[r]};
     auto out    = sample->execute(data, utils::default_stream());
     auto routed = sink.execute(*out, utils::default_stream());
@@ -932,6 +950,7 @@ TEST_CASE("a range exchange on gathered boundaries leaves every rank a sorted ra
     sirius::op::sirius_physical_exchange_sink sink(key_types(), 0, c.all[r].service, 31, spec);
     auto sample = make_local_sample();
     sirius::planner::install_sort_boundaries(*sample, sink, c.all[r].service, 32, *env().gpu);
+    hand_over(*sample, inputs[r]);
     pipelineable_operator_data data{inputs[r]};
     auto out    = sample->execute(data, utils::default_stream());
     auto routed = sink.execute(*out, utils::default_stream());
