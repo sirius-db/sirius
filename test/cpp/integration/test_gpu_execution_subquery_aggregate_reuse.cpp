@@ -443,10 +443,9 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
                  "gpu_execution subquery aggregate reuse declines AVG",
                  "[integration][gpu_execution][subquery_aggregate_reuse]")
 {
-  compare_reused_and_not(q18_query{.outer_aggregates = "sum(l_quantity), avg(l_quantity)"}.sql(),
-                         reuse::DECLINES,
-                         1,
-                         {6});
+  // A matching SUM lets DuckDB lower AVG to SUM / COUNT before Sirius sees the plan.
+  compare_reused_and_not(
+    q18_query{.outer_aggregates = "avg(l_quantity)"}.sql(), reuse::DECLINES, 1, {5});
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
