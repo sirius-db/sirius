@@ -1,36 +1,46 @@
 # Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
-"""TPC-DS power and throughput tests for Sirius, with an unofficial QphDS-style score.
+"""TPC-DS benchmark runs for Sirius: power, throughput and (with the TPC-DS kit)
+load and data maintenance tests.
 
-Power test:
-    stream 0 runs the selected queries one at a time, in query-number order.
-Throughput tests 1 and 2:
-    --streams concurrent query streams, each running every selected query once, in
-    its own order (a permutation seeded by the stream number). The two tests are
-    identical here: the data maintenance runs that the spec places after each one
-    are not implemented.
+Two modes:
 
-The official metric (TPC-DS v2+) is
-    QphDS@SF = floor(SF * Q / (T_PT * T_TT * T_DM * T_LD) ** (1/4))
-    Q = Sq * 99, T_PT = T_Power * Sq, T_TT = T_TT1 + T_TT2,
-    T_DM = T_DM1 + T_DM2, T_LD = 0.01 * Sq * T_Load, all times in hours.
-This runner has no data maintenance and no load test, and its streams run DuckDB's
-99 query texts with one fixed set of substitution parameters, where an official run
-needs dsqgen's per-stream parameters and order. It reports the geometric mean of the
-two terms it measures instead:
-    qphds_power_throughput = floor(SF * Q / (T_PT * T_TT) ** (1/2))
-That is not QphDS@SF, and is not comparable with published results.
+Fixed parameters (--input):
+    The power test (stream 0) runs DuckDB's 99 query texts in query-number order;
+    throughput tests 1 and 2 run --streams concurrent streams (1..Sq, then
+    Sq+1..2Sq), each running every query once in a permutation seeded by its
+    stream number. There is no load test and no data maintenance, so the score is
+        qphds_power_throughput = floor(SF * Q / (T_PT * T_TT) ** (1/2))
+    the geometric mean of the two measured terms of the official formula.
 
-Every stream's results are validated against DuckDB: --duckdb-results names saved
-results (performance_test.py --engine cpu, or run_tpcds.sh's
-<dataset>_duckdb_results/), and otherwise a CPU pass runs after the timed tests.
-Fixed parameters make every stream's expected results the same.
+TPC-DS kit (--flat-data, from generate_tpcds_flat.sh):
+    The test sequence of TPC-DS v4.0.0 clause 7.4.2: the load test builds a native
+    DuckDB database from dsdgen's flat files; dsqgen, seeded with the Load End
+    Time, writes query streams 0..2Sq; then the power test, throughput test 1,
+    data maintenance test 1 (refresh sets 1..Sq/2), throughput test 2 and data
+    maintenance test 2 (sets Sq/2+1..Sq). The score is the spec's formula,
+        qphds = floor(SF * Q / (T_PT * T_TT * T_DM * T_LD) ** (1/4))
+        Q = Sq * 99, T_PT = T_Power * Sq, T_TT = T_TT1 + T_TT2,
+        T_DM = T_DM1 + T_DM2, T_LD = 0.01 * Sq * T_Load, all times in hours,
+    reported with "official": false: the run is not audited, the kit's dsdgen and
+    dsqgen may not be the version the spec requires, and the load, staging and data
+    maintenance run on DuckDB's CPU engine, because Sirius executes queries only.
 
-Example:
+Every stream's results are validated against DuckDB. With fixed parameters every
+stream expects the same results: --duckdb-results names saved ones (performance_test.py
+--engine cpu, or run_tpcds.sh's <dataset>_duckdb_results/), and otherwise a CPU pass
+runs after the timed tests. In kit mode the parameters change every run, so after
+the timed tests a CPU-only replay loads a second database from the same flat files
+and runs the same streams and refresh runs in the same order.
+
+Examples:
     pixi run python test/performance/tpcds_power_throughput.py --sf 1 \
         --input test_datasets/tpcds_parquet_sf1 \
         --config test/performance/tpcds_sirius.yaml \
         --duckdb-results test_datasets/tpcds_parquet_sf1_duckdb_results
-run_tpcds_power.sh wraps it with run_tpcds.sh's engine settings.
+    pixi run python test/performance/tpcds_power_throughput.py --sf 1 \
+        --flat-data test_datasets/tpcds_flat_sf1 \
+        --config test/performance/tpcds_sirius.yaml
+run_tpcds_power.sh wraps both with run_tpcds.sh's engine settings.
 """
 
 import argparse
@@ -44,10 +54,14 @@ import threading
 import time
 from datetime import datetime
 
+import duckdb
+import tpcds_kit
 from performance_test import (
     DEFAULT_OUTPUT_ROOT,
+    EXTENSION_PATH,
     _execute_multi,
     _resolve_duckdb_results_dir,
+    _sql_literal,
     get_git_info,
     log,
     open_connection,
@@ -57,6 +71,10 @@ from performance_test import (
 from tpcds_workload import Tpcds, parse_queries
 
 HOUR = 3600.0
+PROJECT_DIR = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+DEFAULT_KIT = os.path.join(PROJECT_DIR, "test_datasets", "tpcds-kit", "tools")
 # Per-cursor settings: SET applies to the cursor's own session.
 _GPU_SESSION_SQL = ["SET gpu_execution = true", "SET enable_duckdb_fallback = false"]
 
@@ -70,7 +88,7 @@ def stream_order(stream, queries):
 
 
 def qphds_power_throughput(sf, streams, query_count, t_power, t_tt1, t_tt2):
-    """floor(SF * Q / sqrt(T_PT * T_TT)), the module docstring's unofficial score.
+    """floor(SF * Q / sqrt(T_PT * T_TT)), the fixed-parameter score.
 
     Times are in seconds. Q = streams * query_count, T_PT = T_Power * streams and
     T_TT = T_TT1 + T_TT2, converted to hours as the spec's metric does.
@@ -78,6 +96,15 @@ def qphds_power_throughput(sf, streams, query_count, t_power, t_tt1, t_tt2):
     t_pt = t_power / HOUR * streams
     t_tt = (t_tt1 + t_tt2) / HOUR
     return math.floor(sf * streams * query_count / math.sqrt(t_pt * t_tt))
+
+
+def qphds(sf, streams, query_count, t_power, t_tt1, t_tt2, t_dm1, t_dm2, t_load):
+    """QphDS@SF (clause 7.6.3) from times in seconds."""
+    t_pt = t_power / HOUR * streams
+    t_tt = (t_tt1 + t_tt2) / HOUR
+    t_dm = (t_dm1 + t_dm2) / HOUR
+    t_ld = 0.01 * streams * t_load / HOUR
+    return math.floor(sf * streams * query_count / (t_pt * t_tt * t_dm * t_ld) ** 0.25)
 
 
 class StreamFailed(RuntimeError):
@@ -92,6 +119,14 @@ def session_cursor(con, engine):
         pre_sql = os.environ.get("SIRIUS_PRE_SQL", "")
         if pre_sql:
             _execute_multi(cur, pre_sql)
+    return cur
+
+
+def cpu_cursor(con, engine):
+    """A cursor that runs on DuckDB: loads, refresh runs and reference passes."""
+    cur = con.cursor()
+    if engine == "gpu":
+        cur.execute("SET gpu_execution = false")
     return cur
 
 
@@ -128,19 +163,40 @@ class Timings:
         self._file.close()
 
 
-def run_stream(cur, texts, order, result_dir, timings, phase, stream):
-    """Run @p order on @p cur. Times execute() only, as performance_test.py does.
+def fixed_plans(texts, queries, streams):
+    """{stream: [(query, [statement])]} for streams 0..2*@p streams."""
+    return {
+        s: [(q, [texts[q]]) for q in stream_order(s, queries)]
+        for s in range(2 * streams + 1)
+    }
+
+
+def kit_plans(dsqgen_streams, queries):
+    """dsqgen's streams, keeping only the templates in @p queries."""
+    selected = set(queries)
+    return {
+        s: [(q, statements) for q, statements in stream if q in selected]
+        for s, stream in dsqgen_streams.items()
+    }
+
+
+def run_stream(cur, plan, result_dir, timings, phase, stream):
+    """Run @p plan on @p cur. Times execute() only, as performance_test.py does; a
+    query with several statements (dsqgen's query14, 23, 24 and 39) sums them and
+    records their rows in order.
 
     Returns {qnum: seconds}. Raises StreamFailed on the first failing query, after
     recording its error.txt.
     """
     times = {}
-    for qnum in order:
-        start = time.perf_counter()
+    for qnum, statements in plan:
+        elapsed, rows = 0.0, []
         try:
-            result = cur.execute(texts[qnum])
-            elapsed = time.perf_counter() - start
-            rows = result.fetchall()
+            for statement in statements:
+                start = time.perf_counter()
+                result = cur.execute(statement)
+                elapsed += time.perf_counter() - start
+                rows += result.fetchall()
         except Exception as e:  # noqa: BLE001 - recorded, then the stream stops
             write_error(result_dir, qnum, e)
             raise StreamFailed(
@@ -155,15 +211,14 @@ def run_stream(cur, texts, order, result_dir, timings, phase, stream):
     return times
 
 
-def power_test(con, args, texts, run_dir, timings):
-    log(f"=== Power test: stream 0, {len(args.query_list)} queries ===")
+def power_test(con, args, plans, run_dir, timings):
+    log(f"=== Power test: stream 0, {len(plans[0])} queries ===")
     cur = session_cursor(con, args.engine)
     try:
         start = time.perf_counter()
         times = run_stream(
             cur,
-            texts,
-            stream_order(0, args.query_list),
+            plans[0],
             os.path.join(run_dir, "results", "power"),
             timings,
             "power",
@@ -179,9 +234,16 @@ def power_test(con, args, texts, run_dir, timings):
     }
 
 
-def throughput_test(con, args, texts, run_dir, timings, test):
+def throughput_streams(test, streams):
+    """Throughput test 1 runs streams 1..Sq, test 2 streams Sq+1..2Sq (clause 4.3.2)."""
+    first = (test - 1) * streams + 1
+    return list(range(first, first + streams))
+
+
+def throughput_test(con, args, plans, run_dir, timings, test):
     phase = f"throughput{test}"
-    log(f"=== Throughput test {test}: {args.streams} concurrent streams ===")
+    stream_ids = throughput_streams(test, args.streams)
+    log(f"=== Throughput test {test}: streams {stream_ids[0]}-{stream_ids[-1]} ===")
     barrier = threading.Barrier(args.streams + 1)
     errors, elapsed, stream_times = [], {}, {}
 
@@ -189,13 +251,11 @@ def throughput_test(con, args, texts, run_dir, timings, test):
         cur = None
         try:
             cur = session_cursor(con, args.engine)
-            order = stream_order(stream, args.query_list)
             barrier.wait()
             start = time.perf_counter()
             stream_times[stream] = run_stream(
                 cur,
-                texts,
-                order,
+                plans[stream],
                 os.path.join(run_dir, "results", f"{phase}_s{stream}"),
                 timings,
                 phase,
@@ -214,7 +274,7 @@ def throughput_test(con, args, texts, run_dir, timings, test):
 
     threads = [
         threading.Thread(target=worker, args=(s,), name=f"{phase}-s{s}")
-        for s in range(1, args.streams + 1)
+        for s in stream_ids
     ]
     for t in threads:
         t.start()
@@ -239,27 +299,130 @@ def throughput_test(con, args, texts, run_dir, timings, test):
     }
 
 
-def reference_pass(con, args, texts, run_dir):
-    """Run the selected queries on DuckDB's CPU engine; returns the result directory."""
+def refresh_sets(test, streams):
+    """Data maintenance test 1 uses refresh sets 1..Sq/2, test 2 the rest (7.4.8)."""
+    half = streams // 2
+    return list(range((test - 1) * half + 1, test * half + 1))
+
+
+def load_test(con, args, db_label):
+    log(f"=== Load test: {args.flat_data}/base into {db_label} ===")
+    cur = cpu_cursor(con, args.engine)
+    try:
+        start = time.perf_counter()
+        rows = tpcds_kit.load_database(
+            cur, args.kit, os.path.join(args.flat_data, "base")
+        )
+        elapsed = time.perf_counter() - start
+    finally:
+        cur.close()
+    log(f"T_Load = {elapsed:.2f}s")
+    return {"elapsed_s": elapsed, "rows": rows}
+
+
+def data_maintenance_test(con, args, test):
+    sets = refresh_sets(test, args.streams)
+    log(f"=== Data maintenance test {test}: refresh sets {sets[0]}-{sets[-1]} ===")
+    cur = cpu_cursor(con, args.engine)
+    try:
+        elapsed, runs = tpcds_kit.data_maintenance_test(
+            cur, args.kit, os.path.join(args.flat_data, "refresh"), sets, log
+        )
+    finally:
+        cur.close()
+    log(f"T_DM{test} = {elapsed:.2f}s")
+    return {"elapsed_s": elapsed, "rows": {str(n): r for n, r in runs.items()}}
+
+
+def run_phases(con, args, plans, run_dir, timings, metrics, phases):
+    """The timed tests after the load, recording each finished phase."""
+    metrics["power"] = power_test(con, args, plans, run_dir, timings)
+    phases.append("power")
+    for test in (1, 2):
+        metrics[f"throughput{test}"] = throughput_test(
+            con, args, plans, run_dir, timings, test
+        )
+        phases += [
+            f"throughput{test}_s{s}" for s in throughput_streams(test, args.streams)
+        ]
+        if args.flat_data:
+            metrics[f"data_maintenance{test}"] = data_maintenance_test(con, args, test)
+    times = [
+        metrics["power"]["elapsed_s"],
+        metrics["throughput1"]["elapsed_s"],
+        metrics["throughput2"]["elapsed_s"],
+    ]
+    count = len(args.query_list)
+    if args.flat_data:
+        metrics["qphds"] = qphds(
+            args.sf,
+            args.streams,
+            count,
+            *times,
+            metrics["data_maintenance1"]["elapsed_s"],
+            metrics["data_maintenance2"]["elapsed_s"],
+            metrics["load"]["elapsed_s"],
+        )
+    metrics["qphds_power_throughput"] = qphds_power_throughput(
+        args.sf, args.streams, count, *times
+    )
+
+
+def reference_pass(con, args, plans, run_dir):
+    """Run stream 0 on DuckDB's CPU engine; returns the result directory."""
     log("=== Reference: DuckDB CPU pass (not timed) ===")
     result_dir = os.path.join(run_dir, "results", "duckdb")
-    cur = con.cursor()
+    cur = cpu_cursor(con, args.engine)
     try:
-        if args.engine == "gpu":
-            cur.execute("SET gpu_execution = false")
-        for qnum in args.query_list:
-            write_rows(result_dir, qnum, cur.execute(texts[qnum]).fetchall())
+        for qnum, statements in plans[0]:
+            write_rows(result_dir, qnum, cur.execute(statements[0]).fetchall())
     finally:
         cur.close()
     return result_dir
 
 
-def validate_all(run_dir, reference_dir, args, phases):
+def kit_reference(args, plans, run_dir, phases, metrics):
+    """Replay the run on DuckDB's CPU engine in a second database (not timed).
+
+    Returns ({phase: result directory}, [refresh run row count mismatches]).
+    """
+    log("=== Reference: DuckDB CPU replay (not timed) ===")
+    path = os.path.join(run_dir, "reference.duckdb")
+    con = duckdb.connect(path)
+    cpu = argparse.Namespace(**{**vars(args), "engine": "cpu"})
+    dirs, mismatches = {}, []
+    try:
+        load_test(con, cpu, path)
+        cur = con.cursor()
+        for phase in phases:
+            stream = 0 if phase == "power" else int(phase.rpartition("_s")[2])
+            dirs[phase] = os.path.join(run_dir, "results", "duckdb", phase)
+            for qnum, statements in plans[stream]:
+                rows = []
+                for statement in statements:
+                    rows += cur.execute(statement).fetchall()
+                write_rows(dirs[phase], qnum, rows)
+            last = throughput_streams(1, args.streams)[-1]
+            if phase == f"throughput1_s{last}" and "data_maintenance1" in metrics:
+                expected = metrics["data_maintenance1"]["rows"]
+                got = data_maintenance_test(con, cpu, 1)["rows"]
+                if got != expected:
+                    mismatches.append(f"data maintenance 1: {got} != {expected}")
+        cur.close()
+    finally:
+        con.close()
+        _remove_database(path)
+    return dirs, mismatches
+
+
+def validate_all(run_dir, reference_for, args, phases):
     """Validate every phase's result directory; returns {phase: {query: status}}."""
     report = {}
     for phase in phases:
         statuses = validate(
-            os.path.join(run_dir, "results", phase), reference_dir, args.query_list
+            os.path.join(run_dir, "results", phase),
+            reference_for(phase),
+            args.query_list,
         )
         report[phase] = {
             query_name(q): (
@@ -270,21 +433,33 @@ def validate_all(run_dir, reference_dir, args, phases):
     return report
 
 
+def _remove_database(path):
+    for p in (path, path + ".wal"):
+        if os.path.exists(p):
+            os.remove(p)
+
+
 def summary_lines(metrics):
+    mode = "TPC-DS kit" if metrics["flat_data"] else "fixed parameters"
     lines = [
-        f"TPC-DS power/throughput (unofficial), SF{metrics['sf']:g}, "
+        f"TPC-DS (unofficial, {mode}), SF{metrics['sf']:g}, "
         f"{metrics['streams']} streams, {metrics['query_count']} queries, "
         f"engine={metrics['engine']}",
     ]
-    power = metrics.get("power")
-    if power:
-        lines.append(f"T_Power              {power['elapsed_s']:10.2f} s")
-    for test in (1, 2):
-        tt = metrics.get(f"throughput{test}")
-        if tt:
-            lines.append(f"T_TT{test}                {tt['elapsed_s']:10.2f} s")
-    if metrics.get("qphds_power_throughput") is not None:
-        lines.append(f"qphds_power_throughput {metrics['qphds_power_throughput']:8d}")
+    rows = [
+        ("T_Load", "load"),
+        ("T_Power", "power"),
+        ("T_TT1", "throughput1"),
+        ("T_DM1", "data_maintenance1"),
+        ("T_TT2", "throughput2"),
+        ("T_DM2", "data_maintenance2"),
+    ]
+    for label, key in rows:
+        if metrics.get(key):
+            lines.append(f"{label:<21}{metrics[key]['elapsed_s']:10.2f} s")
+    for key in ("qphds", "qphds_power_throughput"):
+        if metrics.get(key) is not None:
+            lines.append(f"{key:<22}{metrics[key]:9d}")
     lines.append(f"validation           {metrics['validation_status']}")
     if metrics.get("error"):
         lines.append(f"error                {metrics['error']}")
@@ -295,19 +470,34 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--sf", type=float, required=True, help="Scale factor of --input")
-    p.add_argument(
+    p.add_argument("--sf", type=float, required=True, help="Scale factor of the data")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--input",
-        required=True,
         help="TPC-DS parquet directory, or a .duckdb file with --data-source duckdb",
     )
+    source.add_argument(
+        "--flat-data",
+        help="generate_tpcds_flat.sh output (base/ and refresh/): runs the load and "
+        "data maintenance tests with dsqgen query streams",
+    )
     p.add_argument("--data-source", choices=("parquet", "duckdb"), default="parquet")
+    p.add_argument(
+        "--kit",
+        default=DEFAULT_KIT,
+        help="TPC-DS kit tools directory with dsqgen (default: test_datasets/tpcds-kit/tools)",
+    )
+    p.add_argument(
+        "--rngseed",
+        default=None,
+        help="dsqgen seed (default: the Load End Time, as clause 4.3.1 requires)",
+    )
     p.add_argument(
         "--streams",
         type=int,
         default=4,
-        help="Concurrent streams per throughput test (default 4; the spec sets a "
-        "minimum for an official run)",
+        help="Sq, concurrent streams per throughput test (default 4; an official run "
+        "needs an even number of at least 4)",
     )
     p.add_argument(
         "--queries",
@@ -338,8 +528,27 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if args.streams < 1:
         p.error("--streams must be at least 1")
+    if args.flat_data:
+        if args.streams % 2:
+            p.error(
+                "--flat-data needs an even --streams: each data maintenance test "
+                "runs Sq/2 refresh runs"
+            )
+        if args.pin != "none" or args.duckdb_results:
+            p.error("--pin and --duckdb-results need fixed parameters (--input)")
+        args.flat_data = os.path.abspath(args.flat_data)
+        args.kit = os.path.abspath(args.kit)
     args.query_list = parse_queries(args.queries)
     return args
+
+
+def open_database(path, engine):
+    """A new read-write database for the load test, with Sirius loaded for gpu."""
+    con = duckdb.connect(path, config={"allow_unsigned_extensions": "true"})
+    if engine == "gpu":
+        log(f"Loading Sirius extension from {EXTENSION_PATH}")
+        con.execute(f"LOAD {_sql_literal(EXTENSION_PATH)}")
+    return con
 
 
 def main(argv=None):
@@ -373,8 +582,9 @@ def main(argv=None):
         "query_count": len(args.query_list),
         "queries": [query_name(q) for q in args.query_list],
         "engine": args.engine,
-        "input": os.path.abspath(args.input),
-        "data_source": args.data_source,
+        "input": os.path.abspath(args.input) if args.input else None,
+        "flat_data": args.flat_data,
+        "data_source": "duckdb" if args.flat_data else args.data_source,
         "pin": args.pin,
         "config": (
             os.environ.get("SIRIUS_CONFIG_FILE") if args.engine == "gpu" else None
@@ -384,21 +594,26 @@ def main(argv=None):
         "git_branch": branch,
         "timestamp": ts,
         "duckdb_results": reference_dir,
+        "qphds": None,
         "qphds_power_throughput": None,
         "validation_status": "skipped" if not args.validation else "not run",
     }
 
-    workload = Tpcds(args.input, args.query_list, args.data_source)
-    texts = {q: workload.texts[q] for q in args.query_list}
     timings = Timings(os.path.join(run_dir, "timings.csv"))
-    phases = []
+    phases, plans, workload, db_path = [], None, None, None
     exit_code = 0
-    con = open_connection(
-        workload.source,
-        gpu_execution=args.engine == "gpu",
-        data_source=args.data_source,
-        workload=workload,
-    )
+    if args.flat_data:
+        db_path = os.path.join(run_dir, "tpcds.duckdb")
+        con = open_database(db_path, args.engine)
+    else:
+        workload = Tpcds(args.input, args.query_list, args.data_source)
+        plans = fixed_plans(workload.texts, args.query_list, args.streams)
+        con = open_connection(
+            workload.source,
+            gpu_execution=args.engine == "gpu",
+            data_source=args.data_source,
+            workload=workload,
+        )
     try:
         if args.pin != "none":
             os.environ["SIRIUS_PIN_TIER"] = args.pin
@@ -407,45 +622,63 @@ def main(argv=None):
             metrics["pin_s"] = time.perf_counter() - start
             log(f"Pinned the selected queries' columns in {metrics['pin_s']:.2f}s")
         try:
-            metrics["power"] = power_test(con, args, texts, run_dir, timings)
-            phases.append("power")
-            for test in (1, 2):
-                metrics[f"throughput{test}"] = throughput_test(
-                    con, args, texts, run_dir, timings, test
+            if args.flat_data:
+                metrics["load"] = load_test(con, args, db_path)
+                seed = args.rngseed or tpcds_kit.rng_seed(datetime.now())
+                metrics["rngseed"] = seed
+                plans = kit_plans(
+                    tpcds_kit.generate_streams(
+                        args.kit,
+                        args.sf,
+                        2 * args.streams,
+                        seed,
+                        os.path.join(run_dir, "queries"),
+                    ),
+                    args.query_list,
                 )
-                phases += [f"throughput{test}_s{s}" for s in range(1, args.streams + 1)]
-            metrics["qphds_power_throughput"] = qphds_power_throughput(
-                args.sf,
-                args.streams,
-                len(args.query_list),
-                metrics["power"]["elapsed_s"],
-                metrics["throughput1"]["elapsed_s"],
-                metrics["throughput2"]["elapsed_s"],
-            )
-        except StreamFailed as e:
+            run_phases(con, args, plans, run_dir, timings, metrics, phases)
+        except (RuntimeError, duckdb.Error, OSError, ValueError) as e:
             metrics["error"] = str(e)
             log(f"FAILED: {e}")
             exit_code = 1
         if args.pin != "none":
             _execute_multi(con, workload.unpin_all_sql())
         if args.validation and phases:
-            if reference_dir is None:
-                reference_dir = reference_pass(con, args, texts, run_dir)
-            report = validate_all(run_dir, reference_dir, args, phases)
+            mismatches = []
+            if args.flat_data:
+                con.close()
+                _remove_database(db_path)
+                dirs, mismatches = kit_reference(args, plans, run_dir, phases, metrics)
+                reference_for = dirs.get
+            else:
+                if reference_dir is None:
+                    reference_dir = reference_pass(con, args, plans, run_dir)
+                reference_for = lambda _phase: reference_dir  # noqa: E731
+            report = validate_all(run_dir, reference_for, args, phases)
             failures = {
                 phase: {q: s for q, s in statuses.items() if s != "success"}
                 for phase, statuses in report.items()
             }
             failures = {phase: f for phase, f in failures.items() if f}
             metrics["validation"] = report
-            metrics["validation_status"] = "failed" if failures else "passed"
-            if failures:
+            if mismatches:
+                metrics["validation_data_maintenance"] = mismatches
+            metrics["validation_status"] = (
+                "failed" if failures or mismatches else "passed"
+            )
+            if failures or mismatches:
                 exit_code = 1
                 for phase, f in failures.items():
                     log(f"Validation failed in {phase}: {f}")
+                for m in mismatches:
+                    log(f"Validation failed: {m}")
     finally:
         timings.close()
-        workload.close_connection(con)
+        if workload is not None:
+            workload.close_connection(con)
+        else:
+            con.close()
+            _remove_database(db_path)
         with open(os.path.join(run_dir, "metrics.json"), "w") as f:
             json.dump(metrics, f, indent=2)
             f.write("\n")

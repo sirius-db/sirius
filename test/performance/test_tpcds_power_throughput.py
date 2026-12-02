@@ -7,8 +7,10 @@ import os
 import shutil
 import tempfile
 import unittest
+from datetime import datetime
 
 import duckdb
+import tpcds_kit
 import tpcds_power_throughput as runner
 from tpcds_workload import _load_tpcds
 
@@ -48,6 +50,110 @@ class ScoreTest(unittest.TestCase):
         # T_PT = 1 h * 4 streams, T_TT = 2 h + 2 h; sqrt(4 * 4) = 4.
         score = runner.qphds_power_throughput(10, 4, 99, 3600.0, 7200.0, 7200.0)
         self.assertEqual(score, math.floor(10 * 4 * 99 / 4))
+
+    def test_qphds_is_sf_times_q_over_geomean_of_all_four_terms(self):
+        # T_PT = 4 h, T_TT = 4 h, T_DM = 1 h, T_LD = 0.01 * 4 * 25 h = 1 h;
+        # (4 * 4 * 1 * 1) ** (1/4) = 2.
+        score = runner.qphds(
+            10, 4, 99, 3600.0, 7200.0, 7200.0, 1800.0, 1800.0, 25 * 3600.0
+        )
+        self.assertEqual(score, math.floor(10 * 4 * 99 / 2))
+
+
+class StreamAssignmentTest(unittest.TestCase):
+    def test_throughput_tests_use_disjoint_streams(self):
+        self.assertEqual(runner.throughput_streams(1, 4), [1, 2, 3, 4])
+        self.assertEqual(runner.throughput_streams(2, 4), [5, 6, 7, 8])
+
+    def test_each_data_maintenance_test_runs_half_the_refresh_sets(self):
+        self.assertEqual(runner.refresh_sets(1, 4), [1, 2])
+        self.assertEqual(runner.refresh_sets(2, 4), [3, 4])
+
+    def test_flat_data_needs_an_even_stream_count(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            runner.parse_args(["--sf", "1", "--flat-data", "x", "--streams", "3"])
+
+
+class KitTest(unittest.TestCase):
+    def test_rewrite_spells_day_arithmetic_with_interval_and_quotes_at(self):
+        text = (
+            "select (cast('2000-01-03' as date) +  30 days), "
+            'd_date - 14 days, 1 as "30 days" from (select 1) at, t'
+        )
+        self.assertEqual(
+            tpcds_kit.rewrite(text),
+            "select (cast('2000-01-03' as date) + INTERVAL (30) DAY), "
+            'd_date - INTERVAL (14) DAY, 1 as "30 days" from (select 1) "at", t',
+        )
+
+    def test_rng_seed_is_mmddhhmmsss(self):
+        when = datetime(2026, 12, 2, 7, 41, 17, 612345)
+        self.assertEqual(tpcds_kit.rng_seed(when), "12020741176")
+
+    def test_parse_stream_keeps_order_and_splits_statements(self):
+        path = os.path.join(tempfile.mkdtemp(prefix="tpcds-stream-"), "query_1.sql")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path))
+        with open(path, "w") as f:
+            for n, (template, body) in enumerate(
+                ((14, "select 1;\nselect 2;\n"), (3, "select 3 + 7 days;\n")), 1
+            ):
+                f.write(
+                    f"-- start query {n} in stream 1 using template query{template}.tpl\n"
+                )
+                f.write(body)
+                f.write(
+                    f"-- end query {n} in stream 1 using template query{template}.tpl\n"
+                )
+        self.assertEqual(
+            tpcds_kit.parse_stream(path),
+            [(14, ["select 1", "select 2"]), (3, ["select 3 + INTERVAL (7) DAY"])],
+        )
+
+    def test_flat_files_finds_single_or_parallel_files(self):
+        directory = tempfile.mkdtemp(prefix="tpcds-flat-")
+        self.addCleanup(shutil.rmtree, directory)
+        for name in ("store.dat", "store_sales_2_2.dat", "store_sales_1_2.dat"):
+            open(os.path.join(directory, name), "w").close()
+        self.assertEqual(
+            tpcds_kit.flat_files(directory, "store"),
+            [os.path.join(directory, "store.dat")],
+        )
+        self.assertEqual(
+            [
+                os.path.basename(p)
+                for p in tpcds_kit.flat_files(directory, "store_sales")
+            ],
+            ["store_sales_1_2.dat", "store_sales_2_2.dat"],
+        )
+
+
+@unittest.skipUnless(
+    os.environ.get("TPCDS_FLAT_DATA")
+    and os.path.isfile(os.path.join(runner.DEFAULT_KIT, "dsqgen")),
+    "set TPCDS_FLAT_DATA to generate_tpcds_flat.sh <SF> 2 output and build the kit",
+)
+class KitEndToEndTest(unittest.TestCase):
+    def test_load_streams_and_refresh_runs_validate_on_cpu(self):
+        output = tempfile.mkdtemp(prefix="tpcds-kit-out-")
+        self.addCleanup(shutil.rmtree, output)
+        argv = [
+            "--sf", os.environ.get("TPCDS_FLAT_SF", "1"),
+            "--flat-data", os.environ["TPCDS_FLAT_DATA"],
+            "--engine", "cpu",
+            "--streams", "2",
+            "--queries", QUERIES,
+            "--output-root", output,
+        ]  # fmt: skip
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.main(argv), 0)
+        (run_dir,) = os.listdir(output)
+        with open(os.path.join(output, run_dir, "metrics.json")) as f:
+            metrics = json.load(f)
+        self.assertEqual(metrics["validation_status"], "passed")
+        self.assertGreater(metrics["qphds"], 0)
+        self.assertEqual(sorted(metrics["data_maintenance1"]["rows"]), ["1"])
+        self.assertEqual(sorted(metrics["data_maintenance2"]["rows"]), ["2"])
+        self.assertFalse(os.path.exists(os.path.join(output, run_dir, "tpcds.duckdb")))
 
 
 class EndToEndTest(unittest.TestCase):
@@ -96,12 +202,14 @@ class EndToEndTest(unittest.TestCase):
         self.assertGreater(metrics["qphds_power_throughput"], 0)
         self.assertEqual(
             sorted(metrics["validation"]),
-            sorted(["power"] + [f"throughput{t}_s{s}" for t in (1, 2) for s in (1, 2)]),
+            sorted(
+                ["power", "throughput1_s1", "throughput1_s2"]
+                + ["throughput2_s3", "throughput2_s4"]
+            ),
         )
-        for test in (1, 2):
-            self.assertEqual(
-                sorted(metrics[f"throughput{test}"]["query_times"]), ["1", "2"]
-            )
+        self.assertEqual(sorted(metrics["throughput1"]["query_times"]), ["1", "2"])
+        self.assertEqual(sorted(metrics["throughput2"]["query_times"]), ["3", "4"])
+        self.assertIsNone(metrics["qphds"])
         with open(os.path.join(run_dir, "timings.csv")) as f:
             # header + power + 2 tests x 2 streams, 5 queries each
             self.assertEqual(len(f.readlines()), 1 + 5 * 5)
@@ -125,10 +233,12 @@ class EndToEndTest(unittest.TestCase):
     def test_failing_query_stops_the_run_without_a_score(self):
         original = runner.run_stream
 
-        def failing(cur, texts, order, *rest):
-            texts = dict(texts)
-            texts[19] = "SELECT * FROM no_such_table"
-            return original(cur, texts, order, *rest)
+        def failing(cur, plan, *rest):
+            plan = [
+                (q, ["SELECT * FROM no_such_table"] if q == 19 else statements)
+                for q, statements in plan
+            ]
+            return original(cur, plan, *rest)
 
         runner.run_stream = failing
         try:
