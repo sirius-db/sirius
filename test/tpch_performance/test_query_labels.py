@@ -164,7 +164,8 @@ class TestQueryTelemetryLabels(unittest.TestCase):
             )
             # views: 1s from start; label CALL: 0.25s; query 1: 2s (plus setup 3s
             # between views and the label); query 2: 4s after a 0.5s label CALL.
-            con.execute("""
+            con.execute(
+                """
                 INSERT INTO _timings VALUES
                     (0, 'start',        TIMESTAMP '2026-01-01 00:00:00.000'),
                     (1, 'views',        TIMESTAMP '2026-01-01 00:00:01.000'),
@@ -174,7 +175,8 @@ class TestQueryTelemetryLabels(unittest.TestCase):
                     (5, 'label_start_2',TIMESTAMP '2026-01-01 00:00:06.250'),
                     (6, 'label_end_2',  TIMESTAMP '2026-01-01 00:00:06.750'),
                     (7, 'iter_2',       TIMESTAMP '2026-01-01 00:00:10.750')
-                """)
+                """
+            )
             con.execute(performance_test._timings_copy_sql(timing_path))
             rows = con.execute(
                 "SELECT step, runtime_s FROM read_csv_auto(?)", [timing_path]
@@ -193,7 +195,8 @@ class TestQueryTelemetryLabels(unittest.TestCase):
                 "CREATE TEMP TABLE _timings (seq INTEGER, step VARCHAR, ts TIMESTAMP)"
             )
             # Setup between views and iter_start must not land in iter_1.
-            con.execute("""
+            con.execute(
+                """
                 INSERT INTO _timings VALUES
                     (0, 'start',        TIMESTAMP '2026-01-01 00:00:00.000'),
                     (1, 'views',        TIMESTAMP '2026-01-01 00:00:01.000'),
@@ -201,7 +204,8 @@ class TestQueryTelemetryLabels(unittest.TestCase):
                     (3, 'iter_1',       TIMESTAMP '2026-01-01 00:00:06.000'),
                     (4, 'iter_start_2', TIMESTAMP '2026-01-01 00:00:06.000'),
                     (5, 'iter_2',       TIMESTAMP '2026-01-01 00:00:10.000')
-                """)
+                """
+            )
             con.execute(performance_test._timings_copy_sql(timing_path))
             rows = con.execute(
                 "SELECT step, runtime_s FROM read_csv_auto(?)", [timing_path]
