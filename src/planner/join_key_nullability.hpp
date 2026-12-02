@@ -21,7 +21,7 @@
 namespace duckdb {
 struct JoinCondition;
 class LogicalComparisonJoin;
-}
+}  // namespace duckdb
 
 namespace sirius::planner {
 
