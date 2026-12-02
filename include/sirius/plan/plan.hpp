@@ -173,24 +173,23 @@ class PlanNode {
   /// @endcode
   ~PlanNode() noexcept { sirius_plan_node_release(handle_); }
 
-  /// Describe a local Parquet file using its native path bytes and an explicit schema.
-  /// The caller supplies the expected columns. Construction copies the path and retains
-  /// the schema. File access and schema matching are deferred until preparation.
-  /// Relative paths use the working directory at preparation time. Glob characters
-  /// are literal. Empty paths, embedded NUL bytes, and URI schemes return
-  /// ErrorCode::invalid_argument. Use "./data:1.parquet" for a local name with a
-  /// scheme-shaped prefix.
+  /// Describe a local Parquet file or an S3 object with an explicit schema.
+  /// Construction copies the location and retains the schema. Opening the source and
+  /// checking its schema and engine support are deferred to future preparation. Relative
+  /// paths use the working directory at preparation time. Plan descriptions redact S3 locations.
+  /// See [sirius_plan_scan_parquet in the C reference](../c/plan_8h.html) for the URI grammar
+  /// and preparation restrictions. Invalid locations return ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// auto scan = sirius::PlanNode::scan_parquet("data.parquet", *schema);
   /// if (!scan) return std::unexpected(scan.error());
   /// @endcode
-  [[nodiscard]] static std::expected<PlanNode, Error> scan_parquet(std::string_view path,
+  [[nodiscard]] static std::expected<PlanNode, Error> scan_parquet(std::string_view location,
                                                                    const Schema& schema) noexcept
   {
     sirius_plan_node* result = nullptr;
     sirius_error* diagnostic = nullptr;
-    const auto status =
-      sirius_plan_scan_parquet(path.data(), path.size(), schema.handle_, &result, &diagnostic);
+    const auto status        = sirius_plan_scan_parquet(
+      location.data(), location.size(), schema.handle_, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PlanNode(result);
   }

@@ -24,7 +24,7 @@ repository's default branch; they do not promise ABI stability.
 ## Construct a physical plan {#cpp_plan_construction}
 
 This example describes a Parquet scan and a filter on its first column. The caller supplies
-the file schema. Construction does not open the file or initialize a GPU.
+the schema for the local file or S3 object. Construction does not open the source or initialize a GPU.
 
 ```cpp
 #include <sirius/plan/plan.hpp>
