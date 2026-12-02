@@ -254,11 +254,11 @@ env = { DOCS_RS = "1" }
 # The Quent browser analyzer (rust/crates/telemetry/browser) compiled to WASM. Builds only
 # the browser crate and its telemetry dependencies, so it needs no GPU, CUDA, or libclang.
 [feature.browser]
-platforms = ["linux-64", "linux-aarch64"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.browser.dependencies]
 cxx-compiler = "*"
-rust = "1.*"
+rust = "1.95.*"
 rust-std-wasm32-unknown-unknown = "1.*"
 # Must equal the `wasm-bindgen` crate version in rust/Cargo.lock; the build task checks.
 wasm-bindgen-cli = "=0.2.130"
@@ -266,7 +266,7 @@ wasm-bindgen-cli = "=0.2.130"
 [feature.browser.tasks.quent-browser-bundle]
 description = "Convert Sirius telemetry (a directory or Quent ZIP) into a .quent-browser file."
 cmd = [
-  "cargo", "run", "--locked", "--release",
+  "cargo", "run", "--release",
   "--manifest-path", "rust/Cargo.toml",
   "-p", "sirius-telemetry-browser",
   "--features", "generate",
