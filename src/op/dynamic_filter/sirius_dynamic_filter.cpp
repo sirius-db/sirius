@@ -512,6 +512,7 @@ struct sirius_dynamic_filter_set::state {
   std::atomic<std::size_t> producer_count{0};
   std::atomic<bool> unscoped{false};
   std::atomic<bool> accepting{true};
+  std::atomic<bool> key_ranges_requested{false};
 };
 
 //===----------sirius_dynamic_filter_set----------===//
@@ -594,6 +595,16 @@ void sirius_dynamic_filter_set::ignore_columns(std::vector<std::size_t> const& c
 {
   std::scoped_lock lock(_state->mutex);
   _state->ignored_columns.insert(cols.begin(), cols.end());
+}
+
+void sirius_dynamic_filter_set::request_key_ranges() noexcept
+{
+  _state->key_ranges_requested.store(true, std::memory_order_release);
+}
+
+bool sirius_dynamic_filter_set::key_ranges_requested() const noexcept
+{
+  return _state->key_ranges_requested.load(std::memory_order_acquire);
 }
 
 sirius_dynamic_filter_set::producer sirius_dynamic_filter_set::register_producer(

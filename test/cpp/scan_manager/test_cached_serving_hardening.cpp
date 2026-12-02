@@ -30,7 +30,7 @@
 // (forward-then-close; provider throw -> close(exception) -> consumer
 // rethrows; pre-stopped token -> close without draining) and
 // validate_pinned_entry_for_serving (malformed entries throw so
-// try_match_cached_entry falls back to the disk read; well-formed and
+// try_match_cached_entry moves on to the next entry; well-formed and
 // zero-chunk entries pass). The file also gates the pinned-entry storage-metadata helpers — the
 // pinned_column_narrowed_in_all_chunks marker fold and the pinned_column_narrow_carrier carrier
 // derivation that composes it for the plan-time residency gate. Both are pure folds over the

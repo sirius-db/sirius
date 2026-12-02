@@ -56,7 +56,6 @@ struct batch_telemetry_info;
 
 namespace op {
 class sirius_physical_operator;
-class sirius_physical_delim_join;
 }  // namespace op
 
 namespace pipeline {
@@ -229,6 +228,16 @@ class operator_data {
   {
     return get_estimated_size_in_bytes();
   }
+
+  /**
+   * @brief Whether a task on this data stays out of the pipeline's memory history.
+   *
+   * The history predicts a task's peak memory from the size of its input. A task whose peak is
+   * set by something else says true: its operators size it with
+   * no_history_peak_memory_estimate() each time it runs, and its peak is not recorded for the
+   * tasks that follow. Its output still counts toward the pipeline's totals.
+   */
+  [[nodiscard]] virtual bool exclude_from_memory_history() const noexcept { return false; }
 
   /**
    * @brief Record the GPU this data should be processed on.
@@ -555,7 +564,7 @@ class sirius_physical_operator {
   virtual ~sirius_physical_operator() {}
 
   //! The physical operator type. Default-initialized to INVALID for the test-only default
-  //! ctor — type-dispatch sites (e.g. the wiring materializer's delim-join routing) read it
+  //! ctor — type-dispatch sites (e.g. the pipeline converter's CTE fan-out check) read it
   //! on default-constructed operators, so it must not be indeterminate.
   SiriusPhysicalOperatorType type = SiriusPhysicalOperatorType::INVALID;
   //! The set of children of the operator (operators that feed data _into_ the current operator)
@@ -632,10 +641,16 @@ class sirius_physical_operator {
     return _alternate_physical_types;
   }
 
-  //! Whether @p type is the alternate carrier recorded for output column @p column.
+  //! Whether @p type is the alternate carrier recorded for output column @p column. STRING is the
+  //! alternate of every DICTIONARY32 carrier without a record: a dictionary carrier is a hint.
   [[nodiscard]] bool is_alternate_physical_type(std::size_t column,
                                                 cudf::data_type type) const noexcept
   {
+    if (column < _physical_types.size() &&
+        _physical_types[column].id() == cudf::type_id::DICTIONARY32 &&
+        type.id() == cudf::type_id::STRING) {
+      return true;
+    }
     return column < _alternate_physical_types.size() && _alternate_physical_types[column] == type;
   }
 
@@ -695,19 +710,6 @@ class sirius_physical_operator {
   //! `sirius_physical_plan_generator::set_parent_ops` after plan generation completes.
   [[nodiscard]] sirius_physical_operator* get_parent_op() const noexcept { return _parent_op; }
 
-  //! Non-owning pointer to the DELIM_JOIN that owns this operator's execution (nullptr if
-  //! none). Set on the distinct chain top by `wrap_delim_distinct`; the tree-based wiring
-  //! uses it to route the merge-top into each delim_scan's consumer pipeline.
-  [[nodiscard]] sirius_physical_delim_join* owning_delim_join() const noexcept
-  {
-    return _owning_delim_join;
-  }
-  //! Set by `wrap_delim_distinct` at plan-gen time; not intended to be mutated post-plan-gen.
-  void set_owning_delim_join(sirius_physical_delim_join* delim) noexcept
-  {
-    _owning_delim_join = delim;
-  }
-
   virtual bool equals(const sirius_physical_operator& other) const { return false; }
 
   virtual void verify();
@@ -715,7 +717,10 @@ class sirius_physical_operator {
   [[nodiscard]] virtual std::string_view input_port_for(
     sirius_physical_operator const& producer) const;
 
-  /** @brief Return the input barrier; the default is FULL except for ORDER_BY producers. */
+  /**
+   * @brief Return the input barrier; the default is FULL except for ORDER_BY and SORT_KEY_SAMPLE
+   * producers.
+   */
   [[nodiscard]] virtual MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const;
 
@@ -791,18 +796,16 @@ class sirius_physical_operator {
   // Sink interface
   virtual void sink(const operator_data& input_data, ::cuda::stream_ref stream);
 
-  //! An operator is a pipeline sink iff its tree parent is a PARTITION, BUILD_FILTER,
-  //! RIGHT_DELIM_JOIN, or DENSE_COUNT_JOIN — computed from `_parent_op` from the final tree. Those
-  //! parents consume a child's output through a repository, so the child terminates its own
-  //! pipeline. Unconditional sinks (e.g. HGB, ORDER_BY, MERGE ops, CONCAT, PARTITION,
-  //! DENSE_COUNT_JOIN) override to `true`; SORT_SAMPLE and the `delim.join` of a RIGHT_DELIM_JOIN
-  //! override to `false`.
+  //! An operator is a pipeline sink iff its tree parent is a PARTITION, BUILD_FILTER, or
+  //! DENSE_COUNT_JOIN — computed from `_parent_op` from the final tree. Those parents consume a
+  //! child's output through a repository, so the child terminates its own pipeline. Unconditional
+  //! sinks (e.g. HGB, SORT_KEY_SAMPLE, MERGE ops, CONCAT, PARTITION, DENSE_COUNT_JOIN) override
+  //! to `true`; SORT_SAMPLE and an ORDER_BY under a SORT_KEY_SAMPLE override to `false`.
   virtual bool is_sink() const
   {
     return _parent_op != nullptr &&
            (_parent_op->type == SiriusPhysicalOperatorType::PARTITION ||
             _parent_op->type == SiriusPhysicalOperatorType::BUILD_FILTER ||
-            _parent_op->type == SiriusPhysicalOperatorType::RIGHT_DELIM_JOIN ||
             _parent_op->type == SiriusPhysicalOperatorType::DENSE_COUNT_JOIN);
   }
 
@@ -990,8 +993,6 @@ class sirius_physical_operator {
   //! The parent of this operator in the plan tree; nullptr at the root or before linking.
   //! Set only by the plan generator via the private `set_parent_op()` (friend access).
   sirius_physical_operator* _parent_op = nullptr;
-  //! The DELIM_JOIN that logically owns this operator, or nullptr. See `owning_delim_join()`.
-  sirius_physical_delim_join* _owning_delim_join = nullptr;
 
  private:
   //! Optional physical cuDF carrier schema for this operator's output. SQL semantics always use

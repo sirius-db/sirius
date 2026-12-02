@@ -17,7 +17,7 @@ SET enable_late_materialization = true; -- enabled by default; false disables de
 ```
 
 The group-by-rowid ride and the riders need a key proven distinct over the pinned table. The pin
-proves every integer column, and every column of a small table, automatically (setting
+proves every integer and string column, and every column of a small table, automatically (setting
 `pin_table_prove_unique_keys`, on by default;
 see [Proving a column distinct](#proving-a-column-distinct-at-pin-time)), so nothing else has to be
 named: on TPC-H SF1000, q10's ride is admitted through `c_custkey`, and q5's and q9's through
@@ -64,7 +64,7 @@ only collide at a PORT that has more than one producer feeding it — and `trace
 (`late_mat_plan_pass.cpp`) gives ride-preserving handling to only PARTITION, CONCAT, HASH_JOIN,
 DYNAMIC_FILTER, the two group-by shapes, TOP_N/MERGE_TOP_N, FILTER, and PROJECTION. Every other
 operator type — UNION, CROSS_PRODUCT, and every join variant except HASH_JOIN (NESTED_LOOP_JOIN,
-BLOCKWISE_NL_JOIN, PIECEWISE_MERGE_JOIN, IE_JOIN, the delim joins, POSITIONAL_JOIN, ASOF_JOIN) —
+BLOCKWISE_NL_JOIN, PIECEWISE_MERGE_JOIN, IE_JOIN, POSITIONAL_JOIN, ASOF_JOIN) —
 falls to the walk's default (`return step::reads()`), which ends any ride there: no rowid crosses
 a UNION or a non-hash join, so neither can converge two independently-deferred batches on one
 port. HASH_JOIN is therefore the only multi-producer operator a ride can cross — which is exactly
@@ -139,9 +139,13 @@ ranges leave undecided, by sorting the concatenated chunks and counting runs. Th
 load-bearing rather than a fallback, because chunk ranges usually overlap.
 
 The same facts also serve joins: with `pin_table_prove_unique_keys` (on by default), a pinned
-parquet column proven distinct counts as a unique build key. The pin observes every integer column
-(and every other column of a table under one million rows, such as `nation.n_name`) of a parquet pin (and of a native table's pin when late materialization is on; a native table's
-join takes its PRIMARY KEY instead). An unsorted chunk is sorted on the spot, so a value repeated
+parquet column proven distinct counts as a unique build key. The pin observes every integer and
+string column (and every other column of a table under one million rows) of a parquet pin, and of
+a native table's pin when late materialization is on; a native table's join takes its PRIMARY KEY
+instead. A string column of a larger table, such as TPC-DS `customer.c_customer_id`, stays in the
+running while each of its chunks holds no value twice; a fact table's flags and comments repeat
+within a chunk and are refused there. An unsorted chunk is sorted on the spot, its first million
+rows before the rest where it holds two million or more, so a value repeated
 within a chunk refuses the column at once; a repeat across chunks is caught only by the exact
 stage's final check. That sort is optional: the pin reserves
 GPU memory for it first, and a column whose sort cannot be reserved, or fails, simply gets no proof
@@ -154,8 +158,9 @@ the former row cap `SIRIUS_EXP_LATE_MAT_EXACT_MAX_ROWS`. Each retained chunk hol
 reservation. The stage holds the retained chunks, the concatenation of one column and its sorted
 copy at once, so its peak is about three times the cap, on top of the pin itself. When the cap,
 the free GPU memory or a reservation is short, integer columns keep their check ahead of the
-others (a non-integer column is a candidate only while its table is small, so it must not crowd
-out an integer key and then be refused itself), then earlier columns ahead of later ones: a copy
+others (a non-integer column is a candidate only while its table is small or, for a string, while
+no chunk repeats a value, so it must not crowd out an integer key and then be refused itself),
+then earlier columns ahead of later ones: a copy
 gives up the retained copies of lower priority to make room, and the columns that lose theirs stay
 UNKNOWN. A copy that fails has the same effect, and the pin goes on.
 
