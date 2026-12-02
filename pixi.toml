@@ -265,7 +265,14 @@ wasm-bindgen-cli = "=0.2.130"
 
 [feature.browser.tasks.quent-browser-bundle]
 description = "Convert Sirius telemetry (a directory or Quent ZIP) into a .quent-browser file."
-cmd = "cargo run --release --manifest-path rust/Cargo.toml -p sirius-telemetry-browser --features generate --bin sirius-quent-browser-bundle -- {{ input }} --output {{ output }}"
+cmd = [
+  "cargo", "run", "--locked", "--release",
+  "--manifest-path", "rust/Cargo.toml",
+  "-p", "sirius-telemetry-browser",
+  "--features", "generate",
+  "--bin", "sirius-quent-browser-bundle",
+  "--", "{{ input }}", "--output", "{{ output }}",
+]
 args = [
   { arg = "input", default = "telemetry_data" },
   { arg = "output", default = "trace.quent-browser" },
@@ -273,5 +280,5 @@ args = [
 
 [feature.browser.tasks.build-quent-browser]
 description = "Build the Quent browser analyzer for the web into out_dir (JS + WASM)."
-cmd = "bash scripts/build_quent_browser.sh {{ out_dir }}"
+cmd = ["bash", "scripts/build_quent_browser.sh", "{{ out_dir }}"]
 args = [{ arg = "out_dir", default = "build/quent-browser" }]
