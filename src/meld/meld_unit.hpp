@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "telemetry-bridge/gen/quent.hpp"
+
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -24,6 +26,7 @@
 
 #include <cuda/stream>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -56,6 +59,12 @@ class meld_unit {
 
   [[nodiscard]] std::string const& plan() const { return _plan; }
 
+  /// How long check() took to compile the plan and run it over no rows.
+  [[nodiscard]] std::chrono::nanoseconds check_time() const { return _check_time; }
+
+  /// The plan and check_time(), for the Quent declaration of the pipeline the unit runs in.
+  [[nodiscard]] quent::DynamicAttributes telemetry_attributes() const;
+
   /**
    * @brief Runs the plan over @p batch, which Meld reads where it is, on the current device.
    *
@@ -74,16 +83,19 @@ class meld_unit {
  private:
   meld_unit(std::string plan,
             std::vector<std::string> column_names,
-            std::vector<cudf::data_type> answer_types)
+            std::vector<cudf::data_type> answer_types,
+            std::chrono::nanoseconds check_time)
     : _plan(std::move(plan)),
       _column_names(std::move(column_names)),
-      _answer_types(std::move(answer_types))
+      _answer_types(std::move(answer_types)),
+      _check_time(check_time)
   {
   }
 
   std::string _plan;
   std::vector<std::string> _column_names;
   std::vector<cudf::data_type> _answer_types;
+  std::chrono::nanoseconds _check_time;
 };
 
 }  // namespace sirius::meld

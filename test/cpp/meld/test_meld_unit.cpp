@@ -34,6 +34,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -140,6 +141,11 @@ TEST_CASE("meld_unit learns the answer's types when it checks a plan", "[meld_un
   REQUIRE(unit->answer_types().size() == 2);
   CHECK(unit->answer_types()[0] == cudf::data_type{cudf::type_id::FLOAT64});
   CHECK(unit->answer_types()[1] == cudf::data_type{cudf::type_id::INT64});
+}
+
+TEST_CASE("meld_unit keeps how long checking its plan took", "[meld_unit]")
+{
+  CHECK(checked(filtered_sum_plan)->check_time() > std::chrono::nanoseconds::zero());
 }
 
 TEST_CASE("meld_unit runs a plan over a batch on the GPU", "[meld_unit]")

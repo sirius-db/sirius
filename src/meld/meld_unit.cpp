@@ -263,6 +263,7 @@ std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
                                             std::string& why)
 {
   nvtx_scoped_range nvtx_range{"meld_unit::check"};
+  auto const started = std::chrono::steady_clock::now();
   register_once();
   session session;
   auto parsed = parse(session, plan);
@@ -304,8 +305,18 @@ std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
     }
     answer_types.push_back(*type);
   }
-  return std::unique_ptr<meld_unit>(
-    new meld_unit(std::move(plan), std::move(column_names), std::move(answer_types)));
+  return std::unique_ptr<meld_unit>(new meld_unit(std::move(plan),
+                                                  std::move(column_names),
+                                                  std::move(answer_types),
+                                                  std::chrono::steady_clock::now() - started));
+}
+
+quent::DynamicAttributes meld_unit::telemetry_attributes() const
+{
+  quent::DynamicAttributes attributes;
+  attributes.add("meld_check_ns", static_cast<std::uint64_t>(_check_time.count()));
+  attributes.add("meld_plan", _plan);
+  return attributes;
 }
 
 std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
