@@ -134,7 +134,7 @@ description = "Run the gateway's SQL tests on CPU workers; needs the gateway bui
 cmd = 'cd "$PIXI_PROJECT_ROOT/gateway" && ./build/release/test/unittest "test/*"'
 
 [tasks.test-scripts]
-description = "Run the unit tests of the launch and answer-check scripts."
+description = "Run the unit tests of the launch scripts."
 cmd = 'python -m unittest discover -s "$PIXI_PROJECT_ROOT/test/scripts" -p "test_*.py" -v'
 
 [tasks.sirius-gateway]
