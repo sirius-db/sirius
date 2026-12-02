@@ -26,6 +26,10 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.input == args.output {
+        eprintln!("input and output cannot be the same");
+        return ExitCode::FAILURE;
+    }
     match generate_bundle(&args.input, &args.output) {
         Ok(summary) => {
             println!("wrote {}", args.output.display());
