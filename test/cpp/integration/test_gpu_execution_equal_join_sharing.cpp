@@ -249,7 +249,7 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
 }
 
 TEST_CASE_METHOD(EqualJoinSharingFixture,
-                 "sirius_optimizer_hook skips convert_mark_joins when equal join sharing is off",
+                 "sirius_optimizer_hook skips convert_mark_joins when its consumers are off",
                  "[integration][gpu_execution][equal_join_sharing]")
 {
   auto has_mark_join = [](auto const& self, duckdb::LogicalOperator const& op) -> bool {
@@ -265,17 +265,25 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
 
   auto const runtime = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   REQUIRE(runtime);
-  struct global_sharing_off {
+  struct global_consumers_off {
     sirius::operator_params& params;
-    bool previous;
-    explicit global_sharing_off(sirius::operator_params& p)
-      : params(p), previous(p.enable_equal_join_sharing)
+    bool previous_sharing;
+    bool previous_reuse;
+    explicit global_consumers_off(sirius::operator_params& p)
+      : params(p),
+        previous_sharing(p.enable_equal_join_sharing),
+        previous_reuse(p.enable_subquery_aggregate_reuse)
     {
-      params.enable_equal_join_sharing = false;
+      params.enable_equal_join_sharing       = false;
+      params.enable_subquery_aggregate_reuse = false;
     }
-    ~global_sharing_off() { params.enable_equal_join_sharing = previous; }
-    global_sharing_off(global_sharing_off const&)            = delete;
-    global_sharing_off& operator=(global_sharing_off const&) = delete;
+    ~global_consumers_off()
+    {
+      params.enable_equal_join_sharing       = previous_sharing;
+      params.enable_subquery_aggregate_reuse = previous_reuse;
+    }
+    global_consumers_off(global_consumers_off const&)            = delete;
+    global_consumers_off& operator=(global_consumers_off const&) = delete;
   } guard{runtime->get_config().get_operator_params()};
 
   duckdb::Connection fresh(*con->context->db);
@@ -299,6 +307,23 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
   REQUIRE(captured);
   CHECK(has_mark_join(has_mark_join, *captured));
 
-  sirius::test::scoped_sirius_setting off{*con, "enable_equal_join_sharing", false};
+  // Enabling either consumer alone re-enables convert_mark_joins in sirius_optimizer_hook.
+  for (auto const [sharing_on, reuse_on] : {std::pair{true, false}, std::pair{false, true}}) {
+    DYNAMIC_SECTION("sharing=" << sharing_on << " reuse=" << reuse_on)
+    {
+      sirius::test::scoped_sirius_setting sharing_cfg{
+        fresh, "enable_equal_join_sharing", sharing_on};
+      sirius::test::scoped_sirius_setting reuse_cfg{
+        fresh, "enable_subquery_aggregate_reuse", reuse_on};
+      auto single_extracted = fresh.ExtractPlan(mark_query);
+      REQUIRE(single_extracted);
+      auto single_captured = fresh_state->take_captured_plan_if_current();
+      REQUIRE(single_captured);
+      CHECK_FALSE(has_mark_join(has_mark_join, *single_captured));
+    }
+  }
+
+  sirius::test::scoped_sirius_setting sharing_off{*con, "enable_equal_join_sharing", false};
+  sirius::test::scoped_sirius_setting reuse_off{*con, "enable_subquery_aggregate_reuse", false};
   compare_gpu_vs_cpu(mark_query);
 }

@@ -105,9 +105,9 @@ enum class sum_grouping : std::uint8_t {
  * and scalar functions that cannot themselves throw. It rejects other potential failures, such as a
  * cast that can fail on invalid input.
  *
- * An accepted expression can still overflow on a row the join would have discarded. Rewrites
- * that require non-throwing arguments, such as appending a new partial before `HAVING`, check
- * `Expression::CanThrow()` directly.
+ * So NOTE: An accepted expression can still overflow on a row the join would have discarded.
+ * Rewrites that require non-throwing arguments, such as appending a new partial before `HAVING`,
+ * check `Expression::CanThrow()` directly.
  *
  * @param expression The aggregate argument to check
  * @return Whether the argument passes the pushdown rule for potential runtime errors

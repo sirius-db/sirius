@@ -18,6 +18,7 @@
 // them. Answers are checked on the GPU against DuckDB in
 // test/cpp/integration/test_gpu_execution_subquery_aggregate_reuse.cpp.
 
+#include "planner/aggregate_binding.hpp"
 #include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/subquery_aggregate_reuse.hpp"
@@ -35,6 +36,7 @@
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
+#include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
 #include <duckdb/planner/operator/logical_aggregate.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
@@ -275,15 +277,13 @@ struct subquery_aggregate_reuse_fixture {
         ")");
   }
 
-  /// Parse and optimize @p query, copy the plan as transparent execution does, convert its MARK
-  /// joins, rewrite it, copy the result again as plan validation does, and resolve it, all inside a
-  /// transaction.
-  rewrite_outcome rewrite(std::string const& query, plan_options options = {})
+  /// Parses, optimizes, copies (leaving `.types` empty as `copy_logical_plan` produces), and
+  /// optionally runs `convert_mark_joins` inside a transaction before invoking
+  /// `fn(context, binder, copy)`.
+  template <typename Fn>
+  void with_copied_plan(std::string const& sql, Fn&& fn, plan_options options = {})
   {
-    INFO(query);
-    rewrite_outcome outcome;
-    auto& context = *con->context;
-
+    auto& context                = *con->context;
     auto const original_disabled = DBConfig::GetConfig(context).options.disabled_optimizers;
     auto& disabled               = DBConfig::GetConfig(context).options.disabled_optimizers;
     disabled.insert(OptimizerType::IN_CLAUSE);
@@ -298,49 +298,16 @@ struct subquery_aggregate_reuse_fixture {
     con->Query("BEGIN TRANSACTION");
     try {
       Parser parser(context);
-      parser.ParseQuery(query);
+      parser.ParseQuery(sql);
       REQUIRE(!parser.statements.empty());
       Planner planner(context);
       planner.CreatePlan(std::move(parser.statements[0]));
       REQUIRE(planner.plan);
       Optimizer optimizer(*planner.binder, context);
       auto optimized = optimizer.Optimize(std::move(planner.plan));
-      auto plan      = sirius::transparent::copy_logical_plan(*optimized, context);
-      if (options.convert_marks) { sirius::planner::convert_mark_joins(context, plan); }
-
-      plan->ResolveOperatorTypes();
-      outcome.root_types_before = std::vector<LogicalType>(plan->types.begin(), plan->types.end());
-      outcome.before            = plan->ToString();
-      std::vector<LogicalAggregate*> aggregates;
-      collect_aggregates(*plan, aggregates);
-      if (!aggregates.empty()) {
-        if (options.duplicate_outer_sum) {
-          REQUIRE(aggregates[0]->expressions.size() == 1);
-          aggregates[0]->expressions.push_back(aggregates[0]->expressions[0]->Copy());
-        }
-        for (auto const& expression : aggregates[0]->expressions) {
-          outcome.outer_types_before.push_back(expression->GetReturnType());
-        }
-        outcome.outer_functions_before = function_names(*aggregates[0]);
-      }
-      if (aggregates.size() > 1) {
-        outcome.subquery_functions_before = function_names(*aggregates[1]);
-        outcome.projection_maps_before = projection_maps_above(*plan, *aggregates[1]).value_or(0);
-      }
-      outcome.reused = sirius::planner::reuse_subquery_aggregates(context, *planner.binder, plan);
-      outcome.after  = plan->ToString();
-      if (options.push_partial_aggregates) {
-        outcome.pushed =
-          sirius::planner::push_partial_aggregates_below_joins(context, *planner.binder, plan)
-            .pushed;
-      }
-
-      // The rewritten plan serializes, and every binding it reads exists below it with its type.
-      plan = sirius::transparent::copy_logical_plan(*plan, context);
-      plan->ResolveOperatorTypes();
-      ColumnBindingResolver verifier(true);
-      verifier.VisitOperator(*plan);
-      outcome.plan = std::move(plan);
+      auto copy      = sirius::transparent::copy_logical_plan(*optimized, context);
+      if (options.convert_marks) { sirius::planner::convert_mark_joins(context, copy); }
+      fn(context, *planner.binder, copy);
     } catch (...) {
       con->Query("ROLLBACK");
       DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
@@ -348,6 +315,53 @@ struct subquery_aggregate_reuse_fixture {
     }
     con->Query("COMMIT");
     DBConfig::GetConfig(context).options.disabled_optimizers = original_disabled;
+  }
+
+  /// Optimize @p query with the optimizers Sirius disables turned off, copy the plan, convert MARK
+  /// joins, rewrite it, copy the result again as plan validation does, and resolve it, all inside a
+  /// transaction.
+  rewrite_outcome rewrite(std::string const& query, plan_options options = {})
+  {
+    INFO(query);
+    rewrite_outcome outcome;
+    with_copied_plan(
+      query,
+      [&](ClientContext& context, Binder& binder, auto& plan) {
+        plan->ResolveOperatorTypes();
+        outcome.root_types_before =
+          std::vector<LogicalType>(plan->types.begin(), plan->types.end());
+        outcome.before = plan->ToString();
+        std::vector<LogicalAggregate*> aggregates;
+        collect_aggregates(*plan, aggregates);
+        if (!aggregates.empty()) {
+          if (options.duplicate_outer_sum) {
+            REQUIRE(aggregates[0]->expressions.size() == 1);
+            aggregates[0]->expressions.push_back(aggregates[0]->expressions[0]->Copy());
+          }
+          for (auto const& expression : aggregates[0]->expressions) {
+            outcome.outer_types_before.push_back(expression->GetReturnType());
+          }
+          outcome.outer_functions_before = function_names(*aggregates[0]);
+        }
+        if (aggregates.size() > 1) {
+          outcome.subquery_functions_before = function_names(*aggregates[1]);
+          outcome.projection_maps_before = projection_maps_above(*plan, *aggregates[1]).value_or(0);
+        }
+        outcome.reused = sirius::planner::reuse_subquery_aggregates(context, binder, plan);
+        outcome.after  = plan->ToString();
+        if (options.push_partial_aggregates) {
+          outcome.pushed =
+            sirius::planner::push_partial_aggregates_below_joins(context, binder, plan).pushed;
+        }
+
+        // The rewritten plan serializes, and every binding it reads exists below it with its type.
+        plan = sirius::transparent::copy_logical_plan(*plan, context);
+        plan->ResolveOperatorTypes();
+        ColumnBindingResolver verifier(true);
+        verifier.VisitOperator(*plan);
+        outcome.plan = std::move(plan);
+      },
+      options);
     return outcome;
   }
 
@@ -515,6 +529,8 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
                                    "sum(l_quantity) FILTER (WHERE l_tax > 0)",
                                    "sum(l_quantity::DOUBLE)",
                                    "avg(l_quantity::DOUBLE)",
+                                   "sum(l_quantity::DECIMAL(19, 2))",
+                                   "sum(l_quantity::HUGEINT)",
                                    "sum(l_quantity), string_agg(l_orderkey::VARCHAR)"}) {
       INFO(aggregates);
       require_unchanged(rewrite(q18_query{.outer_aggregates = aggregates}.sql()));
@@ -815,6 +831,17 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
                 kept_orders + ", lineitem where o_orderkey = l_orderkey) group by g, k",
               {.order = join_order::AS_WRITTEN}));
   }
+  SECTION("a cross product between the outer aggregate and join")
+  {
+    auto const outcome =
+      rewrite("select o_orderkey, r.tag, sum(l_quantity), count(*) from (" + kept_orders +
+                " join lineitem on o_orderkey = l_orderkey) cross join range(2) r(tag) "
+                "group by o_orderkey, r.tag",
+              {.order = join_order::AS_WRITTEN});
+    INFO(outcome.before);
+    REQUIRE(outcome.before.find("Cross Product") != std::string::npos);
+    require_reused(outcome);
+  }
   SECTION("other lineitem columns read above the outer join")
   {
     require_unchanged(rewrite(with_customer(" and c_custkey + l_linenumber > 5"),
@@ -915,5 +942,275 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
     CHECK(outcome.reused == 0);
     CHECK(outcome.before == outcome.after);
     CHECK(outcome.pushed == 1);
+  }
+}
+
+TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
+                 "subquery aggregate reuse: converted semi join projects only the carried partials",
+                 "[planner][subquery_aggregate_reuse]")
+{
+  auto find_lowest_join_above =
+    [](auto const& self,
+       LogicalOperator& op,
+       LogicalOperator const& target) -> std::optional<std::pair<LogicalComparisonJoin*, idx_t>> {
+    if (&op == &target) { return std::pair<LogicalComparisonJoin*, idx_t>{nullptr, 0}; }
+    for (idx_t c = 0; c < op.children.size(); ++c) {
+      auto found = self(self, *op.children[c], target);
+      if (!found) { continue; }
+      if (found->first) { return found; }
+      if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        return std::pair<LogicalComparisonJoin*, idx_t>{&op.Cast<LogicalComparisonJoin>(), c};
+      }
+      return found;
+    }
+    return std::nullopt;
+  };
+
+  for (auto const& [label, orders_table, expected_semi] :
+       {std::tuple{"SEMI", "orders", "SEMI"},
+        std::tuple{"RIGHT_SEMI", "orders_repeated", "RIGHT_SEMI"}}) {
+    DYNAMIC_SECTION(label)
+    {
+      // The subquery child under the semi join outputs its join key plus the carried
+      // `sum(l_quantity)`. Only that single carried partial should exit the converted INNER join.
+      auto const outcome = rewrite(q18_query{.orders = orders_table,
+                                             .having = "having sum(l_quantity) > 150 and "
+                                                       "max(l_extendedprice) > 0"}
+                                     .sql());
+      INFO(outcome.before);
+      REQUIRE(outcome.before.find(expected_semi) != std::string::npos);
+      require_reused(outcome);
+
+      std::vector<LogicalAggregate*> aggregates;
+      collect_aggregates(*outcome.plan, aggregates);
+      REQUIRE(aggregates.size() == 2);
+      auto const converted =
+        find_lowest_join_above(find_lowest_join_above, *outcome.plan, *aggregates[1]);
+      REQUIRE((converted && converted->first != nullptr));
+      auto const [join, subquery_child] = *converted;
+      CHECK(join->join_type == JoinType::INNER);
+      auto const map = LogicalOperatorVisitor::GetProjectionMap(*join, subquery_child);
+      REQUIRE(map);
+      CHECK(map->size() == 1);
+
+      auto const subquery_bindings = join->children[subquery_child]->GetColumnBindings();
+      REQUIRE(subquery_bindings.size() == 2);
+      auto const join_bindings  = join->GetColumnBindings();
+      std::size_t from_subquery = 0;
+      for (auto const& b : subquery_bindings) {
+        if (std::ranges::find(join_bindings, b) != join_bindings.end()) { ++from_subquery; }
+      }
+      CHECK(from_subquery == 1);
+
+      // Even when the HAVING filter sits directly beneath the semi join with an empty projection
+      // map (so the subquery key, HAVING-only `max(l_extendedprice)`, and carried
+      // `sum(l_quantity)` all reach the semi join), `project_only_carried` still restricts the
+      // converted INNER join to the 1 carried partial.
+      auto const sql = q18_query{.orders = orders_table,
+                                 .having =
+                                   "having sum(l_quantity) > 150 and "
+                                   "max(l_extendedprice) > 0"}
+                         .sql();
+      with_copied_plan(
+        sql, [&](ClientContext& ctx, Binder& binder, unique_ptr<LogicalOperator>& plan) {
+          std::vector<LogicalAggregate*> aggs;
+          collect_aggregates(*plan, aggs);
+          REQUIRE(aggs.size() == 2);
+          auto const semi_before = find_lowest_join_above(find_lowest_join_above, *plan, *aggs[1]);
+          REQUIRE((semi_before && semi_before->first != nullptr));
+          auto const [semi_op, subq_idx] = *semi_before;
+          // Bypass the single-column SELECT projection above HAVING so the HAVING filter (emitting
+          // group key + 2 aggregates = 3 columns) feeds the semi join directly.
+          auto& subq_root = semi_op->children[subq_idx];
+          if (subq_root->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+              !subq_root->children.empty()) {
+            auto const old_binding = subq_root->GetColumnBindings()[0];
+            auto const agg_group   = ColumnBinding(aggs[1]->group_index, ProjectionIndex(0));
+            for (auto& cond : semi_op->conditions) {
+              for (auto* side : {&cond.LeftReference(), &cond.RightReference()}) {
+                if ((*side)->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                    (*side)->Cast<BoundColumnRefExpression>().Binding() == old_binding) {
+                  (*side)->Cast<BoundColumnRefExpression>().BindingMutable() = agg_group;
+                }
+              }
+            }
+            subq_root = std::move(subq_root->children[0]);
+          }
+          if (auto filter_map = LogicalOperatorVisitor::GetProjectionMap(*subq_root, 0)) {
+            filter_map->clear();
+          }
+          REQUIRE(sirius::planner::reuse_subquery_aggregates(ctx, binder, plan) == 1);
+          REQUIRE(semi_op->join_type == JoinType::INNER);
+          auto const subq_out = semi_op->children[subq_idx]->GetColumnBindings();
+          CHECK(subq_out.size() == 3);
+          auto const join_map = LogicalOperatorVisitor::GetProjectionMap(*semi_op, subq_idx);
+          REQUIRE(join_map);
+          CHECK(join_map->size() == 1);
+        });
+    }
+  }
+}
+
+TEST_CASE("sum_blocker distinguishes single-key and multi-key outer grouping for floating point",
+          "[planner][subquery_aggregate_reuse]")
+{
+  using sirius::planner::sum_blocker;
+  using sirius::planner::sum_grouping;
+
+  for (auto const& exact : std::initializer_list<LogicalType>{LogicalType::TINYINT,
+                                                              LogicalType::SMALLINT,
+                                                              LogicalType::INTEGER,
+                                                              LogicalType::BIGINT,
+                                                              LogicalType::DECIMAL(9, 2),
+                                                              LogicalType::DECIMAL(18, 4)}) {
+    CHECK(sum_blocker(exact, sum_grouping::SINGLE_KEY_PER_GROUP) == nullptr);
+    CHECK(sum_blocker(exact, sum_grouping::MULTIPLE_KEYS_PER_GROUP) == nullptr);
+  }
+
+  for (auto const& floating :
+       std::initializer_list<LogicalType>{LogicalType::FLOAT, LogicalType::DOUBLE}) {
+    CHECK(sum_blocker(floating, sum_grouping::SINGLE_KEY_PER_GROUP) == nullptr);
+    CHECK(std::string_view(sum_blocker(floating, sum_grouping::MULTIPLE_KEYS_PER_GROUP)) ==
+          "sum:floating");
+  }
+
+  for (auto const grouping :
+       {sum_grouping::SINGLE_KEY_PER_GROUP, sum_grouping::MULTIPLE_KEYS_PER_GROUP}) {
+    CHECK(std::string_view(sum_blocker(LogicalType::DECIMAL(19, 2), grouping)) == "sum:decimal128");
+    CHECK(std::string_view(sum_blocker(LogicalType::HUGEINT, grouping)) == "sum:hugeint");
+    CHECK(std::string_view(sum_blocker(LogicalType::VARCHAR, grouping)) == "sum:other");
+  }
+}
+
+TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
+                 "subquery aggregate reuse: intersects optional scan filters onto T",
+                 "[planner][subquery_aggregate_reuse]")
+{
+  // Native DuckDB table so DuckDB creates sparse-OR optional scan filters on `l_quantity`.
+  auto const query = q18_query{.outer_lineitem    = "lineitem_native",
+                               .subquery_lineitem = "lineitem_native",
+                               .subquery_where    = "where (l_quantity = 10 or l_quantity = 50)",
+                               .having            = "having sum(l_quantity) > 10",
+                               .outer_where       = " and (l_quantity = 10 or l_quantity = 50)"}
+                       .sql();
+
+  SECTION("preserves identical static optional filters shared by T and L")
+  {
+    auto const outcome = rewrite(query);
+    INFO(outcome.before);
+    INFO(outcome.after);
+    REQUIRE(outcome.before.find("optional: ((l_quantity") != std::string::npos);
+    require_reused(outcome, "lineitem_native");
+    CHECK(outcome.after.find("optional: ((l_quantity") != std::string::npos);
+  }
+
+  SECTION("strips an asymmetric optional filter on T when L lacks it")
+  {
+    with_copied_plan(query, [&](ClientContext& ctx, Binder& binder, auto& plan) {
+      // Locate L's lineitem_native scan (not beneath the subquery aggregate S) and strip its
+      // optional table_filters so T carries an optional filter that L does not. Note that the
+      // mandatory LogicalFilter `(l_quantity = 10 OR l_quantity = 50)` remains above both scans.
+      std::vector<LogicalAggregate*> aggregates;
+      collect_aggregates(*plan, aggregates);
+      REQUIRE(aggregates.size() == 2);
+      auto const* subquery_agg = aggregates[1];
+      auto find_gets           = [](auto const& self,
+                          LogicalOperator& op,
+                          LogicalOperator const* skip,
+                          std::vector<LogicalGet*>& out) -> void {
+        if (&op == skip) { return; }
+        if (op.type == LogicalOperatorType::LOGICAL_GET) {
+          auto& get = op.Cast<LogicalGet>();
+          if (get.GetTable() && get.GetTable()->name == "lineitem_native") { out.push_back(&get); }
+        }
+        for (auto& child : op.children) {
+          self(self, *child, skip, out);
+        }
+      };
+      std::vector<LogicalGet*> l_gets;
+      find_gets(find_gets, *plan, subquery_agg, l_gets);
+      REQUIRE(l_gets.size() == 1);
+      l_gets[0]->table_filters = duckdb::TableFilterSet{};
+
+      plan->ResolveOperatorTypes();
+      auto const before = plan->ToString();
+      INFO(before);
+      REQUIRE(before.find("optional: ((l_quantity") != std::string::npos);
+
+      CHECK(sirius::planner::reuse_subquery_aggregates(ctx, binder, plan) == 1);
+      auto const after = plan->ToString();
+      INFO(after);
+      CHECK(after.find("optional: ((l_quantity") == std::string::npos);
+    });
+  }
+}
+
+TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
+                 "subquery aggregate reuse: maintains operator types on rewrite without mutating "
+                 "declined plans",
+                 "[planner][subquery_aggregate_reuse]")
+{
+  auto count_non_empty_types = [](auto const& self, LogicalOperator const& op) -> std::size_t {
+    std::size_t n = op.types.empty() ? 0 : 1;
+    for (auto const& child : op.children) {
+      n += self(self, *child);
+    }
+    return n;
+  };
+  auto snapshot_types = [](auto const& self,
+                           LogicalOperator const& op,
+                           std::vector<std::vector<LogicalType>>& out) -> void {
+    out.emplace_back(op.types.begin(), op.types.end());
+    for (auto const& child : op.children) {
+      self(self, *child, out);
+    }
+  };
+  auto check_all_types_match_resolved = [&](LogicalOperator& subtree_root) {
+    auto check_non_empty = [](auto const& self, LogicalOperator& op) -> void {
+      CHECK_FALSE(op.types.empty());
+      CHECK(op.types.size() == op.GetColumnBindings().size());
+      for (auto& child : op.children) {
+        self(self, *child);
+      }
+    };
+    check_non_empty(check_non_empty, subtree_root);
+    std::vector<std::vector<LogicalType>> before_resolve;
+    snapshot_types(snapshot_types, subtree_root, before_resolve);
+    subtree_root.ResolveOperatorTypes();
+    std::vector<std::vector<LogicalType>> after_resolve;
+    snapshot_types(snapshot_types, subtree_root, after_resolve);
+    CHECK(before_resolve == after_resolve);
+  };
+
+  SECTION("declining leaves empty types from copy_logical_plan untouched")
+  {
+    auto const declined_sql =
+      q18_query{.outer_aggregates = "min(l_extendedprice)", .outer_where = " and l_tax > 0"}.sql();
+    with_copied_plan(declined_sql, [&](ClientContext& ctx, Binder& binder, auto& copy) {
+      REQUIRE(count_non_empty_types(count_non_empty_types, *copy) == 0);
+      CHECK(sirius::planner::reuse_subquery_aggregates(ctx, binder, copy) == 0);
+      CHECK(count_non_empty_types(count_non_empty_types, *copy) == 0);
+    });
+  }
+
+  SECTION("rewriting populates types on unresolved copied plans and refreshes resolved plans")
+  {
+    auto const rewritten_sql = q18_query{.outer_aggregates = "count(*), sum(l_quantity)"}.sql();
+
+    with_copied_plan(rewritten_sql, [&](ClientContext& ctx, Binder& binder, auto& copy) {
+      REQUIRE(count_non_empty_types(count_non_empty_types, *copy) == 0);
+      REQUIRE(sirius::planner::reuse_subquery_aggregates(ctx, binder, copy) == 1);
+      // Plan shape is TopN -> SELECT Projection -> inserted top projection (above outer
+      // aggregate); check the rewritten subtree from the inserted top projection downward.
+      REQUIRE_FALSE(copy->children.empty());
+      REQUIRE_FALSE(copy->children[0]->children.empty());
+      check_all_types_match_resolved(*copy->children[0]->children[0]);
+    });
+
+    with_copied_plan(rewritten_sql, [&](ClientContext& ctx, Binder& binder, auto& copy) {
+      copy->ResolveOperatorTypes();
+      REQUIRE(sirius::planner::reuse_subquery_aggregates(ctx, binder, copy) == 1);
+      check_all_types_match_resolved(*copy);
+    });
   }
 }

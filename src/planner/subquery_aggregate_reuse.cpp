@@ -388,22 +388,12 @@ struct same_rows_proof {
   std::vector<std::size_t> t_leaf_of;
 };
 
-/// Whether every leaf is a scan that reads its rows without sampling them.
-[[nodiscard]] bool unsampled_scans(flat::flat_tree const& tree)
-{
-  return std::ranges::all_of(tree.leaves, [](flat::leaf const& leaf) {
-    return leaf.kind == flat::leaf_kind::scan &&
-           !leaf.op->Cast<duckdb::LogicalGet>().extra_info.sample_options;
-  });
-}
-
 [[nodiscard]] std::optional<same_rows_proof> prove_same_rows(duckdb::ClientContext& context,
                                                              LogicalOperator& l,
                                                              LogicalOperator& t)
 {
   same_rows_proof proof;
-  if (!flat::flatten(l, proof.l, nullptr) || !flat::flatten(t, proof.t, nullptr) ||
-      !unsampled_scans(proof.l) || !unsampled_scans(proof.t)) {
+  if (!flat::flatten(l, proof.l, nullptr) || !flat::flatten(t, proof.t, nullptr)) {
     return std::nullopt;
   }
   auto leaf_of = flat::same_relation(context, proof.t, proof.l);
@@ -734,11 +724,21 @@ struct projection_map_extension {
   std::vector<ColumnBinding> carried;
 };
 
-using carry_step = std::variant<projection_append, projection_map_extension>;
+/// Sets the converted semi join's subquery-side projection map to emit only the carried partials,
+/// pruning dead subquery group keys and HAVING-only aggregates.
+struct projection_map_replacement {
+  LogicalOperator* op = nullptr;
+  std::size_t child   = 0;
+  std::vector<ColumnBinding> carried;
+};
 
-[[nodiscard]] duckdb::vector<ProjectionIndex>& projection_map(projection_map_extension const& step)
+using carry_step =
+  std::variant<projection_append, projection_map_extension, projection_map_replacement>;
+
+[[nodiscard]] duckdb::vector<ProjectionIndex>& projection_map_of(LogicalOperator& op,
+                                                                 std::size_t child)
 {
-  auto map = duckdb::LogicalOperatorVisitor::GetProjectionMap(*step.op, step.child);
+  auto map = duckdb::LogicalOperatorVisitor::GetProjectionMap(op, child);
   if (!map) {
     throw duckdb::InternalException(
       "subquery aggregate reuse: an operator on the carry path has no projection map");
@@ -752,10 +752,17 @@ using carry_step = std::variant<projection_append, projection_map_extension>;
 {
   projection_map_extension step{
     .op = &op, .child = child, .child_bindings_before = {}, .carried = std::move(carried)};
-  if (!projection_map(step).empty()) {
+  if (!projection_map_of(op, child).empty()) {
     step.child_bindings_before = op.children[child]->GetColumnBindings();
   }
   return step;
+}
+
+[[nodiscard]] projection_map_replacement project_only_carried(LogicalOperator& op,
+                                                              std::size_t child,
+                                                              std::vector<ColumnBinding> carried)
+{
+  return projection_map_replacement{.op = &op, .child = child, .carried = std::move(carried)};
 }
 
 /// A partial S carries up: its expression in S, its type, and the column it is read from as the
@@ -861,10 +868,10 @@ struct partial {
     }
     auto const& bound = expression < existing ? subquery.expressions[expression]
                                               : plan.appended[expression - existing];
-    plan.carried.push_back(
-      {.expression = expression,
-       .type       = bound->GetReturnType(),
-       .binding    = ColumnBinding(subquery.aggregate_index, ProjectionIndex(expression))});
+    plan.carried.push_back(carried_partial{
+      .expression = expression,
+      .type       = bound->GetReturnType(),
+      .binding    = ColumnBinding(subquery.aggregate_index, ProjectionIndex(expression))});
     return plan.carried.size() - 1;
   };
 
@@ -893,7 +900,7 @@ struct passed_through {
     carried[k].binding =
       ColumnBinding(projection.table_index, ProjectionIndex(projection.expressions.size() + k));
   }
-  return {.step = std::move(append), .carried = std::move(carried)};
+  return passed_through{.step = std::move(append), .carried = std::move(carried)};
 }
 
 [[nodiscard]] std::vector<ColumnBinding> bindings_of(std::span<carried_partial const> carried)
@@ -929,8 +936,8 @@ struct carry_plan {
       pass_through(*op);
     }
   }
-  steps.emplace_back(
-    extend_map(*match.semi.semi, child_index(match.semi.subquery_side), bindings_of(carried)));
+  steps.emplace_back(project_only_carried(
+    *match.semi.semi, child_index(match.semi.subquery_side), bindings_of(carried)));
   for (auto const& step : match.semi.to_semi | std::views::reverse) {
     if (step.op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
       pass_through(*step.op);
@@ -956,7 +963,7 @@ struct carry_plan {
     }
     steps.emplace_back(extend_map(op, step.child, std::move(exposed)));
   }
-  return {.steps = std::move(steps), .carried = std::move(carried)};
+  return carry_plan{.steps = std::move(steps), .carried = std::move(carried)};
 }
 
 /// A's results after the rewrite.
@@ -1095,7 +1102,7 @@ void apply_step(projection_append& step)
 
 void apply_step(projection_map_extension& step)
 {
-  auto& map = projection_map(step);
+  auto& map = projection_map_of(*step.op, step.child);
   if (map.empty()) { return; }
   auto const after = step.op->children[step.child]->GetColumnBindings();
   duckdb::vector<ProjectionIndex> kept;
@@ -1103,6 +1110,18 @@ void apply_step(projection_map_extension& step)
     auto const found = std::ranges::find(after, step.child_bindings_before[entry.GetIndex()]);
     if (found != after.end()) { kept.emplace_back(static_cast<idx_t>(found - after.begin())); }
   }
+  for (auto const& binding : step.carried) {
+    auto const position = position_of(after, binding);
+    if (!contains(kept, position)) { kept.push_back(position); }
+  }
+  map = std::move(kept);
+}
+
+void apply_step(projection_map_replacement& step)
+{
+  auto& map        = projection_map_of(*step.op, step.child);
+  auto const after = step.op->children[step.child]->GetColumnBindings();
+  duckdb::vector<ProjectionIndex> kept;
   for (auto const& binding : step.carried) {
     auto const position = position_of(after, binding);
     if (!contains(kept, position)) { kept.push_back(position); }
@@ -1138,6 +1157,11 @@ void read_probe_keys(reuse_match const& match)
                                                 unique_ptr<LogicalOperator>& root)
 {
   auto& subquery = *match.subquery.aggregate;
+  for (std::size_t i = 0; i < match.proof.l.leaves.size(); ++i) {
+    auto& kept_scan = match.proof.t.leaves[match.proof.t_leaf_of[i]].op->Cast<duckdb::LogicalGet>();
+    auto const& dropped_scan = match.proof.l.leaves[i].op->Cast<duckdb::LogicalGet>();
+    flat::intersect_optional_filters(kept_scan, dropped_scan);
+  }
   for (auto& partial : edits.appended) {
     subquery.expressions.push_back(std::move(partial));
   }
@@ -1169,6 +1193,9 @@ void read_probe_keys(reuse_match const& match)
   }
   if (edits.top) {
     auto const top_index = edits.top->table_index;
+    if (slot->has_estimated_cardinality) {
+      edits.top->SetEstimatedCardinality(slot->estimated_cardinality);
+    }
     edits.top->children.push_back(std::move(slot));
     slot = std::move(edits.top);
     duckdb::ColumnBindingReplacer replacer;
@@ -1183,8 +1210,10 @@ void read_probe_keys(reuse_match const& match)
         ColumnBinding(top_index, ProjectionIndex(groups + i)));
     }
     replacer.stop_operator = slot.get();
+    replacer.BuildIndex();
     replacer.VisitOperator(*root);
   }
+  slot->ResolveOperatorTypes();
   return removed;
 }
 

@@ -180,8 +180,8 @@ class SubqueryAggregateReuseFixture : public sirius::test::GpuExecutionFixture {
   /// Columns in @p approximate, such as an AVG's, match within a relative tolerance.
   void compare_reused_and_not(std::string const& query,
                               reuse expected,
-                              std::uint64_t times               = 1,
-                              std::set<std::size_t> approximate = {})
+                              std::uint64_t times                      = 1,
+                              std::set<std::size_t> const& approximate = {})
   {
     INFO(query);
     auto const compare = [&] {
@@ -203,7 +203,7 @@ class SubqueryAggregateReuseFixture : public sirius::test::GpuExecutionFixture {
 
   std::optional<sirius::test::scoped_sirius_setting> enable_guard;
 
- private:
+ protected:
   void parquet_view(std::string const& name, std::string const& select)
   {
     auto const file = data.file_literal(name + ".parquet");
@@ -211,6 +211,7 @@ class SubqueryAggregateReuseFixture : public sirius::test::GpuExecutionFixture {
     run_ok("CREATE VIEW syn." + name + " AS SELECT * FROM read_parquet(" + file + ");");
   }
 
+ private:
   sirius::test::scratch_dir data{"subquery_aggregate_reuse"};
 };
 
@@ -580,4 +581,35 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
     compare_reused_and_not(query, reuse::DECLINES);
     CHECK(pushdowns() > pushed_before);
   }
+}
+
+TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
+                 "gpu_execution subquery aggregate reuse runs before equal join sharing",
+                 "[integration][gpu_execution][subquery_aggregate_reuse]")
+{
+  sirius::test::scoped_sirius_setting sharing{*con, "enable_equal_join_sharing", true};
+  parquet_view("lineitem_50parts",
+               "SELECT (i % 400)::BIGINT AS l_orderkey, ((i * 7) % 50 + 1)::DECIMAL(15, 2) AS "
+               "l_quantity, (i % 50)::INTEGER AS l_part FROM range(4000) t(i)");
+  parquet_view("part_50",
+               "SELECT i::INTEGER AS p_partkey, (i * 10)::INTEGER AS p_size FROM range(50) t(i)");
+
+  // Both sides of the IN semi join, and the outer join's second input, read the same
+  // `lineitem_50parts ⋈ part_50` join region. Running subquery aggregate reuse first eliminates
+  // the outer copy of the join region before equal join sharing hoists the remaining two into a
+  // shared CTE.
+  auto const joined = std::string(
+    "(select l_orderkey, l_quantity from syn.lineitem_50parts join syn.part_50 "
+    "on l_part = p_partkey where p_size = 10)");
+  auto const query =
+    "select o.l_orderkey, sum(li.l_quantity) from "
+    "(select * from (select distinct l_orderkey from " +
+    joined + ") d where d.l_orderkey in (select l_orderkey from " + joined +
+    " group by l_orderkey having sum(l_quantity) > 10)) o join " + joined +
+    " li on o.l_orderkey = li.l_orderkey group by o.l_orderkey";
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  compare_gpu_vs_cpu(query);
+  auto const after = sirius::test::get_transparent_execution_stats(*con);
+  CHECK(after.subquery_aggregate_reuses - before.subquery_aggregate_reuses == 1);
+  CHECK(after.equal_join_shares - before.equal_join_shares == 1);
 }

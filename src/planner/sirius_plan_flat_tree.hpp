@@ -141,4 +141,9 @@ std::optional<std::pair<duckdb::ColumnBinding, duckdb::ColumnBinding>> column_eq
 [[nodiscard]] duckdb::unique_ptr<duckdb::Expression> remap_leaves(
   duckdb::Expression const& expression, std::span<std::size_t const> leaf_of);
 
+/// Keep an optional scan filter term on @p kept_get only when @p dropped_get carries an equal
+/// optional filter (`same_expression`) on the same base column.
+void intersect_optional_filters(duckdb::LogicalGet& kept_get,
+                                duckdb::LogicalGet const& dropped_get);
+
 }  // namespace sirius::planner::flat

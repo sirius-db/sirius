@@ -494,17 +494,17 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
          sirius::planner::convert_mark_joins(context, p);
          return 0;
        }},
-      {"equal join sharing",
-       equal_join_sharing_enabled,
-       &shared_joins,
-       [&](plan_ptr& p) {
-         return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
-       }},
       {"subquery aggregate reuse",
        subquery_aggregate_reuse_enabled,
        &reused_aggregates,
        [&](plan_ptr& p) {
          return sirius::planner::reuse_subquery_aggregates(context, input.optimizer.binder, p);
+       }},
+      {"equal join sharing",
+       equal_join_sharing_enabled,
+       &shared_joins,
+       [&](plan_ptr& p) {
+         return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
        }},
       {"partial aggregate pushdown",
        plan_optimization_enabled(context,

@@ -36,6 +36,7 @@
 #include <exception>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -610,6 +611,99 @@ unique_ptr<Expression> remap_leaves(Expression const& expression,
         ColumnBinding(TableIndex(leaf_of[binding.table_index.index]), binding.column_index);
     });
   return copy;
+}
+
+namespace {
+
+void collect_optional_terms(Expression const& expr, std::vector<Expression const*>& out)
+{
+  if (duckdb::ExpressionFilter::IsRootOptionalExpression(expr)) {
+    out.push_back(&expr);
+    return;
+  }
+  if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+    for (auto const& child : expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
+      collect_optional_terms(*child, out);
+    }
+  }
+}
+
+bool contains_optional_term(Expression const& expr)
+{
+  if (duckdb::ExpressionFilter::IsRootOptionalExpression(expr)) { return true; }
+  if (expr.GetExpressionType() != ExpressionType::CONJUNCTION_AND) { return false; }
+  return std::ranges::any_of(
+    expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren(),
+    [](unique_ptr<Expression> const& child) { return contains_optional_term(*child); });
+}
+
+void filter_optional_terms(unique_ptr<Expression> expr,
+                           std::span<Expression const* const> allowed_optionals,
+                           duckdb::vector<unique_ptr<Expression>>& out)
+{
+  if (duckdb::ExpressionFilter::IsRootOptionalExpression(*expr)) {
+    if (std::ranges::any_of(allowed_optionals, [&](Expression const* other) {
+          return same_expression(*expr, *other);
+        })) {
+      out.push_back(std::move(expr));
+    }
+    return;
+  }
+  if (expr->GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+    out.push_back(std::move(expr));
+    return;
+  }
+  for (auto& child : expr->Cast<duckdb::BoundConjunctionExpression>().GetChildrenMutable()) {
+    filter_optional_terms(std::move(child), allowed_optionals, out);
+  }
+}
+
+}  // namespace
+
+void intersect_optional_filters(duckdb::LogicalGet& kept_get, duckdb::LogicalGet const& dropped_get)
+{
+  std::vector<ProjectionIndex> columns_with_optionals;
+  for (auto const& entry : kept_get.table_filters) {
+    if (entry.Filter().filter_type != duckdb::TableFilterType::EXPRESSION_FILTER) { continue; }
+    auto const& expr_filter = entry.Filter().Cast<duckdb::ExpressionFilter>();
+    if (expr_filter.expr && contains_optional_term(*expr_filter.expr)) {
+      columns_with_optionals.push_back(entry.GetIndex());
+    }
+  }
+  if (columns_with_optionals.empty()) { return; }
+
+  std::unordered_map<duckdb::idx_t, std::vector<Expression const*>> dropped_by_base;
+  for (auto const& entry : dropped_get.table_filters) {
+    if (entry.Filter().filter_type != duckdb::TableFilterType::EXPRESSION_FILTER) { continue; }
+    auto const base = base_column(dropped_get, entry.GetIndex().GetIndex());
+    if (!base) { continue; }
+    auto const& expr_filter = entry.Filter().Cast<duckdb::ExpressionFilter>();
+    if (expr_filter.expr) { collect_optional_terms(*expr_filter.expr, dropped_by_base[*base]); }
+  }
+
+  for (auto const col_idx : columns_with_optionals) {
+    auto const base = base_column(kept_get, col_idx.GetIndex());
+    std::span<Expression const* const> allowed;
+    if (base) {
+      if (auto const it = dropped_by_base.find(*base); it != dropped_by_base.end()) {
+        allowed = it->second;
+      }
+    }
+    auto& expr_filter = kept_get.table_filters.GetFilterByColumnIndexMutable(col_idx)
+                          .Cast<duckdb::ExpressionFilter>();
+    duckdb::vector<unique_ptr<Expression>> surviving;
+    filter_optional_terms(std::move(expr_filter.expr), allowed, surviving);
+    if (surviving.empty()) {
+      kept_get.table_filters.RemoveFilterByColumnIndex(col_idx);
+    } else if (surviving.size() == 1) {
+      expr_filter.expr = std::move(surviving[0]);
+    } else {
+      auto conj =
+        duckdb::make_uniq<duckdb::BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+      conj->GetChildrenMutable() = std::move(surviving);
+      expr_filter.expr           = std::move(conj);
+    }
+  }
 }
 
 }  // namespace sirius::planner::flat

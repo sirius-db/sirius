@@ -18,8 +18,6 @@
 
 #include "duckdb/optimizer/column_binding_replacer.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
-#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -33,7 +31,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -105,98 +102,6 @@ struct sharing {
   std::vector<idx_t> dropped_from;  ///< Dropped output `i` is kept output `dropped_from[i]`
   std::vector<std::pair<duckdb::LogicalGet*, duckdb::LogicalGet const*>> paired_scans;
 };
-
-void collect_optional_terms(duckdb::Expression const& expr,
-                            std::vector<duckdb::Expression const*>& out)
-{
-  if (duckdb::ExpressionFilter::IsRootOptionalExpression(expr)) {
-    out.push_back(&expr);
-    return;
-  }
-  if (expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) {
-    for (auto const& child : expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
-      collect_optional_terms(*child, out);
-    }
-  }
-}
-
-bool contains_optional_term(duckdb::Expression const& expr)
-{
-  if (duckdb::ExpressionFilter::IsRootOptionalExpression(expr)) { return true; }
-  if (expr.GetExpressionType() != duckdb::ExpressionType::CONJUNCTION_AND) { return false; }
-  return std::ranges::any_of(
-    expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren(),
-    [](unique_ptr<duckdb::Expression> const& child) { return contains_optional_term(*child); });
-}
-
-void filter_optional_terms(unique_ptr<duckdb::Expression> expr,
-                           std::span<duckdb::Expression const* const> allowed_optionals,
-                           duckdb::vector<unique_ptr<duckdb::Expression>>& out)
-{
-  if (duckdb::ExpressionFilter::IsRootOptionalExpression(*expr)) {
-    if (std::ranges::any_of(allowed_optionals, [&](duckdb::Expression const* other) {
-          return flat::same_expression(*expr, *other);
-        })) {
-      out.push_back(std::move(expr));
-    }
-    return;
-  }
-  if (expr->GetExpressionType() != duckdb::ExpressionType::CONJUNCTION_AND) {
-    out.push_back(std::move(expr));
-    return;
-  }
-  for (auto& child : expr->Cast<duckdb::BoundConjunctionExpression>().GetChildrenMutable()) {
-    filter_optional_terms(std::move(child), allowed_optionals, out);
-  }
-}
-
-/// Keep an optional filter term on @p kept_get only when @p dropped_get carries an equal optional
-/// filter on the same base column.
-void intersect_optional_filters(duckdb::LogicalGet& kept_get, duckdb::LogicalGet const& dropped_get)
-{
-  std::vector<duckdb::ProjectionIndex> columns_with_optionals;
-  for (auto const& entry : kept_get.table_filters) {
-    if (entry.Filter().filter_type != duckdb::TableFilterType::EXPRESSION_FILTER) { continue; }
-    auto const& expr_filter = entry.Filter().Cast<duckdb::ExpressionFilter>();
-    if (expr_filter.expr && contains_optional_term(*expr_filter.expr)) {
-      columns_with_optionals.push_back(entry.GetIndex());
-    }
-  }
-  if (columns_with_optionals.empty()) { return; }
-
-  std::unordered_map<idx_t, std::vector<duckdb::Expression const*>> dropped_by_base;
-  for (auto const& entry : dropped_get.table_filters) {
-    if (entry.Filter().filter_type != duckdb::TableFilterType::EXPRESSION_FILTER) { continue; }
-    auto const base = flat::base_column(dropped_get, entry.GetIndex().GetIndex());
-    if (!base) { continue; }
-    auto const& expr_filter = entry.Filter().Cast<duckdb::ExpressionFilter>();
-    if (expr_filter.expr) { collect_optional_terms(*expr_filter.expr, dropped_by_base[*base]); }
-  }
-
-  for (auto const col_idx : columns_with_optionals) {
-    auto const base = flat::base_column(kept_get, col_idx.GetIndex());
-    std::span<duckdb::Expression const* const> allowed;
-    if (base) {
-      if (auto const it = dropped_by_base.find(*base); it != dropped_by_base.end()) {
-        allowed = it->second;
-      }
-    }
-    auto& expr_filter = kept_get.table_filters.GetFilterByColumnIndexMutable(col_idx)
-                          .Cast<duckdb::ExpressionFilter>();
-    duckdb::vector<unique_ptr<duckdb::Expression>> surviving;
-    filter_optional_terms(std::move(expr_filter.expr), allowed, surviving);
-    if (surviving.empty()) {
-      kept_get.table_filters.RemoveFilterByColumnIndex(col_idx);
-    } else if (surviving.size() == 1) {
-      expr_filter.expr = std::move(surviving[0]);
-    } else {
-      auto conj = duckdb::make_uniq<duckdb::BoundConjunctionExpression>(
-        duckdb::ExpressionType::CONJUNCTION_AND);
-      conj->GetChildrenMutable() = std::move(surviving);
-      expr_filter.expr           = std::move(conj);
-    }
-  }
-}
 
 /// Whether @p candidate has cardinality estimates on its root and every leaf scan, and does not
 /// estimate more output rows than its largest leaf scan.
@@ -327,7 +232,7 @@ void apply(unique_ptr<LogicalOperator>& slot,
   auto definition = std::move(*edit.kept);
   auto removed    = std::move(*edit.dropped);
   for (auto const& [kept_scan, dropped_scan] : edit.paired_scans) {
-    intersect_optional_filters(*kept_scan, *dropped_scan);
+    flat::intersect_optional_filters(*kept_scan, *dropped_scan);
   }
   auto const dropped_est = removed->has_estimated_cardinality ? removed->estimated_cardinality
                                                               : definition->estimated_cardinality;
