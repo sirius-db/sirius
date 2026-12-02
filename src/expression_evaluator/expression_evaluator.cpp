@@ -235,7 +235,7 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_ast(expr_ref root_e
   if (_strategy == expression_evaluator_strategy::AST_INTERPRET) {
     return cudf::compute_column(combined_table_view, root_expr.get(), _stream, _mr);
   } else {
-    return cudf::compute_column_jit(combined_table_view, root_expr.get(), _stream, _mr);
+    return cudf::compute_column_jit(combined_table_view, root_expr.get(), {}, _stream, _mr);
   }
 }
 

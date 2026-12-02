@@ -27,6 +27,7 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
@@ -192,7 +193,7 @@ std::unique_ptr<cudf::column> train_centroids(std::vector<cudf::column_view> con
                                  std::move(offsets),
                                  std::move(centroid_values),
                                  0,
-                                 rmm::device_buffer{});
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 cluster_assignment assign_to_centroids(raft::device_resources const& res,

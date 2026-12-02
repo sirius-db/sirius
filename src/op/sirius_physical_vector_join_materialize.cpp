@@ -145,9 +145,21 @@ std::optional<std::vector<std::unique_ptr<cudf::column>>> read_spilled_columns(
   for (auto const c : cols) {
     auto const& meta = table.columns.at(c);
     auto values      = upload(meta.data_offset, meta.has_data ? meta.data_size : 0);
-    auto mask        = upload(meta.null_mask_offset, meta.has_null_mask ? meta.null_mask_size : 0);
+    auto mask        = cudf::create_null_mask(
+      meta.has_null_mask ? meta.num_rows : 0,
+      meta.has_null_mask ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED,
+      stream,
+      mr);
     cudf::size_type nulls = 0;
     if (meta.has_null_mask) {
+      vss::copy_file_to_device(
+        fd,
+        meta.null_mask_offset,
+        std::min<std::size_t>(meta.null_mask_size,
+                              cudf::bitmask_allocation_size_bytes(meta.num_rows)),
+        mask.data(),
+        stream,
+        table.file_path);
       nulls = meta.null_count >= 0
                 ? meta.null_count
                 : cudf::null_count(

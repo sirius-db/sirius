@@ -29,6 +29,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/filling.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/error.hpp>
@@ -319,11 +320,12 @@ std::unique_ptr<cudf::column> gather_pinned_rows(exact_rows const& source,
 {
   rmm::device_buffer data(static_cast<std::size_t>(count * dim) * sizeof(float), stream, mr);
   gather_exact_rows(source, start, stride, count, dim, static_cast<float*>(data.data()), stream);
-  auto child = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::FLOAT32},
-                                              static_cast<cudf::size_type>(count * dim),
-                                              std::move(data),
-                                              rmm::device_buffer{},
-                                              0);
+  auto child =
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::FLOAT32},
+                                   static_cast<cudf::size_type>(count * dim),
+                                   std::move(data),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                   0);
   cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
   cudf::numeric_scalar<std::int32_t> const width(static_cast<std::int32_t>(dim), true, stream);
   auto offsets = cudf::sequence(static_cast<cudf::size_type>(count + 1), zero, width, stream, mr);
@@ -331,7 +333,7 @@ std::unique_ptr<cudf::column> gather_pinned_rows(exact_rows const& source,
                                  std::move(offsets),
                                  std::move(child),
                                  0,
-                                 rmm::device_buffer{});
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 std::size_t pinned_column_chunk_count(const scan_manager::pinned_entry& pin,

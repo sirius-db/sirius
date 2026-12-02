@@ -78,8 +78,11 @@ std::unique_ptr<cudf::column> make_vec_column(std::vector<float> const& values,
              offsets.data(),
              sizeof(int32_t) * offsets.size(),
              cudaMemcpyHostToDevice);
-  return cudf::make_lists_column(
-    n_rows, std::move(offsets_col), std::move(child), 0, rmm::device_buffer{});
+  return cudf::make_lists_column(n_rows,
+                                 std::move(offsets_col),
+                                 std::move(child),
+                                 0,
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 std::unique_ptr<cudf::column> make_int32_column(std::vector<int32_t> const& values)

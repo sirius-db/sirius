@@ -306,11 +306,12 @@ inline std::unique_ptr<cudf::column> make_string_column(const std::vector<std::s
                     stream.get());
   }
 
-  return cudf::make_strings_column(strings_count,
-                                   std::move(offsets_col),
-                                   std::move(chars_buf),
-                                   0,
-                                   rmm::device_buffer{0, stream, mr});
+  return cudf::make_strings_column(
+    strings_count,
+    std::move(offsets_col),
+    std::move(chars_buf),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
 
 inline std::shared_ptr<cucascade::data_batch> make_string_batch(

@@ -76,7 +76,7 @@ std::unique_ptr<cudf::column> make_vector_column(std::vector<std::vector<float>>
              sizeof(int32_t) * offsets.size(),
              cudaMemcpyHostToDevice);
 
-  rmm::device_buffer mask{};
+  auto mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
   if (!null_rows.empty()) {
     mask = cudf::create_null_mask(n, cudf::mask_state::ALL_VALID);
     for (auto r : null_rows) {

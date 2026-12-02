@@ -63,11 +63,11 @@ namespace {
 struct reject_decode_allocation_resource {
   size_t allocations = 0;
   rmm::mr::callback_memory_resource resource{
-    [](size_t, cuda::stream_ref, void* arg) -> void* {
+    [](cuda::stream_ref, size_t, size_t, void* arg) -> void* {
       ++*static_cast<size_t*>(arg);
       throw std::logic_error("invalid metadata reached decode scratch allocation");
     },
-    [](void*, size_t, cuda::stream_ref, void*) {},
+    [](cuda::stream_ref, void*, size_t, size_t, void*) {},
     &allocations};
 };
 

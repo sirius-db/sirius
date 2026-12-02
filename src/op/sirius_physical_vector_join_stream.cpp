@@ -49,6 +49,7 @@
 #include <cudf/copying.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
@@ -2145,12 +2146,12 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
       auto const pairs = static_cast<std::int64_t>(kept.rows.size());
       if (pairs == 0) { return; }
       if (!count_only) {
-        radius_left.push_back(
-          std::make_unique<cudf::column>(std::move(kept.rows), rmm::device_buffer{}, 0));
-        radius_neighbors.push_back(
-          std::make_unique<cudf::column>(std::move(kept.ids), rmm::device_buffer{}, 0));
-        radius_distances.push_back(
-          std::make_unique<cudf::column>(std::move(kept.distances), rmm::device_buffer{}, 0));
+        radius_left.push_back(std::make_unique<cudf::column>(
+          std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+        radius_neighbors.push_back(std::make_unique<cudf::column>(
+          std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+        radius_distances.push_back(std::make_unique<cudf::column>(
+          std::move(kept.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
       }
       note_radius_part(pairs);
     };
@@ -2166,12 +2167,12 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
       mr);
     auto const pairs = static_cast<std::int64_t>(best.rows.size());
     if (pairs == 0) { return; }
-    radius_left.push_back(
-      std::make_unique<cudf::column>(std::move(best.rows), rmm::device_buffer{}, 0));
-    radius_neighbors.push_back(
-      std::make_unique<cudf::column>(std::move(best.ids), rmm::device_buffer{}, 0));
-    radius_distances.push_back(
-      std::make_unique<cudf::column>(std::move(best.distances), rmm::device_buffer{}, 0));
+    radius_left.push_back(std::make_unique<cudf::column>(
+      std::move(best.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+    radius_neighbors.push_back(std::make_unique<cudf::column>(
+      std::move(best.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+    radius_distances.push_back(std::make_unique<cudf::column>(
+      std::move(best.distances), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
     note_radius_part(pairs);
   };
 
@@ -2707,12 +2708,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
         if (kept.rows.size() > 0) {
           auto const pairs = static_cast<std::int64_t>(kept.rows.size());
           if (!count_only) {
-            radius_left.push_back(
-              std::make_unique<cudf::column>(std::move(kept.rows), rmm::device_buffer{}, 0));
-            radius_neighbors.push_back(
-              std::make_unique<cudf::column>(std::move(kept.ids), rmm::device_buffer{}, 0));
-            radius_distances.push_back(
-              std::make_unique<cudf::column>(std::move(kept.distances), rmm::device_buffer{}, 0));
+            radius_left.push_back(std::make_unique<cudf::column>(
+              std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+            radius_neighbors.push_back(std::make_unique<cudf::column>(
+              std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+            radius_distances.push_back(std::make_unique<cudf::column>(
+              std::move(kept.distances),
+              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+              0));
           }
           note_radius_part(pairs);
         }
@@ -2804,12 +2807,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
         if (kept.rows.size() > 0) {
           auto const pairs = static_cast<std::int64_t>(kept.rows.size());
           if (!count_only) {
-            radius_left.push_back(
-              std::make_unique<cudf::column>(std::move(kept.rows), rmm::device_buffer{}, 0));
-            radius_neighbors.push_back(
-              std::make_unique<cudf::column>(std::move(kept.ids), rmm::device_buffer{}, 0));
-            radius_distances.push_back(
-              std::make_unique<cudf::column>(std::move(kept.distances), rmm::device_buffer{}, 0));
+            radius_left.push_back(std::make_unique<cudf::column>(
+              std::move(kept.rows), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+            radius_neighbors.push_back(std::make_unique<cudf::column>(
+              std::move(kept.ids), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0));
+            radius_distances.push_back(std::make_unique<cudf::column>(
+              std::move(kept.distances),
+              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+              0));
           }
           note_radius_part(pairs);
         }
