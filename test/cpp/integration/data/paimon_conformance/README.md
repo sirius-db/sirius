@@ -68,6 +68,37 @@ the Linux CUDA environment, the same unittest command can run through an isolate
 CPU-only Pixi environment containing Python 3.12. The subprocess fixtures check
 harness behavior, including rejection of failed, incomplete or undiscovered tests.
 
+### Native GPU and forced-CPU pair
+
+Use a Linux SDK-ON `sirius_unittest` with the ordinary Paimon GPU path available,
+a matching Paimon extension and SDK modules, and one reserved GPU. Set the
+following variables to absolute, canonical paths before launching the pair:
+
+- `SIRIUS_PAIMON_TEST_EXTENSION`: the matching `paimon.duckdb_extension` file.
+- `SIRIUS_METADATA_TEST_WAREHOUSE`: the committed `warehouse` directory.
+- `SIRIUS_PAIMON_E2E_ARTIFACTS`: a fresh, writable evidence directory.
+- `SIRIUS_TEST_INTEGRATION_CONFIG`: the one-GPU integration YAML file. Set
+  `sirius.telemetry.enable_quent` to true and `enable_nvtx` to false. Set
+  `output_directory` to an existing canonical subdirectory of the evidence
+  directory.
+
+```bash
+SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
+  test/cpp/integration/data/paimon_conformance/run_e2e.py \
+  --binary "$SIRIUS_UNITTEST" --sha256 "$SIRIUS_UNITTEST_SHA256" \
+  --output "$SIRIUS_PAIMON_E2E_ARTIFACTS/attempts"
+```
+
+The launcher selects both `[paimon_e2e]` cases and stores Catch2 XML, process
+status and logs in a new attempt directory. The two cases read `append_basic`
+snapshot 2 with fallback disabled and compare its typed rows to the independent
+append oracle. The positive checks the matched GPU scan. The forced-CPU case
+requires the same checker to reject that route. Both cases probe the original
+connection after the measured query. Keep both the attempt and the case logs
+with the source, executable, provider, SDK/module and fixture identities.
+
+### CPU reader
+
 Build Sirius and its wrapper first with `pixi run make`. From a Git checkout,
 check that both committed Sirius DuckDB pins and the actual CLI match the recipe:
 
