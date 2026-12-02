@@ -624,7 +624,7 @@ void SiriusContext::begin_execution_window(ClientContext& context,
   data_repository_registry_.create_for_query(query_id);
   // Registers this query's task_creator state. No reset of a previous query here: each query
   // owns its own entry now, and run_mandatory_cleanup drops it by id.
-  task_creator_->set_client_context(query_id, context);
+  task_creator_->register_query(query_id, telemetry_context_);
   // GPU admission runs later, in sirius_engine::initialize_internal().
 }
 
