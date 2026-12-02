@@ -84,6 +84,9 @@ class arrow_batch_producer {
   // Bind before producers acquire roots; staging is charged in provider blocks.
   virtual void bind_allocation_granularity(uint64_t) {}
   virtual void check_status() const {}
+  // After observing a stop, settle any concurrent producer cancellation before
+  // the driver chooses a terminal status.
+  virtual void check_status_after_stop() const { check_status(); }
 };
 
 // Accepted roots retain temporary permits while downstream consumers run.

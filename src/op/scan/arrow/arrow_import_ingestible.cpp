@@ -202,7 +202,7 @@ struct arrow_import_ingestible::impl {
   {
     if (state->stopped) {
       if (producer->execution_domain() == sm::preparation_execution_domain::native_reader)
-        producer->check_status();
+        producer->check_status_after_stop();
       throw duckdb::InterruptException();
     }
     producer->check_status();
@@ -212,7 +212,7 @@ struct arrow_import_ingestible::impl {
     if (stop.stop_requested()) {
       // Preserve a native interruption already recorded before the coordinator stop.
       if (producer->execution_domain() == sm::preparation_execution_domain::native_reader)
-        producer->check_status();
+        producer->check_status_after_stop();
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
     }
     check_stop();

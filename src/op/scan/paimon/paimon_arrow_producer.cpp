@@ -91,7 +91,7 @@ std::shared_ptr<owned_arrow_batch> detach(ArrowSchema const& schema,
 }
 }  // namespace
 struct paimon_arrow_producer::impl {
-  enum class stop_origin { none, selecting, driver, independent };
+  enum class stop_origin { none, driver, independent };
 
   materialization_program program;
   arrow_copy_limits bounds;
@@ -115,12 +115,8 @@ struct paimon_arrow_producer::impl {
   void request_cancel() noexcept
   {
     std::lock_guard lock(cancel_mutex);
-    if (interruption != stop_origin::none) return;
-    // Publish the pending decision before observing the token. A driver guard
-    // that sees a stopped token must not miss a cancel that observed it live.
-    interruption = stop_origin::selecting;
-    interruption = !attempt_stop || !attempt_stop->stop_requested() ? stop_origin::independent
-                                                                    : stop_origin::none;
+    if (interruption == stop_origin::none && (!attempt_stop || !attempt_stop->stop_requested()))
+      interruption = stop_origin::independent;
   }
 
   void request_driver_stop() noexcept
@@ -138,9 +134,7 @@ struct paimon_arrow_producer::impl {
 
   void check_status() const
   {
-    auto const origin = interruption.load();
-    if (origin == stop_origin::independent ||
-        (origin == stop_origin::selecting && independent_cancel_pending()))
+    if (interruption == stop_origin::independent)
       throw arrow_producer_interrupted("Paimon producer was cancelled");
   }
 
@@ -228,6 +222,11 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
   }
 }
 void paimon_arrow_producer::check_status() const { impl_->check_status(); }
+void paimon_arrow_producer::check_status_after_stop() const
+{
+  if (impl_->independent_cancel_pending())
+    throw arrow_producer_interrupted("Paimon producer was cancelled");
+}
 void paimon_arrow_producer::close()
 {
   if (impl_->closed) return;

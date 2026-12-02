@@ -3323,6 +3323,7 @@ class first_next_gate final : public arrow_batch_producer {
   void cancel() noexcept override { producer_->cancel(); }
   void stop_from_driver() noexcept override { producer_->stop_from_driver(); }
   void check_status() const override { producer_->check_status(); }
+  void check_status_after_stop() const override { producer_->check_status_after_stop(); }
 
  private:
   std::shared_ptr<paimon_arrow_producer> producer_;
