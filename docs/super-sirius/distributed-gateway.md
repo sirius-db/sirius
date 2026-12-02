@@ -310,8 +310,7 @@ the gateway set it up as its only worker), and `sirius_worker_exit()`
 - **A cancel during planning** (the shape all-gather ignores interrupts) can escalate to killing
   the workers.
 - **CI:** nothing builds or tests `gateway/` automatically. `pixi run test-gateway` runs its SQL
-  tests on CPU workers, and `pixi run test-scripts` the tests of the launch and answer-check
-  scripts.
+  tests on CPU workers, and `pixi run test-scripts` the tests of the launch scripts.
 
 ## Tests
 
