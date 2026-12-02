@@ -45,7 +45,8 @@ class scoped_cuda_status_fault {
   // synchronize_stream_unjoined fails without waiting and leaves that work pending. copy_batch
   // targets `cudaMemcpyBatchAsync` calls made by Sirius and submits a real one-entry prefix before
   // failing; enqueue_copy_batch fails `sirius::cuda::device_copy_batch::enqueue`, whose batch call
-  // libcudf makes, before submitting anything.
+  // libcudf makes, before submitting anything. select_device fails `cudaSetDevice` without
+  // switching, leaving the previous device current.
   enum operation {
     wait_event                  = 1,
     synchronize_device          = 2,
@@ -60,12 +61,13 @@ class scoped_cuda_status_fault {
     create_event                = 11,
     synchronize_stream_unjoined = 12,
     synchronize_event           = 13,
-    launch_kernel               = 14
+    launch_kernel               = 14,
+    select_device               = 15
   };
   // When the faulting call has a non-null stream, @p delay queues a host callback that sleeps for
   // that duration, holding up later work on the stream. Most wrappers queue the callback before
-  // calling CUDA; synchronize_stream queues it after the real wait. create_event and
-  // synchronize_device ignore @p delay, and acquire_stream requires it to be zero. Passing
+  // calling CUDA; synchronize_stream queues it after the real wait. create_event, select_device
+  // and synchronize_device ignore @p delay, and acquire_stream requires it to be zero. Passing
   // cudaSuccess as @p status injects no error. @p on_match runs on the faulting thread immediately
   // after matching the selected call, before returning a fault or invoking the real CUDA call.
   // The callback must not throw.

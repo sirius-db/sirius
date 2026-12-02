@@ -28,6 +28,7 @@
 #include <absl/cleanup/cleanup.h>
 
 #include <array>
+#include <string>
 #include <utility>
 
 namespace {
@@ -35,6 +36,7 @@ struct output_observation {
   bool unsafe_completion                = false;
   bool destroyed                        = false;
   cudaError_t destruction_stream_status = cudaErrorUnknown;
+  std::string runtime_failure;
 };
 
 struct owned_gpu_output {
@@ -57,6 +59,7 @@ struct owned_gpu_output {
     // The actual buffer destructor enqueues its free immediately after this body.
     observation->destruction_stream_status = cudaStreamQuery(buffer.stream().get());
     observation->unsafe_completion         = lifecycle.unsafe_completion();
+    observation->runtime_failure           = lifecycle.runtime_failure_message();
     observation->destroyed                 = true;
   }
 };
@@ -65,7 +68,8 @@ struct owned_gpu_output {
 TEST_CASE("shutdown completes ordered release after completion failure",
           "[unsafe_completion][isolated_context]")
 {
-  // Successful shutdown, first/final shutdown wait failure, or an earlier task failure.
+  // Successful shutdown, first/final shutdown wait failure, or an earlier task failure, which
+  // still runs every wait and keeps its cause.
   int const failure = GENERATE(0, 1, 2, 3);
   CAPTURE(failure);
   auto const previous_pinned    = cudf::get_pinned_memory_resource();
@@ -89,11 +93,9 @@ TEST_CASE("shutdown completes ordered release after completion failure",
                                std::make_shared<owned_gpu_output>(*space, observation, lifecycle));
     expected_waits = manager.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU).size() + 1;
     if (failure == 3) {
-      // Real work completes before simulating an earlier unconfirmed wait.
-      REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+      // The output's memset may still be pending: the shutdown waits, not the test, join it.
       lifecycle.report_failure(std::make_exception_ptr(
         sirius::unjoined_gpu_work{cudaErrorIllegalAddress, sirius::gpu_completion_point::execute}));
-      expected_waits = 0;
     }
     hooks.fail = [&](auto point) {
       CHECK(point == sirius::gpu_completion_point::shutdown);
@@ -106,6 +108,8 @@ TEST_CASE("shutdown completes ordered release after completion failure",
   CHECK(observation->destroyed);
   CHECK(observation->unsafe_completion == (failure != 0));
   CHECK(observation->destruction_stream_status == cudaSuccess);
+  // A later shutdown failure does not replace the earlier task failure.
+  if (failure == 3) CHECK(observation->runtime_failure.starts_with("cudaErrorIllegalAddress"));
   CHECK(cudf::get_pinned_memory_resource() == previous_pinned);
   CHECK(cudf::get_allocate_host_as_pinned_threshold() == previous_threshold);
 }
@@ -170,7 +174,8 @@ TEST_CASE("context destruction restores pinned resources when shutdown error log
 TEST_CASE("shutdown checks both GPUs before ordered release even when a wait fails",
           "[unsafe_completion][isolated_context][multi_gpu]")
 {
-  int const failed_wait      = GENERATE(0, 1, 2, 3);
+  // No failure, a failed first/second/final wait, or an earlier execute failure on the first GPU.
+  int const failed_wait      = GENERATE(0, 1, 2, 3, 4);
   auto const previous_pinned = cudf::get_pinned_memory_resource();
   auto context               = std::make_unique<duckdb::SiriusContext>();
   auto config = sirius::test::integration_config_path().parent_path() / "integration-2gpu.yaml";
@@ -194,6 +199,10 @@ TEST_CASE("shutdown checks both GPUs before ordered release even when a wait fai
   int const second = spaces.back()->get_device_id();
   REQUIRE(first != second);
   rmm::cuda_set_device_raii caller_device{rmm::cuda_device_id{first}};
+  if (failed_wait == 4) {
+    lifecycle.report_failure(std::make_exception_ptr(
+      sirius::unjoined_gpu_work{cudaErrorIllegalAddress, sirius::gpu_completion_point::execute}));
+  }
   std::vector<int> waited_devices;
   sirius::gpu_completion_test_hooks hooks;
   hooks.fail = [&](auto point) {
@@ -211,6 +220,7 @@ TEST_CASE("shutdown checks both GPUs before ordered release even when a wait fai
     CHECK(output->destroyed);
     CHECK(output->unsafe_completion == (failed_wait != 0));
     CHECK(output->destruction_stream_status == cudaSuccess);
+    if (failed_wait == 4) CHECK(output->runtime_failure.starts_with("cudaErrorIllegalAddress"));
   }
   CHECK(cudf::get_pinned_memory_resource() == previous_pinned);
 }
