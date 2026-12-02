@@ -89,6 +89,10 @@ using parquet_footer_reader =
  *
  * @param query This query's number, the same on every worker: its exchanges' stream ids.
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
+ * @param sort_sample_bytes Input a sort whose rows are range-exchanged sees before its
+ *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
+ *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
+ *        changed.
  * @param footers Reads a Parquet file's footer; may be empty.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
@@ -100,7 +104,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     parquet_footer_reader footers = {});
+                     std::uint64_t sort_sample_bytes = 0,
+                     parquet_footer_reader footers   = {});
 
 /// Bytes `[start, start + length)` of file `file` (an index into the table's files).
 struct file_byte_range {
@@ -162,11 +167,12 @@ void check_distributed_scan(op::sirius_physical_table_scan const& scan,
 /// @p build_rows, within fixed bounds and within @p budget_bytes of Bloom arrays on one GPU. The
 /// publisher's per-GPU cap does not apply to a fixed size, and a worker holds, for each of the
 /// join's @p keys keys, its own Bloom, the copy it sends and one from every other worker: a peer
-/// sends its next key's while this worker still merges the one before.
-[[nodiscard]] std::size_t merged_bloom_keys(std::size_t build_rows,
-                                            std::uint64_t budget_bytes,
-                                            std::size_t world,
-                                            std::size_t keys);
+/// sends its next key's while this worker still merges the one before. Empty when the budget does
+/// not hold those Blooms at their smallest size: the join then merges no filters.
+[[nodiscard]] std::optional<std::size_t> merged_bloom_keys(std::size_t build_rows,
+                                                           std::uint64_t budget_bytes,
+                                                           std::size_t world,
+                                                           std::size_t keys);
 
 /// Has @p join merge its dynamic filters across workers with @p merge, its Blooms sized for
 /// @p bloom_keys keys, and close its publication when its build CONCAT (`children[1]`) finalizes:
@@ -178,11 +184,13 @@ void install_filter_merge(op::sirius_physical_hash_join& join,
 
 /// Has @p sample take its boundaries from every worker's sample, all-gathered on @p stream, and
 /// give the range exchange's boundaries to @p sink, the EXCHANGE_SINK after it, in whose order
-/// the samples are merged. @p sink must outlive @p sample's boundary task.
+/// the samples are merged. @p sink must outlive @p sample's boundary task. A sample left at all
+/// input takes @p sort_sample_bytes of it instead, unless that is 0.
 void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              op::sirius_physical_exchange_sink& sink,
                              std::shared_ptr<exchange::exchange_service> service,
                              exchange::stream_id stream,
-                             cucascade::memory::memory_space& gpu);
+                             cucascade::memory::memory_space& gpu,
+                             std::uint64_t sort_sample_bytes = 0);
 
 }  // namespace sirius::planner

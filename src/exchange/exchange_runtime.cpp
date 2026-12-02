@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <format>
-#include <optional>
 #include <string>
 #include <utility>
 
@@ -41,6 +40,8 @@ constexpr double nvlink_probe_min_gbps = 150;
 constexpr std::size_t nvlink_probe_min_bytes = std::size_t{32} << 20;
 /// Timed writes to one peer, at most.
 constexpr int nvlink_probe_tries = 8;
+/// A write that takes this long is slow at any size, and is not tried again.
+constexpr double nvlink_probe_slow_seconds = 10;
 
 /**
  * @brief Times writes, as large as the transport's largest, to each peer on the NVLink fabric
@@ -51,7 +52,7 @@ constexpr int nvlink_probe_tries = 8;
  * peer, which no other worker writes, and carries no notification. Does nothing when the
  * transport's largest write is under 32 MiB.
  * @throws sirius::internal_exception on a slow peer when opts.mnnvl is require, or when a write
- *         fails.
+ *         fails or does not finish (nixl_fabric::timed_write()).
  */
 void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
 {
@@ -59,8 +60,8 @@ void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
     std::max<std::uint32_t>(1, std::min(opts.recv_frames_per_peer, opts.send_frames) / 2);
   auto const bytes = std::size_t{frames} * opts.frame_bytes;
   if (bytes < nvlink_probe_min_bytes) { return; }
-  auto const gbps_of = [bytes](std::optional<double> seconds) {
-    return seconds ? static_cast<double>(bytes) / *seconds / 1e9 : 0.0;
+  auto const gbps_of = [bytes](double seconds) {
+    return static_cast<double>(bytes) / seconds / 1e9;
   };
   // Each worker starts at its next neighbour, so the workers do not all write worker 0 first.
   for (worker_t step = 1; step < fab.world_size(); ++step) {
@@ -70,13 +71,13 @@ void probe_nvlink_peers(nixl_fabric& fab, nixl_exchange_options const& opts)
     auto const dst  = std::size_t{slot} * opts.recv_frames_per_peer * opts.frame_bytes;
     double gbps     = 0;
     // The first write also maps the peer's memory.
-    if (fab.timed_write(peer, dst, bytes)) {
+    if (fab.timed_write(peer, dst, bytes) < nvlink_probe_slow_seconds) {
       // Every worker connects to its peers and maps their rings at the same time, and a write
       // timed meanwhile can read 2 to 60 ms in place of 0.2. That only makes it read slow: no
       // other path reaches the bar, so the first write at it settles the peer.
       for (int t = 0; t < nvlink_probe_tries && gbps < nvlink_probe_min_gbps; ++t) {
         auto const seconds = fab.timed_write(peer, dst, bytes);
-        if (!seconds) {
+        if (seconds >= nvlink_probe_slow_seconds) {
           gbps = 0;
           break;
         }

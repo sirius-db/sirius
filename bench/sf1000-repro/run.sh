@@ -34,9 +34,13 @@ fi
 #   parquet_metadata_cache=true -> DuckDB keeps the parsed Parquet footers instead of re-parsing
 #     them at every bind (2-4 ms per query on the short queries). Inputs that are not Parquet
 #     ignore it.
+#   enable_dictionary_carrier=true -> VARCHAR columns of a dictionary-encoded pin travel past the
+#     scan as keys plus codes, so grouped aggregates group on codes instead of decoded strings.
+#     Off by default.
 export SIRIUS_PRE_SQL="SET pin_table_compression = true; \
 SET expression_evaluator_strategy = 'ast_jit'; \
-SET parquet_metadata_cache = true"
+SET parquet_metadata_cache = true; \
+SET enable_dictionary_carrier = true"
 
 # All eight tables pinned GPU-tier compressed. partsupp included: no TPC-H query ever
 # materialises ps_comment, so the union across q2/q9/q11/q16/q20 is 4 narrow columns (~20-25 GB).
