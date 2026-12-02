@@ -3253,15 +3253,18 @@ TEST_CASE("Paimon independent cancellations survive a coordinator normal stop",
 TEST_CASE("Paimon honors an already stopped token on first producer entry",
           "[paimon_maintainer_review][paimon_cancel_origin]")
 {
-  bool const already_stopped = GENERATE(false, true);
-  auto script                = std::make_shared<native_read_script>();
-  auto producer              = scripted_paimon(script);
+  enum schedule { token_only, driver_only, token_then_driver, independent_then_token_then_driver };
+  auto const scenario =
+    GENERATE(token_only, driver_only, token_then_driver, independent_then_token_then_driver);
+  CAPTURE(scenario);
+  auto script   = std::make_shared<native_read_script>();
+  auto producer = scripted_paimon(script);
   harness h(producer, integer_program(), false);
   std::stop_source stop;
-  if (already_stopped) stop.request_stop();
-  // The coordinator can stop after the driver has checked its token, but before
-  // it enters the producer. The producer does not have the attempt token yet.
-  producer->cancel();
+  // These stops arrive after the driver entry guard, before next() binds the token.
+  if (scenario == independent_then_token_then_driver) producer->cancel();
+  if (scenario != driver_only) stop.request_stop();
+  if (scenario != token_only) h.driver->stop_preparation();
   sm::unit_key key{99, 0};
   auto permit = h.ledger->try_acquire_unit(key, 0);
   REQUIRE(permit);
@@ -3269,7 +3272,7 @@ TEST_CASE("Paimon honors an already stopped token on first producer entry",
     (void)producer->next({key, h.ledger->allocator(permit), {}},
                          sm::preparation_stop_token{stop.get_token()});
   });
-  if (already_stopped) {
+  if (scenario != independent_then_token_then_driver) {
     try {
       std::rethrow_exception(error);
     } catch (std::system_error const& e) {
@@ -3278,11 +3281,62 @@ TEST_CASE("Paimon honors an already stopped token on first producer entry",
       FAIL_CHECK(e.what());
     }
   } else {
-    CHECK_THROWS_AS(std::rethrow_exception(error), duckdb::InterruptException);
+    CHECK_THROWS_AS(std::rethrow_exception(error), arrow_producer_interrupted);
   }
   producer->close();
   permit.release();
   h.ledger->retire_unit(key);
+  CHECK(script->owner == std::thread::id{});
+  CHECK(script->reads == 0);
+  CHECK(script->closes == 0);
+  check_native_ledger(h);
+}
+
+TEST_CASE("Paimon driver preserves an independent cancel before first entry",
+          "[paimon_maintainer_review][paimon_cancel_origin]")
+{
+  bool const independent = GENERATE(false, true);
+  auto script            = std::make_shared<native_read_script>();
+  auto producer          = scripted_paimon(script);
+  harness h(producer, integer_program(), false);
+  unsigned publications = 0;
+  sirius::test::preparation::hold entering_driver;
+  native_worker_run run;
+  struct unblock {
+    sirius::test::preparation::hold& entry;
+    ~unblock() { entry.release(); }
+  } unblocker{entering_driver};
+  auto source      = run.source(*h.driver);
+  source.try_claim = [&, claim = std::move(source.try_claim)]() mutable {
+    auto result = claim();
+    if (auto* work = std::get_if<sm::preparation_job>(&result)) {
+      *work = sm::preparation_job{[&, work = std::move(*work)](auto stop) mutable {
+        entering_driver.wait();
+        return work.run(stop);
+      }};
+    }
+    return result;
+  };
+  run.coordinator.add_source(std::move(source));
+  run.coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
+  run.start();
+  REQUIRE(run.until([&] {
+    std::lock_guard lock(entering_driver.mutex);
+    return entering_driver.entered;
+  }));
+  if (independent) producer->cancel();
+  run.coordinator.request_stop(sm::stop_reason::normal_eos);
+  entering_driver.release();
+  run.coordinator.drain();
+  if (independent) {
+    REQUIRE(run.completion.terminal_error());
+    CHECK_THROWS_AS(std::rethrow_exception(run.completion.terminal_error()),
+                    arrow_producer_interrupted);
+  } else {
+    CHECK_FALSE(run.completion.has_error());
+  }
+  CHECK(publications == 0);
+  CHECK(script->owner == std::thread::id{});
   CHECK(script->reads == 0);
   CHECK(script->closes == 0);
   check_native_ledger(h);

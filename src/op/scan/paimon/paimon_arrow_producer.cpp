@@ -91,6 +91,8 @@ std::shared_ptr<owned_arrow_batch> detach(ArrowSchema const& schema,
 }
 }  // namespace
 struct paimon_arrow_producer::impl {
+  enum class stop_origin { none, driver, independent };
+
   materialization_program program;
   arrow_copy_limits bounds;
   read_factory open;
@@ -98,7 +100,7 @@ struct paimon_arrow_producer::impl {
   std::exception_ptr failure;
   mutable std::mutex cancel_mutex;
   std::optional<std::stop_token> attempt_stop;
-  std::atomic<bool> cancelled{false};
+  std::atomic<stop_origin> interruption{stop_origin::none};
   bool opened = false, eof = false, closed = false;
 
   void bind_stop(std::stop_token stop)
@@ -107,29 +109,39 @@ struct paimon_arrow_producer::impl {
     // already share this token, so ordinary batches need no mutex acquisition.
     if (attempt_stop && *attempt_stop == stop) return;
     std::lock_guard lock(cancel_mutex);
-    // Between the driver's entry check and this first binding, cancel() could
-    // not see the coordinator token. Honor an already stopped token here.
-    if (!attempt_stop && stop.stop_requested()) cancelled = false;
     attempt_stop = std::move(stop);
   }
 
   void request_cancel() noexcept
   {
     std::lock_guard lock(cancel_mutex);
-    if (!attempt_stop || !attempt_stop->stop_requested()) cancelled = true;
+    if (interruption == stop_origin::none && (!attempt_stop || !attempt_stop->stop_requested()))
+      interruption = stop_origin::independent;
+  }
+
+  void request_driver_stop() noexcept
+  {
+    std::lock_guard lock(cancel_mutex);
+    if (interruption == stop_origin::none) interruption = stop_origin::driver;
   }
 
   bool independent_cancel_pending() const
   {
     // Settle an in-progress request_cancel() before selecting a terminal stop.
     std::lock_guard lock(cancel_mutex);
-    return cancelled.load();
+    return interruption == stop_origin::independent;
+  }
+
+  void check_status() const
+  {
+    if (interruption == stop_origin::independent)
+      throw arrow_producer_interrupted("Paimon producer was cancelled");
   }
 
   void check_stop(sm::preparation_stop_token stop) const
   {
-    if (cancelled) throw arrow_producer_interrupted("Paimon producer was cancelled");
-    if (stop.stop_requested())
+    check_status();
+    if (interruption == stop_origin::driver || stop.stop_requested())
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
   }
 };
@@ -205,6 +217,7 @@ arrow_production paimon_arrow_producer::next(admitted_arrow_input admitted,
     throw;
   }
 }
+void paimon_arrow_producer::check_status() const { impl_->check_status(); }
 void paimon_arrow_producer::close()
 {
   if (impl_->closed) return;
@@ -219,4 +232,5 @@ void paimon_arrow_producer::close()
   }
 }
 void paimon_arrow_producer::cancel() noexcept { impl_->request_cancel(); }
+void paimon_arrow_producer::stop_from_driver() noexcept { impl_->request_driver_stop(); }
 }  // namespace sirius::op::scan

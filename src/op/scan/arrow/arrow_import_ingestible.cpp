@@ -200,8 +200,22 @@ struct arrow_import_ingestible::impl {
   }
   void check_stop() const
   {
-    if (state->stopped) throw duckdb::InterruptException();
+    if (state->stopped) {
+      if (producer->execution_domain() == sm::preparation_execution_domain::native_reader)
+        producer->check_status();
+      throw duckdb::InterruptException();
+    }
     producer->check_status();
+  }
+  void check_read_stop(sm::preparation_stop_token stop) const
+  {
+    if (stop.stop_requested()) {
+      // Preserve a native interruption already recorded before the coordinator stop.
+      if (producer->execution_domain() == sm::preparation_execution_domain::native_reader)
+        producer->check_status();
+      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+    }
+    check_stop();
   }
   std::unique_ptr<scan_info> produce(std::shared_ptr<input_claim> const& claim,
                                      sm::preparation_stop_token stop)
@@ -214,9 +228,7 @@ struct arrow_import_ingestible::impl {
         if (release) claim->release_gate();
       }
     } serial{claim.get(), producer->releases_gate_after_next()};
-    if (stop.stop_requested())
-      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-    check_stop();
+    check_read_stop(stop);
     arrow_production result;
     try {
       result = producer->next({claim->key, claim->ledger->allocator(claim->permit), claim}, stop);
@@ -230,9 +242,7 @@ struct arrow_import_ingestible::impl {
         throw std::system_error(std::make_error_code(std::errc::operation_canceled));
       throw;
     }
-    if (stop.stop_requested())
-      throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-    check_stop();
+    check_read_stop(stop);
     if (std::holds_alternative<arrow_end_of_stream>(result)) {
       state->eos_sequence = claim->key.unit_id;
       state->eos          = true;
@@ -372,7 +382,7 @@ void arrow_import_ingestible::bind_preparation_wakeup(sm::preparation_wakeup wak
 void arrow_import_ingestible::stop_preparation() noexcept
 {
   impl_->state->stopped = true;
-  impl_->producer->cancel();
+  impl_->producer->stop_from_driver();
   impl_->ledger.reset();
 }
 void arrow_import_ingestible::finish_preparation() noexcept

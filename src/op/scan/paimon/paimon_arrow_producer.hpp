@@ -34,8 +34,10 @@ class paimon_arrow_producer final : public arrow_batch_producer {
   arrow_readiness readiness() const noexcept override;
   void bind_wakeup(scan_manager::preparation_wakeup) override;
   arrow_production next(admitted_arrow_input, scan_manager::preparation_stop_token) override;
+  void check_status() const override;
   void close() override;
   void cancel() noexcept override;
+  void stop_from_driver() noexcept override;
 
  private:
   struct impl;

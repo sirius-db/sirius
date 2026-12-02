@@ -75,6 +75,8 @@ class arrow_batch_producer {
   virtual void close() = 0;
   // Thread-neutral interrupt hook; must wake external offers without closing an affine reader.
   virtual void cancel() noexcept = 0;
+  // Driver retirement can use the same wakeup without reporting an independent interruption.
+  virtual void stop_from_driver() noexcept { cancel(); }
   // Qualified queues bound retained roots themselves; affine legacy readers
   // continue holding the shared serial gate through final input retirement.
   virtual bool releases_gate_after_next() const noexcept { return false; }
