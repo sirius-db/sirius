@@ -373,10 +373,11 @@ void downgrade_executor::processing_loop()
 
       // === TIER 1: Data repositories ===
       // Memory pressure is a global condition, so candidates are drawn from EVERY in-flight
-      // query: outer loop DESCENDING by query id (newest query first), inner loop in
-      // get_repositories() order — ascending {operator_id, port_id} — with early stop once the
-      // reservation is satisfied. Operator ids restart at 0 per query, so ordering is
-      // (query id, operator id) rather than a single global counter.
+      // query: outer loop DESCENDING by query id (newest query first), inner loop in the query's
+      // spill order (see pipeline::make_spill_order) — the repositories whose consumer runs
+      // latest go first — or ascending {operator_id, port_id} for a query without one, and
+      // early stop once the reservation is satisfied. Operator ids restart at 0 per query, so
+      // ordering is per query rather than by a global counter.
       //
       // Newest-first is the fairness policy: query ids are monotonic, so the newest query is the
       // one that has made the least progress, and spilling it costs the least re-materialization
@@ -398,6 +399,7 @@ void downgrade_executor::processing_loop()
         if (!borrow) { continue; }
         if (req->satisfied.load() || pool_interrupted || target_completed()) break;
         auto repos = manager->get_repositories();
+        if (auto const order = _data_repo_registry.get_spill_order(victim_id)) { (*order)(repos); }
         for (auto* repo : repos) {
           if (req->satisfied.load() || target_completed()) break;
 
