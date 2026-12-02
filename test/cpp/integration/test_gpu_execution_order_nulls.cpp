@@ -156,7 +156,7 @@ TEST_CASE_METHOD(OrderNullsGPUExecutionFixture,
 }
 
 TEST_CASE_METHOD(OrderNullsGPUExecutionFixture,
-                 "gpu_execution ORDER BY splits a heavy key across ranges",
+                 "gpu_execution ORDER BY preserves rows and key order with a heavy key",
                  "[integration][gpu_execution][order_by]")
 {
   run_ok(
