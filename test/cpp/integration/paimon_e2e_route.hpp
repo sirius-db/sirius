@@ -139,7 +139,8 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
                                  std::uint64_t executing,
                                  std::uint64_t finished,
                                  std::set<std::uint64_t> const& import_devices,
-                                 std::uint64_t expected_task_starts)
+                                 std::uint64_t expected_task_starts,
+                                 std::uint64_t process_id)
 {
   uuid_text(query);
   uuid_text(pipeline);
@@ -157,20 +158,25 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
   auto const& init = one("Query", query, "Init");
   auto const& query_group =
     one("QueryGroup", qref(qfield(init.body, "query_group_id")), "Declaration");
+  if (query_group.timestamp > init.timestamp)
+    throw std::runtime_error("Quent query group declared after measured Query Init");
   auto const& engine = one("Engine", qref(qfield(query_group.body, "engine_id")), "Init");
   auto const& op     = one("Operator", pipeline, "Declaration");
   auto const& plan   = one("Plan", qref(qfield(op.body, "plan_id")), "Declaration");
   if (qref(qfield(plan.body, "query_id")) != query)
     throw std::runtime_error("Quent pipeline belongs to another query");
+  if (op.timestamp < executing || plan.timestamp < executing || op.timestamp > finished ||
+      plan.timestamp > finished)
+    throw std::runtime_error("Quent plan or pipeline outside measured Query execution");
   auto const plan_worker = qref(qfield(plan.body, "worker_id"));
   std::map<std::string, std::vector<quent_event const*>> tasks;
   for (auto const& e : events)
     if (e.entity == "Task") tasks[e.id].push_back(&e);
   std::map<std::uint64_t, std::uint64_t> constructed_batches;
   for (auto const& event : events) {
-    if (event.entity != "DataBatch" || event.kind != "Constructed" ||
-        qref(qfield(event.body, "producer_pipeline_id")) != pipeline)
-      continue;
+    if (event.entity != "DataBatch" || event.kind != "Constructed") continue;
+    if (qref(qfield(event.body, "producer_pipeline_id")) != pipeline)
+      throw std::runtime_error("Another data batch producer in isolated telemetry");
     auto const id = quint(qfield(event.body, "data_batch_id"));
     if (quint(qfield(event.body, "seq")) != 0 ||
         !constructed_batches.emplace(id, event.timestamp).second)
@@ -192,13 +198,14 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
     if (created.kind != "Created") throw std::runtime_error("Quent task creation missing");
     if (qref(qfield(created.body, "pipeline_uuid")) != pipeline)
       throw std::runtime_error("Quent Task belongs to another pipeline");
-    if (created.timestamp < executing || task.back()->timestamp > finished)
+    if (created.timestamp < op.timestamp || created.timestamp < plan.timestamp ||
+        task.back()->timestamp > finished)
       throw std::runtime_error("Quent Task outside measured Query execution");
     ++observed_tasks;
     bool finalized     = false;
-    bool computed      = false;
     bool collected     = false;
     std::uint64_t next = 0, previous = created.timestamp;
+    std::optional<std::uint64_t> scan_computing;
     std::string previous_state, scan_executor;
     for (auto const* e : task) {
       if (finalized || quint(qfield(e->body, "seq")) != next++ || next > 65536 ||
@@ -218,6 +225,10 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
         auto* queue = qfield(e->body, "queue");
         qref(queue);
         quint(qfield(qfield(queue, "data"), "entries"));
+      } else if (e->kind == "Preparing") {
+        if (qstring(qfield(e->body, "target_tier")) != "GPU")
+          throw std::runtime_error("Measured GPU task prepared for another tier");
+        scan_executor = qref(qfield(e->body, "executor_thread"));
       } else if (e->kind == "Computing") {
         quint(qfield(e->body, "input_bytes"));
         quint(qfield(e->body, "peak_allocated_bytes"));
@@ -227,14 +238,15 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
         auto const operator_id = quint(qfield(e->body, "current_operator_id"));
         if (operator_id != scan_operator && operator_id != result_collector)
           throw std::runtime_error("Unexpected measured pipeline operator");
-        if (operator_id == result_collector && (!computed || qjson::yyjson_arr_size(batches) == 0))
+        if (operator_id == result_collector &&
+            (!scan_computing || collected || qjson::yyjson_arr_size(batches) == 0))
           throw std::runtime_error("Result Collector lacks completed scan input");
         for (std::size_t i = 0; i < qjson::yyjson_arr_size(batches); ++i) {
           auto const batch = quint(qjson::yyjson_arr_get(batches, i));
           if (operator_id == result_collector) {
             auto const source = constructed_batches.find(batch);
             if (source == constructed_batches.end() || source->second > e->timestamp ||
-                source->second < created.timestamp)
+                source->second < *scan_computing)
               throw std::runtime_error("Result-collector batch lacks measured pipeline provenance");
             if (!collected_batches.emplace(batch).second)
               throw std::runtime_error("Duplicate result-collector input batch");
@@ -250,6 +262,7 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
           collected = true;
           continue;
         }
+        if (scan_computing) throw std::runtime_error("Repeated measured scan Computing");
         auto const& thread = one("ExecutorThread", executor, "Spawned");
         auto const& group =
           one("ThreadGroup", qref(qfield(thread.body, "group_id")), "Declaration");
@@ -259,16 +272,17 @@ void require_successful_gpu_work(std::vector<quent_event> const& events,
         auto const& worker = one("Worker", qref(qfield(gpu.body, "worker_id")), "Init");
         if (worker.id != plan_worker || worker.id != qref(qfield(group.body, "worker_id")) ||
             qref(qfield(worker.body, "parent_engine_id")) != engine.id ||
+            qstring(qfield(worker.body, "process_id")) != std::to_string(process_id) ||
             device >= std::numeric_limits<std::uint32_t>::max() ||
             thread.timestamp > e->timestamp || group.timestamp > e->timestamp ||
             gpu.timestamp > e->timestamp)
           throw std::runtime_error("Quent GPU executor attribution invalid");
         scan_devices.emplace(device);
-        scan_executor = executor;
-        computed      = true;
+        scan_executor  = executor;
+        scan_computing = e->timestamp;
       }
     }
-    if (!finalized || !computed || !collected)
+    if (!finalized || !scan_computing || !collected)
       throw std::runtime_error("Quent Computing/finalization missing");
   }
   if (observed_tasks == 0 || observed_tasks != expected_task_starts)
@@ -283,6 +297,7 @@ struct isolated_query_observation {
   std::uint64_t query_ordinal;
   std::uint64_t planning_generation;
   std::uint64_t task_starts;
+  std::uint64_t process_id;
 };
 
 using stream_reader = std::function<std::string(std::string const&)>;
@@ -303,7 +318,7 @@ void require_gpu(std::string const& log,
   if (!gpu_enabled) throw cpu_route_rejection();
   std::istringstream input(log);
   std::string line, instance, connection, ordinal, window, query;
-  std::string physical_scan, physical_collector;
+  std::string physical_pipeline_id, physical_scan, physical_collector;
   bool ended                     = false;
   bool observed_before_execution = false;
   std::optional<std::uint64_t> pool_device;
@@ -314,9 +329,9 @@ void require_gpu(std::string const& log,
     R"(^\[window\] begin instance=([^ ]+) connection=([0-9]+) window=([0-9]+) query=([0-9]+) outcome=-$)"};
   static const std::regex engine_query{R"(^query ([0-9]+) telemetry_query=([a-f0-9]{32})$)"};
   static const std::regex gpu_pool{
-    R"(^\[gpu_pool\] GPU:([0-9]+) (QueryBegin|QueryEnd) instance=([^ ]+) connection=([0-9]+) window=([0-9]+) query=([0-9]+) allocated=.*$)"};
+    R"(^\[gpu_pool\] GPU:([0-9]+) (QueryBegin|QueryEnd) instance=([^ ]+) connection=([0-9]+) window=([0-9]+) query=([0-9]+) allocated=[0-9]+ bytes peak=[0-9]+ bytes reserved=[0-9]+ bytes$)"};
   static const std::regex physical_pipeline{
-    R"(^Pipeline #[0-9]+: GPU_SCAN \(id=([0-9]+)\) -> RESULT_COLLECTOR \(id=([0-9]+)\)$)"};
+    R"(^Pipeline #([0-9]+): GPU_SCAN \(id=([0-9]+)\) -> RESULT_COLLECTOR \(id=([0-9]+)\)$)"};
   static const std::regex backing{
     R"(^Paimon reader backing contract=([0-9]+) requested_bytes=([0-9]+) charged_bytes=([0-9]+)$)"};
   static const std::regex imported{
@@ -326,19 +341,12 @@ void require_gpu(std::string const& log,
   static const std::regex retired{
     R"(^Native Arrow ledger retirement contract=([0-9]+) generation=([0-9]+) permits=0 units=0$)"};
   std::string contract, generation;
-  std::set<std::string> units;
+  std::set<std::uint64_t> units;
   std::set<std::uint64_t> import_devices;
   unsigned rows         = 0;
   unsigned native_stage = 0;
   while (std::getline(input, line)) {
-    // When replaying original text logs, trust only production log record lines.
-    // The live sink supplies the same messages directly, including parser-relevant records.
-    if (line.starts_with("[")) {
-      auto const close    = line.find("] [");
-      auto const location = close == std::string::npos ? close : line.find("] [", close + 3);
-      auto const message = location == std::string::npos ? location : line.find("] ", location + 3);
-      if (message != std::string::npos) line.erase(0, message + 2);
-    }
+    // Live records are bare messages. The archive replay normalizes site-prefixed logs.
     std::smatch match;
     if (std::regex_match(line, match, begin)) {
       if (match[4] == sql || match[4] == sql + ";") {
@@ -355,6 +363,8 @@ void require_gpu(std::string const& log,
       }
       continue;
     }
+    if (line.starts_with("QueryBegin: instance="))
+      throw std::runtime_error("Malformed measured QueryBegin");
     const bool window_record =
       line.starts_with("[window] ") || line.starts_with("[gpu_pool] GPU:") ||
       line.starts_with("Pipeline #") ||
@@ -369,8 +379,8 @@ void require_gpu(std::string const& log,
       continue;
     }
     if (std::regex_match(line, match, backing)) {
-      if (!contract.empty() || !window.empty() || match[1] == "0" || match[2] == "0" ||
-          std::stoull(match[2]) > std::stoull(match[3]))
+      if (!contract.empty() || !window.empty() || std::stoull(match[1]) == 0 ||
+          std::stoull(match[2]) == 0 || std::stoull(match[2]) > std::stoull(match[3]))
         throw std::runtime_error("Paimon backing is ambiguous or uncharged");
       contract = match[1];
     } else if (std::regex_match(line, match, window_begin)) {
@@ -399,17 +409,18 @@ void require_gpu(std::string const& log,
         pool_end = true;
       }
     } else if (std::regex_match(line, match, physical_pipeline)) {
-      if (window.empty() || !physical_scan.empty())
+      if (window.empty() || !pool_device || pool_end || !physical_pipeline_id.empty())
         throw std::runtime_error("Expected one production GPU scan pipeline");
-      physical_scan      = match[1].str();
-      physical_collector = match[2].str();
+      physical_pipeline_id = match[1].str();
+      physical_scan        = match[2].str();
+      physical_collector   = match[3].str();
     } else if (reader_record) {
       if (query.empty() || !observed_before_execution || pool_end)
         throw std::runtime_error("Native evidence outside measured GPU execution");
       if (std::regex_match(line, match, imported) && native_stage == 0) {
         if (match[1] != contract || (!generation.empty() && match[2] != generation) ||
             match[2] == "0" || match[2] != std::to_string(observation.planning_generation) ||
-            !units.emplace(match[3]).second || match[4].length() != 1)
+            !units.emplace(std::stoull(match[3])).second || match[4].length() != 1)
           throw std::runtime_error("Native Arrow import owner or unit mismatch");
         generation       = match[2];
         auto const count = std::stoul(match[4]);
@@ -418,7 +429,7 @@ void require_gpu(std::string const& log,
         rows += count;
         import_devices.emplace(std::stoull(match[5]));
       } else if (std::regex_match(line, match, eof) && native_stage == 0 && rows == 4 &&
-                 match[1] == contract && match[2] == generation && match[3] != "0") {
+                 match[1] == contract && match[2] == generation && std::stoull(match[3]) != 0) {
         native_stage = 1;
       } else if (std::regex_match(line, match, retired) && native_stage == 1 &&
                  match[1] == contract && match[2] == generation) {
@@ -490,7 +501,9 @@ void require_gpu(std::string const& log,
     std::smatch match;
     if (!std::regex_match(label, match, scan))
       throw std::runtime_error("Expected GPU_SCAN to RESULT_COLLECTOR pipeline");
-    if (match[1] != physical_scan || match[2] != physical_collector)
+    if (physical_pipeline_id.empty() ||
+        qstring(qfield(event.body, "type_name")) != "Pipeline Id " + physical_pipeline_id ||
+        match[1] != physical_scan || match[2] != physical_collector)
       throw std::runtime_error("Quent operators differ from the production GPU pipeline");
     pipeline        = event.id;
     scan_index      = std::stoull(match[1]);
@@ -506,7 +519,8 @@ void require_gpu(std::string const& log,
                               lifecycle[2]->timestamp,
                               lifecycle[3]->timestamp,
                               import_devices,
-                              observation.task_starts);
+                              observation.task_starts,
+                              observation.process_id);
 }
 
 }  // namespace

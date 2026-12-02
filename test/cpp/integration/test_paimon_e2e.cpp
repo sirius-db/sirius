@@ -13,6 +13,7 @@
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <planner/paimon_metadata_provider.hpp>
 #include <planner/paimon_scan_adapter.hpp>
+#include <unistd.h>
 #include <utils/log_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
@@ -294,7 +295,8 @@ void qualify_append_snapshot(bool gpu)
     observation = {state->connection_id(),
                    ordinal,
                    state->planning_generation(),
-                   after.window_tasks_started - before.window_tasks_started};
+                   after.window_tasks_started - before.window_tasks_started,
+                   static_cast<std::uint64_t>(::getpid())};
     receipt << "query_ordinal=" << ordinal
             << " planning_generation=" << observation.planning_generation
             << " gpu_execution=" << actual_gpu << " fallback=false"
@@ -320,7 +322,8 @@ void qualify_append_snapshot(bool gpu)
     auto answer = live->Collection().GetValue(0, 0);
     REQUIRE_FALSE(answer.IsNull());
     REQUIRE(answer.GetValue<int64_t>() == 42);
-    receipt << "recovery=" << answer.ToString() << " type=" << answer.type().ToString() << '\n';
+    receipt << "recovery=" << answer.ToString() << " type=" << answer.type().ToString() << '\n'
+            << "process_id=" << observation.process_id << '\n';
     receipt.flush();
   }
 
