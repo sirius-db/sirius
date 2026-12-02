@@ -319,6 +319,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_physical_discard_sink.cpp
     test/cpp/operator/test_physical_mark_join.cpp
     test/cpp/operator/test_physical_single_join.cpp
+    test/cpp/operator/test_physical_hash_join_output_batches.cpp
     test/cpp/operator/test_physical_mixed_filter_join.cpp
     test/cpp/operator/test_physical_merge_sort.cpp
     test/cpp/operator/merge/test_merge_config.cpp

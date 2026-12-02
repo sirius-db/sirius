@@ -282,6 +282,14 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   //! planning time. 0 disables BUILD_PROBE for all joins including MARK.
   uint64_t max_build_probe_resident_bytes = config::DEFAULT_MAX_BUILD_PROBE_RESIDENT_BYTES;
 
+  //! Size a task aims for in each output batch: a larger output is cut into several batches by
+  //! row ranges, so batches do not grow from join to join. The target is never below the size of
+  //! the task's probe batch. 0 keeps one output batch per task. Set from
+  //! operator_params::concat_batch_bytes at planning time, so a CONCAT after the join leaves the
+  //! batches as they are. A SINGLE join, a streamed RIGHT join and a join with a dictionary
+  //! column still emit one batch.
+  uint64_t max_output_batch_bytes = 0;
+
   void restrict_dynamic_filter_replicas(std::vector<int> const& admitted_gpu_ids)
   {
     _dynamic_filter_session.restrict_replicas_to(admitted_gpu_ids);

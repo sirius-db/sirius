@@ -261,44 +261,39 @@ std::unique_ptr<operator_data> sirius_physical_top_n::execute(const operator_dat
       std::vector<std::shared_ptr<cucascade::data_batch>>{});
   }
 
-  if (input_batches.empty()) {
-    return std::make_unique<pipelineable_operator_data>();
-  } else if (input_batches.size() > 1) {
-    throw internal_exception("TopN expects a single input batch per execution");
-  }
+  if (input_batches.empty()) { return std::make_unique<pipelineable_operator_data>(); }
 
-  auto input_batch = input_batches[0];
-  auto* space      = input_batch.get_memory_space();
-  if (space == nullptr) {
-    return std::make_unique<pipelineable_operator_data>(
-      std::vector<std::shared_ptr<cucascade::data_batch>>{});
-  }
-
-  auto input_table_view =
-    input_batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
-  auto output_table = compute_top_n_table(
-    input_table_view, orders, limit, offset, stream, space->get_default_allocator());
-  publish_top_n_boundary(output_table->view(),
-                         orders,
-                         limit,
-                         offset,
-                         dynamic_filter,
-                         stream,
-                         space->get_default_allocator());
-  // ro released at end of function
-
+  // The operator before this one in the task may hand over several batches (a hash join cuts a
+  // large output). Each gets its own top N, as if it had come in a task of its own.
   std::vector<std::shared_ptr<cucascade::data_batch>> outputs;
-  // STREAM-LINEAGE: compute_top_n_table writes the output table on `stream`;
-  // the constructor records the writer event so cross-device readers honor
-  // the producer-consumer ordering.
-  auto output_repr =
-    std::make_unique<cucascade::gpu_table_representation>(std::move(output_table), *space, stream);
-  std::unique_ptr<cucascade::idata_representation> output_data = std::move(output_repr);
-  auto const batch_id                                          = ::sirius::get_next_batch_id();
-  outputs.push_back(cucascade::data_batch::make(
-    batch_id,
-    std::move(output_data),
-    telemetry::quent_data_batch_probe::create(batch_telemetry(), batch_id)));
+  for (auto const& input_batch : input_batches) {
+    auto* space = input_batch.get_memory_space();
+    if (space == nullptr) { continue; }
+
+    auto input_table_view =
+      input_batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
+    auto output_table = compute_top_n_table(
+      input_table_view, orders, limit, offset, stream, space->get_default_allocator());
+    publish_top_n_boundary(output_table->view(),
+                           orders,
+                           limit,
+                           offset,
+                           dynamic_filter,
+                           stream,
+                           space->get_default_allocator());
+
+    // STREAM-LINEAGE: compute_top_n_table writes the output table on `stream`;
+    // the constructor records the writer event so cross-device readers honor
+    // the producer-consumer ordering.
+    auto output_repr = std::make_unique<cucascade::gpu_table_representation>(
+      std::move(output_table), *space, stream);
+    std::unique_ptr<cucascade::idata_representation> output_data = std::move(output_repr);
+    auto const batch_id                                          = ::sirius::get_next_batch_id();
+    outputs.push_back(cucascade::data_batch::make(
+      batch_id,
+      std::move(output_data),
+      telemetry::quent_data_batch_probe::create(batch_telemetry(), batch_id)));
+  }
   return std::make_unique<pipelineable_operator_data>(outputs);
 }
 

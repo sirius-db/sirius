@@ -62,6 +62,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <format>
@@ -1684,6 +1685,72 @@ static cudf::column_view as_gather_map(rmm::device_uvector<cudf::size_type> cons
     cudf::data_type(cudf::type_id::INT32), indices.size(), indices.data(), nullptr, 0, 0, {});
 }
 
+// Rows [begin, end) of a gather map.
+static cudf::column_view as_gather_map(rmm::device_uvector<cudf::size_type> const& indices,
+                                       std::size_t begin,
+                                       std::size_t end)
+{
+  return cudf::column_view(cudf::data_type(cudf::type_id::INT32),
+                           static_cast<cudf::size_type>(end - begin),
+                           indices.data() + begin,
+                           nullptr,
+                           0,
+                           0,
+                           {});
+}
+
+/// How a join task cuts its output rows into batches.
+struct output_batching {
+  std::size_t max_batch_bytes = 0;  ///< Size aimed for; 0 keeps the output in one batch
+  double bytes_per_row        = 0;  ///< Estimated size of an output row, sizes the first batch
+};
+
+// Decoded bytes per row of a batch, 0 when it has no rows.
+static double batch_bytes_per_row(::cucascade::read_only_data_batch const& batch)
+{
+  auto const rows  = get_cudf_table_view(batch).num_rows();
+  auto const* data = batch.get_data();
+  return rows > 0 && data != nullptr
+           ? static_cast<double>(data->get_uncompressed_data_size_in_bytes()) / rows
+           : 0.0;
+}
+
+// Makes the join's output of `rows` rows through `gather_rows(begin, end)`, in row ranges of
+// about `batching.max_batch_bytes` each. The estimate sizes the first range only: each later one
+// is sized from the batch made before it, so a wrong estimate costs one odd-sized batch. A batch
+// may pass the target by a sixteenth: a batch that lands on the target is a few bytes over it
+// (null masks), and that must not cut the rest once more.
+template <typename GatherRows>
+static std::unique_ptr<operator_data> gather_in_batches(
+  std::size_t rows,
+  output_batching batching,
+  cucascade::memory::memory_space& memory_space,
+  ::cuda::stream_ref stream,
+  const telemetry::batch_telemetry_info& telemetry_info,
+  GatherRows&& gather_rows)
+{
+  std::vector<std::shared_ptr<::cucascade::data_batch>> batches;
+  std::size_t begin = 0;
+  do {
+    auto const remaining = rows - begin;
+    std::size_t pieces   = 1;
+    if (batching.max_batch_bytes > 0 && remaining > 0) {
+      auto const wanted = std::ceil(static_cast<double>(remaining) * batching.bytes_per_row /
+                                    (static_cast<double>(batching.max_batch_bytes) * 1.0625));
+      pieces = static_cast<std::size_t>(std::clamp(wanted, 1.0, static_cast<double>(remaining)));
+    }
+    auto const count                   = remaining / pieces + (remaining % pieces != 0 ? 1 : 0);
+    std::unique_ptr<cudf::table> table = gather_rows(begin, begin + count);
+    if (count > 0) {
+      batching.bytes_per_row =
+        static_cast<double>(table->alloc_size()) / static_cast<double>(count);
+    }
+    batches.push_back(make_data_batch(std::move(table), memory_space, stream, telemetry_info));
+    begin += count;
+  } while (begin < rows);
+  return std::make_unique<pipelineable_operator_data>(std::move(batches));
+}
+
 // Core of gather_join_output over cuDF gather maps; a null map means that side is not gathered.
 static std::unique_ptr<cudf::table> gather_join_table_from_maps(
   duckdb::JoinType join_type,
@@ -1775,8 +1842,9 @@ static std::unique_ptr<cudf::table> gather_join_table(
                                      stream);
 }
 
-/// gather_join_table, assembled into an operator_data.
-/// @param memory_space   Memory space of the input batch used to tag the output data batch.
+/// gather_join_table over row ranges of the index vectors, assembled into an operator_data of one
+/// batch per range (gather_in_batches).
+/// @param memory_space   Memory space of the input batch used to tag the output data batches.
 static std::unique_ptr<operator_data> gather_join_output(
   duckdb::JoinType join_type,
   const cudf::table_view& left_full,
@@ -1787,19 +1855,24 @@ static std::unique_ptr<operator_data> gather_join_output(
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> right_indices,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref stream,
+  output_batching batching,
   const telemetry::batch_telemetry_info& telemetry_info = {})
 {
-  auto output_cudf_table = gather_join_table(join_type,
-                                             left_full,
-                                             right_full,
-                                             lhs_col_idxs,
-                                             rhs_col_idxs,
-                                             std::move(left_indices),
-                                             std::move(right_indices),
-                                             stream);
-  return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{
-      make_data_batch(std::move(output_cudf_table), memory_space, stream, telemetry_info)});
+  auto const rows = left_indices ? left_indices->size() : right_indices->size();
+  return gather_in_batches(
+    rows, batching, memory_space, stream, telemetry_info, [&](std::size_t begin, std::size_t end) {
+      std::optional<cudf::column_view> left_map, right_map;
+      if (left_indices) { left_map = as_gather_map(*left_indices, begin, end); }
+      if (right_indices) { right_map = as_gather_map(*right_indices, begin, end); }
+      return gather_join_table_from_maps(join_type,
+                                         left_full,
+                                         right_full,
+                                         lhs_col_idxs,
+                                         rhs_col_idxs,
+                                         left_map ? &*left_map : nullptr,
+                                         right_map ? &*right_map : nullptr,
+                                         stream);
+    });
 }
 
 // A SINGLE join emits at most one right match per probe row. A left join's pair lists hold one
@@ -1832,35 +1905,38 @@ static std::unique_ptr<operator_data> gather_distinct_left_join_output(
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_indices,
   cucascade::memory::memory_space& memory_space,
   ::cuda::stream_ref stream,
+  output_batching batching,
   const telemetry::batch_telemetry_info& telemetry_info = {})
 {
-  std::vector<std::unique_ptr<cudf::column>> out_cols;
-
-  // Left (probe): all rows appear in order — copy selected columns directly.
-  cudf::table_view left_cols = left_full.select(lhs_col_idxs);
-  for (cudf::size_type i = 0; i < left_cols.num_columns(); i++) {
-    out_cols.push_back(std::make_unique<cudf::column>(left_cols.column(i), stream));
-  }
-
-  // Right (build): gather using build_indices; unmatched entries are JoinNoneValue → NULLIFY.
+  cudf::table_view left_cols  = left_full.select(lhs_col_idxs);
   cudf::table_view right_cols = right_full.select(rhs_col_idxs);
-  cudf::column_view right_map(cudf::data_type(cudf::type_id::INT32),
-                              static_cast<cudf::size_type>(build_indices->size()),
-                              build_indices->data(),
-                              nullptr,
-                              0,
-                              0,
-                              {});
-  auto right_result =
-    cudf::gather(right_cols, right_map, cudf::out_of_bounds_policy::NULLIFY, stream);
-  for (auto& col : right_result->release()) {
-    out_cols.push_back(std::move(col));
-  }
+  return gather_in_batches(
+    build_indices->size(),
+    batching,
+    memory_space,
+    stream,
+    telemetry_info,
+    [&](std::size_t begin, std::size_t end) {
+      std::vector<std::unique_ptr<cudf::column>> out_cols;
 
-  auto output_cudf_table = std::make_unique<cudf::table>(std::move(out_cols));
-  return std::make_unique<pipelineable_operator_data>(
-    std::vector<std::shared_ptr<::cucascade::data_batch>>{
-      make_data_batch(std::move(output_cudf_table), memory_space, stream, telemetry_info)});
+      // Left (probe): all rows appear in order — copy the rows of the selected columns directly.
+      for (cudf::size_type i = 0; i < left_cols.num_columns(); i++) {
+        auto const rows =
+          cudf::slice(left_cols.column(i),
+                      {static_cast<cudf::size_type>(begin), static_cast<cudf::size_type>(end)},
+                      stream);
+        out_cols.push_back(std::make_unique<cudf::column>(rows.front(), stream));
+      }
+
+      // Right (build): gather using build_indices; unmatched entries are JoinNoneValue → NULLIFY.
+      auto const right_map = as_gather_map(*build_indices, begin, end);
+      auto right_result =
+        cudf::gather(right_cols, right_map, cudf::out_of_bounds_policy::NULLIFY, stream);
+      for (auto& col : right_result->release()) {
+        out_cols.push_back(std::move(col));
+      }
+      return std::make_unique<cudf::table>(std::move(out_cols));
+    });
 }
 
 /// @brief Whether any column of @p keys carries at least one NULL value.
@@ -2442,6 +2518,27 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
   cudf::table_view left_full, right_full;
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> left_indices, right_indices;
   per_partition_build_state* streamed_right_probe = nullptr;
+  // An output row holds a row of each side it gathers. The probe batch's own size is the floor of
+  // the target, so a join given large batches does not make more batches than its output grows.
+  auto const output_batching_of = [&](bool gathers_probe,
+                                      ::cucascade::read_only_data_batch const* build) {
+    output_batching batching;
+    // Gathering a dictionary column copies its whole dictionary, once per output batch.
+    auto const has_dictionary = [](cudf::table_view const& table) {
+      return std::ranges::any_of(
+        table, [](auto const& col) { return col.type().id() == cudf::type_id::DICTIONARY32; });
+    };
+    if (max_output_batch_bytes == 0 || has_dictionary(left_full) || has_dictionary(right_full)) {
+      return batching;
+    }
+    auto const* probe_data   = input_batches[0].get_data();
+    batching.max_batch_bytes = std::max<std::size_t>(
+      max_output_batch_bytes, probe_data ? probe_data->get_uncompressed_data_size_in_bytes() : 0);
+    batching.bytes_per_row = (gathers_probe ? batch_bytes_per_row(input_batches[0]) : 0.0) +
+                             (build != nullptr ? batch_bytes_per_row(*build) : 0.0);
+    return batching;
+  };
+  ::cucascade::read_only_data_batch const* build_batch = nullptr;
 
   if (_join_mode == HASH_JOIN_MODE::BUILD_PROBE) {
     // Each partition owns one hash table. The incoming batch carries its partition index
@@ -2617,7 +2714,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                          ? slot.filtered_table->semi_join(probe_keys, stream)
                          : slot.filtered_table->anti_join(probe_keys, stream);
       } else {
-        right_full = slot.build_table.value()
+        build_batch = &slot.build_table.value();
+        right_full  = slot.build_table.value()
                        .get_data()
                        ->cast<cucascade::gpu_table_representation>()
                        .get_table_view();
@@ -2638,6 +2736,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                     std::move(build_indices),
                                                     *input_batches[0].get_memory_space(),
                                                     stream,
+                                                    output_batching_of(true, build_batch),
                                                     batch_telemetry());
           }
         } else {
@@ -2686,8 +2785,9 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       throw std::runtime_error("Expected 2 input batches for hash join, got " +
                                std::to_string(input_batches.size()) + " input batches");
     }
-    left_full  = get_cudf_table_view(input_batches[0]);
-    right_full = get_cudf_table_view(input_batches[1]);
+    left_full   = get_cudf_table_view(input_batches[0]);
+    right_full  = get_cudf_table_view(input_batches[1]);
+    build_batch = &input_batches[1];
     // Mixed join: equality conditions drive the hash table; inequality conditions are evaluated
     // via a cuDF AST binary predicate on the full input tables.
     auto left_keys_result =
@@ -2829,8 +2929,9 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
       throw std::runtime_error("Expected 2 input batches for hash join, got " +
                                std::to_string(input_batches.size()) + " input batches");
     }
-    left_full  = get_cudf_table_view(input_batches[0]);
-    right_full = get_cudf_table_view(input_batches[1]);
+    left_full   = get_cudf_table_view(input_batches[0]);
+    right_full  = get_cudf_table_view(input_batches[1]);
+    build_batch = &input_batches[1];
     auto left_keys_result =
       prepare_join_keys(input_batches[0], left_key_col_indices, _hash_key_types, stream);
     auto right_keys_result =
@@ -2859,6 +2960,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                                                 std::move(build_indices),
                                                 *input_batches[0].get_memory_space(),
                                                 stream,
+                                                output_batching_of(true, &input_batches[1]),
                                                 batch_telemetry());
       }
     } else if (join_type == duckdb::JoinType::INNER) {
@@ -3021,6 +3123,8 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
         std::move(out), *input_batches[0].get_memory_space(), stream, batch_telemetry())});
   }
 
+  auto const batching =
+    output_batching_of(left_indices != nullptr, right_indices ? build_batch : nullptr);
   return gather_join_output(join_type,
                             left_full,
                             right_full,
@@ -3030,6 +3134,7 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
                             std::move(right_indices),
                             *input_batches[0].get_memory_space(),
                             stream,
+                            batching,
                             batch_telemetry());
 }
 

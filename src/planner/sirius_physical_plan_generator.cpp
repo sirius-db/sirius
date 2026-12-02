@@ -2190,19 +2190,21 @@ void insert_gpu_pipeline_operators_recursive(
     case sirius::op::SiriusPhysicalOperatorType::STREAMING_LIMIT: {
       // Children are fully expanded: global ORDER BY/TOP N now end in their merge operators.
       // An unresolved INSERTION_ORDER leaf is not proof of unordered input.
-      auto const has_inline_replicate = [](sirius::op::sirius_physical_operator const& input) {
-        auto const* current = &input;
-        while (!current->is_source()) {
-          if (current->type == sirius::op::SiriusPhysicalOperatorType::REPLICATE) { return true; }
-          if (current->children.size() != 1) { break; }
-          current = current->children.front().get();
-        }
-        return false;
-      };
-      // REPLICATE can return several batches in one task, including through projection/filter.
-      // The barrier publishes them separately so LIMIT's one-batch claims remain valid.
+      auto const hands_over_several_batches =
+        [](sirius::op::sirius_physical_operator const& input) {
+          auto const* current = &input;
+          while (!current->is_source()) {
+            if (current->type == sirius::op::SiriusPhysicalOperatorType::REPLICATE) { return true; }
+            if (current->children.size() != 1) { return false; }
+            current = current->children.front().get();
+          }
+          return current->type == sirius::op::SiriusPhysicalOperatorType::HASH_JOIN;
+        };
+      // REPLICATE can return several batches in one task, including through projection/filter,
+      // and so can a hash join, which cuts a large output. The barrier publishes them separately
+      // so LIMIT's one-batch claims remain valid.
       if (slot->children.at(0)->output_order() == sirius::OrderPreservationType::NO_ORDER &&
-          !has_inline_replicate(*slot->children.at(0))) {
+          !hands_over_several_batches(*slot->children.at(0))) {
         auto& limit      = slot->Cast<sirius::op::sirius_physical_streaming_limit>();
         auto replacement = duckdb::make_uniq<sirius::op::sirius_physical_unordered_streaming_limit>(
           limit.types,
