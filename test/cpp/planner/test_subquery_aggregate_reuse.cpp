@@ -694,15 +694,21 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
     require_reused(rewrite(
       q18_query{.outer_aggregates = "min(l_quantity::DOUBLE), max(l_quantity::DOUBLE)"}.sql()));
   }
-  SECTION("AVG over DECIMAL")
-  {
-    auto const outcome = rewrite(q18_query{.outer_aggregates = "avg(l_quantity)"}.sql());
-    require_reused(outcome);
-    // AVG is the sum of the partial sums over the sum of the partial counts.
-    auto* outer = outer_aggregate(*outcome.plan);
-    REQUIRE(outer);
-    CHECK(function_names(*outer) == std::vector<std::string>{"sum", "sum"});
-  }
+}
+
+TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
+                 "subquery aggregate reuse declines BIGINT AVG over groups of different sizes",
+                 "[planner][subquery_aggregate_reuse]")
+{
+  run(
+    "create table avg_values as select k, 7777777777777777777::bigint as v "
+    "from range(1, 21) r(k), lateral range(k)");
+  run("create table avg_keys as select k from range(1, 22) r(k)");
+  // All 20 groups have the same average. Casting the combined sum to DOUBLE before dividing
+  // would split that average into multiple distinct values.
+  require_unchanged(
+    rewrite("select distinct a from (select avg(l.v) a from avg_keys o join avg_values l using(k) "
+            "where o.k in (select k from avg_values group by k having max(v) > 0) group by o.k)"));
 }
 
 TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
@@ -721,16 +727,42 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
     REQUIRE(aggregates.size() == 2);
     CHECK(function_names(*aggregates[1]) == std::vector<std::string>{"sum", "max", "sum"});
   }
-  SECTION("a SUM of an expression")
+  SECTION("a SUM of a non-throwing expression")
   {
-    require_reused(
-      rewrite(q18_query{.outer_aggregates = "sum(l_quantity), sum(l_quantity * 2)"}.sql()));
+    require_reused(rewrite(q18_query{
+      .outer_aggregates = "sum(l_quantity), sum(case when l_quantity > 15 then l_quantity end)"}
+                             .sql()));
   }
   SECTION("subquery SUMs with DISTINCT or FILTER")
   {
     require_reused(rewrite(q18_query{.having = "having sum(DISTINCT l_quantity) > 150"}.sql()));
     require_reused(rewrite(
       q18_query{.having = "having sum(l_quantity) FILTER (WHERE l_linenumber = 1) > 10"}.sql()));
+  }
+  SECTION("declines appending a fallible partial while reusing one the subquery already computes")
+  {
+    // `CAST(... AS INTEGER)` can throw on rows of T that HAVING or the outer join would discard,
+    // so it must not be appended when S lacks it, whereas it can be reused when S already
+    // evaluates the same partial across all of T.
+    require_unchanged(
+      rewrite(q18_query{.outer_aggregates = "min(CAST(l_quantity::VARCHAR AS INTEGER))"}.sql()));
+    require_reused(
+      rewrite(q18_query{.outer_aggregates = "min(CAST(l_quantity::VARCHAR AS INTEGER))",
+                        .having           = "having sum(l_quantity) > 150 and "
+                                            "min(CAST(l_quantity::VARCHAR AS INTEGER)) > 0"}
+                .sql()));
+  }
+  SECTION("declines appending arithmetic that would overflow on a group discarded by HAVING")
+  {
+    run("create table overflow_values(k bigint, v hugeint)");
+    run(
+      "insert into overflow_values values (1, 5), (1, 6), "
+      "(2, '90000000000000000000000000000000000000')");
+    run("create table overflow_keys as select k from range(1, 3) r(k)");
+    require_unchanged(
+      rewrite("select min(l.v * 2::hugeint) from overflow_keys o join overflow_values l using(k) "
+              "where o.k in (select k from overflow_values group by k having count(*) > 1 and "
+              "max(v) > 0)"));
   }
 }
 

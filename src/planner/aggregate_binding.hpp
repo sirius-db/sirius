@@ -21,6 +21,8 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 
+#include <cstdint>
+
 namespace duckdb {
 class ClientContext;
 }  // namespace duckdb
@@ -66,20 +68,50 @@ namespace sirius::planner {
   duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> arguments);
 
 /**
- * @brief Tells why the results of a SUM over @p argument are not added up.
+ * @brief Whether a final group can combine subtotals from different partial-aggregation keys.
  *
- * The sum of sums of integers of up to 64 bits, or of DECIMALs of up to 18 digits, is the same
- * total in the same type, and the GPU never refuses it. It can refuse a 128-bit sum, and below the
- * join one huge value on a key that matches nothing would then send to the CPU a query it answers
- * today.
- *
- * A floating-point sum depends on the order of addition, which the GPU does not fix. Adding per key
- * first is one more order only while each group above takes its rows from a single key: were
- * several keys to share a group, each could overflow alone where their sum would not.
- *
- * @param argument The type SUM adds up
- * @return The reason, or null when the results are added up
+ * This dictinction is necessary for floating-point aggregates, where `MULTIPLE_KEYS_PER_GROUP` can
+ * produce inconsistent results. See `sum_blocker` for more details.
  */
-[[nodiscard]] char const* sum_blocker(duckdb::LogicalType const& argument);
+enum class sum_grouping : std::uint8_t {
+  SINGLE_KEY_PER_GROUP,    ///< Each final group draws from at most one partial key.
+  MULTIPLE_KEYS_PER_GROUP  ///< A final group may draw from more than one partial key.
+};
+
+/**
+ * @brief Returns the reason a `SUM` cannot be split into per-key subtotals and a final `SUM`.
+ *
+ * The unrewritten `SUM` already returns a 128-bit result for these inputs. Signed integers up to
+ * 64 bits sum to `HUGEINT`, and `DECIMAL(p, s)` inputs with `p <= 18` sum to `DECIMAL(38, s)`.
+ * Both result types can combine subtotals exactly. For `HUGEINT` and wider decimal inputs, the GPU
+ * can reject a subtotal whose accumulation risks overflowing 128 bits.
+ *
+ * GPU floating-point sums already allow the addition order to vary within a group. When a final
+ * group spans several keys, the rewrite forces each key's values to be added first. That can
+ * round away a value or overflow a subtotal before values from another key can cancel it, so
+ * the planner permits floating-point inputs only when each final group stays within one key.
+ *
+ * @param argument The input type of the original `SUM`
+ * @param grouping Whether a final group can span several partial-aggregation keys
+ * @return A blocker such as `"sum:floating"`, or `nullptr` when this check permits the rewrite
+ */
+[[nodiscard]] char const* sum_blocker(duckdb::LogicalType const& argument, sum_grouping grouping);
+
+/**
+ * @brief Whether @p expression is non-throwing or can fail only through allowed arithmetic.
+ *
+ * Partial-aggregate pushdown accepts possible overflow from `+`, `-`, and `*` so it can move
+ * computed inputs below a join. The check also accepts these operations inside `CASE`, `AND`, `OR`,
+ * and scalar functions that cannot themselves throw. It rejects other potential failures, such as a
+ * cast that can fail on invalid input.
+ *
+ * An accepted expression can still overflow on a row the join would have discarded. Rewrites
+ * that require non-throwing arguments, such as appending a new partial before `HAVING`, check
+ * `Expression::CanThrow()` directly.
+ *
+ * @param expression The aggregate argument to check
+ * @return Whether the argument passes the pushdown rule for potential runtime errors
+ */
+[[nodiscard]] bool fails_only_through_arithmetic(duckdb::Expression const& expression);
 
 }  // namespace sirius::planner

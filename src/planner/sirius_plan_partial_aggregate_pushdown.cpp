@@ -16,7 +16,6 @@
 
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 
-#include "duckdb/common/enums/function_errors.hpp"
 #include "duckdb/common/enums/tuple_data_layout_enums.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -219,47 +218,6 @@ char const* combining_aggregate(std::string const& name)
   if (name == "min") { return "min"; }
   if (name == "max") { return "max"; }
   return nullptr;
-}
-
-bool is_arithmetic(duckdb::BoundFunctionExpression const& function)
-{
-  auto const& name = function.Function().GetName().GetIdentifierName();
-  return name == "+" || name == "-" || name == "*" || name == "add" || name == "subtract" ||
-         name == "multiply";
-}
-
-/// Whether @p expression is safe to evaluate on rows a join above would have removed: it cannot
-/// throw, or what can throw in it is only `+`, `-` and `*`, under CASE, AND, OR and functions that
-/// cannot fail themselves, such as comparisons. Accepting that arithmetic is Sirius's own rule:
-/// it can still overflow on a row the unrewritten plan never evaluates it on, and DuckDB's partial
-/// aggregate pushdown declines it unless column statistics rule the overflow out.
-bool fails_only_through_arithmetic(Expression const& expression)
-{
-  if (!expression.CanThrow()) { return true; }
-  switch (expression.GetExpressionClass()) {
-    case ExpressionClass::BOUND_FUNCTION: {
-      auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
-      if (!is_arithmetic(function) &&
-          function.Function().GetErrorMode() == duckdb::FunctionErrors::CAN_THROW_RUNTIME_ERROR) {
-        return false;
-      }
-      // A lambda's body is not among the children that are checked below.
-      if (std::ranges::any_of(function.GetChildren(), [](auto const& child) {
-            return child->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA;
-          })) {
-        return false;
-      }
-      break;
-    }
-    case ExpressionClass::BOUND_CASE:
-    case ExpressionClass::BOUND_CONJUNCTION: break;
-    default: return false;
-  }
-  bool safe = true;
-  duckdb::ExpressionIterator::EnumerateChildren(expression, [&](Expression const& child) {
-    safe = safe && fails_only_through_arithmetic(child);
-  });
-  return safe;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -687,8 +645,12 @@ void analyze(duckdb::ClientContext& context,
     if (unary) {
       // AVG adds up its argument too, so it reports what stands in the way of that sum.
       if (name == "avg" || (combine && std::string_view{combine} == "sum")) {
-        if (auto const* blocker = sum_blocker(argument->GetReturnType())) { why.add(blocker); }
-        sums_floats = sums_floats || argument->GetReturnType().IsFloating();
+        auto const& arg_type = argument->GetReturnType();
+        if (auto const* blocker = sum_blocker(arg_type, sum_grouping::SINGLE_KEY_PER_GROUP)) {
+          why.add(blocker);
+        } else if (sum_blocker(arg_type, sum_grouping::MULTIPLE_KEYS_PER_GROUP) != nullptr) {
+          sums_floats = true;
+        }
       }
       if (combine && argument_columns.size() == columns_before) { why.add("argument:constant"); }
     }

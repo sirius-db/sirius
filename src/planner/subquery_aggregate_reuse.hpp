@@ -70,9 +70,10 @@ namespace sirius::planner {
  * - only projections, filters, inner joins and cross products lie between the outer aggregate and
  *   the outer join, and they and the outer groups read `L` only through those key columns, whose
  *   type's `=` must then imply identical values;
- * - every outer aggregate is a plain SUM or AVG of an exactly summed type (`sum_blocker`, no
- *   floating point), COUNT, COUNT(*), MIN or MAX over columns of `L`. Missing partials are
- *   appended to the subquery aggregate when its input emits the columns they read.
+ * - every outer aggregate is a plain SUM of an exactly summed type
+ *   (`sum_blocker(..., sum_grouping::MULTIPLE_KEYS_PER_GROUP)`), COUNT, COUNT(*), MIN or MAX over
+ *   columns of `L`. Missing partials are appended to the subquery aggregate when its input emits
+ *   the columns they read and their arguments cannot throw before HAVING filters the groups.
  *
  * Call after `convert_mark_joins` and before `ColumnBindingResolver`. The rewrite checks the full
  * match before editing the plan. If it throws, the plan is left partly rewritten; discard it.

@@ -415,7 +415,7 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
-                 "gpu_execution subquery aggregate reuse combines COUNT, MIN, MAX and AVG",
+                 "gpu_execution subquery aggregate reuse combines COUNT, MIN and MAX",
                  "[integration][gpu_execution][subquery_aggregate_reuse]")
 {
   compare_reused_and_not(
@@ -423,8 +423,6 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
                 "count(l_quantity), count(*), min(l_quantity::DOUBLE), max(l_quantity)"}
       .sql(),
     reuse::FIRES);
-  compare_reused_and_not(
-    q18_query{.outer_aggregates = "sum(l_quantity), avg(l_quantity)"}.sql(), reuse::FIRES, 1, {6});
   // INTEGER sums, whose partials are 128-bit.
   compare_reused_and_not(
     q18_query{.outer_aggregates = "sum(l_linenumber)",
@@ -438,6 +436,16 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
         .sql(),
       reuse::FIRES);
   }
+}
+
+TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
+                 "gpu_execution subquery aggregate reuse declines AVG",
+                 "[integration][gpu_execution][subquery_aggregate_reuse]")
+{
+  compare_reused_and_not(q18_query{.outer_aggregates = "sum(l_quantity), avg(l_quantity)"}.sql(),
+                         reuse::DECLINES,
+                         1,
+                         {6});
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,

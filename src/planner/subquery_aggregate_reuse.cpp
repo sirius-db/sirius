@@ -21,7 +21,6 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include <duckdb/common/exception.hpp>
-#include <duckdb/function/function_binder.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/optimizer/column_binding_replacer.hpp>
 #include <duckdb/planner/binder.hpp>
@@ -522,11 +521,7 @@ struct path_reads {
   return reads;
 }
 
-/// The aggregates A may compute from S's partials. A closed set: `partials_of` names the partials
-/// each kind reads, and `combiner_of` the aggregate that combines each of them in A.
-enum class outer_kind { SUM, COUNT, COUNT_STAR, MIN, MAX, AVG };
-
-/// An aggregate S computes per key.
+/// An aggregate A can compute from per-key partials of the same kind in S.
 enum class partial_kind { SUM, COUNT, COUNT_STAR, MIN, MAX };
 
 constexpr std::array all_partial_kinds{partial_kind::SUM,
@@ -534,25 +529,6 @@ constexpr std::array all_partial_kinds{partial_kind::SUM,
                                        partial_kind::COUNT_STAR,
                                        partial_kind::MIN,
                                        partial_kind::MAX};
-
-[[nodiscard]] std::span<partial_kind const> partials_of(outer_kind kind)
-{
-  static constexpr std::array sum{partial_kind::SUM};
-  static constexpr std::array count{partial_kind::COUNT};
-  static constexpr std::array count_star{partial_kind::COUNT_STAR};
-  static constexpr std::array min{partial_kind::MIN};
-  static constexpr std::array max{partial_kind::MAX};
-  static constexpr std::array avg{partial_kind::SUM, partial_kind::COUNT};
-  switch (kind) {
-    case outer_kind::SUM: return sum;
-    case outer_kind::COUNT: return count;
-    case outer_kind::COUNT_STAR: return count_star;
-    case outer_kind::MIN: return min;
-    case outer_kind::MAX: return max;
-    case outer_kind::AVG: return avg;
-  }
-  return {};
-}
 
 /// The name a partial of @p kind is bound by.
 [[nodiscard]] constexpr char const* name_of(partial_kind kind)
@@ -609,34 +585,23 @@ constexpr std::array all_partial_kinds{partial_kind::SUM,
   return &aggregate;
 }
 
-/// Sums that combine exactly: integers and DECIMALs of up to 64 bits (`sum_blocker`), not floating
-/// point, whose sum depends on the order of addition.
-[[nodiscard]] bool sums_exactly(LogicalType const& argument)
-{
-  return sum_blocker(argument) == nullptr && !argument.IsFloating();
-}
-
-[[nodiscard]] std::optional<outer_kind> kind_of(duckdb::BoundAggregateExpression const& aggregate)
+[[nodiscard]] std::optional<partial_kind> kind_of(duckdb::BoundAggregateExpression const& aggregate)
 {
   auto const name  = std::string(aggregate.Function().GetName());
   auto const& args = aggregate.GetChildren();
-  auto const sums  = args.size() == 1 && sums_exactly(args[0]->GetReturnType());
-  if (name == "avg") { return sums ? std::optional{outer_kind::AVG} : std::nullopt; }
-  auto const partial = partial_named(name);
-  if (!partial || args.size() != arity_of(*partial)) { return std::nullopt; }
-  switch (*partial) {
-    case partial_kind::SUM: return sums ? std::optional{outer_kind::SUM} : std::nullopt;
-    case partial_kind::COUNT: return outer_kind::COUNT;
-    case partial_kind::COUNT_STAR: return outer_kind::COUNT_STAR;
-    case partial_kind::MIN: return outer_kind::MIN;
-    case partial_kind::MAX: return outer_kind::MAX;
+  // AVG needs the engine's finalizer to divide before rounding the sum to DOUBLE.
+  auto const kind = partial_named(name);
+  if (!kind || args.size() != arity_of(*kind)) { return std::nullopt; }
+  if (*kind == partial_kind::SUM &&
+      sum_blocker(args[0]->GetReturnType(), sum_grouping::MULTIPLE_KEYS_PER_GROUP)) {
+    return std::nullopt;
   }
-  return std::nullopt;
+  return kind;
 }
 
 /// One of A's aggregates, with its argument over T's leaf columns (null for `count_star`).
 struct outer_aggregate {
-  outer_kind kind{};
+  partial_kind kind{};
   unique_ptr<Expression> argument;
 };
 
@@ -830,8 +795,7 @@ struct carried_partial {
 /// The partials A reads, each carried once, and the ones S lacks.
 struct partial_plan {
   std::vector<carried_partial> carried;
-  /// Per outer aggregate: its partials, as indexes into `carried`.
-  std::vector<std::vector<std::size_t>> of_aggregate;
+  std::vector<std::size_t> partial_index_by_aggregate;
   /// Partials to append to S's expressions.
   std::vector<unique_ptr<Expression>> appended;
 };
@@ -857,8 +821,8 @@ struct partial {
   return partial{.kind = *kind, .argument = std::move(argument)};
 }
 
-/// Finds each partial A needs among S's aggregates, or binds it to append to S. Nullopt when T does
-/// not emit a column a missing partial reads.
+/// Finds each partial A needs among S's aggregates, or binds it to append to S. A missing partial
+/// must be safe on all of T's rows and read only columns T emits.
 [[nodiscard]] std::optional<partial_plan> plan_partials(duckdb::ClientContext& context,
                                                         reuse_match const& match)
 {
@@ -880,6 +844,8 @@ struct partial {
     if (found != partials.end()) { return static_cast<idx_t>(found - partials.begin()); }
     duckdb::vector<unique_ptr<Expression>> arguments;
     if (wanted) {
+      // An appended partial runs before HAVING, even on groups the outer join never sees.
+      if (wanted->CanThrow()) { return std::nullopt; }
       auto argument = over_t_output(*wanted, *subquery.children[0], t);
       if (!argument) { return std::nullopt; }
       arguments.push_back(std::move(argument));
@@ -903,13 +869,9 @@ struct partial {
   };
 
   for (auto const& aggregate : match.aggregates) {
-    std::vector<std::size_t> used;
-    for (auto const kind : partials_of(aggregate.kind)) {
-      auto const expression = find_or_append(kind, aggregate.argument.get());
-      if (!expression) { return std::nullopt; }
-      used.push_back(carry_index(*expression));
-    }
-    plan.of_aggregate.push_back(std::move(used));
+    auto const expression = find_or_append(aggregate.kind, aggregate.argument.get());
+    if (!expression) { return std::nullopt; }
+    plan.partial_index_by_aggregate.push_back(carry_index(*expression));
   }
   return plan;
 }
@@ -999,7 +961,7 @@ struct carry_plan {
 
 /// A's results after the rewrite.
 struct final_aggregates {
-  /// A's new expressions: one per original aggregate, then the extra sums AVG needs.
+  /// A's new expressions, one per original aggregate.
   std::vector<unique_ptr<Expression>> aggregates;
   /// Per original aggregate, its value over A's new results, for the projection above A.
   duckdb::vector<unique_ptr<Expression>> outputs;
@@ -1020,78 +982,35 @@ struct final_aggregates {
                                                           reuse_match const& match,
                                                           partial_plan const& plan)
 {
-  auto const& outer      = *match.outer;
-  auto const originals   = outer.expressions.size();
-  auto const partial_ref = [&](std::size_t k) {
-    return flat::column(plan.carried[k].type, plan.carried[k].binding);
-  };
-  auto const combine = [&](partial_kind kind, std::size_t k) {
-    duckdb::vector<unique_ptr<Expression>> arguments;
-    arguments.push_back(partial_ref(k));
-    return bind_builtin_aggregate(context, combiner_of(kind), std::move(arguments));
-  };
-  auto const result_ref = [&](Expression const& aggregate, std::size_t at) {
-    return flat::column(aggregate.GetReturnType(),
-                        ColumnBinding(outer.aggregate_index, ProjectionIndex(at)));
-  };
-
+  auto const& outer = *match.outer;
   final_aggregates result;
-  std::vector<unique_ptr<Expression>> extra;
-  for (std::size_t i = 0; i < originals; ++i) {
+  for (std::size_t i = 0; i < outer.expressions.size(); ++i) {
     auto const& original = *outer.expressions[i];
-    auto const& used     = plan.of_aggregate[i];
+    auto const& partial  = plan.carried[plan.partial_index_by_aggregate[i]];
     auto const kind      = match.aggregates[i].kind;
-    auto const partials  = partials_of(kind);
-    unique_ptr<Expression> aggregate;
-    unique_ptr<Expression> output;
-    switch (kind) {
-      case outer_kind::SUM:
-      case outer_kind::MIN:
-      case outer_kind::MAX: {
-        aggregate = combine(partials[0], used[0]);
-        if (aggregate->GetReturnType() != original.GetReturnType()) { return std::nullopt; }
-        output = result_ref(*aggregate, i);
-        break;
+    duckdb::vector<unique_ptr<Expression>> arguments;
+    arguments.push_back(flat::column(partial.type, partial.binding));
+    auto aggregate = bind_builtin_aggregate(context, combiner_of(kind), std::move(arguments));
+    auto output    = flat::column(aggregate->GetReturnType(),
+                               ColumnBinding(outer.aggregate_index, ProjectionIndex(i)));
+    if (kind == partial_kind::COUNT || kind == partial_kind::COUNT_STAR) {
+      output = cast_to(context, std::move(output), LogicalType::BIGINT);
+      // Without groups, A returns one row even when no row reaches it: COUNT's 0, SUM's NULL.
+      if (outer.groups.empty()) {
+        auto coalesce = duckdb::make_uniq<duckdb::BoundOperatorExpression>(
+          duckdb::ExpressionType::OPERATOR_COALESCE, LogicalType::BIGINT);
+        coalesce->GetChildrenMutable().push_back(std::move(output));
+        coalesce->GetChildrenMutable().push_back(
+          duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(0)));
+        output = std::move(coalesce);
       }
-      case outer_kind::COUNT:
-      case outer_kind::COUNT_STAR: {
-        aggregate = combine(partials[0], used[0]);
-        output    = cast_to(context, result_ref(*aggregate, i), LogicalType::BIGINT);
-        // Without groups, A returns one row even when no row reaches it: COUNT's 0, SUM's NULL.
-        if (outer.groups.empty()) {
-          auto coalesce = duckdb::make_uniq<duckdb::BoundOperatorExpression>(
-            duckdb::ExpressionType::OPERATOR_COALESCE, LogicalType::BIGINT);
-          coalesce->GetChildrenMutable().push_back(std::move(output));
-          coalesce->GetChildrenMutable().push_back(
-            duckdb::make_uniq<duckdb::BoundConstantExpression>(duckdb::Value::BIGINT(0)));
-          output = std::move(coalesce);
-        }
-        result.projected = true;
-        break;
-      }
-      case outer_kind::AVG: {
-        if (original.GetReturnType() != LogicalType::DOUBLE) { return std::nullopt; }
-        aggregate               = combine(partials[0], used[0]);
-        auto count              = combine(partials[1], used[1]);
-        auto const count_column = originals + extra.size();
-        auto const total        = result_ref(*count, count_column);
-        duckdb::vector<unique_ptr<Expression>> operands;
-        operands.push_back(cast_to(context, result_ref(*aggregate, i), LogicalType::DOUBLE));
-        operands.push_back(cast_to(context, total->Copy(), LogicalType::DOUBLE));
-        output = duckdb::FunctionBinder(context).BindScalarFunction(
-          DEFAULT_SCHEMA, "/", std::move(operands), /*is_operator=*/true);
-        if (output->GetReturnType() != LogicalType::DOUBLE) { return std::nullopt; }
-        extra.push_back(std::move(count));
-        result.projected = true;
-        break;
-      }
+      result.projected = true;
+    } else if (aggregate->GetReturnType() != original.GetReturnType()) {
+      return std::nullopt;
     }
     aggregate->SetAlias(original.GetAlias());
     result.aggregates.push_back(std::move(aggregate));
     result.outputs.push_back(std::move(output));
-  }
-  for (auto& aggregate : extra) {
-    result.aggregates.push_back(std::move(aggregate));
   }
   return result;
 }
