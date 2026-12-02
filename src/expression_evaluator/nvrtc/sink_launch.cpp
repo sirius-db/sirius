@@ -25,6 +25,7 @@
 #include <expression_evaluator/nvrtc/device_runtime/abi_constants.cuh>
 #include <expression_evaluator/nvrtc/sink_launch.hpp>
 #include <sirius/exception.hpp>
+#include <unistd.h>
 
 #include <atomic>
 #include <cstddef>
@@ -62,8 +63,9 @@ int cached_arch_cc_for_current_device()
 
 /**
  * @brief Debug aid: when `SIRIUS_NVRTC_DUMP_DIR` names a directory, every generated kernel source
- *        is written there as `<seq>_<entry>.cu` so it can be inspected or compiled offline (e.g.
- *        with @c nvcc --resource-usage).
+ *        is written there as `<pid>_<seq>_<entry>.cu` so it can be inspected or compiled offline
+ *        (e.g. with @c nvcc --resource-usage). The process id keeps processes that share the
+ *        directory, such as parallel test shards, from overwriting each other's files.
  *
  * @note Resolved once per process; unset disables the dump.
  *
@@ -78,7 +80,7 @@ std::optional<std::string> maybe_dump_kernel_source(std::string_view entry,
   }();
   if (dir.empty()) { return std::nullopt; }
   static std::atomic<unsigned> seq{0};
-  auto path = std::format("{}/{}_{}.cu", dir, seq.fetch_add(1), entry);
+  auto path = std::format("{}/{}_{}_{}.cu", dir, ::getpid(), seq.fetch_add(1), entry);
   std::ofstream out(path, std::ios::binary);
   out << source;
   out.close();
