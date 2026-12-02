@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "utils/loadable_extension.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/result_drain_test_utils.hpp"
 #include "utils/scan_callback_replacements.hpp"
 
 #include <catch.hpp>
@@ -10,7 +11,6 @@
 #include <duckdb/main/config.hpp>
 #include <duckdb/main/extension/extension_loader.hpp>
 #include <duckdb/main/extension_helper.hpp>
-#include <duckdb/main/query_result_stream.hpp>
 #include <duckdb/parser/parsed_data/create_table_function_info.hpp>
 #include <parquet_extension.hpp>
 
@@ -244,76 +244,5 @@ TEST_CASE("Materialized source scans keep returned chunks independent",
   duckdb::ExtensionHelper::LoadExtension(database, "core_functions");
   duckdb::Connection connection(database);
   load_sirius(connection);
-  auto query = [&](std::string const& sql) {
-    auto result = connection.Query(sql);
-    INFO((result->HasError() ? result->GetError() : "success"));
-    REQUIRE_FALSE(result->HasError());
-    return result;
-  };
-  query("SET threads=2");
-  // Force the source to pause behind a full result buffer. Include multiple
-  // storage blocks, a partial final vector, nulls, heap strings and nested data.
-  query("SET max_streaming_buffer_size='64KB'");
-  sirius::test::scratch_dir files("result_drain");
-  auto const path = files.file_literal("input.parquet");
-  query(
-    "COPY (SELECT i AS id, CASE WHEN i%7=0 THEN NULL ELSE "
-    "repeat('payload-',64)||i::VARCHAR END AS text, [i,NULL,i+1] AS items, "
-    "{'id': i, 'label': 'nested-'||i::VARCHAR} AS record "
-    "FROM range(16385) t(i)) TO " +
-    path + " (FORMAT PARQUET, ROW_GROUP_SIZE 2048)");
-  auto const sql       = "SELECT * FROM read_parquet(" + path + ") ORDER BY id";
-  auto expected_result = query(sql);
-  auto expected        = expected_result->Collection().GetRows();
-  REQUIRE(expected.size() == 16385);
-  query("SET gpu_execution=true");
-  query(std::string("SET enable_duckdb_fallback=") + (replay ? "true" : "false"));
-  if (replay) query("SET sirius_test_inject_transparent_gpu_error='result-drain'");
-
-  std::vector<duckdb::unique_ptr<duckdb::DataChunk>> held;
-  if (mode == "retain") {
-    auto result = query(sql);
-    while (auto chunk = result->Fetch())
-      held.push_back(std::move(chunk));
-    REQUIRE(result->RowCount() == expected.size());
-  } else {
-    duckdb::QueryResultStream<> stream(connection.Submit(sql));
-    auto first = stream.Fetch();
-    INFO((stream.HasError() ? stream.GetError() : "success"));
-    REQUIRE(first);
-    held.push_back(std::move(first));
-    if (mode == "drain") {
-      while (auto chunk = stream.Fetch())
-        held.push_back(std::move(chunk));
-      REQUIRE_FALSE(stream.HasError());
-      REQUIRE_FALSE(stream.Fetch());
-    } else if (mode == "close") {
-      stream.Close();
-    } else if (mode == "interrupt") {
-      connection.Interrupt();
-      duckdb::unique_ptr<duckdb::DataChunk> ignored;
-      CHECK(stream.TryFetch(ignored) == duckdb::QueryResultState::EXECUTION_ERROR);
-      CHECK(stream.HasError());
-    }
-    // The abandon case deliberately destroys a partially consumed stream.
-  }
-
-  // Reuse the connection and overwrite source/buffer allocations before reading
-  // the held chunks. Public result chunks must outlive source cleanup, even
-  // though the internal source now borrows its collection's storage.
-  if (replay) query("SET sirius_test_inject_transparent_gpu_error=''");
-  auto next = query(sql);
-  REQUIRE(next->RowCount() == expected.size());
-  duckdb::idx_t row = 0;
-  for (auto& chunk : held) {
-    REQUIRE(chunk->ColumnCount() == expected_result->ColumnCount());
-    for (duckdb::idx_t r = 0; r < chunk->size(); ++r, ++row) {
-      REQUIRE(row < expected.size());
-      for (duckdb::idx_t c = 0; c < chunk->ColumnCount(); ++c) {
-        REQUIRE(
-          duckdb::Value::DefaultValuesAreEqual(chunk->GetValue(c, r), expected[row].GetValue(c)));
-      }
-    }
-  }
-  if (mode == "drain" || mode == "retain") REQUIRE(row == expected.size());
+  sirius::test::check_result_drain_ownership(connection, mode, replay);
 }

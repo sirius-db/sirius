@@ -1,5 +1,6 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "utils/loadable_extension.hpp"
+#include "utils/result_drain_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
@@ -13,6 +14,17 @@
 #include <chrono>
 #include <filesystem>
 #include <thread>
+
+TEST_CASE("Transparent result scans preserve ownership in the integration fixture",
+          "[integration][transparent][result_drain]")
+{
+  auto const mode   = std::string(GENERATE("drain", "close", "abandon", "interrupt", "retain"));
+  bool const replay = GENERATE(false, true);
+  REQUIRE(sirius::test::g_integration_env);
+  REQUIRE(sirius::test::g_integration_env->is_active());
+  auto connection = sirius::test::g_integration_env->make_connection();
+  sirius::test::check_result_drain_ownership(connection, mode, replay);
+}
 
 TEST_CASE("Transparent result scans preserve public chunk ownership",
           "[result_drain][isolated_context][dynamic_load]")
