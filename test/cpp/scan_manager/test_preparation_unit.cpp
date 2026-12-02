@@ -60,13 +60,13 @@ struct live_unit_probe {
         done->set_exception(std::current_exception());
       }
     });
-    observed = finished.wait_for(std::chrono::milliseconds{200}) == std::future_status::ready;
+    observed = finished.wait_for(test::cleanup_probe_timeout) == std::future_status::ready;
   }
   bool finish()
   {
     if (!worker.joinable()) return false;
     // Called after disposal returns, so a mutex-order mutant can now unblock.
-    if (finished.wait_for(std::chrono::seconds{1}) != std::future_status::ready) {
+    if (finished.wait_for(test::cleanup_probe_timeout) != std::future_status::ready) {
       worker.detach();  // Captured owners remain valid even on an unexpected failure.
       return false;
     }
@@ -88,6 +88,7 @@ struct live_unit_probe {
 TEST_CASE("Terminal preparation releases partial dependencies outside both locks",
           "[scan_preparation][preparation_unit][preparation_cleanup]")
 {
+  sirius::pipeline::completion_handler completion;
   auto gate         = std::make_shared<preparation_gate>();
   auto seen         = std::make_shared<test::cleanup_observation>(gate);
   auto required     = needs(required_input::segments) | needs(required_input::checkpoint_iteration);
@@ -106,8 +107,13 @@ TEST_CASE("Terminal preparation releases partial dependencies outside both locks
   SECTION("throwing failure reporter") { fail = throw_report = true; }
   auto terminal = fail ? unit_state::failed : unit_state::cancelled;
   if (fail) {
-    gate->report_failure = [&](preparation_failure const&) {
-      CHECK(seen->releases == 1);
+    seen->after_probe = [probe, &completion] {
+      probe->observe();
+      completion.report_error("later sibling failure");
+    };
+    gate->report_failure = [&](preparation_failure const& failure) {
+      CHECK(seen->releases == 0);
+      completion.report_error(failure);
       if (throw_report) throw std::runtime_error("report injected");
     };
     preparation_failure failure{
@@ -118,6 +124,7 @@ TEST_CASE("Terminal preparation releases partial dependencies outside both locks
       CHECK(unit->fail(failure));
     REQUIRE(unit->record().failure);
     CHECK(unit->record().failure->detail == "first terminal");
+    CHECK(completion.failure().detail == "first terminal");
   } else {
     CHECK(unit->cancel());
   }

@@ -178,7 +178,7 @@ bool preparation_unit::fail(preparation_failure failure)
     auto* report = gate_->report_failure ? &gate_->report_failure : nullptr;
     gate_->notify_under_lock();
     gate_lock.unlock();
-    discarded = {};
+    // Publish the failure before a potentially slow dependency destructor runs.
     if (report) (*report)(failure);
   }
 

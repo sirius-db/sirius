@@ -389,7 +389,7 @@ pixi run env LD_PRELOAD="$PWD/build/release/libsirius_host_allocation_fault.so" 
 ```
 
 This interposer checks ordinary `operator new` on the armed thread, not all native,
-aligned, device or process allocations. CI runs this hidden group separately.
+aligned, device or process allocations.
 
 ### split_provider
 

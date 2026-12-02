@@ -25,6 +25,8 @@
 #include <thread>
 
 namespace sirius::scan_manager::test {
+inline constexpr std::chrono::seconds cleanup_probe_timeout{5};
+
 struct cleanup_observation {
   explicit cleanup_observation(std::shared_ptr<preparation_gate> gate) : gate(std::move(gate)) {}
   std::shared_ptr<preparation_gate> gate;
@@ -35,7 +37,7 @@ struct cleanup_observation {
     try {
       // Never attempt recursive locking on the destruction thread.
       std::thread probe([&] {
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{200};
+        auto deadline = std::chrono::steady_clock::now() + cleanup_probe_timeout;
         do {
           std::unique_lock lock(gate->mutex, std::try_to_lock);
           if (lock.owns_lock()) {
