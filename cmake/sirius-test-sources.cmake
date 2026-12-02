@@ -107,6 +107,7 @@ set(TEST_SOURCES
     test/cpp/expression/test_ast_aggregate.cpp
     test/cpp/expression/test_ast_clone.cpp
     test/cpp/expression/test_ast_substitute.cpp
+    test/cpp/expression/test_ast_to_string.cpp
     test/cpp/expression/test_ast_from_duckdb.cpp
     test/cpp/expression/test_ast_scaffold.cpp
     test/cpp/expression/test_comparison_type_mapping.cpp
