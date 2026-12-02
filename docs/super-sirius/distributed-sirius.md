@@ -316,7 +316,8 @@ connects it. Once it is connected, none of the settings can change, on any conne
 return a wrong answer.
 
 Every Sirius build includes the NIXL fabric (NIXL with its UCX backend, built with Sirius), so a
-distributed query needs no extra build option or runtime path. One command builds Sirius and the
+distributed query needs no extra build option or runtime path. A released extension is the
+exception: it leaves out the settings of distributed execution. One command builds Sirius and the
 [gateway](distributed-gateway.md):
 
 ```bash

@@ -1503,6 +1503,8 @@ registered.
 ### Distributed Execution
 
 Distributed execution is experimental: these settings can change or go away between releases.
+They exist in builds from source only: a released extension (built with
+`SIRIUS_DISTRIBUTION_DEFAULTS`) does not register them.
 
 See [Distributed Execution](distributed-sirius.md). The exchange belongs to the process, not the
 connection: with `sirius_exchange_peers` already set, `SET sirius_exchange_worker` connects it and
