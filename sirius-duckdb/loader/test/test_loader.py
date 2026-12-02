@@ -7,10 +7,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
-import ssl
+import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -28,33 +28,10 @@ args.duckdb = args.duckdb.resolve()
 args.build_dir = args.build_dir.resolve()
 
 
-def httpfs_loaded():
-    result = subprocess.run(
-        [
-            str(args.duckdb),
-            "-csv",
-            "-noheader",
-            "-c",
-            "SELECT count(*) FROM duckdb_extensions() WHERE extension_name = 'httpfs' AND loaded",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    return result.stdout.strip() == "1"
-
-
-# With httpfs loaded, DuckDB installs from an http:// repository over https.
-HTTPS_INSTALLS = httpfs_loaded()
-
-
 class Repository(ThreadingHTTPServer):
-    """Serves an extension repository over HTTP with a settable ETag.
+    """Serves an extension repository over HTTP with a settable ETag."""
 
-    With a certificate (a PEM file holding the certificate and its key), it serves TLS.
-    """
-
-    def __init__(self, root, certificate=None):
+    def __init__(self, root):
         self.root = root
         self.etag = '"1"'
         # ETags of files other than the current builds, by path relative to the root.
@@ -93,17 +70,8 @@ class Repository(ThreadingHTTPServer):
                 pass
 
         super().__init__(("127.0.0.1", 0), Handler)
-        if certificate:
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(certificate)
-            self.socket = context.wrap_socket(self.socket, server_side=True)
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
         self.thread.start()
-
-    def handle_error(self, request, client_address):
-        # The update check hangs up once it has the response headers.
-        if not isinstance(sys.exc_info()[1], ConnectionError):
-            super().handle_error(request, client_address)
 
     @property
     def url(self):
@@ -121,26 +89,6 @@ class LoaderTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.loader = args.build_dir / "extension/sirius/sirius.duckdb_extension"
         self.fixtures = args.build_dir / "extension/sirius/test"
-        self.certificate = self.root / "repository.pem"
-
-    def serve(self, repository):
-        """Serves a repository at an http:// URL, over the protocol DuckDB installs from it with."""
-        if HTTPS_INSTALLS:
-            key = self.root / "repository.key"
-            command = (
-                "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=127.0.0.1"
-                " -addext subjectAltName=IP:127.0.0.1"
-            )
-            subprocess.run(
-                command.split() + ["-keyout", str(key), "-out", str(self.certificate)],
-                check=True,
-                capture_output=True,
-            )
-            with open(self.certificate, "a") as pem:
-                pem.write(key.read_text())
-        server = Repository(repository, self.certificate if HTTPS_INSTALLS else None)
-        self.addCleanup(server.stop)
-        return server
 
     def backend(self, version):
         name = f"sirius_cuda{version}"
@@ -162,8 +110,6 @@ class LoaderTests(unittest.TestCase):
             f"SET extension_directories=[{quote(self.root / 'installed')}];"
             f"SET autoinstall_known_extensions={'true' if autoinstall else 'false'};"
         )
-        if self.certificate.exists():
-            prelude += f"SET GLOBAL ca_cert_file={quote(self.certificate)};"
         return subprocess.run(
             [str(args.duckdb), "-unsigned", "-json", "-c", prelude + sql],
             env=environment,
@@ -280,6 +226,23 @@ class LoaderTests(unittest.TestCase):
             " WHERE function_name = 'gpu_execution';"
         )
         self.assertEqual(self.rows(result), [{"stubs": 0}])
+
+    def test_loaded_backend_owns_sirius_licenses(self):
+        result = self.query(
+            f"INSTALL {quote(self.backend(13))}; LOAD {quote(self.loader)};"
+            "SELECT extension_name FROM duckdb_functions()"
+            " WHERE function_name = 'sirius_licenses';"
+        )
+        self.assertEqual(self.rows(result), [{"extension_name": "sirius_cuda13"}])
+
+    def test_backend_loaded_after_fallback_owns_sirius_licenses(self):
+        result = self.query(
+            f"LOAD {quote(self.loader)}; LOAD {quote(self.backend(13))};"
+            "SELECT extension_name FROM duckdb_functions()"
+            " WHERE function_name = 'sirius_licenses';",
+            version=12000,
+        )
+        self.assertEqual(self.rows(result), [{"extension_name": "sirius_cuda13"}])
 
     def test_extension_description_with_backend(self):
         result = self.query(
@@ -488,8 +451,74 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
 
+    def test_release_extracts_embedded_notices(self):
+        script = (
+            Path(__file__).resolve().parents[3]
+            / "scripts/extract_third_party_notices.py"
+        )
+        result = subprocess.run(
+            [
+                "python3",
+                str(script),
+                str(self.loader),
+                "--require",
+                "DuckDB",
+                "--require",
+                "fast_float (vendored by DuckDB)",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        expected = (
+            args.build_dir / "extension/sirius/THIRD_PARTY_NOTICES.txt"
+        ).read_bytes()
+        self.assertEqual(result.stdout, expected)
+        result = subprocess.run(
+            ["python3", str(script), str(self.loader), "--require", "fast_float"],
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"notices do not list fast_float", result.stderr)
+
+        sections = subprocess.check_output(
+            ["readelf", "-SW", str(self.loader)], text=True
+        )
+        notice_section = re.search(
+            r"^\s*\[\s*(\d+)\]\s+\.sirius_notices\s", sections, re.MULTILINE
+        )
+        self.assertIsNotNone(notice_section)
+        invalid = self.root / "oversized_notices.duckdb_extension"
+        shutil.copyfile(self.loader, invalid)
+        with invalid.open("r+b") as extension:
+            header = extension.read(64)
+            (table_offset,) = struct.unpack_from("<Q", header, 0x28)
+            (entry_size,) = struct.unpack_from("<H", header, 0x3A)
+            # Set the section's sh_size beyond the available data.
+            extension.seek(table_offset + entry_size * int(notice_section[1]) + 0x20)
+            extension.write(struct.pack("<Q", invalid.stat().st_size))
+        result = subprocess.run(
+            ["python3", str(script), str(invalid)], capture_output=True
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(
+            b".sirius_notices section extends beyond end of file", result.stderr
+        )
+
+        rows = self.rows(
+            self.query(
+                f"LOAD {quote(self.loader)};"
+                "SELECT component, license_text FROM sirius_licenses();",
+                version=12000,
+            )
+        )
+        self.assertGreater(len(rows), 20)
+        for row in rows:
+            self.assertIn(row["license_text"].encode(), expected, row["component"])
+
     def test_reports_backend_update(self):
-        server = self.serve(self.repository_with_backend(13))
+        server = Repository(self.repository_with_backend(13))
+        self.addCleanup(server.stop)
         load = (
             f"SET autoinstall_extension_repository={quote(server.url)};"
             f"LOAD {quote(self.loader)}; SELECT sirius_test_backend() AS backend;"
@@ -531,7 +560,8 @@ class LoaderTests(unittest.TestCase):
         pinned = Path("sirius_cuda13/v0") / self.revision / self.platform / name
         (repository / pinned).parent.mkdir(parents=True)
         shutil.copyfile(self.backend(13), repository / pinned)
-        server = self.serve(repository)
+        server = Repository(repository)
+        self.addCleanup(server.stop)
         server.etags[str(pinned)] = '"v0"'
         result = self.query(
             f"FORCE INSTALL sirius_cuda13 FROM {quote(server.url)} VERSION 'v0';"

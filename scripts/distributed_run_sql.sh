@@ -20,11 +20,13 @@ if ((workers > gpus)); then echo "$workers workers need $workers GPUs; this host
 peers=""
 for ((i = 0; i < workers; i++)); do peers+="${peers:+,}127.0.0.1:$((port + i))"; done
 
-# A crashed worker leaves its receive mirror in /dev/shm: remove those whose process is gone.
+# A crashed worker leaves its receive mirror in /dev/shm: remove those whose process is gone and
+# whose lock is free (see remove_dead_mirrors in sirius_worker.sh).
 for f in /dev/shm/sirius-exchange-*; do
-  [[ -e $f ]] || continue
+  [[ -f $f ]] || continue
   pid=${f#/dev/shm/sirius-exchange-}
-  [[ -d /proc/${pid%%-*} ]] || rm -f "$f"
+  [[ -d /proc/${pid%%-*} ]] && continue
+  (exec 9< "$f" && flock -n 9 && [[ $f -ef /dev/fd/9 ]] && rm -f "$f") 2> /dev/null || true
 done
 
 pids=()

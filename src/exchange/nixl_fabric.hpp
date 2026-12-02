@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -140,11 +139,10 @@ class nixl_fabric : public fabric {
   /// Writes @p bytes from the start of the send ring to offset @p dst of @p peer's receive ring,
   /// with no notification, and waits until it is done. Not for a host-staged peer, nor while a
   /// transport uses the fabric.
-  /// @return the seconds the write took; empty when it is not done after ten seconds.
-  /// @throws sirius::internal_exception when the write fails.
-  [[nodiscard]] std::optional<double> timed_write(worker_t peer,
-                                                  std::size_t dst,
-                                                  std::size_t bytes);
+  /// @return the seconds the write took.
+  /// @throws sirius::internal_exception when the write fails, or is not done after two minutes:
+  ///         its bytes could still land, so the rings must not be used.
+  [[nodiscard]] double timed_write(worker_t peer, std::size_t dst, std::size_t bytes);
 
  private:
   struct lane;
@@ -253,6 +251,9 @@ class nixl_fabric : public fabric {
   /// write over lanes to it) and its shared-memory name (empty when only lanes write it).
   std::byte* _mirror{nullptr};
   std::string _mirror_name;
+  /// Open while the named mirror exists: holds the lock that tells the launchers this worker
+  /// lives.
+  int _mirror_lock{-1};
   CUstream_st* _d2h{nullptr};
   CUstream_st* _h2d{nullptr};
   std::vector<CUevent_st*> _free_events;

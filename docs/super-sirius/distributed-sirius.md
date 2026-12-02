@@ -48,7 +48,7 @@ flowchart BT
     OP --> J
     LB -. "Bloom, ORed across workers" .-> OS
     J --> GX["EXCHANGE hash(l_shipmode)"]
-    GX --> M["PARTITION → MERGE_GROUP_BY → ORDER_BY"]
+    GX --> M["PARTITION → MERGE_GROUP_BY → ORDER_BY → SORT_KEY_SAMPLE"]
     M --> SS["SORT_SAMPLE<br/>(samples gathered: same boundaries everywhere)"]
     SS --> RX["EXCHANGE range"]
     RX --> SP["SORT_PARTITION → MERGE_SORT"]
@@ -149,7 +149,8 @@ its path to every peer at start. Staging maps the peer's mirror from this host's
 works only between workers on one host that share `/dev/shm`; workers in separate IPC namespaces on one
 host need `never`. A worker that crashes or is killed leaves its mirror in `/dev/shm`, as the workers
 of a `sirius_slurm.sbatch` job do when it ends; the launchers in `scripts/` remove mirrors whose
-process is gone before they start.
+worker is gone before they start. A worker holds a file lock on its mirror, so a launcher in
+another PID namespace, which does not see the worker's process, leaves the mirror too.
 
 **TCP lanes.** Between hosts, UCX's TCP transport moves host memory directly but emulates a put of
 GPU memory, at about 0.2 GB/s, and one TCP connection is bound by the core that copies its socket.
@@ -208,8 +209,11 @@ UCX picks its transport per endpoint and says nothing when `cuda_ipc` cannot map
 So after connecting, a worker times up to 8 writes, as large as the transport's largest, to each
 peer on the fabric path, into its own credit frames there, and logs the best rate: other workers
 still connecting can stall a write. Below 150 GB/s it warns
-(`require`: fails) that UCX did not take `cuda_ipc`. `UCX_PROTO_INFO=y` prints the transport of
-each UCX protocol, for example `cuda_ipc/cuda` for a put from `cuda/GPU0` to `cuda/dev[0]`.
+(`require`: fails) that UCX did not take `cuda_ipc`. A write that takes over ten seconds is not
+tried again, and one that is not done after two minutes fails the connect in every mode: its
+bytes could still land in the peer's frames once the transport uses them. `UCX_PROTO_INFO=y`
+prints the transport of each UCX protocol, for example `cuda_ipc/cuda` for a put from
+`cuda/GPU0` to `cuda/dev[0]`.
 
 The ring sizes are settings, the same on every worker: `sirius_exchange_frame_bytes` (8 MiB),
 `sirius_exchange_send_frames` (16, shared by the peers) and `sirius_exchange_recv_frames_per_peer`
@@ -269,7 +273,10 @@ for has sent everything. It is used three ways:
 - **`SORT_SAMPLE` in distributed mode.** Each worker shares up to 1024 evenly spaced rows of its
   sorted sample, and every worker merges them all in worker order. From the same global sample each
   worker derives the same world − 1 range boundaries for the exchange after it, and its own
-  `SORT_PARTITION` boundaries from inside its range. A worker with no input still runs its boundary
+  `SORT_PARTITION` boundaries from inside its range. A worker's say is scaled by how much of
+  `sort_sample_bytes` its sample reached, so a range-exchanged sort left at the default (0, all
+  input) takes one scan batch instead; a sort that stays on worker 0 has no exchange and still
+  waits for all its input. A worker with no input still runs its boundary
   task (`runs_without_input()`), since the others wait for it. `distribute_plan()` sets a
   `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE` (`set_cross_worker_boundaries()`),
   which the operator asks for its boundaries instead of cutting its own sample. It cannot be set
@@ -299,7 +306,7 @@ single-process plan already partitions:
 | the same, with `COUNT(DISTINCT)` | `hash` on the group keys, below `HASH_GROUP_BY`: partial distinct sets are LIST columns, which the wire does not carry |
 | `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them |
 | `MERGE_TOP_N → TOP_N` | `gather` to worker 0, between them; a row outside its worker's top N is outside the overall top N |
-| `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
+| `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
 | the result | `gather` to worker 0, ordered after a distributed sort |
 
 `GPU_SCAN`, `FILTER`, `PROJECTION` and `DYNAMIC_FILTER` keep their input's placement. A `CTE`
@@ -368,7 +375,8 @@ publication policy every worker shares (`merged_bloom_policy`). Every worker the
 1. builds a Bloom for each key, sized for its own build rows times the number of workers (a
    hash-exchanged build holds about one part in that many of the keys), within [2^16, 2^30]
    keys and within one GPU's Bloom budget (while it merges, a worker holds its own Bloom, the copy
-   it sends and one from every other worker), as a power-of-two number of blocks;
+   it sends and one from every other worker), as a power-of-two number of blocks. A budget under
+   the Blooms at 2^16 keys plans no merge, and the join publishes nothing;
 2. all-gathers it with a header (key rep, family, scale, size);
 3. folds its own onto the smallest size any worker sent, ORs the others into it, and publishes it.
 
@@ -416,7 +424,8 @@ connects it. Once it is connected, none of the settings can change, on any conne
 return a wrong answer.
 
 Every Sirius build includes the NIXL fabric (NIXL with its UCX backend, built with Sirius), so a
-distributed query needs no extra build option or runtime path. One command builds Sirius and the
+distributed query needs no extra build option or runtime path. A released extension is the
+exception: it leaves out the settings of distributed execution. One command builds Sirius and the
 [gateway](distributed-gateway.md):
 
 ```bash

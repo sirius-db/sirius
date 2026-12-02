@@ -179,8 +179,9 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
     get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
   if (files.empty()) { return {}; }
   auto entries = sirius_context->get_scan_manager().find_pinned_entries_for_parquet_files(files);
+  auto const source_names = scan_source_names(get);
   std::erase_if(entries, [&](auto const& entry) {
-    return entry->cache_info.column_projection_for(get.GetColumnIds()).empty();
+    return entry->cache_info.column_projection_for(get.GetColumnIds(), source_names).empty();
   });
   if (entries.empty()) { return {}; }
   auto const proven_unique = [&](std::string const& name) {
@@ -206,7 +207,6 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
   auto const& column_ids  = get.GetColumnIds();
   auto const& proj_ids    = get.projection_ids;
   auto const output_count = proj_ids.empty() ? column_ids.size() : proj_ids.size();
-  auto const source_names = scan_source_names(get);
   unique_keys keys;
   for (duckdb::idx_t output_idx = 0; output_idx < output_count; ++output_idx) {
     auto const column_idx           = proj_ids.empty() ? output_idx : proj_ids[output_idx];
