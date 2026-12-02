@@ -41,7 +41,8 @@ pixi environment.
 It prints the model name, schema digest, format version, engine ID, and the
 number of contexts and events. Every context directory under the input is
 included. `analyzer_revision` in the bundle metadata is the Sirius commit
-this binary was built from.
+this binary was built from, or `unknown+<crate version>` if the build had no
+Git checkout to read it from.
 
 ## Build the analyzer
 

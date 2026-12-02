@@ -12,9 +12,12 @@ use sirius_telemetry_store::{SCHEMA_DIGEST, Sirius};
 use crate::{MODEL_NAME, engine_id};
 
 /// Recorded in bundle metadata so a bundle names the analyzer revision that wrote it.
+///
+/// Without a commit (for example, a build outside a Git checkout) this is
+/// `unknown+<crate version>`, so the missing revision is obvious.
 pub const ANALYZER_REVISION: &str = match option_env!("QUENT_SOURCE_COMMIT") {
     Some(commit) => commit,
-    None => env!("CARGO_PKG_VERSION"),
+    None => concat!("unknown+", env!("CARGO_PKG_VERSION")),
 };
 
 /// Convert a completed collector directory or Quent ZIP to a browser bundle.
