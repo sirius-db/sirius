@@ -109,13 +109,20 @@ fixture or on a path that ends in another keep local paths, and are not for that
       The same, with a tuple the two manifests of one spec write in different types, which
       cannot be compared.
 
+  partition_names (V2)
+      The same with a second data manifest of the spec, holding e.parquet, whose tuple names
+      its field `mass`: the tuples of one spec name different fields and are not compared.
+
   equality_suffix (V2)
       The data file and equality delete of iceberg_v2_equality_delete, and a second data file
       (count 101..105) whose path ends in "/" plus the first's: 8 rows, 5 for `count > 100`.
 
   partition_v1_manifest (V2)
       The same with tuples that compare, and a data manifest as format version 1 writes it:
-      its header names no `partition-spec-id`, which the manifest list supplies. 4 rows.
+      its header names no `partition-spec-id`, which the manifest list supplies, and its
+      entries have no `content` and no sequence numbers. A second data manifest of the spec,
+      as format version 2 writes it, holds e.parquet (count 6..10) under weight 8, whose row 2
+      the delete names too: 9 rows, as a read that tells the two manifests apart returns.
 
 Hand-forged from the Avro schemas of iceberg_v2_delete and iceberg_v3_deletion_vector, with the
 row-lineage fields laid out as DuckDB 2.0.1 writes them through a REST catalog: `next-row-id`
@@ -242,7 +249,7 @@ def write_table(
             manifest_length=write_avro(path, schema, metadata, entries),
             content=content,
             sequence_number=at,
-            min_sequence_number=min(e["sequence_number"] for e in entries),
+            min_sequence_number=min(e.get("sequence_number", at) for e in entries),
             added_snapshot_id=snapshot(at),
             added_files_count=len(added),
             existing_files_count=len(existing),
@@ -573,30 +580,70 @@ def position_scope_tables(out):
     )
 
     # One file and a delete of its row 1 under a partition, in manifests that write it apart.
-    def weighed(name, uuid, kind, value, data_kind=None, v1_data=False, under=None):
+    def weighed(
+        name,
+        uuid,
+        kind,
+        value,
+        data_kind=None,
+        v1_data=False,
+        under=None,
+        renamed=False,
+    ):
         root = out / name
         by_weight = spec("weight", "identity", 2)
         file = data_file(root / "data" / "d.parquet", "d", [1, 2, 3, 4, 5])
-        deleted = delete_file(root / "data" / "pos-delete.parquet", [(file, 1)])
+        named = [(file, 1)]
+        if v1_data or renamed:
+            other = data_file(root / "data" / "e.parquet", "e", [6, 7, 8, 9, 10])
+            named.append((other, 2))
+        deleted = delete_file(root / "data" / "pos-delete.parquet", named)
+        tuples = partitioned(schema, [field("weight", data_kind or kind)])
         data_header = under_spec(data_meta, 0, by_weight)
+        data_schema, data = tuples, [stored(data_entry, file, 1, {"weight": value})]
+        more = []
         if v1_data:
             for key in ("partition-spec-id", "format-version", "content"):
                 del data_header[key]
+            data_schema = copy.deepcopy(tuples)
+            data_schema["fields"] = [
+                f
+                for f in data_schema["fields"]
+                if f["name"] not in ("sequence_number", "file_sequence_number")
+            ]
+            entry_file = next(
+                f for f in data_schema["fields"] if f["name"] == "data_file"
+            )
+            entry_file["type"]["fields"] = [
+                f for f in entry_file["type"]["fields"] if f["name"] != "content"
+            ]
+            for e in data:
+                del (
+                    e["sequence_number"],
+                    e["file_sequence_number"],
+                    e["data_file"]["content"],
+                )
+        if v1_data or renamed:
+            field_name = "mass" if renamed else "weight"
+            more = [
+                (
+                    "more.avro",
+                    0,
+                    1,
+                    partitioned(schema, [field(field_name, data_kind or kind)]),
+                    under_spec(data_meta, 0, by_weight),
+                    [stored(data_entry, other, 1, {field_name: value + 1})],
+                    None,
+                )
+            ]
         write_table(
             root,
             V2,
             uuid,
             2,
             [
-                (
-                    "data.avro",
-                    0,
-                    1,
-                    partitioned(schema, [field("weight", data_kind or kind)]),
-                    data_header,
-                    [stored(data_entry, file, 1, {"weight": value})],
-                    None,
-                ),
+                ("data.avro", 0, 1, data_schema, data_header, data, None),
+                *more,
                 (
                     "deletes.avro",
                     1,
@@ -627,6 +674,13 @@ def position_scope_tables(out):
         under=-0.0,
     )
     weighed("partition_types", "1f5a9c3e-7b2d-4c84-9e6f-8a0d2b4c6e53", "int", 7, "long")
+    weighed(
+        "partition_names",
+        "4c8e2a6f-0b3d-4e17-9a5c-7f1b3d5e9a02",
+        "long",
+        7,
+        renamed=True,
+    )
     weighed(
         "partition_v1_manifest",
         "6b0d4f8a-2c5e-4b95-a7c1-3e5f7a9b1d64",

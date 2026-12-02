@@ -104,7 +104,76 @@ struct stored_at {
   }
 };
 
-/// Reads one manifest's live POSITION_DELETES entries. @p conn must already be bracketed as an
+// Whether `read_avro` opens @p name as it is written: a name without pattern characters that
+// DuckDB's own path parser calls absolute, a path from the root or a URI. A pattern may be read
+// from another file than the inventory names. So may a name with a leading `~`, which is
+// replaced by the home directory before the name is looked at for a pattern, and one with a
+// backslash, which DuckDB's httpfs takes for a pattern in an S3 name. Any other name DuckDB
+// resolves against the working directory, the home directory or the directories of
+// `file_search_path`, where it opens a file in each that has one. In a list either shifts the
+// positions rows are attributed by.
+bool opens_as_named(std::string const& name)
+{
+  if (name.starts_with('~') || name.find('\\') != std::string::npos) return false;
+  try {
+    return !duckdb::FileSystem::HasGlob(name) && duckdb::Path::FromString(name).IsAbsolute();
+  } catch (std::exception const&) {
+    // The parser rejects a `file://` name of another host.
+    return false;
+  }
+}
+
+/// Hands @p row each row of @p columns that `read_avro` reads from @p manifests where @p where
+/// holds, with its manifest's index: in one query when each opens as named, else one query each.
+/// Returns the error of a failed read, which aborts the transaction, or an empty string.
+std::string read_manifests(
+  duckdb::SiriusContext::internal_connection& conn,
+  std::vector<std::string_view> const& manifests,
+  std::vector<std::string> const& columns,
+  std::string const& where,
+  std::function<void(duckdb::DataChunk&, duckdb::idx_t, std::size_t)> const& row)
+{
+  auto const together = std::all_of(manifests.begin(), manifests.end(), [](auto manifest) {
+    return opens_as_named(std::string(manifest));
+  });
+  auto const step     = together ? std::max<std::size_t>(manifests.size(), 1) : 1;
+  for (std::size_t first = 0; first < manifests.size(); first += step) {
+    auto const count = std::min(step, manifests.size() - first);
+    // The pattern selects `status` again and, with it, any column of the manifests themselves
+    // named `file_index`, which is bound before read_avro's own.
+    std::string sql = "SELECT file_index";
+    for (auto const& column : columns)
+      sql += ", " + column;
+    sql += ", COLUMNS('(?i)^(status|file_index)$') FROM read_avro([";
+    for (auto i = first; i < first + count; ++i)
+      sql += (i == first ? "'" : ", '") + escape_sql_string(std::string(manifests[i])) + "'";
+    // The manifests bind by name to the union of their columns and a type each casts to, so
+    // tuples of one spec that name different fields have another type than the spec's.
+    sql += std::string(count > 1 ? "], union_by_name = true)" : "])") + " WHERE " + where;
+    auto result = conn.Submit(sql);
+    if (!result || result->HasError()) return result ? result->GetError() : "null result";
+    if (result->ColumnCount() != columns.size() + 2) return "a manifest has a column file_index";
+    duckdb::QueryResultStream<> stream(std::move(result));
+    while (auto chunk = stream.Fetch()) {
+      if (chunk->size() == 0) break;
+      for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
+        auto const index = chunk->GetValue(0, i).GetValue<uint64_t>();
+        if (index >= count) return "read_avro opened more files than it was named";
+        row(*chunk, i, first + index);
+      }
+    }
+    if (stream.HasError()) return stream.GetError();
+  }
+  return {};
+}
+
+/// The live delete entries a manifest lists and, in the same order, where it stores each.
+struct manifest_deletes {
+  std::vector<IcebergDeleteFileEntry> entries;
+  std::vector<stored_at> stores;
+};
+
+/// Reads the manifests' live POSITION_DELETES entries. @p conn must already be bracketed as an
 /// internal query. `lower()` is load-bearing: Iceberg writes "PUFFIN" but is_deletion_vector()
 /// tests "puffin", and without the fold the table reads as having no deletes.
 ///
@@ -115,48 +184,45 @@ struct stored_at {
 /// the survivor would be whichever the manifest happens to list last -- an order Iceberg gives no
 /// precedence meaning. Reading the retired one restores rows the table deleted.
 ///
-/// @p stores receives where the manifest stores each returned entry, in the same order. A
-/// manifest written before format version 3 has no deletion-vector fields, and naming one
-/// fails the query: @p vectors says whether the inventory lists a vector in this manifest.
-std::vector<IcebergDeleteFileEntry> read_deletion_vectors_from_manifest(
+/// @p out receives, by manifest, the entries and where each is stored. The manifests share a
+/// spec. A manifest written before format version 3 has no deletion-vector fields, and they are
+/// read only when @p vectors: when the inventory lists a vector in each of these manifests.
+void read_deletion_vectors_from_manifests(
   duckdb::SiriusContext::internal_connection& conn,
-  std::string const& manifest_path,
+  std::vector<std::string_view> const& manifests,
   bool vectors,
-  std::vector<stored_at>& stores)
+  std::unordered_map<std::string_view, manifest_deletes>& out)
 {
-  auto const manifest = "'" + escape_sql_string(manifest_path) + "'";
-  std::string query   = "SELECT data_file.file_path, lower(data_file.file_format), ";
-  query += vectors ? "COALESCE(data_file.referenced_data_file, ''), "
-                     "COALESCE(data_file.content_offset, -1), "
-                     "COALESCE(data_file.content_size_in_bytes, -1), "
-                   : "'', -1::BIGINT, -1::BIGINT, ";
-  query +=
-    "COALESCE(data_file.record_count, -1), COALESCE(data_file.file_size_in_bytes, -1), "
-    "data_file.\"partition\" FROM read_avro(" +
-    manifest + ") WHERE data_file.content = 1 AND status <> 2";
-  auto result = conn.Query(query);
-
-  if (!result || result->HasError()) {
-    // Never degrade to an empty list: that means "no deletion vectors" and returns deleted rows.
-    throw std::runtime_error("[iceberg] Failed to read manifest '" + manifest_path +
-                             "': " + (result ? result->GetError() : "null result"));
-  }
-
-  std::vector<IcebergDeleteFileEntry> entries;
-  while (true) {
-    auto chunk = result->Fetch();
-    if (!chunk || chunk->size() == 0) break;
-
-    for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
+  std::vector<std::string> columns{"data_file.file_path", "lower(data_file.file_format)"};
+  if (vectors)
+    columns.insert(columns.end(),
+                   {"COALESCE(data_file.referenced_data_file, '')",
+                    "COALESCE(data_file.content_offset, -1)",
+                    "COALESCE(data_file.content_size_in_bytes, -1)"});
+  else
+    columns.insert(columns.end(), {"''", "-1::BIGINT", "-1::BIGINT"});
+  columns.insert(columns.end(),
+                 {"COALESCE(data_file.record_count, -1)",
+                  "COALESCE(data_file.file_size_in_bytes, -1)",
+                  "data_file.\"partition\""});
+  for (auto const manifest : manifests)
+    out[manifest];
+  auto const error = read_manifests(
+    conn,
+    manifests,
+    columns,
+    "data_file.content = 1 AND status <> 2",
+    [&](duckdb::DataChunk& chunk, duckdb::idx_t i, std::size_t manifest) {
+      auto const manifest_path = std::string(manifests[manifest]);
       IcebergDeleteFileEntry entry;
       entry.content               = 1;
-      entry.file_path             = chunk->GetValue(0, i).ToString();
-      entry.file_format           = chunk->GetValue(1, i).ToString();
-      entry.referenced_data_file  = chunk->GetValue(2, i).ToString();
-      entry.content_offset        = chunk->GetValue(3, i).GetValue<int64_t>();
-      entry.content_size_in_bytes = chunk->GetValue(4, i).GetValue<int64_t>();
-      entry.record_count          = chunk->GetValue(5, i).GetValue<int64_t>();
-      entry.file_size_in_bytes    = chunk->GetValue(6, i).GetValue<int64_t>();
+      entry.file_path             = chunk.GetValue(1, i).ToString();
+      entry.file_format           = chunk.GetValue(2, i).ToString();
+      entry.referenced_data_file  = chunk.GetValue(3, i).ToString();
+      entry.content_offset        = chunk.GetValue(4, i).GetValue<int64_t>();
+      entry.content_size_in_bytes = chunk.GetValue(5, i).GetValue<int64_t>();
+      entry.record_count          = chunk.GetValue(6, i).GetValue<int64_t>();
+      entry.file_size_in_bytes    = chunk.GetValue(7, i).GetValue<int64_t>();
 
       // Every entry here is live. A Puffin one the manifest failed to locate cannot be skipped:
       // skipping drops its deletes, and dropped deletes are returned rows.
@@ -186,12 +252,18 @@ std::vector<IcebergDeleteFileEntry> read_deletion_vectors_from_manifest(
           std::to_string(kMaxDeletionVectorPositions) +
           " positions this reader will materialize while planning");
       }
-      entries.push_back(std::move(entry));
-      stores.push_back({chunk->GetValue(7, i)});
-    }
+      auto& read = out[manifests[manifest]];
+      read.entries.push_back(std::move(entry));
+      read.stores.push_back({chunk.GetValue(8, i)});
+    });
+  if (!error.empty()) {
+    // Never degrade to an empty list: that means "no deletion vectors" and returns deleted rows.
+    throw std::runtime_error(
+      "[iceberg] Failed to read manifest '" + std::string(manifests.front()) + "'" +
+      (manifests.size() > 1 ? " or one of " + std::to_string(manifests.size() - 1) + " others"
+                            : std::string()) +
+      ": " + error);
   }
-
-  return entries;
 }
 
 std::shared_ptr<physical_check_counters> iceberg_counters(duckdb::ClientContext& context)
@@ -803,26 +875,12 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
     bounds_bytes += bytes;
     return true;
   };
-  // Whether `read_avro` opens every manifest as its name is written: a name without pattern
-  // characters that DuckDB's own path parser calls absolute, a path from the root or a URI. A
-  // pattern may be read from another file than the inventory names. So may a name with a
-  // leading `~`, which is replaced by the home directory before the name is looked at for a
-  // pattern, and one with a backslash, which DuckDB's httpfs takes for a pattern in an S3 name.
-  // Any other name DuckDB resolves against the working directory, the home directory or the
-  // directories of `file_search_path`, where it opens a file in each that has one. In a list
-  // either shifts the positions rows are attributed by. Every read below passes the names as
-  // they are written, so all of them read the same files while this holds; the bounds of a
-  // table with another name are not used.
+  // Whether `read_avro` opens every manifest as its name is written (opens_as_named). Every read
+  // below passes the names as they are written, so all of them read the same files while this
+  // holds; the bounds of a table with another name are not used.
   auto const named_literally = [](std::unordered_map<std::string_view, listed> const& files) {
     return std::all_of(files.begin(), files.end(), [](auto const& file) {
-      auto const name = std::string(file.second.manifest);
-      if (name.starts_with('~') || name.find('\\') != std::string::npos) return false;
-      try {
-        return !duckdb::FileSystem::HasGlob(name) && duckdb::Path::FromString(name).IsAbsolute();
-      } catch (std::exception const&) {
-        // The parser rejects a `file://` name of another host.
-        return false;
-      }
+      return opens_as_named(std::string(file.second.manifest));
     });
   };
   // Bounds are read and compared while this holds. When it stops holding, for whatever reason,
@@ -1471,6 +1529,27 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
     if (row.content == kPositionDeletes &&
         duckdb::StringUtil::CIEquals(row.file_format, kFormatPuffin))
       vector_manifests.insert(row.manifest_path);
+  // Every position-delete manifest, read before the entries are walked: those of one spec that
+  // hold a vector or hold none in one query. One the manifest list names no spec for is read
+  // alone.
+  std::unordered_map<std::string_view, manifest_deletes> delete_manifests;
+  {
+    std::map<std::pair<bool, int64_t>, std::vector<std::string_view>> by_spec;
+    int64_t unlisted = std::numeric_limits<int32_t>::min();
+    for (auto const& row : inventory.entries) {
+      if (row.content != kPositionDeletes || delete_manifests.contains(row.manifest_path)) continue;
+      delete_manifests[row.manifest_path];
+      auto const spec = inventory.manifest_specs.find(row.manifest_path);
+      by_spec[{vector_manifests.contains(row.manifest_path),
+               spec == inventory.manifest_specs.end() ? --unlisted : spec->second}]
+        .push_back(row.manifest_path);
+    }
+    for (auto const& [group, manifests] : by_spec) {
+      if (auto counters = iceberg_counters(context))
+        counters->iceberg_dv_manifest_reads += manifests.size();
+      read_deletion_vectors_from_manifests(conn, manifests, group.first, delete_manifests);
+    }
+  }
 
   for (auto& row : inventory.entries) {
     auto const& content = row.content;
@@ -1483,10 +1562,7 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
       auto const& manifest_path = row.manifest_path;
       auto const key            = std::pair{manifest_path, sirius::io::strip_file_scheme(filepath)};
       if (expanded_manifests.insert(manifest_path).second) {
-        if (auto counters = iceberg_counters(context)) ++counters->iceberg_dv_manifest_reads;
-        std::vector<stored_at> stores;
-        auto entries = read_deletion_vectors_from_manifest(
-          conn, manifest_path, vector_manifests.contains(manifest_path), stores);
+        auto& [entries, stores] = delete_manifests.at(manifest_path);
         for (std::size_t entry = 0; entry < entries.size(); ++entry) {
           auto& dv       = entries[entry];
           auto entry_key = std::pair{manifest_path, sirius::io::strip_file_scheme(dv.file_path)};
@@ -1618,31 +1694,32 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
                    "unknown");
       manifests.emplace(row.manifest_path, listing_spec);
     }
-    for (auto const& [manifest, spec] : manifests) {
-      if (auto counters = iceberg_counters(context)) ++counters->iceberg_dv_manifest_reads;
-      auto const name   = std::string(manifest);
-      auto const failed = [&](std::string const& why) {
-        return fail("manifest '" + name + "' could not be read for its partitions: " + why);
-      };
-      auto rows =
-        conn.Submit("SELECT data_file.file_path, data_file.\"partition\" FROM read_avro('" +
-                    escape_sql_string(name) + "') WHERE status <> 2");
-      if (!rows || rows->HasError()) throw failed(rows ? rows->GetError() : "null result");
-      duckdb::QueryResultStream<> stream(std::move(rows));
-      while (auto chunk = stream.Fetch()) {
-        if (chunk->size() == 0) break;
-        for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
-          auto const file = chunk->GetValue(0, i).ToString();
+    // The data manifests of one spec are read in one query.
+    std::map<int32_t, std::vector<std::string_view>> by_spec;
+    for (auto const& [manifest, spec] : manifests)
+      by_spec[spec].push_back(manifest);
+    for (auto const& [spec, names] : by_spec) {
+      if (auto counters = iceberg_counters(context))
+        counters->iceberg_dv_manifest_reads += names.size();
+      auto const error = read_manifests(
+        conn,
+        names,
+        {"data_file.file_path", "data_file.\"partition\""},
+        "status <> 2",
+        [&](duckdb::DataChunk& chunk, duckdb::idx_t i, std::size_t manifest) {
+          auto const name = std::string(names[manifest]);
+          auto const file = chunk.GetValue(1, i).ToString();
           std::string without;
           auto const found = listed.find(without_file_scheme(file, without));
-          if (found == listed.end() || found->second.manifest != manifest)
+          if (found == listed.end() || found->second.manifest != names[manifest])
             throw fail("manifest '" + name + "' lists '" + file +
                        "' as live, which the inventory does not list there");
-          numbers[found->second.file] = partitions.of_data_file(spec, chunk->GetValue(1, i), name);
+          numbers[found->second.file] = partitions.of_data_file(spec, chunk.GetValue(2, i), name);
           listed.erase(found);
-        }
-      }
-      if (stream.HasError()) throw failed(stream.GetError());
+        });
+      if (!error.empty())
+        throw fail("the data manifests of spec " + std::to_string(spec) +
+                   " could not be read for their partitions: " + error);
     }
     if (!listed.empty())
       throw fail("the inventory lists '" + std::string(listed.begin()->first) + "' in manifest '" +

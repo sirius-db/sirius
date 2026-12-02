@@ -3464,12 +3464,19 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   // Nor is a tuple the two manifests of one spec write in different types compared.
   REQUIRE_THROWS_WITH(discover(sequence_lineage_fixture("partition_types"), [](entries&) {}),
                       Catch::Matchers::ContainsSubstring("differ in type"));
+  // Nor are tuples two data manifests of one spec name different fields in, though one query
+  // reads both.
+  REQUIRE_THROWS_WITH(discover(sequence_lineage_fixture("partition_names"), [](entries&) {}),
+                      Catch::Matchers::ContainsSubstring("differ in type"));
 
   // A data manifest as format version 1 writes it names no spec in its header. The manifest
-  // list does, so the delete of row 1 applies; reading the header declines the scan.
-  expect_iceberg_rows(counts(sequence_lineage_fixture("partition_v1_manifest")),
-                      gpu_route::gpu,
-                      {{"1"}, {"3"}, {"4"}, {"5"}});
+  // list does, so the delete of row 1 applies; reading the header declines the scan. It is read
+  // with a manifest of the spec as format version 2 writes it, whose file is in weight 8: the
+  // delete of its row 2 does not apply, and a read that took its rows for the other's would.
+  auto const weighed_rows = std::vector<std::vector<std::string>>{
+    {"1"}, {"3"}, {"4"}, {"5"}, {"6"}, {"7"}, {"8"}, {"9"}, {"10"}};
+  expect_iceberg_rows(
+    counts(sequence_lineage_fixture("partition_v1_manifest")), gpu_route::gpu, weighed_rows);
 
   // The manifest list is read after the entries. One that does not list a manifest the entries
   // name is of a table that replaced this one between the two reads: the plan declines.
@@ -3478,7 +3485,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     REQUIRE_FALSE(con->Query("SET sirius_test_inject_iceberg_discovery='replaced'")->HasError());
     expect_iceberg_rows(counts(sequence_lineage_fixture("partition_v1_manifest")),
                         gpu_route::plan_fallback,
-                        {{"1"}, {"3"}, {"4"}, {"5"}});
+                        weighed_rows);
     REQUIRE_FALSE(con->Query("SET sirius_test_inject_iceberg_discovery=''")->HasError());
     CHECK(declines(reason::evidence_missing) == unconfirmed + 1);
   }
