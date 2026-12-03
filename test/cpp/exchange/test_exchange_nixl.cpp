@@ -247,11 +247,42 @@ bool lock_is_free(std::string const& path)
   return free;
 }
 
+/// UCX as a launcher gives it to a worker (scripts/launcher_env.sh), on the loopback interface the
+/// workers of one process listen on, for as long as this lives. Left to itself UCX opens every NIC
+/// of the host for each backend, and on a multi-rail host the workers may then not connect. A
+/// value that is already exported stays.
+class launcher_ucx_env {
+ public:
+  launcher_ucx_env()
+  {
+    set("UCX_TLS", "cuda_copy,cuda_ipc,tcp,self");
+    set("UCX_NET_DEVICES", "lo");
+  }
+  ~launcher_ucx_env()
+  {
+    for (auto const* name : _set) {
+      ::unsetenv(name);
+    }
+  }
+  launcher_ucx_env(launcher_ucx_env const&)            = delete;
+  launcher_ucx_env& operator=(launcher_ucx_env const&) = delete;
+
+ private:
+  void set(char const* name, char const* value)
+  {
+    if (std::getenv(name) != nullptr) { return; }
+    ::setenv(name, value, 1);
+    _set.push_back(name);
+  }
+  std::vector<char const*> _set;
+};
+
 }  // namespace
 
 TEST_CASE("two workers in one process exchange batches over NIXL or through host staging",
           "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   // Host staging: frames go device to host into the peer's shared-memory mirror, then host to
   // device.
   auto const staging =
@@ -276,6 +307,7 @@ TEST_CASE("two workers in one process exchange batches over NIXL or through host
 
 TEST_CASE("two workers in one process exchange batches over TCP lanes", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   // Frames go device to host into a lane's send slot, host to host over the lane into the
   // peer's mirror, then host to device: the path to a worker on another host.
   // 3 lanes have 6 send slots for the peer's 4 credits, so a write always finds one. 1 lane has
@@ -296,6 +328,7 @@ TEST_CASE("two workers in one process exchange batches over TCP lanes", "[exchan
 
 TEST_CASE("a fabric that cannot reach its peer leaves nothing in /dev/shm", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   nixl_fabric::config cfg{0, two_free_peers()};
   cfg.connect_timeout = std::chrono::milliseconds{500};
   cfg.staging         = nixl_fabric::host_staging::always;
@@ -308,6 +341,7 @@ TEST_CASE("a fabric that cannot reach its peer leaves nothing in /dev/shm", "[ex
 
 TEST_CASE("a fabric leaves a mirror of its name that a live process holds", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   // What a worker with this process id in another PID namespace that shares /dev/shm looks like.
   auto const mirror = mirror_path(0);
   int theirs        = ::open(mirror.c_str(), O_CREAT | O_RDWR, 0600);
@@ -377,13 +411,15 @@ TEST_CASE(
 
 TEST_CASE("a NIXL fabric refuses a peer whose frames are another size", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   // Both receive rings are 256 KiB, in 4 frames of 64 KiB and in 2 of 128 KiB, so the ring bytes
   // agree. The first worker to take the other's hello refuses it; the other may hear nothing more
   // and time out.
   auto const peers   = two_free_peers();
   auto const connect = [&](worker_t worker, std::uint32_t frames, std::size_t frame_bytes) {
     nixl_fabric::config cfg{worker, peers};
-    cfg.connect_timeout = std::chrono::seconds{10};
+    // Long enough for the other worker's backends to come up, which is when its hello arrives.
+    cfg.connect_timeout = std::chrono::seconds{3};
     frame_ring send(frames, frame_bytes);
     frame_ring recv(frames, frame_bytes);
     try {
@@ -403,6 +439,7 @@ TEST_CASE("a NIXL fabric refuses a peer whose frames are another size", "[exchan
 
 TEST_CASE("two workers connect through make_nixl_exchange and exchange a batch", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   using sirius::exchange::exchange_service;
   auto const peers = two_free_peers();
   sirius::exchange::nixl_exchange_options const opts{

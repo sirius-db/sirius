@@ -1,12 +1,57 @@
 set_target_properties(sirius_objects PROPERTIES POSITION_INDEPENDENT_CODE ON
                                                 CXX_VISIBILITY_PRESET hidden)
+# Only the sources that read SIRIUS_DISTRIBUTION_DEFAULTS get the definition, so
+# a change of the option compiles two files and not all of Sirius.
+set(_sirius_release_sources ${PROJECT_SOURCE_DIR}/src/config.cpp
+                            ${PROJECT_SOURCE_DIR}/src/sirius_config.cpp)
+# A source outside that list would read the option as off in a released
+# extension: refuse it.
+file(
+  GLOB_RECURSE
+  _sirius_sources
+  ${PROJECT_SOURCE_DIR}/src/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/*.hpp
+  ${PROJECT_SOURCE_DIR}/src/*.cu
+  ${PROJECT_SOURCE_DIR}/src/*.cuh
+  ${PROJECT_SOURCE_DIR}/src/*.h
+  ${PROJECT_SOURCE_DIR}/include/*.h
+  ${PROJECT_SOURCE_DIR}/include/*.hpp)
+foreach(_source IN LISTS _sirius_sources)
+  # EXISTS skips a dangling link, such as an editor's lock file.
+  if(EXISTS ${_source} AND NOT _source IN_LIST _sirius_release_sources)
+    file(
+      STRINGS ${_source} _reads
+      LIMIT_COUNT 1
+      REGEX "^[ \t]*#[ \t]*(if|elif).*SIRIUS_DISTRIBUTION_DEFAULTS")
+    if(_reads)
+      message(
+        FATAL_ERROR
+          "${_source} reads SIRIUS_DISTRIBUTION_DEFAULTS, which only the sources in "
+          "_sirius_release_sources (cmake/sirius-targets.cmake) get")
+    endif()
+  endif()
+endforeach()
 if(SIRIUS_DISTRIBUTION_DEFAULTS)
-  target_compile_definitions(sirius_objects
-                             PRIVATE SIRIUS_DISTRIBUTION_DEFAULTS)
+  set_source_files_properties(
+    ${_sirius_release_sources} TARGET_DIRECTORY sirius_objects
+    PROPERTIES COMPILE_DEFINITIONS SIRIUS_DISTRIBUTION_DEFAULTS)
 endif()
 if(SIRIUS_DEVELOPER_MODE)
   target_compile_definitions(sirius_objects PRIVATE SIRIUS_DEVELOPER_MODE)
 endif()
+
+set(SIRIUS_PLAN_BUILDER_LIBRARIES absl::strings utf8proc::utf8proc)
+add_library(sirius_plan_builder OBJECT src/c_api/plan.cpp src/c_api/error.cpp)
+set_target_properties(
+  sirius_plan_builder
+  PROPERTIES POSITION_INDEPENDENT_CODE ON
+             CXX_VISIBILITY_PRESET hidden
+             CXX_SCAN_FOR_MODULES OFF)
+target_compile_features(sirius_plan_builder PRIVATE cxx_std_20)
+target_include_directories(sirius_plan_builder PRIVATE include src)
+target_link_libraries(sirius_plan_builder
+                      PUBLIC ${SIRIUS_PLAN_BUILDER_LIBRARIES})
+
 add_library(sirius_core STATIC $<TARGET_OBJECTS:sirius_objects>)
 set_target_properties(sirius_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -14,7 +59,8 @@ add_library(sirius_shared SHARED src/sirius_library_anchor.cpp
                                  $<TARGET_OBJECTS:sirius_objects>)
 # Link the isolated implementations into both Sirius libraries.
 foreach(_target sirius_core sirius_shared)
-  target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>)
+  target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>
+                                    $<TARGET_OBJECTS:sirius_plan_builder>)
 endforeach()
 
 if(VCPKG_BUILD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -42,6 +88,11 @@ endif()
 # Shared configuration for the engine targets
 set(SIRIUS_CLANG_CXX_WARNING_OPTIONS -Wunreachable-code -Wimplicit-fallthrough
                                      -Wrange-loop-analysis -Wnull-dereference)
+target_compile_options(
+  sirius_plan_builder
+  PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:${SIRIUS_CLANG_CXX_WARNING_OPTIONS}>"
+)
 
 set(SIRIUS_LINK_LIBRARIES
     cudf::cudf
@@ -62,8 +113,7 @@ set(SIRIUS_LINK_LIBRARIES
     PkgConfig::LIBURING
     OpenSSL::Crypto
     absl::any_invocable
-    absl::strings
-    utf8proc::utf8proc
+    ${SIRIUS_PLAN_BUILDER_LIBRARIES}
     # kvikIO: the GPUDirect Storage scan backend (src/io/gds).
     kvikio::kvikio
     # NVML: the NIXL fabric checks peer access between GPUs other processes own.

@@ -357,7 +357,7 @@ TEST_CASE_METHOD(fragment_fixture,
     REQUIRE(sirius_ctx != nullptr);
     query_window window(*sirius_ctx, *con->context, "frag_control");
     // execute() routes through task_creator::prepare_for_query, which requires
-    // set_client_context to have already run for the engine's exact query id — that only
+    // register_query to have already run for the engine's exact query id — that only
     // happens for the window's own id (begin_execution_window calls it), so the engine must be
     // built on window.query_id() rather than with_initialized_engine's default synthesized one.
     sirius::test::with_initialized_engine(
@@ -388,6 +388,27 @@ TEST_CASE_METHOD(fragment_fixture,
   {
     REQUIRE(row_count_of("SELECT n_nationkey FROM nation WHERE n_regionkey = 1") == 5);
   }
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-CONTROL: execute installs the query's spill order",
+                 "[integration][streaming_fragment_control]")
+{
+  auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(sirius_ctx != nullptr);
+  auto& registry = sirius_ctx->get_data_repository_registry();
+  query_window window(*sirius_ctx, *con->context, "frag_spill_order");
+  sirius::test::with_initialized_engine(
+    *con,
+    "SELECT n_regionkey, count(*) FROM nation GROUP BY n_regionkey",
+    [&](sirius::sirius_engine& engine) {
+      // The order reads the scheduler priorities, which prepare_for_query sets during execute.
+      CHECK(registry.get_spill_order(window.query_id()) == nullptr);
+      engine.execute();
+      CHECK(registry.get_spill_order(window.query_id()) != nullptr);
+    },
+    window.query_id());
+  window.finish();
 }
 
 // ============================================================================

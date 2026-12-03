@@ -73,7 +73,10 @@ namespace sirius::exchange {
  * write to such a peer is at most a frame (max_write_bytes()). A write is a device-to-host copy
  * into a free slot, after which the send-ring bytes are free again; the lane then writes the slot
  * into the peer's receive mirror, and the peer lands it as a host-staged write. A worker with such
- * a peer makes its receive mirror when it first chooses that path.
+ * a peer makes its receive mirror when it first chooses that path. A lane that stops, or that
+ * failed, gives the writes it has posted ten seconds to end. A lane with a write left after that
+ * keeps its agent and its send slots until the process ends: a write that is released while it
+ * runs can still read its slot.
  */
 class nixl_fabric : public fabric {
  public:

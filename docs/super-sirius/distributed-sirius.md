@@ -418,8 +418,8 @@ return a wrong answer.
 
 Every Sirius build includes the NIXL fabric (NIXL with its UCX backend, built with Sirius), so a
 distributed query needs no extra build option or runtime path. A released extension is the
-exception: it leaves out the settings of distributed execution. One command builds Sirius and the
-[gateway](distributed-gateway.md):
+exception: it leaves out the settings and functions of distributed execution. One command builds
+Sirius and the [gateway](distributed-gateway.md):
 
 ```bash
 pixi run build-distributed
@@ -521,6 +521,13 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   developer machines (#2480).
 
 ## Tests
+
+`pixi run build-distributed-tests` builds what `pixi run build-distributed` builds and
+`sirius_distributed_unittest`: the test files with a case tagged `[topology_config]`, `[config]`,
+`[exchange]` or `[planner]`, about 60 objects. `pixi run test-distributed` runs those tags, the
+[gateway's SQL tests](distributed-gateway.md#tests) and the script tests. The other tags below are
+in `sirius_unittest` only, which `pixi run make` builds. `pixi run test-distributed-sql` runs SQL
+files on two GPU workers and compares each answer with DuckDB's: it needs no test binary.
 
 | Tag | Covers |
 |---|---|

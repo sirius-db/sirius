@@ -24,6 +24,8 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -274,11 +276,11 @@ TEST_CASE("a frame ring in fabric memory holds what is written to it", "[exchang
           cudaSuccess);
   std::vector<std::uint32_t> out(in.size());
   REQUIRE(cudaMemcpy(out.data(), ring.base(), ring.bytes(), cudaMemcpyDeviceToHost) == cudaSuccess);
+  // Frame 0 now holds frame 2's words and the rest is as written. One assertion for the ring, not
+  // one for each word: it names the first word that differs.
   auto const per_frame = ring.frame_bytes() / 4;
-  for (std::size_t i = 0; i < per_frame; ++i) {
-    REQUIRE(out[i] == in[2 * per_frame + i]);
-  }
-  for (std::size_t i = per_frame; i < out.size(); ++i) {
-    REQUIRE(out[i] == in[i]);
-  }
+  auto want            = in;
+  std::copy_n(in.begin() + 2 * per_frame, per_frame, want.begin());
+  auto const first_wrong = std::mismatch(out.begin(), out.end(), want.begin()).first - out.begin();
+  REQUIRE(first_wrong == static_cast<std::ptrdiff_t>(out.size()));
 }
