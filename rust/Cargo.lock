@@ -2981,6 +2981,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 name = "sirius"
 version = "0.1.0"
 dependencies = [
+ "sirius-plan-builder",
  "sirius-sys",
  "tempfile",
 ]
@@ -3006,6 +3007,13 @@ dependencies = [
  "sirius-sys",
  "substrait",
  "tempfile",
+]
+
+[[package]]
+name = "sirius-plan-builder"
+version = "0.1.0"
+dependencies = [
+ "sirius-sys",
 ]
 
 [[package]]
