@@ -17,6 +17,7 @@
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
+#include <planner/mark_join_conversion.hpp>
 #include <sirius_context.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
@@ -301,4 +302,74 @@ TEST_CASE_METHOD(EqualJoinSharingFixture,
 
   sirius::test::scoped_sirius_setting off{*con, "enable_equal_join_sharing", false};
   compare_gpu_vs_cpu(mark_query);
+}
+
+TEST_CASE_METHOD(EqualJoinSharingFixture,
+                 "gpu_execution q11 shares its join after the partial aggregate pushdown",
+                 "[integration][gpu_execution][equal_join_sharing]")
+{
+  // The pushdown runs first in the optimizer hook and finds nothing to push in q11.
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  compare_gpu_vs_cpu(q11());
+  auto const after = sirius::test::get_transparent_execution_stats(*con);
+  CHECK(after.equal_join_shares > before.equal_join_shares);
+  CHECK(after.partial_aggregate_pushdowns == before.partial_aggregate_pushdowns);
+}
+
+TEST_CASE_METHOD(EqualJoinSharingFixture,
+                 "gpu_execution a join the partial aggregate pushdown rewrote is not shared",
+                 "[integration][gpu_execution][equal_join_sharing]")
+{
+  // The first side groups by the variable-width `n_name`, which `nation` adds, so the pushdown sums
+  // each nation's rows of `partsupp` and `supplier` below that join. The second side is left alone.
+  auto const side = [](std::string const& label, std::string const& groups) {
+    return "SELECT n_nationkey, " + label +
+           " AS label, sum(ps_supplycost) AS total FROM partsupp, supplier, nation WHERE "
+           "ps_suppkey = s_suppkey AND s_nationkey = n_nationkey GROUP BY " +
+           groups;
+  };
+  auto const query =
+    side("n_name", "n_nationkey, n_name") + " UNION ALL " + side("NULL::VARCHAR", "n_nationkey");
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  compare_gpu_vs_cpu(query);
+  auto const after = sirius::test::get_transparent_execution_stats(*con);
+  CHECK(after.partial_aggregate_pushdowns > before.partial_aggregate_pushdowns);
+  CHECK(after.equal_join_shares == before.equal_join_shares);
+}
+
+TEST_CASE_METHOD(EqualJoinSharingFixture,
+                 "sirius_optimizer_hook converts MARK joins as create_plan does when nothing is "
+                 "shared",
+                 "[integration][gpu_execution][equal_join_sharing]")
+{
+  // Publication makes the conversion flip a join whose outer side is small to RIGHT_SEMI.
+  sirius::test::scoped_sirius_setting filter{*con, "enable_dynamic_filter", true};
+  sirius::test::scoped_sirius_setting accumulation{
+    *con, "enable_dynamic_filter_multi_partition", true};
+  // The scalar subquery reads the EXISTS's rows: answered from it, the EXISTS would leave no MARK
+  // join.
+  sirius::test::scoped_sirius_setting keep_exists{*con, "enable_exists_from_aggregate", false};
+  auto const query =
+    "SELECT s.s_suppkey, (SELECT sum(p2.ps_availqty) FROM partsupp p2 WHERE p2.ps_suppkey = "
+    "s.s_suppkey) AS total FROM supplier s WHERE s.s_nationkey = 7 AND EXISTS (SELECT 1 FROM "
+    "partsupp p WHERE p.ps_suppkey = s.s_suppkey)";
+
+  auto const state = duckdb::get_sirius_connection_state(*con->context);
+  REQUIRE(state);
+  // The plan the optimizer hook captures, with the conversion `create_plan` makes applied to it.
+  auto const converted_plan = [&](bool sharing) {
+    sirius::test::scoped_sirius_setting switch_sharing{*con, "enable_equal_join_sharing", sharing};
+    REQUIRE(con->ExtractPlan(query));
+    auto captured = state->take_captured_plan_if_current();
+    REQUIRE(captured);
+    auto const left_for_create_plan = sirius::planner::convert_mark_joins(*con->context, captured);
+    CHECK(left_for_create_plan == (sharing ? 0 : 1));
+    return captured->ToString();
+  };
+  auto const with_sharing    = converted_plan(true);
+  auto const without_sharing = converted_plan(false);
+  INFO(with_sharing);
+  CHECK(with_sharing.find("RIGHT_SEMI") != std::string::npos);
+  CHECK(with_sharing == without_sharing);
+  compare_gpu_vs_cpu(query);
 }

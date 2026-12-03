@@ -46,15 +46,17 @@ namespace sirius::planner {
  * ```
  *
  * Fires when the first operators with other than one child below SLOT's two children are inner
- * joins or cross products over scans that hold the same rows (`flat::same_relation`), and the
- * region kept as the definition has cardinality estimates on its root and leaf scans, does not
- * estimate more output rows than its largest leaf scan, and outputs every column of the other.
- * Optional scan filters on the hoisted definition are intersected with the paired scans of the
- * removed region (keeping shared static hints and stripping asymmetric or distinct Top-N dynamic
- * filters). The projection rebuilds the removed region's output columns in their order, so nothing
- * above it changes.
+ * joins or cross products over scans that hold the same rows (`flat::same_relation`), with no
+ * predicate or column that can throw, and the region kept as the definition has cardinality
+ * estimates on its root and leaf scans, does not estimate more output rows than its largest leaf
+ * scan, and outputs every column of the other. Each scan of the definition keeps only the optional
+ * filters its paired scan in the removed region also has, so a Top-N's dynamic filter on one side
+ * only, or different ones on the two sides, are removed. The projection rebuilds the removed
+ * region's output columns in their order, so nothing above it changes.
  *
- * Call after `convert_mark_joins` and before `duckdb::ColumnBindingResolver`. New table indexes
+ * Call after `convert_mark_joins` and before `duckdb::ColumnBindingResolver`.
+ * `sirius_optimizer_hook` runs both last, after `push_partial_aggregates_below_joins`, so that its
+ * conversion is the one `sirius_physical_plan_generator::create_plan` would make. New table indexes
  * are allocated from @p binder, strictly above every index already bound in @p plan (including any
  * pre-optimizer CTE reads recorded in `delim_cte_proofs`) and leaving @p binder strictly past them
  * for subsequent passes. If it throws, discard the plan.

@@ -479,15 +479,6 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
          return sirius::planner::rewrite_correlated_inequality_exists(
            context, input.optimizer.binder, p, gpu_memory_budget(context));
        }},
-      {"MARK join conversion or equal join sharing",
-       plan_optimization_enabled(context, &sirius::operator_params::enable_equal_join_sharing),
-       &shared_joins,
-       [&](plan_ptr& p) {
-         // As in `create_plan`, which converts again for the plans that do not pass this hook and
-         // then finds none here. The sharing reads the SEMI and ANTI joins MARK joins become.
-         sirius::planner::convert_mark_joins(context, p);
-         return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
-       }},
       {"partial aggregate pushdown",
        plan_optimization_enabled(context,
                                  &sirius::operator_params::enable_partial_aggregate_below_join),
@@ -499,6 +490,18 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
                   p,
                   partial_aggregate_pushdown_thresholds(context))
            .pushed;
+       }},
+      // Must stay last. The sharing reads the SEMI and ANTI joins MARK joins become, so it converts
+      // them here rather than in `create_plan`; that conversion is the one `create_plan` would make
+      // only while it sees the same plan and estimates, after every other rewrite. The pushdown
+      // therefore runs first and decides exactly as with the sharing off; a region it rewrote has a
+      // leaf that is not a scan, which the sharing declines.
+      {"equal join sharing",
+       plan_optimization_enabled(context, &sirius::operator_params::enable_equal_join_sharing),
+       &shared_joins,
+       [&](plan_ptr& p) {
+         sirius::planner::convert_mark_joins(context, p);
+         return sirius::planner::share_equal_joins(context, input.optimizer.binder, p);
        }},
     }};
     auto copy = run_optimizer_passes<plan_ptr>(
