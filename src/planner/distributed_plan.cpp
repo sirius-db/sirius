@@ -601,6 +601,70 @@ void require_same_description(plan_description const& description,
 
 }  // namespace
 
+namespace {
+
+/// The first number of a description's bytes: their layout. Another layout is refused.
+constexpr std::uint64_t description_layout = 1;
+
+/// Reads what encode wrote: numbers of 8 bytes, lowest first.
+struct description_reader {
+  std::string_view bytes;
+  std::size_t at = 0;
+
+  std::uint64_t number()
+  {
+    if (bytes.size() - at < 8) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: a plan description of {} bytes is cut short", bytes.size());
+    }
+    std::uint64_t value = 0;
+    for (int shift = 0; shift < 64; shift += 8) {
+      value |= std::uint64_t{static_cast<unsigned char>(bytes[at++])} << shift;
+    }
+    return value;
+  }
+
+  /// A count of records that each take at least @p least bytes: one that the bytes left cannot
+  /// hold is refused before anything is reserved for it.
+  std::size_t count(std::size_t least)
+  {
+    auto const records = number();
+    if (records > (bytes.size() - at) / least) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: a plan description of {} bytes names {} records",
+        bytes.size(),
+        records);
+    }
+    return static_cast<std::size_t>(records);
+  }
+
+  template <class Value, class Convert>
+  std::vector<Value> list(Convert&& convert)
+  {
+    std::vector<Value> values(count(8));
+    for (auto& value : values) {
+      value = convert(number());
+    }
+    return values;
+  }
+};
+
+/// @p value as an @p Enum whose largest value is @p last; one that encode cannot have written is
+/// refused.
+template <class Enum>
+Enum enum_of(std::uint64_t value, Enum last)
+{
+  if (value > static_cast<std::uint64_t>(last)) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: a plan description holds {} where the largest value is {}",
+      value,
+      static_cast<std::uint64_t>(last));
+  }
+  return static_cast<Enum>(value);
+}
+
+}  // namespace
+
 std::string encode(plan_description const& description)
 {
   std::string bytes;
@@ -609,18 +673,19 @@ std::string encode(plan_description const& description)
       bytes.push_back(static_cast<char>(value >> shift));
     }
   };
+  number(description_layout);
   number(description.fingerprint);
   number(description.exchanges.size());
   for (auto const& [spec, ordered] : description.exchanges) {
     number(static_cast<std::uint64_t>(spec.routing));
     number(spec.key_columns.size());
     for (auto const key : spec.key_columns) {
-      number(static_cast<std::uint64_t>(key));
+      number(static_cast<std::uint64_t>(static_cast<std::int64_t>(key)));
     }
     number(spec.key_cast_types.size());
     for (auto const& type : spec.key_cast_types) {
-      number(static_cast<std::uint64_t>(type.id()));
-      number(static_cast<std::uint64_t>(static_cast<std::int64_t>(type.scale())));
+      number((static_cast<std::uint64_t>(type.id()) << 32) |
+             static_cast<std::uint32_t>(type.scale()));
     }
     number(spec.hash_seed);
     number(spec.null_keys_to_every_worker);
@@ -647,6 +712,57 @@ std::string encode(plan_description const& description)
     number(sort.sample_bytes);
   }
   return bytes;
+}
+
+plan_description decode(std::string_view bytes)
+{
+  description_reader in{bytes};
+  if (auto const layout = in.number(); layout != description_layout) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: a plan description of layout {}, and this worker reads layout {}",
+      layout,
+      description_layout);
+  }
+  plan_description description;
+  description.fingerprint = in.number();
+  description.exchanges.resize(in.count(9 * 8));
+  for (auto& [spec, ordered] : description.exchanges) {
+    spec.routing     = enum_of(in.number(), op::exchange_spec::mode::gather);
+    spec.key_columns = in.list<int>(
+      [](std::uint64_t key) { return static_cast<int>(static_cast<std::int64_t>(key)); });
+    spec.key_cast_types            = in.list<cudf::data_type>([](std::uint64_t type) {
+      // cuDF takes a scale with a decimal id only.
+      auto const id      = static_cast<cudf::type_id>(type >> 32);
+      auto const scale   = static_cast<std::int32_t>(static_cast<std::uint32_t>(type));
+      auto const decimal = id == cudf::type_id::DECIMAL32 || id == cudf::type_id::DECIMAL64 ||
+                           id == cudf::type_id::DECIMAL128;
+      return decimal ? cudf::data_type{id, scale} : cudf::data_type{id};
+    });
+    spec.hash_seed                 = static_cast<std::uint32_t>(in.number());
+    spec.null_keys_to_every_worker = in.number() != 0;
+    spec.column_order              = in.list<cudf::order>(
+      [](std::uint64_t order) { return enum_of(order, cudf::order::DESCENDING); });
+    spec.null_precedence = in.list<cudf::null_order>(
+      [](std::uint64_t order) { return enum_of(order, cudf::null_order::BEFORE); });
+    spec.target = static_cast<exchange::worker_t>(in.number());
+    ordered     = in.number() != 0;
+  }
+  description.joins.resize(in.count(4 * 8));
+  for (auto& join : description.joins) {
+    join.broadcast      = in.number() != 0;
+    join.filters        = enum_of(in.number(), plan_description::join::filter_publication::merged);
+    join.bloom_keys     = in.number();
+    join.filter_streams = in.number();
+  }
+  description.sorts.resize(in.count(8));
+  for (auto& sort : description.sorts) {
+    sort.sample_bytes = in.number();
+  }
+  if (in.at != bytes.size()) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: a plan description of {} bytes ends after {}", bytes.size(), in.at);
+  }
+  return description;
 }
 
 std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan)

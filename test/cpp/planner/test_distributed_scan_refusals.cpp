@@ -17,6 +17,8 @@
 // Scans a distributed plan cannot split are refused while lowering, before the plan is
 // distributed: no exchange is connected, so none of this needs NIXL or a second process.
 
+#include <cudf/types.hpp>
+
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/common/multi_file/multi_file_reader.hpp>
@@ -216,6 +218,92 @@ TEST_CASE("a distributed plan refuses scans it cannot split", "[planner][distrib
     auto ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
     REQUIRE(ctx);
     CHECK(ctx->distributed() == nullptr);
+  }
+}
+
+TEST_CASE("a plan description is the same after its bytes", "[planner][distributed]")
+{
+  using sirius::op::exchange_spec;
+  using sirius::planner::decode;
+  using sirius::planner::encode;
+  using sirius::planner::plan_description;
+
+  plan_description description;
+  description.fingerprint = 0xfedcba9876543210ULL;
+  exchange_spec hashed;
+  hashed.key_columns               = {2, 0};
+  hashed.key_cast_types            = {cudf::data_type{cudf::type_id::INT64},
+                                      cudf::data_type{cudf::type_id::DECIMAL64, -2}};
+  hashed.hash_seed                 = 7;
+  hashed.null_keys_to_every_worker = true;
+  exchange_spec ranged;
+  ranged.routing         = exchange_spec::mode::range;
+  ranged.key_columns     = {1, 4};
+  ranged.column_order    = {cudf::order::DESCENDING, cudf::order::ASCENDING};
+  ranged.null_precedence = {cudf::null_order::AFTER, cudf::null_order::BEFORE};
+  exchange_spec gathered;
+  gathered.routing      = exchange_spec::mode::gather;
+  gathered.target       = 3;
+  description.exchanges = {{hashed, false},
+                           {exchange_spec{.routing = exchange_spec::mode::broadcast}, false},
+                           {ranged, false},
+                           {gathered, true}};
+  description.joins     = {{.broadcast = true},
+                           {.filters = plan_description::join::filter_publication::cancelled},
+                           {.filters        = plan_description::join::filter_publication::merged,
+                            .bloom_keys     = std::uint64_t{1} << 20,
+                            .filter_streams = 2}};
+  description.sorts     = {{.sample_bytes = 201 << 20}};
+
+  auto const bytes = encode(description);
+  CHECK(decode(bytes) == description);
+  // An empty description has bytes too: a plan of one scan gathered to worker 0 has few records.
+  CHECK(decode(encode(plan_description{})) == plan_description{});
+  // What differs in one record differs in the bytes: the workers compare them.
+  auto other = description;
+  other.joins[2].bloom_keys += 1;
+  CHECK(encode(other) != bytes);
+
+  SECTION("bytes that are not a whole description are refused")
+  {
+    CHECK_THROWS_AS(decode(std::string_view{bytes}.substr(0, bytes.size() - 1)),
+                    sirius::invalid_input_exception);
+    CHECK_THROWS_AS(decode(bytes + std::string(8, '\0')), sirius::invalid_input_exception);
+    CHECK_THROWS_AS(decode(""), sirius::invalid_input_exception);
+    // A count of records that the bytes cannot hold.
+    auto many = encode(plan_description{});
+    many[16]  = '\x7f';
+    many[23]  = '\x7f';
+    CHECK_THROWS_AS(decode(many), sirius::invalid_input_exception);
+    // Another layout.
+    auto later = bytes;
+    later[0]   = '\x02';
+    CHECK_THROWS_WITH(decode(later), Catch::Matchers::ContainsSubstring("layout 2"));
+  }
+
+  SECTION("a value that encode cannot write is refused")
+  {
+    // Numbers of 8 bytes: the layout, the fingerprint and the count of exchanges come first.
+    auto const refused = [](plan_description const& of, std::size_t number, char value) {
+      auto altered           = encode(of);
+      altered.at(8 * number) = value;
+      CHECK_THROWS_WITH(decode(altered),
+                        Catch::Matchers::ContainsSubstring("where the largest value is"));
+    };
+    exchange_spec one_key;
+    one_key.routing         = exchange_spec::mode::range;
+    one_key.key_columns     = {0};
+    one_key.column_order    = {cudf::order::ASCENDING};
+    one_key.null_precedence = {cudf::null_order::AFTER};
+    plan_description one_exchange;
+    one_exchange.exchanges = {{one_key, false}};
+    REQUIRE(decode(encode(one_exchange)) == one_exchange);
+    refused(one_exchange, 3, 4);   // the routing
+    refused(one_exchange, 10, 2);  // the key's order
+    refused(one_exchange, 12, 2);  // its NULL order
+    plan_description one_join;
+    one_join.joins.emplace_back();
+    refused(one_join, 5, 3);  // what becomes of the join's filters
   }
 }
 

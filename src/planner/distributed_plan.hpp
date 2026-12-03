@@ -27,6 +27,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cucascade::memory {
@@ -113,6 +114,11 @@ struct plan_description {
 
 /// The bytes of @p description: what the workers compare, and what one worker sends another.
 [[nodiscard]] std::string encode(plan_description const& description);
+
+/// The description that encode made @p bytes of.
+/// @throws sirius::invalid_input_exception for bytes of another layout, cut short, with more
+///         after the description, or with a value that no description holds.
+[[nodiscard]] plan_description decode(std::string_view bytes);
 
 /// A number for the operators of @p plan and how they nest, before any exchange is in it.
 /// A hash join adds its type and the dynamic filter keys it publishes: what its record depends
