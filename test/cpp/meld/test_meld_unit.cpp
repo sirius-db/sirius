@@ -17,6 +17,7 @@
 // sirius::meld::meld_unit over cuDF tables on the GPU: a filter, a product and two aggregates,
 // over columns Meld reads where cuDF holds them. The values are dyadic, so every sum is exact.
 
+#include "catch.hpp"
 #include "meld/meld_unit.hpp"
 
 #include <cudf/column/column_factories.hpp>
@@ -31,8 +32,6 @@
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda_runtime_api.h>
-
-#include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
 #include <cstdint>
