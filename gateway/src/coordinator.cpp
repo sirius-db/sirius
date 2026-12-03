@@ -124,6 +124,14 @@ class coordinator::accepted final : public statement, private chunk_sink {
     std::shared_ptr<worker_result> whole;
     guarded([&] {
       refuse_several_statements(q_.sql);
+      // A catalog read needs no turn: worker 0 answers it beside the statement that runs.
+      bool touches = false;
+      if (reads_only_catalog(q_.sql, &touches) && touches) {
+        if ((whole = owner_.gateway_.read_catalog(context, q_.sql))) {
+          finish(failure::none);
+          return;
+        }
+      }
       refusal_ = bind();
       // A statement ahead may define what this one lacks, so only the turn can tell.
       if (refusal_ && !shown_.behind_a_change()) { refusal_->Throw(); }

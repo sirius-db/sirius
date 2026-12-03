@@ -33,6 +33,7 @@
 #include <set>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace sirius_gateway {
 
@@ -1001,6 +1002,13 @@ void gateway_state::stop_locked()
   for (auto& r : workers_) {
     r.channel.reset();
     admin.Query("DETACH DATABASE IF EXISTS " + r.catalog);
+    // A call still stuck on the second session keeps it: its catalog then stays attached.
+    if (auto const control = std::exchange(r.control, nullptr)) {
+      if (std::unique_lock busy{control->busy, std::try_to_lock}; busy.owns_lock()) {
+        control->connection.reset();
+        admin.Query("DETACH DATABASE IF EXISTS " + control->catalog);
+      }
+    }
     // Every spawned worker is told to end before the first is waited for.
     if (!r.registered && r.stdin_fd >= 0) {
       close(r.stdin_fd);
@@ -1311,6 +1319,104 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   if (auto failed = classify(ran, q, replay || changes); failed.error) { return failed; }
   log_change(context, q.sql, !replay && changes);
   return {};
+}
+
+std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(uint32_t index,
+                                                                 std::string const& sql,
+                                                                 std::chrono::milliseconds patience,
+                                                                 std::string& why)
+{
+  std::shared_ptr<control_session> session;
+  std::string attach;
+  bool gpu = false;
+  {
+    std::lock_guard lock{state_mutex_};
+    if (index >= workers_.size() || !workers_[index].channel) {
+      why = "no worker " + std::to_string(index) + " runs";
+      return nullptr;
+    }
+    auto& r = workers_[index];
+    if (!r.control) {
+      r.control = std::make_shared<control_session>();
+      r.control->catalog =
+        "sirius_control_" + std::to_string(index) + "_" + std::to_string(control_serial_++);
+    }
+    session = r.control;
+    attach =
+      "ATTACH " + KeywordHelper::WriteQuoted(r.uri) + " AS " + session->catalog + " (TOKEN " +
+      KeywordHelper::WriteQuoted(r.token) +
+      (r.fingerprint.empty() ? std::string{}
+                             : ", SSL_FINGERPRINT " + KeywordHelper::WriteQuoted(r.fingerprint)) +
+      ")";
+    gpu = !options_.sirius_extension.empty();
+  }
+  // The call has a thread of its own: a worker that does not answer keeps it, not the caller.
+  struct answer {
+    std::mutex mutex;
+    std::condition_variable arrived;
+    bool done = false;
+    std::unique_ptr<duckdb::QueryResult> result;
+    std::string error;
+  };
+  auto const waited = std::make_shared<answer>();
+  std::thread([&db = db_, session, attach, gpu, sql, waited] {
+    std::unique_ptr<duckdb::QueryResult> result;
+    std::string error;
+    try {
+      std::lock_guard busy{session->busy};
+      if (!session->connection) {
+        Connection admin{db};
+        auto connection = std::make_shared<Connection>(db);
+        auto opened     = admin.Query(attach);
+        if (!opened->HasError()) { opened = connection->Query("CONNECT " + session->catalog); }
+        if (!opened->HasError() && gpu) { opened = connection->Query("SET gpu_execution = false"); }
+        if (opened->HasError()) {
+          error = opened->GetError();
+          connection.reset();
+          admin.Query("DETACH DATABASE IF EXISTS " + session->catalog);
+        } else {
+          session->connection = std::move(connection);
+        }
+      }
+      if (session->connection) { result = session->connection->Query(sql); }
+    } catch (std::exception& e) {
+      error = duckdb::ErrorData(e).RawMessage();
+    }
+    std::lock_guard lock{waited->mutex};
+    waited->result = std::move(result);
+    waited->error  = std::move(error);
+    waited->done   = true;
+    waited->arrived.notify_all();
+  }).detach();
+  {
+    std::unique_lock lock{waited->mutex};
+    if (waited->arrived.wait_for(lock, patience, [&] { return waited->done; })) {
+      why = waited->error;
+      return std::move(waited->result);
+    }
+  }
+  std::lock_guard lock{state_mutex_};
+  if (index < workers_.size() && workers_[index].control == session) {
+    workers_[index].control.reset();
+  }
+  why = "no answer within " + std::to_string(patience.count()) + " ms";
+  return nullptr;
+}
+
+std::shared_ptr<worker_result> gateway_state::read_catalog(ClientContext& context,
+                                                           std::string const& sql)
+{
+  {
+    std::lock_guard lock{state_mutex_};
+    if (state_ != cluster_state::ready || workers_.empty()) { return nullptr; }
+  }
+  std::string why;
+  auto read = control_call(0, sql, 10s, why);
+  // An error is left to the turn's way, which reports it as the workers give it.
+  if (!read || read->HasError()) { return nullptr; }
+  client_sink out{context};
+  out.take(std::move(read));
+  return out.result;
 }
 
 verdict gateway_state::stream_broke(query const& q, duckdb::ErrorData const& error)

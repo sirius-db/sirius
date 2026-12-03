@@ -6,6 +6,8 @@ require sirius_gateway
 
 require quack
 
+require parquet
+
 # Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
 set ignore_error_messages
 
@@ -268,6 +270,89 @@ query I
 FROM sirius_gateway_run('SELECT nextval(''ticket'')');
 ----
 2
+
+# A view over two Parquet files, for the reads below.
+statement ok
+COPY (SELECT 1 AS a) TO '{TEST_DIR}/sirius_gateway_coordinator/one.parquet';
+
+statement ok
+COPY (SELECT 2 AS a) TO '{TEST_DIR}/sirius_gateway_coordinator/two.parquet';
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW files AS FROM read_parquet(''{TEST_DIR}/sirius_gateway_coordinator/*.parquet'')');
+
+query I
+FROM sirius_gateway_run('SELECT sum(a) FROM files');
+----
+3
+
+# A catalog read needs no turn: worker 0 answers it on a second session, beside whatever statement
+# runs, so it gets no number and does not wait in the queue.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+query I
+FROM sirius_gateway_run('SELECT count(*) FROM duckdb_views() WHERE view_name = ''files''');
+----
+1
+
+query ITI
+SELECT query, phase, attempts FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT count(*) FROM duckdb_views()%';
+----
+NULL	done	0
+
+query I
+SELECT max(last_query_id) = getvariable('before') FROM sirius_gateway_status();
+----
+true
+
+# A row without a number stands among rows with one, and each column reads as it is.
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE unbound IS NULL AND sql LIKE 'SELECT count(*) FROM duckdb_views()%';
+----
+1
+
+query ITITT
+SELECT query, phase, attempts, failure, unbound IS NULL FROM sirius_gateway_queries() WHERE query IS NULL AND sql LIKE 'SELECT count(*) FROM duckdb_views()%';
+----
+NULL	done	0	NULL	true
+
+# Its errors are the workers', given the usual way, which takes a turn.
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM duckdb_views()');
+----
+no_such_column
+
+# Catalog reads and refused statements from several clients, while statements run.
+concurrentloop i 0 4
+
+loop j 0 5
+
+statement ok
+FROM sirius_gateway_run('SELECT count(*) FROM duckdb_tables()');
+
+statement ok
+FROM sirius_gateway_run('SELECT sum(a) + ${i} FROM files');
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM v');
+----
+no_such_column
+
+endloop
+
+endloop
+
+# The queue is empty again, and the status counts it.
+query I
+SELECT DISTINCT queued FROM sirius_gateway_status();
+----
+0
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE phase NOT IN ('done', 'failed', 'cancelled');
+----
+0
 
 query I
 SELECT state FROM sirius_gateway_stop();
