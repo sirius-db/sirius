@@ -18,6 +18,10 @@
 
 namespace sirius_gateway {
 
+struct query;
+class chunk_sink;
+class statement_dispatcher;
+
 /// Where the workers stand as a whole. Fail-stop: anything that may leave the workers out of step
 /// (a lost or killed worker, a broken exchange, a state change some workers missed) is `failed`,
 /// and the next statement restarts every worker and replays the DDL log first.
@@ -115,8 +119,11 @@ enum class failure {
   partial_change,
   /// The client or the statement timeout cancelled it. The workers restart if one had to be
   /// killed.
-  cancelled
+  cancelled,
+  /// The gateway refused it before it reached a worker.
+  refused
 };
+char const* to_string(failure why);
 
 /// What became of one run of a statement: nothing wrong, or the error for the client and its kind.
 struct verdict {
@@ -124,6 +131,42 @@ struct verdict {
   /// Set unless `why` is none.
   std::optional<duckdb::ErrorData> error;
 };
+
+/// One worker's part of a run.
+struct worker_outcome {
+  std::unique_ptr<duckdb::QueryResult> result;
+  std::optional<duckdb::ErrorData> error;
+  /// The gateway gave up on the call, so the worker is lost.
+  bool abandoned = false;
+  /// The call was still running when the send cancelled its calls, so its error can be the
+  /// cancel's own.
+  bool cancelled = false;
+};
+
+/// What a run on the workers left.
+struct run_outcome {
+  /// One per worker.
+  std::vector<worker_outcome> workers;
+  /// Why the calls were cancelled; empty if they were not.
+  std::string cancelled;
+  /// Workers killed because they did not stop within the grace period after the cancel.
+  std::vector<uint32_t> killed;
+  /// Why the workers cannot take another statement as they are; empty if they can.
+  std::string broken;
+};
+
+/// How a statement runs, read from the client's settings when it starts.
+struct run_settings {
+  /// Seconds before it is cancelled on every worker; 0 is none.
+  uint64_t timeout_s = 0;
+  /// Seconds a cancelled worker gets to stop before the gateway kills it.
+  uint64_t grace_s = 30;
+  /// The setting that carries the query number to each worker; empty sends none.
+  std::string number_setting;
+  /// GPU execution is off while it runs: a catalog read on GPU workers.
+  bool on_cpu = false;
+};
+run_settings run_settings_of(duckdb::ClientContext& context);
 
 /// One DDL log entry. `secret`: it carries credentials, so it is replayed, but neither saved nor
 /// shown.
@@ -136,7 +179,8 @@ struct log_entry {
 /// Every statement, and every start, stop and restart, takes the one turn in arrival order.
 class gateway_state {
  public:
-  explicit gateway_state(duckdb::DatabaseInstance& db) : db_(db) {}
+  explicit gateway_state(duckdb::DatabaseInstance& db);
+  ~gateway_state();
 
   /// Starts the workers afresh. Without @p replay_saved, clears the DDL log and, once the workers
   /// run, deletes the saved one; with it, keeps the log and replays it as recover_locked does.
@@ -152,6 +196,31 @@ class gateway_state {
   void restart(duckdb::ClientContext& context);
   /// Runs @p sql on every worker and returns worker 0's result.
   std::shared_ptr<worker_result> run(duckdb::ClientContext& context, std::string const& sql);
+
+  /// A place in the FIFO of statements; the holder runs alone. Leaving the line on interrupt
+  /// keeps a cancelled client from blocking those behind it.
+  class turn {
+   public:
+    turn(gateway_state& gateway, duckdb::ClientContext& context);
+    ~turn();
+    turn(turn const&)            = delete;
+    turn& operator=(turn const&) = delete;
+
+   private:
+    void leave();
+
+    gateway_state& gateway_;
+    uint64_t ticket_;
+  };
+  /// Before a statement takes its turn, while the registered workers wait to start: waits until
+  /// `sirius_gateway_min_workers` are registered, for at most `sirius_gateway_join_wait` seconds,
+  /// or until the client interrupts. Registering takes the turn, so the wait must not hold it.
+  void wait_for_workers(duckdb::ClientContext& context, std::string const& sql);
+  /// One run of @p q, by the holder of the turn, in phases: answer_from_gateway, make_ready, the
+  /// query number, dispatch, classify, log_change. Worker 0's result goes to @p out.
+  /// @param replay Whether @p q comes from the DDL log, so is neither logged nor recovered.
+  /// @throws duckdb::IOException if no workers can run it.
+  verdict run_locked(duckdb::ClientContext& context, query& q, bool replay, chunk_sink& out);
 
   struct worker_status {
     uint32_t index;
@@ -187,34 +256,6 @@ class gateway_state {
   std::vector<log_entry> ddl_log();
 
  private:
-  class turn;
-  struct outcome {
-    std::unique_ptr<duckdb::QueryResult> result;
-    std::optional<duckdb::ErrorData> error;
-    /// The gateway gave up on the call, so the worker is lost.
-    bool abandoned = false;
-    /// The call was still running when the fan-out cancelled its calls, so its error can be the
-    /// cancel's own.
-    bool cancelled = false;
-  };
-  /// When a fan-out cancels its calls: the client interrupting, and the statement timeout.
-  struct fan_out_policy {
-    bool watch_client  = true;
-    uint64_t timeout_s = 0;
-    uint64_t grace_s   = 30;
-  };
-  struct fan_out_result {
-    std::vector<outcome> outcomes;
-    /// Why the calls were cancelled; empty if they were not.
-    std::string cancelled;
-    /// Workers killed because they did not stop within the grace period after the cancel.
-    std::vector<uint32_t> killed;
-  };
-
-  /// Before a statement takes its turn, while the registered workers wait to start: waits until
-  /// `sirius_gateway_min_workers` are registered, for at most `sirius_gateway_join_wait` seconds,
-  /// or until the client interrupts. Registering takes the turn, so the wait must not hold it.
-  void wait_for_workers(duckdb::ClientContext& context, std::string const& sql);
   struct worker_plan {
     std::vector<worker> workers;
     std::string token;  ///< the spawned workers' Quack token
@@ -241,41 +282,21 @@ class gateway_state {
   /// Under state_mutex_: the registered worker named @p name, or null.
   worker_spec* find_registered(std::string const& name);
   void stop_locked();
-  /// One run of @p sql, in phases: answer_from_gateway, make_ready, the query number, dispatch,
-  /// classify, log_change, then worker 0's result.
-  /// @param replay Whether @p sql comes from the DDL log, so is neither logged nor recovered.
-  /// @param result If not null, receives worker 0's result when the verdict has no error.
-  /// @throws duckdb::IOException if no workers can run it.
-  verdict run_locked(duckdb::ClientContext& context,
-                     std::string const& sql,
-                     bool replay,
-                     std::shared_ptr<worker_result>* result = nullptr);
-  /// With no workers running, a catalog read's answer from the gateway's own catalog; null for
-  /// any other statement.
-  std::shared_ptr<worker_result> answer_from_gateway(std::string const& sql);
+  /// With no workers running, answers a catalog read from the gateway's own catalog.
+  /// @return Whether it did; false for any other statement.
+  bool answer_from_gateway(std::string const& sql, chunk_sink& out);
   /// Leaves the workers ready for a statement: starts them if none run, and restarts them all if
   /// the cluster is failed or a worker is gone. A replay does neither.
   void make_ready(duckdb::ClientContext& context, bool replay);
-  /// Sends @p sql to every worker as query @p query; a catalog read runs with GPU execution off.
-  fan_out_result dispatch(duckdb::ClientContext& context,
-                          std::string const& sql,
-                          uint64_t query,
-                          fan_out_policy policy);
+  /// Hands @p q to the dispatcher, and fails the cluster if the run left the workers unfit.
+  run_outcome dispatch(query& q, chunk_sink& out);
   /// What the workers' outcomes amount to; `why` is none if every worker succeeded. Fails the
   /// cluster for the kinds that leave the workers out of step.
   /// @param changes Whether the statement changes state.
-  verdict classify(fan_out_result const& ran, uint64_t query, fan_out_policy policy, bool changes);
+  verdict classify(run_outcome const& ran, query const& q, bool changes);
   /// Appends a statement that every worker ran to the DDL log, if @p logged, and saves the log.
   /// @throws duckdb::IOException if the cluster failed since the statement ran.
   void log_change(duckdb::ClientContext& context, std::string const& sql, bool logged);
-  /// Runs @p statements on every worker, each worker's in order, workers in parallel. If @p context
-  /// is interrupted or the timeout passes, no worker starts another statement, and quack_cancel is
-  /// sent every 100 ms to each worker still running; a worker still running after the grace period
-  /// is killed, and a call still stuck after that is abandoned.
-  fan_out_result fan_out(duckdb::ClientContext& context,
-                         std::vector<std::vector<std::string>> const& statements,
-                         fan_out_policy policy);
-  fan_out_policy client_policy(duckdb::ClientContext& context);
   /// Under state_mutex_: the cluster is failed for @p reason, unless it already was.
   void fail_locked(std::string reason);
   /// Starts fresh workers with the last options and replays the DDL log on them; an empty log is
@@ -290,6 +311,8 @@ class gateway_state {
   void auto_start_locked(duckdb::ClientContext& context);
 
   duckdb::DatabaseInstance& db_;
+  /// How a statement reaches the workers.
+  std::unique_ptr<statement_dispatcher> statements_;
 
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
@@ -324,6 +347,13 @@ class gateway_state {
   /// there, and is not loaded.
   bool saved_log_discarded_ = false;
 };
+
+/// @throws duckdb::InvalidInputException for a text of several statements: a worker commits each
+/// on its own, so if a later one failed the earlier ones would stay, and nothing would log them.
+void refuse_several_statements(std::string const& sql);
+/// Whether @p sql carries credentials (CREATE SECRET, a secret-like setting, an ATTACH token),
+/// which the gateway neither saves nor shows.
+bool holds_credentials(std::string const& sql);
 
 /// Fills @p options from the `sirius_gateway_*` settings of @p context.
 void read_settings(duckdb::ClientContext& context, start_options& options);
