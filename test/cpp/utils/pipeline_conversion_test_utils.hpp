@@ -111,7 +111,7 @@ void with_conversion_result(
 //! a `sirius_engine` without opening a real execution window). A caller that already opened a
 //! `SiriusContext::StandaloneQueryScope` on `con` and intends to call `engine.execute()` MUST
 //! pass that window's `query_id()` here instead: `execute()` routes through
-//! `task_creator::prepare_for_query`, which requires `set_client_context` to have already run
+//! `task_creator::prepare_for_query`, which requires `register_query` to have already run
 //! for the exact query id the engine carries — the window's `begin_execution_window` is what
 //! calls it, keyed on the window's id, not on a separately synthesized one.
 void with_initialized_engine(duckdb::Connection& con,
