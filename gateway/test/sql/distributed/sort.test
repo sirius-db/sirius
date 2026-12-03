@@ -60,6 +60,12 @@ query II nosort sorted
 SELECT k, v FROM fact WHERE g = 3 ORDER BY d DESC, k;
 ----
 
+# Every worker took worker 0's description for the run.
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
 # Check that a distributed sort on a seven-value key returns the same ordered keys as DuckDB. Only
 # sort keys are returned, since rows with equal keys have no set order. That such a key is cut
 # between the workers is checked in test/cpp/exchange/test_exchange_collectives.cpp.

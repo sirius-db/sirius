@@ -48,6 +48,7 @@
 #include <utils/transparent_execution_test_utils.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -342,6 +343,15 @@ std::pair<sirius_physical_operator*, sirius_physical_operator*> join_sides(
 {
   return {join.children.at(0)->children.at(0).get(), join.children.at(1)->children.at(0).get()};
 }
+
+/// Records whether its stream was failed: on attach if its query was aborted by then, or on the
+/// exchange's thread when the abort arrives.
+struct recording : sirius::exchange::inbound {
+  std::atomic<bool> failed{false};
+  void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
+  void on_end(worker_t) override {}
+  void on_error(std::exception_ptr) override { failed = true; }
+};
 
 }  // namespace
 
@@ -876,17 +886,11 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
   }
   // Both workers retired the query: their exchanges keep nothing of it, so a receiver attached now
   // is not failed, as one of a query that was only aborted would be.
-  struct recording : sirius::exchange::inbound {
-    bool failed = false;
-    void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
-    void on_end(worker_t) override {}
-    void on_error(std::exception_ptr) override { failed = true; }
-  };
   auto const late_stream = sirius::exchange::make_stream_id(7, 1000);
   for (worker_t r = 0; r < 2; ++r) {
     auto const late = std::make_shared<recording>();
     c.all[r].service->attach(late_stream, late);
-    CHECK_FALSE(late->failed);
+    CHECK_FALSE(late->failed.load());
     c.all[r].service->detach(late_stream);
   }
   // The next query plans on both workers.
@@ -936,6 +940,22 @@ TEST_CASE("a worker builds the description that another worker made, and compare
                         other, c.all[1].service, f.gpu(), 9, c.lifecycle, 0, {}, &given),
                       Catch::Matchers::ContainsSubstring("made for another plan"));
     CHECK(find(*other, T::EXCHANGE_SINK) == nullptr);
+    // The workers that build the description wait for this worker's rows, in no all-gather: the
+    // abort tells them. It stays recorded on a worker that runs the query, so a receiver attached
+    // after it arrived is failed at once.
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    for (worker_t const r : {worker_t{0}, worker_t{2}}) {
+      auto told = false;
+      for (std::uint64_t n = 1000; !told && std::chrono::steady_clock::now() < deadline; ++n) {
+        auto const stream = sirius::exchange::make_stream_id(9, n);
+        auto const late   = std::make_shared<recording>();
+        c.all[r].service->attach(stream, late);
+        told = late->failed.load();
+        c.all[r].service->detach(stream);
+        if (!told) { std::this_thread::sleep_for(std::chrono::milliseconds{10}); }
+      }
+      CHECK(told);
+    }
   }
 
   SECTION("a description with a record too few is refused")
