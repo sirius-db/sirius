@@ -18,8 +18,9 @@ Without `sirius_exchange_peers`, nothing here applies and queries run in one pro
 
 To set up the workers, the [gateway](distributed-gateway.md) and a client on several machines, see
 the [distributed quick start](distributed-quickstart.md). The gateway forwards each statement to
-every worker. It does not plan or schedule the query: see
-[Gateway, not coordinator](distributed-gateway.md#gateway-not-coordinator).
+every worker, and for a read has worker 0 decide the distributed plan for all of them. It does
+not cut the plan into stages or schedule them: see
+[What the coordinator does, and what it leaves to the workers](distributed-gateway.md#what-the-coordinator-does-and-what-it-leaves-to-the-workers).
 
 ## Contents
 
@@ -282,7 +283,7 @@ for has sent everything. It is used three ways:
   which the operator asks for its boundaries instead of cutting its own sample. It cannot be set
   again once the boundary task is claimed. It waits up to 10 minutes for the other workers' samples,
   keeps what it gathered for a retry of the task, and frees it once the boundaries are made.
-- **The plan-shape check** (below).
+- **The description check** (below).
 - **The Bloom merge** (below).
 
 `leave_all_gather()` takes part in an all-gather with nothing and returns at once, dropping what
@@ -341,8 +342,11 @@ Running such an operator on each worker's share would return a wrong answer.
   Every worker binds every file, so DuckDB plans every worker from the same statistics.
 - **Stream ids** come from the connection's distributed-query count, the same on every worker
   because every worker runs the same statements.
-- **Plan-shape check.** Before running, every worker all-gathers a hash of its plan's shape, and
-  every worker fails the query if any differs.
+- **Description check.** Before running, a worker that was given no description all-gathers a
+  hash of its plan description's bytes: the operator tree's fingerprint, the exchanges, the join
+  decisions, the sort sample sizes, and each scan's files and sizes. Every worker fails the query
+  if any differs. A worker that was given one by `sirius_worker_use_plan` builds it and compares
+  nothing (see [Shared plan](distributed-gateway.md#shared-plan)).
 
 ### Adding a distributed behaviour
 
@@ -358,7 +362,8 @@ else. Where an operator needs the other workers in the middle of its work, it as
   or streams. With none set, the operator runs as in one process.
 - The implementation holds the `exchange_service` and its stream ids.
 - Only `distribute_plan()` builds one and sets it, through one call per hook
-  (`install_sort_boundaries()`, `install_filter_merge()`), and it adds to the plan shape there.
+  (`install_sort_boundaries()`, `install_filter_merge()`), and it records the decision in
+  `plan_description` (and in `encode`/`decode`), which is what the workers compare.
 - Two hooks on every operator cover the rest: `add_finalize_listener()` (act when an operator's
   pipeline ends) and `runs_without_input()` (a task owed with no input).
 
@@ -534,7 +539,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
-| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
+| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the description check, a worker whose planning fails |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_worker_parity]` | One configured peer plans and runs like none |
 | `[pipeline][finalize_listener]` | The callbacks run when an operator's pipeline ends |
@@ -556,7 +561,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, abort and retire. `SiriusContext` creates it at the first distributed use; a process that runs none has none |
 | `src/op/sirius_physical_exchange_{sink,source}.*` | The operators |
 | `src/op/cross_worker_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every worker's sample |
-| `src/planner/distributed_plan.*` | The plan rewrite and plan-shape check; each worker's share of a table's files, and the scans no worker can split |
+| `src/planner/distributed_plan.*` | The plan rewrite and description check; each worker's share of a table's files, and the scans no worker can split |
 | `src/op/dynamic_filter/cross_worker_filter_merge.hpp`, `src/op/distributed/bloom_all_gather_merge.*` | The publisher's merge interface; the Bloom merge across workers |
 | `scripts/distributed_run_sql.sh`, `distributed_test_nixl.sh` | Launchers on one host |
 | `scripts/launcher_env.sh` | Defaults every launcher sources: `UCX_TLS`, `DUCKDB_AGENT_MODE` |

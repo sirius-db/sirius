@@ -18,6 +18,7 @@
 // a failed window's abort reaching the other workers.
 
 #include "exchange/all_gather.hpp"
+#include "exchange/distributed_session.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -303,6 +304,22 @@ TEST_CASE("a worker plans a query from the description it was given for the quer
     return plan;
   };
   std::string error;
+
+  SECTION("the plan is built from the description, and nothing is compared")
+  {
+    auto const description = described(sql);
+    REQUIRE_FALSE(description.empty());
+    use(description);
+    // Without the description this would wait for worker 1's, in the all-gather.
+    auto const plan = lowered(error);
+    REQUIRE(error.empty());
+    REQUIRE(plan);
+    // One scan, gathered to worker 0.
+    REQUIRE(plan->type == sirius::op::SiriusPhysicalOperatorType::EXCHANGE_SOURCE);
+    CHECK(plan->children.at(0)->type == sirius::op::SiriusPhysicalOperatorType::EXCHANGE_SINK);
+    // Taken under the query's number.
+    CHECK_FALSE(ctx->distributed()->take_plan(query));
+  }
 
   SECTION("a description of a scan of other files is refused, and the other workers are told")
   {
