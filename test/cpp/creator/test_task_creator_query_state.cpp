@@ -29,6 +29,7 @@
 #include "creator/task_creator.hpp"
 #include "operator/operator_test_utils.hpp"  // IWYU pragma: keep
 #include "pipeline/sirius_pipeline_task_states.hpp"
+#include "planner/gpu_placement_policy.hpp"
 #include "query_id.hpp"
 #include "utils/readahead_test_utils.hpp"
 #include "utils/telemetry_utils.hpp"
@@ -36,6 +37,7 @@
 #include <memory>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -172,4 +174,58 @@ TEST_CASE("task_creator reset requires the owner's lifetime barrier", "[task_cre
   f.lifecycle.wait_for_work(kQueryA);
   REQUIRE_NOTHROW(f.creator.reset(kQueryA));
   f.lifecycle.close(kQueryA);
+}
+
+TEST_CASE("task_creator admits a query to the GPUs the other queries do not hold",
+          "[task_creator][query_state][gpu_selection]")
+{
+  using ids               = std::vector<int>;
+  auto const least_loaded = sirius::planner::gpu_placement_policy::least_loaded;
+  query_state_fixture f;
+  // Admission only picks ids from the list it is given; no GPU is touched.
+  ids const fleet{0, 1, 2, 3};
+  auto const query_c = sirius::make_query_id(3);
+  f.creator.register_query(kQueryA, f.telemetry);
+  f.creator.register_query(kQueryB, f.telemetry);
+  f.creator.register_query(query_c, f.telemetry);
+
+  CHECK(f.creator.admit_gpus(kQueryA, fleet, 2, least_loaded) == ids{0, 1});
+  // A registered query that has not been admitted holds nothing.
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 2, least_loaded) == ids{2, 3});
+  CHECK(f.creator.get_active_gpu_ids(kQueryA) == ids{0, 1});
+  CHECK(f.creator.get_active_gpu_ids(kQueryB) == ids{2, 3});
+  // Every GPU is held once: the third query shares the first pair.
+  CHECK(f.creator.admit_gpus(query_c, fleet, 2, least_loaded) == ids{0, 1});
+
+  // A query stops counting when its state is dropped, and does not count against itself.
+  f.creator.reset(kQueryB);
+  CHECK(f.creator.admit_gpus(query_c, fleet, 2, least_loaded) == ids{2, 3});
+  CHECK(f.creator.get_active_gpu_ids(query_c) == ids{2, 3});
+
+  f.creator.reset(kQueryA);
+  f.creator.reset(query_c);
+}
+
+TEST_CASE("task_creator admits every query to the same GPUs under prefix placement",
+          "[task_creator][query_state][gpu_selection]")
+{
+  using ids         = std::vector<int>;
+  auto const prefix = sirius::planner::gpu_placement_policy::prefix;
+  query_state_fixture f;
+  ids const fleet{0, 1, 2, 3};
+  f.creator.register_query(kQueryA, f.telemetry);
+  f.creator.register_query(kQueryB, f.telemetry);
+
+  CHECK(f.creator.admit_gpus(kQueryA, fleet, 2, prefix) == ids{0, 1});
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 2, prefix) == ids{0, 1});
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 4, prefix) == fleet);
+  CHECK(f.creator.get_active_gpu_ids(kQueryB) == fleet);
+
+  // A plan built outside an execution window has no state: the set is chosen and not recorded.
+  auto const unregistered = sirius::make_query_id(4242);
+  CHECK(f.creator.admit_gpus(unregistered, fleet, 1, prefix) == ids{0});
+  CHECK(f.creator.get_active_gpu_ids(unregistered).empty());
+
+  f.creator.reset(kQueryA);
+  f.creator.reset(kQueryB);
 }

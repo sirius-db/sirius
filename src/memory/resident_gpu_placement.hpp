@@ -72,7 +72,8 @@ class resident_gpu_placement {
   }
 
   /// One cursor per admitted set, so queries on different sets do not disturb each other.
-  /// Admission keeps a prefix of the sorted GPU list, so there are at most as many sets as GPUs.
+  /// A set is a subset of the GPUs, so their number is bounded: at most one per GPU under
+  /// `prefix` placement, and one per subset under `least_loaded`.
   gpu_rotation<> _moved;
 };
 

@@ -193,9 +193,10 @@ struct topology {
   /// 0 (`num_gpus: all`, the default): every GPU visible to topology discovery
   /// (CUDA_VISIBLE_DEVICES-aware).
   std::variant<size_t, std::vector<int>> num_gpus_or_gpu_ids{size_t{0}};
-  /// 0 = all active GPUs per query (default). Positive value limits each query to the first
-  /// N entries of the sorted active-GPU list, reserving the rest for future concurrent queries.
+  /// 0 = all active GPUs per query (default). Positive value limits each query to N of the
+  /// active GPUs; gpu_placement picks which.
   int gpus_per_query{0};
+  planner::gpu_placement_policy gpu_placement{planner::gpu_placement_policy::prefix};
 };
 
 /// Resolve the configured GPU count: explicit values pass through; 0 (auto) means every
@@ -488,6 +489,8 @@ try {
   }
   impl->topo.gpus_per_query = user.topology.gpus_per_query.get();
   settings._gpus_per_query  = impl->topo.gpus_per_query;
+  impl->topo.gpu_placement  = user.topology.gpu_placement.get();
+  settings._gpu_placement   = impl->topo.gpu_placement;
 
   // -- memory tiers
   auto const& gpu                           = user.memory.gpu;

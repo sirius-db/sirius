@@ -23,6 +23,7 @@
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/task_scheduler.hpp"
 #include "pipeline/task_submission.hpp"
+#include "planner/gpu_selection.hpp"
 #include "planner/query.hpp"
 #include "planner/query_index.hpp"
 #include "sirius/exception.hpp"
@@ -75,20 +76,35 @@ task_creator::task_creator(sirius::exec::query_lifecycle_registry& lifecycle,
 
 task_creator::~task_creator() { stop(); }
 
-void task_creator::set_active_gpu_ids(sirius::query_id_t query_id,
-                                      std::vector<int> ids,
-                                      std::size_t full_count)
+std::vector<int> task_creator::admit_gpus(sirius::query_id_t query_id,
+                                          std::span<int const> fleet,
+                                          std::size_t count,
+                                          sirius::planner::gpu_placement_policy policy)
 {
   std::lock_guard<std::mutex> lock(_global_state_mutex);
+  std::vector<std::vector<int>> held;
+  held.reserve(_query_task_global_states.size());
+  for (auto const& [id, state] : _query_task_global_states) {
+    if (id != query_id && state) { held.push_back(state->active_gpu_ids); }
+  }
+  std::vector<sirius::planner::gpu_candidate> candidates;
+  candidates.reserve(fleet.size());
+  for (int const gpu : fleet) {
+    candidates.push_back({gpu,
+                          sirius::planner::queries_holding(gpu, held),
+                          _topology_index ? _topology_index->numa_node_of(gpu) : -1});
+  }
+  auto ids = sirius::planner::select_gpus(policy, std::move(candidates), count);
+
   auto it = _query_task_global_states.find(query_id);
   if (it == _query_task_global_states.end()) {
     // this should never happen in practice, but happens often in unit tests.
-    SIRIUS_LOG_WARN("task_creator::set_active_gpu_ids: no state registered for query {}; ",
-                    query_id);
-    return;
+    SIRIUS_LOG_WARN("task_creator::admit_gpus: no state registered for query {}", query_id);
+    return ids;
   }
-  it->second->active_gpu_ids = std::move(ids);
-  it->second->full_gpu_count = full_count;
+  it->second->active_gpu_ids = ids;
+  it->second->full_gpu_count = fleet.size();
+  return ids;
 }
 
 std::vector<int> task_creator::get_active_gpu_ids(sirius::query_id_t query_id) const

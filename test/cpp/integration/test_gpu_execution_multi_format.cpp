@@ -26,6 +26,8 @@
 #include "io/s3/duckdb_secret_config.hpp"
 #include "op/scan/iceberg_dv_preparation.hpp"
 #include "op/scan/puffin_reader.hpp"
+#include "planner/gpu_placement_policy.hpp"
+#include "query_id.hpp"
 #include "scan_manager/preparation_test_support.hpp"
 #include "yyjson.hpp"
 
@@ -79,6 +81,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -88,6 +91,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -2619,13 +2623,24 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
 {
   if (!sirius::test::has_gpus(2)) SKIP("Requires two visible GPUs");
   // 0 admits a query to both GPUs, 1 to the first one only. An estimate that one GPU covers
-  // also admits it to the first only, but is made after the tables are built on both.
-  auto const [gpus_per_query, admission_bytes_per_gpu] =
-    GENERATE(table<int, uint64_t>({{0, 0}, {1, 0}, {0, uint64_t{1} << 40}}));
+  // also admits it to the first only, but is made after the tables are built on both. So is
+  // the choice of `least_loaded` placement: the first GPU, or the second when another query
+  // holds the first.
+  enum class placement { prefix, least_loaded, least_loaded_first_gpu_held };
+  auto const [gpus_per_query, admission_bytes_per_gpu, placed] =
+    GENERATE(table<int, uint64_t, placement>({{0, 0, placement::prefix},
+                                              {1, 0, placement::prefix},
+                                              {0, uint64_t{1} << 40, placement::prefix},
+                                              {1, 0, placement::least_loaded},
+                                              {1, 0, placement::least_loaded_first_gpu_held}}));
+  bool const first_gpu_held = placed == placement::least_loaded_first_gpu_held;
+  int const sole_gpu        = first_gpu_held ? 1 : 0;
   sirius::test::scratch_dir scratch{"iceberg_equality_2gpu"};
   {
     std::ofstream config(scratch.path() / "2gpu.yaml");
-    config << "sirius:\n  topology:\n    num_gpus: 2\n    gpus_per_query: " << gpus_per_query << R"(
+    config << "sirius:\n  topology:\n    num_gpus: 2\n    gpus_per_query: " << gpus_per_query
+           << "\n    gpu_placement: " << (placed == placement::prefix ? "prefix" : "least_loaded")
+           << R"(
   memory:
     gpu:
       usage_limit_fraction: 0.2
@@ -2672,6 +2687,25 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
     second_while_loading = std::min(second_while_loading, second->get_available_memory());
   };
 
+  // A query that only holds the first GPU: registered with the task creator, never run.
+  struct held_gpu {
+    sirius::creator::task_creator* creator{nullptr};
+    sirius::query_id_t query{sirius::make_query_id(std::numeric_limits<std::uint32_t>::max())};
+    ~held_gpu()
+    {
+      if (creator) creator->reset(query);
+    }
+  } held;
+  if (first_gpu_held) {
+    held.creator = &sirius->get_task_creator();
+    held.creator->register_query(held.query, sirius->get_telemetry_context());
+    REQUIRE(held.creator->admit_gpus(held.query,
+                                     std::vector<int>{0, 1},
+                                     1,
+                                     sirius::planner::gpu_placement_policy::least_loaded) ==
+            std::vector<int>{0});
+  }
+
   run("SET gpu_execution=true");
   run("SET enable_duckdb_fallback=false");
   run("SET admission_bytes_per_gpu=" + std::to_string(admission_bytes_per_gpu));
@@ -2687,12 +2721,14 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
   {
     std::lock_guard lock{mutex};
     if (gpus_per_query == 1 || admission_bytes_per_gpu != 0) {
-      // No task runs on the second GPU, so it holds no tables while the scan runs.
-      CHECK(devices == std::set<int>{0});
-      CHECK(second_while_scanning == idle);
-      // A cap of one GPU builds nothing on the second. The estimate is made after the load, so
-      // its tables are built there and then released.
-      CHECK((second_while_loading == idle) == (gpus_per_query == 1));
+      // No task runs on the other GPU. When that is the second, it holds no tables while the
+      // scan runs. When it is the first, the tables the second GPU's were copied from are gone.
+      CHECK(devices == std::set<int>{sole_gpu});
+      CHECK((second_while_scanning == idle) == (sole_gpu == 0));
+      // A cap of one GPU under `prefix` placement builds nothing on the second. The estimate
+      // and `least_loaded` placement choose after the load, so its tables are built there, and
+      // released when the query goes to the first.
+      CHECK((second_while_loading == idle) == (gpus_per_query == 1 && placed == placement::prefix));
     } else {
       CHECK(devices == std::set<int>{0, 1});
     }
