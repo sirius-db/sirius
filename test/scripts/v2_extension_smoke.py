@@ -58,7 +58,10 @@ SELECT SUM(id) FROM numbers WHERE id + 1 > 11;
             text=True,
             # An empty kernel cache, so the nvrtc_jit query has to compile its kernel with NVRTC.
             env=os.environ
-            | {"SIMPATICO_JIT_CACHE_DIR": str(scratch / "jit-cache"), "SIMPATICO_JIT_STATS": "1"},
+            | {
+                "SIMPATICO_JIT_CACHE_DIR": str(scratch / "jit-cache"),
+                "SIMPATICO_JIT_STATS": "1",
+            },
         ) as process:
             try:
                 process.stdin.write(sql)
@@ -78,7 +81,9 @@ SELECT SUM(id) FROM numbers WHERE id + 1 > 11;
                 f"Expected 3 correct results and 3 GPU executions; got {results} and {completed}"
             )
         if not compiles:
-            raise AssertionError(f"Expected an NVRTC kernel compilation; got {compiles}")
+            raise AssertionError(
+                f"Expected an NVRTC kernel compilation; got {compiles}"
+            )
         print("Passed native, Parquet and nvrtc_jit GPU smoke checks", file=sys.stderr)
 
 

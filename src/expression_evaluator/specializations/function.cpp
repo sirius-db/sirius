@@ -150,14 +150,14 @@ std::unique_ptr<cudf::scalar> make_signed_scalar(cudf::data_type type,
   }
   // Comparisons need a column on one side. Retain only one row for a scalar; the caller
   // keeps the original scalar for cuDF's scalar-column arithmetic overload.
-  auto left_scalar  = left_result.is_scalar()
-                        ? cudf::make_column_from_scalar(left_result.get_scalar(), 1, stream, mr)
-                        : nullptr;
-  auto right_scalar = right_result.is_scalar()
-                        ? cudf::make_column_from_scalar(right_result.get_scalar(), 1, stream, mr)
-                        : nullptr;
-  auto const left   = left_scalar ? left_scalar->view() : left_result.get_column_view();
-  auto const right  = right_scalar ? right_scalar->view() : right_result.get_column_view();
+  auto left_scalar        = left_result.is_scalar()
+                              ? cudf::make_column_from_scalar(left_result.get_scalar(), 1, stream, mr)
+                              : nullptr;
+  auto right_scalar       = right_result.is_scalar()
+                              ? cudf::make_column_from_scalar(right_result.get_scalar(), 1, stream, mr)
+                              : nullptr;
+  auto const left         = left_scalar ? left_scalar->view() : left_result.get_column_view();
+  auto const right        = right_scalar ? right_scalar->view() : right_result.get_column_view();
   auto const boolean_type = cudf::data_type{cudf::type_id::BOOL8};
   // A one-row predicate represents a scalar operand. Broadcast it with the scalar overload,
   // preserving its validity; scalar_column_view is supported by transform, not binary_operation.
@@ -629,11 +629,11 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
     auto const elements = repeated->num_rows();
     auto positions      = cudf::sequence(elements, zero, one, _stream, _mr);
     auto const flat     = cudf::binary_operation(positions->view(),
-                                                 repeated->view().column(0),
-                                                 cudf::binary_operator::SUB,
-                                                 cudf::data_type{cudf::type_id::INT32},
-                                                 _stream,
-                                                 _mr);
+                                             repeated->view().column(0),
+                                             cudf::binary_operator::SUB,
+                                             cudf::data_type{cudf::type_id::INT32},
+                                             _stream,
+                                             _mr);
     std::vector<std::unique_ptr<cudf::column>> fields;
     fields.reserve(lists.size());
     auto const missing = cudf::numeric_scalar<cudf::size_type>{-1, true, _stream, _mr};
@@ -647,19 +647,19 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
                                                     _stream,
                                                     _mr);
       auto const valid     = cudf::binary_operation(flat->view(),
-                                                    counts_i,
-                                                    cudf::binary_operator::LESS,
-                                                    cudf::data_type{cudf::type_id::BOOL8},
-                                                    _stream,
-                                                    _mr);
+                                                counts_i,
+                                                cudf::binary_operator::LESS,
+                                                cudf::data_type{cudf::type_id::BOOL8},
+                                                _stream,
+                                                _mr);
       auto const indices =
         cudf::copy_if_else(candidate->view(), missing, valid->view(), _stream, _mr);
       auto gathered         = cudf::gather(cudf::table_view{{lists[i].child()}},
-                                           indices->view(),
-                                           cudf::out_of_bounds_policy::NULLIFY,
-                                           cudf::negative_index_policy::NOT_ALLOWED,
-                                           _stream,
-                                           _mr);
+                                   indices->view(),
+                                   cudf::out_of_bounds_policy::NULLIFY,
+                                   cudf::negative_index_policy::NOT_ALLOWED,
+                                   _stream,
+                                   _mr);
       auto gathered_columns = gathered->release();
       fields.push_back(std::move(gathered_columns.front()));
     }

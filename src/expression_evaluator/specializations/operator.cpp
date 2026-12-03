@@ -560,11 +560,11 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
   for (std::size_t value_idx = 1; value_idx < alt.values.size(); ++value_idx) {
     auto next_eq_column = equals(evaluate(*alt.values[value_idx], evaluation_mode::MATERIALIZE));
     output              = cudf::binary_operation(output->view(),
-                                                 next_eq_column->view(),
-                                                 cudf::binary_operator::NULL_LOGICAL_OR,
-                                                 output_type,
-                                                 _stream,
-                                                 _mr);
+                                    next_eq_column->view(),
+                                    cudf::binary_operator::NULL_LOGICAL_OR,
+                                    output_type,
+                                    _stream,
+                                    _mr);
   }
   return negate_if_needed(std::move(output));
 }

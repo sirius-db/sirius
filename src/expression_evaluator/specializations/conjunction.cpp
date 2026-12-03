@@ -209,11 +209,11 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_conjunction_selecti
     }
     pending = undecided_rows(pending.get(), outcome->view());
     passed  = passed ? cudf::binary_operation(passed->view(),
-                                              outcome->view(),
-                                              cudf::binary_operator::LOGICAL_OR,
-                                              condition,
-                                              _stream,
-                                              _mr)
+                                             outcome->view(),
+                                             cudf::binary_operator::LOGICAL_OR,
+                                             condition,
+                                             _stream,
+                                             _mr)
                      : std::move(outcome);
   }
   auto result = is_and ? std::move(pending) : std::move(passed);
