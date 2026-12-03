@@ -65,6 +65,8 @@ struct exchange_spec {
   std::vector<cudf::null_order> null_precedence;
   /// gather: the receiving worker.
   exchange::worker_t target = 0;
+
+  bool operator==(exchange_spec const&) const = default;
 };
 
 /**

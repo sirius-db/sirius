@@ -18,6 +18,7 @@
 
 #include "exchange/fabric.hpp"
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
+#include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 #include <cstddef>
@@ -64,18 +65,103 @@ namespace sirius::planner {
 struct connector;
 
 /**
+ * @brief What a distributed plan decides, as plain data: nothing in it points into a process.
+ *
+ * Workers that hold the same description build the same exchanges, filter merges and sort
+ * boundaries. describe_plan makes it and instantiate_plan builds it; each kind of record is in the
+ * order the walk over the plan meets its place, so the two walk alike.
+ */
+struct plan_description {
+  /// An exchange: how its rows are routed, and whether its source keeps the senders' order.
+  struct exchange {
+    op::exchange_spec spec;
+    bool ordered                           = false;
+    bool operator==(exchange const&) const = default;
+  };
+  /// A hash join: the one decision that the plan's shape alone does not give. It comes from the
+  /// estimated sizes of the join's inputs.
+  struct join {
+    /// What becomes of the dynamic filters of a join whose sides are hash-exchanged.
+    enum class filter_publication : std::uint8_t {
+      none,       ///< The join publishes none, or its build is broadcast and holds every key.
+      cancelled,  ///< Too small a build, or a join type whose filter cannot wait for a merge.
+      merged,     ///< Every worker's Bloom filter is merged.
+    };
+    /// The build side goes whole to every worker, and the probe side stays where it is.
+    bool broadcast             = false;
+    filter_publication filters = filter_publication::none;
+    /// merged: the keys the Bloom filters are sized for, and the streams the merge takes, one per
+    /// admitted key.
+    std::uint64_t bloom_keys           = 0;
+    std::uint64_t filter_streams       = 0;
+    bool operator==(join const&) const = default;
+  };
+  /// A sort whose rows are range-exchanged: the input it sees before its boundaries are chosen.
+  struct sort {
+    std::uint64_t sample_bytes         = 0;
+    bool operator==(sort const&) const = default;
+  };
+
+  /// Of the plan the description was made for (plan_fingerprint).
+  std::uint64_t fingerprint = 0;
+  std::vector<exchange> exchanges;
+  std::vector<join> joins;
+  std::vector<sort> sorts;
+
+  bool operator==(plan_description const&) const = default;
+};
+
+/// The bytes of @p description: what the workers compare, and what one worker sends another.
+[[nodiscard]] std::string encode(plan_description const& description);
+
+/// A number for the operators of @p plan and how they nest, before any exchange is in it.
+/// A hash join adds its type and the dynamic filter keys it publishes: what its record depends
+/// on besides the estimates.
+[[nodiscard]] std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan);
+
+/**
+ * @brief Decides how @p plan, after insert_gpu_pipeline_operators, runs on @p world workers.
+ *
+ * Reads the plan and changes nothing: not the plan, and nothing of this process. "The plan
+ * rewrite" in docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange.
+ *
+ * @param sort_sample_bytes As distribute_plan's.
+ * @throws sirius::not_implemented_exception on an operator distributed execution does not
+ *         support, rather than a wrong answer.
+ */
+[[nodiscard]] plan_description describe_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
+                                             std::size_t world,
+                                             std::uint64_t sort_sample_bytes = 0);
+
+/**
+ * @brief Builds @p description into @p plan: this worker's exchanges, filter merges and sort
+ * boundaries, on @p service, with the stream ids of @p query. It decides nothing.
+ *
+ * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
+ * @throws sirius::invalid_input_exception if @p description was made for another plan: its
+ *         fingerprint is not this plan's, or one of its records does not fit its place.
+ */
+void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
+                      plan_description const& description,
+                      std::shared_ptr<exchange::exchange_service> service,
+                      cucascade::memory::memory_space& gpu,
+                      std::uint64_t query,
+                      exec::query_lifecycle_registry& lifecycle);
+
+/**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
- * @p service, each over its own share of the scanned files.
+ * @p service, each over its own share of the scanned files: describe_plan, then instantiate_plan.
  *
  * Exchanges go where the single-process plan already partitions; "The plan rewrite" in
  * docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange. Worker 0's
  * result is the query's; the other workers' are empty, or meaningless after a gather.
  *
  * Every worker must plan the same query: before returning, this blocks until every worker of
- * @p service has planned it, comparing the plans' shapes in an all-gather.
+ * @p service has planned it, comparing the bytes of their descriptions in an all-gather.
  *
  * Whatever it throws, it first aborts @p query on every worker and retires it on this one: the
- * query is numbered by then, and the other workers would wait for this one in the all-gather.
+ * query is numbered by then, and the other workers would wait for this one, in the all-gather
+ * or, with a description they were given, for its rows.
  *
  * @param query This query's number, the same on every worker: its exchanges' stream ids.
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
@@ -85,7 +171,7 @@ struct connector;
  *        changed.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
- * @throws sirius::invalid_input_exception when another worker planned a different shape, on every
+ * @throws sirius::invalid_input_exception when another worker's description differs, on every
  *         worker.
  */
 void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
