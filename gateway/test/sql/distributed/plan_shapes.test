@@ -1,0 +1,131 @@
+# name: test/sql/distributed/plan_shapes.test
+# description: two GPU workers run, from worker 0's description, the plans that Sirius rewrites for the GPU
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+require sirius_gateway
+
+require quack
+
+require parquet
+
+# Where the Sirius build put its extension, seen from gateway/.
+test-env SIRIUS_EXTENSION_PATH ../sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+
+# Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
+set ignore_error_messages
+
+# The tables of test/cpp/planner/test_describe_run_plan.cpp, where a part's lineitem rows differ
+# in quantity. orders and lineitem are four files each, so that each of the two workers scans its
+# own share.
+statement ok
+COPY (SELECT range AS c_custkey, 'Customer#' || range AS c_name, 'Street ' || (range * 7) AS c_address FROM range(1, 61)) TO '{TEST_DIR}/distributed_shapes_customer.parquet';
+
+statement ok
+COPY (SELECT range AS o_orderkey, range % 80 + 1 AS o_custkey, (((range * 37) % 20000 - 5000) / 100)::DECIMAL(15, 2) AS o_totalprice FROM range(0, 1000)) TO '{TEST_DIR}/distributed_shapes_orders_0.parquet';
+
+statement ok
+COPY (SELECT range AS o_orderkey, range % 80 + 1 AS o_custkey, (((range * 37) % 20000 - 5000) / 100)::DECIMAL(15, 2) AS o_totalprice FROM range(1000, 2000)) TO '{TEST_DIR}/distributed_shapes_orders_1.parquet';
+
+statement ok
+COPY (SELECT range AS o_orderkey, range % 80 + 1 AS o_custkey, (((range * 37) % 20000 - 5000) / 100)::DECIMAL(15, 2) AS o_totalprice FROM range(2000, 3000)) TO '{TEST_DIR}/distributed_shapes_orders_2.parquet';
+
+statement ok
+COPY (SELECT range AS o_orderkey, range % 80 + 1 AS o_custkey, (((range * 37) % 20000 - 5000) / 100)::DECIMAL(15, 2) AS o_totalprice FROM range(3000, 4000)) TO '{TEST_DIR}/distributed_shapes_orders_3.parquet';
+
+statement ok
+COPY (SELECT range AS p_partkey, 'Brand#' || (range % 5) AS p_brand, 'C' || (range % 4) AS p_container FROM range(1, 201)) TO '{TEST_DIR}/distributed_shapes_part.parquet';
+
+statement ok
+COPY (SELECT (range * 7) % 200 + 1 AS l_partkey, (range % 47 + 1)::DECIMAL(15, 2) AS l_quantity, ((range % 1000) * 1.5)::DECIMAL(15, 2) AS l_extendedprice FROM range(0, 1250)) TO '{TEST_DIR}/distributed_shapes_lineitem_0.parquet';
+
+statement ok
+COPY (SELECT (range * 7) % 200 + 1 AS l_partkey, (range % 47 + 1)::DECIMAL(15, 2) AS l_quantity, ((range % 1000) * 1.5)::DECIMAL(15, 2) AS l_extendedprice FROM range(1250, 2500)) TO '{TEST_DIR}/distributed_shapes_lineitem_1.parquet';
+
+statement ok
+COPY (SELECT (range * 7) % 200 + 1 AS l_partkey, (range % 47 + 1)::DECIMAL(15, 2) AS l_quantity, ((range % 1000) * 1.5)::DECIMAL(15, 2) AS l_extendedprice FROM range(2500, 3750)) TO '{TEST_DIR}/distributed_shapes_lineitem_2.parquet';
+
+statement ok
+COPY (SELECT (range * 7) % 200 + 1 AS l_partkey, (range % 47 + 1)::DECIMAL(15, 2) AS l_quantity, ((range % 1000) * 1.5)::DECIMAL(15, 2) AS l_extendedprice FROM range(3750, 5000)) TO '{TEST_DIR}/distributed_shapes_lineitem_3.parquet';
+
+# The runner's own DuckDB reads the same files: its answers are the expected ones.
+statement ok
+CREATE VIEW customer AS FROM read_parquet('{TEST_DIR}/distributed_shapes_customer.parquet');
+
+statement ok
+CREATE VIEW orders AS FROM read_parquet('{TEST_DIR}/distributed_shapes_orders_*.parquet');
+
+statement ok
+CREATE VIEW part AS FROM read_parquet('{TEST_DIR}/distributed_shapes_part.parquet');
+
+statement ok
+CREATE VIEW lineitem AS FROM read_parquet('{TEST_DIR}/distributed_shapes_lineitem_*.parquet');
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_sirius_extension = '{SIRIUS_EXTENSION_PATH}';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/distributed_shapes';
+
+# Two workers on GPU 0. A worker does not fall back to the CPU, so an answer is the GPUs' answer.
+query I
+SELECT count(*) FROM sirius_gateway_start(2, gpus := '0,0', quack_base_port := 19890, exchange_base_port := 27890) WHERE state = 'up';
+----
+2
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW customer AS FROM read_parquet(''{TEST_DIR}/distributed_shapes_customer.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW orders AS FROM read_parquet(''{TEST_DIR}/distributed_shapes_orders_*.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW part AS FROM read_parquet(''{TEST_DIR}/distributed_shapes_part.parquet'')');
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW lineitem AS FROM read_parquet(''{TEST_DIR}/distributed_shapes_lineitem_*.parquet'')');
+
+# The shape of TPC-H q10: Sirius moves the sum below the join. A worker refuses a description made
+# for another plan than its own, so worker 0 must describe the plan with that change.
+query ITTR rowsort q10
+FROM sirius_gateway_run('SELECT c_custkey, c_name, c_address, sum(o_totalprice) AS total FROM customer, orders WHERE c_custkey = o_custkey GROUP BY c_custkey, c_name, c_address');
+----
+
+query ITTR rowsort q10
+SELECT c_custkey, c_name, c_address, sum(o_totalprice) AS total FROM customer, orders WHERE c_custkey = o_custkey GROUP BY c_custkey, c_name, c_address;
+----
+
+# Every worker took worker 0's description for the run.
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
+# The shape of TPC-H q17: Sirius takes the subquery's average from the outer rows.
+query R nosort q17
+FROM sirius_gateway_run('SELECT sum(l_extendedprice) / 7.0 AS avg_yearly FROM lineitem, part WHERE p_partkey = l_partkey AND p_brand = ''Brand#3'' AND p_container = ''C1'' AND l_quantity < (SELECT 0.2 * avg(l_quantity) FROM lineitem WHERE l_partkey = p_partkey)');
+----
+
+query R nosort q17
+SELECT sum(l_extendedprice) / 7.0 AS avg_yearly FROM lineitem, part WHERE p_partkey = l_partkey AND p_brand = 'Brand#3' AND p_container = 'C1' AND l_quantity < (SELECT 0.2 * avg(l_quantity) FROM lineitem WHERE l_partkey = p_partkey);
+----
+
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
+# Worker 0's exchange is connected to its peer.
+query I
+FROM sirius_gateway_run('SELECT joined FROM sirius_worker_info()');
+----
+true
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0

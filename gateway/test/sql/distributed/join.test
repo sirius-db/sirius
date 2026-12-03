@@ -84,6 +84,11 @@ query II nosort self
 SELECT count(*), sum(a.v + b.v) FROM fact a JOIN fact b ON a.k = b.k;
 ----
 
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
 # A filter on the build side keeps one region of ten.
 query II rowsort region
 FROM sirius_gateway_run('SELECT name, count(*) FROM fact JOIN dim USING (d) WHERE region = 3 AND name LIKE ''name_1%'' GROUP BY name');

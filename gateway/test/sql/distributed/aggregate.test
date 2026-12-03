@@ -60,6 +60,12 @@ query IIIII rowsort groups
 SELECT g, count(*), sum(v), min(k), max(k) FROM fact GROUP BY g;
 ----
 
+# Every worker took worker 0's description for the run.
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
 # With no group, each worker aggregates its share and worker 0 combines the partial results.
 query III nosort total
 FROM sirius_gateway_run('SELECT count(*), sum(v), max(d) FROM fact');
@@ -69,6 +75,11 @@ query III nosort total
 SELECT count(*), sum(v), max(d) FROM fact;
 ----
 
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
 # A filter runs on each worker before the exchange; 1000 groups.
 query III rowsort filtered
 FROM sirius_gateway_run('SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GROUP BY d');
@@ -77,6 +88,11 @@ FROM sirius_gateway_run('SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GR
 query III rowsort filtered
 SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GROUP BY d;
 ----
+
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
 
 # The queries ran as distributed plans: worker 0 joined the exchange.
 query I
