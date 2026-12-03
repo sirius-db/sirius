@@ -16,7 +16,7 @@
 
 // distribute_plan on plans the plan generator built from SQL in one process, each worker's copy
 // rewritten on its own thread over a loopback exchange: where the exchanges go, what they route
-// on, what it refuses, and a shape mismatch between workers.
+// on, what it refuses, and a description mismatch between workers.
 
 #include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
@@ -316,6 +316,16 @@ std::vector<sirius_physical_operator*> find_all(sirius_physical_operator& node, 
     found.insert(found.end(), below.begin(), below.end());
   }
   return found;
+}
+
+/// The operators of @p node's tree, in pre-order with their arity.
+std::string operators_of(sirius_physical_operator const& node)
+{
+  auto names = sirius::op::SiriusPhysicalOperatorToString(node.type) + "(";
+  for (auto const& child : node.children) {
+    names += operators_of(*child);
+  }
+  return names + ")";
 }
 
 /// The exchange sink directly below @p partition, or null when its input is not exchanged.
@@ -724,10 +734,92 @@ TEST_CASE("distribute_plan has a range-exchanged sort left at all input sample e
   CHECK(sample_bytes() == early_bytes);
 }
 
+TEST_CASE("instantiate_plan builds a description only into a plan whose joins it was made for",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(3, f.gpu());
+  auto const instantiate = [&](plan& p, sirius::planner::plan_description const& description) {
+    sirius::planner::instantiate_plan(p, description, c.all[1].service, f.gpu(), 7, c.lifecycle);
+  };
+
+  SECTION("the same operators with a join that publishes filters are another plan")
+  {
+    // Filtered builds publish a dynamic filter. Both sides alike, so on 3 workers the join is
+    // hashed.
+    auto const sql =
+      "SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k WHERE b.v < 5 AND c.v < 5";
+    auto described     = f.lowered(sql);
+    auto mine          = f.lowered(sql);
+    auto const join_of = [](plan& p) -> sirius::op::sirius_physical_hash_join& {
+      auto* join = find(*p, T::HASH_JOIN);
+      REQUIRE(join);
+      return join->Cast<sirius::op::sirius_physical_hash_join>();
+    };
+    // The describing worker's join publishes none: its filters have no replica on GPU -1.
+    join_of(described).restrict_dynamic_filter_replicas({-1});
+    REQUIRE_FALSE(join_of(described).publishes_dynamic_filters());
+    REQUIRE(join_of(mine).publishes_dynamic_filters());
+    REQUIRE(operators_of(*described) == operators_of(*mine));
+    auto const description = sirius::planner::describe_plan(described, 3);
+    REQUIRE(description.joins.size() == 1);
+    REQUIRE_FALSE(description.joins[0].broadcast);
+    CHECK(description.joins[0].filters ==
+          sirius::planner::plan_description::join::filter_publication::none);
+    // Built, this worker's join would keep a filter of its share of the build keys alone.
+    CHECK_THROWS_WITH(
+      instantiate(mine, description),
+      Catch::Matchers::ContainsSubstring("was made for another plan than this worker's"));
+    CHECK(find(*mine, T::EXCHANGE_SINK) == nullptr);
+  }
+
+  SECTION("a record that broadcasts the build of a join that emits unmatched build rows is refused")
+  {
+    auto const sql   = "SELECT b.v, s.v FROM big b FULL OUTER JOIN small s ON b.k = s.k";
+    auto described   = f.lowered(sql);
+    auto description = sirius::planner::describe_plan(described, 3);
+    REQUIRE(description.joins.size() == 1);
+    REQUIRE_FALSE(description.joins[0].broadcast);
+    REQUIRE(description.exchanges.size() == 3);
+    // As the description of a broadcast join is: one exchange, under the build, then the gather.
+    description.joins[0]  = {.broadcast = true};
+    description.exchanges = {{exchange_spec{.routing = exchange_spec::mode::broadcast}, false},
+                             description.exchanges.back()};
+    auto mine             = f.lowered(sql);
+    CHECK_THROWS_WITH(instantiate(mine, description),
+                      Catch::Matchers::ContainsSubstring(
+                        "emits unmatched build rows: it was made for another plan"));
+  }
+}
+
+TEST_CASE("instantiate_plan gives a range-exchanged sort the description's sample size",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+  auto const sql          = "SELECT k, v FROM big ORDER BY v, k";
+  auto const sample_bytes = [](plan& p) {
+    auto* sample = find(*p, T::SORT_SAMPLE);
+    REQUIRE(sample);
+    return sample->Cast<sirius::op::sirius_physical_sort_sample>().sort_sample_bytes();
+  };
+  auto described         = f.lowered(sql);
+  auto const description = sirius::planner::describe_plan(described, 2, 4096);
+  REQUIRE(description.sorts.size() == 1);
+  CHECK(description.sorts[0].sample_bytes == 4096);
+  // This worker's configuration plans the sort with a size of its own, which it would describe.
+  REQUIRE_FALSE(f.con->Query("SET sort_sample_bytes = 512")->HasError());
+  auto mine = f.lowered(sql);
+  REQUIRE(sample_bytes(mine) == 512);
+  CHECK(sirius::planner::describe_plan(mine, 2, 4096).sorts.at(0).sample_bytes == 512);
+  sirius::planner::instantiate_plan(mine, description, c.all[1].service, f.gpu(), 7, c.lifecycle);
+  CHECK(sample_bytes(mine) == 4096);
+}
+
 TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
-  // A refusal throws before the shape check, so one worker is enough.
+  // A refusal throws before the description check, so one worker is enough.
   auto const refused = [&](std::string const& sql) {
     workers c(2, f.gpu());
     auto p = f.lowered(sql);
@@ -767,13 +859,14 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
   fixture f;
   workers c(2, f.gpu());
   {
-    // Worker 0 refuses its plan; worker 1 plans a supported one and waits for worker 0's shape.
+    // Worker 0 refuses its plan; worker 1 plans a supported one and waits for worker 0's
+    // description.
     std::vector<plan> plans;
     plans.push_back(f.lowered("SELECT k FROM big UNION SELECT k FROM big2"));
     plans.push_back(f.lowered("SELECT k FROM big"));
     auto const start  = std::chrono::steady_clock::now();
     auto const errors = distribute(plans, c, f);
-    // Not the shape all-gather's own timeout, which is minutes.
+    // Not the all-gather of descriptions' own timeout, which is minutes.
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{60});
     CHECK_THAT(errors[0],
                Catch::Matchers::ContainsSubstring("distributed execution does not support"));

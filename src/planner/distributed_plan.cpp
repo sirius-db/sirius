@@ -117,20 +117,76 @@ bool emits_build_rows_only_with_probe(duckdb::JoinType type)
          type != duckdb::JoinType::RIGHT_SEMI && type != duckdb::JoinType::RIGHT_ANTI;
 }
 
+/// FNV-1a, 64 bits.
+std::uint64_t fnv(std::string_view text, std::uint64_t hash = 14695981039346656037ULL)
+{
+  for (auto const c : text) {
+    hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
+  }
+  return hash;
+}
+
+/// The operators of @p node's tree, in pre-order with their arity. A hash join adds what its
+/// record depends on and no operator shows: its type, whether it publishes dynamic filters, and
+/// how many keys it admitted, each of which takes a stream id in the walk.
+void fingerprint_of(op::sirius_physical_operator const& node, std::string& shape)
+{
+  shape += op::SiriusPhysicalOperatorToString(node.type);
+  if (node.type == T::HASH_JOIN) {
+    auto const& join = node.Cast<op::sirius_physical_hash_join>();
+    shape += std::format("/{}/{}/{}",
+                         duckdb::JoinTypeToString(join.join_type),
+                         join.publishes_dynamic_filters(),
+                         join.dynamic_filter_plan().admitted_keys().size());
+  }
+  shape += "(";
+  for (auto const& child : node.children) {
+    fingerprint_of(*child, shape);
+  }
+  shape += ")";
+}
+
+/// The walk over a plan that describe_plan and instantiate_plan both make: the same nodes in the
+/// same order. Describing, it records each decision and changes nothing. Instantiating, it takes
+/// each decision from the description, in that order, and builds it into the plan.
 struct rewriter {
-  std::shared_ptr<exchange::exchange_service> service;
-  cucascade::memory::memory_space* gpu;
-  std::uint64_t query;
-  exec::query_lifecycle_registry* lifecycle;
+  /// Describing: where the decisions go, and what they are taken from.
+  plan_description* described = nullptr;
+  std::size_t world           = 0;
   /// What a range-exchanged sort left at all input sees before its boundaries; 0 changes nothing.
-  std::uint64_t sort_sample_bytes;
+  std::uint64_t sort_sample_bytes = 0;
+
+  /// Instantiating: the decisions, and what this process builds them with.
+  plan_description const* given = nullptr;
+  std::shared_ptr<exchange::exchange_service> service;
+  cucascade::memory::memory_space* gpu      = nullptr;
+  std::uint64_t query                       = 0;
+  exec::query_lifecycle_registry* lifecycle = nullptr;
   std::uint32_t next_stream{1};
-  /// The plan's shape, compared across workers.
-  std::string shape;
+  std::size_t next_exchange = 0;
+  std::size_t next_join     = 0;
+  std::size_t next_sort     = 0;
+
   /// Each CTE_SCAN's rows are where its CTE's materialization put them.
   std::map<op::sirius_physical_operator const*, placement> cte_scans;
 
+  [[nodiscard]] bool describing() const noexcept { return described != nullptr; }
+
   exchange::stream_id stream() { return exchange::make_stream_id(query, next_stream++); }
+
+  /// The next record of @p records; a description made for another plan has too few.
+  template <class Record>
+  Record const& take(std::vector<Record> const& records, std::size_t& next, char const* what)
+  {
+    if (next >= records.size()) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: the plan's description has {} {} records, and this worker's "
+        "plan needs more: it was made for another plan",
+        records.size(),
+        what);
+    }
+    return records[next++];
+  }
 
   op::sirius_physical_operator& expect(op::sirius_physical_operator& node, T type)
   {
@@ -143,8 +199,9 @@ struct rewriter {
     return node;
   }
 
-  /// Puts EXCHANGE_SOURCE → EXCHANGE_SINK(@p spec) in @p slot, above what was there.
-  op::sirius_physical_exchange_sink& insert(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
+  /// An exchange above what is in @p slot. Describing, records @p spec. Instantiating, puts
+  /// EXCHANGE_SOURCE → EXCHANGE_SINK there, as the description has it, and returns the sink.
+  op::sirius_physical_exchange_sink* insert(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
                                             exchange_spec spec,
                                             bool ordered)
   {
@@ -159,37 +216,46 @@ struct rewriter {
           static_cast<std::int32_t>(type.id()));
       }
     }
+    // An ordered source releases each sender's batches by the numbers its sink gives them.
+    spec.ordered = ordered;
+    if (describing()) {
+      described->exchanges.push_back({std::move(spec), ordered});
+      return nullptr;
+    }
+    auto const& decided = take(given->exchanges, next_exchange, "exchange");
+    // What this worker's own plan asks for here is only compared: the description decides.
+    if (!(decided.spec == spec) || decided.ordered != ordered) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: exchange {} of the plan's description is not the one this "
+        "worker's plan has at that place: it was made for another plan",
+        next_exchange - 1);
+    }
     auto child       = std::move(slot);
     auto const id    = stream();
     auto const types = child->types;
     auto const rows  = child->estimated_cardinality;
     std::set<exchange::worker_t> senders;
-    if (spec.routing != exchange_spec::mode::gather || service->worker() == spec.target) {
+    if (decided.spec.routing != exchange_spec::mode::gather ||
+        service->worker() == decided.spec.target) {
       for (exchange::worker_t r = 0; r < service->world_size(); ++r) {
         senders.insert(r);
       }
     }
-    // An ordered source releases each sender's batches by the numbers its sink gives them.
-    spec.ordered = ordered;
-    shape += "X" + std::to_string(static_cast<int>(spec.routing)) + "/";
-    for (auto const key : spec.key_columns) {
-      shape += std::to_string(key) + ",";
-    }
-    auto sink = duckdb::make_uniq<op::sirius_physical_exchange_sink>(
-      types, rows, service, id, std::move(spec));
+    auto sink =
+      duckdb::make_uniq<op::sirius_physical_exchange_sink>(types, rows, service, id, decided.spec);
     auto source = duckdb::make_uniq<op::sirius_physical_exchange_source>(
-      types, rows, service, id, std::move(senders), ordered);
+      types, rows, service, id, std::move(senders), decided.ordered);
     source->set_query_lifecycle(*lifecycle);
     source->set_memory_space(*gpu);
     if (child->has_physical_overrides()) {
       sink->set_physical_types(child->get_physical_types());
       source->set_physical_types(child->get_physical_types());
     }
-    auto& sink_ref = *sink;
+    auto* sink_ptr = sink.get();
     sink->children.push_back(std::move(child));
     source->children.push_back(std::move(sink));
     slot = std::move(source);
-    return sink_ref;
+    return sink_ptr;
   }
 
   /// A hash exchange on @p partition's keys, between it and its input. An input on worker 0 alone
@@ -207,97 +273,139 @@ struct rewriter {
     return placement::spread;
   }
 
-  /// After hash exchanges a worker's build holds only its share of the keys: a filter from it
-  /// alone would drop rows other workers' builds match, so every worker's Bloom is merged.
-  void merge_filters_across_workers(op::sirius_physical_hash_join& join)
+  /// What a hash join does, from the estimates of its two inputs: the one decision of the walk
+  /// that the plan's shape alone does not give.
+  plan_description::join decide(op::sirius_physical_hash_join const& join,
+                                op::sirius_physical_operator const& probe_input,
+                                op::sirius_physical_operator const& build_input) const
   {
-    if (!join.publishes_dynamic_filters()) { return; }
+    plan_description::join decided;
+    auto const bbytes = estimated_bytes(build_input);
+    decided.broadcast =
+      emits_build_rows_only_with_probe(join.join_type) && bbytes <= max_broadcast_build_bytes &&
+      bbytes <= estimated_bytes(probe_input) / std::max<std::uint64_t>(world - 1, 1);
+    if (decided.broadcast || !join.publishes_dynamic_filters()) { return decided; }
     auto const build_rows = join.children[1]->estimated_cardinality;
     // A right semi or anti join publishes before its probe side drains; a merge would make that
     // wait on every worker's build.
     if (build_rows < min_merged_build_rows || join.join_type == duckdb::JoinType::RIGHT_SEMI ||
         join.join_type == duckdb::JoinType::RIGHT_ANTI) {
-      join.cancel_dynamic_filter_publication();
-      shape += "f";
-      return;
+      decided.filters = plan_description::join::filter_publication::cancelled;
+      return decided;
     }
     auto const keys       = join.dynamic_filter_plan().admitted_keys().size();
-    auto const bloom_keys = merged_bloom_keys(build_rows,
-                                              join.dynamic_filter_plan().max_bloom_bytes_per_gpu(),
-                                              service->world_size(),
-                                              keys);
+    auto const bloom_keys = merged_bloom_keys(
+      build_rows, join.dynamic_filter_plan().max_bloom_bytes_per_gpu(), world, keys);
     // The filter is optional, so it does not take more than the budget. A worker with another
-    // budget may decide otherwise: the shapes then differ, and the query fails on every worker.
+    // budget may decide otherwise: the descriptions then differ, and where the workers compare
+    // them the query fails on every worker.
     if (!bloom_keys) {
+      decided.filters = plan_description::join::filter_publication::cancelled;
+      return decided;
+    }
+    decided.filters        = plan_description::join::filter_publication::merged;
+    decided.bloom_keys     = *bloom_keys;
+    decided.filter_streams = keys;
+    return decided;
+  }
+
+  /// After hash exchanges a worker's build holds only its share of the keys: a filter from it
+  /// alone would drop rows other workers' builds match, so every worker's Bloom is merged.
+  void merge_filters_across_workers(op::sirius_physical_hash_join& join,
+                                    plan_description::join const& decided)
+  {
+    using publication = plan_description::join::filter_publication;
+    if (decided.filters == publication::none) { return; }
+    if (decided.filters == publication::cancelled) {
       join.cancel_dynamic_filter_publication();
-      shape += "f";
       return;
+    }
+    auto const keys = join.dynamic_filter_plan().admitted_keys().size();
+    if (keys != decided.filter_streams) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: the plan's description merges {} filter keys of a join that "
+        "admits {} on this worker: it was made for another plan",
+        decided.filter_streams,
+        keys);
     }
     // One stream per admitted key: key k merges on first + k. The keys are fixed while planning,
     // so every worker reserves the same streams.
     auto const first = exchange::make_stream_id(query, next_stream);
     next_stream += static_cast<std::uint32_t>(keys);
-    install_filter_merge(
-      join, std::make_shared<op::bloom_all_gather_merge>(service, first, keys, *gpu), *bloom_keys);
-    shape += "F";
+    install_filter_merge(join,
+                         std::make_shared<op::bloom_all_gather_merge>(service, first, keys, *gpu),
+                         decided.bloom_keys);
   }
 
   placement visit(duckdb::unique_ptr<op::sirius_physical_operator>& slot)
   {
     auto& node = *slot;
-    shape += op::SiriusPhysicalOperatorToString(node.type) + "(";
-    auto const done = [&](placement p) {
-      shape += ")";
-      return p;
-    };
     switch (node.type) {
-      case T::GPU_SCAN: return done(placement::spread);
+      case T::GPU_SCAN: return placement::spread;
       case T::FILTER:
       case T::PROJECTION:
       // A join-edge dynamic filter: its filter holds every worker's keys (see HASH_JOIN).
       case T::DYNAMIC_FILTER:
       // A partial aggregate keeps its input's placement; its merge above decides the exchange.
-      case T::HASH_GROUP_BY: return done(visit(node.children[0]));
+      case T::HASH_GROUP_BY: return visit(node.children[0]);
 
       case T::HASH_JOIN: {
         // Both sides are CONCAT → PARTITION → input.
-        auto& join        = node.Cast<op::sirius_physical_hash_join>();
-        auto& probe       = expect(*expect(*node.children[0], T::CONCAT).children[0], T::PARTITION);
-        auto& build       = expect(*expect(*node.children[1], T::CONCAT).children[0], T::PARTITION);
-        auto const world  = static_cast<std::uint64_t>(service->world_size());
-        auto const bbytes = estimated_bytes(*build.children[0]);
+        auto& join  = node.Cast<op::sirius_physical_hash_join>();
+        auto& probe = expect(*expect(*node.children[0], T::CONCAT).children[0], T::PARTITION);
+        auto& build = expect(*expect(*node.children[1], T::CONCAT).children[0], T::PARTITION);
+        if (describing()) {
+          described->joins.push_back(decide(join, *probe.children[0], *build.children[0]));
+        }
+        auto const decided =
+          describing() ? described->joins.back() : take(given->joins, next_join, "join");
+        // No worker decides this (see decide): every worker would emit the unmatched build rows.
+        if (decided.broadcast && !emits_build_rows_only_with_probe(join.join_type)) {
+          throw sirius::invalid_input_exception(
+            "distributed execution: the plan's description broadcasts the build of a {} join, "
+            "which emits unmatched build rows: it was made for another plan",
+            duckdb::JoinTypeToString(join.join_type));
+        }
         // A BUILD_FILTER (right semi and anti joins only, which publish nothing distributed)
         // would publish this worker's keys alone, before the exchange: it goes.
-        if (build.children[0]->type == T::BUILD_FILTER) {
-          auto input        = std::move(build.children[0]->children[0]);
-          build.children[0] = std::move(input);
+        auto* build_input = &build.children[0];
+        if ((*build_input)->type == T::BUILD_FILTER) {
+          if (describing()) {
+            build_input = &(*build_input)->children[0];
+          } else {
+            auto input        = std::move(build.children[0]->children[0]);
+            build.children[0] = std::move(input);
+          }
         }
-        if (emits_build_rows_only_with_probe(join.join_type) &&
-            bbytes <= max_broadcast_build_bytes &&
-            bbytes <= estimated_bytes(*probe.children[0]) / std::max<std::uint64_t>(world - 1, 1)) {
+        if (decided.broadcast) {
           // Every worker gets the whole build and keeps its probe rows. Its build being whole, its
           // Bloom filters hold every key, as on one GPU: nothing to merge.
-          shape += "B";
           auto const probe_rows = visit(probe.children[0]);
-          visit(build.children[0]);
-          insert(
-            build.children[0], exchange_spec{.routing = exchange_spec::mode::broadcast}, false);
-          return done(probe_rows == placement::worker0 ? placement::worker0 : placement::spread);
+          visit(*build_input);
+          insert(*build_input, exchange_spec{.routing = exchange_spec::mode::broadcast}, false);
+          return probe_rows == placement::worker0 ? placement::worker0 : placement::spread;
         }
-        merge_filters_across_workers(join);
+        if (!describing()) { merge_filters_across_workers(join, decided); }
         // Each side's rows meet their matches once both are exchanged on the join keys. A MARK
         // join's NULL build keys match nothing yet turn a missed probe row's mark NULL, so every
         // worker needs them; its sink also sends every worker one build row, so that a NULL probe
         // key's mark is NULL on any worker once the build has rows.
         hash_below(probe);
-        hash_below(build, join.join_type == duckdb::JoinType::MARK);
-        return done(placement::spread);
+        // The partition's input is the BUILD_FILTER's while describing, which does not remove it.
+        visit(*build_input);
+        exchange_spec spec;
+        auto& partition                = build.Cast<op::sirius_physical_partition>();
+        spec.key_columns               = partition.partition_keys();
+        spec.key_cast_types            = partition.specification().key_cast_types;
+        spec.null_keys_to_every_worker = join.join_type == duckdb::JoinType::MARK;
+        insert(*build_input, std::move(spec), false);
+        return placement::spread;
       }
 
       // A literal table (VALUES, or a count DuckDB took from Parquet metadata): every worker
       // planned the same rows, so worker 0 keeps them and the other workers emit none.
       case T::GPU_VALUES: {
-        if (service->worker() != 0) {
+        if (!describing() && service->worker() != 0) {
           auto none = duckdb::make_uniq<op::sirius_physical_gpu_values>(
             node.types, node.estimated_cardinality, /*produce_single_row=*/false);
           if (node.has_physical_overrides()) {
@@ -305,7 +413,7 @@ struct rewriter {
           }
           slot = std::move(none);
         }
-        return done(placement::worker0);
+        return placement::worker0;
       }
 
       case T::NESTED_LOOP_JOIN: {
@@ -322,7 +430,7 @@ struct rewriter {
         auto const probe_rows = visit(probe.children[0]);
         visit(build.children[0]);
         insert(build.children[0], exchange_spec{.routing = exchange_spec::mode::broadcast}, false);
-        return done(probe_rows == placement::worker0 ? placement::worker0 : placement::spread);
+        return probe_rows == placement::worker0 ? placement::worker0 : placement::spread;
       }
 
       case T::DENSE_COUNT_JOIN: {
@@ -331,7 +439,7 @@ struct rewriter {
         for (auto& side : node.children) {
           hash_below(*side);
         }
-        return done(placement::spread);
+        return placement::spread;
       }
 
       case T::CTE: {
@@ -341,10 +449,10 @@ struct rewriter {
         for (auto const& scan : node.Cast<op::sirius_physical_cte>().cte_scans) {
           cte_scans[&scan.get()] = materialized;
         }
-        return done(visit(node.children[1]));
+        return visit(node.children[1]);
       }
 
-      case T::CTE_SCAN: return done(cte_scans.at(&node));
+      case T::CTE_SCAN: return cte_scans.at(&node);
 
       case T::MERGE_GROUP_BY: {
         // MERGE_GROUP_BY → PARTITION → HASH_GROUP_BY: partial results meet by group key.
@@ -362,26 +470,26 @@ struct rewriter {
           exchange_spec spec;
           spec.key_columns = grouped.group_idx;
           insert(grouped.children[0], std::move(spec), false);
-          return done(placement::spread);
+          return placement::spread;
         }
-        return done(hash_below(partition));
+        return hash_below(partition);
       }
 
       case T::MERGE_AGGREGATE: {
         // MERGE_AGGREGATE → UNGROUPED_AGGREGATE: partial results gathered to worker 0.
         auto& partial = expect(*node.children[0], T::UNGROUPED_AGGREGATE);
-        if (visit(partial.children[0]) == placement::worker0) { return done(placement::worker0); }
+        if (visit(partial.children[0]) == placement::worker0) { return placement::worker0; }
         insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
-        return done(placement::worker0);
+        return placement::worker0;
       }
 
       case T::MERGE_TOP_N: {
         // MERGE_TOP_N → TOP_N: each worker's top rows gathered to worker 0, whose merge keeps the
         // overall top. A row outside its worker's top N is outside the overall top N too.
         auto& partial = expect(*node.children[0], T::TOP_N);
-        if (visit(partial.children[0]) == placement::worker0) { return done(placement::worker0); }
+        if (visit(partial.children[0]) == placement::worker0) { return placement::worker0; }
         insert(node.children[0], exchange_spec{.routing = exchange_spec::mode::gather}, false);
-        return done(placement::worker0);
+        return placement::worker0;
       }
 
       case T::MERGE_SORT: {
@@ -398,7 +506,7 @@ struct rewriter {
           throw sirius::not_implemented_exception(
             "distributed execution: sort ranges cut on a key prefix");
         }
-        if (visit(order.children[0]) == placement::worker0) { return done(placement::worker0); }
+        if (visit(order.children[0]) == placement::worker0) { return placement::worker0; }
         exchange_spec spec;
         spec.routing = exchange_spec::mode::range;
         for (auto const& o : sample.orders) {
@@ -412,16 +520,24 @@ struct rewriter {
           spec.null_precedence.push_back(op::to_cudf_null_order(o.type, o.null_order));
         }
         // Its own statement: the exchange takes its stream id before the all-gather takes one.
-        auto& sink = insert(partition.children[0], std::move(spec), false);
+        auto* sink = insert(partition.children[0], std::move(spec), false);
+        if (describing()) {
+          described->sorts.push_back(
+            {sample.sort_sample_bytes() != 0 ? sample.sort_sample_bytes() : sort_sample_bytes});
+          return placement::ranged;
+        }
+        // The workers weight their samples by this size, so the description's replaces the one
+        // this worker planned.
+        sample.set_sort_sample_bytes(take(given->sorts, next_sort, "sort").sample_bytes);
         // The sample, now below the sink, takes its boundaries from every worker's sample.
-        install_sort_boundaries(sample, sink, service, stream(), *gpu, sort_sample_bytes);
+        install_sort_boundaries(sample, *sink, service, stream(), *gpu);
         sample.set_query_lifecycle(*lifecycle);
         // A worker that has its boundaries sends at once, to workers that may not have theirs yet:
         // SORT_PARTITION gets those rows only once this worker's boundaries are made.
         expect(*partition.children[0], T::EXCHANGE_SOURCE)
           .Cast<op::sirius_physical_exchange_source>()
           .hold_until([&sample] { return sample.boundaries_computed(); });
-        return done(placement::ranged);
+        return placement::ranged;
       }
 
       default:
@@ -429,18 +545,32 @@ struct rewriter {
                                                 op::SiriusPhysicalOperatorToString(node.type));
     }
   }
+
+  /// The whole plan: the walk, then a gather to worker 0 unless the result already is there.
+  void rewrite(duckdb::unique_ptr<op::sirius_physical_operator>& plan)
+  {
+    auto const where = visit(plan);
+    if (where != placement::worker0) {
+      insert(plan,
+             exchange_spec{.routing = exchange_spec::mode::gather},
+             /*ordered=*/where == placement::ranged);
+    }
+  }
 };
 
-/// Fails the query on every worker unless every worker planned the same shape.
-void require_same_shape(rewriter& r)
+/// Fails the query on every worker unless every worker holds the same description.
+void require_same_description(plan_description const& description,
+                              exchange::exchange_service& service,
+                              cucascade::memory::memory_space& gpu,
+                              std::uint64_t query)
 {
-  auto const hash   = static_cast<std::int64_t>(std::hash<std::string>{}(r.shape));
-  auto const stream = r.gpu->acquire_stream();
+  auto const hash   = static_cast<std::int64_t>(fnv(encode(description)));
+  auto const stream = gpu.acquire_stream();
   auto column       = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
                                           1,
                                           cudf::mask_state::UNALLOCATED,
                                           stream,
-                                          r.gpu->get_default_allocator());
+                                          gpu.get_default_allocator());
   RMM_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().data<std::int64_t>(),
                                &hash,
                                sizeof(hash),
@@ -451,15 +581,15 @@ void require_same_shape(rewriter& r)
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(std::move(column));
   auto mine = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
-                                      *r.gpu,
+                                      gpu,
                                       stream,
                                       telemetry::batch_telemetry_info{});
   // The query's last stream id: the rewrite numbers its exchanges up from 1.
   auto const all = exchange::all_gather(
-    *r.service,
-    exchange::make_stream_id(r.query, (std::uint64_t{1} << exchange::query_stream_bits) - 1),
+    service,
+    exchange::make_stream_id(query, (std::uint64_t{1} << exchange::query_stream_bits) - 1),
     mine,
-    *r.gpu,
+    gpu,
     stream.get());
   std::vector<std::int64_t> theirs(all.size());
   // Held until the copies finish, so nothing spills the hashes meanwhile.
@@ -478,12 +608,108 @@ void require_same_shape(rewriter& r)
       throw sirius::invalid_input_exception(
         "distributed execution: worker {} planned this query differently from worker {}",
         worker,
-        r.service->worker());
+        service.worker());
     }
   }
 }
 
 }  // namespace
+
+std::string encode(plan_description const& description)
+{
+  std::string bytes;
+  auto const number = [&](std::uint64_t value) {
+    for (int shift = 0; shift < 64; shift += 8) {
+      bytes.push_back(static_cast<char>(value >> shift));
+    }
+  };
+  number(description.fingerprint);
+  number(description.exchanges.size());
+  for (auto const& [spec, ordered] : description.exchanges) {
+    number(static_cast<std::uint64_t>(spec.routing));
+    number(spec.key_columns.size());
+    for (auto const key : spec.key_columns) {
+      number(static_cast<std::uint64_t>(key));
+    }
+    number(spec.key_cast_types.size());
+    for (auto const& type : spec.key_cast_types) {
+      number(static_cast<std::uint64_t>(type.id()));
+      number(static_cast<std::uint64_t>(static_cast<std::int64_t>(type.scale())));
+    }
+    number(spec.hash_seed);
+    number(spec.null_keys_to_every_worker);
+    number(spec.column_order.size());
+    for (auto const order : spec.column_order) {
+      number(static_cast<std::uint64_t>(order));
+    }
+    number(spec.null_precedence.size());
+    for (auto const order : spec.null_precedence) {
+      number(static_cast<std::uint64_t>(order));
+    }
+    number(spec.target);
+    number(ordered);
+  }
+  number(description.joins.size());
+  for (auto const& join : description.joins) {
+    number(join.broadcast);
+    number(static_cast<std::uint64_t>(join.filters));
+    number(join.bloom_keys);
+    number(join.filter_streams);
+  }
+  number(description.sorts.size());
+  for (auto const& sort : description.sorts) {
+    number(sort.sample_bytes);
+  }
+  return bytes;
+}
+
+std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan)
+{
+  std::string shape;
+  fingerprint_of(plan, shape);
+  return fnv(shape);
+}
+
+plan_description describe_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
+                               std::size_t world,
+                               std::uint64_t sort_sample_bytes)
+{
+  plan_description description;
+  description.fingerprint = plan_fingerprint(*plan);
+  rewriter r;
+  r.described         = &description;
+  r.world             = world;
+  r.sort_sample_bytes = sort_sample_bytes;
+  r.rewrite(plan);
+  return description;
+}
+
+void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
+                      plan_description const& description,
+                      std::shared_ptr<exchange::exchange_service> service,
+                      cucascade::memory::memory_space& gpu,
+                      std::uint64_t query,
+                      exec::query_lifecycle_registry& lifecycle)
+{
+  if (plan_fingerprint(*plan) != description.fingerprint) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: the plan's description was made for another plan than this "
+      "worker's");
+  }
+  rewriter r;
+  r.given     = &description;
+  r.service   = std::move(service);
+  r.gpu       = &gpu;
+  r.query     = query;
+  r.lifecycle = &lifecycle;
+  r.rewrite(plan);
+  if (r.next_exchange != description.exchanges.size() || r.next_join != description.joins.size() ||
+      r.next_sort != description.sorts.size()) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: the plan's description has records that this worker's plan has "
+      "no place for: it was made for another plan");
+  }
+}
 
 void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::shared_ptr<exchange::exchange_service> service,
@@ -492,19 +718,16 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      exec::query_lifecycle_registry& lifecycle,
                      std::uint64_t sort_sample_bytes)
 {
-  rewriter r{service, &gpu, query, &lifecycle, sort_sample_bytes};
   try {
-    auto const where = r.visit(plan);
-    if (where != placement::worker0) {
-      r.insert(plan,
-               exchange_spec{.routing = exchange_spec::mode::gather},
-               /*ordered=*/where == placement::ranged);
-    }
-    require_same_shape(r);
+    // Each worker decides for itself, and the workers then compare what they decided.
+    auto const description = describe_plan(plan, service->world_size(), sort_sample_bytes);
+    instantiate_plan(plan, description, service, gpu, query, lifecycle);
+    require_same_description(description, *service, gpu, query);
   } catch (...) {
-    // The query is numbered, so a peer that planned it may already wait for this worker in the
-    // shape all-gather, and nothing else tells it: no window runs a plan that failed here. This
-    // worker never runs the number, so it retires it too. Best effort: the failure itself goes on.
+    // The query is numbered, so a peer that planned it may already wait for this worker, in the
+    // all-gather of descriptions or, with a description it was given, for this worker's rows, and
+    // nothing else tells it: no window runs a plan that failed here. This worker never runs the
+    // number, so it retires it too. Best effort: the failure itself goes on.
     std::string what = "unknown error";
     try {
       throw;

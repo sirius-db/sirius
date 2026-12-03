@@ -119,6 +119,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Input bytes to see before the boundaries are chosen; 0 waits for all the input. Input that
   //! ends first is used whole.
   [[nodiscard]] uint64_t sort_sample_bytes() const noexcept { return _sort_sample_bytes; }
+  //! Set while planning: a distributed plan's description gives every worker's sample one size.
+  void set_sort_sample_bytes(uint64_t bytes) noexcept { _sort_sample_bytes = bytes; }
   //! Max partition bytes, or 0 to size partitions from the GPU memory fraction.
   [[nodiscard]] size_t max_partition_bytes_override() const noexcept
   {
