@@ -410,52 +410,41 @@ duckdb::unique_ptr<duckdb::Expression> is_not_null(duckdb::unique_ptr<duckdb::Ex
   return test;
 }
 
-// any_value(v) may return any non-NULL value of its group, and min(v) returns one. A nested v and
-// an exported state are left alone.
-void rebind_unordered_any_value(duckdb::ClientContext& context,
-                                duckdb::unique_ptr<duckdb::Expression>& expression)
-{
-  auto& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
-  auto& children  = aggregate.GetChildren();
-  if (!is_any_value(aggregate) || aggregate.GetOrderBys() || children.size() != 1 ||
-      children[0]->GetReturnType().IsNested() ||
-      aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
-    return;
-  }
-  auto const& filter = aggregate.GetFilter();
-  auto min           = bind_builtin_aggregate(context,
-                                    "min",
-                                    children[0]->GetReturnType(),
-                                    children[0]->Copy(),
-                                    filter ? filter->Copy() : nullptr);
-  // MIN orders a collated input by a collation key, which any_value never needs.
-  if (min->GetChildren().size() != 1) { return; }
-  min->SetAlias(aggregate.GetAlias());
-  min->SetQueryLocation(aggregate.GetQueryLocation());
-  expression = std::move(min);
-}
-
 // Rebuilds a selector function f(v, t) [ORDER BY o] [FILTER p] as first(v ORDER BY t, o) FILTER
-// (eligible), and an any_value(v [ORDER BY o]) [FILTER p] that neither DuckDB nor
-// rebind_unordered_any_value rewrote, as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND p]). A t
+// (eligible), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any other
+// any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND p]). A t
 // that is create_sort_key(k1, 'm1', ...) orders by its terms and is never NULL; any other t orders
 // ASC NULLS LAST, and a NULL t is ineligible. The max forms reverse the order from t, never o.
-// Other expressions, an exported state, and f over a volatile input that the eligibility mask would
-// evaluate a second time, are left alone.
+// Other expressions, an exported state, an unordered any_value over a nested v, and f over a
+// volatile input that the eligibility mask would evaluate a second time, are left alone.
 void decode_row_selector(duckdb::ClientContext& context,
                          duckdb::unique_ptr<duckdb::Expression>& expression)
 {
-  rebind_unordered_any_value(context, expression);
   auto& aggregate      = expression->Cast<duckdb::BoundAggregateExpression>();
   auto& children       = aggregate.GetChildrenMutable();
   auto const* function = find_selector_function(aggregate);
+  bool const any_value = is_any_value(aggregate) && children.size() == 1;
   bool const ordered   = aggregate.GetOrderBys() && !aggregate.GetOrderBys()->orders.empty();
-  // The rebind leaves an unordered any_value only when it is nested, exported or collated.
-  bool const any_value = is_any_value(aggregate) && children.size() == 1 &&
-                         (ordered || !children[0]->GetReturnType().IsNested());
   if ((function == nullptr && !any_value) ||
       aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
     return;
+  }
+  if (any_value && !ordered) {
+    if (children[0]->GetReturnType().IsNested()) { return; }
+    auto const& filter = aggregate.GetFilter();
+    auto min           = bind_builtin_aggregate(context,
+                                      "min",
+                                      children[0]->GetReturnType(),
+                                      children[0]->Copy(),
+                                      filter ? filter->Copy() : nullptr);
+    // any_value(v) may return any non-NULL value of its group, and min(v) returns one. A collated v
+    // stays a FIRST: MIN would order it by a collation key, which any_value never needs.
+    if (min->GetChildren().size() == 1) {
+      min->SetAlias(aggregate.GetAlias());
+      min->SetQueryLocation(aggregate.GetQueryLocation());
+      expression = std::move(min);
+      return;
+    }
   }
   bool const sort_key         = function != nullptr && is_decodable_sort_key(*children[1]);
   bool const skips_null_value = function == nullptr || function->skips_null_value;
