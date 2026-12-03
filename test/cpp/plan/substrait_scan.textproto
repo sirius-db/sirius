@@ -1,0 +1,25 @@
+# Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+version { minor_number: 102 }
+execution_behavior { variable_eval_mode: VARIABLE_EVALUATION_MODE_PER_PLAN }
+relations {
+  root {
+    names: "id"
+    input {
+      read {
+        base_schema {
+          names: "id"
+          struct {
+            nullability: NULLABILITY_REQUIRED
+            types { i64 { nullability: NULLABILITY_NULLABLE } }
+          }
+        }
+        local_files {
+          items {
+            uri_file: "file:///does-not-exist/sirius%20orders.parquet"
+            parquet {}
+          }
+        }
+      }
+    }
+  }
+}

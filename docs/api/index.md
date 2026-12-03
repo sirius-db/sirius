@@ -49,6 +49,11 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
 }
 ```
 
+If the caller already has a serialized Substrait protobuf plan, pass its bytes to
+sirius::Plan::from_substrait(). The factory returns an owned plan that can be
+inspected with `root()` or `describe()` before creating a context. It supports
+one local Parquet scan with nullable i64 columns and comparison filters.
+
 ## More documentation
 
 - [Build and development guide](https://github.com/sirius-db/sirius/blob/main/docs/DEVELOPMENT.md)

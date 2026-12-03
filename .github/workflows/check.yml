@@ -268,6 +268,12 @@ jobs:
           && matrix.build.cudf-channel == 'stable'
         run: |
           set -euo pipefail
+          # Corrosion builds the engine alone. Keep the public importer out of its bindings.
+          engine_features=$(pixi run --locked cargo tree --locked --manifest-path rust/Cargo.toml -p sirius-engine -i sirius-sys -e normal --depth 0 --format '{f}')
+          if [[ ",$engine_features," == *,substrait-import,* ]]; then
+            echo "The embedded Rust engine depends on the public Substrait importer" >&2
+            exit 1
+          fi
           pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --check
           pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --all-targets -- -D warnings
           RUSTFLAGS="--cfg miri" pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --test miri -- -D warnings
