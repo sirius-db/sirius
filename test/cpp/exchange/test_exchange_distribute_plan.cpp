@@ -147,31 +147,6 @@ struct tables {
     }
   }
 
-  /// Adds table @p name, the rows of @p select written to Parquet in row groups of
-  /// @p row_group_size rows.
-  void add_table(std::string const& name, std::string const& select, int row_group_size)
-  {
-    {
-      sirius::test::scoped_sirius_disable disable_sirius;
-      duckdb::DuckDB db(nullptr);
-      duckdb::Connection gen(db);
-      auto r =
-        gen.Query("COPY (" + select + ") TO " + path(name) + " (FORMAT PARQUET, ROW_GROUP_SIZE " +
-                  std::to_string(row_group_size) + ")");
-      REQUIRE_FALSE(r->HasError());
-    }
-    REQUIRE_FALSE(
-      con->Query("CREATE VIEW " + name + " AS SELECT * FROM read_parquet(" + path(name) + ")")
-        ->HasError());
-  }
-
-  /// Reads Parquet footers through the scan manager, as the plan generator does.
-  [[nodiscard]] sirius::planner::parquet_footer_reader footers() const
-  {
-    auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    return [ctx](std::string const& file) { return ctx->get_scan_manager().parquet_footer(file); };
-  }
-
   [[nodiscard]] std::string path(std::string const& name) const
   {
     return sirius::test::sql_literal((scratch.path() / (name + ".parquet")).string());
@@ -214,6 +189,32 @@ struct fixture {
     auto p = planner.lowered(con->ExtractPlan(sql));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     return p;
+  }
+
+  /// Adds table @p name, the rows of @p select written to Parquet in row groups of
+  /// @p row_group_size rows.
+  void add_table(std::string const& name, std::string const& select, int row_group_size)
+  {
+    {
+      sirius::test::scoped_sirius_disable disable_sirius;
+      duckdb::DuckDB db(nullptr);
+      duckdb::Connection gen(db);
+      auto r =
+        gen.Query("COPY (" + select + ") TO " + shared.path(name) +
+                  " (FORMAT PARQUET, ROW_GROUP_SIZE " + std::to_string(row_group_size) + ")");
+      REQUIRE_FALSE(r->HasError());
+    }
+    REQUIRE_FALSE(con
+                    ->Query("CREATE OR REPLACE VIEW " + name + " AS SELECT * FROM read_parquet(" +
+                            shared.path(name) + ")")
+                    ->HasError());
+  }
+
+  /// Reads Parquet footers through the scan manager, as the plan generator does.
+  [[nodiscard]] sirius::planner::parquet_footer_reader footers() const
+  {
+    auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    return [ctx](std::string const& file) { return ctx->get_scan_manager().parquet_footer(file); };
   }
 
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
