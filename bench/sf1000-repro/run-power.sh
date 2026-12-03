@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # TPC-H OFFICIAL power + throughput run (RF1/RF2 refresh functions) with the
-# same performance stack as run.sh: optional patched libcudf, ast_jit, fused scan-filter
-# + late materialization gates, and Simpatico-compressed pins from this kit's
-# plans. Reports Power@Size / Throughput@Size / QphH@Size.
+# same performance stack as run.sh: optional patched libcudf, the same SIRIUS_PRE_SQL engine
+# settings (ast_jit, dictionary carrier, Simpatico-compressed pins with automatically selected
+# plans), and the default-on fused scan-filter + late materialization gates.
+# Reports Power@Size / Throughput@Size / QphH@Size.
 #
 # Measured 2026-08-11 on pmgb300ws-0163 (GB300), SF1000, 7 streams, exit 0,
 # validation PASS after RF1 and RF2, zero CPU fallbacks:
@@ -42,7 +43,6 @@ SF="${SF:-1000}"
 DB="${DB:-$HOME/tpch_sf${SF}.duckdb}"              # native TPC-H .duckdb
 REFRESH="${REFRESH:-$REPO/test_datasets/tpch_refresh_sf${SF}}"
 CUDF_SO="${CUDF_SO:-}"                             # leave unset to use pixi-provided libcudf
-PLANS="${PLANS:-$HERE/plans}"
 LAYOUT="${LAYOUT:-$HERE/pin-layout-sf1000.json}"
 CFG="${CFG:-$HERE/sirius-sf1000.yaml}"
 MODE="${MODE:-both}"                               # power | throughput | both
@@ -78,24 +78,22 @@ if [ "$QUENT" = "1" ]; then
   echo "quent     : $QUENT_DIR"
 fi
 
-# ast_jit: -4.17% suite for zero code. Compression settings ride the runner's
-# own --pin-compression/--compression-plan-dir flags, not PRE_SQL.
+# The same engine settings as run.sh (see its comments), minus parquet_metadata_cache, which
+# only applies to Parquet input. pin_table_compression is already the engine default; the runner
+# leaves it alone, so replacing this keeps compression on unless the replacement turns it off.
 # Overridable from the environment (diagnosis runs append e.g. a log-level SET).
-export SIRIUS_PRE_SQL="${SIRIUS_PRE_SQL:-SET expression_evaluator_strategy = 'ast_jit'}"
+export SIRIUS_PRE_SQL="${SIRIUS_PRE_SQL:-SET pin_table_compression = true; \
+SET expression_evaluator_strategy = 'ast_jit'; \
+SET enable_dictionary_carrier = true}"
 
-# Fused decode-time filtering and late materialization, same gates and defaults
-# as run.sh (see docs/super-sirius/late-materialization.md). Late-mat is inert on
+# Fused decode-time filtering and late materialization default on, as in run.sh
+# (see docs/super-sirius/late-materialization.md). Late-mat is inert on
 # duckdb pins (the defer policy refuses non-parquet sources) but stays on for
 # parity; fused scan-filter engages on the compressed GPU pins.
-export SIRIUS_EXP_FUSED_SCAN_FILTER="${SIRIUS_EXP_FUSED_SCAN_FILTER:-1}"
-export SIRIUS_EXP_LATE_MAT="${SIRIUS_EXP_LATE_MAT:-1}"
-export SIRIUS_EXP_LATE_MAT_PIN_UNIQUE_COLS="${SIRIUS_EXP_LATE_MAT_PIN_UNIQUE_COLS:-c_custkey,n_name,n_nationkey}"
-export SIRIUS_EXP_LOWCARD_GROUPBY="${SIRIUS_EXP_LOWCARD_GROUPBY:-1}"
 
 echo "db        : $DB"
 echo "refresh   : $REFRESH"
 echo "libcudf   : ${CUDF_SO:-<pixi-provided>}"
-echo "plans     : $PLANS"
 echo "layout    : $LAYOUT"
 echo "config    : $CFG"
 echo "mode      : $MODE"
@@ -184,8 +182,7 @@ fi
 RC=0
 "${LAUNCHER[@]}" python3 test/tpch_performance/tpch_power_throughput.py \
   --sf "$SF" --input "$DB" --refresh-dir "$REFRESH" \
-  --mode "$MODE" --pin gpu --pin-compression \
-  --compression-plan-dir "$PLANS" \
+  --mode "$MODE" --pin gpu \
   --pin-layout "$LAYOUT" \
   --config "$CFG" \
   --warmup-pass "${EXTRA_ARGS[@]}" "$@" || RC=$?

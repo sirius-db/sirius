@@ -16,18 +16,21 @@
 
 #include <catch.hpp>
 #include <core_functions_extension.hpp>
-#include <cucascade/io/kvikio/kvikio_context.hpp>
 #include <duckdb/common/file_opener.hpp>
 #include <duckdb/common/file_system.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/client_context_state.hpp>
+#include <duckdb/main/prepared_statement.hpp>
+#include <duckdb/storage/external_file_cache/caching_file_system.hpp>
 #include <op/scan/iceberg_metadata_reader.hpp>
 #include <op/scan/parquet_delete_reader.hpp>
 #include <parquet_extension.hpp>
 #include <parquet_reader.hpp>
+#include <utils/local_ioctx.hpp>
 #include <utils/s3_backend.hpp>
 
 #include <algorithm>
+#include <array>
 #include <barrier>
 #include <chrono>
 #include <condition_variable>
@@ -38,6 +41,7 @@
 #include <future>
 #include <set>
 #include <thread>
+#include <utility>
 
 namespace {
 using namespace sirius::op::scan;
@@ -327,10 +331,10 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
 {
   delete_fixture f;
   f.write(10000);
-  auto io = std::make_shared<cucascade::io::kvikio_context>();
+  auto io = sirius::test::make_test_local_ioctx();
   iceberg_delete_discovery discovery;
   discovery.positional_delete_files.push_back(f.path);
-  auto result = load_delete_payload(*f.connection.context, "test-table", io, {}, discovery);
+  auto result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
   REQUIRE(result->positional_deletes.size() == 1);
   auto const& positions = result->positional_deletes.at("data.parquet");
   REQUIRE(positions.size() == 10000);
@@ -344,7 +348,7 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
       f.connection.Query("COPY (SELECT 'data.parquet' AS file_path, " + std::string(expression) +
                          " AS pos) TO '" + escaped + "' (FORMAT PARQUET)");
     REQUIRE_FALSE(written->HasError());
-    REQUIRE_THROWS(load_delete_payload(*f.connection.context, "test-table", io, {}, discovery));
+    REQUIRE_THROWS(load_delete_payload(*f.connection.context, "test-table", io, discovery));
   }
 }
 
@@ -412,7 +416,136 @@ class delete_remote_fs : public duckdb::FileSystem {
   bool OnDiskFile(duckdb::FileHandle&) override { return false; }
   std::string GetName() const override { return "delete-remote"; }
 };
+
+class footer_cache_probe_fs final : public delete_remote_fs {
+ public:
+  footer_cache_probe_fs(std::string const& path, bool bypass)
+    : delete_remote_fs(path), bypass_(bypass)
+  {
+  }
+
+  duckdb::optional<duckdb::timestamp_t> GetCacheValidUntil(duckdb::FileHandle&) override
+  {
+    if (bypass_) { return duckdb::timestamp_t::ninfinity(); }
+    return {};
+  }
+
+  bool CanHandleFile(std::string const& path) override
+  {
+    return path.starts_with("https://footer-cache-probe/");
+  }
+  bool IsManuallySet() override { return true; }
+  std::string GetName() const override { return "footer-cache-probe"; }
+  duckdb::vector<duckdb::OpenFileInfo> Glob(std::string const& path, duckdb::FileOpener*) override
+  {
+    return {duckdb::OpenFileInfo(path)};
+  }
+
+  void Read(duckdb::FileHandle& handle, void* buffer, int64_t count, duckdb::idx_t offset) override
+  {
+    {
+      std::lock_guard guard(mutex_);
+      reads.emplace_back(offset, count);
+    }
+    delete_remote_fs::Read(handle, buffer, count, offset);
+  }
+
+  std::vector<std::pair<duckdb::idx_t, int64_t>> reads;
+
+ private:
+  bool bypass_;
+  std::mutex mutex_;
+};
+
+int64_t cached_probe_bytes(duckdb::Connection& connection, std::string const& path)
+{
+  auto result = connection.Query(
+    "SELECT coalesce(sum(nr_bytes), 0)::BIGINT FROM duckdb_external_file_cache() WHERE path = '" +
+    path + "'");
+  REQUIRE_FALSE(result->HasError());
+  REQUIRE(result->RowCount() == 1);
+  return result->Collection().GetValue(0, 0).GetValue<int64_t>();
+}
 }  // namespace
+
+TEST_CASE("Footer cache deadline probe distinguishes exact reads from whole-file caching",
+          "[parquet_delete_reader][httpfs_efc_probe]")
+{
+  auto const bypass   = GENERATE(false, true);
+  auto const validate = GENERATE(false, true);
+  CAPTURE(bypass, validate);
+  delete_fixture f;
+  f.write(10000);
+  REQUIRE_FALSE(f.connection.Query("SET threads=1")->HasError());
+  REQUIRE_FALSE(f.connection.Query("SET enable_external_file_cache=true")->HasError());
+  REQUIRE_FALSE(f.connection
+                  .Query(std::string{"SET validate_external_file_cache="} +
+                         (validate ? "'VALIDATE_ALL'" : "'NO_VALIDATION'"))
+                  ->HasError());
+  auto fs                 = duckdb::make_uniq<footer_cache_probe_fs>(f.path, bypass);
+  auto& remote            = *fs;
+  remote.expected_context = f.connection.context.get();
+  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
+  f.path = "https://footer-cache-probe/deletes.parquet";
+  REQUIRE(duckdb::FileSystem::IsRemoteFile(f.path));
+  REQUIRE(remote.bytes.size() > 8);
+  REQUIRE(remote.bytes.size() < 2 * 1024 * 1024);
+
+  auto caching_fs = duckdb::CachingFileSystem::Get(*f.connection.context);
+  auto handle =
+    caching_fs.OpenFile(duckdb::OpenFileInfo{f.path}, duckdb::FileFlags::FILE_FLAGS_READ);
+  auto const offset = remote.bytes.size() - 8;
+  auto pin          = handle->Read(8, offset);
+  std::array<char, 8> trailer{};
+  pin.CopyTo(duckdb::data_ptr_cast(trailer.data()), trailer.size());
+  CHECK(std::string(trailer.data(), trailer.size()) == remote.bytes.substr(offset));
+  REQUIRE(remote.reads.size() == 1);
+  CHECK(remote.reads.front().first == (bypass ? offset : 0));
+  CHECK(remote.reads.front().second == (bypass ? 8 : int64_t(remote.bytes.size())));
+  CHECK(cached_probe_bytes(f.connection, f.path) == (bypass ? 0 : int64_t(remote.bytes.size())));
+  auto const identity = handle->GetFileHandle()->Stats();
+  if (bypass) {
+    REQUIRE(identity.cache_valid_until);
+    CHECK(*identity.cache_valid_until == duckdb::timestamp_t::ninfinity());
+  } else {
+    CHECK_FALSE(identity.cache_valid_until);
+  }
+  CHECK(remote.GetVersionTag(*handle->GetFileHandle()) == "1");
+  CHECK(remote.GetFileSize(*handle->GetFileHandle()) == int64_t(remote.bytes.size()));
+}
+
+TEST_CASE("Footer cache deadline probe preserves Parquet binding and delete identity checks",
+          "[parquet_delete_reader][httpfs_efc_probe]")
+{
+  auto const bypass = GENERATE(false, true);
+  CAPTURE(bypass);
+  delete_fixture f;
+  f.write(10000);
+  REQUIRE_FALSE(f.connection.Query("SET threads=1")->HasError());
+  REQUIRE_FALSE(f.connection.Query("SET enable_external_file_cache=true")->HasError());
+  REQUIRE_FALSE(f.connection.Query("SET validate_external_file_cache='NO_VALIDATION'")->HasError());
+  auto fs                 = duckdb::make_uniq<footer_cache_probe_fs>(f.path, bypass);
+  auto& remote            = *fs;
+  remote.expected_context = f.connection.context.get();
+  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
+  f.path = "https://footer-cache-probe/deletes.parquet";
+
+  auto prepared = f.connection.Prepare("SELECT pos FROM read_parquet('" + f.path + "')");
+  INFO((prepared->HasError() ? prepared->GetError() : ""));
+  REQUIRE_FALSE(prepared->HasError());
+  uint64_t rows = 0;
+  f.read({}, position_projection, [&](auto& chunk) { rows += chunk.size(); });
+  CHECK(rows == 10000);
+  CHECK(cached_probe_bytes(f.connection, f.path) == (bypass ? 0 : int64_t(remote.bytes.size())));
+  REQUIRE_THROWS_WITH(f.read(
+                        {},
+                        [&](auto const&, uint64_t) {
+                          ++remote.generation;
+                          return std::vector<uint64_t>{0};
+                        },
+                        [](auto&) { FAIL("replacement must be rejected before consuming rows"); }),
+                      Catch::Matchers::ContainsSubstring("object changed"));
+}
 
 TEST_CASE("Remote Parquet deletes honor read-ahead settings with one decode worker",
           "[parquet_delete_reader][remote]")
@@ -494,10 +627,10 @@ TEST_CASE("Remote Parquet deletes preserve caller context and native filesystem 
   f.path = "delete-remote://bucket/deletes.parquet";
   SECTION("versioned remote object") {}
   SECTION("unversioned remote object remains readable") { remote.versioned = false; }
-  auto io = std::make_shared<cucascade::io::kvikio_context>();
+  auto io = sirius::test::make_test_local_ioctx();
   iceberg_delete_discovery discovery;
   discovery.positional_delete_files.push_back(f.path);
-  auto result = load_delete_payload(*f.connection.context, "remote-table", io, {}, discovery);
+  auto result = load_delete_payload(*f.connection.context, "remote-table", io, discovery);
   REQUIRE(result->positional_deletes.at("data.parquet").size() == 10000);
   REQUIRE(remote.live_handles == 0);
 }
@@ -596,10 +729,10 @@ TEST_CASE("HTTP Parquet position deletes match SQL read_parquet", "[.][parquet_d
   auto expected = baseline->Fetch();
   REQUIRE(expected);
   REQUIRE(expected->GetValue(0, 0).GetValue<int64_t>() == 10000);
-  auto io = std::make_shared<cucascade::io::kvikio_context>();
+  auto io = sirius::test::make_test_local_ioctx();
   iceberg_delete_discovery discovery;
   discovery.positional_delete_files.push_back(f.path);
-  auto result = load_delete_payload(*f.connection.context, "remote-table", io, {}, discovery);
+  auto result           = load_delete_payload(*f.connection.context, "remote-table", io, discovery);
   auto const& positions = result->positional_deletes.at("data.parquet");
   REQUIRE(positions.size() == 10000);
   int64_t sum = 0;
@@ -663,12 +796,10 @@ TEST_CASE("S3 Parquet position deletes match SQL and enforce credentials", "[.][
   REQUIRE(expected->GetValue(0, 0).GetValue<int64_t>() == 10000);
   auto expected_sum = expected->GetValue(1, 0).GetValue<int64_t>();
 
-  auto io = std::make_shared<cucascade::io::kvikio_context>();
+  auto io = sirius::test::make_test_local_ioctx();
   iceberg_delete_discovery discovery;
   discovery.positional_delete_files.push_back(uri);
-  auto read = [&] {
-    return load_delete_payload(*f.connection.context, "s3-table", io, {}, discovery);
-  };
+  auto read = [&] { return load_delete_payload(*f.connection.context, "s3-table", io, discovery); };
   auto result           = read();
   auto const& positions = result->positional_deletes.at("data.parquet");
   REQUIRE(positions.size() == 10000);
@@ -709,7 +840,7 @@ TEST_CASE("S3 Parquet position deletes match SQL and enforce credentials", "[.][
   configure_session(good, credential);
   configure_session(bad, "intentionally-invalid-test-secret");
   auto read_connection = [&](duckdb::Connection& con) {
-    return load_delete_payload(*con.context, "s3-table", io, {}, discovery);
+    return load_delete_payload(*con.context, "s3-table", io, discovery);
   };
   good.BeginTransaction();
   auto warmed = read_connection(good);

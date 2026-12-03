@@ -22,6 +22,7 @@
 
 #include <format>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace sirius::log {
@@ -60,11 +61,19 @@ class duckdb_sink final : public sink {
   // DuckDB owns the level; nothing to set here.
   void set_level(level) override {}
 
+  // DuckDB decides per record, and can be (re)enabled at any time with `CALL enable_logging()`,
+  // so cuCascade's gate must let everything through rather than mirror a snapshot.
+  [[nodiscard]] std::optional<level> min_accepted_level() const override { return std::nullopt; }
+
   [[nodiscard]] bool should_log(level lvl) const override
   {
     // The sink can outlive the db (process-wide, no teardown hook), so it holds a
     // weak ref and re-locks each call: lock() is a cheap refcount bump, not a db
     // lock, and yields null once the db is gone — making the call a safe no-op.
+    // Known race: if the last other reference is dropped while a call holds this
+    // one, ~DatabaseInstance runs on the logging thread. When that thread is one
+    // the teardown joins (a cuCascade reactor, a Sirius worker), the join fails:
+    // std::terminate or a use-after-free. DuckDB has no close hook to detach first.
     auto db = _db.lock();
     if (!db) { return false; }
     return duckdb::Logger::Get(*db).ShouldLog(log_type, to_duckdb_level(lvl));

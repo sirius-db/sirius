@@ -15,6 +15,9 @@ vcpkg_from_github(
   static-cuda-math.patch
   disable-openmp.patch
   fix-host-refine-template-arguments.patch
+  exclude-sources.patch
+  # Unfiltered brute-force search no longer links cuSPARSE.
+  split-filtered-brute-force.patch
   HEAD_REF
   main)
 
@@ -63,13 +66,14 @@ vcpkg_from_github(
 
 # cutlass 4.1.0 pinned via cpp/cmake/patches/cutlass_override.json
 # (header-only).
+set(CUTLASS_VERSION 4.1.0)
 vcpkg_from_github(
   OUT_SOURCE_PATH
   CUTLASS_PATH
   REPO
   NVIDIA/cutlass
   REF
-  v4.1.0
+  v${CUTLASS_VERSION}
   SHA512
   a8c2cdf772ea3b1a35bfc948ca70240477d6e8ee004ae9e487275a7b35e40424b2820396cbc827482ddb75172fcdf56372ea0d4d96ae6f3253369bd315de3ce6
   HEAD_REF
@@ -104,6 +108,11 @@ vcpkg_replace_string(
   "set_target_properties(spdlog::spdlog PROPERTIES POSITION_INDEPENDENT_CODE ON)"
 )
 
+# zstd device code on CUDA 12 too (RAPIDS uses LZ4 there); needs a CUDA 12.4+
+# driver, below the 12.8 floor.
+vcpkg_replace_string("${SOURCE_PATH}/cpp/cmake/modules/ConfigureCUDA.cmake"
+                     "TUNE_FOR rapids" "TUNE_FOR size")
+
 # Sirius uses the existing brute-force and IVF-Flat kernels. Skip cuVS's
 # optional cuTile generation so distribution builds need no cuda.tile package.
 vcpkg_replace_string(
@@ -111,6 +120,17 @@ vcpkg_replace_string(
   "  find_package(CUDAToolkit REQUIRED)"
   "  if(CUVS_DISABLE_CUTILE)\n    message(STATUS \"cuTile kernels disabled for the Sirius vcpkg port\")\n    set(_CUTILE_SETUP_OK FALSE PARENT_SCOPE)\n    return()\n  endif()\n\n  find_package(CUDAToolkit REQUIRED)"
 )
+
+# Sirius only uses brute-force and IVF-Flat search (src/cuda/vss/). Skip the
+# sources of other algorithms; update this list when using more cuVS APIs.
+set(CUVS_EXCLUDED_SOURCES
+    "^src/cluster/(agglomerative|gmm_|single_linkage|spectral)"
+    "^src/core/(bloom_filter|roaring)"
+    "^src/distance/(kde|sparse_distance)"
+    "^src/neighbors/(all_neighbors|ball_cover|brute_force_serialize|cagra|composite/|detail/cagra/|dynamic_batching|epsilon_neighborhood|iface/|ivf_pq|ivf_rabitq|ivf_sq|nn_descent|refine/|roaring_bitmap_filter|scann/|sparse_brute_force|tiered_index|vamana)"
+    "^src/(preprocessing|stats)/"
+    "^generated_kernels/(cagra|ivf_pq|ivf_rabitq|ivf_sq)/")
+list(JOIN CUVS_EXCLUDED_SOURCES "|" CUVS_EXCLUDE_SOURCES_REGEX)
 
 # cuVS consumes RTCX, which is installed by the cuDF port and declared as a
 # direct manifest dependency below. Static link forces BUILD_TESTS/
@@ -137,6 +157,7 @@ vcpkg_cmake_configure(
   -DDISABLE_OPENMP=ON
   -DCUVS_NVTX=OFF
   -DCUVS_DISABLE_CUTILE=ON
+  "-DCUVS_EXCLUDE_SOURCES_REGEX=${CUVS_EXCLUDE_SOURCES_REGEX}"
   "-DCMAKE_CUDA_ARCHITECTURES=${VCPKG_CUDA_ARCHITECTURES}"
   -DCMAKE_CUDA_RUNTIME_LIBRARY=Static
   # GCC 15 diagnoses RAFT's error.hpp snprintf buffer sizing under cuVS -Werror.
@@ -165,3 +186,36 @@ file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/include")
 file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/share")
 
 vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/LICENSE")
+
+# CUTLASS kernels compiled into cuVS, and code cuVS adapts from other projects.
+include(
+  "${CMAKE_CURRENT_LIST_DIR}/../../../cmake/sirius-third-party-component.cmake")
+sirius_third_party_component(
+  "${CURRENT_PACKAGES_DIR}/share/${PORT}/third_party/cutlass"
+  NAME
+  "CUTLASS"
+  VERSION
+  "${CUTLASS_VERSION}"
+  LICENSE
+  "BSD-3-Clause"
+  HOMEPAGE
+  "https://github.com/NVIDIA/cutlass"
+  FILES
+  "${CUTLASS_PATH}/LICENSE.txt")
+file(
+  GLOB thirdparty_licenses
+  LIST_DIRECTORIES false
+  "${SOURCE_PATH}/thirdparty/LICENSES/*")
+list(SORT thirdparty_licenses)
+sirius_third_party_component(
+  "${CURRENT_PACKAGES_DIR}/share/${PORT}/third_party/cuvs-derived"
+  NAME
+  "Code adapted in cuVS"
+  VERSION
+  "${VERSION}"
+  LICENSE
+  "MIT AND BSD-3-Clause AND Apache-2.0"
+  HOMEPAGE
+  "https://github.com/rapidsai/cuvs/tree/v${VERSION}/thirdparty"
+  FILES
+  ${thirdparty_licenses})

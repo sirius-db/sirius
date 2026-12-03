@@ -20,20 +20,21 @@
 #include "sirius_config.hpp"
 
 #include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/unique_count.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <algorithm>
-#include <cctype>
-#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,15 +42,6 @@
 namespace sirius::late_mat {
 
 namespace {
-
-std::string lowered(std::string_view s)
-{
-  std::string out{s};
-  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return out;
-}
 
 /// Host value of an integer scalar, widened into the probe's common domain.
 /// Returns nullopt for anything the probe must not interpret — an invalid
@@ -88,53 +80,14 @@ std::optional<__int128_t> integer_scalar_value(cudf::scalar const& s, ::cuda::st
 
 }  // namespace
 
-std::vector<bool> pin_unique_probe_selection(std::span<std::string const> column_names)
+std::vector<std::size_t> exact_retention_priority(std::span<cudf::data_type const> types)
 {
-  std::vector<bool> selected(column_names.size(), false);
-
-  char const* raw = std::getenv("SIRIUS_EXP_LATE_MAT_PIN_UNIQUE_COLS");
-  if (raw == nullptr || raw[0] == '\0') { return selected; }
-  std::string const spec = lowered(raw);
-  if (spec == "0" || spec == "none" || spec == "off") { return selected; }
-
-  if (spec == "all") {
-    selected.assign(column_names.size(), true);
-    return selected;
-  }
-
-  // Comma-separated names. An entry that matches nothing is not an error — a
-  // single setting is meant to cover a suite of pins over different tables.
-  std::size_t pos = 0;
-  while (pos <= spec.size()) {
-    auto const comma = spec.find(',', pos);
-    auto const end   = comma == std::string::npos ? spec.size() : comma;
-    std::string_view wanted{spec.data() + pos, end - pos};
-    while (!wanted.empty() && std::isspace(static_cast<unsigned char>(wanted.front()))) {
-      wanted.remove_prefix(1);
-    }
-    while (!wanted.empty() && std::isspace(static_cast<unsigned char>(wanted.back()))) {
-      wanted.remove_suffix(1);
-    }
-    if (!wanted.empty()) {
-      for (std::size_t i = 0; i < column_names.size(); ++i) {
-        if (lowered(column_names[i]) == wanted) { selected[i] = true; }
-      }
-    }
-    if (comma == std::string::npos) { break; }
-    pos = comma + 1;
-  }
-  return selected;
-}
-
-std::vector<bool> pin_unique_automatic_selection(std::vector<bool> const& explicitly_selected,
-                                                 bool prove_unique_keys)
-{
-  std::vector<bool> automatic(explicitly_selected.size(), false);
-  if (!prove_unique_keys) { return automatic; }
-  for (std::size_t i = 0; i < explicitly_selected.size(); ++i) {
-    automatic[i] = !explicitly_selected[i];
-  }
-  return automatic;
+  std::vector<std::size_t> priority(types.size());
+  std::iota(priority.begin(), priority.end(), std::size_t{0});
+  std::stable_partition(priority.begin(), priority.end(), [&](std::size_t c) {
+    return cudf::is_integral_not_bool(types[c]);
+  });
+  return priority;
 }
 
 std::size_t exact_uniqueness_byte_cap(std::uint64_t configured_bytes,
@@ -179,13 +132,12 @@ std::optional<bool> exact_distinct_over_chunks(std::span<cudf::column_view const
   return static_cast<std::int64_t>(distinct) == total_rows;
 }
 
-unique_probe::unique_probe(std::vector<bool> selected, std::vector<bool> const& automatic)
+unique_probe::unique_probe(std::vector<bool> selected)
 {
   _columns.resize(selected.size());
   for (std::size_t i = 0; i < selected.size(); ++i) {
     _columns[i].observed  = selected[i];
     _columns[i].candidate = selected[i];
-    _columns[i].automatic = selected[i] && i < automatic.size() && automatic[i];
     if (selected[i]) { ++_live_candidates; }
   }
 }
@@ -240,6 +192,80 @@ void unique_probe::observe(cudf::table_view const& chunk,
     }
   };
 
+  // The bytes of @p values that a sort reads, or nothing for a type whose size is not known here.
+  // A string's are the characters of its own rows, between its first and last offsets:
+  // strings_column_view::chars_size counts the whole column's, whatever part of it a view covers.
+  auto const value_bytes = [&](cudf::column_view const& values) -> std::optional<std::size_t> {
+    auto const rows = static_cast<std::size_t>(values.size());
+    if (cudf::is_fixed_width(values.type())) { return rows * cudf::size_of(values.type()); }
+    if (values.type().id() != cudf::type_id::STRING) { return std::nullopt; }
+    auto const offsets = cudf::strings_column_view{values}.offsets();
+    auto const offset  = [&](cudf::size_type row) {
+      return integer_scalar_value(*cudf::get_element(offsets, values.offset() + row, stream),
+                                  stream);
+    };
+    auto const begin = offset(0);
+    auto const end   = offset(values.size());
+    if (!begin || !end || *end < *begin) { return std::nullopt; }
+    return static_cast<std::size_t>(*end - *begin) + (rows + 1) * sizeof(std::int64_t);
+  };
+
+  // Whether @p values, a chunk of column @p i or its first rows, hold no value twice. The column
+  // is dropped where they do, and where that cannot be told.
+  //
+  // Counted off SORTEDNESS, never off a hash set. cuco's open-addressing
+  // extent is bounded, and a pinned chunk is sized in GIGABYTES: at SF1000 an
+  // `orders` chunk overruns "requested extent divided by load factor exceeds
+  // maximum representable value" and takes the whole pin down with it. Over
+  // sorted values, counting consecutive runs IS the exact distinct count and
+  // costs one pass.
+  auto const holds_no_repeat = [&](std::size_t i, cudf::column_view const& values) {
+    cudf::size_type distinct = 0;
+    try {
+      std::unique_ptr<cudf::table> sorted_copy;
+      cudf::column_view sorted = values;
+      if (!cudf::is_sorted(cudf::table_view{{values}}, {cudf::order::ASCENDING}, {}, stream)) {
+        // Most columns of a fact table are unsorted and repeat values, so sort this one chunk:
+        // a repeat refuses the column here, before the exact stage retains any of its values.
+        // The sort is optional. A pin that cannot spare the memory for it loses this proof,
+        // never the pin itself.
+        auto const bytes = value_bytes(values);
+        if (!bytes) {
+          drop(i, "the size of a chunk to sort is not known");
+          return false;
+        }
+        if (try_reserve_sort_memory && !try_reserve_sort_memory(*bytes * sort_scratch_factor)) {
+          drop(i, "no GPU memory reserved for sorting a chunk");
+          return false;
+        }
+        sorted_copy = cudf::sort(cudf::table_view{{values}}, {cudf::order::ASCENDING}, {}, stream);
+        sorted      = sorted_copy->view().column(0);
+      }
+      distinct = cudf::unique_count(
+        sorted, cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID, stream);
+    } catch (std::exception const& e) {
+      drop(i, std::string{"the check failed: "} + e.what());
+      return false;
+    }
+    if (distinct != values.size()) {
+      drop(i, "a chunk repeats a value");
+      return false;
+    }
+    return true;
+  };
+
+  // Whether column @p i's chunk @p values holds no value twice. Most columns of a big table hold
+  // few values and repeat one within their first rows, so those rows are judged first: such a
+  // column then costs a sort of them, in time and in memory, and not of a chunk of gigabytes.
+  auto const chunk_is_distinct = [&](std::size_t i, cudf::column_view const& values) {
+    if (static_cast<std::size_t>(values.size()) >= 2 * chunk_screen_rows) {
+      auto const first_rows =
+        cudf::slice(values, {0, static_cast<cudf::size_type>(chunk_screen_rows)}, stream).front();
+      if (!holds_no_repeat(i, first_rows)) { return false; }
+    }
+    return holds_no_repeat(i, values);
+  };
+
   for (std::size_t i = 0; i < _columns.size() && _live_candidates > 0; ++i) {
     if (!_columns[i].candidate) { continue; }
     auto const col = chunk.column(static_cast<cudf::size_type>(i));
@@ -253,77 +279,57 @@ void unique_probe::observe(cudf::table_view const& chunk,
       continue;
     }
     if (!cudf::is_integral_not_bool(col.type())) {
-      // Out of the cheap stage's reach, not out of the running: the exact check
-      // sorts whatever cuDF can sort. An automatic column is not worth that sort.
-      if (_columns[i].automatic) {
-        drop(i, "observed automatically and not an integer");
+      // Out of the cheap stage's reach: only the exact stage can settle such a column. Every
+      // column of a pin is observed, and the exact stage's sort is not worth paying on a big
+      // table's non-integer columns, so one stays in the running without further ado only while
+      // its table is small: a dimension's name column, say, which can prove a group-by-rowid ride
+      // (q5, q9 and q10 group by nation.n_name). The cap is on rows seen so far.
+      //
+      // Past it only a string column stays, and only while each of its chunks holds no value
+      // twice: a big dimension's second identifier, such as TPC-DS customer.c_customer_id. A
+      // fact table's flags and modes repeat within their first chunk, which ends their chances
+      // with one sort and no retained values. A nested column is never worth it: the exact stage
+      // cannot judge one.
+      _columns[i].observed_rows += static_cast<std::size_t>(col.size());
+      if (cudf::is_nested(col.type())) {
+        drop(i, "nested");
         continue;
+      }
+      if (_columns[i].observed_rows > small_table_max_rows) {
+        if (col.type().id() != cudf::type_id::STRING) {
+          drop(i, "neither an integer nor a string, and past the small-table row cap");
+          continue;
+        }
+        if (!_columns[i].exact_available) {
+          drop(i, "a string past the small-table row cap that the exact stage cannot settle");
+          continue;
+        }
+        if (!chunk_is_distinct(i, col)) { continue; }
       }
       _columns[i].cheap_undecidable = true;
       continue;
     }
 
-    // Counted off SORTEDNESS, never off a hash set. cuco's open-addressing
-    // extent is bounded, and a pinned chunk is sized in GIGABYTES: at SF1000 an
-    // `orders` chunk overruns "requested extent divided by load factor exceeds
-    // maximum representable value" and takes the whole pin down with it. Over
-    // sorted values, counting consecutive runs IS the exact distinct count and
-    // costs one pass.
-    std::unique_ptr<cudf::table> sorted_copy;
-    cudf::column_view sorted_col = col;
-    cudf::size_type distinct     = 0;
+    // With the exact stage out of reach, a column can only be proven by chunks whose ranges
+    // never overlap, so a chunk that overlaps an earlier one ends its chances and is not worth
+    // sorting.
     std::optional<range> early_range;
-    try {
-      // With the exact stage out of reach, an automatic column can only be proven by chunks whose
-      // ranges never overlap, so a chunk that overlaps an earlier one ends its chances and is not
-      // worth sorting.
-      if (_columns[i].automatic && !_columns[i].exact_available) {
-        early_range = chunk_range(col);
-        if (!early_range) {
-          drop(i, "its range cannot be read and the exact stage cannot settle it");
-          continue;
-        }
-        auto const overlaps = std::any_of(
-          _columns[i].ranges.begin(), _columns[i].ranges.end(), [&](range const& earlier) {
-            return earlier.min <= early_range->max && early_range->min <= earlier.max;
-          });
-        if (overlaps) {
-          drop(i, "its chunks overlap in range and the exact stage cannot settle it");
-          continue;
-        }
+    if (!_columns[i].exact_available) {
+      early_range = chunk_range(col);
+      if (!early_range) {
+        drop(i, "its range cannot be read and the exact stage cannot settle it");
+        continue;
       }
-      if (!cudf::is_sorted(cudf::table_view{{col}}, {cudf::order::ASCENDING}, {}, stream)) {
-        // Unsorted says nothing either way — leave it to the exact stage, unless
-        // the column was observed automatically. Most columns of a fact table are
-        // unsorted and repeat values, so an automatic column sorts this one chunk
-        // instead: a repeat refuses it here, before the exact stage retains any of
-        // its values.
-        if (!_columns[i].automatic) {
-          _columns[i].cheap_undecidable = true;
-          continue;
-        }
-        // The sort is optional. A pin that cannot spare the memory for it loses this proof,
-        // never the pin itself.
-        if (try_reserve_sort_memory &&
-            !try_reserve_sort_memory(static_cast<std::size_t>(col.size()) *
-                                     cudf::size_of(col.type()) * sort_scratch_factor)) {
-          drop(i, "no GPU memory reserved for sorting a chunk");
-          continue;
-        }
-        sorted_copy = cudf::sort(cudf::table_view{{col}}, {cudf::order::ASCENDING}, {}, stream);
-        sorted_col  = sorted_copy->view().column(0);
+      auto const overlaps = std::any_of(
+        _columns[i].ranges.begin(), _columns[i].ranges.end(), [&](range const& earlier) {
+          return earlier.min <= early_range->max && early_range->min <= earlier.max;
+        });
+      if (overlaps) {
+        drop(i, "its chunks overlap in range and the exact stage cannot settle it");
+        continue;
       }
-      distinct = cudf::unique_count(
-        sorted_col, cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID, stream);
-    } catch (std::exception const& e) {
-      drop(i, std::string{"the check failed: "} + e.what());
-      continue;
     }
-    sorted_copy.reset();
-    if (distinct != col.size()) {
-      drop(i, "a chunk repeats a value");
-      continue;
-    }
+    if (!chunk_is_distinct(i, col)) { continue; }
 
     auto const observed_range = early_range ? early_range : chunk_range(col);
     if (!observed_range) {

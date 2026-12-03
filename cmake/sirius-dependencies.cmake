@@ -11,14 +11,20 @@ find_package(raft REQUIRED CONFIG) # raft must be found before cuvs
 find_package(cuvs REQUIRED CONFIG)
 find_package(spdlog REQUIRED CONFIG)
 find_package(yaml-cpp REQUIRED CONFIG)
-# CRoaring decodes Iceberg Puffin deletion vectors (portable Roaring). Host-side
-# only; the same library duckdb-iceberg uses for the same blob, so the two
-# readers agree by construction.
+# CRoaring is the reference for Iceberg Puffin deletion vectors (portable
+# Roaring) and the library duckdb-iceberg decodes them with. The Sirius reader
+# parses the format itself; the unit tests check it against CRoaring.
 find_package(roaring REQUIRED CONFIG)
 find_package(absl REQUIRED CONFIG)
+find_package(utf8proc REQUIRED CONFIG)
 find_package(PkgConfig REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(ZLIB REQUIRED)
+if(VCPKG_BUILD)
+  find_package(nixl 1.5.2 EXACT CONFIG REQUIRED)
+else()
+  include(${CMAKE_CURRENT_LIST_DIR}/sirius-nixl-build.cmake)
+endif()
 
 # The static vcpkg build only exports cuvs::cuvs_static; shared cuvs packages
 # already provide cuvs::cuvs. Provide the canonical name when it is missing so
@@ -62,9 +68,10 @@ if(VCPKG_BUILD)
   find_package(cuco CONFIG REQUIRED)
 else()
   include(FetchContent)
+  set(_cuco_ref 4b26118c99866221f99f35f4e3bc74afdbe063bc)
   FetchContent_Declare(
     cuco
-    URL https://github.com/NVIDIA/cuCollections/archive/4b26118c99866221f99f35f4e3bc74afdbe063bc.tar.gz
+    URL https://github.com/NVIDIA/cuCollections/archive/${_cuco_ref}.tar.gz
     URL_HASH
       SHA256=cfff0dfe8552ca2a8e3c53d04c26ab4d95364d14c159aaf8a37b3971b78b609d
     SOURCE_SUBDIR do-not-build FIND_PACKAGE_ARGS CONFIG)
@@ -74,26 +81,11 @@ else()
     add_library(cuco::cuco INTERFACE IMPORTED)
     set_target_properties(cuco::cuco PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
                                                 "${cuco_SOURCE_DIR}/include")
+    set(SIRIUS_CUCO_SOURCE_DIR "${cuco_SOURCE_DIR}")
+    if(NOT FETCHCONTENT_SOURCE_DIR_CUCO)
+      set(SIRIUS_CUCO_SOURCE_REF "${_cuco_ref}")
+    endif()
   endif()
-endif()
-
-# CTrack is retained as an opt-in profiling dependency.
-if(BUILD_WITH_CTRACK)
-  # --- ctrack (profiling instrumentation) --- #
-  include(FetchContent)
-  FetchContent_Declare(
-    ctrack
-    GIT_REPOSITORY https://github.com/Compaile/ctrack.git
-    GIT_TAG 6dfa9b0eef26507cfa9bc17ae4d817ab011a28f5 # v1.1.0
-    SOURCE_SUBDIR do-not-build)
-  FetchContent_MakeAvailable(ctrack)
-  if(NOT TARGET ctrack::ctrack)
-    add_library(ctrack::ctrack INTERFACE IMPORTED)
-    set_target_properties(
-      ctrack::ctrack PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
-                                "${ctrack_SOURCE_DIR}/include")
-  endif()
-
 endif()
 
 if(VCPKG_BUILD)
@@ -102,15 +94,19 @@ if(VCPKG_BUILD)
       "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib/pkgconfig:${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/pkgconfig:$ENV{PKG_CONFIG_PATH}"
   )
 endif()
-pkg_check_modules(NUMA REQUIRED IMPORTED_TARGET numa)
 pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
-if(VCPKG_BUILD)
-  # The CMake target includes curl's private static dependencies.
-  find_package(CURL CONFIG REQUIRED)
-  set(SIRIUS_CURL_TARGET CURL::libcurl)
-else()
-  pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
-  set(SIRIUS_CURL_TARGET PkgConfig::CURL)
+# The engine no longer calls libcurl (cuCascade's REST transport is io_uring
+# based); only the S3 test fixture uploader (test/cpp/utils/s3_backend.cpp)
+# does.
+if(SIRIUS_BUILD_TESTS)
+  if(VCPKG_BUILD)
+    # The CMake target includes curl's private static dependencies.
+    find_package(CURL CONFIG REQUIRED)
+    set(SIRIUS_CURL_TARGET CURL::libcurl)
+  else()
+    pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+    set(SIRIUS_CURL_TARGET PkgConfig::CURL)
+  endif()
 endif()
 
 if(VCPKG_BUILD)
@@ -163,6 +159,40 @@ endif()
 # the SIRIUS_NVTX_DOMAIN_NAME compile definition both include trees consume.
 set(SIRIUS_NVTX_DOMAIN_NAME "${PROJECT_NAME}")
 
+# Meld's execution units in place of a pipeline's operators (src/meld). All of
+# Meld, not just the decoders Simpatico takes, so it turns Simpatico's Meld
+# decoders on as well, which then link the MeldDecoderCompiler built here rather
+# than building their own. Off by default; the default pixi environment has the
+# MLIR and Arrow it needs.
+option(SIRIUS_ENABLE_MELD_UNITS "Run pipelines through Meld's execution units"
+       OFF)
+if(SIRIUS_ENABLE_MELD_UNITS)
+  if(NOT EXISTS "${SIMPATICO_MELD_SOURCE_DIR}/CMakeLists.txt")
+    message(
+      FATAL_ERROR
+        "SIRIUS_ENABLE_MELD_UNITS needs SIMPATICO_MELD_SOURCE_DIR to name Meld's "
+        "source tree; '${SIMPATICO_MELD_SOURCE_DIR}' is not one")
+  endif()
+  set(SIMPATICO_ENABLE_MELD
+      ON
+      CACHE BOOL "Build Meld's decoders beside the NVRTC JIT" FORCE)
+  block(PROPAGATE SIRIUS_MELD_INCLUDE_DIRS)
+  # Meld is C++20, and the 17 cached for DuckDB would otherwise win over it.
+  set(CMAKE_CXX_STANDARD 20)
+  set(MELD_INCLUDE_TESTS OFF)
+  set(MELD_BUILD_APPS OFF)
+  add_subdirectory("${SIMPATICO_MELD_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/meld"
+                   EXCLUDE_FROM_ALL)
+  # Meld names its headers, and MLIR's, for the whole of its tree rather than
+  # for its targets.
+  get_directory_property(
+    SIRIUS_MELD_INCLUDE_DIRS DIRECTORY "${SIMPATICO_MELD_SOURCE_DIR}"
+                                       INCLUDE_DIRECTORIES)
+  endblock()
+  message(
+    STATUS "Sirius: Meld's execution units from ${SIMPATICO_MELD_SOURCE_DIR}")
+endif()
+
 # Simpatico GPU compression engine Tests disabled here — run them via the
 # standalone simpatico_codegen build. Benchmark harness
 # (compress_with_plan_benchmark) is built by default.
@@ -184,7 +214,4 @@ if(VCPKG_BUILD)
   endif()
 endif()
 
-# Rust telemetry instrumentation (C++ FFI via Corrosion)
-add_subdirectory(rust/crates/telemetry/bridge)
-
-find_package(kvikio REQUIRED CONFIG)
+add_subdirectory(rust)

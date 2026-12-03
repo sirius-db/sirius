@@ -14,17 +14,11 @@
  * limitations under the License.
  */
 
-#include "operator/partition_test_utils.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <catch.hpp>
 #include <cucascade/data/data_repository_manager.hpp>
-#include <helper/logical_type.hpp>
-#include <op/sirius_physical_column_data_scan.hpp>
-#include <op/sirius_physical_delim_join.hpp>
 #include <op/sirius_physical_operator.hpp>
-#include <op/sirius_physical_operator_type.hpp>
-#include <op/sirius_physical_partition.hpp>
 #include <pipeline/repository_wiring.hpp>
 #include <pipeline/sirius_pipeline.hpp>
 
@@ -33,9 +27,6 @@
 
 using sirius::op::MemoryBarrierType;
 using sirius::op::sirius_physical_operator;
-using sirius::op::sirius_physical_partition;
-using sirius::op::sirius_physical_right_delim_join;
-using sirius::op::SiriusPhysicalOperatorType;
 using sirius::pipeline::materialize_repository_wiring;
 using sirius::pipeline::repository_wiring;
 using sirius::pipeline::sirius_pipeline;
@@ -166,9 +157,8 @@ TEST_CASE("materialize: explicit source op (5-arg-style) records fanout on the s
   wiring_test_env env;
   cucascade::shared_data_repository_manager mgr;
 
-  // Pipeline whose sink is a delim-join-style composite — the actual emitter is a
-  // sub-operator, not the pipeline's sink. The descriptor carries the explicit
-  // source_op, so add_next_port_after_sink should land on it instead of on the sink.
+  // The descriptor names a source_op other than the pipeline's sink, so
+  // add_next_port_after_sink should land on it instead of on the sink.
   sirius::op::test_physical_operator pipeline_sink;
   sirius::op::test_physical_operator sub_emitter;
   auto src_pipeline = build_pipeline(env, &pipeline_sink, {}, /*pipeline_id=*/0);
@@ -241,59 +231,117 @@ TEST_CASE("materialize: multiple wirings to the same destination attach distinct
   CHECK(default_port->repo != build_port->repo);  // Each port has its own repo.
 }
 
-TEST_CASE("materialize: delim join destinations use the generic path with no sibling side effects",
+namespace {
+
+class finishable_pipeline : public sirius_pipeline {
+ public:
+  using sirius_pipeline::sirius_pipeline;
+  bool is_pipeline_finished() const override { return finished; }
+  bool finished = false;
+};
+
+}  // namespace
+
+TEST_CASE("spill order puts the repositories whose consumer runs latest first",
           "[repository_wiring][materializer]")
 {
-  // A delim join is a fan-out source, not a wiring destination; the materializer does not
-  // special-case RIGHT/LEFT delim joins: no extra port is grafted onto a partition_join sibling,
-  // and a LEFT delim join does not throw. If a delim join ever appears as a destination's first
-  // operator, it is wired exactly like any other operator.
   wiring_test_env env;
   cucascade::shared_data_repository_manager mgr;
-  duckdb::vector<sirius::logical_type> empty_types;
-
-  sirius::op::test_physical_operator source_sink;
-  auto src_pipeline = build_pipeline(env, &source_sink, {}, /*pipeline_id=*/0);
-
-  auto dummy_join =
-    duckdb::make_uniq<sirius::op::test_physical_operator>(SiriusPhysicalOperatorType::INVALID,
-                                                          empty_types,
-                                                          /*estimated_cardinality=*/0);
-  dummy_join->children.push_back(duckdb::make_uniq<sirius::op::test_physical_operator>(
-    SiriusPhysicalOperatorType::INVALID, empty_types, 0));
-  dummy_join->children.push_back(duckdb::make_uniq<sirius::op::test_physical_operator>(
-    SiriusPhysicalOperatorType::INVALID, empty_types, 0));
-
-  auto right_delim = duckdb::make_uniq<sirius_physical_right_delim_join>(
-    empty_types,
-    std::move(dummy_join),
-    duckdb::vector<duckdb::const_reference<sirius_physical_operator>>{},
-    /*estimated_cardinality=*/0,
-    duckdb::optional_idx());
-
-  // The fanout target needs only a single-destination routing specification.
-  auto partition_join = duckdb::make_uniq<sirius_physical_partition>(
-    empty_types, 0, sirius::test::operator_utils::single_partition_spec());
-  right_delim->partition_join = partition_join.get();
-
-  sirius::op::test_physical_operator unused_sink;
-  auto dest_pipeline = build_pipeline(env, &unused_sink, {right_delim.get()}, /*pipeline_id=*/1);
-
-  std::vector<repository_wiring> wirings = {{std::string_view{"build"},
-                                             MemoryBarrierType::FULL,
-                                             &source_sink,
-                                             src_pipeline,
-                                             dest_pipeline}};
-
-  // Must not throw (the LEFT-delim "should never be a source" invariant is gone), and the port
-  // lands only on the destination's operators[0].
+  std::vector<std::shared_ptr<finishable_pipeline>> p;
+  std::vector<sirius::op::test_physical_operator> sinks(5);
+  sirius::op::test_physical_operator partition_op;
+  sirius::op::test_physical_operator join_op;
+  // Scheduler priorities, lower runs first: the probe producer runs before the build producer.
+  std::vector<sirius::exec::queue_priority> const priorities = {0, 1, 3, 2, 4};
+  for (size_t i = 0; i < sinks.size(); ++i) {
+    auto pipeline = std::make_shared<finishable_pipeline>(env.build_ctx);
+    sirius_pipeline_build_state build_state;
+    build_state.set_pipeline_sink(*pipeline, &sinks[i], /*pipeline_idx=*/0);
+    if (i == 1) { build_state.add_pipeline_operator(*pipeline, partition_op); }
+    if (i == 4) { build_state.add_pipeline_operator(*pipeline, join_op); }
+    pipeline->set_pipeline_id(i);
+    pipeline->set_priority(priorities[i]);
+    p.push_back(pipeline);
+    env.pipelines.push_back(pipeline);
+  }
+  // 0 scan -> 1 partition (FULL); 2 build (FULL) and 3 probe (PARTIAL) producers -> 4 join.
+  std::vector<repository_wiring> wirings = {
+    {std::string_view{"default"}, MemoryBarrierType::FULL, &sinks[0], p[0], p[1]},
+    {std::string_view{"build"}, MemoryBarrierType::FULL, &sinks[2], p[2], p[4]},
+    {std::string_view{"default"}, MemoryBarrierType::PARTIAL, &sinks[3], p[3], p[4]},
+  };
   env.assign_ids();
-  REQUIRE_NOTHROW(materialize_repository_wiring(wirings, mgr));
+  materialize_repository_wiring(wirings, mgr);
+  auto order = sirius::pipeline::make_spill_order(wirings, mgr);
 
-  auto* delim_port = right_delim->get_port("build");
-  REQUIRE(delim_port != nullptr);
-  CHECK(delim_port->repo != nullptr);
+  auto* partition_input = partition_op.get_port("default")->repo;
+  auto* join_build      = join_op.get_port("build")->repo;
+  auto* join_probe      = join_op.get_port("default")->repo;
+  cucascade::shared_data_repository unknown;
+  auto sweep = [&] {
+    auto repos = mgr.get_repositories();
+    repos.push_back(&unknown);
+    order(repos);
+    return repos;
+  };
+  using order_t = std::vector<cucascade::shared_data_repository*>;
 
-  // No sibling port is grafted onto partition_join.
-  CHECK(partition_join->get_port_ids().empty());
+  // The join waits for the build producer (priority 3); its probe input waits with it.
+  CHECK(sweep() == order_t{join_probe, join_build, partition_input, &unknown});
+
+  // A BUILD_PROBE join probes partitions before its build producer finishes: once it has created
+  // a task its inputs are in use.
+  p[4]->mark_task_created();
+  CHECK(sweep() == order_t{partition_input, &unknown, join_probe, join_build});
+}
+
+TEST_CASE("spill order gates a consumer only on its FULL producers",
+          "[repository_wiring][materializer]")
+{
+  wiring_test_env env;
+  cucascade::shared_data_repository_manager mgr;
+  std::vector<std::shared_ptr<finishable_pipeline>> p;
+  std::vector<sirius::op::test_physical_operator> sinks(4);
+  sirius::op::test_physical_operator partition_op;
+  sirius::op::test_physical_operator join_op;
+  for (size_t i = 0; i < sinks.size(); ++i) {
+    auto pipeline = std::make_shared<finishable_pipeline>(env.build_ctx);
+    sirius_pipeline_build_state build_state;
+    build_state.set_pipeline_sink(*pipeline, &sinks[i], /*pipeline_idx=*/0);
+    if (i == 1) { build_state.add_pipeline_operator(*pipeline, partition_op); }
+    if (i == 3) { build_state.add_pipeline_operator(*pipeline, join_op); }
+    pipeline->set_pipeline_id(i);
+    pipeline->set_priority(static_cast<sirius::exec::queue_priority>(i));
+    p.push_back(pipeline);
+    env.pipelines.push_back(pipeline);
+  }
+  // 0 scan -> 1 partition (FULL); 1 partition (FULL build) and 2 probe (PARTIAL) -> 3 join.
+  std::vector<repository_wiring> wirings = {
+    {std::string_view{"default"}, MemoryBarrierType::FULL, &sinks[0], p[0], p[1]},
+    {std::string_view{"build"}, MemoryBarrierType::FULL, &sinks[1], p[1], p[3]},
+    {std::string_view{"default"}, MemoryBarrierType::PARTIAL, &sinks[2], p[2], p[3]},
+  };
+  env.assign_ids();
+  materialize_repository_wiring(wirings, mgr);
+  auto order = sirius::pipeline::make_spill_order(wirings, mgr);
+
+  auto* partition_input = partition_op.get_port("default")->repo;
+  auto* join_build      = join_op.get_port("build")->repo;
+  auto* join_probe      = join_op.get_port("default")->repo;
+  auto sweep            = [&] {
+    auto repos = mgr.get_repositories();
+    order(repos);
+    return repos;
+  };
+  using order_t = std::vector<cucascade::shared_data_repository*>;
+
+  CHECK(sweep() == order_t{join_probe, join_build, partition_input});
+
+  // The join can start once its build side is done, though its probe producer still runs.
+  p[1]->finished = true;
+  CHECK(sweep() == order_t{partition_input, join_probe, join_build});
+
+  // Ties go in descending (operator id, port).
+  p[0]->finished = true;
+  CHECK(sweep() == order_t{join_probe, join_build, partition_input});
 }

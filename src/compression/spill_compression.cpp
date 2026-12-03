@@ -19,6 +19,7 @@
 #include "compressed_disk_representation.hpp"
 #include "compressed_representation.hpp"
 #include "sirius_config.hpp"
+#include "spill_io.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/copying.hpp>
@@ -26,6 +27,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <absl/cleanup/cleanup.h>
@@ -33,7 +35,7 @@
 #include <api/simpatico_codegen.hpp>
 #include <codegen/util/stream_pool.hpp>
 #include <cucascade/cudf/gpu_data_representation.hpp>
-#include <cucascade/data/disk_io_backend.hpp>
+#include <cucascade/error.hpp>
 #include <cucascade/memory/disk_table.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
@@ -98,20 +100,16 @@ namespace {
 
 constexpr char const* kBitpackPlan =
   "input -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
-constexpr char const* kDeltaBitpackPlan =
-  "input -> delta -> differences\n"
-  "delta.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
-constexpr char const* kDeltaRleBitpackPlan =
-  "input -> delta -> differences\n"
-  "delta.differences -> rle -> runs, values\n"
-  "delta.differences.runs -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n"
-  "delta.differences.values -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kDictionaryPlan =
   "input -> dictionary -> keys_offsets, keys_chars, indices\n"
   "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kStringSplitPlan =
   "input -> str_split -> offsets, chars\n"
   "str_split.chars -> ans\n"
+  "str_split.offsets -> delta -> differences\n"
+  "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+constexpr char const* kStringSplitRawCharsPlan =
+  "input -> str_split -> offsets, chars\n"
   "str_split.offsets -> delta -> differences\n"
   "str_split.offsets.differences -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kStoredPlan = "input -> identity\n";
@@ -131,42 +129,119 @@ constexpr cudf::size_type kIntegerSampleRows = 64 * 1024;
 constexpr std::size_t kBitpackChunk = 1024;
 /// A delta plan replaces plain bitpack only when it is estimated this much smaller.
 constexpr double kMinDeltaSaving = 0.9;
+/// A pinned column takes delta -> rle -> bitpack over the best plan a filtered scan can decode
+/// in place only when rle saves at least this fraction of the column's uncompressed size more.
+/// rle decodes in full on every scan, so a gain that is large as a ratio but small in bytes (a
+/// sorted key whose differences already pack to almost nothing) does not pay for it.
+constexpr double kMinPinRleSavingOfColumn = 0.25;
+
+enum class plan_use { spill, pin };
+/// Detecting the divisor slows the encode by about a tenth, so a bitpack takes it only
+/// when it is estimated to shrink the stream by at least this much.
+constexpr double kMinGcdSaving = 0.95;
+/// Largest power of 5 the encoder folds into a chunk's divisor.
+constexpr int kMaxDivisorPow5 = 27;
+
+/// A plan line bitpacking @p input, with divisor detection when @p gcd.
+std::string bitpack_line(std::string const& input, bool gcd)
+{
+  return input + (gcd ? " -> bitpack_gcd" : " -> bitpack") +
+         " -> chunk_min, chunk_count, chunk_bits, packed\n";
+}
+
+/// Estimated bytes of a bitpacked stream, without and with its per-chunk divisor.
+struct bitpack_estimate {
+  double plain;
+  double gcd;
+
+  [[nodiscard]] bool use_gcd() const { return gcd < kMinGcdSaving * plain; }
+  [[nodiscard]] double bytes() const { return use_gcd() ? gcd : plain; }
+};
 
 /// Estimated bitpack size of a stream of values pushed one at a time: each chunk at the
-/// bit width of its range, plus its min/count/width header.
+/// bit width of its range, plus its min/count/width header. Alongside, the size with the
+/// divisor bitpack_gcd would fold into each chunk: the 2^a * 5^b dividing every v - v0,
+/// for the chunk's first value v0, which is exactly the one dividing every v - min.
+/// Like the encoder, it caps the divisor to fit the stream's signed lane, whose width is
+/// also that of each stored divisor.
 class bitpack_size_estimate {
  public:
+  explicit bitpack_size_estimate(std::size_t lane_bytes)
+    : lane_bytes_{lane_bytes},
+      max_divisor_{(static_cast<unsigned __int128>(1) << (8 * lane_bytes - 1)) - 1}
+  {
+  }
+
   void push(__int128 value)
   {
-    lo_ = count_ == 0 ? value : std::min(lo_, value);
-    hi_ = count_ == 0 ? value : std::max(hi_, value);
+    if (count_ == 0) {
+      lo_ = hi_ = first_ = value;
+      diff_or_           = 0;
+      pow5_              = kMaxDivisorPow5;
+    } else {
+      lo_       = std::min(lo_, value);
+      hi_       = std::max(hi_, value);
+      auto diff = static_cast<unsigned __int128>(value > first_ ? value - first_ : first_ - value);
+      diff_or_ |= diff;
+      for (int e = 0; diff != 0 && e < pow5_; ++e, diff /= 5) {
+        if (diff % 5 != 0) { pow5_ = e; }
+      }
+    }
     if (++count_ == kBitpackChunk) { close_chunk(); }
   }
 
-  /// The estimate, counting a partial last chunk.
-  double finish()
+  /// The estimates, counting a partial last chunk.
+  bitpack_estimate finish()
   {
     close_chunk();
-    return bytes_;
+    // The divisor channel is stored, one lane-wide slot per chunk, once any chunk has one.
+    return {plain_, any_divisor_ ? gcd_ + static_cast<double>(lane_bytes_ * chunks_) : plain_};
   }
 
  private:
+  static int bit_width(unsigned __int128 v)
+  {
+    int bits = 0;
+    for (; v != 0; v >>= 1) {
+      ++bits;
+    }
+    return bits;
+  }
+
   void close_chunk()
   {
     if (count_ == 0) { return; }
-    auto range = static_cast<unsigned __int128>(hi_ - lo_);
-    int bits   = 0;
-    for (; range != 0; range >>= 1) {
-      ++bits;
+    auto const range = static_cast<unsigned __int128>(hi_ - lo_);
+    auto const rows  = static_cast<double>(count_);
+    plain_ += rows * bit_width(range) / 8 + 16;
+    // The encoder's order: the powers of 5, then of 2, each while the product still fits.
+    unsigned __int128 divisor = 1;
+    if (diff_or_ != 0) {
+      for (int e = 0; e < pow5_ && divisor <= max_divisor_ / 5; ++e) {
+        divisor *= 5;
+      }
+      for (auto v = diff_or_; (v & 1) == 0 && divisor <= max_divisor_ / 2; v >>= 1) {
+        divisor <<= 1;
+      }
     }
-    bytes_ += static_cast<double>(count_) * bits / 8 + 16;
+    any_divisor_ = any_divisor_ || divisor != 1;
+    gcd_ += rows * bit_width(range / divisor) / 8 + 16;
+    ++chunks_;
     count_ = 0;
   }
 
+  std::size_t lane_bytes_;
+  unsigned __int128 max_divisor_;
   __int128 lo_{0};
   __int128 hi_{0};
+  __int128 first_{0};
+  unsigned __int128 diff_or_{0};
+  int pow5_{0};
   std::size_t count_{0};
-  double bytes_{0};
+  std::size_t chunks_{0};
+  bool any_divisor_{false};
+  double plain_{0};
+  double gcd_{0};
 };
 
 /// Integer-valued columns (integers, decimals up to 64 bits, dates and times) choose
@@ -174,8 +249,9 @@ class bitpack_size_estimate {
 /// size on a prefix sample. Sorted keys, which often reach a spill still in order, pack
 /// far smaller as differences, and runs of equal keys smaller still as runs. The sample
 /// is bounded (kIntegerSampleRows), so estimating it on the host costs little next to
-/// the GPU encode that follows.
-std::string integer_spill_plan(cudf::column_view const& column, ::cuda::stream_ref stream)
+/// the GPU encode that follows. Each bitpack of the chosen plan detects its per-chunk
+/// divisor only where the sample says that pays.
+std::string integer_plan(cudf::column_view const& column, ::cuda::stream_ref stream, plan_use use)
 {
   auto const width = cudf::size_of(column.type());
   auto const rows  = static_cast<std::size_t>(std::min(column.size(), kIntegerSampleRows));
@@ -189,10 +265,10 @@ std::string integer_spill_plan(cudf::column_view const& column, ::cuda::stream_r
 
   bool const is_unsigned = cudf::is_unsigned(column.type());
   auto const shift       = 64 - 8 * static_cast<int>(width);
-  bitpack_size_estimate values;
-  bitpack_size_estimate deltas;
-  bitpack_size_estimate run_lengths;
-  bitpack_size_estimate run_values;
+  bitpack_size_estimate values{width};
+  bitpack_size_estimate deltas{width};
+  bitpack_size_estimate run_lengths{sizeof(std::int32_t)};  // rle stores its run counts as int32
+  bitpack_size_estimate run_values{width};
   __int128 previous      = 0;
   __int128 run_value     = 0;
   std::size_t run_length = 0;
@@ -221,17 +297,33 @@ std::string integer_spill_plan(cudf::column_view const& column, ::cuda::stream_r
   run_lengths.push(static_cast<__int128>(run_length));
   run_values.push(run_value);
 
-  auto const bitpack = values.finish();
-  auto const delta   = deltas.finish();
-  auto const rle     = run_lengths.finish() + run_values.finish();
-  if (rle < kMinDeltaSaving * std::min(bitpack, delta)) { return kDeltaRleBitpackPlan; }
-  if (delta < kMinDeltaSaving * bitpack) { return kDeltaBitpackPlan; }
-  return kBitpackPlan;
+  auto const bitpack  = values.finish();
+  auto const delta    = deltas.finish();
+  auto const runs     = run_lengths.finish();
+  auto const run_vals = run_values.finish();
+  auto const rle      = runs.bytes() + run_vals.bytes();
+  auto const rle_plan = [&] {
+    return "input -> delta -> differences\n"
+           "delta.differences -> rle -> runs, values\n" +
+           bitpack_line("delta.differences.runs", runs.use_gcd()) +
+           bitpack_line("delta.differences.values", run_vals.use_gcd());
+  };
+  auto const delta_plan = [&] {
+    return "input -> delta -> differences\n" + bitpack_line("delta.differences", delta.use_gcd());
+  };
+  if (use == plan_use::pin) {
+    bool const take_delta = delta.bytes() < kMinDeltaSaving * bitpack.bytes();
+    auto const filterable = take_delta ? delta.bytes() : bitpack.bytes();
+    auto const sample     = static_cast<double>(rows * width);
+    if (filterable - rle >= kMinPinRleSavingOfColumn * sample) { return rle_plan(); }
+    return take_delta ? delta_plan() : bitpack_line("input", bitpack.use_gcd());
+  }
+  if (rle < kMinDeltaSaving * std::min(bitpack.bytes(), delta.bytes())) { return rle_plan(); }
+  if (delta.bytes() < kMinDeltaSaving * bitpack.bytes()) { return delta_plan(); }
+  return bitpack_line("input", bitpack.use_gcd());
 }
 
-}  // namespace
-
-std::string default_spill_plan(cudf::column_view const& column, ::cuda::stream_ref stream)
+std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref stream, plan_use use)
 {
   if (column.type().id() == cudf::type_id::STRING) {
     if (column.size() < kMinDictionaryRows) { return kStoredPlan; }
@@ -243,7 +335,8 @@ std::string default_spill_plan(cudf::column_view const& column, ::cuda::stream_r
       sample, cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID, stream);
     return static_cast<double>(distinct) <= kMaxDictionaryDistinctFraction * sample_rows
              ? kDictionaryPlan
-             : kStringSplitPlan;
+           : use == plan_use::pin ? kStringSplitRawCharsPlan
+                                  : kStringSplitPlan;
   }
   if (!cudf::is_fixed_width(column.type())) { return kStoredPlan; }
   auto const type  = column.type();
@@ -252,9 +345,21 @@ std::string default_spill_plan(cudf::column_view const& column, ::cuda::stream_r
   bool const integer_valued =
     cudf::is_integral_not_bool(type) || cudf::is_chrono(type) || cudf::is_fixed_point(type);
   if (integer_valued && cudf::size_of(type) <= sizeof(std::int64_t) && column.size() > 0) {
-    return integer_spill_plan(column, stream);
+    return integer_plan(column, stream, use);
   }
   return kBitpackPlan;
+}
+
+}  // namespace
+
+std::string default_spill_plan(cudf::column_view const& column, ::cuda::stream_ref stream)
+{
+  return default_plan(column, stream, plan_use::spill);
+}
+
+std::string default_pin_plan(cudf::column_view const& column, ::cuda::stream_ref stream)
+{
+  return default_plan(column, stream, plan_use::pin);
 }
 
 }  // namespace sirius::compression
@@ -444,7 +549,7 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
 }
 
 /// gpu_table to compressed_disk: encode on the device, write the .hpln file through the
-/// disk space's I/O backend.
+/// disk space's I/O context.
 std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
   const cucascade::idata_representation& source,
   const cucascade::memory::memory_space* target_memory_space,
@@ -452,37 +557,52 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
   [[maybe_unused]] cucascade::memory::reservation* reservation)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::gpu_to_compressed_disk"};
-  auto const& gpu   = source.cast<cucascade::gpu_table_representation>();
-  auto encoded      = encode_for_spill(gpu, stream);
-  auto& backend     = target_memory_space->get_io_backend();
+  auto const& gpu          = source.cast<cucascade::gpu_table_representation>();
+  auto const source_device = gpu.get_memory_space().get_device_id();
+  rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{source_device}};
+  int stream_device = -1;
+  CUCASCADE_CUDA_TRY(cudaStreamGetDevice(stream.get(), &stream_device));
+  if (stream_device != source_device) {
+    throw std::invalid_argument("compressed spill: stream belongs to a different GPU");
+  }
+  auto encoded = encode_for_spill(gpu, stream);
+  auto ctx     = compression::detail::spill_context(*target_memory_space);
+  if (!ctx->supports_write() || !ctx->supports_device_write()) {
+    throw std::logic_error("compressed spill: DISK context cannot write host and device memory");
+  }
   auto const header = encoded.header.size();
-  spill_file file(*target_memory_space);
-
-  backend.write(file.path(), encoded.header.data(), header, 0);
-  std::vector<cucascade::io_batch_entry> entries;
-  entries.reserve(encoded.buffers.size());
+  auto const bytes  = header + static_cast<std::size_t>(encoded.payload_bytes);
+  std::vector<cucascade::io::write_slice> host_slices{{0, header, encoded.header.data()}};
+  std::vector<cucascade::io::write_slice> device_slices;
+  device_slices.reserve(encoded.buffers.size());
   for (auto const& buffer : encoded.buffers) {
     if (buffer.size_bytes > 0 && buffer.device_ptr != nullptr) {
-      entries.push_back({.ptr         = buffer.device_ptr,
-                         .size        = static_cast<std::size_t>(buffer.size_bytes),
-                         .file_offset = header + static_cast<std::size_t>(buffer.offset)});
+      device_slices.emplace_back(header + static_cast<std::size_t>(buffer.offset),
+                                 static_cast<std::size_t>(buffer.size_bytes),
+                                 static_cast<std::uint8_t const*>(buffer.device_ptr));
     }
   }
-  backend.write_batch(file.path(), entries, stream);
-  // The device buffers go with `encoded` at return.
-  stream.sync();
+  spill_file file(*target_memory_space);
+  auto object =
+    ctx->open_io_object_for_write(file.path(), compression::detail::spill_open_options(bytes));
+  compression::detail::spill_request request{
+    ctx->mixed_writev_async(*object, host_slices, device_slices, stream)};
+  compression::detail::check_spill_bytes(request.get(), bytes);
+  // Completion is host-observed and drains device transfers before encoded buffers die.
 
-  return std::make_unique<compressed_disk_representation>(
+  auto result = std::make_unique<compressed_disk_representation>(
     *const_cast<cucascade::memory::memory_space*>(target_memory_space),
-    file.release(),
+    file.path(),
     header,
-    header + static_cast<std::size_t>(encoded.payload_bytes),
+    bytes,
     encoded.uncompressed_bytes,
     encoded.num_rows);
+  (void)file.release();
+  return result;
 }
 
-/// compressed_host to compressed_disk: write the pinned header and payload as an .hpln
-/// file through the disk space's I/O backend, with no decode and no device work.
+/// compressed_host to compressed_disk: write the header and pinned payload as an .hpln
+/// file through the disk space's I/O context, with no decode and no device work.
 std::unique_ptr<cucascade::idata_representation> flush_host_to_disk(
   const cucascade::idata_representation& source,
   const cucascade::memory::memory_space* target_memory_space,
@@ -500,24 +620,33 @@ std::unique_ptr<cucascade::idata_representation> flush_host_to_disk(
   auto const& payload      = host.payload();
   auto const payload_bytes = host.get_size_in_bytes();
   auto const block_size    = payload.block_size();
-  auto& backend            = target_memory_space->get_io_backend();
-
-  spill_file file(*target_memory_space);
-  backend.write(file.path(), header.data(), header.size(), 0);
+  auto ctx                 = compression::detail::spill_context(*target_memory_space);
+  if (!ctx->supports_write()) {
+    throw std::logic_error("compressed spill: DISK context cannot write host memory");
+  }
+  std::vector<cucascade::io::write_slice> slices{{0, header.size(), header.data()}};
   std::size_t written = 0;
   for (std::size_t block = 0; written < payload_bytes; ++block) {
     auto const n = std::min(block_size, payload_bytes - written);
-    backend.write(file.path(), payload.at(block).data(), n, header.size() + written);
+    slices.emplace_back(
+      header.size() + written, n, reinterpret_cast<std::uint8_t const*>(payload.at(block).data()));
     written += n;
   }
+  spill_file file(*target_memory_space);
+  auto object = ctx->open_io_object_for_write(
+    file.path(), compression::detail::spill_open_options(header.size() + payload_bytes));
+  compression::detail::spill_request request{ctx->host_writev_async(*object, slices)};
+  compression::detail::check_spill_bytes(request.get(), header.size() + payload_bytes);
 
-  return std::make_unique<compressed_disk_representation>(
+  auto result = std::make_unique<compressed_disk_representation>(
     *const_cast<cucascade::memory::memory_space*>(target_memory_space),
-    file.release(),
+    file.path(),
     header.size(),
     header.size() + payload_bytes,
     host.get_uncompressed_data_size_in_bytes(),
     host.num_rows());
+  (void)file.release();
+  return result;
 }
 
 }  // namespace

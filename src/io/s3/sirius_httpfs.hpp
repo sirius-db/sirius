@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "io/scoped_object_store_configs.hpp"
+
 #include <cucascade/io/rest/s3/list_parser.hpp>
 #include <duckdb/common/file_system.hpp>
 #include <duckdb/common/open_file_info.hpp>
@@ -30,6 +32,10 @@ class sirius_scan_manager;
 }  // namespace sirius::scan_manager
 
 namespace sirius::io::s3 {
+
+/// True only for a well-formed @c s3://<bucket>/<key> (case-insensitive scheme; rejects
+/// @c s3://bucket with no key, @c file://, local paths): the paths @ref sirius_httpfs serves.
+[[nodiscard]] bool can_handle_s3_path(std::string const& path);
 
 /// @brief DuckDB FileSystem subsystem that lets DuckDB's native @c read_parquet
 /// BIND an @c s3:// object through Sirius's per-connection REST io backend.
@@ -60,8 +66,7 @@ class sirius_httpfs : public duckdb::FileSystem {
  public:
   sirius_httpfs() = default;
 
-  /// True only for a well-formed @c s3://<bucket>/<key> (case-insensitive
-  /// scheme; rejects @c s3://bucket with no key, @c file://, local paths).
+  /// @ref can_handle_s3_path.
   bool CanHandleFile(const std::string& fpath) override;
 
   duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
@@ -91,6 +96,8 @@ class sirius_httpfs : public duckdb::FileSystem {
   /// reads it once per caching handle as the validation token; an empty tag
   /// keeps the safe (uncached) bypass.
   std::string GetVersionTag(duckdb::FileHandle& handle) override;
+  /// Forbids byte-cache reuse when this handle's captured policy disabled it.
+  duckdb::optional<duckdb::timestamp_t> GetCacheValidUntil(duckdb::FileHandle& handle) override;
 
   /// Exact key: returns @c {path} when @ref CanHandleFile. A glob pattern
   /// expands via one paginated S3 LIST (see @ref expand_glob) under four
@@ -126,10 +133,12 @@ class sirius_httpfs : public duckdb::FileSystem {
 /// their LIST size in @c extended_info->options["file_size"]. Throws (never
 /// truncates) once more than @p max_matches keys match — "narrow the glob
 /// prefix"; wildcards in the bucket segment are rejected. @p max_matches unset
-/// → the backend's configured cap (@c rest.list_max_matches).
+/// → the backend's configured cap (@c rest.list_max_matches). @p planned, when
+/// set, is the S3 configuration to list with instead of the prefix's current one.
 duckdb::vector<duckdb::OpenFileInfo> expand_glob(
   std::string const& pattern,
   sirius::scan_manager::sirius_scan_manager& scan_manager,
-  std::optional<std::size_t> max_matches = std::nullopt);
+  std::optional<std::size_t> max_matches                           = std::nullopt,
+  sirius::io::scoped_object_store_configs::snapshot const* planned = nullptr);
 
 }  // namespace sirius::io::s3

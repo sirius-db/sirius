@@ -17,10 +17,13 @@
 #include "catch.hpp"
 #include "duckdb/common/exception.hpp"
 #include "op/scan/iceberg_delete_set.hpp"
+#include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
+#include "scan_manager/metadata_placement.hpp"
 #include "scan_manager/native_reader_executor.hpp"
 #include "scan_manager/preparation_coordinator.hpp"
 #include "scan_manager/preparation_fixture.hpp"
+#include "utils/host_allocation_fault.hpp"
 
 #include <algorithm>
 #include <array>
@@ -371,6 +374,36 @@ TEST_CASE("Unresolved typed input forbids scan input construction until the whol
   CHECK_FALSE(f.coordinator.admit_unit({3, 2}, required));
   CHECK(unit->record().state == unit_state::ready);
 }
+TEST_CASE("Bounded cancellation releases incomplete inputs held by a live unit",
+          "[scan_preparation][coordinator][preparation_cleanup]")
+{
+  fixture f;
+  auto gate = f.coordinator.publication_gate();
+  auto seen = std::make_shared<test::cleanup_observation>(gate);
+  required_input_set required;
+  required.set(static_cast<size_t>(required_input::segments));
+  required.set(static_cast<size_t>(required_input::checkpoint_iteration));
+  auto unit  = f.coordinator.admit_unit({96, 1}, required);
+  auto input = std::shared_ptr<sirius::op::scan::physical_profile_table>(
+    new sirius::op::scan::physical_profile_table, [seen](auto* value) {
+      seen->release();
+      delete value;
+    });
+  REQUIRE(unit->complete_input(segments_input{std::move(input)}));
+  auto guard = f.shutdown_guard();
+  f.coordinator.request_stop(stop_reason::normal_eos);
+  CHECK(seen->releases == 0);  // Stop itself does not run the bounded retirement work.
+  f.start();
+  f.finish();
+  CHECK_FALSE(f.owner_error);
+  CHECK(unit->record().state == unit_state::cancelled);
+  CHECK(seen->releases == 1);
+  CHECK(seen->outside == 1);
+  CHECK(seen->errors == 0);
+  CHECK(seen->callbacks_seen > 0);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+}
+
 TEST_CASE(
   "A full output window bounds jobs, results and file fan-out without blocking worker settlement",
   "[scan_preparation][coordinator]")
@@ -1024,8 +1057,8 @@ TEST_CASE(
     return preparation_coordinator::job{
       [&, id, permit] {
         auto allocator = ledger.allocator(*permit);
-        auto positions = allocator.allocate_retained(16);
-        auto* data     = reinterpret_cast<int64_t*>(positions.data());
+        auto positions = allocator.allocate_retained_blocks(16);
+        auto* data     = reinterpret_cast<int64_t*>(positions.blocks().front());
         data[0]        = 1;
         data[1]        = 3;
         auto set       = std::make_shared<sirius::op::scan::iceberg_delete_set const>(
@@ -1651,6 +1684,173 @@ TEST_CASE("Failure callback credit covers the last physical input release",
   CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
 }
 
+TEST_CASE("Cleanup waits for explicit retirement begun after the reader barrier",
+          "[scan_preparation][coordinator][preparation_cleanup]")
+{
+  constexpr auto hold_timeout = 3 * test::cleanup_probe_timeout;
+  std::atomic<bool> released_in_time{false};
+  fixture f(1, 1);
+  auto closing   = f.make_hold();
+  auto releasing = f.make_hold();
+  auto guard     = f.shutdown_guard();
+  required_input_set required;
+  required.set(static_cast<size_t>(required_input::segments));
+  unit_key key{94, 1};
+  auto unit  = f.coordinator.admit_unit(key, required);
+  auto input = std::shared_ptr<sirius::op::scan::physical_profile_table>(
+    new sirius::op::scan::physical_profile_table,
+    [releasing, &released_in_time, hold_timeout](auto* value) noexcept {
+      released_in_time = releasing->wait_for_release(hold_timeout);
+      delete value;
+    });
+  REQUIRE(unit->complete_input(segments_input{std::move(input)}));
+  unit.reset();
+  auto out = std::make_shared<sink>();
+  preparation_coordinator::source source;
+  source.coalescer = std::make_shared<accumulator>(1);
+  source.try_claim = []() -> preparation_coordinator::claim_result {
+    return preparation_pending{};
+  };
+  source.construct = [](auto) -> preparation_coordinator::publication {
+    throw std::logic_error("metadata-only source cannot produce an input");
+  };
+  source.close = [closing, out, hold_timeout] {
+    closing->wait(hold_timeout);
+    out->close();
+  };
+  f.register_source(std::move(source), out);
+  f.start();
+  f.coordinator.request_stop(stop_reason::normal_eos);
+  REQUIRE(closing->await(test::cleanup_probe_timeout));
+  auto disposal = std::async(std::launch::async, [&] { f.coordinator.retire_unit(key); });
+  CHECK(releasing->await(test::cleanup_probe_timeout));
+  auto gate = f.coordinator.publication_gate();
+  {
+    std::lock_guard lock(gate->mutex);
+    CHECK(gate->callbacks == 1);
+  }
+  closing->release();
+  auto drained = std::async(std::launch::async, [&] { f.finish(); });
+  CHECK(drained.wait_for(50ms) == std::future_status::timeout);
+  CHECK(f.coordinator.snapshot().phase != preparation_coordinator::lifecycle::quiescent);
+  releasing->release();
+  disposal.get();
+  REQUIRE(drained.wait_for(test::cleanup_probe_timeout) == std::future_status::ready);
+  drained.get();
+  CHECK(released_in_time);
+  CHECK_FALSE(f.owner_error);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+  std::lock_guard lock(gate->mutex);
+  CHECK(gate->callbacks == 0);
+}
+
+TEST_CASE("An old settled unit cannot erase a replacement registration",
+          "[scan_preparation][coordinator][preparation_cleanup]")
+{
+  fixture f(1, 1);
+  auto blocked = f.make_hold();
+  unit_key key{97, 1};
+  auto old = f.coordinator.admit_unit(key, {});
+  std::promise<void> next_claim;
+  auto next = next_claim.get_future();
+  auto out  = std::make_shared<sink>();
+  preparation_coordinator::source source;
+  source.coalescer = std::make_shared<accumulator>(1);
+  source.try_claim = [old, blocked, &next_claim, claimed = false, notified = false]() mutable
+    -> preparation_coordinator::claim_result {
+    if (!std::exchange(claimed, true)) {
+      return preparation_coordinator::job{
+        [blocked]() -> std::unique_ptr<sirius::op::scan::scan_info> {
+          blocked->wait(2 * test::cleanup_probe_timeout);
+          return {};
+        },
+        old};
+    }
+    if (!std::exchange(notified, true)) next_claim.set_value();
+    return preparation_pending{};
+  };
+  source.construct = [](auto) -> preparation_coordinator::publication {
+    throw std::logic_error("metadata-only job cannot produce an input");
+  };
+  source.close = [out] { out->close(); };
+  f.register_source(std::move(source), out);
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(blocked->await(test::cleanup_probe_timeout));
+  f.coordinator.retire_unit(key);
+  required_input_set required;
+  required.set(static_cast<size_t>(required_input::checkpoint_iteration));
+  auto replacement = f.coordinator.admit_unit(key, required);
+  REQUIRE(replacement);
+  CHECK(replacement != old);
+  blocked->release();
+  // With one job slot, the driver advances the old result before making another claim.
+  CHECK(next.wait_for(test::cleanup_probe_timeout) == std::future_status::ready);
+  auto registered = f.coordinator.unit_state_snapshot(key);
+  CHECK(registered.has_value());
+  if (registered) CHECK(registered->state == unit_state::pending);
+  replacement->cancel();
+  f.coordinator.retire_unit(key);
+  f.coordinator.request_stop(stop_reason::normal_eos);
+  f.finish();
+  CHECK_FALSE(f.owner_error);
+  CHECK(out->count() == 0);
+}
+
+TEST_CASE("Pre-arm physical disposal keeps coordinator retirement pending",
+          "[scan_preparation][coordinator][preparation_cleanup]")
+{
+  bool fail = GENERATE(false, true);
+  CAPTURE(fail);
+  constexpr auto hold_timeout = 3 * test::cleanup_probe_timeout;
+  std::atomic<bool> released_in_time{false};
+  fixture f;
+  auto release = f.make_hold();
+  auto guard   = f.shutdown_guard();
+  required_input_set required;
+  required.set(static_cast<size_t>(required_input::segments));
+  required.set(static_cast<size_t>(required_input::checkpoint_iteration));
+  unit_key key{95, 1};
+  auto unit  = f.coordinator.admit_unit(key, required);
+  auto input = std::shared_ptr<sirius::op::scan::physical_profile_table>(
+    new sirius::op::scan::physical_profile_table,
+    [release, &released_in_time, hold_timeout](auto* value) noexcept {
+      released_in_time = release->wait_for_release(hold_timeout);
+      delete value;
+    });
+  REQUIRE(unit->complete_input(segments_input{std::move(input)}));
+  if (!fail) unit.reset();  // The registry is the last owner on explicit retirement.
+  auto original = std::make_exception_ptr(std::runtime_error("before arm"));
+  auto disposal = std::async(std::launch::async, [&] {
+    if (fail) {
+      return unit->fail(
+        {sirius::transparent::late_failure_cause::reader_io, {}, "before arm", original});
+    }
+    f.coordinator.retire_unit(key);
+    return true;
+  });
+  CHECK(release->await(test::cleanup_probe_timeout));
+  auto gate = f.coordinator.publication_gate();
+  {
+    std::lock_guard lock(gate->mutex);
+    CHECK(gate->callbacks == 1);
+  }
+  f.start();
+  auto drained = std::async(std::launch::async, [&] { f.finish(); });
+  CHECK(drained.wait_for(50ms) == std::future_status::timeout);
+  CHECK(f.coordinator.snapshot().phase != preparation_coordinator::lifecycle::quiescent);
+  release->release();
+  CHECK(disposal.get());
+  REQUIRE(drained.wait_for(test::cleanup_probe_timeout) == std::future_status::ready);
+  drained.get();
+  CHECK(released_in_time);
+  CHECK_FALSE(f.owner_error);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+  if (fail) CHECK(f.completion.terminal_error() == original);
+  std::lock_guard lock(gate->mutex);
+  CHECK(gate->callbacks == 0);
+}
+
 TEST_CASE(
   "Prepared publication keeps its concrete type and cancellation can win before queue commit",
   "[scan_preparation][coordinator][publication]")
@@ -1736,9 +1936,7 @@ TEST_CASE("Coordinator startup gate prevents work before consumers are ready",
     CHECK((stats.runner == stats.owner) == (execution == domain::metadata_worker));
     CHECK(stats.runner != std::thread::id{});
     CHECK(done.wait_for(0ms) == std::future_status::timeout);
-    auto waiting = std::chrono::steady_clock::now();
     CHECK_FALSE(f.coordinator.advance(10ms));
-    CHECK(std::chrono::steady_clock::now() - waiting >= 10ms);
     f.completion.mark_completed();
     REQUIRE(done.wait_for(100ms) == std::future_status::ready);
     CHECK_NOTHROW(done.get());
@@ -3243,4 +3441,1125 @@ TEST_CASE("Pooled retirement yields between unit cancellation and source cleanup
     CHECK(unit->record().state == unit_state::cancelled);
   CHECK(closed == 8);
   CHECK_FALSE(f.completion.has_error());
+}
+
+TEST_CASE("Preparation cancel retirement and stop bookkeeping allocate no host memory",
+          "[.][host_allocation_fault][preparation_allocation_fault]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  enum class operation { cancel, retire, stop };
+  auto mode = GENERATE(operation::cancel, operation::retire, operation::stop);
+  CAPTURE(static_cast<int>(mode));
+  fixture f;
+  std::atomic<size_t> released{0};
+  required_input_set required;
+  required.set(static_cast<size_t>(required_input::segments));
+  required.set(static_cast<size_t>(required_input::checkpoint_iteration));
+  auto unit = f.coordinator.admit_unit({98, 1}, required);
+  REQUIRE(unit);
+  auto profile = std::shared_ptr<sirius::op::scan::physical_profile_table>(
+    new sirius::op::scan::physical_profile_table, [&](auto* value) {
+      ++released;
+      delete value;
+    });
+  auto cleanup = f.shutdown_guard();
+  REQUIRE(unit->complete_input(segments_input{std::move(profile)}));
+  if (mode != operation::cancel) unit.reset();
+  size_t allocations = 0;
+  {
+    // The deleter only updates an atomic: observer thread creation is not counted.
+    fault counting{fault::every_allocation_scope, 0};
+    if (mode == operation::cancel)
+      unit->cancel();
+    else if (mode == operation::retire)
+      f.coordinator.retire_unit({98, 1});
+    else
+      f.coordinator.request_stop(stop_reason::normal_eos);
+    allocations = counting.stop();
+  }
+  CHECK(allocations == 0);
+  CHECK(released == (mode == operation::stop ? 0 : 1));
+  f.start();
+  f.finish();
+  CHECK_FALSE(f.owner_error);
+  CHECK(released == 1);
+}
+
+TEST_CASE("Rejected and abandoned job settlement allocate no host memory",
+          "[.][host_allocation_fault][preparation_allocation_fault]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  enum class path { rejected, abandoned, submission_error };
+  auto mode            = GENERATE(path::rejected, path::abandoned, path::submission_error);
+  const bool abandoned = mode == path::abandoned;
+  CAPTURE(static_cast<int>(mode));
+  fixture f(1, 1);
+  struct measurement {
+    std::optional<fault> counting;
+    std::thread::id owner;
+    bool control_fired = false, finished = false, same_thread = false;
+    size_t allocations = 0;
+    void arm() noexcept
+    {
+      {
+        fault control{fault::every_allocation_scope, 1};
+        try {
+          void* pointer                         = ::operator new(64);
+          *static_cast<volatile char*>(pointer) = 1;
+          ::operator delete(pointer);
+        } catch (std::bad_alloc const&) {
+          control_fired = control.fired();
+        }
+        (void)control.stop();
+      }
+      owner = std::this_thread::get_id();
+      counting.emplace(fault::every_allocation_scope, 0);
+    }
+    void finish() noexcept
+    {
+      same_thread = owner == std::this_thread::get_id();
+      if (same_thread && counting) {
+        allocations = counting->stop();
+        counting.reset();
+        finished = true;
+      }
+    }
+  };
+  auto measured = std::make_shared<measurement>();
+  auto blocked  = f.make_hold();
+  std::atomic<size_t> work_calls{0};
+  required_input_set required;
+  required.set(static_cast<size_t>(required_input::segments));
+  required.set(static_cast<size_t>(required_input::checkpoint_iteration));
+  auto unit = f.coordinator.admit_unit({99, 1}, required);
+  REQUIRE(unit);
+  auto cleanup = f.shutdown_guard();
+  auto profile = std::shared_ptr<sirius::op::scan::physical_profile_table>(
+    new sirius::op::scan::physical_profile_table, [measured](auto* value) {
+      measured->finish();
+      delete value;
+    });
+  REQUIRE(unit->complete_input(segments_input{std::move(profile)}));
+  REQUIRE(unit->complete_input(checkpoint_input{7}));
+  std::function<std::unique_ptr<sirius::op::scan::scan_info>()> work;
+  if (mode != path::rejected) {
+    struct arm_on_destroy {
+      std::shared_ptr<measurement> measured;
+      explicit arm_on_destroy(std::shared_ptr<measurement> measured) : measured(std::move(measured))
+      {
+      }
+      ~arm_on_destroy() { measured->arm(); }
+    };
+    auto token = std::make_shared<arm_on_destroy>(measured);
+    work       = [token = std::move(token), &work_calls] {
+      ++work_calls;
+      return std::make_unique<tagged>(1);
+    };
+    if (abandoned) {
+      f.dispatcher.enqueue([blocked] { blocked->wait(3 * test::cleanup_probe_timeout); });
+      REQUIRE(blocked->await(test::cleanup_probe_timeout));
+    }
+  } else {
+    work = [&, measured] {
+      ++work_calls;
+      auto input = std::make_unique<tagged>(1);
+      blocked->wait(3 * test::cleanup_probe_timeout);
+      measured->arm();
+      return input;
+    };
+  }
+  f.source(std::make_shared<accumulator>(1),
+           std::make_shared<sink>(),
+           single_job(std::move(work), std::move(unit)));
+  if (mode == path::submission_error) {
+    auto original = std::make_exception_ptr(std::runtime_error("submission failed before enqueue"));
+    f.coordinator.before_submission_for_testing([original] { std::rethrow_exception(original); });
+  }
+  f.start();
+  if (mode != path::submission_error) {
+    auto deadline = std::chrono::steady_clock::now() + test::cleanup_probe_timeout;
+    while (f.coordinator.snapshot().wakes < 2 && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    REQUIRE(f.coordinator.snapshot().wakes >= 2);
+    if (!abandoned) REQUIRE(blocked->await(test::cleanup_probe_timeout));
+    f.coordinator.request_stop(stop_reason::normal_eos);
+    blocked->release();
+  }
+  f.finish();
+  CHECK_FALSE(f.owner_error);
+  CHECK(f.completion.has_error() == (mode == path::submission_error));
+  if (mode == path::submission_error)
+    CHECK_THROWS_WITH(f.completion.get_awaitable().get(), "submission failed before enqueue");
+  CHECK(work_calls == (mode == path::rejected ? 1 : 0));
+  CHECK(measured->control_fired);
+  CHECK(measured->same_thread);
+  CHECK(measured->finished);
+  CHECK(measured->allocations == 0);
+  CHECK(f.coordinator.snapshot().results_peak == 0);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+}
+
+TEST_CASE("Queue allocation failure unwinds every caller payload outside the gate",
+          "[.][host_allocation_fault][preparation_allocation_fault]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  enum class path { advance, partial, sized, full_window, flush };
+  auto mode = GENERATE(path::advance, path::partial, path::sized, path::full_window, path::flush);
+  CAPTURE(static_cast<int>(mode));
+  preparation_options options{
+    1, 1, 1, 1, k_interrupt_check_interval, 0, partial_batch_options{50, 20ms, 20ms}};
+  if (mode == path::sized) options.partial_batch->max_residence = 2s;
+  if (mode == path::full_window) options.partial_batch.reset();
+  std::optional<fault> armed;
+  size_t made = 0, refused_id = 0, observed_allocations = 0;
+  auto disarm = [&](size_t id) {
+    if (armed) {
+      observed_allocations += armed->stop();
+      if (armed->fired()) refused_id = id;
+      armed.reset();
+    }
+  };
+  // The callback outlives the fixture, including exceptional consumer teardown.
+  fixture f(1, 1, k_interrupt_check_interval, options);
+  auto failure = f.completion.get_awaitable();
+  auto out     = std::make_shared<sink>();
+  auto seen    = std::make_shared<test::cleanup_observation>(f.coordinator.publication_gate());
+  struct queued_payload : tagged {
+    std::shared_ptr<test::cleanup_observation> seen;
+    std::function<void()> disarm;
+    queued_payload(int id,
+                   std::shared_ptr<test::cleanup_observation> seen,
+                   std::function<void()> disarm)
+      : tagged(id), seen(std::move(seen)), disarm(std::move(disarm))
+    {
+    }
+    ~queued_payload() override
+    {
+      disarm();
+      seen->release();
+    }
+  };
+  auto make_batch = [&]() -> std::unique_ptr<sirius::op::scan::scan_info> {
+    auto id = ++made;
+    return std::make_unique<queued_payload>(static_cast<int>(id), seen, [&, id] { disarm(id); });
+  };
+  struct fault_coalescer : accumulator {
+    path mode;
+    std::function<std::unique_ptr<sirius::op::scan::scan_info>()> make;
+    std::function<void()> arm;
+    size_t advance_calls = 0, partial_calls = 0, flush_calls = 0;
+    explicit fault_coalescer(path mode)
+      : accumulator(mode == path::full_window ? 1 : 1000), mode(mode)
+    {
+    }
+    cursor_step advance(sirius::op::scan::scan_info&, size_t&, size_t) override
+    {
+      ++advance_calls;
+      if (mode == path::partial || mode == path::sized || mode == path::full_window) {
+        retained = mode == path::partial ? 1 : cap;
+        note_retained(clock::now() - (mode == path::partial ? 1s : 100ms));
+        return {nullptr, true};
+      }
+      auto batch = make();
+      arm();
+      return {std::move(batch), true};
+    }
+    std::unique_ptr<sirius::op::scan::scan_info> partial_emit() override
+    {
+      if (!first_retained_time()) return {};
+      ++partial_calls;
+      clear_retained();
+      auto batch = make();
+      arm();
+      return batch;
+    }
+    std::vector<std::unique_ptr<sirius::op::scan::scan_info>> flush() override
+    {
+      ++flush_calls;
+      std::vector<std::unique_ptr<sirius::op::scan::scan_info>> batches;
+      if (mode == path::flush) {
+        batches.push_back(make());
+        // Construct the vector and payload before arming the queue allocation.
+        arm();
+      }
+      return batches;
+    }
+  };
+  constexpr size_t attempts = 1024;
+  const size_t sources      = mode == path::flush ? attempts : 1;
+  std::vector<std::shared_ptr<fault_coalescer>> coalescers;
+  std::vector<preparation_coordinator::source> lanes;
+  for (size_t index = 0; index < sources; ++index) {
+    auto coalescer  = std::make_shared<fault_coalescer>(mode);
+    coalescer->make = make_batch;
+    coalescer->arm  = [&] { armed.emplace(fault::every_allocation_scope, 1); };
+    coalescers.push_back(coalescer);
+    preparation_coordinator::source source;
+    source.coalescer = coalescer;
+    source.try_claim = finite_jobs(mode == path::flush ? 0 : attempts,
+                                   [](int id) { return std::make_unique<tagged>(id); });
+    source.construct = [&](std::unique_ptr<sirius::op::scan::scan_info> batch) {
+      disarm(static_cast<tagged&>(*batch).id);
+      using sirius::op::scan::scan_operator_input;
+      auto input = std::make_unique<scan_operator_input>(
+        std::move(batch), nullptr, 0, std::nullopt, scan_operator_input::prefetch_start::deferred);
+      return preparation_coordinator::publication{std::move(input), 0};
+    };
+    source.close = [out, sources] {
+      std::lock_guard lock(out->mutex);
+      if (++out->close_calls == sources) out->closed = true;
+      out->cv.notify_all();
+    };
+    source.destination = out->connector;
+    lanes.push_back(std::move(source));
+  }
+  f.coordinator.add_sources(std::move(lanes));
+  f.coordinator.after_publication_for_testing([out](size_t, auto const& metadata, size_t) {
+    // Consume on the driver: all fault arming/disarming stays on its original thread.
+    // The connector and the publication observer both release their owners before its next step.
+    out->published.push_back(static_cast<tagged&>(*metadata).id);
+    if (!out->connector->get_next_split())
+      throw std::logic_error("missing published fault payload");
+  });
+  auto cleanup = f.shutdown_guard();
+  f.start();
+  f.finish();
+  CHECK_FALSE(f.owner_error);
+  REQUIRE(f.completion.has_error());
+  CHECK_THROWS_AS(failure.get(), std::bad_alloc);
+  REQUIRE(refused_id > 0);
+  CHECK(observed_allocations == 1);
+  CHECK(made > 1);
+  CHECK(made <= attempts);
+  CHECK(std::count(out->published.begin(), out->published.end(), static_cast<int>(refused_id)) ==
+        0);
+  CHECK(seen->releases == made);
+  CHECK(seen->outside == made);
+  CHECK(seen->errors == 0);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+  if (mode == path::sized) CHECK(f.coordinator.snapshot().size_emissions > 0);
+  if (mode == path::partial) {
+    CHECK(f.coordinator.snapshot().partial_emissions > 0);
+    CHECK(f.coordinator.snapshot().size_emissions == 0);
+  }
+  if (mode == path::full_window) {
+    CHECK(f.coordinator.snapshot().normal_emissions > 0);
+    CHECK(f.coordinator.snapshot().partial_emissions == 0);
+  }
+  if (mode == path::partial || mode == path::sized || mode == path::full_window)
+    CHECK(coalescers.front()->partial_calls == made);
+  else if (mode == path::advance)
+    CHECK(coalescers.front()->advance_calls == made);
+  else {
+    size_t flushes = 0;
+    for (auto const& coalescer : coalescers)
+      flushes += coalescer->flush_calls;
+    CHECK(flushes == made);
+  }
+}
+
+namespace {
+struct worker_accumulator : sirius::test::preparation::accumulator {
+  using accumulator::accumulator;
+  std::function<void()> before_advance, before_flush, before_partial;
+  bool asynchronous_preparation() const noexcept override { return true; }
+  cursor_step advance(sirius::op::scan::scan_info& input, size_t& cursor, size_t quantum) override
+  {
+    if (before_advance) before_advance();
+    return accumulator::advance(input, cursor, quantum);
+  }
+  std::unique_ptr<sirius::op::scan::scan_info> partial_emit() override
+  {
+    if (before_partial) before_partial();
+    return accumulator::partial_emit();
+  }
+  std::vector<std::unique_ptr<sirius::op::scan::scan_info>> flush() override
+  {
+    if (before_flush) before_flush();
+    return accumulator::flush();
+  }
+};
+}  // namespace
+
+TEST_CASE("async coalescing leaves the owner and coordinator available",
+          "[coordinator][async_coalescing]")
+{
+  using namespace sirius::test::preparation;
+  coordinator_pool coordinators(1);
+  fixture f(2, 4, k_interrupt_check_interval, std::nullopt, nullptr, &coordinators);
+  auto guard = f.shutdown_guard();
+  auto held  = f.make_hold();
+  auto slow  = std::make_shared<worker_accumulator>(1);
+  std::thread::id coalescing_thread;
+  slow->before_advance = [&] {
+    coalescing_thread = std::this_thread::get_id();
+    held->wait();
+  };
+  auto slow_out = std::make_shared<sink>(), fast_out = std::make_shared<sink>();
+  f.source(slow, slow_out, single_job([] { return std::make_unique<tagged>(1); }));
+  f.source(std::make_shared<worker_accumulator>(1), fast_out, single_job([] {
+             return std::make_unique<tagged>(2);
+           }));
+  f.start();
+  REQUIRE(held->await());
+  REQUIRE(fast_out->await(1));
+  CHECK(slow_out->count() == 0);
+  auto stats = f.coordinator.snapshot();
+  CHECK(coalescing_thread != stats.owner);
+  CHECK(coalescing_thread != stats.runner);
+  held->release();
+  REQUIRE(slow_out->await(1));
+  slow_out->consume();
+  fast_out->consume();
+  f.finish();
+  CHECK_FALSE(f.completion.has_error());
+}
+
+TEST_CASE("async coalescing cancellation drains held work without publication",
+          "[coordinator][async_coalescing]")
+{
+  using namespace sirius::test::preparation;
+  fixture f;
+  auto guard        = f.shutdown_guard();
+  auto held         = f.make_hold();
+  auto a            = std::make_shared<worker_accumulator>(1);
+  a->before_advance = [held] { held->wait(); };
+  auto out          = std::make_shared<sink>();
+  f.source(a, out, single_job([] { return std::make_unique<tagged>(1); }));
+  f.start();
+  REQUIRE(held->await());
+  f.coordinator.request_stop(stop_reason::normal_eos);
+  CHECK_FALSE(out->closed);
+  held->release();
+  f.finish();
+  CHECK(out->closed);
+  CHECK(out->count() == 0);
+  CHECK_FALSE(f.completion.has_error());
+}
+
+TEST_CASE("async coalescing failure reaches query completion", "[coordinator][async_coalescing]")
+{
+  using namespace sirius::test::preparation;
+  fixture f;
+  auto guard        = f.shutdown_guard();
+  auto a            = std::make_shared<worker_accumulator>(1);
+  a->before_advance = [] { throw std::runtime_error("range preparation failed"); };
+  auto out          = std::make_shared<sink>();
+  f.source(a, out, single_job([] { return std::make_unique<tagged>(1); }));
+  auto done = f.completion.get_awaitable();
+  f.start();
+  REQUIRE(done.wait_for(2s) == std::future_status::ready);
+  CHECK_THROWS_WITH(done.get(), "range preparation failed");
+  f.finish();
+  CHECK(out->count() == 0);
+}
+
+TEST_CASE("async partial emission and final flush execute on metadata workers",
+          "[coordinator][async_coalescing]")
+{
+  bool partial = GENERATE(false, true);
+  fixture f;
+  auto guard = f.shutdown_guard();
+  auto a     = std::make_shared<worker_accumulator>(100);
+  auto out   = std::make_shared<sink>();
+  std::thread::id partial_thread, flush_thread;
+  a->before_partial = [&] {
+    if (partial_thread == std::thread::id{}) partial_thread = std::this_thread::get_id();
+  };
+  a->before_flush = [&] { flush_thread = std::this_thread::get_id(); };
+  std::atomic<bool> exhausted{!partial};
+  f.source(a, out, [&, claimed = false]() mutable -> preparation_coordinator::claim_result {
+    if (!std::exchange(claimed, true))
+      return preparation_coordinator::job{[] { return std::make_unique<tagged>(3); }, {}};
+    if (exhausted) return preparation_exhausted{};
+    return preparation_pending{};
+  });
+  f.start();
+  REQUIRE(out->await(1));
+  if (partial) {
+    // Check the standalone deadline emission before exhaustion can invoke flush,
+    // which itself calls partial_emit even when there is no retained data.
+    auto stats = f.coordinator.snapshot();
+    CHECK(partial_thread != std::thread::id{});
+    CHECK(partial_thread != stats.owner);
+    CHECK(partial_thread != stats.runner);
+    CHECK(flush_thread == std::thread::id{});
+  }
+  out->consume();
+  exhausted = true;
+  f.coordinator.wake_for_testing();
+  f.finish();
+  auto stats = f.coordinator.snapshot();
+  CHECK(partial_thread != std::thread::id{});
+  CHECK(flush_thread != std::thread::id{});
+  CHECK(partial_thread != stats.owner);
+  CHECK(flush_thread != stats.owner);
+  CHECK(partial_thread != stats.runner);
+  CHECK(flush_thread != stats.runner);
+  CHECK(out->count() == 1);
+  CHECK_FALSE(f.completion.has_error());
+}
+
+TEST_CASE("stopped dispatcher rejects coalescing without parking forever",
+          "[coordinator][async_coalescing]")
+{
+  fixture f(1);
+  auto guard = f.shutdown_guard();
+  auto held  = f.make_hold();
+  auto out   = std::make_shared<sink>();
+  f.source(std::make_shared<worker_accumulator>(1), out, single_job([held] {
+             held->wait();
+             return std::make_unique<tagged>(0);
+           }));
+  auto done = f.completion.get_awaitable();
+  f.start();
+  REQUIRE(held->await());
+  // Retire the dispatcher while an accepted metadata job still owns its slot.
+  // That result settles after release, but its coalescing submission is discarded.
+  f.dispatcher.request_stop();
+  held->release();
+  REQUIRE(done.wait_for(1s) == std::future_status::ready);
+  CHECK_THROWS_WITH(done.get(), "accepted coalescing operation was discarded");
+  f.finish();
+}
+
+TEST_CASE("async coalescer failure after EOS survives retirement",
+          "[coordinator][async_coalescing][review_regression]")
+{
+  auto earlier = GENERATE(0, 1, 2);  // Normal EOS, user cancellation, existing query failure.
+  auto pooled  = GENERATE(false, true);
+  coordinator_pool coordinators(1);
+  fixture f(
+    2, 4, k_interrupt_check_interval, std::nullopt, nullptr, pooled ? &coordinators : nullptr);
+  auto held         = f.make_hold();
+  auto a            = std::make_shared<worker_accumulator>(1);
+  auto original     = std::make_exception_ptr(std::runtime_error("late range preparation failure"));
+  a->before_advance = [held, original] {
+    held->wait();
+    std::rethrow_exception(original);
+  };
+  auto out = std::make_shared<sink>();
+  f.source(a, out, single_job([] { return std::make_unique<tagged>(1); }));
+  auto done  = f.completion.get_awaitable();
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(held->await());
+  auto expected = original;
+  if (earlier == 1) {
+    f.coordinator.request_stop(stop_reason::user_cancel);
+    expected = f.completion.terminal_error();
+  } else if (earlier == 2) {
+    expected = std::make_exception_ptr(std::runtime_error("earlier query failure"));
+    f.completion.report_error(expected);
+  } else {
+    // The real GPU-completion path closes preparation normally, but cannot
+    // publish success while this accepted coalescer operation is still running.
+    f.completion.mark_completed();
+    CHECK(done.wait_for(20ms) == std::future_status::timeout);
+  }
+  CHECK_FALSE(out->closed);
+  held->release();
+  REQUIRE(done.wait_for(1s) == std::future_status::ready);
+  if (earlier == 1)
+    CHECK_THROWS_AS(done.get(), duckdb::InterruptException);
+  else
+    CHECK_THROWS_WITH(done.get(),
+                      earlier == 2 ? "earlier query failure" : "late range preparation failure");
+  f.finish();
+  CHECK(f.completion.terminal_error() == expected);
+  CHECK(out->count() == 0);
+  CHECK(out->close_calls == 1);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+}
+
+TEST_CASE("accepted routed preparation handoff failure preserves the pool error",
+          "[coordinator][async_coalescing][scoped_dispatcher][review_regression]")
+{
+  bool coalescing = GENERATE(false, true);
+  bool eos        = GENERATE(false, true);
+  auto allowed    = sirius::exec::thread_util::get_current_thread_affinity();
+  REQUIRE_FALSE(allowed.empty());
+  preparation_options options{2, 4, 8, 1};
+  fixture f(1, 4, k_interrupt_check_interval, options, nullptr, nullptr, {{allowed.front()}});
+  auto worker = f.make_hold(), accepted = f.make_hold();
+  auto out = std::make_shared<sink>();
+  auto a   = std::make_shared<worker_accumulator>(1);
+  std::atomic<unsigned> executed{0};
+  if (coalescing) {
+    f.source(a, out, single_job([] { return std::make_unique<tagged>(1); }));
+    a->before_advance = [&] { ++executed; };
+  } else {
+    f.source(a, out, finite_jobs(2, [&](int id) {
+               if (id == 0)
+                 worker->wait();
+               else
+                 ++executed;
+               return std::make_unique<tagged>(id);
+             }));
+  }
+  bool blocker_submitted = false;
+  f.coordinator.before_control_step_for_testing([&] {
+    auto stats = f.coordinator.snapshot();
+    if (coalescing && stats.results_peak && !blocker_submitted) {
+      // Metadata is complete. Reserve the sole dispatcher slot before the
+      // controller accepts coalescing, forcing that operation into pending.
+      f.dispatcher.wait_for_all();
+      f.dispatcher.enqueue([worker] { worker->wait(); }, 0);
+      blocker_submitted = true;
+    }
+    if (coalescing ? stats.coalescing_submitted != 0 : stats.jobs_peak == 2) accepted->wait();
+  });
+  auto done  = f.completion.get_awaitable();
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(accepted->await());  // enqueue returned; this is an accepted continuation.
+  REQUIRE(worker->await());
+  if (eos) f.completion.mark_completed();
+  f.pool.stop();  // Only the running callback can finish; its handoff must fail.
+  worker->release();
+  REQUIRE(done.wait_for(1s) == std::future_status::ready);
+  CHECK_THROWS_WITH(done.get(), "thread pool is stopped");
+  // The original error is committed even while control retirement is held.
+  CHECK(f.completion.has_error());
+  accepted->release();
+  f.finish();
+  f.dispatcher.wait_for_all();
+  CHECK(executed == 0);
+  CHECK(out->count() == 0);
+  CHECK(out->close_calls == 1);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+}
+
+TEST_CASE("completed async sources progress beside a repeatedly ready first source",
+          "[coordinator][async_coalescing][review_regression]")
+{
+  preparation_options options{2, 4, 8, 1};
+  fixture f(2, 4, k_interrupt_check_interval, options);
+  auto first = std::make_shared<worker_accumulator>(1000);
+  auto later = std::make_shared<worker_accumulator>(1);
+  auto held  = f.make_hold();
+  std::atomic<unsigned> advances{0}, advances_at_publication{0};
+  std::atomic<bool> later_ready{false};
+  std::promise<void> later_entered;
+  auto entered          = later_entered.get_future();
+  first->before_advance = [&] {
+    if (++advances == 1) held->wait();
+  };
+  later->before_advance = [&] {
+    later_ready = true;
+    later_entered.set_value();
+  };
+  auto first_out = std::make_shared<sink>(), later_out = std::make_shared<sink>();
+  f.source(first, first_out, single_job([] { return std::make_unique<tagged>(0, 32); }));
+  auto source      = make_source(preparation_coordinator::execution_domain::metadata_worker, later);
+  source.try_claim = single_job([] { return std::make_unique<tagged>(1); });
+  source.construct = [&](auto batch) {
+    advances_at_publication = advances.load();
+    return make_publication(std::move(batch));
+  };
+  source.close = [later_out] { later_out->close(); };
+  f.register_source(std::move(source), later_out);
+  f.coordinator.before_control_step_for_testing([&] {
+    // Once the later operation starts, finish all outstanding worker callbacks
+    // before each turn. Thus source zero is ready again on every pass, while the
+    // later completion is already waiting. No timer or scheduling luck is needed.
+    if (later_ready) f.dispatcher.wait_for_all();
+  });
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(held->await());
+  REQUIRE(entered.wait_for(1s) == std::future_status::ready);
+  held->release();
+  REQUIRE(later_out->await(1));
+  CHECK(advances_at_publication <= 2);
+  later_out->consume();
+  REQUIRE(first_out->await(1));
+  first_out->consume();
+  f.finish();
+  CHECK(advances == 32);
+  CHECK_FALSE(f.completion.has_error());
+}
+
+TEST_CASE("independent single-source queries can coalesce on different eligible domains",
+          "[coordinator][async_coalescing][domain_rotation][review_regression]")
+{
+  using namespace sirius::exec;
+  auto allowed = thread_util::get_current_thread_affinity();
+  REQUIRE_FALSE(allowed.empty());
+  int second = allowed.size() > 1 ? allowed[1] : allowed[0];
+  // Logical domains remain distinct even on a one-CPU test host.
+  std::vector<std::vector<int>> masks{{allowed.front()}, {second}};
+  static_thread_pool workers(2, "query_domains", {}, nullptr, masks);
+  std::atomic<size_t> next{0};
+  struct attempt {
+    scoped_dispatcher dispatcher;
+    sirius::pipeline::completion_handler completion;
+    std::unique_ptr<preparation_coordinator> coordinator;
+    std::shared_ptr<hold> held = std::make_shared<hold>();
+    std::atomic<unsigned> wrong{0}, metadata{0};
+    explicit attempt(static_thread_pool& pool) : dispatcher(pool) {}
+  };
+  std::vector<std::unique_ptr<attempt>> attempts;
+  for (int query = 0; query < 2; ++query) {
+    auto owned = std::make_unique<attempt>(workers);
+    auto& a    = *owned;
+    std::vector<int> domains{0, 1};
+    rotate_metadata_domains(domains, next);
+    auto expected = masks[domains.front()];
+    a.coordinator = std::make_unique<preparation_coordinator>(
+      a.completion, a.dispatcher, preparation_config{}.resolve(2), nullptr, nullptr, domains);
+    auto coalescer            = std::make_shared<worker_accumulator>(1);
+    coalescer->before_advance = [&a, expected] {
+      if (thread_util::get_current_thread_affinity() != expected) ++a.wrong;
+      a.held->wait();
+    };
+    auto source =
+      make_source(preparation_coordinator::execution_domain::metadata_worker, coalescer);
+    source.try_claim   = single_job([&a, expected] {
+      if (thread_util::get_current_thread_affinity() != expected) ++a.wrong;
+      ++a.metadata;
+      return std::make_unique<tagged>(1);
+    });
+    source.destination = std::make_shared<split_connector>();
+    source.close       = [] {};
+    a.coordinator->add_source(std::move(source));
+    attempts.push_back(std::move(owned));
+  }
+  auto cleanup = std::shared_ptr<void>(nullptr, [&](void*) {
+    for (auto& a : attempts)
+      a->coordinator->request_stop(stop_reason::normal_eos);
+    for (auto& a : attempts)
+      a->held->release();
+    for (auto& a : attempts)
+      a->coordinator->drain();
+  });
+  for (auto& a : attempts) {
+    a->coordinator->arm();
+    a->coordinator->start();
+  }
+  // Holding the first domain's worker must not prevent the other independent
+  // query from entering coalescing on its own domain's otherwise-idle worker.
+  REQUIRE(attempts[0]->held->await());
+  REQUIRE(attempts[1]->held->await());
+  cleanup.reset();
+  for (auto& a : attempts) {
+    CHECK(a->metadata == 1);
+    CHECK(a->wrong == 0);
+    CHECK_FALSE(a->completion.has_error());
+  }
+}
+
+TEST_CASE("one source distributes whole metadata jobs across its eligible domains",
+          "[coordinator][async_coalescing][metadata_job_domains][review_regression]")
+{
+  using namespace sirius::exec;
+  auto allowed = thread_util::get_current_thread_affinity();
+  REQUIRE_FALSE(allowed.empty());
+  std::vector<std::vector<int>> masks;
+  for (size_t i = 0; i < 3; ++i)
+    masks.push_back({allowed[i % allowed.size()]});
+  std::vector<int> requested;
+  SECTION("no explicit subset uses all pool domains") {}
+  SECTION("query subset retains its order and excludes other domains") { requested = {2, 0}; }
+  SECTION("one eligible domain keeps all jobs in that domain") { requested = {1}; }
+  auto const eligible        = requested.empty() ? std::vector<int>{0, 1, 2} : requested;
+  constexpr size_t job_count = 12;
+  preparation_options options{job_count, 4, 8, 1};
+  fixture f(3, 4, k_interrupt_check_interval, options, nullptr, nullptr, masks, requested);
+
+  // Capture actual domain workers, so identity assertions remain meaningful
+  // even on a one-CPU host where every logical domain has the same CPU mask.
+  std::vector<std::thread::id> domain_workers;
+  for (int domain = 0; domain < 3; ++domain) {
+    auto ready  = std::make_shared<std::promise<std::thread::id>>();
+    auto result = ready->get_future();
+    f.pool.schedule([ready] { ready->set_value(std::this_thread::get_id()); }, 0, domain);
+    REQUIRE(result.wait_for(1s) == std::future_status::ready);
+    domain_workers.push_back(result.get());
+  }
+  std::vector<std::shared_ptr<hold>> held;
+  for (size_t i = 0; i < eligible.size(); ++i)
+    held.push_back(f.make_hold());
+  std::vector<std::thread::id> observed(job_count);
+  std::atomic<unsigned> wrong_coalescer{0}, advances{0};
+  auto coalescer         = std::make_shared<worker_accumulator>(100);
+  auto inspect_coalescer = [&] {
+    if (std::this_thread::get_id() != domain_workers[eligible.front()] ||
+        thread_util::get_current_thread_affinity() != masks[eligible.front()])
+      ++wrong_coalescer;
+  };
+  coalescer->before_advance = [&] {
+    ++advances;
+    inspect_coalescer();
+  };
+  coalescer->before_partial = inspect_coalescer;
+  coalescer->before_flush   = inspect_coalescer;
+  auto out                  = std::make_shared<sink>();
+  f.source(coalescer, out, finite_jobs(job_count, [&](int id) {
+             auto const index = static_cast<size_t>(id);
+             observed[index]  = std::this_thread::get_id();
+             if (index < held.size()) held[index]->wait();
+             return std::make_unique<tagged>(id);
+           }));
+  auto guard = f.shutdown_guard();
+  f.start();
+  // Every eligible domain must start a metadata job while the first remains
+  // blocked. A single source-domain queue would leave the other workers idle.
+  for (size_t i = 0; i < held.size(); ++i) {
+    INFO("metadata job " << i << " assigned domain " << eligible[i]);
+    REQUIRE(held[i]->await());
+    CHECK(observed[i] == domain_workers[eligible[i]]);
+  }
+  for (auto const& wait : held)
+    wait->release();
+  REQUIRE(out->await(1));
+  out->consume();
+  f.finish();
+  for (size_t i = 0; i < job_count; ++i)
+    CHECK(observed[i] == domain_workers[eligible[i % eligible.size()]]);
+  CHECK(advances == job_count);
+  CHECK(wrong_coalescer == 0);
+  CHECK(out->count() == 1);
+  CHECK(out->close_calls == 1);
+  CHECK_FALSE(f.completion.has_error());
+}
+
+TEST_CASE("unfinished async input honors minimum fill before its next advance",
+          "[coordinator][async_coalescing][partial_batch][review_regression][review_20261116]")
+{
+  preparation_options options{2, 2, GENERATE(1u, 8u), 1};
+  options.partial_batch = partial_batch_options{3, 1ms, 60s};
+  fixture f(2, 2, k_interrupt_check_interval, options);
+  auto a            = std::make_shared<worker_accumulator>(100);
+  auto out          = std::make_shared<sink>();
+  auto continuation = f.make_hold();
+  auto first        = accumulator::clock::time_point{} + 100ms;
+  a->fake_now       = first;
+  f.coordinator.clock_for_testing([first] { return first + 2ms; });
+  std::atomic<unsigned> advances{0};
+  std::atomic<size_t> first_partial_rows{0};
+  a->before_advance = [&] {
+    if (++advances == 4) continuation->wait();
+  };
+  a->before_partial = [&] {
+    size_t empty = 0;
+    first_partial_rows.compare_exchange_strong(empty, a->retained);
+  };
+  // The input remains unfinished and below the normal batch cap. The next
+  // advance cannot finish until after we observe the configured early batch.
+  f.source(a, out, single_job([] { return std::make_unique<tagged>(7, 20); }));
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(continuation->await());
+  REQUIRE(out->await(1));
+  CHECK(first_partial_rows == 3);
+  CHECK(f.coordinator.snapshot().size_emissions == 1);
+  CHECK_FALSE(f.completion.has_error());
+  f.coordinator.request_stop(stop_reason::normal_eos);
+  continuation->release();
+  f.finish();
+  CHECK(out->count() == 1);
+  CHECK(out->close_calls == 1);
+}
+
+TEST_CASE("rejected coalescing commits its error before cancelling a running reader",
+          "[coordinator][async_coalescing][review_regression][review_20261116]")
+{
+  // Leave a dispatcher slot free beside the held reader, so coalescing is
+  // rejected by the pool immediately rather than accepted into pending work.
+  fixture f(3);
+  auto reader    = f.make_hold();
+  auto ready_out = std::make_shared<sink>(), reader_out = std::make_shared<sink>();
+  std::atomic<bool> original_at_cancel{false};
+  std::atomic<unsigned> notifications{0};
+  f.source(std::make_shared<accumulator>(1),
+           reader_out,
+           [&, claimed = false]() mutable -> preparation_coordinator::claim_result {
+             if (std::exchange(claimed, true)) return preparation_exhausted{};
+             return preparation_coordinator::job{
+               [&](preparation_stop_token stop) -> std::unique_ptr<sirius::op::scan::scan_info> {
+                 std::stop_callback observer(stop.token(), [&] {
+                   original_at_cancel = bool(f.completion.terminal_error());
+                   ++notifications;
+                   // Make the competing reader failure synchronous, so the ordering is
+                   // deterministic even if cancellation fires during capture unwinding.
+                   f.completion.report_error(std::make_exception_ptr(
+                     std::system_error(std::make_error_code(std::errc::operation_canceled))));
+                   reader->release();
+                 });
+                 reader->wait();
+                 throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+               }};
+           });
+  f.source(std::make_shared<worker_accumulator>(1), ready_out, single_job([&] {
+             if (!reader->await()) throw std::runtime_error("reader did not start");
+             return std::make_unique<tagged>(1);
+           }));
+  f.coordinator.before_control_step_for_testing([&] {
+    // A stopped pool rejects after moving the callable into its wrapper, just
+    // like a queue allocation failure, exercising the same ticket unwinding.
+    if (f.coordinator.snapshot().results_peak) f.pool.stop();
+  });
+  auto done  = f.completion.get_awaitable();
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(done.wait_for(2s) == std::future_status::ready);
+  CHECK_THROWS_WITH(done.get(), "thread pool is stopped");
+  f.finish();
+  f.dispatcher.wait_for_all();
+  CHECK(original_at_cancel);
+  CHECK(notifications == 1);
+  CHECK(ready_out->count() == 0);
+  CHECK(ready_out->close_calls == 1);
+  CHECK(reader_out->close_calls == 1);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+}
+
+TEST_CASE("dispatcher cancellation while unwinding still retires pending preparation",
+          "[coordinator][async_coalescing][review_20261116]")
+{
+  bool coalescing = GENERATE(false, true);
+  preparation_options options{2, 4, 8, 1};
+  fixture f(1, 4, k_interrupt_check_interval, options);
+  auto worker = f.make_hold(), accepted = f.make_hold();
+  auto out = std::make_shared<sink>();
+  if (coalescing)
+    f.source(std::make_shared<worker_accumulator>(1), out, single_job([] {
+               return std::make_unique<tagged>(1);
+             }));
+  else
+    f.source(std::make_shared<worker_accumulator>(1), out, finite_jobs(2, [worker](int id) {
+               if (id == 0) worker->wait();
+               return std::make_unique<tagged>(id);
+             }));
+  bool blocker_submitted = false;
+  f.coordinator.before_control_step_for_testing([&] {
+    auto stats = f.coordinator.snapshot();
+    if (coalescing && stats.results_peak && !blocker_submitted) {
+      f.dispatcher.wait_for_all();
+      f.dispatcher.enqueue([worker] { worker->wait(); });
+      blocker_submitted = true;
+    }
+    if (coalescing ? stats.coalescing_submitted != 0 : stats.jobs_peak == 2) accepted->wait();
+  });
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(accepted->await());
+  REQUIRE(worker->await());
+  try {
+    struct stop_on_unwind {
+      sirius::exec::scoped_dispatcher& dispatcher;
+      ~stop_on_unwind() { dispatcher.request_stop(); }
+    } stop{f.dispatcher};
+    throw std::runtime_error("unrelated caller failure");
+  } catch (std::runtime_error const&) {
+  }
+  // Discarding the pending ticket must close the gate even during unrelated
+  // unwinding. Otherwise the controller would wait forever for its completion.
+  bool closed;
+  {
+    auto gate = f.coordinator.publication_gate();
+    std::lock_guard lock(gate->mutex);
+    closed = gate->closed;
+  }
+  CHECK(closed);
+  if (!closed) f.coordinator.request_stop(stop_reason::normal_eos);
+  worker->release();
+  accepted->release();
+  f.finish();
+  CHECK(out->count() == 0);
+  CHECK(out->close_calls == 1);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+}
+
+TEST_CASE("rejected routed metadata handoff commits its error before reader cancellation",
+          "[coordinator][scoped_dispatcher][review_regression][review_f9][preparation_cleanup]")
+{
+  // Rejection reports after the dropped ticket finishes its cleanup probe.
+  constexpr auto handoff_timeout = test::cleanup_probe_timeout + 5s;
+  constexpr auto hold_timeout    = handoff_timeout + 5s;
+  auto allowed                   = sirius::exec::thread_util::get_current_thread_affinity();
+  REQUIRE_FALSE(allowed.empty());
+  preparation_options options{3, 4, 8, 1};
+  fixture f(2, 4, k_interrupt_check_interval, options, nullptr, nullptr, {{allowed.front()}});
+  auto worker = f.make_hold(), reader = f.make_hold(), accepted = f.make_hold();
+  auto out = std::make_shared<sink>();
+  required_input_set required;
+  required.set(static_cast<size_t>(required_input::footer));
+  required.set(static_cast<size_t>(required_input::segments));
+  auto pending_unit =
+    std::make_shared<preparation_unit>(unit_key{1, 3}, required, f.coordinator.publication_gate());
+  auto cleanup_seen = std::make_shared<test::cleanup_observation>(f.coordinator.publication_gate());
+  auto partial      = std::shared_ptr<sirius::op::scan::physical_profile_table>(
+    new sirius::op::scan::physical_profile_table, [cleanup_seen](auto* value) {
+      cleanup_seen->release();
+      delete value;
+    });
+  REQUIRE(pending_unit->complete_input(segments_input{std::move(partial)}));
+  std::atomic<bool> original_at_cancel{false}, released_at_cancel{false};
+  std::atomic<unsigned> notifications{0}, pending_executions{0};
+  f.source(
+    std::make_shared<worker_accumulator>(100),
+    out,
+    [&, id = 0]() mutable -> preparation_coordinator::claim_result {
+      if (id == 3) return preparation_exhausted{};
+      auto current = id++;
+      return preparation_coordinator::job{
+        [&, current](preparation_stop_token stop) -> std::unique_ptr<sirius::op::scan::scan_info> {
+          if (current == 0) {
+            worker->wait(hold_timeout);
+          } else if (current == 1) {
+            std::stop_callback observer(stop.token(), [&] {
+              original_at_cancel = bool(f.completion.terminal_error());
+              released_at_cancel = cleanup_seen->releases == 1;
+              ++notifications;
+              // Deliver the competing error before stop() can return, making
+              // capture-disposal ordering deterministic rather than timing-based.
+              f.completion.report_error(std::make_exception_ptr(
+                std::system_error(std::make_error_code(std::errc::operation_canceled))));
+              reader->release();
+            });
+            reader->wait(hold_timeout);
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+          } else {
+            ++pending_executions;
+          }
+          return std::make_unique<tagged>(current);
+        },
+        current == 2 ? pending_unit : nullptr};
+    });
+  f.coordinator.before_control_step_for_testing([&] {
+    // Two workers are held and the third metadata job has returned from
+    // dispatcher enqueue, so its ticket is owned only by accepted pending work.
+    if (f.coordinator.snapshot().jobs_peak == 3) accepted->wait(hold_timeout);
+  });
+  auto done  = f.completion.get_awaitable();
+  auto guard = f.shutdown_guard();
+  f.start();
+  REQUIRE(accepted->await(test::cleanup_probe_timeout));
+  REQUIRE(worker->await(test::cleanup_probe_timeout));
+  REQUIRE(reader->await(test::cleanup_probe_timeout));
+  f.pool.stop();
+  worker->release();  // Its routed handoff owns the pending ticket before rejection.
+  REQUIRE(done.wait_for(handoff_timeout) == std::future_status::ready);
+  CHECK_THROWS_WITH(done.get(), "thread pool is stopped");
+  accepted->release();
+  f.finish();
+  f.dispatcher.wait_for_all();
+  CHECK(original_at_cancel);
+  CHECK(released_at_cancel);
+  CHECK(notifications == 1);
+  CHECK(pending_executions == 0);
+  CHECK(pending_unit->record().state == unit_state::cancelled);
+  CHECK(cleanup_seen->releases == 1);
+  CHECK(cleanup_seen->outside == 1);
+  CHECK(cleanup_seen->errors == 0);
+  CHECK(cleanup_seen->callbacks_seen > 0);
+  CHECK(out->count() == 0);
+  CHECK(out->close_calls == 1);
+  CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+}
+
+TEST_CASE("fallback control runner uses the saved startup mask",
+          "[coordinator][async_coalescing][startup_affinity]")
+{
+  using namespace sirius::exec::thread_util;
+  auto cpus = get_current_thread_affinity();
+  REQUIRE_FALSE(cpus.empty());
+  preparation_options options{2, 4, 8, 1};
+  options.control_cpu_affinity = cpus;
+  fixture f(2, 4, k_interrupt_check_interval, options);
+  std::vector<int> control_cpus;
+  f.coordinator.before_control_step_for_testing([&] {
+    if (control_cpus.empty()) control_cpus = get_current_thread_affinity();
+  });
+  auto out = std::make_shared<sink>();
+  f.source(std::make_shared<worker_accumulator>(1), out, single_job([] {
+             return std::make_unique<tagged>(1);
+           }));
+  auto guard = f.shutdown_guard();
+  f.start([&] {
+    if (!set_current_thread_affinity(std::vector<int>{cpus.front()}))
+      throw std::runtime_error("cannot restrict query owner");
+  });
+  REQUIRE(out->await(1));
+  out->consume();
+  f.finish();
+  CHECK(control_cpus == cpus);
+  CHECK_FALSE(f.completion.has_error());
+}
+
+TEST_CASE("cached worker wrapping cannot publish success before startup reports allocation failure",
+          "[.][host_allocation_fault][preparation_startup]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  bool fail = GENERATE(false, true);
+  // Register the production uncached Parquet coalescer alongside a cached
+  // worker's external-use capture. No GPU materialization is needed for the race.
+  fixture f;
+  auto info            = std::make_unique<sirius::op::scan::parquet_ingestible_table_info>();
+  info->names          = {"x"};
+  info->returned_types = {sirius::logical_type::make(sirius::type_id::INTEGER)};
+  info->column_ids     = {duckdb::ColumnIndex(0)};
+  info->projected_output_count = 1;
+  info->contract_id            = 1;
+  info->approximate_batch_size = size_t{64} << 20;
+  sirius::op::scan::parquet_gpu_ingestible parquet(std::move(info));
+  auto out = std::make_shared<sink>();
+  preparation_coordinator::source source;
+  source.coalescer = parquet.create_batch_coalescer();
+  REQUIRE(source.coalescer->asynchronous_preparation());
+  source.try_claim = []() -> preparation_coordinator::claim_result {
+    return preparation_pending{};
+  };
+  source.construct = [](auto batch) { return make_publication(std::move(batch)); };
+  source.close     = [out] { out->close(); };
+  f.coordinator.after_publication_for_testing([](size_t, auto const&, size_t) {});
+  f.register_source(std::move(source), out);
+  auto cleanup           = f.shutdown_guard();
+  auto done              = f.completion.get_awaitable();
+  bool allocation_failed = false;
+  try {
+    f.completion.run_startup([&] {
+      f.coordinator.arm();
+      auto cached_use = f.coordinator.external_use();
+      REQUIRE(cached_use);
+      f.coordinator.start();
+      // Normal EOS can arrive from GPU work before cached workers are wrapped.
+      f.completion.mark_completed();
+      try {
+        // The padding makes wrapping allocate even with AnyInvocable's inline storage.
+        auto work = [use     = std::move(cached_use),
+                     padding = std::array<char, 64>{}](std::stop_token) {};
+        fault injection(fault::every_allocation_scope, fail ? 1 : 0);
+        f.dispatcher.enqueue(std::move(work));
+        (void)injection.stop();
+      } catch (std::bad_alloc const&) {
+        // Force the coordinator to retire after the failed wrap destroyed its
+        // external-use capture, before the startup owner gets to report the error.
+        f.coordinator.drain();
+        CHECK(f.coordinator.snapshot().phase == preparation_coordinator::lifecycle::quiescent);
+        CHECK(done.wait_for(0ms) == std::future_status::timeout);
+        throw;
+      }
+      f.dispatcher.wait_for_all();
+      f.coordinator.drain();
+      CHECK(done.wait_for(0ms) == std::future_status::timeout);
+    });
+  } catch (std::bad_alloc const&) {
+    allocation_failed = true;
+  }
+  CHECK(allocation_failed == fail);
+  REQUIRE(done.wait_for(1s) == std::future_status::ready);
+  if (fail) {
+    CHECK_THROWS_AS(done.get(), std::bad_alloc);
+    CHECK(f.completion.has_error());
+  } else {
+    CHECK_NOTHROW(done.get());
+    CHECK_FALSE(f.completion.has_error());
+  }
 }

@@ -1,5 +1,7 @@
 # cmake-format: off
 set(TEST_SOURCES
+    test/cpp/output/test_parquet_session.cpp
+    test/cpp/integration/test_parquet_output.cpp
     test/cpp/scan/test_parquet_delete_reader.cpp
     test/cpp/scan/bench_parquet_footer_cache.cpp
     test/cpp/io/test_parquet_metadata_retention.cpp
@@ -33,7 +35,18 @@ set(TEST_SOURCES
     test/cpp/compression/test_decode_reservation.cpp
     test/cpp/compression/test_spill_compression.cpp
     test/cpp/config/test_c_api_config.cpp
+    test/cpp/plan/test_c_api_plan.cpp
     test/cpp/config/test_config.cpp
+    test/cpp/config/test_config_block.cpp
+    test/cpp/config/test_config_create.cpp
+    test/cpp/config/test_config_executor_options.cpp
+    test/cpp/config/test_config_memory_options.cpp
+    test/cpp/config/test_config_operator_options.cpp
+    test/cpp/config/test_config_option.cpp
+    test/cpp/config/test_config_scan_manager_options.cpp
+    test/cpp/config/test_config_user_config.cpp
+    test/cpp/config/test_config_values.cpp
+    test/cpp/config/test_config_yaml.cpp
     test/cpp/config/test_context.cpp
     test/cpp/config/test_object_store_config.cpp
     test/cpp/config/test_scan_manager_config.cpp
@@ -50,9 +63,22 @@ set(TEST_SOURCES
     test/cpp/data/test_convertible_gpu_pipeline_task.cpp
     test/cpp/downgrade/test_downgrade_disk.cpp
     test/cpp/creator/test_task_creator.cpp
+    test/cpp/creator/test_admission_clamp.cpp
     test/cpp/downgrade/test_downgrade_executor.cpp
     test/cpp/downgrade/test_downgrade_lifecycle.cpp
+    test/cpp/downgrade/test_fs_cache_reclaim.cpp
     test/cpp/downgrade/test_spill_policy.cpp
+    test/cpp/exchange/test_distributed_session.cpp
+    test/cpp/exchange/test_exchange_batch_io.cpp
+    test/cpp/exchange/test_exchange_byte_ranges.cpp
+    test/cpp/exchange/test_exchange_collectives.cpp
+    test/cpp/exchange/test_exchange_distribute_plan.cpp
+    test/cpp/exchange/test_exchange_nixl.cpp
+    test/cpp/exchange/test_exchange_operators.cpp
+    test/cpp/exchange/test_exchange_plan_reuse.cpp
+    test/cpp/exchange/test_exchange_query_windows.cpp
+    test/cpp/exchange/test_exchange_transport.cpp
+    test/cpp/exchange/test_exchange_wire.cpp
     test/cpp/exec/test_arrow_result_stream.cpp
     test/cpp/exec/test_batch_stream.cpp
     test/cpp/exec/test_bounded_thread_pool.cpp
@@ -68,6 +94,11 @@ set(TEST_SOURCES
     test/cpp/exec/test_sirius_ffi_embedder.cpp
     test/cpp/exec/test_sirius_ffi_byte_ranges.cpp
     test/cpp/exec/test_sirius_ffi_object_store.cpp
+    test/cpp/object_store_scope/test_registry.cpp
+    test/cpp/object_store_scope/test_scope.cpp
+    test/cpp/object_store_scope/test_validation.cpp
+    test/cpp/object_store_scope/test_c_object_store_config.cpp
+    test/cpp/object_store_scope/test_c_object_store_registry.cpp
     test/cpp/exec/test_stream_bind_catalog.cpp
     test/cpp/exec/test_cuda_event_completion_poll.cpp
     test/cpp/exec/test_stream_session.cpp
@@ -91,11 +122,13 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
     test/cpp/helper/test_cudf_utils.cpp
+    test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
     test/cpp/helper/test_numeric_narrowing.cpp
     test/cpp/helper/test_transaction_utils.cpp
     test/cpp/integration/test_compressed_materialization_gate.cpp
     test/cpp/integration/test_compressed_materialization_partition.cpp
+    test/cpp/integration/test_dictionary_carrier_sources.cpp
     test/cpp/integration/test_gpu_execution_aggregate_filter.cpp
     test/cpp/integration/test_gpu_execution_aggregate_nulls.cpp
     test/cpp/integration/test_gpu_execution_allnull_scan.cpp
@@ -106,11 +139,18 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_cross_product.cpp
     test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
     test/cpp/integration/test_gpu_execution_cte.cpp
+    test/cpp/integration/test_gpu_execution_decimal_avg.cpp
     test/cpp/integration/test_gpu_execution_decimal_sum_overflow.cpp
     test/cpp/integration/test_gpu_execution_decimal_integer_cast.cpp
     test/cpp/integration/test_gpu_execution_dense_count_join.cpp
+    test/cpp/integration/test_gpu_execution_delim_aggregate_reuse.cpp
+    test/cpp/integration/test_gpu_execution_delim_cte_rewrites.cpp
+    test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
+    test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
     test/cpp/integration/test_gpu_execution_distinct_aggregate_fallback.cpp
+    test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp
+    test/cpp/integration/test_gpu_execution_dynamic_filter_key_range.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_native.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_sip.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_multi_partition.cpp
@@ -122,6 +162,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_hugeint.cpp
     test/cpp/integration/test_gpu_execution_integer_sum_overflow.cpp
     test/cpp/integration/test_gpu_execution_join_nulls.cpp
+    test/cpp/integration/test_gpu_execution_semi_build_left.cpp
     test/cpp/integration/test_gpu_execution_single_join.cpp
     test/cpp/integration/test_gpu_execution_unsigned_narrowing.cpp
     test/cpp/integration/test_gpu_execution_locality.cpp
@@ -140,6 +181,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_negate.cpp
     test/cpp/integration/test_gpu_execution_round.cpp
     test/cpp/integration/test_gpu_execution_substring.cpp
+    test/cpp/integration/test_gpu_execution_table_function.cpp
     test/cpp/integration/test_parquet_bloom_filter_pushdown.cpp
     test/cpp/integration/test_parquet_null_predicate_pushdown.cpp
     test/cpp/integration/test_required_null_scan.cpp
@@ -174,10 +216,12 @@ set(TEST_SOURCES
     test/cpp/late_mat/test_column_origin.cpp
     test/cpp/late_mat/test_prepared_selection.cpp
     test/cpp/late_mat/test_materialize.cpp
+    test/cpp/late_mat/test_materialize_compressed.cpp
     test/cpp/late_mat/test_port_materialize.cpp
     test/cpp/integration/test_late_mat_deferred_query.cpp
     test/cpp/integration/test_pin_unique_join.cpp
     test/cpp/integration/test_late_mat_native_filter.cpp
+    test/cpp/integration/test_late_mat_compressed_filter.cpp
     test/cpp/late_mat/test_defer_policy.cpp
     test/cpp/late_mat/test_defer_directive.cpp
     test/cpp/late_mat/test_late_mat_plan_pass.cpp
@@ -188,6 +232,7 @@ set(TEST_SOURCES
     test/cpp/io/test_parquet_helpers.cpp
     test/cpp/io/test_path_utils.cpp
     test/cpp/io/rest/test_rest_datasource_integration.cpp
+    test/cpp/log/test_cucascade_bridge.cpp
     test/cpp/log/test_duckdb_sink.cpp
     test/cpp/log/test_logging.cpp
     test/cpp/scan_manager/test_s3_routing_cutover.cpp
@@ -219,17 +264,23 @@ set(TEST_SOURCES
     test/cpp/operator/test_partition_memspace_mgpu.cpp
     test/cpp/memory/test_multiple_blocks_allocation_accessor.cpp
     test/cpp/memory/test_topology_index.cpp
+    test/cpp/memory/test_resident_gpu_placement.cpp
     test/cpp/operator/test_build_probe_scheduling.cpp
     test/cpp/operator/test_build_probe_reclaim.cpp
     test/cpp/operator/test_ungrouped_aggregate_empty_input.cpp
     test/cpp/integration/test_gpu_execution_join_empty_sides.cpp
     test/cpp/operator/test_partition_placement.cpp
     test/cpp/operator/test_partition_exchange.cpp
+    test/cpp/operator/test_nested_loop_join_schedule.cpp
     test/cpp/operator/test_cross_schedule.cpp
     test/cpp/operator/test_cross_join_slicing.cpp
+    test/cpp/operator/test_join_gather_map.cpp
+    test/cpp/operator/window/test_cumulative.cpp
     test/cpp/operator/window/test_ranking.cpp
     test/cpp/operator/window/test_whole_partition.cpp
+    test/cpp/operator/aggregate/test_average_as_double.cpp
     test/cpp/operator/aggregate/test_decimal_sum_widening.cpp
+    test/cpp/operator/aggregate/test_dictionary_carrier_groupby.cpp
     test/cpp/operator/aggregate/test_gpu_merge_impl.cpp
     test/cpp/operator/aggregate/test_sorted_keys.cpp
     test/cpp/operator/aggregate/test_group_key_labels.cpp
@@ -242,7 +293,10 @@ set(TEST_SOURCES
     test/cpp/operator/test_host_table_chunk_reader.cpp
     test/cpp/operator/test_physical_concat.cpp
     test/cpp/operator/test_physical_dense_count_join.cpp
+    test/cpp/operator/test_physical_sort_key_sample.cpp
     test/cpp/operator/test_physical_sort_sample.cpp
+    test/cpp/operator/test_sort_range_layout.cpp
+    test/cpp/operator/test_sort_key_sample.cpp
     test/cpp/operator/test_physical_filter.cpp
     test/cpp/operator/test_physical_gpu_values.cpp
     test/cpp/operator/test_output_order.cpp
@@ -278,16 +332,26 @@ set(TEST_SOURCES
     test/cpp/planner/test_connector_overrides.cpp
     test/cpp/planner/test_compressed_schema_propagation.cpp
     test/cpp/planner/test_dense_count_join_detection.cpp
+    test/cpp/planner/test_delim_aggregate_reuse.cpp
+    test/cpp/planner/test_delim_cte_rewrites.cpp
+    test/cpp/planner/test_exists_minmax_rewrite.cpp
+    test/cpp/planner/test_distributed_scan_refusals.cpp
+    test/cpp/planner/test_one_rank_parity.cpp
+    test/cpp/planner/test_partial_aggregate_pushdown.cpp
     test/cpp/planner/test_gpu_admission.cpp
     test/cpp/planner/test_distinct_hash_join_detection.cpp
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
     test/cpp/planner/test_build_filter_evidence.cpp
     test/cpp/planner/test_copy_logical_plan.cpp
     test/cpp/planner/test_decimal_sum_input_bounds.cpp
+    test/cpp/planner/test_duckdb_host_reference_symbols.cpp
+    test/cpp/planner/test_duckdb_host_static_symbol.cpp
     test/cpp/planner/test_scan_column_origin.cpp
+    test/cpp/planner/test_join_implied_filters.cpp
     test/cpp/planner/test_join_key_nullability.cpp
     test/cpp/planner/test_scan_filter_projection.cpp
     test/cpp/planner/test_scan_returned_types.cpp
+    test/cpp/planner/test_scan_source_names.cpp
     test/cpp/planner/test_dynamic_filter_discovery_parity.cpp
     test/cpp/planner/test_dynamic_filter_key_admission.cpp
     test/cpp/planner/test_dynamic_filter_target_discovery.cpp
@@ -304,6 +368,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_window_plan.cpp
     test/cpp/pipeline/test_batch_lock_utils.cpp
     test/cpp/pipeline/test_completion_signal.cpp
+    test/cpp/pipeline/test_finalize_listeners.cpp
     test/cpp/pipeline/test_gpu_pipeline_executor.cpp
     test/cpp/pipeline/test_in_task_publication.cpp
     test/cpp/pipeline/test_oom_reschedule.cpp
@@ -343,21 +408,29 @@ set(TEST_SOURCES
     test/cpp/scan/test_fused_scan_filter_delivery.cpp
     test/cpp/scan/test_iceberg_batch_layout.cpp
     test/cpp/scan/test_iceberg_equality_delete.cpp
+    test/cpp/scan/test_block_span.cpp
     test/cpp/scan/test_puffin_reader.cpp
     test/cpp/scan/test_gpu_decode_alp.cpp
     test/cpp/scan/test_gpu_decode_bitpacking.cpp
     test/cpp/scan/test_gpu_decode_rle.cpp
     test/cpp/scan/test_gpu_decode_strings.cpp
     test/cpp/scan/test_host_keep_mask.cpp
+    test/cpp/scan/test_key_range_pruning.cpp
     test/cpp/scan/test_gpu_native_decode.cpp
     test/cpp/scan/test_owning_table_view.cpp
     test/cpp/scan/test_parquet_byte_range.cpp
+    test/cpp/scan/test_cufile_scan.cpp
     test/cpp/scan/test_parquet_schema_mapping.cpp
     test/cpp/scan/test_parquet_null_count_pruning.cpp
     test/cpp/scan/test_residual_filter.cpp
     test/cpp/scan/test_scan_execution.cpp
     test/cpp/scan/test_scan_materialization.cpp
+    test/cpp/scan/test_row_lineage.cpp
+    test/cpp/scan/test_shared_materializer.cpp
+    test/cpp/scan/test_field_mapper.cpp
     test/cpp/scan/test_arrow_import_resources.cpp
+    test/cpp/scan/test_arrow_input_profile.cpp
+    test/cpp/scan/test_arrow_qualified_import.cpp
     test/cpp/scan/test_composite_scan_driver.cpp
     test/cpp/scan/test_arrow_import_driver.cpp
     test/cpp/scan/test_scan_filter_cast_ranges.cpp

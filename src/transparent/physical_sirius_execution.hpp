@@ -18,6 +18,7 @@
 
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "planner/delim_cte_proof.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
 
@@ -26,6 +27,7 @@
 #include <duckdb/planner/logical_operator.hpp>
 
 #include <cstdint>
+#include <memory>
 
 namespace duckdb {
 class PreparedStatementData;
@@ -59,7 +61,10 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
     duckdb::idx_t estimated_cardinality,
     duckdb::unique_ptr<sirius::op::sirius_physical_operator> validated_sirius_plan = nullptr,
     std::uint64_t validated_plan_pin_epoch                                         = 0,
-    std::optional<uint64_t> captured_transaction_id                                = std::nullopt);
+    std::optional<uint64_t> captured_transaction_id                                = std::nullopt,
+    std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs     = nullptr,
+    std::uint64_t validated_distributed_query                                      = 0,
+    bool plan_rewritten                                                            = false);
 
   // Source operator interface
   bool IsSource() const override { return true; }
@@ -88,6 +93,10 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
   /// Copying a SQL-replanned template cannot restore hook-original correspondence.
   candidate_origin logical_plan_origin_;
 
+  /// Delim-CTE reader proofs captured with `logical_plan_`; they hold for its copies too, and for
+  /// nothing replanned from SQL. Null when the capture had none.
+  std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs_;
+
   /// Optimizer-hook originals, generation-stamped and keyed by LogicalGet table index.
   /// Execution rebuilds compare candidates against this retained capture.
   mutable std::optional<sirius::op::scan::logical_bound_read_view_capture> logical_original_views_;
@@ -112,6 +121,12 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
   /// const source state can keep it alive across the nested run.
   duckdb::shared_ptr<duckdb::PreparedStatementData> cpu_fallback_prepared_;
 
+  /// Whether the pre-optimize hook rewrote the logical plan `cpu_fallback_prepared_` was built
+  /// from. A runtime fallback then plans `query_sql_` again, without the rewrites, and runs that.
+  /// It keeps the stashed plan when the statement cannot be planned from its text alone: an
+  /// EXECUTE of a prepared statement, or a statement with parameters.
+  bool plan_rewritten_ = false;
+
   /// Derived from the retained CPU plan before any SQL replan.
   plan_source_policy source_policy_;
   std::optional<uint64_t> captured_transaction_id_;
@@ -124,6 +139,10 @@ class PhysicalSiriusExecution : public duckdb::PhysicalOperator {
   /// pin-derived decisions, and pin/unpin can land between that window and this operator's
   /// execution window, so the plan is reused only while the epoch still matches.
   std::uint64_t validated_plan_pin_epoch_ = 0;
+
+  /// The distributed query validated_sirius_plan_ runs, 0 if none. The window that reuses the
+  /// plan adopts it, so a failure aborts it on the peers and retirement waits for its sends.
+  std::uint64_t validated_distributed_query_ = 0;
 };
 
 }  // namespace sirius::transparent

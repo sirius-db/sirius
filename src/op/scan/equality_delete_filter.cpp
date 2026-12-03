@@ -29,81 +29,66 @@
 namespace sirius::op::scan {
 
 equality_delete_filter::equality_delete_filter(std::shared_ptr<const IcebergDeleteData> delete_data,
-                                               size_t group_index,
-                                               std::vector<cudf::size_type> data_key_indices)
-  : _delete_data(std::move(delete_data)),
-    _group_index(group_index),
-    _data_key_indices(std::move(data_key_indices))
+                                               rmm::cuda_device_id device,
+                                               std::vector<probe> probes)
+  : _delete_data(std::move(delete_data)), _device(device), _probes(std::move(probes))
 {
 }
 
 std::unique_ptr<cudf::table> equality_delete_filter::apply(std::unique_ptr<cudf::table> tbl,
-                                                           batch_layout layout,
+                                                           batch_layout,
                                                            ::cuda::stream_ref stream,
                                                            rmm::device_async_resource_ref mr)
 {
   auto const n_rows = tbl->num_rows();
-  if (n_rows == 0) { return tbl; }
+  if (n_rows == 0 || _probes.empty()) { return tbl; }
 
-  // Per spec, equality deletes apply only to data files with a strictly lower sequence number.
-  // That is a per-file answer, but the mask below is per batch, so a batch mixing files that
-  // disagree is refused: keeping them apart is the caller's job.
-  auto const& group = _delete_data->equality_delete_groups[_group_index];
-
-  // An unknown file is refused rather than assumed deletable: answering "applies" would delete
-  // rows from a data file that may post-date the delete.
-  auto applies_to = [&](std::string const& path) {
-    if (group.sequence_number <= 0) { return true; }
-    auto seq_it = _delete_data->data_file_manifest_sequence_numbers.find(path);
-    if (seq_it == _delete_data->data_file_manifest_sequence_numbers.end()) {
-      throw std::invalid_argument(
-        "[equality_delete_filter] no sequence number recorded for data file '" + path +
-        "'; equality deletes apply only to data files strictly older than the delete, so this "
-        "cannot be decided (the manifest-to-scan path translation did not cover this file)");
+  // Every group probes the whole batch and marks its matches in one mask, so the batch is
+  // copied once however many groups apply.
+  std::unique_ptr<cudf::column> keep;
+  for (auto const& [group_index, data_key_indices] : _probes) {
+    auto const& group = _delete_data->equality_groups_on(_device).at(group_index);
+    auto const keys   = group.delete_table->view();
+    if (data_key_indices.size() != static_cast<std::size_t>(keys.num_columns())) {
+      throw std::invalid_argument("[equality_delete_filter] " +
+                                  std::to_string(data_key_indices.size()) +
+                                  " batch key column(s) supplied for a delete group keyed on " +
+                                  std::to_string(keys.num_columns()));
     }
-    if (seq_it->second <= 0) { return true; }
-    return seq_it->second < group.sequence_number;
-  };
 
-  bool const first_applies = layout.empty() || applies_to(layout.front().data_file_path);
-  for (auto const& run : layout) {
-    if (applies_to(run.data_file_path) != first_applies) {
-      throw std::invalid_argument(
-        "[equality_delete_filter] batch mixes data files that disagree on whether delete group "
-        "sequence " +
-        std::to_string(group.sequence_number) +
-        " applies; equality deletes need one sequence number per batch");
+    // Missing key column means projection widening never reached the scan. Returning the batch
+    // unchanged would drop this group's deletes and hand back deleted rows.
+    for (std::size_t k = 0; k < data_key_indices.size(); ++k) {
+      auto const idx = data_key_indices[k];
+      if (idx < 0 || idx >= static_cast<cudf::size_type>(tbl->num_columns())) {
+        throw std::invalid_argument(
+          "[equality_delete_filter] equality-delete key column index " + std::to_string(idx) +
+          " is absent from the decoded batch (" + std::to_string(tbl->num_columns()) +
+          " columns); the key columns must be appended to the projection");
+      }
+      // The hash join compares raw values; a type mismatch would be a wrong answer or a crash.
+      auto const batch_type  = tbl->get_column(idx).type();
+      auto const delete_type = keys.column(static_cast<cudf::size_type>(k)).type();
+      if (batch_type != delete_type) {
+        throw std::invalid_argument(
+          "[equality_delete_filter] key column " + std::to_string(k) + " is cuDF type " +
+          std::to_string(static_cast<int>(batch_type.id())) + " in the batch but " +
+          std::to_string(static_cast<int>(delete_type.id())) + " in the delete group");
+      }
     }
-  }
 
-  if (!first_applies) {
-    SIRIUS_LOG_DEBUG(
-      "[equality_delete_filter] Skipping group (delete_seq={}) — batch's data "
-      "file(s) are at or above it",
-      group.sequence_number);
-    return tbl;
-  }
-
-  // Missing key column means projection widening never reached the scan. Returning the batch
-  // unchanged would drop this group's deletes and hand back deleted rows.
-  for (auto idx : _data_key_indices) {
-    if (idx >= static_cast<cudf::size_type>(tbl->num_columns())) {
-      throw std::invalid_argument("[equality_delete_filter] equality-delete key column index " +
-                                  std::to_string(idx) + " is absent from the decoded batch (" +
-                                  std::to_string(tbl->num_columns()) +
-                                  " columns); the key columns must be appended to the projection");
+    // These allocations are part of this batch's footprint, so they come from the scan's
+    // resource -- the default one is invisible to the accounting that drives downgrade decisions.
+    auto build_indices = group.hash_join->left_join(tbl->select(data_key_indices), stream, mr);
+    if (!keep) {
+      keep = make_anti_join_mask(*build_indices, n_rows, stream, mr);
+    } else {
+      clear_matched_rows(*build_indices, keep->mutable_view(), stream);
     }
   }
 
-  auto data_key_view = tbl->select(_data_key_indices);
-
-  // Both allocations are part of this batch's footprint, so both come from the scan's resource --
-  // the default one is invisible to the accounting that drives downgrade decisions.
-  auto build_indices = group.hash_join->left_join(data_key_view, stream, mr);
-
-  auto bool_col = make_anti_join_mask(*build_indices, n_rows, stream, mr);
-
-  return sirius::apply_retention_mask(tbl->view(), bool_col->view(), stream, mr);
+  if (count_kept_rows(keep->view(), stream, mr) == n_rows) { return tbl; }
+  return sirius::apply_retention_mask(tbl->view(), keep->view(), stream, mr);
 }
 
 }  // namespace sirius::op::scan

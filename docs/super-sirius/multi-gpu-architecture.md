@@ -30,7 +30,7 @@ Every byte of data lives in exactly one **memory tier** at any moment. Tiers, fa
 |------|-----------|-------------------|-----------------|
 | `GPU` | `cuda_async_memory_resource` (one pool per device) | Bounded by GPU device memory × `usage_limit_fraction` | Active query data |
 | `HOST` | NUMA-local pinned host memory | Set by config: `memory.host.capacity_bytes` (per NUMA host memory resource) | Downgrade target when GPU is full |
-| `DISK` | On-disk file pool via cucascade's `idisk_io_backend` | Configured via `set_disk_mounting_point(gpu_id, capacity, path)` | Last-resort downgrade target |
+| `DISK` | Raw and `.hpln` spill files via a per-space `std::shared_ptr<cucascade::io::ioctx>` ([I/O ownership](memory-management.md#disk-io-and-ownership)) | Reservation bound via `set_disk_mounting_point(disk_id, capacity, path)` | Last-resort downgrade target |
 
 `HOST` is partitioned by NUMA node — each GPU has a paired host region on its NUMA-local memory controller for fast downgrade. This is configured via `cucascade::memory::reservation_manager_configurator::use_host_per_gpu()` at startup.
 
@@ -69,8 +69,8 @@ SiriusContext (src/sirius_context.{hpp,cpp})
 │     └─ (Tier::DISK shared by all GPUs)
 │
 ├─ sirius_scan_manager
-│  ├─ _io_ctx          local ioctx: uring, or kvikio on the single-GPU opt-out
-│  ├─ _ioctx_registry  path → backend type + factory (uring / restful / kvikio)
+│  ├─ _io_ctx          local ioctx: uring
+│  ├─ _ioctx_registry  path → backend type + factory (uring / restful)
 │  ├─ _routed_io_ctxs  one ioctx per routed backend type, built on first use
 │  │
 │  │  manages pinned_entry records; populated by pin_table
@@ -104,7 +104,7 @@ Ownership goes one direction: `SiriusContext` owns everything below it. Connecti
 3. **Build memory spaces.** A `reservation_manager_configurator` is configured with per-GPU usage limits, per-host capacities, optional disk mounts, and NUMA pairings. `builder.build()` produces `memory_space_config`s, which `sirius_memory_reservation_manager` consumes to construct all tier × gpu spaces.
 4. **Grant actual pool access, then install per-GPU device resource refs.** The manager calls `sirius::memory::try_grant_pool_access` for each ordered pair of distinct configured GPU spaces before installing any resource reference. Only ordinary RMM async pools have established allocation properties; unknown resources remain unavailable. Unsupported or failed byte verification is nonfatal, while a CUDA error aborts construction. No ordinary `cudaDeviceEnablePeerAccess` call or device-default-pool grant is made. For each GPU, `sirius_memory_reservation_manager`'s constructor sets that GPU's `cuda_async_memory_resource` as cudf's `current_device_resource_ref` (saving the previous ref for restoration on shutdown). This ensures cudf operations on each GPU allocate through that GPU's reservation-tracked pool.
 5. **Construct the scan manager and its local ioctx.** The scan manager creates one `uring_ioctx` for local files. Its reactor pool accepts device-read requests for any visible GPU.
-6. **Register the path-routed backends.** The scan manager's `io_context_registry` holds one entry per backend type (`uring` / `restful` / `kvikio`), each a path checker and a factory. A REST ioctx for `s3://` is built on first use and shared by all GPUs.
+6. **Register the path-routed backends.** The scan manager's `io_context_registry` holds one entry per backend type (`uring` / `restful`), each a path checker and a factory, with no catch-all. A REST ioctx for `s3://` is built on first use and shared by all GPUs; its reactors drive HTTP/1.1 over io_uring, with kTLS or user-space TLS for HTTPS endpoints. `rest_n_reactors` is per routed REST context, never per GPU: each distinct resolved object-store configuration builds its own pool of that size (`0` sizes it from the egress NIC's queue IRQs).
 7. **Restore cudf device-resource refs on shutdown.** `sirius_memory_reservation_manager`'s destructor first synchronizes each managed GPU (`cudaDeviceSynchronize()`) so pending `cudaFreeAsync` operations against the soon-to-be-destroyed pool complete, then restores cudf's previous device resource ref. The sync step is critical — without it, tests that leave async deallocations un-synchronized can corrupt the driver's per-device pool list and crash the next manager construction on the same device.
 
 After `initialize()`, the engine has per-GPU memory pools, the default backend's I/O reactor pool (other backends' pools are built on first use), path-based datasource routing, and a manager that translates `(Tier, gpu_id)` into an allocator.
@@ -114,33 +114,37 @@ After `initialize()`, the engine has per-GPU memory pools, the default backend's
 Tables that benefit from being resident in GPU memory get **pinned** via the SQL surface:
 
 ```sql
-CALL pin_table('lineitem');                    -- distribute chunks across GPU memory spaces (default)
-CALL pin_table('lineitem', tier => 'host');    -- pin into host memory only
+-- distribute chunks across GPU memory spaces
+CALL pin_table('/data/lineitem/*.parquet', name => 'lineitem', tier => 'gpu');
+-- pin into host memory only
+CALL pin_table('/data/lineitem/*.parquet', name => 'lineitem', tier => 'host');
 ```
+
+`tier` and `name` are required. The format is inferred from a `.parquet`, `.db` or `.duckdb` path, or given with `format =>`. A DuckDB table is named by `name` and resolved from the catalog of an attached database, typically with `format => 'duckdb'` and no path; see [Pinned Tables](scan.md#pinned-tables).
 
 The pin pipeline (`src/pin_table.cpp`, `src/scan_manager/`):
 
 1. **Open the parquet files.** `PinTableFunction` reads every file of the pin through the scan manager's ioctx.
 2. **Enumerate and coalesce.** Parquet metadata yields row groups. The coalescer bundles them into batches sized to `scan_task_batch_size`. A large file spans several batches; small files share one.
-3. **Distribute round-robin per batch.** `round_robin_strategy` assigns each batch the next GPU memory space from an atomic cursor. The unit is a batch, so one file's row groups can land on different GPUs. Each pin call starts the round-robin cursor at 0. Identical batch sequences therefore produce the same device sequence. Batch boundaries depend on the projected column set, so pinning the same table with different columns can slice it differently. The merge path rejects different batch layouts.
+3. **Distribute round-robin per batch.** The unit is a batch, so one file's row groups can land on different GPUs. GPU-tier pins build a fresh `round_robin_strategy` for each call, starting at 0, so identical batch sequences produce the same device sequence. Host-tier pins instead use the scan manager's persistent `host_pin_placement` cursor, which interleaves GPUs across NUMA host spaces and continues across calls and tables. Batch boundaries depend on the projected column set, so pinning the same table with different columns can slice it differently. The merge path rejects different batch layouts.
 4. **Materialize each batch into its target space.** The pin path makes the target GPU current (`cuda_set_device_raii`), takes a stream from that GPU's memory space, and passes the space's allocator to `read_parquet`. The decoded columns land on the owning GPU.
-5. **Record the pinned entry.** `pinned_entry { data_batches_by_column, chunk_memory_spaces }` is stored on the `sirius_scan_manager`. The `chunk_memory_spaces` vector is parallel to `data_batches_by_column[col_idx]` — `chunk_memory_spaces[i]` is the owning space for chunk `i` regardless of which column you're looking at.
+5. **Record the pinned entry.** Raw column-major GPU entries store `data_batches_by_column` and `chunk_memory_spaces`; `chunk_memory_spaces[i]` is the owning space for chunk `i` across columns. Compression-enabled entries can instead store raw and compressed batches in `device_chunks`, with each chunk recording where it is stored.
 
-Repeat invocations of `pin_table('lineitem', ...)` are idempotent — duplicates dropped, existing `chunk_memory_spaces` preserved (Phase 22 Pitfall 3 invariant: any merge must verify `chunk_memory_spaces` integrity).
+Raw column-major GPU re-pins can merge compatible column sets, dropping duplicates and keeping each chunk in its existing memory space. A GPU pin containing compressed chunks replaces the previous cached entry on re-pin. An automatic re-pin that becomes entirely raw also replaces a previous chunked GPU entry. Pin the full intended column set together, or opt out of compression for incremental raw-column merging. See [Compressed Pinning](compressed-pinning.md).
 
 When the HOST-tier pinning path is used (`2e197c6` upstream feature, integrated in Phase 24), `pin_table` builds one `cucascade::host_data_representation` per batch on the host space NUMA-local to the GPU that produced it, and stores them in `pinned_entry::host_chunks`. It falls back to the first host space when the GPU's NUMA node is unknown or no matching host space exists; subsequent scans go through the cached provider in host mode, which slices the host chunks per query and converts back to GPU only when a scan task starts. When pin-table compression is enabled, individual host chunks may be `compressed_host_representation` instead (and GPU-tier compressed storage lives in `device_chunks`), with per-chunk dispatch at serve time — see [Compressed Pinning](compressed-pinning.md).
 
-The two tiers record placement differently. A GPU-tier entry fills `chunk_memory_spaces`. A HOST-tier entry leaves it empty and keeps per-chunk placement in each `host_data_representation`. `pinned_entry::memory_space` is metadata for a host entry, and the MVCC mask path expands it into a uniform vector. Serve-time validation of `chunk_memory_spaces` runs on the GPU tier only.
+The storage layouts record placement differently. A column-major GPU entry fills `chunk_memory_spaces`; a chunked GPU entry records the space in each `device_pin_chunk`. A HOST-tier entry leaves `chunk_memory_spaces` empty and keeps per-chunk placement in each host representation. The entry-level `memory_space` is metadata for chunked host/GPU entries; serving uses each chunk's actual placement. Serve-time validation of `chunk_memory_spaces` runs on column-major GPU storage.
 
 ## Scan-Time: Routing to the Right GPU
 
 When a query selects from a pinned table, `cached_databatch_provider` walks `pinned_entry`'s chunks. For each chunk:
 
 1. **Attach the chunk's recorded memory space** to the emitted batch: `chunk_memory_spaces[i]` on the GPU tier, the chunk's host representation on the HOST tier. The provider sets no device id.
-2. **`task_creator` derives `preferred_device_id`** from that memory space. A GPU-tier space yields its own device id. A HOST-tier space yields a NUMA-local GPU, round-robin across the GPUs on that node.
+2. **`task_creator` derives `preferred_device_id`** from that memory space. A GPU-tier space yields its own device id, or the next admitted GPU in rotation when the query was not admitted to that device. A HOST-tier space yields a NUMA-local GPU, round-robin across the admitted GPUs on that node.
 3. **The scheduler routes the task** to that GPU's worker thread.
 
-GPU-tier chunks run on their owning GPU without a peer copy. HOST-tier chunks are copied to a NUMA-local GPU when the task starts. `task_creator` applies this rule last, after upstream-split, partition-pin, and byte-locality preferences.
+GPU-tier chunks run on their owning GPU without a peer copy when the query was admitted to it; a chunk on an excluded GPU is copied to the admitted GPU the rotation names. HOST-tier chunks are copied to a NUMA-local GPU when the task starts. `task_creator` applies this rule last, after upstream-split, partition-pin, and byte-locality preferences.
 
 ## Task Scheduling: Ready Devices and Locality
 
@@ -184,6 +188,8 @@ The pin also survives OOM reschedule. When a partitioned task OOMs and is rebuil
 
 When an operator must consume data on GPU A that lives on GPU B (e.g., a hash join's probe side has chunks scattered across all GPUs), `lock_or_prepare_batch` (`src/pipeline/batch_lock_utils.hpp`) **clones the batch into the consumer's memory space under a shared (read) lock** via `read_only_data_batch::clone_to`. The source batch is never exclusively locked and never mutated: it stays resident on GPU B for consumers local to that device, concurrent readers proceed during the transfer, and the source drops back to the idle state as soon as the prepare completes — making it immediately downgrade-eligible. Source lifetime is ownership-driven: repositories and other tasks holding the batch keep it alive, and the consuming task releases its own pin on the original right after prepare, so a single-consumer source is freed as soon as its clone exists. The clone's allocation is charged to the consuming task's memory reservation, and the reservation estimator counts GPU inputs residing in a different memory space in `bytes_to_materialize_input`.
 
+A Simpatico-compressed GPU-tier pinned chunk takes a different route, because its cached table is views into the owner GPU's memory and has no uncompressed form to clone: the `compressed_device_representation` → `gpu_table_representation` converter copies the projected columns' compressed buffers to the consumer's GPU with `memory::enqueue_device_copy` and decodes them there. See [Compressed Pinning](compressed-pinning.md).
+
 Host- and disk-resident inputs intentionally keep **move semantics**: `lock_or_prepare_batch` upgrades them to the GPU in place, freeing the spilled copy — the common case is a single consumer re-materializing a downgraded batch.
 
 The underlying byte transfer is `cucascade::convert_gpu_to_gpu` (in `cucascade/src/cudf/representation_converter_builtins.cpp`), which orders the source writer and synchronizes its copy stream before returning. The upstream converter still chooses `cudaMemcpyPeerAsync` or explicit host staging through its directional `probe_peer_dma_works` query; Sirius does not replace that upstream selection policy.
@@ -200,18 +206,18 @@ Sirius ordinary dynamic-filter replication and late materialization share `memor
 
 ## Multi-GPU-Safe Parquet I/O
 
-Multi-GPU parquet reads, local and `s3://`, stay **off kvikio**. The registry still carries a kvikio catch-all for paths no explicit backend claims; the config below keeps local parquet from falling through to it. The reasoning: cudf's bundled `file_source` factory uses kvikio, which binds the file handle to whichever CUDA context was active at construction time. In multi-GPU execution that's a hidden source of corruption — a file_handle bound to GPU 0 will silently funnel reads through GPU 0 even when the consumer is on GPU 1. `sirius_config::enforce_native_backend_for_multi_gpu()` therefore forces `scan_manager_config::backend = io_backend::native` whenever more than one GPU memory space is configured, and emits a warning if the user-supplied value was `kvikio`.
+Multi-GPU parquet reads, local and `s3://`, use cuCascade's native I/O stack rather than cuDF's path-based file-source factory, which can bind a file handle to the CUDA context active at construction. A handle bound to GPU 0 must not silently funnel reads through GPU 0 when the consumer is on GPU 1. Both `scan_manager_config::backend` values read through `cucascade::io::datasource`: `native` routes a device read by the caller's device, and `cufile` runs one reactor group per GPU and routes each read by its destination's device.
 
-Single-GPU configurations may still opt out via `backend: kvikio`; the per-FileHandle context binding is harmless with only one CUDA context in play. With that setting, local paths resolve to `kvikio_context` instead of `uring_ioctx`. Reads still use the `cucascade::io::datasource` interface, and the kvikio backend reads through kvikIO's file and remote handles. The rest of this section describes the multi-GPU (`backend: native`) path.
+The kvikIO backend and the registry catch-all have been removed for every GPU count. `backend: kvikio` and the `scan_manager.kvikio` block are rejected with an error directing users to `native`; neither is an alias or an ignored block.
 
 The native path:
 
 1. **Managed file reads go through `sirius::io::open_datasource(io_ctx, path)`**, which normalizes the path and calls cuCascade's `cucascade::io::open_datasource`. Never `cudf::io::datasource::create(path)` and never `cudf::io::source_info{path}`.
 2. **An ioctx is shared across GPUs.** The ioctx and its reactors bind no device at construction. A device read captures the caller's current CUDA device when it is submitted and carries it on the request. The reactor that serves the request makes that device current for the H2D copy and records the copy's event on it.
-3. **Paths are resolved through `io_context_registry`.** The registry runs each backend's path checker and returns a backend type. Uring's checker is a filesystem stat, applied after the scan manager strips a leading `file://`. Local files use the shared uring ioctx, `s3://` the REST ioctx. A kvikio catch-all claims what no explicit backend takes. A null datasource means the resolved backend's factory declined to construct, for example an unconfigured object store.
+3. **Paths are resolved through `io_context_registry`.** The registry runs each backend's path checker and returns a backend type. Uring's checker is a filesystem stat, applied after the scan manager strips a leading `file://`. Local files use the shared uring ioctx, `s3://` the REST ioctx. An unclaimed path has no backend. Raw `http://` / `https://` input paths fail explicitly: use `s3://` and configure the HTTP(S) object-store endpoint instead. A null datasource for a claimed path means the backend could not be built or started, for example an unconfigured object store or unavailable io_uring.
 4. **Pin-table placement is carried by `memory_space`.** All files of a pin go through the same ioctx. The destination GPU comes from the current-device guard and the target space's allocator, and is recorded per chunk for task creation.
 
-Every managed read on the multi-GPU path resolves through `sirius::io::open_datasource` — the unified `sirius_gpu_scan_operator`, the split providers, `sirius_extension`, and the pin path all route through it. Under the single-GPU `backend: kvikio` opt-out the same open path is used, on `kvikio_context`; `cudf::io::datasource::create(path)` remains only as the fallback for a slice that carries no datasource. The kvikio catch-all still serves paths no explicit backend claims. The parquet reader wraps `cucascade::io::datasource`s through the `datasource*` overload.
+Every managed read on the multi-GPU path resolves through `sirius::io::open_datasource` — the unified `sirius_gpu_scan_operator`, the split providers, `sirius_extension`, and the pin path all route through it. `cudf::io::datasource::create(path)` remains only as the fallback for a slice that carries no datasource. The parquet reader wraps `cucascade::io::datasource`s through the `datasource*` overload.
 
 ## Memory Pressure: Reservations and Downgrade
 
@@ -241,11 +247,11 @@ After a downgrade frees enough space, the rescheduled task retries. The reservat
 | `_per_thread_init` in `downgrade_executor` gated on `tier == GPU` | `src/downgrade/downgrade_executor.cpp` (Phase 22.2 K.6) | HOST-tier workers must not call `cudaSetDevice(-1)` |
 | `chunk_memory_spaces[i]` parallel to `data_batches_by_column[col][i]` | `src/scan_manager/sirius_scan_manager.hpp` | Pin-table merge must preserve owning-space per chunk (Phase 22 Pitfall 3) |
 | All tasks of a pinned partition run on the one admitted GPU its consumer's `partition_strategy::placement` names, stamped on the `partitioned_operator_data` by its emitter; pin preserved across OOM reschedule | `src/op/partition_placement.hpp`, `src/op/sirius_physical_partition.cpp`, `src/pipeline/gpu_pipeline_executor.cpp` | A cuco hash table is valid only on the GPU it was built on; cross-device access trips `cudaErrorInvalidValue`. Placements drawn from the admitted set avoid phantom pins when `num_gpus` < physical GPU count, and keep a query off devices it was not admitted onto |
-| Locality-derived device preferences (operator hint, GPU-resident bytes, NUMA `gpus_of()`, cached-chunk home) clamped into `_active_gpu_ids` | `src/creator/task_creator.cpp` | These are computed from where data lives, not from the admitted set, so any of them can name an excluded device — and the scheduler treats a preference as binding |
+| Locality-derived device preferences (GPU-resident bytes, NUMA `gpus_of()`, cached-chunk home) are picked among the admitted GPUs; anything that still names an excluded device (operator hint) is clamped into `_active_gpu_ids` | `src/creator/task_creator.cpp`, `src/creator/admission_clamp.hpp`, `src/memory/resident_gpu_placement.hpp`, `src/memory/numa_affinity.hpp` | These are computed from where data lives, which can be an excluded device, and the scheduler treats a preference as binding. Picking among the admitted GPUs first keeps the moved tasks, taken together, evenly spread; the clamp's counter is shared with every unpreferred task |
 | HYG-02 invariant: 0 new `rmm::cuda_stream_default` in `src/` outside `legacy/` | grep gate | Default-stream usage breaks per-task-device contract under SCHED-RR |
 | Accumulated Bloom contributions fold into an exclusive per-GPU partial stream (`cudaStreamWaitEvent` on a transient event) instead of waiting on the host | `src/cuda/sirius_dynamic_bloom_filter.cu` (`accumulated_bloom_builder::enqueue_add`) | Every later copy out of, or free of, a partial array is ordered after all inserts into it, with no per-task host sync |
 | Accumulated Bloom publication checks actual-pool grants when preparing `finish` to select direct copies or bounded HOST staging | `src/cuda/sirius_dynamic_bloom_filter.cu` (`accumulated_bloom_builder::finish`) | Direct copies require pool capability; unavailable capability selects HOST fallback, while CUDA errors propagate |
-| Multi-GPU parquet reads resolve to `cucascade::io::datasource`, not kvikio | `sirius_config::enforce_native_backend_for_multi_gpu()` forces `backend: native` when >1 GPU is configured | Any file-path datasource via cudf silently uses kvikio, which binds to a single CUDA context |
+| Multi-GPU parquet reads resolve to `cucascade::io::datasource`, not cuDF's path-based factory | Both backends (`native`, `cufile`) mint `cucascade::io::datasource` instances from the scan manager's io context | A path-based file source can bind to a single CUDA context; native device reads carry the caller's device |
 
 ## Hardware Caveats
 
@@ -268,7 +274,7 @@ After a downgrade frees enough space, the rescheduled task retries. The reservat
 | `src/scan_manager/split_provider.cpp` | Fresh-read split provider; resolves an ioctx per file |
 | `src/scan_manager/sirius_scan_manager.cpp` | `cached_databatch_provider`; ioctx ownership and path routing |
 | `src/io/path_utils.{hpp,cpp}` | `sirius::io::open_datasource`: path normalization before cuCascade's `open_datasource` |
-| `cucascade/include/cucascade/io/datasource_factory.hpp` | cuCascade backend registry (`uring` / `restful` / `kvikio`); resolves a path to a backend type via per-backend checkers |
+| `cucascade/include/cucascade/io/datasource_factory.hpp` | cuCascade backend registry (`uring` / `restful`); resolves a path via per-backend checkers, with no catch-all |
 | `cucascade/src/io/uring/uring_reactor.cpp` | cuCascade uring reactor; sets the request's device for each H2D copy |
 | `src/op/scan/sirius_gpu_scan_operator.cpp` | Unified `GPU_SCAN` source operator (multi-GPU-aware) |
 | `src/creator/task_creator.cpp` | Per-task `preferred_device_id` resolution, partition device pin |

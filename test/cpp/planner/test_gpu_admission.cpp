@@ -15,24 +15,54 @@
  */
 
 #include "catch.hpp"
+#include "op/scan/scan_admission_hint.hpp"
 #include "planner/gpu_admission.hpp"
+#include "transparent/parquet_footer_statistics.hpp"
+#include "utils/parquet_fixture_utils.hpp"
+
+#include <duckdb.hpp>  // IWYU pragma: keep
+#include <duckdb/common/exception.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
+#include <duckdb/storage/statistics/base_statistics.hpp>
+#include <duckdb/storage/statistics/node_statistics.hpp>
+#include <parquet_types.h>
 
 #include <cstdint>
 #include <limits>
+#include <new>
+#include <optional>
+#include <string>
 #include <vector>
 
 using sirius::logical_type;
 using sirius::type_id;
+using sirius::op::scan::scan_admission_hint;
 using sirius::planner::accumulate_scan_bytes;
+using sirius::planner::admission_estimate_needed;
+using sirius::planner::admission_row_count;
 using sirius::planner::apply_gpu_cap;
+using sirius::planner::blended_string_width;
 using sirius::planner::estimate_bytes_per_row;
+using sirius::planner::footer_string_width;
 using sirius::planner::gpu_count_for_bytes;
+using sirius::planner::scan_bytes_per_row;
 using sirius::planner::scan_estimate;
 using sirius::planner::total_scan_bytes;
 
 namespace {
 constexpr uint64_t k_avg_var = 32;
+
+duckdb::LogicalGet* find_admission_get(duckdb::LogicalOperator& node)
+{
+  if (node.type == duckdb::LogicalOperatorType::LOGICAL_GET) {
+    return &node.Cast<duckdb::LogicalGet>();
+  }
+  for (auto& child : node.children) {
+    if (auto* found = find_admission_get(*child)) { return found; }
+  }
+  return nullptr;
 }
+}  // namespace
 
 TEST_CASE("apply_gpu_cap with no cap admits every GPU", "[gpu_admission]")
 {
@@ -146,6 +176,139 @@ TEST_CASE("estimate_bytes_per_row mixes fixed and variable widths", "[admission_
 TEST_CASE("estimate_bytes_per_row returns zero for an empty projection", "[admission_estimator]")
 {
   REQUIRE(estimate_bytes_per_row({}, k_avg_var) == 0);
+}
+
+TEST_CASE("estimate_bytes_per_row takes a known width for a variable-width column",
+          "[admission_estimator]")
+{
+  // VARCHAR with a source-reported width of 5 (a one-character string plus its offset word)
+  // instead of the 32-byte fallback; BIGINT keeps its carrier width.
+  const std::vector<logical_type> types{logical_type::make(type_id::VARCHAR),
+                                        logical_type::make(type_id::BIGINT)};
+  const std::vector<std::optional<uint64_t>> known{uint64_t{5}, std::nullopt};
+  REQUIRE(estimate_bytes_per_row(types, k_avg_var, known) == 5 + 8);
+}
+
+TEST_CASE("estimate_bytes_per_row ignores a known width on a fixed-width column",
+          "[admission_estimator]")
+{
+  // A Parquet footer's encoded size for an INT64 column can be far below 8 bytes per value
+  // (dictionary, RLE); the cuDF carrier is 8 regardless.
+  const std::vector<logical_type> types{logical_type::make(type_id::BIGINT)};
+  const std::vector<std::optional<uint64_t>> known{uint64_t{1}};
+  REQUIRE(estimate_bytes_per_row(types, k_avg_var, known) == 8);
+}
+
+TEST_CASE("estimate_bytes_per_row falls back where no width is known", "[admission_estimator]")
+{
+  const std::vector<logical_type> types{logical_type::make(type_id::VARCHAR),
+                                        logical_type::make(type_id::VARCHAR),
+                                        logical_type::make(type_id::VARCHAR)};
+  // Shorter vector: the third column is covered by the fallback; unset entries too.
+  const std::vector<std::optional<uint64_t>> known{uint64_t{10}, std::nullopt};
+  REQUIRE(estimate_bytes_per_row(types, k_avg_var, known) == 10 + k_avg_var + k_avg_var);
+  REQUIRE(estimate_bytes_per_row(types, k_avg_var, {}) == estimate_bytes_per_row(types, k_avg_var));
+}
+
+TEST_CASE("scan_bytes_per_row counts the columns a scan reads only for its filters",
+          "[admission_estimator]")
+{
+  // TPC-H Q13's scan of orders: two keys out, and a comment column read for a NOT LIKE.
+  const std::vector<logical_type> output{logical_type::make(type_id::BIGINT),
+                                         logical_type::make(type_id::INTEGER)};
+  scan_admission_hint hint;
+  // No filter-only columns: the output columns alone.
+  REQUIRE(scan_bytes_per_row(output, hint, k_avg_var) == 8 + 4);
+  // A filter-only string is charged the configured average ...
+  hint.filter_only_columns = {{logical_type::make(type_id::VARCHAR), std::nullopt}};
+  REQUIRE(scan_bytes_per_row(output, hint, k_avg_var) == 8 + 4 + k_avg_var);
+  // ... or its known width.
+  hint.filter_only_columns = {{logical_type::make(type_id::VARCHAR), uint64_t{53}}};
+  REQUIRE(scan_bytes_per_row(output, hint, k_avg_var) == 8 + 4 + 53);
+  // A fixed-width filter column keeps its carrier width.
+  hint.filter_only_columns = {{logical_type::make(type_id::DATE), uint64_t{1}}};
+  REQUIRE(scan_bytes_per_row(output, hint, k_avg_var) == 8 + 4 + 4);
+  // Several filter-only columns add up.
+  hint.filter_only_columns = {{logical_type::make(type_id::VARCHAR), uint64_t{53}},
+                              {logical_type::make(type_id::VARCHAR), std::nullopt}};
+  REQUIRE(scan_bytes_per_row(output, hint, k_avg_var) == 8 + 4 + 53 + k_avg_var);
+}
+
+TEST_CASE("scan_bytes_per_row saturates instead of wrapping", "[admission_estimator]")
+{
+  constexpr auto k_max = std::numeric_limits<uint64_t>::max();
+  const std::vector<logical_type> varchar{logical_type::make(type_id::VARCHAR)};
+  scan_admission_hint hint;
+  hint.column_widths       = {k_max - 1};
+  hint.filter_only_columns = {{logical_type::make(type_id::VARCHAR), uint64_t{2}}};
+  REQUIRE(scan_bytes_per_row(varchar, hint, k_avg_var) == k_max);
+}
+
+TEST_CASE("blended_string_width charges the average only to the rows without a known size",
+          "[admission_estimator]")
+{
+  // Every row known: decoded bytes per row, rounded up, plus the four-byte offset.
+  CHECK(blended_string_width(1000, 40, 40, k_avg_var) == uint64_t{25 + 4});
+  CHECK(blended_string_width(1001, 40, 40, k_avg_var) == uint64_t{26 + 4});
+  // Empty and all-null strings still need offsets.
+  CHECK(blended_string_width(0, 10, 10, k_avg_var) == uint64_t{4});
+  // 30 of 40 rows known at 30 bytes each: (900 + 30 * 4 + 10 * 32) / 40 = 33.5.
+  CHECK(blended_string_width(900, 30, 40, k_avg_var) == uint64_t{34});
+  // A long column keeps what it knows: 4 GiB over 1M known rows is not priced at 32 bytes a row
+  // because another 1M rows state nothing. (4 GiB + 1M * 4 + 1M * 32) / 2M = 2165.5.
+  constexpr uint64_t million = 1'000'000;
+  CHECK(blended_string_width(4ULL << 30, million, 2 * million, k_avg_var) == uint64_t{2166});
+  // Nothing known: the caller keeps the configured average.
+  CHECK_FALSE(blended_string_width(0, 0, 40, k_avg_var).has_value());
+  // More known rows than the scan is said to have: the known rows stand.
+  CHECK(blended_string_width(1000, 40, 10, k_avg_var) == uint64_t{25 + 4});
+  // Overflowing metadata is rejected rather than wrapped into a small width.
+  constexpr auto k_max = std::numeric_limits<uint64_t>::max();
+  CHECK_FALSE(blended_string_width(k_max, 2, 2, k_avg_var).has_value());
+  CHECK_FALSE(blended_string_width(0, k_max / 2, k_max / 2, k_avg_var).has_value());
+  CHECK_FALSE(blended_string_width(0, 1, k_max, k_avg_var).has_value());
+}
+
+TEST_CASE("footer_string_width sizes a scalar string column only", "[admission_estimator]")
+{
+  // 100 bytes over 10 rows, all stated: 10 bytes a row plus the four-byte offset.
+  CHECK(footer_string_width(logical_type::make(type_id::VARCHAR), 100, 10, 10, k_avg_var) ==
+        uint64_t{14});
+  // A nested column needs more than string offsets, whatever its leaf states.
+  for (auto const nested : {type_id::LIST, type_id::STRUCT, type_id::ARRAY}) {
+    CHECK_FALSE(
+      footer_string_width(logical_type::make(nested), 100, 10, 10, k_avg_var).has_value());
+  }
+  // Nothing stated: the caller keeps the configured average.
+  CHECK_FALSE(
+    footer_string_width(logical_type::make(type_id::VARCHAR), 0, 0, 10, k_avg_var).has_value());
+}
+
+TEST_CASE("admission collects scan facts only for a query it will size", "[gpu_admission]")
+{
+  constexpr uint64_t per_gpu = 1ULL << 30;
+  // Off: nothing is estimated, whatever the host.
+  CHECK_FALSE(admission_estimate_needed(0, 4, false));
+  CHECK_FALSE(admission_estimate_needed(0, 4, true));
+  // On, and the estimate can narrow the GPU set.
+  CHECK(admission_estimate_needed(per_gpu, 2, false));
+  CHECK(admission_estimate_needed(per_gpu, 4, true));
+  // A single GPU: only for the DEBUG line.
+  CHECK_FALSE(admission_estimate_needed(per_gpu, 1, false));
+  CHECK(admission_estimate_needed(per_gpu, 1, true));
+  // No GPU at all.
+  CHECK_FALSE(admission_estimate_needed(per_gpu, 0, true));
+}
+
+TEST_CASE("admission_row_count never goes below the planner estimate", "[admission_estimator]")
+{
+  // The unfiltered count raises an under-estimated filtered scan ...
+  REQUIRE(admission_row_count(120'000'000, uint64_t{600'000'000}) == 600'000'000);
+  // ... but never lowers one the planner already sized larger (appended rows, unions).
+  REQUIRE(admission_row_count(700'000'000, uint64_t{600'000'000}) == 700'000'000);
+  // Without a table count the planner estimate stands.
+  REQUIRE(admission_row_count(120'000'000, std::nullopt) == 120'000'000);
+  REQUIRE(admission_row_count(0, uint64_t{600'000'000}) == 600'000'000);
 }
 
 TEST_CASE("gpu_count_for_bytes rounds up to cover the total", "[admission_estimator]")
@@ -270,4 +433,300 @@ TEST_CASE("estimate_bytes_per_row saturates instead of wrapping", "[admission_es
   auto const total = total_scan_bytes({{1000, k_max}});
   REQUIRE(total.has_value());
   CHECK(gpu_count_for_bytes(*total, 1024, 4) == 4);
+}
+
+TEST_CASE("admission uses the largest available callback row count", "[gpu_admission]")
+{
+  using sirius::planner::detail::reported_row_count;
+  CHECK_FALSE(reported_row_count(duckdb::NodeStatistics{}).has_value());
+  CHECK(reported_row_count(duckdb::NodeStatistics{0}) == 0);
+  CHECK(reported_row_count(duckdb::NodeStatistics{120}) == 120);
+  // Pinned DuckDB reports stored rows as estimated and transaction-local rows in max.
+  CHECK(reported_row_count(duckdb::NodeStatistics{100, 120}) == 120);
+  // Other callbacks may report the two counts in the opposite order.
+  CHECK(reported_row_count(duckdb::NodeStatistics{120, 100}) == 120);
+  duckdb::NodeStatistics max_only;
+  max_only.has_max_cardinality = true;
+  max_only.max_cardinality     = 120;
+  CHECK(reported_row_count(max_only) == 120);
+}
+
+namespace {
+duckdb_parquet::RowGroup admission_string_group(int64_t rows,
+                                                std::optional<int64_t> chars,
+                                                duckdb_parquet::Encoding::type encoding,
+                                                duckdb::vector<std::string> path = {"note"})
+{
+  duckdb_parquet::ColumnMetaData meta;
+  meta.__set_type(duckdb_parquet::Type::BYTE_ARRAY);
+  meta.__set_path_in_schema(path);
+  meta.__set_num_values(rows);
+  meta.__set_encodings({encoding});
+  meta.__set_total_uncompressed_size(10);  // deliberately smaller than the decoded strings
+  if (chars) {
+    duckdb_parquet::SizeStatistics sizes;
+    sizes.__set_unencoded_byte_array_data_bytes(*chars);
+    meta.__set_size_statistics(sizes);
+  }
+  duckdb_parquet::ColumnChunk chunk;
+  chunk.__set_meta_data(meta);
+  duckdb_parquet::RowGroup group;
+  group.__set_num_rows(rows);
+  group.__set_columns({chunk});
+  return group;
+}
+}  // namespace
+
+TEST_CASE("admission reads a DuckDB table's longest string from its statistics", "[gpu_admission]")
+{
+  using sirius::planner::detail::table_function_max_string_bytes;
+  // Plain DuckDB with Sirius disabled: the width is a property of the table function.
+  sirius::test::scoped_sirius_disable disable;
+  duckdb::DuckDB db{nullptr};
+  duckdb::Connection con{db};
+  // `note` is 40 to 42 bytes long, wider than the 32-byte default for a string column.
+  REQUIRE_FALSE(con
+                  .Query("CREATE TABLE admission_native AS SELECT i::INTEGER AS id, "
+                         "repeat('x', 40 + i % 3) AS note FROM range(1000) r(i)")
+                  ->HasError());
+  // The statistics callbacks need a transaction.
+  REQUIRE_FALSE(con.Query("BEGIN TRANSACTION")->HasError());
+  auto plan = con.ExtractPlan("SELECT id, note FROM admission_native");
+  REQUIRE(plan);
+  auto* get = find_admission_get(*plan);
+  REQUIRE(get != nullptr);
+  auto& context         = *con.context;
+  auto const* bind_data = get->bind_data.get();
+
+  // DuckDB's table scan registers `statistics_extended` and not `statistics`, so a lookup that
+  // asks only the latter finds nothing here.
+  CHECK(table_function_max_string_bytes(context, get->function, bind_data, 1) ==
+        std::optional<uint64_t>{42});
+  // An INTEGER column has numeric statistics, which state no string length.
+  CHECK_FALSE(table_function_max_string_bytes(context, get->function, bind_data, 0).has_value());
+  CHECK_FALSE(table_function_max_string_bytes(context, get->function, nullptr, 1).has_value());
+  auto no_statistics                = get->function;
+  no_statistics.statistics          = nullptr;
+  no_statistics.statistics_extended = nullptr;
+  CHECK_FALSE(table_function_max_string_bytes(context, no_statistics, bind_data, 1).has_value());
+
+  // A callback that fails with an ordinary error leaves the width unknown ...
+  auto unavailable = get->function;
+  unavailable.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw duckdb::IOException("statistics unavailable");
+  };
+  CHECK_FALSE(table_function_max_string_bytes(context, unavailable, bind_data, 1).has_value());
+  // ... but a cancelled query is not a missing statistic, and neither is an internal error.
+  auto interrupted = get->function;
+  interrupted.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw duckdb::InterruptException();
+  };
+  CHECK_THROWS_AS(table_function_max_string_bytes(context, interrupted, bind_data, 1),
+                  duckdb::InterruptException);
+  auto broken = get->function;
+  broken.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw duckdb::Exception(duckdb::ExceptionType::INTERNAL, "statistics are inconsistent");
+  };
+  CHECK_THROWS_AS(table_function_max_string_bytes(context, broken, bind_data, 1),
+                  duckdb::Exception);
+  // Nor is a failed allocation, under either of its names.
+  auto exhausted = get->function;
+  exhausted.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw std::bad_alloc();
+  };
+  CHECK_THROWS_AS(table_function_max_string_bytes(context, exhausted, bind_data, 1),
+                  std::bad_alloc);
+  exhausted.statistics_extended =
+    [](duckdb::ClientContext&,
+       duckdb::TableFunctionGetStatisticsInput&) -> duckdb::unique_ptr<duckdb::BaseStatistics> {
+    throw duckdb::OutOfMemoryException("statistics do not fit in memory");
+  };
+  CHECK_THROWS_AS(table_function_max_string_bytes(context, exhausted, bind_data, 1),
+                  duckdb::OutOfMemoryException);
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+}
+
+TEST_CASE("admission reads a table function's row count from its cardinality callback",
+          "[gpu_admission]")
+{
+  using sirius::planner::detail::table_function_row_count;
+  using row_count_result = duckdb::unique_ptr<duckdb::NodeStatistics>;
+  // Plain DuckDB with Sirius disabled: the row count is a property of the table function.
+  sirius::test::scoped_sirius_disable disable;
+  duckdb::DuckDB db{nullptr};
+  duckdb::Connection con{db};
+  REQUIRE_FALSE(
+    con.Query("CREATE TABLE admission_counted AS SELECT i::INTEGER AS id FROM range(1000) r(i)")
+      ->HasError());
+  // The cardinality callback of a DuckDB table needs a transaction.
+  REQUIRE_FALSE(con.Query("BEGIN TRANSACTION")->HasError());
+  auto plan = con.ExtractPlan("SELECT id FROM admission_counted");
+  REQUIRE(plan);
+  auto* get = find_admission_get(*plan);
+  REQUIRE(get != nullptr);
+  auto& context         = *con.context;
+  auto const* bind_data = get->bind_data.get();
+
+  CHECK(table_function_row_count(context, get->function, bind_data) ==
+        std::optional<uint64_t>{1000});
+  CHECK_FALSE(table_function_row_count(context, get->function, nullptr).has_value());
+  auto no_cardinality        = get->function;
+  no_cardinality.cardinality = nullptr;
+  CHECK_FALSE(table_function_row_count(context, no_cardinality, bind_data).has_value());
+
+  // Zero rows and no answer are both "unknown" ...
+  auto empty        = get->function;
+  empty.cardinality = [](duckdb::ClientContext&, const duckdb::FunctionData*) -> row_count_result {
+    return duckdb::make_uniq<duckdb::NodeStatistics>(duckdb::idx_t{0});
+  };
+  CHECK_FALSE(table_function_row_count(context, empty, bind_data).has_value());
+  empty.cardinality = [](duckdb::ClientContext&, const duckdb::FunctionData*) -> row_count_result {
+    return nullptr;
+  };
+  CHECK_FALSE(table_function_row_count(context, empty, bind_data).has_value());
+  // ... and so is a callback that fails with an ordinary error.
+  auto unavailable        = get->function;
+  unavailable.cardinality = [](duckdb::ClientContext&,
+                               const duckdb::FunctionData*) -> row_count_result {
+    throw duckdb::IOException("row count unavailable");
+  };
+  CHECK_FALSE(table_function_row_count(context, unavailable, bind_data).has_value());
+
+  // A cancelled query is not a missing row count, and neither is a failed allocation, under
+  // either of its names.
+  auto interrupted        = get->function;
+  interrupted.cardinality = [](duckdb::ClientContext&,
+                               const duckdb::FunctionData*) -> row_count_result {
+    throw duckdb::InterruptException();
+  };
+  CHECK_THROWS_AS(table_function_row_count(context, interrupted, bind_data),
+                  duckdb::InterruptException);
+  auto exhausted        = get->function;
+  exhausted.cardinality = [](duckdb::ClientContext&,
+                             const duckdb::FunctionData*) -> row_count_result {
+    throw duckdb::OutOfMemoryException("row count does not fit in memory");
+  };
+  CHECK_THROWS_AS(table_function_row_count(context, exhausted, bind_data),
+                  duckdb::OutOfMemoryException);
+  exhausted.cardinality = [](duckdb::ClientContext&,
+                             const duckdb::FunctionData*) -> row_count_result {
+    throw std::bad_alloc();
+  };
+  CHECK_THROWS_AS(table_function_row_count(context, exhausted, bind_data), std::bad_alloc);
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
+}
+
+TEST_CASE("Parquet admission reads the decoded string sizes a footer states", "[gpu_admission]")
+{
+  using duckdb_parquet::Encoding;
+  using sirius::transparent::string_size;
+  using sirius::transparent::detail::parquet_string_sizes;
+  // What the Parquet reader reads the file's one column as.
+  std::vector<duckdb::LogicalType> const k_varchar{
+    duckdb::LogicalType{duckdb::LogicalTypeId::VARCHAR}};
+  duckdb_parquet::FileMetaData metadata;
+  metadata.__set_row_groups({admission_string_group(10, 100, Encoding::PLAIN),
+                             admission_string_group(30, 900, Encoding::RLE_DICTIONARY)});
+  auto sizes = parquet_string_sizes(metadata, k_varchar);
+  REQUIRE(sizes.size() == 1);
+  CHECK(sizes[0] == string_size{1000, 40});
+
+  SECTION("a row group without the size leaves the others counted")
+  {
+    metadata.row_groups[1] = admission_string_group(30, std::nullopt, Encoding::PLAIN);
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{100, 10});
+  }
+  SECTION("encoded-only chunks state nothing")
+  {
+    for (auto encoding : {Encoding::PLAIN,
+                          Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                          Encoding::DELTA_BYTE_ARRAY,
+                          Encoding::RLE_DICTIONARY}) {
+      metadata.__set_row_groups({admission_string_group(10, std::nullopt, encoding)});
+      CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{});
+    }
+  }
+  SECTION("decoded statistics work for delta-encoded strings")
+  {
+    metadata.__set_row_groups({admission_string_group(10, 101, Encoding::DELTA_BYTE_ARRAY)});
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{101, 10});
+  }
+  SECTION("empty and all-null strings are counted with zero bytes")
+  {
+    metadata.__set_row_groups({admission_string_group(10, 0, Encoding::PLAIN)});
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{0, 10});
+  }
+  SECTION("a row group without rows says nothing either way")
+  {
+    metadata.row_groups.push_back(admission_string_group(0, std::nullopt, Encoding::PLAIN));
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{1000, 40});
+  }
+  SECTION("the single leaf of a nested column is not a string column")
+  {
+    // LIST<VARCHAR> with one element per row, and STRUCT<x VARCHAR>: one leaf, one value per
+    // row, decoded sizes stated.
+    for (auto const& path : {duckdb::vector<std::string>{"tags", "list", "element"},
+                             duckdb::vector<std::string>{"s", "x"}}) {
+      metadata.__set_row_groups({admission_string_group(10, 100, Encoding::PLAIN, path)});
+      auto const nested = parquet_string_sizes(metadata, k_varchar);
+      REQUIRE(nested.size() == 1);
+      CHECK(nested[0] == string_size{});
+    }
+  }
+  SECTION("a byte array the reader does not read as a string states no string size")
+  {
+    // One top-level byte-array leaf with one value per row and a decoded size, which is all the
+    // footer's column metadata shows. What the bytes are is in the type the reader derives from
+    // the schema: a DECIMAL(38, 0) stored as a byte array decodes to 16 bytes a row whatever its
+    // encoded length, a BLOB changes size when cast to VARCHAR, and `repeated binary tags (UTF8)`
+    // is the one-level encoding of a LIST<VARCHAR>.
+    metadata.__set_row_groups({admission_string_group(10, 10, Encoding::PLAIN)});
+    CHECK(parquet_string_sizes(metadata, k_varchar)[0] == string_size{10, 10});
+    std::vector<duckdb::LogicalType> const not_strings{
+      duckdb::LogicalType::DECIMAL(38, 0),
+      duckdb::LogicalType{duckdb::LogicalTypeId::BLOB},
+      duckdb::LogicalType::LIST(duckdb::LogicalType{duckdb::LogicalTypeId::VARCHAR})};
+    for (auto const& type : not_strings) {
+      auto const sizes_as = parquet_string_sizes(metadata, std::vector<duckdb::LogicalType>{type});
+      REQUIRE(sizes_as.size() == 1);
+      CHECK(sizes_as[0] == string_size{});
+    }
+    // The scan's own type is checked as well: a file that holds the column as a string can sit
+    // in a scan that bound it as a list from another file.
+    CHECK_FALSE(
+      footer_string_width(logical_type::make(type_id::LIST), 100, 10, 10, k_avg_var).has_value());
+  }
+  SECTION("malformed and multi-leaf metadata cannot supply a size")
+  {
+    CHECK(parquet_string_sizes(metadata, std::vector<duckdb::LogicalType>(2, k_varchar.front()))
+            .empty());
+    metadata.row_groups[1].columns.clear();
+    CHECK(parquet_string_sizes(metadata, k_varchar).empty());
+  }
+}
+
+TEST_CASE("Parquet admission sums a string column's size over every file of a scan",
+          "[gpu_admission]")
+{
+  using sirius::transparent::string_size;
+  using sirius::transparent::detail::combined_string_size;
+  CHECK(combined_string_size({string_size{1000, 40}, string_size{110, 10}}) ==
+        string_size{1110, 50});
+  CHECK(combined_string_size({string_size{1000, 40}}) == string_size{1000, 40});
+  // A file that states no size adds nothing; its rows are the ones admission prices at the
+  // configured average.
+  CHECK(combined_string_size({string_size{1000, 40}, string_size{}}) == string_size{1000, 40});
+  CHECK(combined_string_size({}) == string_size{});
+  // Overflowing metadata is rejected rather than wrapped into a small size.
+  constexpr auto k_max = std::numeric_limits<std::uint64_t>::max();
+  CHECK(combined_string_size({string_size{k_max, 1}, string_size{1, 1}}) == string_size{});
+  CHECK(combined_string_size({string_size{1, k_max}, string_size{1, 1}}) == string_size{});
 }

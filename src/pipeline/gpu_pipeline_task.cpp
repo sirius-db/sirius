@@ -22,6 +22,7 @@
 #include "late_mat/port_materialize.hpp"
 #include "log/logging.hpp"
 #include "memory/defragmenter_oom_policy.hpp"
+#include "memory/device_transfer.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -175,13 +176,15 @@ void log_operator_data(const op::sirius_physical_operator& op,
 }
 
 /// Put a deferred bundle's values back, just before the operator that reads
-/// them runs (env gate: SIRIUS_EXP_LATE_MAT, via the directive being installed).
+/// them runs (query setting: enable_late_materialization, via the directive being installed).
 ///
 /// Null means "use the input as it is": this operator carries no consuming half,
 /// or the batches are not the ones the directive was installed for. A port can
 /// receive batches from more than one producer, so a decline is ordinary — and
 /// declining is the only safe answer, since materializing against a stranger's
-/// batch reads arbitrary rows of the pinned table.
+/// batch reads arbitrary rows of the pinned table. A batch that carries the
+/// deferral's rowid and placeholders and still does not match throws instead:
+/// declining it would hand the rowids on as values.
 ///
 /// Restoration changes column values, never rows or their order, so the result is built by
 /// `with_batches_preserving_rows`: it keeps the input's dynamic type and everything that type
@@ -204,6 +207,7 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
   std::size_t matching = 0;
   for (auto const& batch : batches) {
     views.push_back(batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view());
+    late_mat::check_port_batch_is_not_orphaned(directive, views.back(), op.get_operator_id());
     matching += late_mat::port_directive_matches(directive, views.back()) ? 1 : 0;
   }
   if (matching == 0) { return nullptr; }
@@ -260,10 +264,11 @@ void synchronize_after_exception(::cuda::stream_ref stream, const sirius_pipelin
 
 std::unique_ptr<op::operator_data> run_one_operator(
   op::sirius_physical_operator& op,
-  const op::operator_data& operator_input_data,
+  op::operator_data& operator_input_data,
   ::cuda::stream_ref stream,
   const sirius_pipeline* pipeline,
   uint64_t task_id,
+  op::delivery_metadata delivery,
   size_t num_operators,
   cucascade::memory::reservation_aware_resource_adaptor* allocator,
   cucascade::memory::memory_space const* host_staging_space)
@@ -280,8 +285,11 @@ std::unique_ptr<op::operator_data> run_one_operator(
   std::unique_ptr<op::operator_data> operator_output_data;
   try {
     materialized = materialize_deferred_input(op, operator_input_data, stream, host_staging_space);
-    auto const& effective_input = materialized ? *materialized : operator_input_data;
-    operator_output_data        = op.execute(effective_input, stream);
+    auto& effective_input = materialized ? *materialized : operator_input_data;
+    // Stamp after materialization: a replacement payload need not copy metadata
+    // from its source. Never trust metadata inherited from an upstream task.
+    effective_input.set_delivery(delivery);
+    operator_output_data = op.execute(effective_input, stream);
   } catch (const std::exception& ex) {
     // Both the original input and any restored deferred input are still alive here. Quiesce the
     // stream before rethrowing lets their owners unwind only after their last GPU reader finishes.
@@ -437,11 +445,34 @@ gpu_pipeline_task::~gpu_pipeline_task()
   }
   _subscribed_batches.clear();
 
-  if (_global_state == nullptr ||
-      _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline() == nullptr) {
-    return;
+  if (_global_state == nullptr) { return; }
+  auto* pipeline = _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline();
+  if (pipeline == nullptr) { return; }
+  try {
+    pipeline->mark_task_completed();
+  } catch (...) {
+    // Completing the last task finalizes the pipeline's operators, which do device work and can
+    // throw. An exception leaving this destructor would terminate the process, so fail the
+    // task's query instead.
+    auto error = std::current_exception();
+    if (auto completion = get_completion_handler()) {
+      completion->report_error(error, transparent::late_failure_cause::gpu_error);
+    }
+    log::log_noexcept([&] {
+      try {
+        std::rethrow_exception(error);
+      } catch (std::exception const& e) {
+        SIRIUS_LOG_ERROR("gpu_pipeline_task: completing task {} of pipeline {} failed: {}",
+                         get_task_id(),
+                         pipeline->get_pipeline_id(),
+                         e.what());
+      } catch (...) {
+        SIRIUS_LOG_ERROR("gpu_pipeline_task: completing task {} of pipeline {} failed",
+                         get_task_id(),
+                         pipeline->get_pipeline_id());
+      }
+    });
   }
-  _global_state->cast<gpu_pipeline_task_global_state>().get_pipeline()->mark_task_completed();
 }
 
 const sirius_pipeline* gpu_pipeline_task::get_pipeline() const
@@ -455,6 +486,8 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
   auto& local_state = _local_state->cast<gpu_pipeline_task_local_state>();
   auto operator_input_output_data = std::move(local_state._input_data);
   if (not pipeline) { throw std::invalid_argument("task global state has null pipeline"); }
+  op::delivery_metadata const delivery{local_state.original_task_id.value_or(get_task_id()),
+                                       local_state.retry_count};
   auto operators   = pipeline->get_operators();
   auto start_index = local_state._start_operator_index;
 
@@ -510,12 +543,23 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
                                      thrust::cuda_category(),
                                      "injected GPU task launch failure");
       }
+      if (auto* scan_input =
+            dynamic_cast<op::scan::scan_operator_input*>(operator_input_output_data.get())) {
+        scan_input->execution.attempt = uint64_t{local_state.retry_count} + 1;
+        // Retry tasks retain the original task identity; allocator addresses
+        // can be reused by a later input in the same scan.
+        scan_input->execution.logical_input =
+          local_state.original_task_id.value_or(get_task_id()) + 1;
+        if (auto completion = get_completion_handler())
+          scan_input->execution.stop = completion->execution_stop_token();
+      }
       operator_input_output_data = run_one_operator(
         op,
         *operator_input_output_data,
         stream,
         pipeline,
-        _task_id,
+        get_task_id(),
+        delivery,
         operators.size(),
         _allocator,
         _global_state->cast<gpu_pipeline_task_global_state>().get_host_staging_space());
@@ -569,11 +613,11 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
         static_cast<double>(reservation_bytes) / (1024.0 * 1024.0),
         get_task_id());
 
-      auto input_basis = _local_state->cast<gpu_pipeline_task_local_state>()
-                           .get_reservation_size_info()
-                           ->input_basis;
-      auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
-      global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+      auto const& res_info = local_state.get_reservation_size_info();
+      if (!res_info->exclude_from_history) {
+        auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
+        global.get_memory_history().record_on_failure(res_info->input_basis, peak_bytes);
+      }
 
       throw oom_reschedule_exception(
         std::move(operator_input_output_data),
@@ -736,6 +780,18 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     // synchronizing here to ensure the timing collected by Quent and logging for preparing the task
     // is accurate.
     stream.sync();
+  } catch (const memory::host_staging_out_of_memory& oom) {
+    // A copy from another GPU ran out of pinned HOST staging, not of this task's GPU memory: a
+    // larger GPU reservation would not help, and the attempt's peak says nothing about the
+    // input's GPU needs. Retry once other copies have returned their staging, leaving the retry
+    // floor and the memory history as they are.
+    SIRIUS_LOG_WARN("Pipeline {}: HOST staging exhausted preparing batches for processing: {}",
+                    pipeline->get_pipeline_id(),
+                    oom.what());
+    throw oom_reschedule_exception(
+      std::move(local_state._input_data),
+      local_state._start_operator_index,
+      std::string("HOST staging exhausted while preparing batches for processing: ") + oom.what());
   } catch (const rmm::out_of_memory& oom) {
     auto peak_bytes = allocator->get_peak_allocated_bytes(stream);
     std::optional<std::size_t> retry_requested_bytes;
@@ -753,9 +809,11 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
     // cross-GPU clones — prepare's allocations are almost entirely those), consistent with
     // the success and compute-OOM record paths; the estimator re-adds
     // bytes_to_materialize_input on top of the history-based estimate.
-    peak_bytes   = peak_bytes > bytes_to_materialize ? peak_bytes - bytes_to_materialize : 0;
-    auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
-    global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+    peak_bytes = peak_bytes > bytes_to_materialize ? peak_bytes - bytes_to_materialize : 0;
+    if (!res_info->exclude_from_history) {
+      auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
+      global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+    }
 
     SIRIUS_LOG_ERROR("Pipeline {}: OOM preparing batches for processing",
                      pipeline->get_pipeline_id());
@@ -827,8 +885,10 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
           peak_bytes,
           static_cast<double>(peak_bytes) / (1024.0 * 1024.0),
           get_task_id());
-        auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
-        global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+        if (!local_state.get_reservation_size_info()->exclude_from_history) {
+          auto& global = _global_state->cast<gpu_pipeline_task_global_state>();
+          global.get_memory_history().record_on_failure(input_basis, peak_bytes);
+        }
         throw oom_reschedule_exception(
           std::move(output_data), operators.size(), "OOM restoring a deferral at the sink");
       }
@@ -863,7 +923,11 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       // the original input and remains ratio-eligible. Mid-pipeline retries use intermediate input
       // units and must not affect the aggregate ratio.
       bool const ratio_eligible = local_state._start_operator_index == 0;
-      global.get_memory_history().record({input_basis, peak_bytes, output_bytes, ratio_eligible});
+      // An input that excludes its task from the history keeps the peak out of later estimates.
+      // Its output still counts.
+      bool const peak_eligible = !local_state.get_reservation_size_info()->exclude_from_history;
+      global.get_memory_history().record(
+        {input_basis, peak_bytes, output_bytes, ratio_eligible, peak_eligible});
       SIRIUS_LOG_TRACE(
         "[GPU:{}] Pipeline {}: memory history record - task={}, input_basis={}, output_bytes={}, "
         "reservation_bytes={}, peak_bytes={}, peak_bytes_to_materialize_input={}",
@@ -910,7 +974,12 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   auto& gs                         = _global_state->cast<gpu_pipeline_task_global_state>();
   std::size_t input_basis          = ls.get_task_consumption_basis();
   std::size_t bytes_to_materialize = ls.get_estimated_bytes_to_materialize_input(target_space);
-  auto peak_opt                    = gs.get_memory_history().estimate_peak_memory(input_basis);
+  // An input that excludes its task from the history is sized by the operators each time.
+  const bool exclude_from_history = ls._input_data && ls._input_data->exclude_from_memory_history();
+  std::optional<std::size_t> peak_opt;
+  if (!exclude_from_history) {
+    peak_opt = gs.get_memory_history().estimate_peak_memory(input_basis);
+  }
   const auto input_type =
     ls._input_data ? ls._input_data->get_type() : op::operator_data_type::BASE;
   const bool input_resident = ls._input_data && ls._input_data->is_resident();
@@ -950,6 +1019,7 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   info.bytes_to_materialize_input = bytes_to_materialize;
   info.retry_reservation_floor    = ls.get_retry_reservation_floor();
   info.had_history                = peak_opt.has_value();
+  info.exclude_from_history       = exclude_from_history;
 
   if (peak_opt.has_value()) {
     info.peak_memory_estimate = *peak_opt;

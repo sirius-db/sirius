@@ -16,6 +16,7 @@
 // share the bitjoin/column-copy helpers and reconstruct_representation.
 #include "codegen/codegen_bridge.hpp"
 #include "codegen/plan/bitjoin_layout.hpp"
+#include "codegen/plan/operator_registry.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/plan_tree.hpp"
 #include "codegen/plan/representation.hpp"
@@ -223,6 +224,10 @@ void CompressWalk::publish_dictionary_key_width_hint(NodeId n,
   auto const* dictionary = dynamic_cast<dictionary_compressed_representation const*>(&repr);
   if (!dictionary) return;
   PlanNode& node = tree.nodes[n];
+  if (dictionary->dict_column) {
+    node.dictionary_keys_bytes =
+      static_cast<std::int64_t>(dictionary_keys_bytes(*dictionary->dict_column));
+  }
   for (size_t idx = 0; idx < node.output_names.size(); ++idx) {
     if (node.output_names[idx] == "keys_offsets" &&
         consumer_by_input.count(ValueId{n, static_cast<ChannelId>(idx)})) {
@@ -765,10 +770,11 @@ std::unique_ptr<compressed_representation> compress_single_op(std::string const&
   if (!plan_tree) return nullptr;
 
   // Locate the op node (index 1 for a single-step plan).
-  PlanNode* op_node  = nullptr;
-  NodeId op_node_idx = 0;
+  PlanNode* op_node         = nullptr;
+  NodeId op_node_idx        = 0;
+  std::string const node_op = op_name == kBitpackGcdName ? std::string("bitpack") : op_name;
   for (std::size_t i = 1; i < plan_tree->nodes.size(); ++i) {
-    if (plan_tree->nodes[i].op == op_name) {
+    if (plan_tree->nodes[i].op == node_op) {
       op_node     = &plan_tree->nodes[i];
       op_node_idx = static_cast<NodeId>(i);
       break;

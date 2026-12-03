@@ -40,6 +40,10 @@ struct task_memory_record {
   /// Whether @ref estimated_bytes is in pipeline-input units. False for mid-pipeline resumes;
   /// they remain valid for per-task @ref estimate_peak_memory.
   bool ratio_eligible = true;
+  /// Whether @ref peak_memory_bytes scales with @ref estimated_bytes. False for a task whose
+  /// input excludes it from the history: it is left out of @ref estimate_peak_memory, and its
+  /// output still counts in the totals.
+  bool peak_eligible = true;
 };
 
 /**
@@ -99,8 +103,9 @@ class pipeline_memory_history {
         _totals.ratio_records++;
       }
     }
-    // estimate_peak_memory divides by the basis, so zero-basis records skip the ring.
-    if (rec.estimated_bytes == 0) { return; }
+    // estimate_peak_memory divides by the basis, so zero-basis records skip the ring. So do
+    // records whose peak does not scale with it.
+    if (rec.estimated_bytes == 0 || !rec.peak_eligible) { return; }
     if (_records.size() < kMaxRecords) {
       _records.push_back(rec);
     } else {

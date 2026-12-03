@@ -24,6 +24,7 @@
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
+#include "planner/connector_registry.hpp"
 #include "sirius_context.hpp"
 #include "test_utils.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -31,7 +32,6 @@
 
 #include <catch.hpp>
 #include <cucascade/cudf/datasource.hpp>
-#include <cucascade/io/kvikio/kvikio_context.hpp>
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/catalog/catalog_entry/duck_table_entry.hpp>
 #include <duckdb/execution/physical_plan_generator.hpp>
@@ -42,6 +42,7 @@
 #include <duckdb/storage/storage_manager.hpp>
 #include <unistd.h>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/local_ioctx.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
 #include <chrono>
@@ -168,8 +169,7 @@ std::unique_ptr<parquet_ingestible_table_info> parquet_info(scan_contract_id con
 struct parquet_certificate_fixture {
   static constexpr scan_contract_id contract_id = 53;
   temporary_directory files;
-  std::shared_ptr<cucascade::io::kvikio_context> ioctx =
-    std::make_shared<cucascade::io::kvikio_context>();
+  std::shared_ptr<cucascade::io::ioctx> ioctx = sirius::test::make_test_local_ioctx();
   std::shared_ptr<gpu_ingestible> ingestible;
 
   parquet_certificate_fixture()
@@ -475,7 +475,7 @@ TEST_CASE("Fresh Parquet slices carry physical input certificates", "[scan][cert
   info->resolved_file_paths    = paths;
   info->approximate_batch_size = 64 * 1024 * 1024;
   auto ingestible              = make_ingestible(std::move(info));
-  auto ioctx                   = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx                   = sirius::test::make_test_local_ioctx();
   if (warm_cache) {
     auto warm_info                 = make_info();
     warm_info->resolved_file_paths = paths;
@@ -580,7 +580,7 @@ TEST_CASE("File bounded cursors preserve batching and partial emission never fab
   } else {
     ingestible = make_ingestible(std::move(info));
   }
-  auto ioctx = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx = sirius::test::make_test_local_ioctx();
   auto work  = ingestible->next_split_provider(
     [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
   auto metadata = work({});
@@ -801,7 +801,7 @@ TEST_CASE("Parquet certificates include physical-original file evidence after co
   // Finalize can publish evidence after constructing the ingestible, before metadata dispatch.
   registry->publish_correspondence(
     certificate_evidence_scope::binding_correspondence, "table_index", physical_original);
-  auto ioctx   = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx   = sirius::test::make_test_local_ioctx();
   auto resolve = [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> {
     return ioctx;
   };
@@ -887,7 +887,7 @@ TEST_CASE("Local glob evidence reaches Parquet certificates through physical com
                                (files.path / "a.parquet").string()};
   info->read_views          = registry;
   auto ingestible           = make_ingestible(std::move(info));
-  auto ioctx                = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx                = sirius::test::make_test_local_ioctx();
   for (auto const index : {1, 0}) {
     auto provider = ingestible->next_split_provider(
       [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
@@ -918,7 +918,7 @@ TEST_CASE("Native decode rejects metadata from an earlier checkpoint",
   auto info       = native_info(fixture, 62);
   auto* database  = &info->storage->GetAttached();
   auto ingestible = make_ingestible(std::move(info));
-  auto ioctx      = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx      = sirius::test::make_test_local_ioctx();
   auto provider   = ingestible->next_split_provider(
     [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
   REQUIRE(provider);
@@ -966,7 +966,7 @@ TEST_CASE("Fresh native ranges and coalesced splits preserve every certificate",
   auto info                    = native_info(fixture, contract_id);
   info->approximate_batch_size = 1;
   auto ingestible              = make_ingestible(std::move(info));
-  auto ioctx                   = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx                   = sirius::test::make_test_local_ioctx();
   auto coalescer               = ingestible->create_batch_coalescer();
   std::size_t input_slices     = 0;
   std::size_t input_ranges     = 0;
@@ -1078,7 +1078,7 @@ TEST_CASE("Native coalescing rejects missing or surplus row-group certificates",
                       "native split requires one certificate and dependency per row group");
 
   // Rejection must leave the coalescer ready for a valid provider.
-  auto ioctx    = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx    = sirius::test::make_test_local_ioctx();
   auto provider = ingestible->next_split_provider(
     [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
   REQUIRE(provider);
@@ -1100,7 +1100,7 @@ TEST_CASE("An all-pruned native scan keeps its contract on the empty fallback sp
   exec_ok(*fixture.connection, "CHECKPOINT");
 
   auto ingestible = make_ingestible(native_info(fixture, contract_id, /*all_pruned=*/true));
-  auto ioctx      = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx      = sirius::test::make_test_local_ioctx();
   auto coalescer  = ingestible->create_batch_coalescer();
   std::vector<std::unique_ptr<scan_info>> splits;
   while (auto provider = ingestible->next_split_provider(
@@ -1170,7 +1170,7 @@ TEST_CASE("Execution rebuilds foreign footer provenance before schema access",
 {
   auto info    = parquet_info(81);
   auto path    = info->resolved_file_paths.front();
-  auto ioctx   = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx   = sirius::test::make_test_local_ioctx();
   auto source  = cucascade::io::open_datasource(ioctx, path);
   auto foreign = std::make_shared<parquet_metadata>(nullptr,
                                                     64,
@@ -1192,7 +1192,7 @@ TEST_CASE("Consumption requires per-unit coverage and matching dependencies",
 {
   auto info       = parquet_info(81);
   auto ingestible = make_ingestible(std::move(info));
-  auto ioctx      = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx      = sirius::test::make_test_local_ioctx();
   auto provider   = ingestible->next_split_provider(
     [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
   auto coalescer = ingestible->create_batch_coalescer();
@@ -1385,7 +1385,7 @@ TEST_CASE("Native consumption rejects shuffled groups and missing iteration evid
           "CREATE TABLE items AS SELECT i::INTEGER id FROM range(300000) t(i)");
   exec_ok(*fixture.connection, "CHECKPOINT");
   auto ingestible = make_ingestible(native_info(fixture, 81));
-  auto ioctx      = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx      = sirius::test::make_test_local_ioctx();
   auto provider   = ingestible->next_split_provider(
     [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
   auto split = provider({});
@@ -1420,7 +1420,7 @@ TEST_CASE("Native consumption rejects shuffled groups and missing iteration evid
   REQUIRE_THROWS_AS(validate_split_for_gpu(81, required, {}, *split), certificate_incomplete);
 }
 
-TEST_CASE("Metadata-only production scans publish on the query owner",
+TEST_CASE("Production scans publish on their configured preparation driver",
           "[integration][scan][certificate][scan_preparation][coordinator_thread]")
 {
   sirius::test::GpuExecutionFixture fixture;
@@ -1428,6 +1428,14 @@ TEST_CASE("Metadata-only production scans publish on the query owner",
   exec_ok(con, "SET gpu_execution=false");
   exec_ok(con, "CREATE TABLE owner_items AS SELECT i FROM range(1000) t(i)");
   exec_ok(con, "CHECKPOINT");
+  auto parquet = GENERATE(false, true);
+  temporary_directory files;
+  if (parquet) {
+    auto path = (files.path / "owner_items.parquet").string();
+    exec_ok(con, "COPY owner_items TO '" + path + "' (FORMAT PARQUET)");
+    exec_ok(con, "DROP TABLE owner_items");
+    exec_ok(con, "CREATE VIEW owner_items AS SELECT * FROM read_parquet('" + path + "')");
+  }
   auto context          = sirius::test::get_registered_sirius_context(con);
   auto counters         = context->physical_counters();
   counters->track_units = true;
@@ -1459,7 +1467,7 @@ TEST_CASE("Metadata-only production scans publish on the query owner",
         REQUIRE(observation.preparation_runs == 1);
         CHECK(observation.execute_owner != std::thread::id{});
         CHECK(observation.preparation_owner == observation.execute_owner);
-        CHECK(observation.preparation_runner == observation.execute_owner);
+        CHECK((observation.preparation_runner == observation.execute_owner) == !parquet);
         CHECK(observation.preparation_publisher == observation.preparation_runner);
       }
     }
@@ -1521,7 +1529,7 @@ TEST_CASE("Iceberg legacy results become complete per-file split dependencies",
     info->delete_sets->emplace(intact, std::make_shared<iceberg_delete_set const>(intact));
   }
   auto ingestible = make_ingestible(std::move(info));
-  auto ioctx      = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx      = sirius::test::make_test_local_ioctx();
   std::vector<std::unique_ptr<scan_info>> splits;
   auto coalescer = ingestible->create_batch_coalescer();
   for (auto const& path : {deleted, intact}) {
@@ -1536,7 +1544,7 @@ TEST_CASE("Iceberg legacy results become complete per-file split dependencies",
     REQUIRE(iceberg_set);
     CHECK(iceberg_set->positions.empty() == (path == intact));
     if (path == deleted) {
-      CHECK(iceberg_set->positions.data() == positions);
+      CHECK(&iceberg_set->positions.front() == positions);
       CHECK(std::vector<int64_t>(iceberg_set->positions.begin(), iceberg_set->positions.end()) ==
             std::vector<int64_t>{0, 0, 4});
     }
@@ -1585,7 +1593,7 @@ TEST_CASE("Iceberg per-file input distinguishes complete empty results from miss
     auto set = std::make_shared<iceberg_delete_set const>(path);
     info->delete_sets->emplace(path, set);
     auto ingestible = make_ingestible(std::move(info));
-    auto ioctx      = std::make_shared<cucascade::io::kvikio_context>();
+    auto ioctx      = sirius::test::make_test_local_ioctx();
     auto work       = ingestible->next_split_provider(
       [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
     auto metadata = work({});
@@ -1620,7 +1628,8 @@ TEST_CASE("Iceberg per-file input distinguishes complete empty results from miss
   {
     info->delete_sets->emplace(path, std::make_shared<iceberg_delete_set const>(path));
     auto payload = std::make_shared<IcebergDeleteData>();
-    payload->equality_delete_groups.emplace_back();
+    payload->equality_replicas.push_back({rmm::get_current_cuda_device(), {}});
+    payload->equality_replicas.back().groups.emplace_back();
     info->delete_data = std::move(payload);
     CHECK_THROWS_WITH(
       make_ingestible(std::move(info)),
@@ -1692,16 +1701,59 @@ TEST_CASE("Iceberg per-file adaptation preserves path ambiguity and unsupported-
         "[iceberg_gpu_ingestible] no delete data for 'test-table'; the planner must resolve it "
         "(or decline the scan) before building the ingestible");
     }
-    SECTION("equality deletes retain the original refusal")
+    SECTION("equality groups without their data-file mapping are refused")
+    {
+      // Loaded groups that no data file maps to would never be applied.
+      auto info    = make_info({"/a/data.parquet"}, {});
+      auto payload = std::make_shared<IcebergDeleteData>();
+      payload->equality_replicas.push_back({rmm::get_current_cuda_device(), {}});
+      payload->equality_replicas.back().groups.emplace_back();
+      info->delete_data = std::move(payload);
+      CHECK_THROWS_WITH(make_ingestible(std::move(info)),
+                        Catch::Matchers::ContainsSubstring(
+                          "equality-delete groups were loaded without the data files they apply "
+                          "to"));
+    }
+    SECTION("a scanned file absent from the equality plan is refused")
+    {
+      // The plan covers another file. Reading this one as "no equality deletes apply" would
+      // return rows the table removed.
+      auto info    = make_info({"/a/data.parquet"}, {});
+      auto payload = std::make_shared<IcebergDeleteData>();
+      payload->equality_groups_by_data_file.emplace("/a/other.parquet",
+                                                    std::make_shared<equality_group_list const>());
+      info->delete_data = std::move(payload);
+      CHECK_THROWS_WITH(make_ingestible(std::move(info)),
+                        Catch::Matchers::ContainsSubstring(
+                          "iceberg table 'test-table': scanned data file "
+                          "'/a/data.parquet' is absent from the equality-delete plan"));
+    }
+    SECTION("hive partitions and equality deletes are refused")
     {
       auto info    = make_info({"/a/data.parquet"}, {});
       auto payload = std::make_shared<IcebergDeleteData>();
-      payload->equality_delete_groups.emplace_back();
+      payload->equality_groups_by_data_file.emplace("/a/data.parquet",
+                                                    std::make_shared<equality_group_list const>());
       info->delete_data = std::move(payload);
-      CHECK_THROWS_WITH(
-        make_ingestible(std::move(info)),
-        Catch::Matchers::ContainsSubstring("iceberg table '{}' carries equality deletes, which the "
-                                           "GPU scan path does not apply yet"));
+      info->partition_indices.emplace_back("p", 1);
+      CHECK_THROWS_WITH(make_ingestible(std::move(info)),
+                        Catch::Matchers::ContainsSubstring(
+                          "iceberg table 'test-table' combines hive partition columns with "
+                          "equality deletes"));
+    }
+    SECTION("an equality key the scan does not read is refused")
+    {
+      auto info    = make_info({"/a/data.parquet"}, {});
+      auto payload = std::make_shared<IcebergDeleteData>();
+      payload->equality_replicas.push_back({rmm::get_current_cuda_device(), {}});
+      payload->equality_replicas.back().groups.emplace_back().key_primary_indices = {3};
+      payload->equality_groups_by_data_file.emplace(
+        "/a/data.parquet", std::make_shared<equality_group_list const>(equality_group_list{0}));
+      info->delete_data = std::move(payload);
+      CHECK_THROWS_WITH(make_ingestible(std::move(info)),
+                        Catch::Matchers::ContainsSubstring(
+                          "iceberg table 'test-table': equality-delete key column n_comment is "
+                          "not read by this scan"));
     }
   }
 }
@@ -1730,7 +1782,7 @@ TEST_CASE("Iceberg materialization refuses missing or replaced delete dependenci
     info->delete_sets->emplace(key, std::make_shared<iceberg_delete_set const>(key, backing));
   }
   auto ingestible = make_ingestible(std::move(info));
-  auto ioctx      = std::make_shared<cucascade::io::kvikio_context>();
+  auto ioctx      = sirius::test::make_test_local_ioctx();
   auto work       = ingestible->next_split_provider(
     [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
   auto coalescer = ingestible->create_batch_coalescer();
@@ -1764,5 +1816,79 @@ TEST_CASE("Iceberg materialization refuses missing or replaced delete dependenci
   } else {
     CHECK_THROWS_WITH(
       ingestible->materialize_metadata_to_table(split, *space, stream, false, nullptr), expected);
+  }
+}
+
+TEST_CASE("Iceberg equality deletes add their probe workspace to the row-group estimate",
+          "[scan_preparation][iceberg][delete_set][parquet_certificate]")
+{
+  sirius::test::scoped_sirius_disable disable;
+  auto const path  = parquet_info(53)->resolved_file_paths.front();
+  auto const ioctx = sirius::test::make_test_local_ioctx();
+  auto row_groups  = [&](std::shared_ptr<IcebergDeleteData> payload) {
+    auto ingestible = make_ingestible(iceberg_info({path}, std::move(payload)));
+    auto work       = ingestible->next_split_provider(
+      [ioctx](std::string_view) -> std::shared_ptr<cucascade::io::ioctx> { return ioctx; });
+    auto metadata = work({});
+    return dynamic_cast<parquet_file_scan_info&>(*metadata).row_groups;
+  };
+  auto with_groups = [&](equality_group_list groups) {
+    auto payload = std::make_shared<IcebergDeleteData>();
+    payload->equality_groups_by_data_file.emplace(
+      path, std::make_shared<equality_group_list const>(std::move(groups)));
+    return row_groups(std::move(payload));
+  };
+  auto const no_deletes = row_groups(std::make_shared<IcebergDeleteData>());
+  auto const unaffected = with_groups({});
+  auto const probed     = with_groups({0});
+  REQUIRE_FALSE(no_deletes.empty());
+  REQUIRE(unaffected.size() == no_deletes.size());
+  REQUIRE(probed.size() == no_deletes.size());
+  for (std::size_t i = 0; i < no_deletes.size(); ++i) {
+    auto const base = no_deletes[i].decode_working_bytes;
+    auto const rows = static_cast<std::size_t>(no_deletes[i].num_rows);
+    // A file no group applies to is sized like a table without equality deletes.
+    CHECK(unaffected[i].decode_working_bytes == base);
+    CHECK(probed[i].decode_working_bytes == 2 * base + 9 * rows);
+  }
+}
+
+TEST_CASE("Equality-delete keys are appended to the scan behind its output",
+          "[scan_preparation][iceberg][delete_set]")
+{
+  auto plan_with_key = [](std::size_t primary) {
+    iceberg_equality_plan plan;
+    plan.files.push_back({"delete.parquet", {1}, 1, 1});
+    plan.keys.emplace(1, iceberg_equality_plan::key{primary, duckdb::LogicalType::VARCHAR});
+    return plan;
+  };
+  auto info = parquet_info(53);  // Binds and emits n_nationkey, with an empty projection.
+  SECTION("a key the query does not read becomes a hidden column")
+  {
+    sirius::planner::widen_scan_for_equality_keys(*info, plan_with_key(3));
+    REQUIRE(info->column_ids.size() == 2);
+    CHECK(info->column_ids[1].GetPrimaryIndex() == 3);
+    CHECK((info->projection_ids == duckdb::vector<duckdb::idx_t>{0, 1}));
+    CHECK(info->projected_output_count == 1);
+    CHECK((info->delete_key_primary_indices == std::vector<std::size_t>{3}));
+  }
+  SECTION("a key the query already reads is not read twice")
+  {
+    sirius::planner::widen_scan_for_equality_keys(*info, plan_with_key(0));
+    CHECK(info->column_ids.size() == 1);
+    CHECK((info->projection_ids == duckdb::vector<duckdb::idx_t>{0}));
+    CHECK((info->delete_key_primary_indices == std::vector<std::size_t>{0}));
+  }
+  SECTION("an empty projection that hides a column is refused")
+  {
+    info->column_ids.push_back(duckdb::ColumnIndex(2));
+    CHECK_THROWS_WITH(sirius::planner::widen_scan_for_equality_keys(*info, plan_with_key(3)),
+                      Catch::Matchers::ContainsSubstring("emits 1 column(s) but binds 2"));
+  }
+  SECTION("a key outside the scan schema is refused")
+  {
+    CHECK_THROWS_WITH(sirius::planner::widen_scan_for_equality_keys(*info, plan_with_key(9)),
+                      Catch::Matchers::ContainsSubstring(
+                        "equality-delete key field id 1 is outside the scan schema"));
   }
 }

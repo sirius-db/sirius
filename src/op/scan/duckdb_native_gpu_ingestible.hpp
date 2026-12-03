@@ -70,6 +70,9 @@ class duckdb_native_ingestible_table_info : public op::scan::ingestible_table_in
   duckdb::ClientContext* context = nullptr;
   std::vector<projected_column> projected_cols;
   std::vector<sirius::logical_type> projected_types;
+  /// Parallel to @ref projected_types: the plan carries the column as DICTIONARY32, so a split
+  /// whose segments all hold dictionaries decodes it to codes and merged keys instead of strings.
+  std::vector<bool> dictionary_projected;
   duckdb::vector<sirius::logical_type> output_types;
   std::string db_path;
   /// Qualified table reference (catalog / schema / table) derived from the resolved
@@ -210,7 +213,8 @@ class duckdb_native_gpu_ingestible : public op::scan::gpu_ingestible {
     ::cuda::stream_ref stream,
     bool like_swar_fastpath,
     std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
-    expression_query_policy policy = {}) override;
+    expression_query_policy policy   = {},
+    scan_execution_context execution = {}) override;
 
   std::unique_ptr<cudf::table> post_filter_and_project(
     filtered_table&& input,

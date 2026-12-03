@@ -18,6 +18,7 @@
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "helper/type_conversions.hpp"
+#include "memory/device_transfer.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/parquet_scan_types.hpp"
@@ -135,8 +136,28 @@ class sized_input : public sirius::op::operator_data {
   std::size_t bytes_;
 };
 
+/// A sized input that keeps its task out of the pipeline's memory history.
+class excluded_sized_input : public sized_input {
+ public:
+  using sized_input::sized_input;
+
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
+};
+
+/// Batches that keep their task out of the pipeline's memory history.
+class excluded_batches_input : public sirius::op::pipelineable_operator_data {
+ public:
+  using pipelineable_operator_data::pipelineable_operator_data;
+
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
+};
+
 class prepare_oom_input : public sirius::op::operator_data {
  public:
+  /// With @p host_staging the shortage is of the pinned HOST memory a cross-GPU copy stages
+  /// through, not of the task's GPU memory.
+  explicit prepare_oom_input(bool host_staging = false) : host_staging_(host_staging) {}
+
   [[nodiscard]] sirius::op::operator_data_type get_type() const override
   {
     return sirius::op::operator_data_type::BASE;
@@ -145,8 +166,14 @@ class prepare_oom_input : public sirius::op::operator_data {
 
   void prepare_for_processing(const ::cucascade::memory::memory_space*, ::cuda::stream_ref) override
   {
+    if (host_staging_) {
+      throw sirius::memory::host_staging_out_of_memory("injected HOST staging OOM");
+    }
     throw rmm::out_of_memory("injected prepare OOM");
   }
+
+ private:
+  bool host_staging_;
 };
 
 // Minimal idata_representation stub that reports different compressed vs uncompressed
@@ -470,11 +497,17 @@ std::unique_ptr<sirius::pipeline::gpu_pipeline_task> create_pipeline_task(
   std::shared_ptr<sirius::pipeline::sirius_pipeline_task_global_state> global_state,
   std::shared_ptr<cucascade::data_batch> batch,
   std::size_t reservation_size,
-  int task_id)
+  int task_id,
+  bool exclude_from_history = false)
 {
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
   batches.push_back(std::move(batch));
-  auto op_data = std::make_unique<sirius::op::pipelineable_operator_data>(std::move(batches));
+  std::unique_ptr<sirius::op::pipelineable_operator_data> op_data;
+  if (exclude_from_history) {
+    op_data = std::make_unique<excluded_batches_input>(std::move(batches));
+  } else {
+    op_data = std::make_unique<sirius::op::pipelineable_operator_data>(std::move(batches));
+  }
 
   auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
     task_id,
@@ -1488,6 +1521,62 @@ TEST_CASE("gpu_pipeline_task prepare OOM resumes at the current start index",
   SECTION("first attempt resumes at start index 0") { expect_resume_at(0); }
 }
 
+// A cross-GPU copy that runs out of pinned HOST staging is retried like a GPU OOM, but a larger
+// GPU reservation would not help it, and the attempt's peak says nothing about the input's GPU
+// needs. A GPU OOM raises the retry floor and records a failure, the HOST shortage does neither.
+TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing the GPU reservation",
+          "[gpu_pipeline_task][prepare_oom_resume]")
+{
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+  auto const host_staging = GENERATE(true, false);
+  CAPTURE(host_staging);
+
+  constexpr std::size_t kReservationSize = 1ULL * 1024 * 1024;
+
+  auto ctx          = create_two_operator_pipeline_context();
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto* const global    = global_state.get();
+  auto input            = std::make_unique<prepare_oom_input>(host_staging);
+  auto* const installed = input.get();
+  auto state = std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(input));
+  auto* const local = state.get();
+  auto task         = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+    /*task_id=*/1,
+    std::vector<cucascade::shared_data_repository*>{},
+    std::move(state),
+    std::move(global_state));
+
+  auto info        = task->get_estimated_reservation_size_info(f.gpu_space);
+  auto reservation = f.manager->request_reservation(
+    cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::GPU}, kReservationSize);
+  REQUIRE(reservation != nullptr);
+  auto const reservation_bytes = reservation->size();
+  local->set_reservation(std::move(reservation), info);
+  auto const history_before = global->get_memory_history().size();
+
+  rmm::cuda_stream stream;
+  try {
+    advance_to_reserving(*task);
+    task->execute(stream);
+    FAIL("prepare OOM must reschedule the task");
+  } catch (sirius::pipeline::oom_reschedule_exception& ex) {
+    CHECK(ex.get_resume_operator_index() == 0);
+    CHECK(ex.release_intermediate_data().get() == installed);
+  }
+  if (host_staging) {
+    CHECK(local->get_retry_reservation_floor() == 0);
+    CHECK(global->get_memory_history().size() == history_before);
+  } else {
+    CHECK(local->get_retry_reservation_floor() >= 2 * reservation_bytes);
+    CHECK(global->get_memory_history().size() == history_before + 1);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Test: OOM during operator execute records to pipeline memory history.
 //
@@ -1777,6 +1866,106 @@ TEST_CASE("gpu_pipeline_task execute successfully records to pipeline memory his
   REQUIRE(estimate3.has_value());
   REQUIRE(*estimate3 < middle_consumption * 1.15);
   REQUIRE(*estimate3 > middle_consumption * 0.85);
+}
+
+// ---------------------------------------------------------------------------
+// Test: an input that excludes its task from the pipeline memory history
+// (operator_data::exclude_from_memory_history). No estimate is read from the
+// history for it, and neither its peak nor a failed attempt is written.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("gpu pipeline reservation leaves the history unread for an excluded input",
+          "[gpu_pipeline_task][history][estimation]")
+{
+  auto ctx          = create_pipeline_context();
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  // A record that gives a task ten times its input.
+  global_state->get_memory_history().record({100, 1000, 100});
+
+  SECTION("an ordinary input is sized from the history")
+  {
+    auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+      1,
+      std::vector<cucascade::shared_data_repository*>{},
+      std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(
+        std::make_unique<sized_input>(200)),
+      global_state);
+
+    auto const estimate = task->get_estimated_reservation_size_info(nullptr);
+    CHECK(estimate.had_history);
+    CHECK_FALSE(estimate.exclude_from_history);
+    CHECK(estimate.peak_memory_estimate == 2000);
+  }
+
+  SECTION("an excluded input is sized by the operators")
+  {
+    auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+      1,
+      std::vector<cucascade::shared_data_repository*>{},
+      std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(
+        std::make_unique<excluded_sized_input>(200)),
+      global_state);
+
+    auto const estimate = task->get_estimated_reservation_size_info(nullptr);
+    CHECK_FALSE(estimate.had_history);
+    CHECK(estimate.exclude_from_history);
+    // The operators' default: twice the input.
+    CHECK(estimate.peak_memory_estimate == 400);
+  }
+}
+
+TEST_CASE("gpu_pipeline_task keeps an excluded input out of the pipeline memory history",
+          "[gpu_pipeline_task][history]")
+{
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+
+  rmm::cuda_stream stream, stream_data_init;
+
+  auto ctx          = create_pipeline_context();
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+
+  SECTION("a task that succeeds")
+  {
+    constexpr std::size_t kInputDataSize = 20ULL * 1024 * 1024;  // 20 MB
+    auto input_batch = f.create_host_data_batch(kInputDataSize / sizeof(int64_t), stream_data_init);
+    ctx.stub_op->on_execute = make_allocating_execute_fn(f.gpu_space, kInputDataSize);
+
+    auto task = create_pipeline_task(f,
+                                     global_state,
+                                     std::move(input_batch),
+                                     kInputDataSize,
+                                     /*task_id=*/1,
+                                     /*exclude_from_history=*/true);
+    task->execute(stream);
+
+    CHECK(global_state->get_memory_history().size() == 0);
+    // Its output still counts toward the pipeline's totals.
+    CHECK(global_state->get_memory_history().totals().output_records == 1);
+  }
+
+  SECTION("a task that runs out of memory")
+  {
+    constexpr std::size_t kReservationSize = 200ULL * 1024 * 1024;  // 200 MB
+    constexpr std::size_t kInputDataSize   = 300ULL * 1024 * 1024;  // 300 MB
+    auto input_batch = f.create_host_data_batch(kInputDataSize / sizeof(int64_t), stream_data_init);
+    ctx.stub_op->on_execute = make_allocating_execute_fn(f.gpu_space, kInputDataSize);
+
+    auto task = create_pipeline_task(f,
+                                     global_state,
+                                     std::move(input_batch),
+                                     kReservationSize,
+                                     /*task_id=*/1,
+                                     /*exclude_from_history=*/true);
+    REQUIRE_THROWS_AS(task->execute(stream), sirius::pipeline::oom_reschedule_exception);
+
+    CHECK(global_state->get_memory_history().size() == 0);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -125,7 +125,8 @@ class gpu_ingestible : public std::enable_shared_from_this<gpu_ingestible> {
     ::cuda::stream_ref stream,
     bool like_swar_fastpath                                           = false,
     std::shared_ptr<const sirius::like_multiliteral_cache> like_cache = nullptr,
-    expression_query_policy policy                                    = {});
+    expression_query_policy policy                                    = {},
+    split_validation const* validation                                = nullptr);
 
   virtual std::unique_ptr<batch_coalescer> create_batch_coalescer() const = 0;
 
@@ -136,6 +137,10 @@ class gpu_ingestible : public std::enable_shared_from_this<gpu_ingestible> {
   /// even on failure. The manager provides no rollback hook. Runtime jobs must still
   /// validate their backend witness: preflight does not authorize a new/reopened backend.
   virtual void preflight_for_query() {}
+
+  /// The GPUs the query is admitted to, given once before any task runs. State held for a
+  /// device outside them can be released.
+  virtual void set_admitted_gpus(std::span<int const> /*gpu_ids*/) {}
 
   /// Complete any metadata preparation deferred out of the constructor. Idempotent; throws on
   /// failure. Called by the scan manager before it builds a disk-reading split_provider.
@@ -234,7 +239,12 @@ class gpu_ingestible : public std::enable_shared_from_this<gpu_ingestible> {
     ::cuda::stream_ref stream,
     bool like_swar_fastpath                                           = false,
     std::shared_ptr<const sirius::like_multiliteral_cache> like_cache = nullptr,
-    expression_query_policy policy                                    = {}) = 0;
+    expression_query_policy policy                                    = {},
+    scan_execution_context execution                                  = {}) = 0;
+
+  // Record resident/decompression results before the shared consumer sees them.
+  // Implementations may attach authoritative execution facts when qualified.
+  virtual void record_resident_execution(filtered_table&) const {}
 
   /**
    * @brief Whether `view_layout` can describe any resident batch of this scan

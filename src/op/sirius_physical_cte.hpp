@@ -16,8 +16,6 @@
 
 #pragma once
 
-#include "duckdb/common/types/column/column_data_collection.hpp"
-#include "duckdb/execution/physical_operator.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 namespace sirius {
@@ -28,8 +26,6 @@ class sirius_meta_pipeline;
 }  // namespace pipeline
 
 namespace op {
-
-// class recursive_cte_state;
 
 class sirius_physical_cte : public sirius_physical_operator {
  public:
@@ -50,8 +46,6 @@ class sirius_physical_cte : public sirius_physical_operator {
   ~sirius_physical_cte() override;
 
   duckdb::vector<duckdb::const_reference<sirius_physical_operator>> cte_scans;
-
-  duckdb::shared_ptr<duckdb::ColumnDataCollection> working_table;
 
   std::size_t table_index;
   std::string ctename;
@@ -74,12 +68,6 @@ class sirius_physical_cte : public sirius_physical_operator {
                        pipeline::sirius_meta_pipeline& meta_pipeline) override;
 
   duckdb::vector<duckdb::const_reference<sirius_physical_operator>> get_sources() const override;
-
-  //! The body's schema (`children[1]`).
-  [[nodiscard]] const duckdb::vector<sirius::logical_type>& get_output_types() const override
-  {
-    return children[1]->get_output_types();
-  }
 };
 
 }  // namespace op

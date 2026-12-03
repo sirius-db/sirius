@@ -31,24 +31,37 @@ struct hold {
   std::mutex mutex;
   std::condition_variable cv;
   bool entered = false, released = false;
-  void wait()
+  void wait(std::chrono::seconds timeout = 5s)
   {
-    std::unique_lock l(mutex);
-    entered = true;
-    cv.notify_all();
-    if (!cv.wait_for(l, 5s, [&] { return released; }))
-      throw std::runtime_error("test hold expired");
+    if (!wait_impl(timeout)) throw std::runtime_error("test hold expired");
   }
-  bool await()
+  bool wait_for_release(std::chrono::seconds timeout) noexcept
+  {
+    try {
+      return wait_impl(timeout);
+    } catch (...) {
+      return false;
+    }
+  }
+  bool await(std::chrono::seconds timeout = 1s)
   {
     std::unique_lock l(mutex);
-    return cv.wait_for(l, 1s, [&] { return entered; });
+    return cv.wait_for(l, timeout, [&] { return entered; });
   }
   void release()
   {
     std::lock_guard l(mutex);
     released = true;
     cv.notify_all();
+  }
+
+ private:
+  bool wait_impl(std::chrono::seconds timeout)
+  {
+    std::unique_lock l(mutex);
+    entered = true;
+    cv.notify_all();
+    return cv.wait_for(l, timeout, [&] { return released; });
   }
 };
 struct tagged : sirius::op::scan::scan_info {
@@ -206,8 +219,10 @@ struct fixture {
                    std::chrono::milliseconds interrupt_interval = k_interrupt_check_interval,
                    std::optional<preparation_options> options   = std::nullopt,
                    native_reader_executor* native               = nullptr,
-                   coordinator_pool* coordinators               = nullptr)
-    : pool(static_cast<int>(workers)),
+                   coordinator_pool* coordinators               = nullptr,
+                   std::vector<std::vector<int>> domains        = {},
+                   std::vector<int> metadata_domains            = {})
+    : pool(static_cast<int>(workers), "preparation_test", {}, nullptr, std::move(domains)),
       dispatcher(pool),
       coordinator(completion,
                   dispatcher,
@@ -219,7 +234,8 @@ struct fixture {
                                                        0,
                                                        partial_batch_options{50, 20ms, 20ms}}),
                   native,
-                  coordinators)
+                  coordinators,
+                  std::move(metadata_domains))
   {
     coordinator.after_publication_for_testing(
       [this](size_t id, auto const& metadata, size_t bytes) {

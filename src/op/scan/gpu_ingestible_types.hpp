@@ -15,6 +15,7 @@
  */
 
 #include "exec/invocable.hpp"
+#include "io/scoped_object_store_configs.hpp"
 #include "op/scan/gpu_row_positions.hpp"
 #include "op/scan/owning_table_view.hpp"
 #include "op/scan/scan_execution_record.hpp"
@@ -30,12 +31,64 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #pragma once
 
 namespace sirius::op::scan {
+class scan_info;
+class sirius_gpu_scan_operator;
+class parquet_scan_core;
+class gpu_ingestible;
+
+// Issued only by the scan operator after its certificate and registry checks.
+// Stack-scoped and single-use: it is never cached on mutable split metadata.
+class split_validation {
+ public:
+  split_validation(split_validation const&)            = delete;
+  split_validation& operator=(split_validation const&) = delete;
+  split_validation(split_validation&&)                 = default;
+
+ private:
+  friend class sirius_gpu_scan_operator;
+  friend class parquet_scan_core;
+  split_validation(scan_info const& input, scan_contract_id contract, later_check_set checks)
+    : _input(&input), _contract(contract), _checks(checks)
+  {
+  }
+  bool consume(scan_info const& input, scan_contract_id contract, later_check_set checks) const
+  {
+    if (_consumed || _input != &input || _contract != contract || (checks & ~_checks).any())
+      return false;
+    _consumed = true;
+    return true;
+  }
+  scan_info const* _input;
+  scan_contract_id _contract;
+  later_check_set _checks;
+  mutable bool _consumed = false;
+};
+
+struct scan_execution_context {
+  scan_execution_context(uint64_t attempt       = 1,
+                         uint64_t logical_input = 0,
+                         std::stop_token stop   = {})
+    : attempt(attempt), logical_input(logical_input), stop(stop)
+  {
+  }
+  uint64_t attempt       = 1;
+  uint64_t logical_input = 0;
+  std::stop_token stop;
+
+ private:
+  friend class gpu_ingestible;
+  friend class parquet_scan_core;
+  split_validation const* validation = nullptr;
+};
 
 //===----------------------------------------------------------------------===//
 // ingestible_table_info
@@ -53,6 +106,9 @@ class ingestible_table_info {
   scan_contract_id contract_id = 0;
   test_injections injections;
   std::shared_ptr<physical_profile_table> profiles = std::make_shared<physical_profile_table>();
+  /// The S3 configuration this statement resolved for each remote file it opens, by path. The
+  /// scan opens with it: the path's own entry is shared by every connection and may be replaced.
+  std::unordered_map<std::string, sirius::io::scoped_object_store_configs::snapshot> s3_configs;
 
   virtual ~ingestible_table_info() = default;
   virtual bool allows_cached_rows() const { return true; }
@@ -287,6 +343,8 @@ class scan_info : public std::enable_shared_from_this<scan_info> {
    * Returns 0 for splits with no a-priori size estimate.
    */
   [[nodiscard]] virtual std::size_t estimated_bytes() const noexcept { return 0; }
+  // Device-resident foreign inputs cannot be assigned by host-I/O round robin.
+  [[nodiscard]] virtual std::optional<int> required_device_id() const noexcept { return {}; }
   // Additive decoded work retained from preparation until the consumer takes its batch.
   [[nodiscard]] virtual std::size_t preparation_bytes() const noexcept
   {
@@ -388,6 +446,7 @@ enum class filter_state {
  * Bundles the materialized cudf::table with a tag describing how much of
  * the split's filter + projection work was applied during materialization.
  */
+class row_lineage;
 struct filtered_table {
   owning_table_view table;
   filter_state state{filter_state::UNFILTERED};
@@ -411,6 +470,10 @@ struct filtered_table {
   // Certified batch requirements, not reconstructed from execution.visibility_applied.
   // Null for ordinary Parquet; Iceberg shares an empty binding when it has no deletes.
   std::shared_ptr<visibility_bindings const> required_visibility;
+  std::shared_ptr<row_lineage const> lineage_record;
+  uint64_t attempt       = 1;
+  uint64_t logical_input = 0;
+  std::shared_ptr<std::vector<std::string> const> partition_values;
 };
 
 /**

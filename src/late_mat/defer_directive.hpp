@@ -16,7 +16,7 @@
 
 #pragma once
 
-// What a deferral IS, as a pair of instructions (env gate: SIRIUS_EXP_LATE_MAT).
+// What a deferral IS, as a pair of instructions (query setting: enable_late_materialization).
 //
 // A deferral is two edits to a plan, and they are only ever meaningful
 // together: the producing scan stops emitting some columns' values, and the
@@ -146,7 +146,21 @@ struct port_materialize_directive {
   [[nodiscard]] std::size_t rowid_position() const { return rowid_at; }
 
   /// Whether `schema` is the batch this directive was installed for.
+  ///
+  /// The deferred positions must carry exactly the rowid and placeholder types. Every other
+  /// position must carry its expected type, a strictly narrower carrier of it
+  /// (sirius::can_restore_to), or — where a DICTIONARY32 carrier is expected — STRING: the
+  /// expected schema is the port input's DECLARED one, and a batch legitimately arrives narrower
+  /// than declared — a grouped SUM over DECIMAL(7,2) emits DECIMAL64 partials where DuckDB
+  /// declares DECIMAL(38,2), and a pin narrows integer columns per chunk. Exact equality there
+  /// declines the deferral's own batch, and the reader gets the rowid instead of the values.
   [[nodiscard]] bool matches(std::vector<cudf::data_type> const& schema) const;
+
+  /// Whether `schema` has this directive's arity and the rowid and placeholder types at every
+  /// deferred position, primary and riders alike — whatever its other columns carry. Such a batch
+  /// that does not @ref matches is a deferred batch nobody will materialize, so the port must fail
+  /// rather than pass the rowids on.
+  [[nodiscard]] bool carries_substitutions(std::vector<cudf::data_type> const& schema) const;
 
   /// Self-consistency: the parallel vectors agree, the positions are ascending
   /// and in range, and the schema carries a rowid and placeholders exactly
@@ -165,6 +179,22 @@ struct port_materialize_directive {
 
 /// Called by planner::install_deferral, and by nothing else.
 void note_deferral_installed() noexcept;
+
+/// How many deferring scan batches built their rowid from the positions a
+/// compacting decode reported, and how many of those a residual filter then
+/// reduced again, so the two stages' positions had to be composed.
+///
+/// A deferral over a filtered compressed pin gives the same answer whether or
+/// not the decode compacted, so these are what show a test took that path.
+/// Monotonic and process-wide, like deferrals_installed.
+struct survivor_batch_counts {
+  std::uint64_t decode_reported = 0;
+  std::uint64_t composed        = 0;
+};
+[[nodiscard]] survivor_batch_counts survivor_batches() noexcept;
+
+/// Called by the scan's finish_assembly, and by nothing else.
+void note_survivor_batch(bool composed) noexcept;
 
 /// The two halves, which only mean anything together.
 struct defer_pair {

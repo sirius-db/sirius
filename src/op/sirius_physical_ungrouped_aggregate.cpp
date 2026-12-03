@@ -26,6 +26,7 @@
 #include "expression/ast/utils.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/aggregate/aggregate_op_util.hpp"
+#include "op/aggregate/average.hpp"
 #include "op/aggregate/stddev.hpp"
 #include "op/aggregate/wide_integer_sum.hpp"
 #include "op/input_free_operator_data.hpp"
@@ -115,6 +116,7 @@ enum class aggregate_kind {
   MAX,
   COUNT,
   COUNT_DISTINCT,
+  LIST,
   COUNT_STAR,
   AVG,
   FIRST,
@@ -167,6 +169,11 @@ aggregate_layout build_aggregate_layout(
   for (size_t i = 0; i < aggregates.size(); ++i) {
     auto const& agg = sirius::ast::require_aggregate(aggregates[i].get(), "ungrouped aggregate");
     auto const& children = agg.arguments();
+    // FIRST here is NTH_ELEMENT(0) in row order, which no ORDER BY can steer.
+    if (!agg.order().empty()) {
+      throw not_implemented_exception(
+        "Aggregates with an ORDER BY are not supported in the ungrouped GPU aggregate");
+    }
     if (children.size() > 1) {
       throw not_implemented_exception("Aggregates with multiple children not supported yet");
     }
@@ -177,7 +184,16 @@ aggregate_layout build_aggregate_layout(
         "not supported in GPU path yet");
     }
 
-    auto agg_return_type = sirius::to_duckdb(agg.return_type());
+    if (agg.function() == sirius::aggregate_id::list &&
+        (children.size() != 1 || !children[0]->is_reference())) {
+      throw not_implemented_exception("list() requires one column argument");
+    }
+    // Sirius's flat LIST type does not carry the element type. Reconstruct the local
+    // one-row partial's schema from the argument, which still has its element type.
+    auto agg_return_type =
+      agg.function() == sirius::aggregate_id::list
+        ? duckdb::LogicalType::LIST(sirius::to_duckdb(children[0]->return_type()))
+        : sirius::to_duckdb(agg.return_type());
     auto child_ref_index = [&]() { return children[0]->as_reference().column_index; };
 
     aggregate_spec spec;
@@ -223,6 +239,14 @@ aggregate_layout build_aggregate_layout(
           layout.local_types.push_back(duckdb::LogicalType::BIGINT);
           layout.merge_kinds.push_back(cudf::aggregation::Kind::SUM);
         }
+        break;
+      case sirius::aggregate_id::list:
+        spec.kind          = aggregate_kind::LIST;
+        spec.input_idx     = child_ref_index();
+        spec.local_sum_idx = local_idx++;
+        layout.local_types.push_back(agg_return_type);
+        layout.merge_kinds.push_back(cudf::aggregation::Kind::MERGE_LISTS);
+        layout.merge_nth_index.push_back(std::nullopt);
         break;
       case sirius::aggregate_id::sum:
       case sirius::aggregate_id::sum_no_overflow:
@@ -345,17 +369,8 @@ std::unique_ptr<cudf::column> make_avg_column(const cudf::column_view& sum_view,
       sum_view, count_view, cudf::binary_operator::DIV, out_type, stream, memory_resource);
   }
 
-  // Non-DECIMAL output (typically DOUBLE): cast both operands to FLOAT64 and divide.
-  auto sum_f64 =
-    cudf::cast(sum_view, cudf::data_type{cudf::type_id::FLOAT64}, stream, memory_resource);
-  auto count_f64 =
-    cudf::cast(count_view, cudf::data_type{cudf::type_id::FLOAT64}, stream, memory_resource);
-  auto avg_f64 = cudf::binary_operation(sum_f64->view(),
-                                        count_f64->view(),
-                                        cudf::binary_operator::DIV,
-                                        cudf::data_type{cudf::type_id::FLOAT64},
-                                        stream,
-                                        memory_resource);
+  // Non-DECIMAL output (typically DOUBLE).
+  auto avg_f64 = average_as_double(sum_view, count_view, stream, memory_resource);
   if (out_type.id() == cudf::type_id::FLOAT64) { return avg_f64; }
   // Defensive: cast to the requested numeric return type if it isn't already FLOAT64.
   return cudf::cast(avg_f64->view(), out_type, stream, memory_resource);
@@ -516,6 +531,13 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate::execute(
           auto scalar = cudf::reduce(
             col, *agg_op, cudf::data_type{cudf::type_id::LIST}, std::nullopt, stream, mr);
           cols.push_back(cudf::make_column_from_scalar(*scalar, 1, stream, mr));
+          break;
+        }
+        case aggregate_kind::LIST: {
+          auto const mr  = space->get_default_allocator();
+          auto const col = view.column(static_cast<cudf::size_type>(spec.input_idx));
+          auto scalar    = cudf::list_scalar{col, col.size() != 0, stream, mr};
+          cols.push_back(cudf::make_column_from_scalar(scalar, 1, stream, mr));
           break;
         }
         case aggregate_kind::STDDEV_SAMP: {
@@ -723,6 +745,12 @@ std::unique_ptr<operator_data> sirius_physical_ungrouped_aggregate_merge::execut
           zero = cudf::cast(zero->view(), physical_type, stream, mr);
         }
         columns.push_back(std::move(zero));
+      } else if (kind == aggregate_kind::LIST) {
+        auto const& agg =
+          sirius::ast::require_aggregate(aggregates[i].get(), "empty list aggregate");
+        auto prototype = cudf::make_empty_lists_column(
+          sirius::require_cudf_type(agg.arguments()[0]->return_type()));
+        columns.push_back(sirius::make_null_column(prototype->view(), 1, stream, mr));
       } else if (cudf::is_fixed_width(physical_type)) {
         columns.push_back(
           cudf::make_fixed_width_column(physical_type, 1, cudf::mask_state::ALL_NULL, stream, mr));

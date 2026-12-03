@@ -43,6 +43,7 @@
 
 // cudf
 #include <cudf/column/column_view.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
@@ -181,6 +182,55 @@ struct membership_key_domain {
 
 /// Byte width of a rep's device element (8 for the string family's fingerprints).
 [[nodiscard]] std::size_t membership_rep_bytes(membership_key_rep rep) noexcept;
+
+/**
+ * @brief The smallest and largest key a membership filter holds, readable without GPU work
+ *
+ * A consumer that knows the bounds of a block of probe values before reading it (a Parquet row
+ * group's footer statistics) can skip the block when the two ranges do not meet: no value in it is
+ * a key. `family` says what the bounds count, plain signed integers or days since the epoch; the
+ * other key families have no range.
+ */
+struct dynamic_filter_key_range {
+  std::int64_t min = 0;
+  std::int64_t max = 0;
+  membership_key_family family{membership_key_family::signed_int};
+
+  [[nodiscard]] bool operator==(dynamic_filter_key_range const&) const = default;
+};
+
+/**
+ * @brief The family of a key of @p type if such a key carries a range, nullopt if it carries none
+ *
+ * Only the `signed_int` and `date_days` families do: their values are the integers a Parquet
+ * footer stores for the same column, so a range of them can be compared with file statistics as
+ * it is. The one list of which types carry a range, for the join that computes it and the scan
+ * that reads it.
+ */
+[[nodiscard]] std::optional<membership_key_family> key_range_family(cudf::data_type type) noexcept;
+
+/**
+ * @brief The smallest and largest non-null value of @p keys, read back to the host
+ *
+ * Runs one min/max reduction on @p stream and reads both results (synchronizing).
+ *
+ * @return nullopt for a type without a range (`key_range_family`) or a column without a non-null
+ * value
+ */
+[[nodiscard]] std::optional<dynamic_filter_key_range> membership_key_range_of(
+  cudf::column_view const& keys, ::cuda::stream_ref stream, rmm::device_async_resource_ref mr);
+
+/**
+ * @brief The same range from bounds that are already reduced
+ *
+ * For a caller that holds the smallest and largest non-null key as scalars of the key column's
+ * type (the zone map does), so the range costs no second pass over the column. Reads both scalars
+ * (synchronizing).
+ *
+ * @return nullopt for a type without a range, scalars of different types, or an invalid scalar
+ */
+[[nodiscard]] std::optional<dynamic_filter_key_range> membership_key_range_of(
+  cudf::scalar const& minimum, cudf::scalar const& maximum, ::cuda::stream_ref stream);
 
 /**
  * @brief A build column validated and compacted for one of the membership filters
