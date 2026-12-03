@@ -41,18 +41,33 @@
 #include <duckdb/planner/planner.hpp>
 
 #include <chrono>
+#include <optional>
 #include <thread>
 
 namespace sirius::transparent {
+
+// A settled result and the scan that drains it. The scan pins the blocks behind
+// the chunk it last returned; as the last member, it releases them before the
+// collection is destroyed.
+struct materialized_result {
+  explicit materialized_result(duckdb::unique_ptr<duckdb::QueryResult> settled)
+    : query_result(std::move(settled)), collection(query_result->Collection())
+  {
+    collection.InitializeScan(scan, duckdb::ColumnDataScanProperties::ALLOW_ZERO_COPY);
+  }
+
+  duckdb::unique_ptr<duckdb::QueryResult> query_result;
+  duckdb::ColumnDataCollection& collection;
+  duckdb::ColumnDataScanState scan;
+};
 
 // ---------------------------------------------------------------------------
 // Global source state — owns the sirius_interface and the materialized result.
 // ---------------------------------------------------------------------------
 struct SiriusGlobalSourceState : public duckdb::GlobalSourceState {
   duckdb::unique_ptr<sirius::sirius_interface> iface;
-  duckdb::unique_ptr<duckdb::QueryResult> result;
-  duckdb::ColumnDataScanState result_scan;
-  bool result_scan_initialized          = false;
+  // Empty until the query has run, on the GPU or as a CPU replay.
+  std::optional<materialized_result> result;
   duckdb::SiriusContext* sirius_context = nullptr;
   bool finished                         = false;
   // The CPU plan built for this fallback when the stashed one came from a rewritten logical plan
@@ -265,6 +280,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
     // result — is captured in gpu_error and routed to the CPU fallback below. The
     // result is fully materialized before the first Fetch, so falling back here
     // cannot duplicate rows.
+    duckdb::unique_ptr<duckdb::QueryResult> result;
     duckdb::ErrorData gpu_error;
     bool gpu_failed                = false;
     bool runtime_unavailable_error = false;
@@ -448,16 +464,16 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       }
 
       // Execute via the standard sirius_interface path.
-      state.result = state.iface->sirius_execute_query(
+      result = state.iface->sirius_execute_query(
         context.client, "transparent_execution", std::move(gpu_prepared), window->query_id());
 
-      if (state.result->HasError()) {
-        gpu_error  = state.result->GetErrorObject();
+      if (result->HasError()) {
+        gpu_error  = result->GetErrorObject();
         auto error = std::make_exception_ptr(std::runtime_error(gpu_error.RawMessage()));
         state.sirius_context->get_query_lifecycle_registry().record_error(window->query_id(),
                                                                           error);
         // The interface reports typed CUDA failures before converting them to ErrorData.
-        state.result.reset();
+        result.reset();
         gpu_failed = true;
       }
     } catch (duckdb::SiriusBeginWindowFailureException&) {
@@ -569,7 +585,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           "Sirius CPU replay refused because checkpoint-lease cleanup did not complete");
       }
 
-      D_ASSERT(!state.result && !state.result_scan_initialized && !state.finished);
+      D_ASSERT(!result && !state.finished);
       const bool read_only      = injections && injections->override_read_only
                                     ? *injections->override_read_only
                                     : cpu_fallback_prepared_->properties.IsReadOnly();
@@ -608,24 +624,17 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
           if (state.sirius_context) { state.sirius_context->record_transparent_fallback_replan(); }
         }
       }
-      state.result = run_cpu_fallback_plan(context.client, *cpu_plan, state.cpu_executor);
+      result = run_cpu_fallback_plan(context.client, *cpu_plan, state.cpu_executor);
     }
 
     SIRIUS_LOG_INFO("Transparent GPU execution: query completed");
+    state.result.emplace(std::move(result));
   }
 
-  // This is a single-threaded pipeline source, not a public result fetch: the
-  // downstream sink consumes the chunk before asking for the next one. Scan the
-  // retained collection directly, as DuckDB's PhysicalColumnDataScan does.
-  // QueryResult::Fetch() would allocate and deep-copy every chunk before the
-  // result buffer copies it again. Keep both the collection and its scan pins
-  // alive in the source state, including while a downstream sink is blocked.
-  auto& collection = state.result->Collection();
-  if (!state.result_scan_initialized) {
-    collection.InitializeScan(state.result_scan, duckdb::ColumnDataScanProperties::ALLOW_ZERO_COPY);
-    state.result_scan_initialized = true;
-  }
-  if (!collection.Scan(state.result_scan, chunk)) {
+  // Zero-copy is safe because this operator is the plan root, directly under the
+  // result sink: the sink copies each chunk before the next Scan releases its
+  // pins, and the scan state holds them while the sink is blocked.
+  if (!state.result->collection.Scan(state.result->scan, chunk)) {
     state.finished = true;
     return duckdb::SourceResultType::FINISHED;
   }
