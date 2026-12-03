@@ -70,9 +70,7 @@ void sirius_physical_column_data_scan::build_pipelines(
       // executor assumes `pipeline->source` is a real producer, and the tree-based
       // wiring resolves consumers via `state.cte_scan_consumers`, populated below.
       state.set_pipeline_source(current, *this);
-      state.cte_scan_consumers.insert(
-        duckdb::make_pair(duckdb::reference<const sirius_physical_operator>(*this),
-                          duckdb::reference<pipeline::sirius_pipeline>(current)));
+      state.cte_scan_consumers.emplace(*this, current);
       return;
     }
     case SiriusPhysicalOperatorType::RECURSIVE_RECURRING_CTE_SCAN:
