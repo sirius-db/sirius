@@ -2536,7 +2536,9 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
       std::lock_guard lock(reading.mutex);
       entered = reading.entered;
     }
-    if (entered || completion.has_error()) break;
+    // The second read can start before the first batch is published, and
+    // request_stop closes publication.
+    if ((entered && publications == 1) || completion.has_error()) break;
   }
   if (reason == sm::stop_reason::failure_induced)
     completion.report_error(std::make_exception_ptr(std::runtime_error("original failure")));

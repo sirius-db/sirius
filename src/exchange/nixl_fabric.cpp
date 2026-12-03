@@ -76,6 +76,8 @@ constexpr char metadata_kind = '\x7c';
 // timed_write() gives a write this long to end: 24 GB at the 0.2 GB/s of a put that UCX emulates
 // over TCP, where a probe is 32 MiB at the default sizes.
 constexpr std::chrono::seconds timed_write_limit{120};
+// A lane that stops, or that failed, gives the writes it has posted this long to end.
+constexpr std::chrono::seconds lane_give_up{10};
 
 // kind | u32 worker | u32 device | u64 receive ring base | u64 receive ring bytes | u64 frame
 // bytes | u32 pid | PCI bus id of the GPU, NUL-padded (names the receive mirror and decides host
@@ -474,6 +476,11 @@ struct nixl_fabric::lane {
     std::string notification;
   };
 
+  struct flying {
+    nixlXferReqH* req;
+    std::uint32_t slot;
+  };
+
   std::uint32_t index{0};
   std::unique_ptr<nixlAgent> agent;
   nixlBackendH* backend{nullptr};
@@ -489,24 +496,48 @@ struct nixl_fabric::lane {
   std::deque<job> jobs;
   std::vector<std::pair<std::string, std::string>> inbox;
   std::string error;
+  /// The lane thread's alone while it runs. Once it has ended: the writes it gave up on, which
+  /// may still read their slots (see release()).
+  std::vector<flying> in_flight;
 
   [[nodiscard]] std::size_t slots_bytes() const { return slot_bytes * slot_count; }
+
+  /// Releases the writes that have ended and gives their slots back.
+  /// @return whether one had ended, and the first status that is a failure.
+  std::pair<bool, nixl_status_t> reap()
+  {
+    bool any         = false;
+    auto first_error = NIXL_SUCCESS;
+    for (auto it = in_flight.begin(); it != in_flight.end();) {
+      auto const s = agent->getXferStatus(it->req);
+      if (s == NIXL_IN_PROG) {
+        ++it;
+        continue;
+      }
+      static_cast<void>(agent->releaseXferReq(it->req));
+      auto const slot = it->slot;
+      it              = in_flight.erase(it);
+      any             = true;
+      if (s != NIXL_SUCCESS) {
+        if (first_error == NIXL_SUCCESS) { first_error = s; }
+        continue;
+      }
+      std::lock_guard lock{mutex};
+      free_slots.push_back(slot);
+    }
+    return {any, first_error};
+  }
 
   void run(std::vector<int> const& cpus)
   {
     pin_to(cpus);
-    struct flying {
-      nixlXferReqH* req;
-      std::uint32_t slot;
-    };
-    std::vector<flying> in_flight;
     std::deque<job> taken;
     std::vector<std::pair<std::string, std::string>> heard;
     std::uint32_t idle = 0;
     std::chrono::steady_clock::time_point stopping{};
     try {
       // A write holds a send slot until its request is released, so in_flight never grows past
-      // this: a request that is posted is always recorded for release.
+      // this: a request that is posted is always recorded.
       in_flight.reserve(slot_count);
       while (true) {
         bool progress = false;
@@ -537,22 +568,9 @@ struct nixl_fabric::lane {
           progress = true;
         }
         taken.clear();
-        for (auto it = in_flight.begin(); it != in_flight.end();) {
-          auto const s = agent->getXferStatus(it->req);
-          if (s == NIXL_IN_PROG) {
-            ++it;
-            continue;
-          }
-          static_cast<void>(agent->releaseXferReq(it->req));
-          auto const slot = it->slot;
-          it              = in_flight.erase(it);
-          check(s, "a TCP lane write");
-          {
-            std::lock_guard lock{mutex};
-            free_slots.push_back(slot);
-          }
-          progress = true;
-        }
+        auto const [ended, write_error] = reap();
+        check(write_error, "a TCP lane write");
+        progress |= ended;
         nixl_notifs_t notifs;
         check(agent->getNotifs(notifs), "getNotifs(lane)");
         for (auto& [from, bodies] : notifs) {
@@ -573,7 +591,7 @@ struct nixl_fabric::lane {
           }
           std::lock_guard lock{mutex};
           if ((in_flight.empty() && jobs.empty()) ||
-              std::chrono::steady_clock::now() - stopping > std::chrono::seconds{10}) {
+              std::chrono::steady_clock::now() - stopping > lane_give_up) {
             break;
           }
         }
@@ -590,8 +608,17 @@ struct nixl_fabric::lane {
       error = e.what();
       failed.store(true);
     }
-    for (auto const& f : in_flight) {
-      static_cast<void>(agent->releaseXferReq(f.req));
+    // After a failure the other writes get as long to end as after a stop, and no longer when
+    // the stop came first. What is left then is not released: that only asks UCX to cancel a put,
+    // which can read its slot later.
+    if (failed.load()) {
+      auto const since   = stopping == std::chrono::steady_clock::time_point{}
+                             ? std::chrono::steady_clock::now()
+                             : stopping;
+      auto const give_up = since + lane_give_up;
+      while (!in_flight.empty() && std::chrono::steady_clock::now() < give_up) {
+        if (!reap().first) { std::this_thread::sleep_for(std::chrono::microseconds{200}); }
+      }
     }
   }
 };
@@ -1006,13 +1033,31 @@ void nixl_fabric::release() noexcept
   if (_d2h != nullptr) { static_cast<void>(cudaStreamSynchronize(_d2h)); }
   if (_h2d != nullptr) { static_cast<void>(cudaStreamSynchronize(_h2d)); }
   for (auto& l : _lanes) {
+    // A write the lane gave up on has not ended, and UCX may still read its slot: releasing the
+    // request only asks UCX to cancel the put. Such a lane keeps its requests, its agent with the
+    // slots' registration, and the slots, until the process ends.
+    bool const gave_up = !l->in_flight.empty();
     if (l->slots != nullptr) {
-      // The descriptor lists allocate: see above.
+      // The descriptor lists and the warning allocate: see above.
       try {
-        static_cast<void>(l->agent->deregisterMem(host_descs(l->slots, l->slots_bytes())));
+        if (gave_up) {
+          SIRIUS_LOG_WARN(
+            "exchange: TCP lane {} of worker {} gave up on {} writes that had not ended; its "
+            "agent and its {} bytes of pinned send slots stay until the process ends",
+            l->index,
+            _worker,
+            l->in_flight.size(),
+            l->slots_bytes());
+        } else {
+          static_cast<void>(l->agent->deregisterMem(host_descs(l->slots, l->slots_bytes())));
+        }
         static_cast<void>(l->agent->deregisterMem(host_descs(_mirror, _recv.bytes())));
       } catch (...) {
       }
+    }
+    if (gave_up) {
+      static_cast<void>(l.release());
+      continue;
     }
     l->agent.reset();
     unmap_shared(l->slots, l->slots_bytes());

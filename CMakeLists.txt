@@ -34,7 +34,7 @@ endif()
 option(SIRIUS_BUILD_TESTS "Build Sirius C++ tests" OFF)
 option(
   SIRIUS_DISTRIBUTION_DEFAULTS
-  "Default to DuckDB logging and no Quent telemetry, for released extensions"
+  "Default to DuckDB logging, no Quent telemetry and no distributed settings, for released extensions"
   OFF)
 option(
   SIRIUS_DEVELOPER_MODE
