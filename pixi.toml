@@ -157,6 +157,13 @@ export SIRIUS_TEST_GPU=1 SIRIUS_ENABLE_TEST_OPTIONS=1 SIRIUS_CONFIG_FILE="${SIRI
 cd "$PIXI_PROJECT_ROOT/gateway" && ./build/release/test/unittest "test/sql/distributed/*"'
 """
 
+[tasks.test-distributed-plan]
+description = "Run the plan tests in one Sirius process; needs build-distributed and one GPU."
+cmd = """
+bash -c 'export SIRIUS_TEST_GPU=1 SIRIUS_CONFIG_FILE="$PIXI_PROJECT_ROOT/test/cpp/integration/integration.yaml";
+cd "$PIXI_PROJECT_ROOT/sirius-duckdb" && ./build/release/test/unittest "test/sql/distributed/*"'
+"""
+
 [tasks.sirius-gateway]
 description = "Start the distributed gateway (scripts/sirius_gateway.sh; --help for options)."
 cmd = '"$PIXI_PROJECT_ROOT/scripts/sirius_gateway.sh"'

@@ -1,0 +1,136 @@
+# name: test/sql/distributed/plan_refusals.test
+# description: the statements that a distributed plan for two workers refuses, planned in one Sirius process while no worker runs
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+require parquet
+
+# Where the Sirius build put its extension, seen from sirius-duckdb/.
+test-env SIRIUS_EXTENSION_PATH build/release/extension/sirius/sirius.duckdb_extension
+
+# An error that mentions HTTP would otherwise let the runner skip the rest of the file.
+set ignore_error_messages
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# sirius_worker_describe plans its argument for the GPUs; the calling statement stays with DuckDB.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(100000)) TO '{TEST_DIR}/plan_refusals_big.parquet';
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(100000)) TO '{TEST_DIR}/plan_refusals_big2.parquet';
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(10)) TO '{TEST_DIR}/plan_refusals_small.parquet';
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/plan_refusals_big.parquet');
+
+statement ok
+CREATE VIEW big2 AS FROM read_parquet('{TEST_DIR}/plan_refusals_big2.parquet');
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/plan_refusals_small.parquet');
+
+# Two addresses make a plan for two workers, and nothing listens on them: a description connects to
+# no worker. The worker is set first: with the peers set, setting the worker would connect.
+statement ok
+SET sirius_exchange_worker = 0;
+
+statement ok
+SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2';
+
+# A join, an aggregate and a sort have a place in the plan: each error below refuses its own
+# statement.
+query I
+SELECT octet_length(description) > 0 FROM sirius_worker_describe('SELECT b.v, count(*) FROM big b JOIN small s ON b.k = s.k GROUP BY b.v ORDER BY b.v');
+----
+true
+
+# Operators that the rewrite has no place for: a set operation, a window, a limit without a sort.
+statement error
+SELECT description FROM sirius_worker_describe('SELECT k FROM big UNION SELECT k FROM big2');
+----
+distributed execution does not support UNION
+
+statement error
+SELECT description FROM sirius_worker_describe('SELECT k, row_number() OVER (ORDER BY k) FROM big');
+----
+distributed execution does not support WINDOW
+
+statement error
+SELECT description FROM sirius_worker_describe('SELECT k FROM big LIMIT 5');
+----
+distributed execution does not support UNORDERED_STREAMING_LIMIT
+
+# A nested column does not cross an exchange: the partial result of a COUNT(DISTINCT) without groups
+# is a LIST, and that of a grouped STDDEV_SAMP is a STRUCT.
+statement error
+SELECT description FROM sirius_worker_describe('SELECT count(DISTINCT k) FROM big');
+----
+distributed execution: an exchange of a column of cuDF type id
+
+statement error
+SELECT description FROM sirius_worker_describe('SELECT v, stddev_samp(k) FROM big GROUP BY v');
+----
+distributed execution: an exchange of a column of cuDF type id
+
+# With grouping sets, the rows of a COUNT(DISTINCT) cannot meet by one group key.
+statement error
+SELECT description FROM sirius_worker_describe('SELECT v, count(DISTINCT k) FROM big GROUP BY GROUPING SETS ((v), ())');
+----
+distributed execution: COUNT(DISTINCT) with grouping sets
+
+# A collation sorts by a function of the column, and a range exchange routes rows by columns only.
+statement error
+SELECT description FROM sirius_worker_describe('SELECT k FROM big ORDER BY CAST(v AS VARCHAR) COLLATE NOCASE');
+----
+distributed execution: ORDER BY on an expression
+
+# A nested-loop join gives every worker the whole build side, so each worker would emit the build
+# rows that match nothing.
+statement error
+SELECT description FROM sirius_worker_describe('SELECT b.k, s.k FROM big b FULL OUTER JOIN small s ON b.k < s.k');
+----
+distributed execution: a FULL nested-loop join
+
+statement error
+SELECT description FROM sirius_worker_describe('SELECT b.k, s.k FROM big b RIGHT JOIN small s ON b.k < s.k');
+----
+distributed execution: a RIGHT nested-loop join
+
+# A DuckDB table is not a file that each worker reads its share of. The table is in a database
+# file: Sirius scans DuckDB storage from one.
+statement ok
+ATTACH '{TEST_DIR}/plan_refusals.db' AS f;
+
+statement ok
+CREATE TABLE f.t AS SELECT range AS a FROM range(10);
+
+statement error
+SELECT description FROM sirius_worker_describe('SELECT sum(a) FROM f.t');
+----
+distributed execution: a DuckDB table
+
+# sirius_read_parquet takes one URI and lists its files only when it reads: nothing splits it.
+statement error
+SELECT description FROM sirius_worker_describe('SELECT sum(k) FROM sirius_read_parquet(''{TEST_DIR}/plan_refusals_big.parquet'')');
+----
+distributed execution: read_parquet of one remote URI
+
+# A worker numbers the files of its share from 0, so the index or the name of a file would differ
+# between the workers.
+statement error
+SELECT description FROM sirius_worker_describe('SELECT file_index, count(*) FROM read_parquet(''{TEST_DIR}/plan_refusals_big.parquet'') GROUP BY 1');
+----
+distributed execution: filename or file_index of a table split across workers
+
+statement error
+SELECT description FROM sirius_worker_describe('SELECT count(*) FROM read_parquet(''{TEST_DIR}/plan_refusals_big.parquet'') WHERE filename <> ''''');
+----
+distributed execution: filename or file_index of a table split across workers

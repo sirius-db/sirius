@@ -1,0 +1,118 @@
+# name: test/sql/distributed/worker_functions.test
+# description: what sirius_worker_describe, sirius_worker_use_plan and sirius_worker_cancel refuse in one Sirius process that joined no exchange
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+require parquet
+
+# Where the Sirius build put its extension, seen from sirius-duckdb/.
+test-env SIRIUS_EXTENSION_PATH build/release/extension/sirius/sirius.duckdb_extension
+
+# An error that mentions HTTP would otherwise let the runner skip the rest of the file.
+set ignore_error_messages
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# sirius_worker_describe plans its argument for the GPUs; the calling statement stays with DuckDB.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+COPY (SELECT range AS k FROM range(1000)) TO '{TEST_DIR}/worker_functions_t.parquet';
+
+statement ok
+CREATE VIEW t AS FROM read_parquet('{TEST_DIR}/worker_functions_t.parquet');
+
+# Without sirius_exchange_peers the connection plans for one process: it has no distributed plan
+# to describe.
+statement error
+SELECT description FROM sirius_worker_describe('SELECT k FROM t');
+----
+sirius_worker_describe: this connection runs no distributed queries
+
+# A description is kept for the number of its query, from 1, and it is not NULL.
+statement error
+FROM sirius_worker_use_plan(0, ''::BLOB);
+----
+sirius_worker_use_plan needs a query number, from 1, and a plan description
+
+statement error
+FROM sirius_worker_use_plan(3, NULL);
+----
+sirius_worker_use_plan needs a query number, from 1, and a plan description
+
+# Bytes that are not a whole description are refused when they are given, and not when query 3 is
+# planned.
+statement error
+FROM sirius_worker_use_plan(3, 'abc'::BLOB);
+----
+distributed execution: a plan description of 3 bytes is cut short
+
+# Two addresses make a plan for two workers, and nothing listens on them. The worker is set first:
+# with the peers set, setting the worker would connect.
+statement ok
+SET sirius_exchange_worker = 0;
+
+statement ok
+SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2';
+
+# The statement that was refused above is described now, and no worker ran.
+query I
+SELECT octet_length(description) > 0 FROM sirius_worker_describe('SELECT k FROM t');
+----
+true
+
+# A description is of one statement: not of none, and not of two.
+statement error
+SELECT description FROM sirius_worker_describe(NULL);
+----
+sirius_worker_describe needs a statement
+
+statement error
+SELECT description FROM sirius_worker_describe('SELECT k FROM t; SELECT k FROM t');
+----
+sirius_worker_describe takes one statement, and this text holds 2
+
+# A whole description passes the check of its bytes. This process connected no exchange, so it has
+# no query 3 to keep the description for.
+statement ok
+SET VARIABLE described = (SELECT description FROM sirius_worker_describe('SELECT k FROM t'));
+
+statement error
+FROM sirius_worker_use_plan(3, getvariable('described'));
+----
+sirius_worker_use_plan: this process runs no distributed queries
+
+# A cancel names a statement by the number of its query, from 1.
+statement error
+FROM sirius_worker_cancel(0);
+----
+sirius_worker_cancel needs a query number, from 1
+
+# A gateway numbers each statement on the connection that runs it, and cancels by that number on
+# another connection. A statement holds the number that its connection has when it starts, until
+# it ends: here the first cancel is that statement, and finds itself. A number is held once, so
+# the same cancel, late, stops nothing.
+statement ok runs
+SET sirius_distributed_query_id = 41;
+
+query I runs
+SELECT cancelled FROM sirius_worker_cancel(41);
+----
+true
+
+query I
+SELECT cancelled FROM sirius_worker_cancel(41);
+----
+false
+
+# The next statement on that connection runs, under its own number.
+statement ok runs
+SET sirius_distributed_query_id = 42;
+
+query I
+SELECT cancelled FROM sirius_worker_cancel(41);
+----
+false
