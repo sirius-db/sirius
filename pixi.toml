@@ -123,9 +123,9 @@ cmd = '''sirius-duckdb/build/release/duckdb -unsigned -cmd "LOAD 'sirius-duckdb/
 
 # Distributed Sirius: docs/super-sirius/distributed-gateway.md.
 [tasks.build-distributed]
-description = "Build Sirius and the gateway."
+description = "Build Sirius and the gateway, without the unit tests."
 cmd = """
-make -C "$PIXI_PROJECT_ROOT" &&
+make TEST_BUILD_TARGET= -C "$PIXI_PROJECT_ROOT" &&
 make -C "$PIXI_PROJECT_ROOT/gateway" release
 """
 

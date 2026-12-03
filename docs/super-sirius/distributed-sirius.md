@@ -413,6 +413,9 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
 
 ## Tests
 
+The tags select tests of `sirius_unittest`. `pixi run make` builds it: `pixi run build-distributed`
+leaves it out.
+
 | Tag | Covers |
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |

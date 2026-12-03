@@ -331,7 +331,8 @@ build/release/test/unittest "test/sql/*"
 | `sirius_gateway_autostart.test` | The first statement starting the registered workers, `sirius_gateway_min_workers` and `sirius_gateway_join_wait`, a worker registered by a client while a statement waits, no start after a stop |
 
 The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are unit-tested in
-`test/cpp/exchange/test_exchange_query_windows.cpp` and `test_exchange_plan_reuse.cpp`. GPU runs are manual.
+`test/cpp/exchange/test_exchange_query_windows.cpp` and `test_exchange_plan_reuse.cpp`.
+`pixi run make` builds the unit tests: `build-distributed` leaves them out. GPU runs are manual.
 
 ## Files
 
