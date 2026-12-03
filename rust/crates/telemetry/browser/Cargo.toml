@@ -9,7 +9,6 @@ publish = false
 generate = [
     "sirius-telemetry-store/filesystem",
     "dep:clap",
-    "dep:quent-browser-bundle",
     "dep:quent-browser-bundle-build",
 ]
 
@@ -23,7 +22,7 @@ required-features = ["generate"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
-quent-browser-bundle = { workspace = true, optional = true }
+quent-browser-bundle = { workspace = true }
 quent-browser-bundle-build = { workspace = true, optional = true }
 quent-events = { workspace = true }
 quent-query-engine-browser = { workspace = true, features = ["wasm"] }
@@ -39,7 +38,6 @@ quent-build-info = { workspace = true }
 
 [dev-dependencies]
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-quent-browser-bundle = { workspace = true }
 quent-io = { workspace = true, features = ["ndjson"] }
 quent-query-engine-analyzer = { workspace = true }
 sirius-telemetry-instrumentation = { package = "instrumentation-model", path = "../model" }

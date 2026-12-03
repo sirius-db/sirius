@@ -2,7 +2,6 @@ use std::path::Path;
 
 use quent_store_build::{Options, generate};
 use sha2::{Digest, Sha256};
-use serde_json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     quent_build_info::emit_source();
@@ -23,7 +22,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<String>();
     println!("cargo:rustc-env=SIRIUS_SCHEMA_DIGEST=sha256:{digest}");
 
-    let parsed = quent_yaml::parse_from_file(&model)?;
     for warning in &parsed.warnings {
         println!("cargo:warning={warning}");
     }
