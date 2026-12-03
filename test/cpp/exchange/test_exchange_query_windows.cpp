@@ -49,13 +49,27 @@ TEST_CASE("distributed queries are numbered on one connection and tied to their 
   }
   CHECK(ctx->distributed_query_of(first_window) == 0);
 
+  // sirius_worker_info() names the distributed query that runs, on any connection: a gateway
+  // asks on a second one.
+  auto const running = [&] {
+    auto result = other->Query("SELECT query FROM sirius_worker_info()");
+    REQUIRE_FALSE(result->HasError());
+    auto chunk = result->Fetch();
+    REQUIRE(chunk);
+    REQUIRE(chunk->size() == 1);
+    return chunk->GetValue(0, 0);
+  };
+  CHECK(running().IsNull());
+
   // Planned while its window is open: tied to that window at once.
   {
     window w(*ctx, *owner->context, "distributed_second");
     auto const second = ctx->next_distributed_query(*owner->context);
     CHECK(second == first + 1);
     CHECK(ctx->distributed_query_of(w.query_id()) == second);
+    CHECK(running().GetValue<uint64_t>() == second);
   }
+  CHECK(running().IsNull());
 
   // Another connection's statements would number differently on each worker.
   CHECK_THROWS_AS(ctx->next_distributed_query(*other->context), sirius::invalid_input_exception);

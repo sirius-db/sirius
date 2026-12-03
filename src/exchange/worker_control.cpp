@@ -16,6 +16,7 @@
 
 #include "exchange/worker_control.hpp"
 
+#include "exchange/distributed_session.hpp"
 #include "log/logging.hpp"
 #include "sirius_context.hpp"
 
@@ -27,6 +28,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -70,18 +72,25 @@ unique_ptr<FunctionData> info_bind(ClientContext&,
                                    vector<LogicalType>& types,
                                    vector<Identifier>& names)
 {
-  types = {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::BOOLEAN};
-  names = {"pid", "boot_id", "joined"};
+  types = {LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::UBIGINT};
+  names = {"pid", "boot_id", "joined", "query"};
   return make_uniq<TableFunctionData>();
 }
 
-void info_scan(ClientContext&, TableFunctionInput& input, DataChunk& output)
+void info_scan(ClientContext& context, TableFunctionInput& input, DataChunk& output)
 {
   auto& data = input.global_state->Cast<one_row>();
   if (data.done) { return; }
+  // The distributed query this process runs now, for a gateway that watches its workers; NULL
+  // while it runs none.
+  std::optional<std::uint64_t> running;
+  if (auto const sirius = context.registered_state->Get<SiriusContext>("sirius_state")) {
+    if (auto const* session = sirius->distributed()) { running = session->running(); }
+  }
   output.data[0].Append(Value::BIGINT(getpid()));
   output.data[1].Append(Value(boot_id()));
   output.data[2].Append(Value::BOOLEAN(exchange_joined.load()));
+  output.data[3].Append(running ? Value::UBIGINT(*running) : Value(LogicalType::UBIGINT));
   output.CheckCardinality(1);
   data.done = true;
 }

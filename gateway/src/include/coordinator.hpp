@@ -3,12 +3,14 @@
 #include "gateway_state.hpp"
 #include "shadow_catalog.hpp"
 
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace sirius_gateway {
@@ -165,7 +167,9 @@ class whole_result final : public statement {
 /// them.
 class coordinator {
  public:
-  explicit coordinator(gateway_state& gateway) : gateway_(gateway) {}
+  coordinator(gateway_state& gateway, duckdb::DatabaseInstance& db) : gateway_(gateway), db_(db) {}
+  /// Stops the monitor.
+  ~coordinator();
 
   /// Takes @p sql into its life: binds and plans it, and refuses it if it has an error of its own.
   /// A read that the gateway planned runs when its result is opened, and its rows come as worker 0
@@ -184,7 +188,16 @@ class coordinator {
   bind_result bind(std::string const& sql, log_position& stood);
   static planned_query plan(bound_statement bound, std::string const& sql);
 
+  /// The monitor's thread: every `sirius_gateway_health_interval` seconds, one round of health
+  /// calls on the workers' second sessions. It starts with the first statement.
+  void watch();
+
   gateway_state& gateway_;
+  duckdb::DatabaseInstance& db_;
+  std::mutex monitor_mutex_;
+  std::condition_variable monitor_wake_;
+  bool stopping_ = false;
+  std::thread monitor_;
   std::mutex mutex_;
   std::uint64_t arrivals_ = 0;
   std::map<std::uint64_t, query_status> live_;

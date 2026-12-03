@@ -697,6 +697,8 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     state_ = cluster_state::starting;
     reason_.clear();
     if (discard_log || options.worker_init != options_.worker_init) { ++log_generation_; }
+    health_.clear();
+    lost_.clear();
     if (discard_log) {
       ddl_log_.clear();
       saved_log_pending_   = false;
@@ -1210,6 +1212,8 @@ verdict gateway_state::classify(run_outcome const& ran, query const& q, bool cha
   std::size_t failures = 0;
   std::string failed_workers;
   std::set<uint32_t> lost;
+  // A round of health calls found a worker lost, and cancelled the query for it.
+  bool watched   = false;
   bool transport = false;
   for (uint32_t i = 0; i < outcomes.size(); ++i) {
     if (!outcomes[i].error) { continue; }
@@ -1226,6 +1230,8 @@ verdict gateway_state::classify(run_outcome const& ran, query const& q, bool cha
     for (auto& r : workers_) {
       if (worker_exited(r)) { lost.insert(r.index); }
     }
+    watched = !lost_.empty();
+    lost.insert(lost_.begin(), lost_.end());
     for (auto const i : lost) {
       last_errors_[workers_[i].name] =
         "lost in query " + std::to_string(q.number) + ": " +
@@ -1243,7 +1249,10 @@ verdict gateway_state::classify(run_outcome const& ran, query const& q, bool cha
   // some workers made. Each leaves the workers out of step.
   auto why = failure::none;
   std::string fatal;
-  if (!ran.killed.empty()) {
+  if (watched) {
+    why   = failure::worker_lost;
+    fatal = prefix + "lost worker " + numbers(lost) + " (" + failed_workers + ")";
+  } else if (!ran.killed.empty()) {
     why   = failure::cancelled;
     fatal = prefix + ran.cancelled + "; worker " + numbers(ran.killed) + " did not stop within " +
             std::to_string(q.settings.grace_s) + " s of the cancel";
@@ -1314,7 +1323,23 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   q.settings        = run_settings_of(context);
   q.settings.on_cpu = !options_.sirius_extension.empty() && reads_only_catalog(q.sql);
   ++q.attempts;
-  auto const ran     = dispatch(q, out);
+  struct on_workers {
+    gateway_state& gateway;
+    on_workers(gateway_state& g, query& q) : gateway(g)
+    {
+      std::lock_guard lock{gateway.state_mutex_};
+      gateway.running_ = &q;
+    }
+    ~on_workers()
+    {
+      std::lock_guard lock{gateway.state_mutex_};
+      gateway.running_ = nullptr;
+    }
+  };
+  auto const ran = [&] {
+    on_workers shown{*this, q};
+    return dispatch(q, out);
+  }();
   bool const changes = q.planned ? !q.planned->read_only : changes_state(q.sql);
   if (auto failed = classify(ran, q, replay || changes); failed.error) { return failed; }
   log_change(context, q.sql, !replay && changes);
@@ -1401,6 +1426,75 @@ std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(uint32_t index,
   }
   why = "no answer within " + std::to_string(patience.count()) + " ms";
   return nullptr;
+}
+
+void gateway_state::check_workers(std::string const& sql,
+                                  std::chrono::milliseconds patience,
+                                  std::chrono::seconds lost_after)
+{
+  std::vector<std::pair<uint32_t, std::string>> names;
+  {
+    std::lock_guard lock{state_mutex_};
+    if (state_ != cluster_state::ready) { return; }
+    for (auto const& r : workers_) {
+      names.emplace_back(r.index, r.name);
+    }
+  }
+  for (auto const& [index, name] : names) {
+    std::string why;
+    auto answer    = control_call(index, sql, patience, why);
+    auto const now = steady_clock::now();
+    uint64_t query = 0;
+    bool answered  = answer != nullptr;
+    if (answer && answer->HasError()) {
+      why = answer->GetErrorObject().RawMessage();
+      // Not an answer of the worker: the session behind the call is gone.
+      answered = !worker_unreachable(why);
+    } else if (answer) {
+      auto const& columns = answer->GetNames();
+      auto const chunk    = answer->Fetch();
+      for (duckdb::idx_t c = 0; chunk && chunk->size() > 0 && c < columns.size(); ++c) {
+        if (columns[c].GetIdentifierName() == "query" && !chunk->GetValue(c, 0).IsNull()) {
+          query = chunk->GetValue(c, 0).GetValue<uint64_t>();
+        }
+      }
+    }
+    std::lock_guard lock{state_mutex_};
+    // The workers stopped or restarted meanwhile: the answers are of the old ones.
+    if (state_ != cluster_state::ready || index >= workers_.size() ||
+        workers_[index].name != name) {
+      return;
+    }
+    auto const known = health_.find(name) != health_.end();
+    auto& kept       = health_[name];
+    if (!known) { kept.answered = now; }
+    kept.query = query;
+    if (answered) {
+      kept.answered = now;
+      kept.text     = why.empty() ? "ok" : "the health call failed: " + why;
+      continue;
+    }
+    kept.text = "no answer: " + why;
+    if (lost_after.count() == 0 || (!worker_unreachable(why) && now - kept.answered < lost_after)) {
+      continue;
+    }
+    auto const what = "worker " + std::to_string(index) + " (" + name +
+                      ") does not answer its health call (" + why + ")";
+    last_errors_[name] = "lost: " + what;
+    lost_.insert(index);
+    fail_locked(what + ", so the gateway restarts the workers before the next statement");
+    // As after a cancel that a worker ignores: a spawned worker's process is the gateway's own,
+    // and one that does not answer would hold up the restart as well.
+    if (workers_[index].pid > 0) { kill(workers_[index].pid, SIGKILL); }
+    if (running_) { statements_->cancel(*running_, workers_); }
+    return;
+  }
+}
+
+bool gateway_state::lost(uint32_t index)
+{
+  std::lock_guard lock{state_mutex_};
+  return lost_.count(index) != 0;
 }
 
 std::shared_ptr<worker_result> gateway_state::read_catalog(ClientContext& context,
@@ -1528,6 +1622,10 @@ std::vector<gateway_state::worker_status> gateway_state::status()
                     state_,
                     reason,
                     last_error(r.name)});
+    if (auto const it = health_.find(r.name); it != health_.end()) {
+      rows.back().health       = it->second.text;
+      rows.back().worker_query = it->second.query;
+    }
   }
   // Added since the workers last started: they join on the next statement.
   for (auto const& spec : registered_) {

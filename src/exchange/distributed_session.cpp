@@ -150,6 +150,16 @@ std::uint64_t distributed_session::query_of(std::uint64_t window) const
   return it == _by_window.end() ? 0 : it->second;
 }
 
+std::optional<std::uint64_t> distributed_session::running() const
+{
+  std::lock_guard lock{_mutex};
+  std::optional<std::uint64_t> latest;
+  for (auto const& [window, query] : _by_window) {
+    if (!latest || query > *latest) { latest = query; }
+  }
+  return latest;
+}
+
 void distributed_session::forget_window(std::uint64_t window)
 {
   std::lock_guard lock{_mutex};

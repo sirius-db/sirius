@@ -105,6 +105,10 @@ class distributed_session {
   /// The distributed query window @p window runs, or 0.
   [[nodiscard]] std::uint64_t query_of(std::uint64_t window) const;
 
+  /// The distributed query this process runs now, the highest number if several windows are
+  /// open; none while no window runs one. For `sirius_worker_info()`.
+  [[nodiscard]] std::optional<std::uint64_t> running() const;
+
   /// Window @p window has ended.
   void forget_window(std::uint64_t window);
 

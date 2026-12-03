@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 
 namespace duckdb {
@@ -21,8 +22,8 @@ namespace {
 using sirius_gateway::gateway_state;
 
 struct gateway_info : TableFunctionInfo {
-  explicit gateway_info(std::shared_ptr<gateway_state> state_p)
-    : state(std::move(state_p)), coordinator(*state)
+  gateway_info(std::shared_ptr<gateway_state> state_p, DatabaseInstance& db)
+    : state(std::move(state_p)), coordinator(*state, db)
   {
   }
   std::shared_ptr<gateway_state> state;
@@ -146,7 +147,9 @@ unique_ptr<FunctionData> status_rows(gateway_state& gateway,
                         "last_error",
                         "last_query_id",
                         "running_query_id",
-                        "queued"};
+                        "queued",
+                        "health",
+                        "worker_query"};
   types              = {LogicalType::UINTEGER,
                         LogicalType::VARCHAR,
                         LogicalType::BOOLEAN,
@@ -160,26 +163,31 @@ unique_ptr<FunctionData> status_rows(gateway_state& gateway,
                         LogicalType::VARCHAR,
                         LogicalType::UBIGINT,
                         LogicalType::UBIGINT,
+                        LogicalType::UBIGINT,
+                        LogicalType::VARCHAR,
                         LogicalType::UBIGINT};
   auto data          = make_uniq<rows_data>();
   auto const last    = Value::UBIGINT(gateway.last_query_id());
   auto const running = Value::UBIGINT(gateway.running_query_id());
   auto const queued  = Value::UBIGINT(gateway.waiting());
   for (auto const& r : gateway.status()) {
-    data->rows.push_back({Value::UINTEGER(r.index),
-                          Value(r.name),
-                          Value::BOOLEAN(r.registered),
-                          Value::BIGINT(r.pid),
-                          Value(r.gpu),
-                          Value(r.host),
-                          Value(r.uri),
-                          Value(r.state),
-                          Value(sirius_gateway::to_string(r.cluster)),
-                          r.error.empty() ? Value(LogicalType::VARCHAR) : Value(r.error),
-                          r.last_error.empty() ? Value(LogicalType::VARCHAR) : Value(r.last_error),
-                          last,
-                          running,
-                          queued});
+    data->rows.push_back(
+      {Value::UINTEGER(r.index),
+       Value(r.name),
+       Value::BOOLEAN(r.registered),
+       Value::BIGINT(r.pid),
+       Value(r.gpu),
+       Value(r.host),
+       Value(r.uri),
+       Value(r.state),
+       Value(sirius_gateway::to_string(r.cluster)),
+       r.error.empty() ? Value(LogicalType::VARCHAR) : Value(r.error),
+       r.last_error.empty() ? Value(LogicalType::VARCHAR) : Value(r.last_error),
+       last,
+       running,
+       queued,
+       r.health.empty() ? Value(LogicalType::VARCHAR) : Value(r.health),
+       r.worker_query == 0 ? Value(LogicalType::UBIGINT) : Value::UBIGINT(r.worker_query)});
   }
   return std::move(data);
 }
@@ -322,6 +330,25 @@ unique_ptr<FunctionData> restart_bind(ClientContext& context,
                                       vector<Identifier>& names)
 {
   gateway_of(input).restart(context);
+  return status_rows(gateway_of(input), types, names);
+}
+
+/// One round of health calls now, as the monitor makes them; then the status. Console only.
+unique_ptr<FunctionData> check_workers_bind(ClientContext& context,
+                                            TableFunctionBindInput& input,
+                                            vector<LogicalType>& types,
+                                            vector<Identifier>& names)
+{
+  auto const setting = [&](char const* name) {
+    Value value;
+    context.TryGetCurrentSetting(name, value);
+    return value;
+  };
+  gateway_of(input).check_workers(
+    setting("sirius_gateway_worker_health_sql").ToString(),
+    std::chrono::seconds(2),
+    std::chrono::seconds(std::min<uint64_t>(
+      setting("sirius_gateway_health_timeout").GetValue<uint64_t>(), 365ULL * 24 * 3600)));
   return status_rows(gateway_of(input), types, names);
 }
 
@@ -470,7 +497,7 @@ void route_function(DataChunk& args, ExpressionState& state, Vector& result)
 void LoadInternal(ExtensionLoader& loader)
 {
   auto& db     = loader.GetDatabaseInstance();
-  auto gateway = make_shared_ptr<gateway_info>(std::make_shared<gateway_state>(db));
+  auto gateway = make_shared_ptr<gateway_info>(std::make_shared<gateway_state>(db), db);
 
   auto add = [&](char const* name,
                  vector<LogicalType> args,
@@ -510,6 +537,7 @@ void LoadInternal(ExtensionLoader& loader)
   loader.RegisterFunction(add("sirius_gateway_status", {}, scan_rows, status_bind));
   loader.RegisterFunction(add("sirius_gateway_log", {}, scan_rows, log_bind));
   loader.RegisterFunction(add("sirius_gateway_queries", {}, scan_rows, queries_bind));
+  loader.RegisterFunction(add("sirius_gateway_check_workers", {}, scan_rows, check_workers_bind));
   loader.RegisterFunction(add("sirius_gateway_test_signal",
                               {LogicalType::INTEGER, LogicalType::INTEGER},
                               scan_rows,
@@ -647,6 +675,21 @@ void LoadInternal(ExtensionLoader& loader)
          "of each read; false runs it as the gateway did without one",
          LogicalType::BOOLEAN,
          Value::BOOLEAN(true));
+  option("sirius_gateway_health_interval",
+         "Seconds between the monitor's rounds of health calls on the workers' "
+         "second sessions; 0 makes none",
+         LogicalType::UBIGINT,
+         Value::UBIGINT(5));
+  option("sirius_gateway_worker_health_sql",
+         "Query of a health call; a column named query is taken as the distributed "
+         "query the worker runs",
+         LogicalType::VARCHAR,
+         Value("FROM sirius_worker_info()"));
+  option("sirius_gateway_health_timeout",
+         "Seconds without an answer to the health call after which a worker is lost: "
+         "the workers restart, and a read that ran runs again. 0 only reports",
+         LogicalType::UBIGINT,
+         Value::UBIGINT(0));
   option("sirius_gateway_query_id_setting",
          "Setting that carries the query number to each worker; empty sends none",
          LogicalType::VARCHAR,
