@@ -8,10 +8,11 @@ This document covers three interconnected topics: translating DuckDB logical pla
 
 The `sirius_physical_plan_generator::create_plan()` method is the entry point. It:
 
-1. Resolves types for each logical operator
-2. Resolves column references via `ColumnBindingResolver`
-3. Dispatches to operator-specific `create_plan()` overloads via a switch on `op.type`
-4. Returns a `sirius_physical_operator` tree
+1. Converts MARK joins in its copy of the logical plan to SEMI/ANTI (`convert_mark_joins`). Plans from `sirius_optimizer_hook` were converted there already when an optimization that consumes converted MARK joins is enabled; otherwise (or for plans that bypass the hook) they are converted here
+2. Resolves types for each logical operator
+3. Resolves column references via `ColumnBindingResolver`
+4. Dispatches to operator-specific `create_plan()` overloads via a switch on `op.type`
+5. Returns a `sirius_physical_operator` tree
 
 ### Operator Mapping Table
 

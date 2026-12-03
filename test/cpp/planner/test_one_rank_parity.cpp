@@ -27,7 +27,10 @@
 #include <sirius_context.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/sirius_test_env.hpp>
+#include <utils/transparent_execution_test_utils.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -48,6 +51,10 @@ void write_tables(fs::path const& dir)
   REQUIRE_FALSE(r->HasError());
   r = con.Query("COPY (SELECT range AS k, 'n' || (range % 37) AS name FROM range(5000)) TO " +
                 sirius::test::sql_literal((dir / "d.parquet").string()) + " (FORMAT PARQUET);");
+  REQUIRE_FALSE(r->HasError());
+  // Four rows per key, for a TPC-H Q18 shape.
+  r = con.Query("COPY (SELECT range % 5000 AS k, (range * 7) % 100 AS v FROM range(20000)) TO " +
+                sirius::test::sql_literal((dir / "l.parquet").string()) + " (FORMAT PARQUET);");
   REQUIRE_FALSE(r->HasError());
 }
 
@@ -151,18 +158,29 @@ TEST_CASE("one peer plans and runs like no peer, and connects to nothing",
   };
   auto const t = table("t.parquet");
   auto const d = table("d.parquet");
-  // A filtered join with a group by and a top-N, a full ORDER BY (SORT_SAMPLE), and a semi join.
+  auto const l = table("l.parquet");
+  // A filtered join with a group by and a top-N, a full ORDER BY (SORT_SAMPLE), a semi join, and a
+  // TPC-H Q18 shape whose IN-subquery sums the subquery aggregate reuse carries to the outer SUM.
   std::vector<std::string> const queries{
     "SELECT d.name, sum(t.v) AS s FROM " + t + " t JOIN " + d +
       " d ON t.k = d.k WHERE d.k < 4000 GROUP BY d.name ORDER BY s DESC, d.name LIMIT 10",
     "SELECT k, v FROM " + t + " ORDER BY v, k",
-    "SELECT count(*) FROM " + t + " WHERE k IN (SELECT k FROM " + d + " WHERE k % 3 = 0)"};
+    "SELECT count(*) FROM " + t + " WHERE k IN (SELECT k FROM " + d + " WHERE k % 3 = 0)",
+    "SELECT d.name, sum(l.v) AS s FROM " + d + " d, " + l + " l WHERE d.k IN (SELECT k FROM " + l +
+      " GROUP BY k HAVING sum(v) > 250) AND d.k = l.k GROUP BY d.name ORDER BY d.name"};
+  auto const reuses = [&] {
+    return sirius::test::get_transparent_execution_stats(con).subquery_aggregate_reuses;
+  };
+  std::vector<std::uint64_t> const expected_reuses{0, 0, 0, 1};
 
   std::vector<std::string> shapes;
   std::vector<std::string> results;
-  for (auto const& sql : queries) {
-    shapes.push_back(lowered_shape(con, sql));
-    results.push_back(gpu_result(con, sql));
+  for (std::size_t i = 0; i < queries.size(); ++i) {
+    INFO(queries[i]);
+    shapes.push_back(lowered_shape(con, queries[i]));
+    auto const before = reuses();
+    results.push_back(gpu_result(con, queries[i]));
+    CHECK(reuses() - before == expected_reuses[i]);
   }
 
   REQUIRE_FALSE(con.Query("SET sirius_exchange_peers = '127.0.0.1:62999'")->HasError());
@@ -170,7 +188,9 @@ TEST_CASE("one peer plans and runs like no peer, and connects to nothing",
   for (std::size_t i = 0; i < queries.size(); ++i) {
     INFO(queries[i]);
     CHECK(lowered_shape(con, queries[i]) == shapes[i]);
+    auto const before = reuses();
     CHECK(gpu_result(con, queries[i]) == results[i]);
+    CHECK(reuses() - before == expected_reuses[i]);
   }
 
   auto ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");

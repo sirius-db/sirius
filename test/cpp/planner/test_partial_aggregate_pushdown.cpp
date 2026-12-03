@@ -44,8 +44,8 @@ namespace {
 
 /// How the joins of a test query are ordered.
 enum class join_order {
-  optimized,   ///< By DuckDB's join order optimizer
-  as_written,  ///< As the query writes them, to pin the shape the rule sees
+  OPTIMIZED,   ///< By DuckDB's join order optimizer
+  AS_WRITTEN,  ///< As the query writes them, to pin the shape the rule sees
 };
 
 /// The plan as nested joins and aggregates over table names. An aggregate shows its number of
@@ -102,7 +102,7 @@ pushdown_result with_resolved_plan(Connection& con,
   auto& disabled         = DBConfig::GetConfig(context).options.disabled_optimizers;
   disabled.insert(OptimizerType::IN_CLAUSE);
   disabled.insert(OptimizerType::COMPRESSED_MATERIALIZATION);
-  if (order == join_order::as_written) {
+  if (order == join_order::AS_WRITTEN) {
     disabled.insert(OptimizerType::JOIN_ORDER);
     disabled.insert(OptimizerType::BUILD_SIDE_PROBE_SIDE);
   }
@@ -191,7 +191,7 @@ struct pushdown_fixture {
   std::size_t pushed(std::string const& query, pushdown_options const& options = by_grouping)
   {
     return with_resolved_plan(
-             *con, query, join_order::optimized, true, options, [](ClientContext&, auto&) {})
+             *con, query, join_order::OPTIMIZED, true, options, [](ClientContext&, auto&) {})
       .pushed;
   }
 
@@ -199,7 +199,7 @@ struct pushdown_fixture {
   /// With @p order as written the answer does not turn on how DuckDB orders the joins.
   reasons why(std::string const& query,
               pushdown_options const& options = by_grouping,
-              join_order order                = join_order::optimized)
+              join_order order                = join_order::OPTIMIZED)
   {
     return with_resolved_plan(*con, query, order, true, options, [](ClientContext&, auto&) {})
       .declined;
@@ -214,7 +214,7 @@ struct pushdown_fixture {
     std::string result;
     with_resolved_plan(*con,
                        query,
-                       join_order::as_written,
+                       join_order::AS_WRITTEN,
                        rewrite,
                        options,
                        [&](ClientContext& context, auto& plan) {
@@ -574,7 +574,7 @@ TEST_CASE_METHOD(pushdown_fixture,
                        "(orders JOIN members ON o_custkey = m_custkey) JOIN lineitem "
                        "ON o_orderkey = l_orderkey"),
             by_grouping,
-            join_order::as_written) == reasons{"keys:not-grouped"});
+            join_order::AS_WRITTEN) == reasons{"keys:not-grouped"});
   // An outer join pads the id with NULL where an order finds no member, so the orders without
   // one share a group above.
   CHECK(why(per_member("m_id, m_name", "orders LEFT JOIN members ON o_custkey = m_custkey")) ==
@@ -637,4 +637,8 @@ TEST_CASE_METHOD(pushdown_fixture,
   CHECK(why(floats, {.min_rows_per_key = 2}) == reasons{"keys:not-grouped"});
   CHECK(pushed(per_customer("min(o_weight), max(o_weight)", "", "c_name, c_address"),
                {.min_rows_per_key = 2}) == 1);
+  // A non-floating blocked sum (`sum:decimal128`) is not misclassified as a floating-point sum,
+  // so repeating keys do not add a spurious `keys:not-grouped` reason.
+  CHECK(why(per_customer("sum(o_wide)", "", "c_name, c_address"), {.min_rows_per_key = 2}) ==
+        reasons{"sum:decimal128"});
 }
