@@ -280,6 +280,17 @@ jobs:
           pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
             --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi
 
+      - name: Test StarRocks native plan conversion
+        # The StarRocks Pixi workspace targets CUDA 13 and provides the Thrift compiler.
+        if: matrix.cuda.version == '13'
+        run: |
+          git submodule update --init --depth=1 experimental/starrocks/starrocks
+          pixi install --locked --manifest-path experimental/starrocks/pixi.toml -e cn
+          export LD_LIBRARY_PATH="$PWD/build/release:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          pixi run --locked -e ${{ matrix.cuda.pixi-environment }} cargo test --locked \
+            --manifest-path experimental/starrocks/Cargo.toml -p starrocks-plan-translator \
+            --features native-plan --test native_plan
+
       - name: Scan smoke in no-export hosts (as linked)
         id: smoke
         # Loads the extension into the no-export CLI and runs a filtered Parquet scan and a
