@@ -25,6 +25,9 @@ Changing `model.yaml` changes the digest, so bundles written by older schemas
 need the analyzer revision that was built from them. The archival Quent ZIP is
 a separate artifact from the bundle.
 
+The hosted bundle will include information like query and session labels,
+operator names, and metadata from the `model.qmi` (git remote and branch).
+
 ## Generate a bundle
 
 The `generate` feature adds native filesystem loading and the
