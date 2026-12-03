@@ -34,8 +34,9 @@
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/resource_ref.hpp>
+
+#include <cuda/stream>
 
 #include <cstdint>
 #include <memory>
@@ -58,7 +59,7 @@ struct shaped_join_result {
  */
 std::unique_ptr<cudf::column> make_left_row_index(std::int64_t n_left,
                                                   std::int64_t k,
-                                                  rmm::cuda_stream_view stream,
+                                                  ::cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr);
 
 /**
@@ -68,7 +69,7 @@ shaped_join_result shape_per_row_top_k(std::unique_ptr<cudf::column> neighbors,
                                        std::unique_ptr<cudf::column> distances,
                                        std::int64_t n_left,
                                        std::int64_t k,
-                                       rmm::cuda_stream_view stream,
+                                       ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr);
 
 /**
@@ -85,7 +86,7 @@ shaped_join_result shape_global_top_k(cudf::column_view const& neighbors,
                                       std::int64_t n_left,
                                       std::int64_t k,
                                       std::int64_t k_global,
-                                      rmm::cuda_stream_view stream,
+                                      ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr);
 
 /**
@@ -105,7 +106,7 @@ shaped_join_result shape_threshold(cudf::column_view const& neighbors,
                                    std::int64_t k,
                                    float max_distance,
                                    bool& truncated,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::vss

@@ -364,12 +364,17 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   void ensure_null_mask_copy(cudf::column_view const& source, ::cuda::stream_ref stream) const
   {
     if (null_mask_copy) return;
-    auto mr                 = rmm::mr::get_current_device_resource_ref();
-    rmm::device_buffer bits = cudf::copy_bitmask(source, stream, mr);
+    auto mr         = rmm::mr::get_current_device_resource_ref();
+    auto const mask = cudf::copy_bitmask(source, stream, mr);
+    rmm::device_buffer bits(mask.data(), mask.size() * sizeof(cudf::bitmask_type), stream, mr);
     auto const mask_bytes =
       static_cast<cudf::size_type>(cudf::bitmask_allocation_size_bytes(source.size()));
-    null_mask_copy = std::make_unique<cudf::column>(
-      cudf::data_type{cudf::type_id::UINT8}, mask_bytes, std::move(bits), rmm::device_buffer{}, 0);
+    null_mask_copy =
+      std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::UINT8},
+                                     mask_bytes,
+                                     std::move(bits),
+                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                     0);
     cudaStreamSynchronize(stream.get());
   }
 };
@@ -470,7 +475,7 @@ struct nvcomp_payload_rep : standalone_compressed_representation {
       std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::UINT8},
                                      static_cast<cudf::size_type>(comp_sz),
                                      data ? std::move(*data) : rmm::device_buffer{},
-                                     rmm::device_buffer{},
+                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                      0));
   }
 

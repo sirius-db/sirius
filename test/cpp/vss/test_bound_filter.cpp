@@ -43,7 +43,7 @@ namespace {
 using sirius::vss::bound_candidates;
 using sirius::vss::bound_slice;
 
-rmm::cuda_stream_view stream() { return cudf::get_default_stream(); }
+::cuda::stream_ref stream() { return cudf::get_default_stream(); }
 
 template <class T>
 rmm::device_uvector<T> to_device(std::vector<T> const& h)
@@ -51,7 +51,7 @@ rmm::device_uvector<T> to_device(std::vector<T> const& h)
   rmm::device_uvector<T> d(h.size(), stream());
   if (!h.empty()) {
     REQUIRE(cudaMemcpyAsync(
-              d.data(), h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice, stream().value()) ==
+              d.data(), h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice, stream().get()) ==
             cudaSuccess);
   }
   return d;
@@ -62,11 +62,11 @@ std::vector<T> to_host(rmm::device_uvector<T> const& d, std::size_t n)
 {
   std::vector<T> h(n);
   if (n > 0) {
-    REQUIRE(cudaMemcpyAsync(
-              h.data(), d.data(), n * sizeof(T), cudaMemcpyDeviceToHost, stream().value()) ==
-            cudaSuccess);
+    REQUIRE(
+      cudaMemcpyAsync(h.data(), d.data(), n * sizeof(T), cudaMemcpyDeviceToHost, stream().get()) ==
+      cudaSuccess);
   }
-  stream().synchronize();
+  stream().sync();
   return h;
 }
 
@@ -215,7 +215,7 @@ void check_single(int64_t m, int64_t n, int64_t d, bool f16, bool with_map, uint
 
   auto const mr = cudf::get_current_device_resource_ref();
   bound_candidates out(m * n / 8 + 1024, stream(), mr);
-  REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().value()) ==
+  REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
           cudaSuccess);
   auto const d_rows  = to_device(rows);
   auto const d_bound = to_device(bound);
@@ -328,7 +328,7 @@ TEST_CASE("a grouped bounded search answers each slice as a search of its own", 
                                    static_cast<int64_t>(c.rows.size())});
     }
     bound_candidates out(200000, stream(), mr);
-    REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().value()) ==
+    REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
             cudaSuccess);
     sirius::vss::bound_filter_group(
       slices,
@@ -413,9 +413,8 @@ TEST_CASE("bounded search throughput", "[.][vss_bench]")
       auto const d_bnd = to_device(bound);
       bound_candidates out(64 << 20, stream(), mr);
       auto run = [&] {
-        REQUIRE(
-          cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().value()) ==
-          cudaSuccess);
+        REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
+                cudaSuccess);
         if (f16) {
           sirius::vss::bound_filter_f16(xh.data(),
                                         d_sqh.data(),
@@ -451,11 +450,11 @@ TEST_CASE("bounded search throughput", "[.][vss_bench]")
       cudaEventCreate(&a);
       cudaEventCreate(&b);
       int const reps = 5;
-      cudaEventRecord(a, stream().value());
+      cudaEventRecord(a, stream().get());
       for (int r = 0; r < reps; ++r) {
         run();
       }
-      cudaEventRecord(b, stream().value());
+      cudaEventRecord(b, stream().get());
       cudaEventSynchronize(b);
       float ms = 0;
       cudaEventElapsedTime(&ms, a, b);
@@ -531,9 +530,8 @@ TEST_CASE("grouped bounded search throughput", "[.][vss_bench]")
       }
       bound_candidates out(64 << 20, stream(), mr);
       auto run = [&] {
-        REQUIRE(
-          cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().value()) ==
-          cudaSuccess);
+        REQUIRE(cudaMemsetAsync(out.count.data(), 0, sizeof(unsigned long long), stream().get()) ==
+                cudaSuccess);
         sirius::vss::bound_filter_group(
           slices,
           f16,
@@ -550,11 +548,11 @@ TEST_CASE("grouped bounded search throughput", "[.][vss_bench]")
       cudaEventCreate(&a);
       cudaEventCreate(&b);
       int const reps = 5;
-      cudaEventRecord(a, stream().value());
+      cudaEventRecord(a, stream().get());
       for (int r = 0; r < reps; ++r) {
         run();
       }
-      cudaEventRecord(b, stream().value());
+      cudaEventRecord(b, stream().get());
       cudaEventSynchronize(b);
       float ms = 0;
       cudaEventElapsedTime(&ms, a, b);

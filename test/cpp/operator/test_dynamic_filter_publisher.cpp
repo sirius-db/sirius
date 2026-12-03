@@ -288,8 +288,11 @@ std::unique_ptr<cudf::column> make_string_values(publisher_fixture const& fixtur
                           fixture.stream.get()) == cudaSuccess);
   rmm::device_buffer chars_buf{chars.data(), chars.size(), fixture.stream, mr};
   fixture.stream.sync();
-  return cudf::make_strings_column(
-    n, std::move(offsets_col), std::move(chars_buf), 0, rmm::device_buffer{});
+  return cudf::make_strings_column(n,
+                                   std::move(offsets_col),
+                                   std::move(chars_buf),
+                                   0,
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 std::unique_ptr<cudf::column> make_float64_values(publisher_fixture const& fixture,

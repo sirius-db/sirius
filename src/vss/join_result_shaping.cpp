@@ -54,7 +54,7 @@ shaped_join_result from_table(std::unique_ptr<cudf::table> t)
 
 std::unique_ptr<cudf::column> make_left_row_index(std::int64_t n_left,
                                                   std::int64_t k,
-                                                  rmm::cuda_stream_view stream,
+                                                  ::cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr)
 {
   auto const total = column_size(n_left * k, "vector join output");
@@ -75,7 +75,7 @@ shaped_join_result shape_per_row_top_k(std::unique_ptr<cudf::column> neighbors,
                                        std::unique_ptr<cudf::column> distances,
                                        std::int64_t n_left,
                                        std::int64_t k,
-                                       rmm::cuda_stream_view stream,
+                                       ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
   return shaped_join_result{
@@ -87,7 +87,7 @@ shaped_join_result shape_global_top_k(cudf::column_view const& neighbors,
                                       std::int64_t n_left,
                                       std::int64_t k,
                                       std::int64_t k_global,
-                                      rmm::cuda_stream_view stream,
+                                      ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
   auto left_rows = make_left_row_index(n_left, k, stream, mr);
@@ -114,7 +114,7 @@ shaped_join_result shape_threshold(cudf::column_view const& neighbors,
                                    std::int64_t k,
                                    float max_distance,
                                    bool& truncated,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
   auto left_rows = make_left_row_index(n_left, k, stream, mr);

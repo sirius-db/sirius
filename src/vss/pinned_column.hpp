@@ -22,7 +22,6 @@
 #include <cudf/column/column_view.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -112,7 +111,7 @@ enum class staging_charge {
   const std::string& column_name,
   std::size_t chunk_index,
   ::cucascade::memory::memory_space& gpu_space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   const telemetry::batch_telemetry_info& telemetry_info,
   staging_charge charge = staging_charge::own_reservation);
 
@@ -140,7 +139,7 @@ struct pinned_rows_map {
   const std::string& column_name,
   std::int64_t dim,
   ::cucascade::memory::memory_space& gpu_space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
 
 /// Rows start, start + stride, ... (count of them) of the column @p source reads, as a device LIST
@@ -150,7 +149,7 @@ struct pinned_rows_map {
                                                                std::int64_t stride,
                                                                std::int64_t count,
                                                                std::int64_t dim,
-                                                               rmm::cuda_stream_view stream,
+                                                               ::cuda::stream_ref stream,
                                                                rmm::device_async_resource_ref mr);
 
 /// Walks a pinned column a chunk at a time, copying the next HOST-tier chunk to the device while
@@ -165,7 +164,7 @@ class pinned_chunk_walk {
   pinned_chunk_walk(const scan_manager::pinned_entry& pin,
                     std::string column_name,
                     ::cucascade::memory::memory_space& gpu_space,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     const telemetry::batch_telemetry_info& telemetry_info);
 
   [[nodiscard]] std::size_t size() const noexcept { return _n_chunks; }
@@ -182,7 +181,7 @@ class pinned_chunk_walk {
   const scan_manager::pinned_entry& _pin;
   std::string _column_name;
   ::cucascade::memory::memory_space& _gpu_space;
-  rmm::cuda_stream_view _stream;
+  ::cuda::stream_ref _stream;
   const telemetry::batch_telemetry_info& _telemetry_info;
   std::size_t _n_chunks;
   rmm::cuda_stream _copy_stream;
@@ -200,7 +199,7 @@ class pinned_chunk_walk {
 staged_pinned_column stage_pinned_column(const scan_manager::pinned_entry& pin,
                                          const std::string& column_name,
                                          ::cucascade::memory::memory_space& gpu_space,
-                                         rmm::cuda_stream_view stream,
+                                         ::cuda::stream_ref stream,
                                          const telemetry::batch_telemetry_info& telemetry_info);
 
 /// The GPU memory space a pinned entry's chunks reside on (its first non-null

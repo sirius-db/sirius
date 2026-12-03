@@ -71,9 +71,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_reduce_local::get_nex
 }
 
 std::unique_ptr<operator_data> sirius_physical_vector_join_reduce_local::execute(
-  const operator_data& input_data, ::cuda::stream_ref stream_ref)
+  const operator_data& input_data, ::cuda::stream_ref stream)
 {
-  rmm::cuda_stream_view stream{stream_ref};
   nvtx3::scoped_range nvtx_range{"sirius_physical_vector_join_reduce_local::execute"};
 
   auto const& input         = dynamic_cast<const partitioned_operator_data&>(input_data);
