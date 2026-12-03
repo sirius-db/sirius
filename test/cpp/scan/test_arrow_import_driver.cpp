@@ -225,6 +225,33 @@ class pull_producer final : public arrow_batch_producer {
   }
   void cancel() noexcept override { cancelled = true; }
 };
+class stop_probe_producer final : public arrow_batch_producer {
+ public:
+  sm::preparation_execution_domain domain = sm::preparation_execution_domain::native_reader;
+  std::function<void()> stop_during_next;
+  int reads = 0, closes = 0, cancellations = 0, driver_stops = 0;
+  mutable int stop_checks = 0;
+
+  sm::preparation_execution_domain execution_domain() const noexcept override { return domain; }
+  arrow_producer_limits limits() const override { return {1, {{8192}, 0}}; }
+  void preflight() override {}
+  arrow_readiness readiness() const noexcept override { return arrow_readiness::ready; }
+  void bind_wakeup(sm::preparation_wakeup) override {}
+  arrow_production next(admitted_arrow_input, sm::preparation_stop_token) override
+  {
+    ++reads;
+    if (stop_during_next) stop_during_next();
+    throw arrow_producer_interrupted("independent interrupt inside next");
+  }
+  void close() override { ++closes; }
+  void cancel() noexcept override { ++cancellations; }
+  void stop_from_driver() noexcept override { ++driver_stops; }
+  void check_status_after_stop() const override
+  {
+    ++stop_checks;
+    throw arrow_producer_interrupted("independent interrupt before next");
+  }
+};
 struct harness {
   sm::test::test_reservation_provider backing;
   std::shared_ptr<sm::preparation_ledger> ledger;
@@ -2780,6 +2807,102 @@ TEST_CASE("Arrow legacy pull interrupts after an observed stop follow coordinato
   CHECK(h.backing.seen->allocated_bytes == 0);
 }
 
+TEST_CASE("Arrow driver retirement uses the producer stop hook", "[arrow_driver][arrow_stop_hooks]")
+{
+  auto probe = std::make_shared<stop_probe_producer>();
+  harness h(probe);
+  h.driver->stop_preparation();
+  CHECK(probe->driver_stops == 1);
+  CHECK(probe->cancellations == 0);
+}
+
+TEST_CASE("Arrow driver preserves the source of a stopped pull", "[arrow_driver][arrow_stop_hooks]")
+{
+  enum class mode { native_entry, owner_entry, native_next };
+  auto const which = GENERATE(mode::native_entry, mode::owner_entry, mode::native_next);
+  CAPTURE(which);
+  auto probe = std::make_shared<stop_probe_producer>();
+  if (which == mode::owner_entry) probe->domain = sm::preparation_execution_domain::query_owner;
+  harness h(probe, integer_program(), false);
+  std::exception_ptr driver_error;
+  std::atomic<int> publications{0};
+  sirius::exec::static_thread_pool pool(2);
+  sirius::exec::scoped_dispatcher dispatcher(pool);
+  sirius::pipeline::completion_handler completion;
+  sm::native_reader_executor readers(1, 1);
+  sm::preparation_coordinator coordinator(completion, dispatcher, {2, 2, 2, 1}, &readers);
+  if (which == mode::native_next)
+    probe->stop_during_next = [&] { coordinator.request_stop(sm::stop_reason::normal_eos); };
+
+  auto lane = h.driver->make_preparation_source({});
+  sm::preparation_coordinator::source source;
+  source.execution = lane.execution;
+  source.try_claim = [&, claim = std::move(lane.try_claim)]() mutable {
+    auto claimed = claim();
+    if (auto* job = std::get_if<sm::preparation_job>(&claimed)) {
+      *job = sm::preparation_job{[&, work = std::move(*job)](auto stop) mutable {
+        // Stop after coordinator dispatch so an accepted job exercises the real driver.
+        if (which != mode::native_next) coordinator.request_stop(sm::stop_reason::normal_eos);
+        try {
+          return work.run(stop);
+        } catch (...) {
+          driver_error = std::current_exception();
+          throw;
+        }
+      }};
+    }
+    return claimed;
+  };
+  source.close       = std::move(lane.close);
+  source.bind_wakeup = std::move(lane.bind_wakeup);
+  source.coalescer   = std::move(lane.coalescer);
+  source.destination = std::make_shared<sm::split_connector>();
+  source.construct   = [](auto metadata) {
+    auto bytes = metadata->preparation_bytes();
+    return sirius::test::preparation::make_publication(std::move(metadata), bytes);
+  };
+  coordinator.after_publication_for_testing([&](auto, auto const&, auto) { ++publications; });
+  coordinator.add_source(std::move(source));
+  coordinator.arm();
+  coordinator.start();
+  auto const deadline = std::chrono::steady_clock::now() + 4s;
+  while (coordinator.snapshot().phase != sm::preparation_coordinator::lifecycle::quiescent &&
+         std::chrono::steady_clock::now() < deadline)
+    coordinator.advance(1ms);
+  auto const quiescent =
+    coordinator.snapshot().phase == sm::preparation_coordinator::lifecycle::quiescent;
+  if (!quiescent) coordinator.request_stop(sm::stop_reason::normal_eos);
+  coordinator.drain();
+
+  REQUIRE(quiescent);
+  REQUIRE(driver_error);
+  if (which == mode::owner_entry) {
+    CHECK_FALSE(completion.has_error());
+    try {
+      std::rethrow_exception(driver_error);
+    } catch (std::system_error const& error) {
+      CHECK(error.code() == std::errc::operation_canceled);
+    }
+  } else {
+    auto expected = which == mode::native_entry ? "independent interrupt before next"
+                                                : "independent interrupt inside next";
+    REQUIRE(completion.has_error());
+    try {
+      std::rethrow_exception(completion.terminal_error());
+    } catch (arrow_producer_interrupted const& error) {
+      CHECK(duckdb::ErrorData(error).RawMessage() == expected);
+    }
+  }
+  CHECK(probe->stop_checks == (which == mode::native_entry ? 1 : 0));
+  CHECK(probe->reads == (which == mode::native_next ? 1 : 0));
+  CHECK(probe->closes == 1);
+  CHECK(publications == 0);
+  CHECK_FALSE(h.gate->active.load());
+  CHECK(h.ledger->permits_in_flight() == 0);
+  CHECK(h.ledger->tracked_units() == 0);
+  CHECK(h.backing.seen->allocated_bytes == 0);
+}
+
 TEST_CASE("Arrow children share preparation identities with retained slots",
           "[arrow_driver][composite_scan]")
 {
@@ -3261,7 +3384,7 @@ TEST_CASE("Paimon honors an already stopped token on first producer entry",
   auto producer = scripted_paimon(script);
   harness h(producer, integer_program(), false);
   std::stop_source stop;
-  // These stops arrive after the driver entry guard, before next() binds the token.
+  // Exercise first entry without the coordinator's earlier wakeup binding.
   if (scenario == independent_then_token_then_driver) producer->cancel();
   if (scenario != driver_only) stop.request_stop();
   if (scenario != token_only) h.driver->stop_preparation();

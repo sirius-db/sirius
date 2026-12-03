@@ -1086,6 +1086,10 @@ an append/raw split. CPU decode feeds GPU import serially through the cursor. Th
 is checked around SDK calls. An active stock SDK call must complete before it
 can be drained. The reader uses SDK I/O independently of Sirius's Parquet caches.
 
+See the [Paimon producer contract](../../src/op/scan/paimon/paimon_arrow_producer.hpp)
+for factory lifetime, EOF behavior, and the distinction between coordinator stop
+and independent producer interruption.
+
 Production admission requires a qualified SDK and bounds for planning and
 decoder memory, native batches, detached copies, and staged output.
 

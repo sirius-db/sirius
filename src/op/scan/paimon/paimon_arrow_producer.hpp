@@ -18,10 +18,21 @@
 #include "op/scan/arrow/arrow_input_copy.hpp"
 #include "op/scan/paimon/paimon_batch_cursor.hpp"
 namespace sirius::op::scan {
-// The factory owns separately admitted native planning and read resources. It opens
-// on the native lane and must return fields in the bound stable-ID order with plain
-// Arrow layouts and no extension semantics. The producer charges detached data and staging.
-// Bind with arrow_import_binding::emit_empty_source = false for native EOF.
+// The factory owns separately admitted native planning and read resources. It is
+// invoked at most once on the native reader lane, on the first read that reaches
+// open. Its cursor must return plain Arrow fields in bound stable-ID order.
+// A null cursor or one reporting EOF ends the stream. A live zero-row batch is
+// still a batch. Set arrow_import_binding::emit_empty_source = false so EOF
+// does not publish a synthetic batch. The producer charges detached data and staging.
+//
+// The coordinator token and driver retirement use operation_canceled when
+// observed by the producer. The coordinator suppresses this status on normal EOF.
+// cancel() is a thread-neutral hook for an independent caller. The SQL adapter
+// uses the coordinator token. A cancellation recorded while the token is live
+// raises arrow_producer_interrupted (DuckDB INTERRUPT, which blocks replay),
+// including when the factory or cursor later throws operation_canceled.
+// An SDK Cancelled status without a local stop remains a classified execution
+// failure with reason paimon_sdk_cancelled. Close the cursor on the native lane.
 class paimon_arrow_producer final : public arrow_batch_producer {
  public:
   using read_factory = std::function<std::unique_ptr<paimon_batch_cursor>(

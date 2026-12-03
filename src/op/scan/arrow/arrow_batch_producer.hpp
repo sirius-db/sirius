@@ -58,6 +58,8 @@ struct arrow_producer_limits {
 // Trusted factories bind the program, original read identity and provider validator.
 // A producer must allocate returned data through the admitted capability, detach
 // thread-affine release callbacks, and retain the capability's lifetime in its root.
+// Wrappers must forward both stop_from_driver() and check_status_after_stop()
+// when delegating to another producer.
 class arrow_batch_producer {
  public:
   virtual ~arrow_batch_producer()                                                      = default;
@@ -75,7 +77,8 @@ class arrow_batch_producer {
   virtual void close() = 0;
   // Thread-neutral interrupt hook; must wake external offers without closing an affine reader.
   virtual void cancel() noexcept = 0;
-  // Driver retirement can use the same wakeup without reporting an independent interruption.
+  // The driver retires the producer after the coordinator stops and drains its work.
+  // The default shares the legacy cancellation wakeup.
   virtual void stop_from_driver() noexcept { cancel(); }
   // Qualified queues bound retained roots themselves; affine legacy readers
   // continue holding the shared serial gate through final input retirement.

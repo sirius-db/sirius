@@ -94,7 +94,8 @@ struct preparation_gate {
   // Set by the attempt before sources are registered.
   std::stop_token reader_stop;
 };
-// A resource owner can signal readiness, but cannot install arbitrary cleanup callbacks.
+// A resource owner can signal readiness and observe reader stop. Standard stop
+// callbacks may run synchronously in the thread requesting stop.
 class preparation_wakeup {
  public:
   preparation_wakeup() = default;

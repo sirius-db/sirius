@@ -23,6 +23,7 @@
 namespace sirius::op::scan {
 struct paimon_read_metadata {
   std::string path, branch, schema_json;
+  // Bound schema identity for the caller. Native validation uses schema_json.
   int64_t schema_id;
   std::optional<int64_t> snapshot_id;
   std::map<std::string, std::string> options;
