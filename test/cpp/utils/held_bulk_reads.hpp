@@ -103,6 +103,12 @@ class held_bulk_io : public tracking_local_ioctx {
     settle(reads_.at(i), fail);
   }
 
+  void release(std::size_t i, std::exception_ptr error)
+  {
+    std::lock_guard lock(mutex_);
+    settle(reads_.at(i), std::move(error));
+  }
+
   // Also settle requests that arrive after cleanup starts (in particular on serial main).
   void open()
   {
@@ -162,8 +168,13 @@ class held_bulk_io : public tracking_local_ioctx {
  private:
   void settle(request& req, bool fail)
   {
-    if (fail) {
-      req.terminal.value().set_exception(first_file_error{});
+    settle(req, fail ? std::make_exception_ptr(first_file_error{}) : std::exception_ptr{});
+  }
+
+  void settle(request& req, std::exception_ptr error)
+  {
+    if (error) {
+      req.terminal.value().set_exception(std::move(error));
     } else {
       req.terminal.value().set_value(std::size_t{req.bytes});
     }
