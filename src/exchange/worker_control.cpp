@@ -19,6 +19,7 @@
 #include "exchange/distributed_session.hpp"
 #include "exchange/exchange_service.hpp"
 #include "log/logging.hpp"
+#include "planner/distributed_plan.hpp"
 #include "sirius_context.hpp"
 
 #include <duckdb/catalog/catalog.hpp>
@@ -209,6 +210,84 @@ void cancel_scan(ClientContext& context, TableFunctionInput& input, DataChunk& o
   data.done = true;
 }
 
+struct describe_data : TableFunctionData {
+  std::string description;
+};
+
+/// sirius_worker_describe(sql): plans @p sql as this connection would for its workers, and
+/// returns the decisions of the distributed plan as bytes. Nothing runs.
+unique_ptr<FunctionData> describe_bind(ClientContext& context,
+                                       TableFunctionBindInput& input,
+                                       vector<LogicalType>& types,
+                                       vector<Identifier>& names)
+{
+  if (input.inputs[0].IsNull()) {
+    throw InvalidInputException("sirius_worker_describe needs a statement");
+  }
+  auto const sirius = context.registered_state->Get<SiriusContext>("sirius_state");
+  if (!sirius) { throw InvalidInputException("sirius_worker_describe: Sirius is not loaded"); }
+  auto data         = make_uniq<describe_data>();
+  data->description = sirius->describe_distributed_plan(context, input.inputs[0].ToString());
+  types             = {LogicalType::BLOB};
+  names             = {"description"};
+  return std::move(data);
+}
+
+void describe_scan(ClientContext&, TableFunctionInput& input, DataChunk& output)
+{
+  auto& data = input.global_state->Cast<one_row>();
+  if (data.done) { return; }
+  output.data[0].Append(Value::BLOB_RAW(input.bind_data->Cast<describe_data>().description));
+  output.CheckCardinality(1);
+  data.done = true;
+}
+
+struct use_plan_data : TableFunctionData {
+  uint64_t query = 0;
+  std::string description;
+};
+
+/// sirius_worker_use_plan(K, description): keeps a description that another worker made for
+/// distributed query K. This worker's planner then builds what it says.
+unique_ptr<FunctionData> use_plan_bind(ClientContext&,
+                                       TableFunctionBindInput& input,
+                                       vector<LogicalType>& types,
+                                       vector<Identifier>& names)
+{
+  if (input.inputs[0].IsNull() || input.inputs[0].GetValue<uint64_t>() == 0 ||
+      input.inputs[1].IsNull()) {
+    throw InvalidInputException(
+      "sirius_worker_use_plan needs a query number, from 1, and a plan description");
+  }
+  auto data         = make_uniq<use_plan_data>();
+  data->query       = input.inputs[0].GetValue<uint64_t>();
+  data->description = StringValue::Get(input.inputs[1]);
+  // Refused here, with the reason, and not when the query is planned.
+  static_cast<void>(sirius::planner::decode(data->description));
+  types = {LogicalType::UBIGINT, LogicalType::UBIGINT};
+  names = {"query", "bytes"};
+  return std::move(data);
+}
+
+void use_plan_scan(ClientContext& context, TableFunctionInput& input, DataChunk& output)
+{
+  auto& data = input.global_state->Cast<one_row>();
+  if (data.done) { return; }
+  auto const& plan    = input.bind_data->Cast<use_plan_data>();
+  auto const sirius   = context.registered_state->Get<SiriusContext>("sirius_state");
+  auto* const session = sirius ? sirius->distributed() : nullptr;
+  if (!session) {
+    throw InvalidInputException(
+      "sirius_worker_use_plan: this process runs no distributed queries; no connection of it "
+      "has set sirius_exchange_peers");
+  }
+  session->keep_plan(plan.query, plan.description);
+  output.data[0].Append(Value::UBIGINT(plan.query));
+  output.data[1].Append(Value::UBIGINT(plan.description.size()));
+  output.CheckCardinality(1);
+  data.done = true;
+}
+
 }  // namespace
 
 void note_exchange_joined() noexcept { exchange_joined = true; }
@@ -227,6 +306,17 @@ void register_worker_control_functions(DatabaseInstance& instance)
     "sirius_worker_cancel", {LogicalType::UBIGINT}, cancel_scan, cancel_bind, one_row_init);
   CreateTableFunctionInfo cancel_info(cancel);
   catalog.CreateTableFunction(transaction, cancel_info);
+  TableFunction describe(
+    "sirius_worker_describe", {LogicalType::VARCHAR}, describe_scan, describe_bind, one_row_init);
+  CreateTableFunctionInfo describe_info(describe);
+  catalog.CreateTableFunction(transaction, describe_info);
+  TableFunction use_plan("sirius_worker_use_plan",
+                         {LogicalType::UBIGINT, LogicalType::BLOB},
+                         use_plan_scan,
+                         use_plan_bind,
+                         one_row_init);
+  CreateTableFunctionInfo use_plan_info(use_plan);
+  catalog.CreateTableFunction(transaction, use_plan_info);
 }
 
 }  // namespace sirius::exchange

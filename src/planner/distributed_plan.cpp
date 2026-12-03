@@ -52,6 +52,7 @@
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -652,6 +653,14 @@ struct description_reader {
     return static_cast<std::size_t>(records);
   }
 
+  std::string text()
+  {
+    auto const size = count(1);
+    auto value      = std::string{bytes.substr(at, size)};
+    at += size;
+    return value;
+  }
+
   template <class Value, class Convert>
   std::vector<Value> list(Convert&& convert)
   {
@@ -725,6 +734,18 @@ std::string encode(plan_description const& description)
   for (auto const& sort : description.sorts) {
     number(sort.sample_bytes);
   }
+  number(description.scans.size());
+  for (auto const& scan : description.scans) {
+    number(scan.files.size());
+    for (auto const& file : scan.files) {
+      number(file.size());
+      bytes += file;
+    }
+    number(scan.bytes.size());
+    for (auto const size : scan.bytes) {
+      number(size);
+    }
+  }
   return bytes;
 }
 
@@ -772,6 +793,20 @@ plan_description decode(std::string_view bytes)
   description.sorts.resize(in.count(8));
   for (auto& sort : description.sorts) {
     sort.sample_bytes = in.number();
+  }
+  description.scans.resize(in.count(2 * 8));
+  for (auto& scan : description.scans) {
+    scan.files.resize(in.count(8));
+    for (auto& file : scan.files) {
+      file = in.text();
+    }
+    scan.bytes = in.list<std::uint64_t>([](std::uint64_t size) { return size; });
+    if (!scan.bytes.empty() && scan.bytes.size() != scan.files.size()) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: a plan description holds {} sizes for a scan of {} files",
+        scan.bytes.size(),
+        scan.files.size());
+    }
   }
   if (in.at != bytes.size()) {
     throw sirius::invalid_input_exception(
@@ -833,13 +868,29 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes)
+                     std::uint64_t sort_sample_bytes,
+                     std::vector<plan_description::scan> scans,
+                     plan_description const* given)
 {
   try {
+    if (given) {
+      // Another worker decided, for every worker: nothing to decide here, and nothing to compare.
+      SIRIUS_LOG_INFO("distributed plan: query {} follows a given description", query);
+      instantiate_plan(plan, *given, service, gpu, query, lifecycle);
+      return;
+    }
     // Each worker decides for itself, and the workers then compare what they decided.
-    auto const description = describe_plan(plan, service->world_size(), sort_sample_bytes);
+    auto description  = describe_plan(plan, service->world_size(), sort_sample_bytes);
+    description.scans = std::move(scans);
     instantiate_plan(plan, description, service, gpu, query, lifecycle);
+    auto const started = std::chrono::steady_clock::now();
     require_same_description(description, *service, gpu, query);
+    SIRIUS_LOG_INFO("distributed plan: query {} compared descriptions with {} workers in {} ms",
+                    query,
+                    service->world_size(),
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - started)
+                      .count());
   } catch (...) {
     // The query is numbered, so a peer that planned it may already wait for this worker, in the
     // all-gather of descriptions or, with a description it was given, for this worker's rows, and
@@ -883,6 +934,27 @@ std::vector<file_byte_range> byte_ranges_for_worker(std::span<std::uint64_t cons
     if (from < to) { mine.push_back({f, from - offset, to - from}); }
   }
   return mine;
+}
+
+std::vector<std::uint64_t> local_file_bytes(
+  std::vector<std::string> const& files,
+  std::vector<std::optional<std::uint64_t>> const& listed_bytes)
+{
+  if (std::any_of(files.begin(), files.end(), [](auto const& f) {
+        return f.find("://") != std::string::npos;
+      })) {
+    return {};
+  }
+  std::vector<std::uint64_t> bytes;
+  bytes.reserve(files.size());
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    if (i < listed_bytes.size() && listed_bytes[i]) {
+      bytes.push_back(*listed_bytes[i]);
+    } else {
+      bytes.push_back(std::filesystem::file_size(files[i]));
+    }
+  }
+  return bytes;
 }
 
 void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
@@ -929,19 +1001,7 @@ void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
     }
     return;
   }
-  std::vector<std::uint64_t> bytes;
-  bytes.reserve(files.size());
-  std::size_t listed = 0;
-  for (std::size_t i = 0; i < files.size(); ++i) {
-    if (i < listed_bytes.size() && listed_bytes[i]) {
-      bytes.push_back(*listed_bytes[i]);
-      ++listed;
-    } else {
-      bytes.push_back(std::filesystem::file_size(files[i]));
-    }
-  }
-  SIRIUS_LOG_INFO(
-    "distributed scan: {} files, the size of {} from their listing", files.size(), listed);
+  auto const bytes = local_file_bytes(files, listed_bytes);
   for (auto const& r : byte_ranges_for_worker(bytes, worker, world)) {
     info.resolved_file_paths.push_back(std::move(files[r.file]));
     info.resolved_file_ranges.push_back({{r.start, r.length}});

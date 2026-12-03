@@ -255,6 +255,9 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
                             .bloom_keys     = std::uint64_t{1} << 20,
                             .filter_streams = 2}};
   description.sorts     = {{.sample_bytes = 201 << 20}};
+  description.scans     = {
+    {.files = {"/data/t/part.0.parquet", "/data/t/part.1.parquet"}, .bytes = {7, 0}},
+    {.files = {"s3://bucket/a", ""}, .bytes = {}}};
 
   auto const bytes = encode(description);
   CHECK(decode(bytes) == description);
@@ -305,6 +308,11 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
     plan_description one_join;
     one_join.joins.emplace_back();
     refused(one_join, 5, 3);  // what becomes of the join's filters
+    // A scan has the size of each of its files, or of none.
+    plan_description one_scan;
+    one_scan.scans = {{.files = {"/data/a", "/data/b"}, .bytes = {7}}};
+    CHECK_THROWS_WITH(decode(encode(one_scan)),
+                      Catch::Matchers::ContainsSubstring("1 sizes for a scan of 2 files"));
   }
 }
 

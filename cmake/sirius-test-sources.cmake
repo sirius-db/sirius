@@ -365,6 +365,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
+    test/cpp/planner/test_describe_run_plan.cpp
     test/cpp/planner/test_one_worker_parity.cpp
     test/cpp/planner/test_partial_aggregate_pushdown.cpp
     test/cpp/planner/test_subquery_aggregate_reuse.cpp

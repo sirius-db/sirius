@@ -21,6 +21,8 @@
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
 
+#include <duckdb/main/client_context_state.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -103,11 +105,21 @@ struct plan_description {
     bool operator==(sort const&) const = default;
   };
 
+  /// A Parquet scan: every file of its table, and the size of each if they are local. Each
+  /// worker takes its share of this list.
+  struct scan {
+    std::vector<std::string> files;
+    std::vector<std::uint64_t> bytes;
+    bool operator==(scan const&) const = default;
+  };
+
   /// Of the plan the description was made for (plan_fingerprint).
   std::uint64_t fingerprint = 0;
   std::vector<exchange> exchanges;
   std::vector<join> joins;
   std::vector<sort> sorts;
+  /// In the order the scans are lowered, which is before the walk.
+  std::vector<scan> scans;
 
   bool operator==(plan_description const&) const = default;
 };
@@ -171,6 +183,10 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
  *
  * @param query This query's number, the same on every worker: its exchanges' stream ids.
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
+ * @param scans The file lists of the plan's scans, as this worker bound them: part of what the
+ *        workers compare.
+ * @param given A description that another worker made of this plan, or null. With one, this
+ *        worker builds it, and decides and compares nothing: no all-gather.
  * @param sort_sample_bytes Input a sort whose rows are range-exchanged sees before its
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
@@ -185,7 +201,36 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes = 0);
+                     std::uint64_t sort_sample_bytes           = 0,
+                     std::vector<plan_description::scan> scans = {},
+                     plan_description const* given             = nullptr);
+
+/**
+ * @brief The file lists of a plan's scans while the scans are lowered, which is before
+ * distribute_plan sees the plan. The plan generator registers one on the connection for that
+ * time.
+ */
+class scan_lists_state : public duckdb::ClientContextState {
+ public:
+  static constexpr const char* kStateKey = "sirius_distributed_scan_lists";
+
+  /// Each scan's whole file list as this worker bound it, in the order the scans are lowered:
+  /// they become the scans of this worker's own description.
+  std::vector<plan_description::scan> lowered;
+  /// The scans of a description that another worker made, or null. A scan then takes the sizes
+  /// of the described list with its files, and a scan that lists other files is refused.
+  std::vector<plan_description::scan> const* given = nullptr;
+};
+
+/**
+ * @brief The size of each of @p files, for the split of local files by byte range; empty for
+ * remote files, which are dealt whole.
+ *
+ * @param listed_bytes As assign_files_to_worker's.
+ */
+[[nodiscard]] std::vector<std::uint64_t> local_file_bytes(
+  std::vector<std::string> const& files,
+  std::vector<std::optional<std::uint64_t>> const& listed_bytes);
 
 /// Bytes `[start, start + length)` of file `file` (an index into the table's files).
 struct file_byte_range {
