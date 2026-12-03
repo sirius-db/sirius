@@ -267,12 +267,20 @@ class coordinator::accepted final : public statement, private chunk_sink {
     // this one binds to.
     if (owner_.gateway_.ddl_log_end() != stood_) { refusal_ = bind(); }
     if (refusal_) { refusal_->Throw(); }
-    shown_.move(phase::running);
-    started_       = steady_clock::now();
-    auto const ran = owner_.gateway_.run_locked(context, q_, false, out);
-    if (ran.error) {
-      finish(ran.why);
-      ran.error->Throw();
+    started_ = steady_clock::now();
+    for (;;) {
+      shown_.move(phase::running);
+      auto const ran = owner_.gateway_.run_locked(context, q_, false, out);
+      if (!ran.error) { return; }
+      // A read left nothing behind on the workers, so it can run again. The workers are failed
+      // now: the next run restarts them and replays the DDL log first, under this same turn.
+      bool const read = q_.planned ? q_.planned->read_only : !changes_state(q_.sql);
+      if (ran.why != failure::worker_lost || !read || q_.attempts > q_.settings.read_retries ||
+          out.closed()) {
+        finish(ran.why);
+        ran.error->Throw();
+      }
+      shown_.move(phase::queued);
     }
   }
 

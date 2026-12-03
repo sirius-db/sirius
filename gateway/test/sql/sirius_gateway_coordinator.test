@@ -436,6 +436,84 @@ SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'r
 statement ok
 SET GLOBAL sirius_gateway_health_timeout = 0;
 
+# A read that loses a worker runs again once (sirius_gateway_read_retries): the workers restart
+# and replay the DDL log first, and the read takes a new number. The test hook kills worker 1 when
+# the next statement is about to go to the workers.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW seven AS SELECT 7 AS s');
+
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+query I
+FROM sirius_gateway_run('SELECT s + 100 FROM seven');
+----
+107
+
+query TITT
+SELECT phase, attempts, failure, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 100 FROM seven';
+----
+done	2	NULL	NULL
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+# So does a read that the gateway did not bind: the parser says that it is a read.
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+query I
+FROM sirius_gateway_run('SELECT k + 100 FROM t');
+----
+107
+
+query TI
+SELECT phase, attempts FROM sirius_gateway_queries() WHERE sql = 'SELECT k + 100 FROM t';
+----
+done	2
+
+# A statement that changes state does not run again: some workers may have made the change. The
+# workers restart before the next statement, and the change is on none of them.
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+statement error
+FROM sirius_gateway_run('INSERT INTO t VALUES (8)');
+----
+lost worker 1
+
+query TIT
+SELECT phase, attempts, failure FROM sirius_gateway_queries() WHERE sql = 'INSERT INTO t VALUES (8)';
+----
+failed	1	worker_lost
+
+query I
+FROM sirius_gateway_run('SELECT count(*) FROM t');
+----
+1
+
+# Without retries the read fails, and the next statement restarts the workers.
+statement ok
+SET sirius_gateway_read_retries = 0;
+
+statement ok
+FROM sirius_gateway_test_signal(1, 9, at_next_statement := true);
+
+statement error
+FROM sirius_gateway_run('SELECT s + 200 FROM seven');
+----
+lost worker 1
+
+statement ok
+SET sirius_gateway_read_retries = 1;
+
+query I
+FROM sirius_gateway_run('SELECT s + 300 FROM seven');
+----
+307
+
 query I
 SELECT state FROM sirius_gateway_stop();
 ----
