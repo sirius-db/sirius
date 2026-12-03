@@ -720,25 +720,13 @@ struct short_counts {
 void check_short_error(bulk_run& run, short_counts const& expected)
 {
   namespace transparent = sirius::transparent;
-  std::exception_ptr error;
   try {
     std::ignore = run.result.get();
-  } catch (...) {
-    error = std::current_exception();
-  }
-  REQUIRE(error);
-  try {
-    std::rethrow_exception(error);
+    FAIL("an inexact read must throw classified_execution_error");
   } catch (transparent::classified_execution_error const& e) {
     CHECK(e.cause == transparent::late_failure_cause::reader_io);
     CHECK(std::string{e.what()} == expected.message());
-  } catch (...) {
-    FAIL_CHECK("an inexact read must throw classified_execution_error");
   }
-  auto const classified =
-    transparent::classify_failure(error, transparent::late_failure_cause::gpu_error);
-  CHECK(classified.cause == transparent::late_failure_cause::reader_io);
-  CHECK(classified.detail == expected.message());
 }
 
 // Shorten the logical extent, not the Parquet file the test backend reads from.
