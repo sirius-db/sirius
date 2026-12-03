@@ -57,6 +57,51 @@ sirius_physical_sort_partition::sirius_physical_sort_partition(
 {
 }
 
+namespace {
+
+/// The values of a column of row positions, on the host.
+std::vector<cudf::size_type> host_positions(cudf::column_view const& positions,
+                                            ::cuda::stream_ref stream)
+{
+  std::vector<cudf::size_type> host(static_cast<std::size_t>(positions.size()));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(host.data(),
+                                positions.data<cudf::size_type>(),
+                                host.size() * sizeof(cudf::size_type),
+                                cudaMemcpyDeviceToHost,
+                                stream.get()));
+  CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  return host;
+}
+
+/// Boundaries that repeat name one key value that is frequent enough to fill several ranges.
+/// Cut at its first row for each of them, all of its rows land in the range after the last one
+/// and the ranges between stay empty: one range as large as the value is frequent, which the
+/// merge then handles with one task at a time. The value's rows of a batch are spread evenly
+/// over those ranges instead; rows with equal keys may leave in any order.
+///
+/// @param splits The row each boundary cuts the batch at (lower bound); rewritten for the
+///        boundaries after the first of a run of equal ones.
+/// @param upper The row after the last one equal to each boundary (upper bound).
+/// @param run_end For boundary i, the index after the last boundary equal to it.
+void spread_repeated_boundaries(std::vector<cudf::size_type>& splits,
+                                std::vector<cudf::size_type> const& upper,
+                                std::vector<cudf::size_type> const& run_end)
+{
+  for (std::size_t begin = 0; begin < splits.size();) {
+    auto const end    = static_cast<std::size_t>(run_end[begin]);
+    auto const ranges = static_cast<std::int64_t>(end - begin) - 1;  // those the value has alone
+    auto const first  = static_cast<std::int64_t>(splits[begin]);
+    auto const rows   = static_cast<std::int64_t>(upper[end - 1]) - first;
+    for (std::int64_t j = 1; j <= ranges; ++j) {
+      splits[begin + static_cast<std::size_t>(j)] =
+        static_cast<cudf::size_type>(first + rows * j / ranges);
+    }
+    begin = end;
+  }
+}
+
+}  // namespace
+
 std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
   const operator_data& input_data, ::cuda::stream_ref stream)
 {
@@ -113,6 +158,9 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
   std::vector<std::vector<slice>> slices(num_parts);
   cucascade::memory::memory_space* space = nullptr;
   std::size_t cut_batches                = 0;
+  // For boundary i, the index after the last boundary equal to it; empty until the first batch.
+  std::vector<cudf::size_type> boundary_run_end;
+  bool boundaries_repeat = false;
 
   for (auto const& batch : input_batches) {
     auto* batch_space = batch.get_memory_space();
@@ -147,14 +195,33 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
                                                  space->get_default_allocator());
 
     // Copy split positions to host (only P-1 values)
-    size_t num_splits = static_cast<size_t>(split_positions_col->size());
-    std::vector<int32_t> splits_host(num_splits);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(splits_host.data(),
-                                  split_positions_col->view().data<int32_t>(),
-                                  num_splits * sizeof(int32_t),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    auto splits_host  = host_positions(split_positions_col->view(), stream);
+    size_t num_splits = splits_host.size();
+    if (boundary_run_end.empty() && num_splits > 0) {
+      // The boundaries are sorted, so the upper bound of each among them ends its run of equals.
+      boundary_run_end = host_positions(cudf::upper_bound(boundaries_view,
+                                                          boundaries_view,
+                                                          column_order,
+                                                          null_precedence,
+                                                          stream,
+                                                          space->get_default_allocator())
+                                          ->view(),
+                                        stream);
+      for (std::size_t i = 0; i < num_splits && !boundaries_repeat; ++i) {
+        boundaries_repeat = static_cast<std::size_t>(boundary_run_end[i]) > i + 1;
+      }
+    }
+    if (boundaries_repeat) {
+      auto const upper = host_positions(cudf::upper_bound(batch_sort_keys,
+                                                          boundaries_view,
+                                                          column_order,
+                                                          null_precedence,
+                                                          stream,
+                                                          space->get_default_allocator())
+                                          ->view(),
+                                        stream);
+      spread_repeated_boundaries(splits_host, upper, boundary_run_end);
+    }
 
     // Build slice indices: [0, split[0], split[0], split[1], ..., split[P-2], num_rows]
     std::vector<cudf::size_type> slice_indices;

@@ -355,6 +355,99 @@ TEST_CASE("SORT_PARTITION cuts batches on every GPU at the boundaries SORT_SAMPL
 
 // Behind a range exchange a task takes several sorted pieces: each range gets their rows as one
 // sorted run, not one slice per piece.
+TEST_CASE("SORT_PARTITION spreads a key value that fills several ranges over those ranges",
+          "[operator][order][sort_partition]")
+{
+  constexpr std::int64_t kSampleRows  = 24'000;
+  constexpr std::int64_t kBatchRows   = 10'000;
+  constexpr std::size_t kBatches      = 5;
+  constexpr std::size_t kPartitions   = 8;
+  constexpr std::int64_t kFrequentKey = 6'000;
+
+  auto manager =
+    initialize_memory_manager(1, {.gpu_bytes = std::size_t{1} << 30, .divide_among_gpus = false});
+  auto* space = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space != nullptr);
+  rmm::cuda_set_device_raii on_gpu{rmm::cuda_device_id{0}};
+  rmm::cuda_stream stream;
+
+  auto make_orders = [] {
+    duckdb::vector<duckdb::BoundOrderByNode> orders;
+    orders.push_back(duckdb::BoundOrderByNode(
+      duckdb::OrderType::ASCENDING,
+      duckdb::OrderByNullType::NULLS_LAST,
+      duckdb::make_uniq<duckdb::BoundReferenceExpression>(duckdb::LogicalType::BIGINT, 0)));
+    return orders;
+  };
+  auto const types =
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT});
+
+  // Sorted keys of which the middle half is one value: a quarter below it, a quarter above.
+  auto const skewed_keys = [&](std::int64_t rows, std::int64_t step) {
+    std::vector<std::int64_t> keys(static_cast<std::size_t>(rows));
+    for (std::int64_t i = 0; i < rows; ++i) {
+      auto& key = keys[static_cast<std::size_t>(i)];
+      if (i < rows / 4) {
+        key = i * step;
+      } else if (i < 3 * rows / 4) {
+        key = kFrequentKey;
+      } else {
+        key = kFrequentKey + 1 + (i - 3 * rows / 4) * step;
+      }
+    }
+    return keys;
+  };
+  auto const sample_keys = skewed_keys(kSampleRows, 1);
+  REQUIRE(sample_keys[static_cast<std::size_t>(kSampleRows / 4 - 1)] < kFrequentKey);
+  auto const sample_batch =
+    make_numeric_batch<std::int64_t>(*space, sample_keys, cudf::type_id::INT64);
+  auto const sample_bytes = sample_batch->to_read_only().get_data()->get_size_in_bytes();
+
+  std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  std::vector<std::int64_t> all_keys;
+  for (std::size_t b = 0; b < kBatches; ++b) {
+    auto const keys = skewed_keys(kBatchRows, 2);
+    all_keys.insert(all_keys.end(), keys.begin(), keys.end());
+    batches.push_back(make_numeric_batch<std::int64_t>(*space, keys, cudf::type_id::INT64));
+  }
+  std::sort(all_keys.begin(), all_keys.end());
+
+  sirius::op::sirius_physical_sort_sample sample_op(types,
+                                                    make_orders(),
+                                                    static_cast<std::size_t>(kSampleRows),
+                                                    sample_bytes,
+                                                    (sample_bytes + kPartitions - 1) / kPartitions);
+  sirius::op::sirius_physical_sort_partition partition_op(
+    types, make_orders(), duckdb::vector<std::size_t>{0}, static_cast<std::size_t>(kSampleRows));
+  partition_op.set_sample_op(&sample_op);
+  (void)sample_op.execute(sirius::op::pipelineable_operator_data({sample_batch}), stream.view());
+  REQUIRE(sample_op.get_num_partitions() == kPartitions);
+
+  auto output =
+    partition_op.execute(sirius::op::pipelineable_operator_data(batches), stream.view());
+  auto const& runs = dynamic_cast<const sirius::op::sort_partition_output&>(*output);
+  REQUIRE(runs.get_data_batches().size() == runs.partitions.size());
+
+  // The runs in range order are still every input row, sorted.
+  std::vector<std::int64_t> seen;
+  std::size_t largest         = 0;
+  std::size_t frequent_ranges = 0;
+  for (std::size_t i = 0; i < runs.partitions.size(); ++i) {
+    if (i > 0) { REQUIRE(runs.partitions[i] > runs.partitions[i - 1]); }
+    auto const keys = read_keys(runs.get_data_batches()[i]);
+    largest         = std::max(largest, keys.size());
+    if (keys.front() == kFrequentKey && keys.back() == kFrequentKey) { ++frequent_ranges; }
+    seen.insert(seen.end(), keys.begin(), keys.end());
+  }
+  REQUIRE(seen == all_keys);
+  // Half of the rows share one key, which three boundaries repeat. Cut at its first row alone,
+  // one range would hold that half; spread, it fills three ranges of a sixth each.
+  CHECK(frequent_ranges == 3);
+  CHECK(largest <= all_keys.size() / 4);
+
+  partition_op.on_finalize_operator();
+}
+
 TEST_CASE("SORT_PARTITION sorts the slices of several batches into one run per range",
           "[operator][order][sort_partition]")
 {
