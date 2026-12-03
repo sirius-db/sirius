@@ -293,7 +293,7 @@ def verify():
         types = [
             r[1]
             for r in con.execute(
-                f"DESCRIBE SELECT * FROM read_parquet('{path}')"
+                "DESCRIBE SELECT * FROM read_parquet(?)", [path]
             ).fetchall()
         ]
         assert types == [
@@ -302,7 +302,8 @@ def verify():
             "VARCHAR",
         ], types
         physical = con.execute(
-            f"SELECT name, type, converted_type FROM parquet_schema('{path}') ORDER BY name"
+            "SELECT name, type, converted_type FROM parquet_schema(?) ORDER BY name",
+            [path],
         ).fetchall()
         assert physical == [
             ("id", "INT64", None),
@@ -311,7 +312,7 @@ def verify():
             ("tag", "BYTE_ARRAY", "UTF8"),
         ], physical
         got = con.execute(
-            f"SELECT id, note, tag FROM read_parquet('{path}') ORDER BY id"
+            "SELECT id, note, tag FROM read_parquet(?) ORDER BY id", [path]
         ).fetchall()
         expected = [
             (i, i % 100 + 1 if decimal else note_of(i).decode(), tag_of(i).decode())
@@ -322,7 +323,8 @@ def verify():
     # A scan bound from the string file reads the decimal file's column as a string.
     both = [str(OUT_DIR / n) for n in ("strings_sized.parquet", "note_decimal.parquet")]
     mixed = con.execute(
-        f"SELECT count(*), count(note), typeof(any_value(note)) FROM read_parquet({both})"
+        "SELECT count(*), count(note), typeof(any_value(note)) FROM read_parquet(?)",
+        [both],
     ).fetchall()
     assert mixed == [(200, 200, "VARCHAR")], mixed
     print("verified the mixed VARCHAR / DECIMAL scan")

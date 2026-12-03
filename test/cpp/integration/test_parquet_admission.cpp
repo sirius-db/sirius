@@ -146,7 +146,8 @@ struct parquet_admission_fixture {
 
   [[nodiscard]] sirius::operator_params target(uint64_t bytes_per_gpu)
   {
-    state->get_config().get_operator_params().admission_bytes_per_gpu = bytes_per_gpu;
+    state->get_config().get_operator_params().avg_variable_column_bytes = k_avg_var;
+    state->get_config().get_operator_params().admission_bytes_per_gpu   = bytes_per_gpu;
     return state->get_config().get_operator_params();
   }
 
