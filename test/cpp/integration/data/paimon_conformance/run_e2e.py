@@ -161,7 +161,12 @@ def case_evidence(root):
                 raise ValueError(
                     f"Expected canonical {entity} telemetry stream for {name}"
                 )
-            files[str(stream.relative_to(root))] = digest(stream)
+            checked = Path("checked-streams") / f"{entity}.ndjson"
+            observed = digest(stream)
+            if digest(case / checked) != observed:
+                raise ValueError(f"Changed checked {entity} telemetry for {name}")
+            files[str(checked)] = observed
+            files[str(stream.relative_to(root))] = observed
         evidence[name] = files
     return evidence
 

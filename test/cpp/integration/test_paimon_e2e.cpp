@@ -365,11 +365,18 @@ void qualify_append_snapshot(bool gpu,
     stream_directory << stream_root.lexically_relative(artifacts).string();
     stream_directory.close();
   }
+  auto const checked_streams = directory / "checked-streams";
+  REQUIRE(fs::create_directory(checked_streams));
   auto read_stream = [&](std::string const& entity) {
     auto const path = only_entry(stream_root / entity);
     REQUIRE(fs::is_regular_file(path));
     REQUIRE(path.extension() == ".ndjson");
-    return paimon_q::read_file(path);
+    auto bytes = paimon_q::read_file(path);
+    std::ofstream copy(checked_streams / (entity + ".ndjson"), std::ios::binary);
+    copy.exceptions(std::ios::failbit | std::ios::badbit);
+    copy << bytes;
+    copy.close();
+    return bytes;
   };
   paimon_q::expected_snapshot const expected_route{snapshot, expected.size()};
   if (gpu) {

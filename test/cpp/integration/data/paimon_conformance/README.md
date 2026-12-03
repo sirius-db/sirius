@@ -115,9 +115,10 @@ installation. Its `revisions` object contains the full `base`, `head`, `duckdb`,
 maps `duckdb_host`, `sirius`, `paimon_provider`, `paimon_sdk`, `config` and
 `fixture_manifest` to objects with an absolute canonical `path` and `sha256`.
 List other loaded SDK and format modules the same way. The runner rechecks the
-pinned bytes and corpus inventory, and records the receipt and hashes of the
-case logs. Retain the as-loaded module records, same-binary discovery XML and
-telemetry alongside the attempt. Record the combined verdicts using
+pinned bytes and corpus inventory. It records the receipt and hashes of the
+case logs and matches the retained telemetry to the exact bytes read by the
+checker. Retain the as-loaded module records and same-binary discovery XML
+alongside the attempt. Record the combined verdicts using
 [#2213](https://github.com/sirius-db/sirius/issues/2213).
 
 Select `[paimon_e2e_history]` separately on the same frozen test binary and save
