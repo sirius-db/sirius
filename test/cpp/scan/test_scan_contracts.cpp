@@ -351,6 +351,179 @@ TEST_CASE("Read-view identity changes with bound schema", "[scan][contracts]")
     canonical_read_view_text(file_view({"a"}, "", {duckdb::LogicalType::INTEGER}, {"renamed"})));
 }
 
+TEST_CASE("Native read-view identity includes catalog schema and table incarnation",
+          "[scan][contracts]")
+{
+  auto make = [](duckdb::idx_t catalog_oid, std::string schema, duckdb::idx_t table_oid) {
+    bound_read_identity identity;
+    identity.source = {"seq_scan", source_kind::duckdb_native, "duckdb.seq_scan.v1"};
+    identity.data_view =
+      native_table_identity{"db", catalog_oid, std::move(schema), "t", table_oid, "db.db"};
+    identity.bound_types = {duckdb::LogicalType::INTEGER};
+    identity.bound_names = {"id"};
+    bound_read_view view;
+    view.identity = make_bound_read_identity(std::move(identity), {});
+    return canonical_read_view_text(view);
+  };
+  REQUIRE(make(1, "main", 2) != make(2, "main", 2));
+  REQUIRE(make(1, "main", 2) != make(1, "other", 2));
+  REQUIRE(make(1, "main", 2) != make(1, "main", 3));
+}
+
+TEST_CASE("Canonical values distinguish NULL empty text and logical type", "[scan][contracts]")
+{
+  REQUIRE(canonical_value_text(duckdb::Value(duckdb::LogicalType::VARCHAR)) !=
+          canonical_value_text(duckdb::Value("")));
+  REQUIRE(canonical_value_text(duckdb::Value(duckdb::LogicalType::VARCHAR)) !=
+          canonical_value_text(duckdb::Value(duckdb::LogicalType::INTEGER)));
+  auto first  = file_view({"a"}).identity->fingerprint;
+  auto second = file_view({"b"}).identity->fingerprint;
+  second.hash = first.hash;
+  REQUIRE_FALSE(first == second);
+}
+
+TEST_CASE("Scan reference resolution remembers unavailable definitions",
+          "[scan][contracts][reference_cache]")
+{
+  sirius::planner::detail::connector_reference_cache cache;
+  int host{};
+  unsigned calls = 0;
+  auto resolve   = [&] {
+    ++calls;
+    // A missing host export yields no definition. A later candidate or catalog change
+    // must not cause another factory lookup or acquire trust through the empty cache.
+    if (calls == 1) return duckdb::vector<duckdb::TableFunction>{};
+    return duckdb::vector<duckdb::TableFunction>{duckdb::TableScanFunction::GetFunction()};
+  };
+  for (unsigned lookup = 0; lookup < 3; ++lookup) {
+    CHECK(cache.get_or_resolve(&host, resolve).empty());
+  }
+  CHECK(calls == 1);
+}
+
+TEST_CASE("Extension bootstrap can publish after unavailable scan references",
+          "[scan][contracts][reference_cache]")
+{
+  sirius::planner::detail::connector_reference_cache cache;
+  int host{};
+  unsigned calls   = 0;
+  auto unavailable = [&] {
+    ++calls;
+    return duckdb::vector<duckdb::TableFunction>{};
+  };
+  REQUIRE(cache.get_or_resolve(&host, unavailable).empty());
+  cache.publish(&host, {});
+  REQUIRE(cache.get_or_resolve(&host, unavailable).empty());
+  CHECK(calls == 1);
+
+  auto trusted = duckdb::TableScanFunction::GetFunction();
+  cache.publish(&host, {trusted});
+  auto const& references = cache.get_or_resolve(&host, unavailable);
+  REQUIRE(references.size() == 1);
+  CHECK(references.front().function == trusted.function);
+  CHECK(cache.has_verified_functions(&host));
+  CHECK(calls == 1);
+}
+
+TEST_CASE("Scan reference resolution publishes only complete results",
+          "[scan][contracts][reference_cache]")
+{
+  sirius::planner::detail::connector_reference_cache cache;
+  int host{};
+  CHECK_THROWS_AS(cache.get_or_resolve(&host,
+                                       []() -> duckdb::vector<duckdb::TableFunction> {
+                                         throw std::runtime_error("factory unavailable");
+                                       }),
+                  std::runtime_error);
+  CHECK_FALSE(cache.has_verified_functions(&host));
+
+  unsigned calls = 0;
+  auto trusted   = duckdb::TableScanFunction::GetFunction();
+  auto resolve   = [&] {
+    ++calls;
+    return duckdb::vector<duckdb::TableFunction>{trusted};
+  };
+  for (unsigned lookup = 0; lookup < 3; ++lookup) {
+    auto const& references = cache.get_or_resolve(&host, resolve);
+    REQUIRE(references.size() == 1);
+    CHECK(references.front().function == trusted.function);
+  }
+  CHECK(calls == 1);
+}
+
+TEST_CASE("Scan references are isolated between DuckDB hosts", "[scan][contracts][reference_cache]")
+{
+  sirius::planner::detail::connector_reference_cache cache;
+  int embedded, external;
+  auto const embedded_first = GENERATE(true, false);
+  auto* first               = embedded_first ? &embedded : &external;
+  auto* second              = embedded_first ? &external : &embedded;
+  auto trusted              = duckdb::TableScanFunction::GetFunction();
+  unsigned calls            = 0;
+  auto unavailable          = [&] {
+    ++calls;
+    return duckdb::vector<duckdb::TableFunction>{};
+  };
+  REQUIRE(cache.get_or_resolve(first, unavailable).empty());
+  auto const& references =
+    cache.get_or_resolve(second, [&] { return duckdb::vector<duckdb::TableFunction>{trusted}; });
+  REQUIRE(references.size() == 1);
+  CHECK(references.front().function == trusted.function);
+  CHECK(cache.get_or_resolve(first, unavailable).empty());
+  CHECK_FALSE(cache.has_verified_functions(first));
+  CHECK(cache.has_verified_functions(second));
+  CHECK(calls == 1);
+
+  // An extension bootstrap publishes only to the host that loaded it.
+  cache.publish(first, {trusted});
+  cache.publish(second, {});
+  CHECK(cache.has_verified_functions(first));
+  CHECK_FALSE(cache.has_verified_functions(second));
+  CHECK(cache.get_or_resolve(second, unavailable).empty());
+  CHECK(calls == 1);
+}
+
+TEST_CASE("Read-view evidence indexes preserve file order and duplicates", "[scan][contracts]")
+{
+  std::vector<std::string> paths{"c", "a", "b", "a"};
+  auto index = make_read_view_evidence_index(paths);
+  REQUIRE(index.size() == paths.size());
+  auto sorted = paths;
+  std::sort(sorted.begin(), sorted.end());
+  std::set<std::size_t> positions;
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    REQUIRE(index[i] < paths.size());
+    CHECK(sorted[index[i]] == paths[i]);
+    positions.insert(index[i]);
+  }
+  CHECK(positions.size() == paths.size());
+  CHECK(paths == std::vector<std::string>{"c", "a", "b", "a"});
+  CHECK(make_read_view_evidence_index({}).empty());
+}
+
+TEST_CASE("Sorted read-view files use an implicit evidence index", "[scan][contracts]")
+{
+  auto paths = GENERATE(std::vector<std::string>{},
+                        std::vector<std::string>{"a"},
+                        std::vector<std::string>{"a", "b", "c"},
+                        std::vector<std::string>{"a", "a", "b", "b"});
+  CHECK(make_read_view_evidence_index(paths).empty());
+}
+
+TEST_CASE("Generic temporal mapping does not widen Iceberg admission", "[scan][contracts]")
+{
+  using duckdb::LogicalType;
+  duckdb::MultiFileBindData bind;
+  bind.columns.emplace_back("x", LogicalType::INTEGER);
+  bind.columns.back().identifier = duckdb::Value::INTEGER(1);
+  CHECK(sirius::planner::iceberg_flat_mapping_supported(&bind));
+  for (auto const& type : std::vector<LogicalType>{
+         LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::DECIMAL(18, 2)}) {
+    bind.columns.back().type = type;
+    CHECK_FALSE(sirius::planner::iceberg_flat_mapping_supported(&bind));
+  }
+}
+
 TEST_CASE("Parquet identity includes bound explicit cardinality but not optimizer estimates",
           "[scan][contracts][shared_context]")
 {
@@ -511,139 +684,6 @@ TEST_CASE("Parquet captures preserve sorted evidence and independent inventories
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
-TEST_CASE("Native read-view identity includes catalog schema and table incarnation",
-          "[scan][contracts]")
-{
-  auto make = [](duckdb::idx_t catalog_oid, std::string schema, duckdb::idx_t table_oid) {
-    bound_read_identity identity;
-    identity.source = {"seq_scan", source_kind::duckdb_native, "duckdb.seq_scan.v1"};
-    identity.data_view =
-      native_table_identity{"db", catalog_oid, std::move(schema), "t", table_oid, "db.db"};
-    identity.bound_types = {duckdb::LogicalType::INTEGER};
-    identity.bound_names = {"id"};
-    bound_read_view view;
-    view.identity = make_bound_read_identity(std::move(identity), {});
-    return canonical_read_view_text(view);
-  };
-  REQUIRE(make(1, "main", 2) != make(2, "main", 2));
-  REQUIRE(make(1, "main", 2) != make(1, "other", 2));
-  REQUIRE(make(1, "main", 2) != make(1, "main", 3));
-}
-
-TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
-                 "Native connector certifies type before storage metadata",
-                 "[scan][certificate][integration]")
-{
-  run_ok("CREATE TABLE scan_certified_native(i INTEGER)");
-  run_ok("CREATE TEMP TABLE scan_unqualified_native(v DECIMAL(38,2))");
-  run_ok("CHECKPOINT");
-  run_ok("SET gpu_execution=false");
-  run_ok("BEGIN TRANSACTION READ ONLY");
-
-  auto certify = [&](std::string const& table) {
-    auto logical = con->ExtractPlan("SELECT * FROM " + table);
-    REQUIRE(logical);
-    registry_test_generator generator(*con->context);
-    auto physical = generator.create_plan(first_get(*logical));
-    REQUIRE(physical);
-    REQUIRE(physical->type == sirius::op::SiriusPhysicalOperatorType::TABLE_SCAN);
-    auto& scan = physical->Cast<sirius::op::sirius_physical_table_scan>();
-    auto const* connector =
-      sirius::planner::lookup_connector(scan.function, scan.bind_data.get(), *con->context);
-    REQUIRE(connector);
-    REQUIRE(connector->certify);
-    return connector->certify({}, scan, *con->context, generator.contract_provenance);
-  };
-
-  auto supported = certify("scan_certified_native");
-  CHECK(supported.verdict == eligibility_verdict::supported);
-  REQUIRE(supported.storage_version);
-  CHECK(*supported.storage_version >= static_cast<uint64_t>(duckdb::StorageVersion::V0_10_2));
-  CHECK(*supported.storage_version <= static_cast<uint64_t>(duckdb::StorageVersion::V2_0_0));
-  CHECK(supported.later_checks.test(static_cast<std::size_t>(later_check::segments_per_range)));
-  CHECK(supported.later_checks.test(static_cast<std::size_t>(later_check::matrix_per_range)));
-
-  auto rejected = certify("scan_unqualified_native");
-  CHECK(rejected.verdict == eligibility_verdict::unsupported);
-  CHECK(rejected.reason == verdict_reason::native_type_decimal128);
-  CHECK(rejected.reason_text.find("DECIMAL128") != std::string::npos);
-  run_ok("ROLLBACK");
-}
-
-TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts][shared_context]")
-{
-  REQUIRE(sirius::test::g_shared_env);
-  auto con = sirius::test::g_shared_env->make_connection();
-  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
-  REQUIRE_FALSE(con.Query("LOAD iceberg")->HasError());
-  REQUIRE_FALSE(con.Query("CREATE TEMP TABLE registry_native(id INTEGER)")->HasError());
-  REQUIRE_FALSE(con.Query("BEGIN")->HasError());
-  auto native      = con.ExtractPlan("SELECT * FROM registry_native");
-  auto& native_get = first_get(*native);
-  REQUIRE(sirius::planner::lookup_connector(native_get, *con.context));
-
-  std::set<std::string> names;
-  for (auto const& entry : sirius::planner::registered_connectors()) {
-    names.insert(entry.function_name);
-    if (entry.function_name == "sirius_stream_source") {
-      CHECK(entry.certify == nullptr);
-    } else {
-      CHECK(entry.certify != nullptr);
-    }
-  }
-  REQUIRE(names == std::set<std::string>{"seq_scan",
-                                         "parquet_scan",
-                                         "read_parquet",
-                                         "sirius_read_parquet",
-                                         "iceberg_scan",
-                                         "sirius_stream_source"});
-  for (auto const& name : names) {
-    auto& catalog_entry = duckdb::Catalog::GetSystemCatalog(*con.context)
-                            .GetEntry<duckdb::TableFunctionCatalogEntry>(
-                              *con.context, DEFAULT_SCHEMA, duckdb::Identifier(name));
-    for (auto const& registered_function : catalog_entry.functions.functions) {
-      duckdb::BoundTableFunction function(registered_function);
-      duckdb::unique_ptr<duckdb::FunctionData> bind;
-      if (name == "seq_scan") {
-        bind = native_get.bind_data->Copy();
-      } else if (name == "sirius_read_parquet") {
-        bind = duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/a.parquet", 1);
-      } else if (name == "sirius_stream_source") {
-        bind = duckdb::make_uniq<sirius::exec::stream_source_bind_data>(1);
-      } else {
-        bind = duckdb::make_uniq<duckdb::MultiFileBindData>();
-      }
-      duckdb::LogicalGet get(duckdb::TableIndex(1), function, std::move(bind), {}, {});
-      REQUIRE(sirius::planner::lookup_connector(get, *con.context));
-      get.function.function = fake_scan;
-      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
-      get.function      = function;
-      get.function.bind = fake_bind;
-      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
-      get.function                       = function;
-      get.function.get_multi_file_reader = fake_reader;
-      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
-      get.function           = function;
-      auto altered           = *function.GetDefinition();
-      altered.GetSignature() = duckdb::FunctionSignature(
-        {duckdb::LogicalType::BLOB, duckdb::LogicalType::BLOB}, duckdb::LogicalType::TABLE);
-      get.function = duckdb::BoundTableFunction(altered);
-      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
-      get.function = function;
-      get.bind_data.reset();
-      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
-    }
-  }
-  native_get.function.SetName("unregistered_test_scan");
-  REQUIRE_FALSE(sirius::planner::lookup_connector(native_get, *con.context));
-  registry_test_generator generator(*con.context);
-  REQUIRE_THROWS_WITH(generator.create_plan(native_get),
-                      Catch::Matchers::ContainsSubstring(
-                        "Table function 'unregistered_test_scan' is not supported in Sirius"));
-
-  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
-}
-
 TEST_CASE("Scan consumption fields do not alter read identity", "[scan][contracts][shared_context]")
 {
   REQUIRE(sirius::test::g_shared_env);
@@ -700,15 +740,6 @@ TEST_CASE("Parquet plan copies preserve the pruned bound file inventory",
   CHECK(canonical_read_view_text(capture_bound_read_view(original, *con.context)) ==
         canonical_read_view_text(capture_bound_read_view(copied, *con.context)));
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
-}
-
-TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
-                 "Parquet byte-length expressions stay on GPU",
-                 "[scan][contracts][integration][scalar_pushdown]")
-{
-  auto const parquet =
-    std::string(SIRIUS_PROJECT_ROOT) + "/test/cpp/integration/data/parquet/nation.parquet";
-  compare_gpu_vs_cpu("SELECT sum(strlen(n_name)) FROM read_parquet('" + parquet + "')");
 }
 
 TEST_CASE("Parquet byte-length pushdown declines during planning",
@@ -898,18 +929,6 @@ TEST_CASE("Physical stream lowering records its window without file checks",
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
-TEST_CASE("Canonical values distinguish NULL empty text and logical type", "[scan][contracts]")
-{
-  REQUIRE(canonical_value_text(duckdb::Value(duckdb::LogicalType::VARCHAR)) !=
-          canonical_value_text(duckdb::Value("")));
-  REQUIRE(canonical_value_text(duckdb::Value(duckdb::LogicalType::VARCHAR)) !=
-          canonical_value_text(duckdb::Value(duckdb::LogicalType::INTEGER)));
-  auto first  = file_view({"a"}).identity->fingerprint;
-  auto second = file_view({"b"}).identity->fingerprint;
-  second.hash = first.hash;
-  REQUIRE_FALSE(first == second);
-}
-
 TEST_CASE("Dropping and recreating a native table changes read identity",
           "[scan][contracts][shared_context]")
 {
@@ -933,105 +952,210 @@ TEST_CASE("Dropping and recreating a native table changes read identity",
   CHECK_FALSE(before.identity->fingerprint == after.identity->fingerprint);
 }
 
-TEST_CASE("Scan reference resolution remembers unavailable definitions",
-          "[scan][contracts][reference_cache]")
+TEST_CASE("Scan diagnostics distinguish pushdown from replay permission",
+          "[scan][contracts][shared_context][fw_s4]")
 {
-  sirius::planner::detail::connector_reference_cache cache;
-  int host{};
-  unsigned calls = 0;
-  auto resolve   = [&] {
-    ++calls;
-    // A missing host export yields no definition. A later candidate or catalog change
-    // must not cause another factory lookup or acquire trust through the empty cache.
-    if (calls == 1) return duckdb::vector<duckdb::TableFunction>{};
-    return duckdb::vector<duckdb::TableFunction>{duckdb::TableScanFunction::GetFunction()};
-  };
-  for (unsigned lookup = 0; lookup < 3; ++lookup) {
-    CHECK(cache.get_or_resolve(&host, resolve).empty());
+  auto filtered = GENERATE(false, true);
+  CAPTURE(filtered);
+  REQUIRE(sirius::test::g_shared_env);
+  auto con = sirius::test::g_shared_env->make_connection();
+  auto path =
+    std::string(SIRIUS_PROJECT_ROOT) + "/test/cpp/integration/data/parquet/lineitem.parquet";
+  auto dump = sirius::test::convert_query_to_raw_schedule(
+    con,
+    "SELECT sum(l_orderkey) FROM read_parquet('" + path + "')" +
+      (filtered ? " WHERE l_orderkey > 7" : ""));
+  INFO(dump);
+  CHECK(dump.find(" pushdown_mode=") != std::string::npos);
+  auto fingerprint = dump.find(" fingerprint=");
+  REQUIRE(fingerprint != std::string::npos);
+  auto begin = fingerprint + std::string(" fingerprint=").size();
+  auto end   = dump.find(' ', begin);
+  REQUIRE(end != std::string::npos);
+  auto label = dump.substr(begin, end - begin);
+  if (filtered) {
+    CHECK(label.size() == 8);
+    CHECK(std::all_of(label.begin(), label.end(), [](char c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    }));
+  } else {
+    CHECK(label == "-");
   }
-  CHECK(calls == 1);
+  CHECK(dump.find(" scan_cpu_replay=permitted") != std::string::npos);
+  CHECK(dump.find("plan_cpu_replay=permitted veto=none") != std::string::npos);
+  CHECK(dump.find(" policy=") == std::string::npos);
 }
 
-TEST_CASE("Extension bootstrap can publish after unavailable scan references",
-          "[scan][contracts][reference_cache]")
+TEST_CASE("Parquet binding verification rejects altered nested readers",
+          "[scan][parquet_interface][shared_context]")
 {
-  sirius::planner::detail::connector_reference_cache cache;
-  int host{};
-  unsigned calls   = 0;
-  auto unavailable = [&] {
-    ++calls;
-    return duckdb::vector<duckdb::TableFunction>{};
+  REQUIRE(sirius::test::g_shared_env);
+  auto con = sirius::test::g_shared_env->make_connection();
+  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
+  sirius::test::scratch_dir files("reader_verification");
+  auto const path = sirius::test::sql_literal((files.path() / "data.parquet").string());
+  REQUIRE_FALSE(con.Query("COPY (SELECT 1 AS id) TO " + path + " (FORMAT PARQUET)")->HasError());
+  REQUIRE_FALSE(con.Query("BEGIN")->HasError());
+  auto plan     = con.ExtractPlan("SELECT * FROM read_parquet(" + path + ")");
+  auto& get     = first_get(*plan);
+  auto& bind    = get.bind_data->Cast<duckdb::MultiFileBindData>();
+  auto* wrapper = dynamic_cast<duckdb::TableFunctionMultiFileWrapper*>(bind.interface.get());
+  REQUIRE(wrapper);
+  auto verify = [&] {
+    return sirius::planner::verified_parquet_interface(get.bind_data.get(), *con.context);
   };
-  REQUIRE(cache.get_or_resolve(&host, unavailable).empty());
-  cache.publish(&host, {});
-  REQUIRE(cache.get_or_resolve(&host, unavailable).empty());
-  CHECK(calls == 1);
-
-  auto trusted = duckdb::TableScanFunction::GetFunction();
-  cache.publish(&host, {trusted});
-  auto const& references = cache.get_or_resolve(&host, unavailable);
-  REQUIRE(references.size() == 1);
-  CHECK(references.front().function == trusted.function);
-  CHECK(cache.has_verified_functions(&host));
-  CHECK(calls == 1);
+  REQUIRE(verify());
+  auto const function        = wrapper->function;
+  auto const settings        = wrapper->settings;
+  wrapper->function.function = fake_scan;
+  CHECK_FALSE(verify());
+  wrapper->function      = function;
+  wrapper->function.bind = fake_bind;
+  CHECK_FALSE(verify());
+  wrapper->function             = function;
+  wrapper->settings.claim_batch = nullptr;
+  CHECK_FALSE(verify());
+  wrapper->settings = settings;
+  REQUIRE(settings.prepare_batch != nullptr);
+  wrapper->settings.prepare_batch = nullptr;
+  CHECK_FALSE(verify());
+  wrapper->settings               = settings;
+  wrapper->settings.prepare_batch = [](duckdb::ClientContext&, duckdb::TableFunctionInput&) {};
+  REQUIRE(wrapper->settings.prepare_batch != settings.prepare_batch);
+  CHECK_FALSE(verify());
+  wrapper->settings                    = settings;
+  wrapper->settings.reuses_local_state = !settings.reuses_local_state;
+  CHECK_FALSE(verify());
+  wrapper->settings                        = settings;
+  wrapper->settings.glob_input.allow_empty = !settings.glob_input.allow_empty;
+  CHECK_FALSE(verify());
+  wrapper->settings = settings;
+  CHECK(verify());
+  CHECK_FALSE(sirius::planner::verified_parquet_interface(nullptr, *con.context));
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
-TEST_CASE("Scan reference resolution publishes only complete results",
-          "[scan][contracts][reference_cache]")
+TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts][shared_context]")
 {
-  sirius::planner::detail::connector_reference_cache cache;
-  int host{};
-  CHECK_THROWS_AS(cache.get_or_resolve(&host,
-                                       []() -> duckdb::vector<duckdb::TableFunction> {
-                                         throw std::runtime_error("factory unavailable");
-                                       }),
-                  std::runtime_error);
-  CHECK_FALSE(cache.has_verified_functions(&host));
+  REQUIRE(sirius::test::g_shared_env);
+  auto con = sirius::test::g_shared_env->make_connection();
+  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
+  REQUIRE_FALSE(con.Query("LOAD iceberg")->HasError());
+  REQUIRE_FALSE(con.Query("CREATE TEMP TABLE registry_native(id INTEGER)")->HasError());
+  REQUIRE_FALSE(con.Query("BEGIN")->HasError());
+  auto native      = con.ExtractPlan("SELECT * FROM registry_native");
+  auto& native_get = first_get(*native);
+  REQUIRE(sirius::planner::lookup_connector(native_get, *con.context));
 
-  unsigned calls = 0;
-  auto trusted   = duckdb::TableScanFunction::GetFunction();
-  auto resolve   = [&] {
-    ++calls;
-    return duckdb::vector<duckdb::TableFunction>{trusted};
-  };
-  for (unsigned lookup = 0; lookup < 3; ++lookup) {
-    auto const& references = cache.get_or_resolve(&host, resolve);
-    REQUIRE(references.size() == 1);
-    CHECK(references.front().function == trusted.function);
+  std::set<std::string> names;
+  for (auto const& entry : sirius::planner::registered_connectors()) {
+    names.insert(entry.function_name);
+    if (entry.function_name == "sirius_stream_source") {
+      CHECK(entry.certify == nullptr);
+    } else {
+      CHECK(entry.certify != nullptr);
+    }
   }
-  CHECK(calls == 1);
+  REQUIRE(names == std::set<std::string>{"seq_scan",
+                                         "parquet_scan",
+                                         "read_parquet",
+                                         "sirius_read_parquet",
+                                         "iceberg_scan",
+                                         "sirius_stream_source"});
+  for (auto const& name : names) {
+    auto& catalog_entry = duckdb::Catalog::GetSystemCatalog(*con.context)
+                            .GetEntry<duckdb::TableFunctionCatalogEntry>(
+                              *con.context, DEFAULT_SCHEMA, duckdb::Identifier(name));
+    for (auto const& registered_function : catalog_entry.functions.functions) {
+      duckdb::BoundTableFunction function(registered_function);
+      duckdb::unique_ptr<duckdb::FunctionData> bind;
+      if (name == "seq_scan") {
+        bind = native_get.bind_data->Copy();
+      } else if (name == "sirius_read_parquet") {
+        bind = duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/a.parquet", 1);
+      } else if (name == "sirius_stream_source") {
+        bind = duckdb::make_uniq<sirius::exec::stream_source_bind_data>(1);
+      } else {
+        bind = duckdb::make_uniq<duckdb::MultiFileBindData>();
+      }
+      duckdb::LogicalGet get(duckdb::TableIndex(1), function, std::move(bind), {}, {});
+      REQUIRE(sirius::planner::lookup_connector(get, *con.context));
+      get.function.function = fake_scan;
+      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
+      get.function      = function;
+      get.function.bind = fake_bind;
+      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
+      get.function                       = function;
+      get.function.get_multi_file_reader = fake_reader;
+      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
+      get.function           = function;
+      auto altered           = *function.GetDefinition();
+      altered.GetSignature() = duckdb::FunctionSignature(
+        {duckdb::LogicalType::BLOB, duckdb::LogicalType::BLOB}, duckdb::LogicalType::TABLE);
+      get.function = duckdb::BoundTableFunction(altered);
+      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
+      get.function = function;
+      get.bind_data.reset();
+      REQUIRE_FALSE(sirius::planner::lookup_connector(get, *con.context));
+    }
+  }
+  native_get.function.SetName("unregistered_test_scan");
+  REQUIRE_FALSE(sirius::planner::lookup_connector(native_get, *con.context));
+  registry_test_generator generator(*con.context);
+  REQUIRE_THROWS_WITH(generator.create_plan(native_get),
+                      Catch::Matchers::ContainsSubstring(
+                        "Table function 'unregistered_test_scan' is not supported in Sirius"));
+
+  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
 
-TEST_CASE("Scan references are isolated between DuckDB hosts", "[scan][contracts][reference_cache]")
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Native connector certifies type before storage metadata",
+                 "[scan][certificate][integration]")
 {
-  sirius::planner::detail::connector_reference_cache cache;
-  int embedded, external;
-  auto const embedded_first = GENERATE(true, false);
-  auto* first               = embedded_first ? &embedded : &external;
-  auto* second              = embedded_first ? &external : &embedded;
-  auto trusted              = duckdb::TableScanFunction::GetFunction();
-  unsigned calls            = 0;
-  auto unavailable          = [&] {
-    ++calls;
-    return duckdb::vector<duckdb::TableFunction>{};
-  };
-  REQUIRE(cache.get_or_resolve(first, unavailable).empty());
-  auto const& references =
-    cache.get_or_resolve(second, [&] { return duckdb::vector<duckdb::TableFunction>{trusted}; });
-  REQUIRE(references.size() == 1);
-  CHECK(references.front().function == trusted.function);
-  CHECK(cache.get_or_resolve(first, unavailable).empty());
-  CHECK_FALSE(cache.has_verified_functions(first));
-  CHECK(cache.has_verified_functions(second));
-  CHECK(calls == 1);
+  run_ok("CREATE TABLE scan_certified_native(i INTEGER)");
+  run_ok("CREATE TEMP TABLE scan_unqualified_native(v DECIMAL(38,2))");
+  run_ok("CHECKPOINT");
+  run_ok("SET gpu_execution=false");
+  run_ok("BEGIN TRANSACTION READ ONLY");
 
-  // An extension bootstrap publishes only to the host that loaded it.
-  cache.publish(first, {trusted});
-  cache.publish(second, {});
-  CHECK(cache.has_verified_functions(first));
-  CHECK_FALSE(cache.has_verified_functions(second));
-  CHECK(cache.get_or_resolve(second, unavailable).empty());
-  CHECK(calls == 1);
+  auto certify = [&](std::string const& table) {
+    auto logical = con->ExtractPlan("SELECT * FROM " + table);
+    REQUIRE(logical);
+    registry_test_generator generator(*con->context);
+    auto physical = generator.create_plan(first_get(*logical));
+    REQUIRE(physical);
+    REQUIRE(physical->type == sirius::op::SiriusPhysicalOperatorType::TABLE_SCAN);
+    auto& scan = physical->Cast<sirius::op::sirius_physical_table_scan>();
+    auto const* connector =
+      sirius::planner::lookup_connector(scan.function, scan.bind_data.get(), *con->context);
+    REQUIRE(connector);
+    REQUIRE(connector->certify);
+    return connector->certify({}, scan, *con->context, generator.contract_provenance);
+  };
+
+  auto supported = certify("scan_certified_native");
+  CHECK(supported.verdict == eligibility_verdict::supported);
+  REQUIRE(supported.storage_version);
+  CHECK(*supported.storage_version >= static_cast<uint64_t>(duckdb::StorageVersion::V0_10_2));
+  CHECK(*supported.storage_version <= static_cast<uint64_t>(duckdb::StorageVersion::V2_0_0));
+  CHECK(supported.later_checks.test(static_cast<std::size_t>(later_check::segments_per_range)));
+  CHECK(supported.later_checks.test(static_cast<std::size_t>(later_check::matrix_per_range)));
+
+  auto rejected = certify("scan_unqualified_native");
+  CHECK(rejected.verdict == eligibility_verdict::unsupported);
+  CHECK(rejected.reason == verdict_reason::native_type_decimal128);
+  CHECK(rejected.reason_text.find("DECIMAL128") != std::string::npos);
+  run_ok("ROLLBACK");
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "Parquet byte-length expressions stay on GPU",
+                 "[scan][contracts][integration][scalar_pushdown]")
+{
+  auto const parquet =
+    std::string(SIRIUS_PROJECT_ROOT) + "/test/cpp/integration/data/parquet/nation.parquet";
+  compare_gpu_vs_cpu("SELECT sum(strlen(n_name)) FROM read_parquet('" + parquet + "')");
 }
 
 TEST_CASE("Scan registry rejects registered replacements before or after first lookup",
@@ -1426,128 +1550,4 @@ TEST_CASE("Scan registry first lookup child", "[.][registry_trust_child][shared_
   }
   REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
   replacement_table = nullptr;
-}
-
-TEST_CASE("Scan diagnostics distinguish pushdown from replay permission",
-          "[scan][contracts][shared_context][fw_s4]")
-{
-  auto filtered = GENERATE(false, true);
-  CAPTURE(filtered);
-  REQUIRE(sirius::test::g_shared_env);
-  auto con = sirius::test::g_shared_env->make_connection();
-  auto path =
-    std::string(SIRIUS_PROJECT_ROOT) + "/test/cpp/integration/data/parquet/lineitem.parquet";
-  auto dump = sirius::test::convert_query_to_raw_schedule(
-    con,
-    "SELECT sum(l_orderkey) FROM read_parquet('" + path + "')" +
-      (filtered ? " WHERE l_orderkey > 7" : ""));
-  INFO(dump);
-  CHECK(dump.find(" pushdown_mode=") != std::string::npos);
-  auto fingerprint = dump.find(" fingerprint=");
-  REQUIRE(fingerprint != std::string::npos);
-  auto begin = fingerprint + std::string(" fingerprint=").size();
-  auto end   = dump.find(' ', begin);
-  REQUIRE(end != std::string::npos);
-  auto label = dump.substr(begin, end - begin);
-  if (filtered) {
-    CHECK(label.size() == 8);
-    CHECK(std::all_of(label.begin(), label.end(), [](char c) {
-      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-    }));
-  } else {
-    CHECK(label == "-");
-  }
-  CHECK(dump.find(" scan_cpu_replay=permitted") != std::string::npos);
-  CHECK(dump.find("plan_cpu_replay=permitted veto=none") != std::string::npos);
-  CHECK(dump.find(" policy=") == std::string::npos);
-}
-
-TEST_CASE("Read-view evidence indexes preserve file order and duplicates", "[scan][contracts]")
-{
-  std::vector<std::string> paths{"c", "a", "b", "a"};
-  auto index = make_read_view_evidence_index(paths);
-  REQUIRE(index.size() == paths.size());
-  auto sorted = paths;
-  std::sort(sorted.begin(), sorted.end());
-  std::set<std::size_t> positions;
-  for (std::size_t i = 0; i < paths.size(); ++i) {
-    REQUIRE(index[i] < paths.size());
-    CHECK(sorted[index[i]] == paths[i]);
-    positions.insert(index[i]);
-  }
-  CHECK(positions.size() == paths.size());
-  CHECK(paths == std::vector<std::string>{"c", "a", "b", "a"});
-  CHECK(make_read_view_evidence_index({}).empty());
-}
-
-TEST_CASE("Sorted read-view files use an implicit evidence index", "[scan][contracts]")
-{
-  auto paths = GENERATE(std::vector<std::string>{},
-                        std::vector<std::string>{"a"},
-                        std::vector<std::string>{"a", "b", "c"},
-                        std::vector<std::string>{"a", "a", "b", "b"});
-  CHECK(make_read_view_evidence_index(paths).empty());
-}
-
-TEST_CASE("Generic temporal mapping does not widen Iceberg admission", "[scan][contracts]")
-{
-  using duckdb::LogicalType;
-  duckdb::MultiFileBindData bind;
-  bind.columns.emplace_back("x", LogicalType::INTEGER);
-  bind.columns.back().identifier = duckdb::Value::INTEGER(1);
-  CHECK(sirius::planner::iceberg_flat_mapping_supported(&bind));
-  for (auto const& type : std::vector<LogicalType>{
-         LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::DECIMAL(18, 2)}) {
-    bind.columns.back().type = type;
-    CHECK_FALSE(sirius::planner::iceberg_flat_mapping_supported(&bind));
-  }
-}
-
-TEST_CASE("Parquet binding verification rejects altered nested readers",
-          "[scan][parquet_interface][shared_context]")
-{
-  REQUIRE(sirius::test::g_shared_env);
-  auto con = sirius::test::g_shared_env->make_connection();
-  REQUIRE_FALSE(con.Query("SET gpu_execution=false")->HasError());
-  sirius::test::scratch_dir files("reader_verification");
-  auto const path = sirius::test::sql_literal((files.path() / "data.parquet").string());
-  REQUIRE_FALSE(con.Query("COPY (SELECT 1 AS id) TO " + path + " (FORMAT PARQUET)")->HasError());
-  REQUIRE_FALSE(con.Query("BEGIN")->HasError());
-  auto plan     = con.ExtractPlan("SELECT * FROM read_parquet(" + path + ")");
-  auto& get     = first_get(*plan);
-  auto& bind    = get.bind_data->Cast<duckdb::MultiFileBindData>();
-  auto* wrapper = dynamic_cast<duckdb::TableFunctionMultiFileWrapper*>(bind.interface.get());
-  REQUIRE(wrapper);
-  auto verify = [&] {
-    return sirius::planner::verified_parquet_interface(get.bind_data.get(), *con.context);
-  };
-  REQUIRE(verify());
-  auto const function        = wrapper->function;
-  auto const settings        = wrapper->settings;
-  wrapper->function.function = fake_scan;
-  CHECK_FALSE(verify());
-  wrapper->function      = function;
-  wrapper->function.bind = fake_bind;
-  CHECK_FALSE(verify());
-  wrapper->function             = function;
-  wrapper->settings.claim_batch = nullptr;
-  CHECK_FALSE(verify());
-  wrapper->settings = settings;
-  REQUIRE(settings.prepare_batch != nullptr);
-  wrapper->settings.prepare_batch = nullptr;
-  CHECK_FALSE(verify());
-  wrapper->settings               = settings;
-  wrapper->settings.prepare_batch = [](duckdb::ClientContext&, duckdb::TableFunctionInput&) {};
-  REQUIRE(wrapper->settings.prepare_batch != settings.prepare_batch);
-  CHECK_FALSE(verify());
-  wrapper->settings                    = settings;
-  wrapper->settings.reuses_local_state = !settings.reuses_local_state;
-  CHECK_FALSE(verify());
-  wrapper->settings                        = settings;
-  wrapper->settings.glob_input.allow_empty = !settings.glob_input.allow_empty;
-  CHECK_FALSE(verify());
-  wrapper->settings = settings;
-  CHECK(verify());
-  CHECK_FALSE(sirius::planner::verified_parquet_interface(nullptr, *con.context));
-  REQUIRE_FALSE(con.Query("ROLLBACK")->HasError());
 }
