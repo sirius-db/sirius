@@ -2,6 +2,7 @@
 
 #include "sirius_gateway_extension.hpp"
 
+#include "coordinator.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/main/config.hpp"
@@ -20,8 +21,12 @@ namespace {
 using sirius_gateway::gateway_state;
 
 struct gateway_info : TableFunctionInfo {
-  explicit gateway_info(std::shared_ptr<gateway_state> state_p) : state(std::move(state_p)) {}
+  explicit gateway_info(std::shared_ptr<gateway_state> state_p)
+    : state(std::move(state_p)), coordinator(*state)
+  {
+  }
   std::shared_ptr<gateway_state> state;
+  sirius_gateway::coordinator coordinator;
 };
 
 void refuse_null(Value const& parameter)
@@ -114,12 +119,14 @@ void scan_rows(ClientContext&, TableFunctionInput& input, DataChunk& output)
   auto& rows  = input.bind_data->Cast<rows_data>().rows;
   auto& state = input.global_state->Cast<scan_state>();
   idx_t count = 0;
+  // Appended, so that each vector knows its own size: a value set by index leaves it at 0, and
+  // IS NULL then misreads a column whose rows are not all alike.
   for (; state.offset < rows.size() && count < STANDARD_VECTOR_SIZE; ++state.offset, ++count) {
     for (idx_t c = 0; c < rows[state.offset].size(); ++c) {
-      output.SetValue(c, count, rows[state.offset][c]);
+      output.data[c].Append(rows[state.offset][c]);
     }
   }
-  output.SetCardinality(count);
+  output.CheckCardinality(count);
 }
 
 unique_ptr<FunctionData> status_rows(gateway_state& gateway,
@@ -375,6 +382,32 @@ unique_ptr<FunctionData> log_bind(ClientContext&,
   return std::move(data);
 }
 
+unique_ptr<FunctionData> queries_bind(ClientContext&,
+                                      TableFunctionBindInput& input,
+                                      vector<LogicalType>& types,
+                                      vector<Identifier>& names)
+{
+  names     = {"query", "phase", "attempts", "failure", "sql"};
+  types     = {LogicalType::UBIGINT,
+               LogicalType::VARCHAR,
+               LogicalType::UINTEGER,
+               LogicalType::VARCHAR,
+               LogicalType::VARCHAR};
+  auto data = make_uniq<rows_data>();
+  for (auto const& q : input.info->Cast<gateway_info>().coordinator.queries()) {
+    data->rows.push_back({q.number == 0 ? Value(LogicalType::UBIGINT) : Value::UBIGINT(q.number),
+                          Value(sirius_gateway::to_string(q.at)),
+                          Value::UINTEGER(q.attempts),
+                          q.why == sirius_gateway::failure::none
+                            ? Value(LogicalType::VARCHAR)
+                            : Value(sirius_gateway::to_string(q.why)),
+                          Value(sirius_gateway::holds_credentials(q.sql)
+                                  ? "-- not shown: this statement carries credentials"
+                                  : q.sql)});
+  }
+  return std::move(data);
+}
+
 /// DuckDB needs the result's schema at bind time, and only worker 0's result has it, so the bind
 /// runs the statement on every worker.
 unique_ptr<FunctionData> run_bind(ClientContext& context,
@@ -382,9 +415,17 @@ unique_ptr<FunctionData> run_bind(ClientContext& context,
                                   vector<LogicalType>& types,
                                   vector<Identifier>& names)
 {
-  auto data    = make_uniq<run_data>();
-  data->result = gateway_of(input).run(context, input.inputs[0].ToString());
-  types        = data->result->types;
+  auto data      = make_uniq<run_data>();
+  auto const sql = input.inputs[0].ToString();
+  Value coordinated;
+  // Off: the statement runs as it did before the gateway had a coordinator.
+  if (context.TryGetCurrentSetting("sirius_gateway_coordinator", coordinated) &&
+      !coordinated.IsNull() && !coordinated.GetValue<bool>()) {
+    data->result = gateway_of(input).run(context, sql);
+  } else {
+    data->result = input.info->Cast<gateway_info>().coordinator.accept(context, sql);
+  }
+  types = data->result->types;
   for (auto const& name : data->result->names) {
     names.emplace_back(name);
   }
@@ -463,6 +504,7 @@ void LoadInternal(ExtensionLoader& loader)
   loader.RegisterFunction(add("sirius_gateway_restart", {}, scan_rows, restart_bind));
   loader.RegisterFunction(add("sirius_gateway_status", {}, scan_rows, status_bind));
   loader.RegisterFunction(add("sirius_gateway_log", {}, scan_rows, log_bind));
+  loader.RegisterFunction(add("sirius_gateway_queries", {}, scan_rows, queries_bind));
   loader.RegisterFunction(add("sirius_gateway_test_signal",
                               {LogicalType::INTEGER, LogicalType::INTEGER},
                               scan_rows,
@@ -593,6 +635,11 @@ void LoadInternal(ExtensionLoader& loader)
          "start it again",
          LogicalType::VARCHAR,
          Value("CALL sirius_worker_exit()"));
+  option("sirius_gateway_coordinator",
+         "Run each statement through the query coordinator, which shares worker 0's plan "
+         "of each read; false runs it as the gateway did without one",
+         LogicalType::BOOLEAN,
+         Value::BOOLEAN(true));
   option("sirius_gateway_query_id_setting",
          "Setting that carries the query number to each worker; empty sends none",
          LogicalType::VARCHAR,

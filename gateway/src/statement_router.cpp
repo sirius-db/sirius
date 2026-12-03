@@ -62,7 +62,10 @@ std::string gateway_call_in(std::string const& sql)
 /// Whether a client may call @p name, a gateway function, which then runs on the gateway.
 bool client_may_call(std::string const& name, bool allow_join)
 {
-  if (name == "sirius_gateway_status" || name == "sirius_gateway_log") { return true; }
+  if (name == "sirius_gateway_status" || name == "sirius_gateway_log" ||
+      name == "sirius_gateway_queries") {
+    return true;
+  }
   return allow_join &&
          (name == "sirius_gateway_add_worker" || name == "sirius_gateway_drop_worker");
 }

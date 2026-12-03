@@ -1,0 +1,112 @@
+# name: test/sql/sirius_gateway_coordinator.test
+# description: the query coordinator over CPU workers: the life of a statement, and the switch that turns the coordinator off
+# group: [sirius_gateway]
+
+require sirius_gateway
+
+require quack
+
+# Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
+set ignore_error_messages
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway_coordinator';
+
+query I
+SELECT count(*) FROM sirius_gateway_start(2, quack_base_port := 19600) WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+# Each statement is a query with a record: its number, where it is in its life, how often it ran.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW v AS SELECT 42 AS x');
+
+query I
+FROM sirius_gateway_run('FROM v');
+----
+42
+
+query ITIT
+SELECT query, phase, attempts, sql FROM sirius_gateway_queries() ORDER BY query;
+----
+1	done	1	CREATE VIEW v AS SELECT 42 AS x
+2	done	1	FROM v
+
+# A statement that fails on every worker ends as failed, with the kind of its failure.
+statement error
+FROM sirius_gateway_run('FROM missing_table');
+----
+missing_table
+
+query ITT
+SELECT query, phase, failure FROM sirius_gateway_queries() WHERE sql = 'FROM missing_table';
+----
+3	failed	statement_error
+
+# A text of several statements is refused: it gets no number and reaches no worker.
+statement error
+FROM sirius_gateway_run('SELECT 1; SELECT 2');
+----
+takes one statement
+
+query ITTI
+SELECT query, phase, failure, attempts FROM sirius_gateway_queries() WHERE sql = 'SELECT 1; SELECT 2';
+----
+NULL	failed	refused	0
+
+query I
+SELECT DISTINCT last_query_id FROM sirius_gateway_status();
+----
+3
+
+# A statement with credentials is not shown.
+statement ok
+FROM sirius_gateway_run('SET VARIABLE my_token = ''hidden''');
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE sql LIKE '%hidden%';
+----
+0
+
+# With the coordinator off a statement runs as it did without one, and leaves no record.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+query I
+FROM sirius_gateway_run('SELECT x + 1 FROM v');
+----
+43
+
+query I
+SELECT count(*) FROM sirius_gateway_queries() WHERE sql LIKE '%x + 1%';
+----
+0
+
+query I
+SELECT DISTINCT last_query_id FROM sirius_gateway_status();
+----
+5
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
+query I
+FROM sirius_gateway_run('SELECT x + 2 FROM v');
+----
+44
+
+query IT
+SELECT query, phase FROM sirius_gateway_queries() WHERE sql LIKE '%x + 2%';
+----
+6	done
+
+query I
+SELECT state FROM sirius_gateway_stop();
+----
+stopped

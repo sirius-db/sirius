@@ -1,0 +1,292 @@
+#include "coordinator.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
+
+#include <signal.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <optional>
+#include <thread>
+
+namespace sirius_gateway {
+
+using duckdb::Connection;
+using duckdb::KeywordHelper;
+using std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+/// One send's calls, shared with the threads that run them so a call the gateway gives up on can
+/// finish on its own.
+struct statement_dispatcher::calls {
+  struct call {
+    std::shared_ptr<Connection> channel;
+    std::vector<std::string> statements;
+    std::unique_ptr<duckdb::QueryResult> result;
+    std::optional<duckdb::ErrorData> error;
+    bool done = false;  // under mutex
+  };
+  explicit calls(std::size_t workers) : each(workers), remaining(workers) {}
+  /// Runs the statements of worker @p index, on a thread of its own.
+  void run(std::size_t index);
+
+  std::vector<call> each;
+  /// Set once the statement is cancelled: no worker starts another statement of its list.
+  std::atomic<bool> cancel{false};
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::size_t remaining;
+};
+
+/// Sends quack_cancel every 100 ms to one worker while its call is still running, until told to
+/// stop. A cancel to a worker that does not answer blocks, so each worker has its own, apart from
+/// the send, which never waits on them for long.
+struct statement_dispatcher::canceller {
+  std::shared_ptr<calls> shared;
+  std::size_t index = 0;  // of the worker's call in shared->each
+  std::string catalog;
+  std::string session;  // the worker session's Quack connection id
+  std::atomic<bool> stop{false};
+  std::mutex mutex;
+  std::condition_variable finished_cv;
+  bool finished = false;
+
+  static void run(duckdb::DatabaseInstance& db, std::shared_ptr<canceller> self);
+};
+
+void statement_dispatcher::calls::run(std::size_t index)
+{
+  auto& call = each[index];
+  std::unique_ptr<duckdb::QueryResult> result;
+  std::optional<duckdb::ErrorData> error;
+  try {
+    for (auto const& sql : call.statements) {
+      if (cancel) {
+        error = duckdb::ErrorData(duckdb::ExceptionType::INTERRUPT,
+                                  "cancelled before this worker started it");
+        break;
+      }
+      result = call.channel->Query(sql);
+      if (result->HasError()) {
+        error = result->GetErrorObject();
+        break;
+      }
+    }
+  } catch (std::exception& e) {
+    error = duckdb::ErrorData(e);
+  }
+  std::lock_guard lock{mutex};
+  call.result = std::move(result);
+  call.error  = std::move(error);
+  call.done   = true;
+  --remaining;
+  changed.notify_all();
+}
+
+void statement_dispatcher::canceller::run(duckdb::DatabaseInstance& db,
+                                          std::shared_ptr<canceller> self)
+{
+  try {
+    Connection control{db};
+    while (!self->stop) {
+      {
+        std::lock_guard lock{self->shared->mutex};
+        if (self->shared->each[self->index].done) { break; }
+      }
+      control.Query("FROM quack_cancel(" + KeywordHelper::WriteQuoted(self->catalog) + ", " +
+                    KeywordHelper::WriteQuoted(self->session) + ")");
+      std::this_thread::sleep_for(100ms);
+    }
+  } catch (std::exception& e) {  // the send's grace period still bounds the statement
+    std::fprintf(
+      stderr, "sirius_gateway: the cancel of %s stopped: %s\n", self->catalog.c_str(), e.what());
+  }
+  std::lock_guard lock{self->mutex};
+  self->finished = true;
+  self->finished_cv.notify_all();
+}
+
+statement_dispatcher::statement_dispatcher(duckdb::DatabaseInstance& db, std::mutex& workers_mutex)
+  : db_(db), workers_mutex_(workers_mutex)
+{
+}
+
+statement_dispatcher::~statement_dispatcher() = default;
+
+run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, chunk_sink& out)
+{
+  std::vector<std::string> statements;
+  if (!q.settings.number_setting.empty()) {
+    statements.push_back("SET " + q.settings.number_setting + " = " + std::to_string(q.number));
+  }
+  // Catalog reads run on DuckDB alone: Sirius cannot plan some of them, and with fallback off
+  // that would fail every client's ATTACH. The workers' catalogs are the same, so worker 0's answer
+  // is still everyone's.
+  if (q.settings.on_cpu) { statements.push_back("SET gpu_execution = false"); }
+  statements.push_back(q.sql);
+  auto ran = send(
+    workers, std::vector<std::vector<std::string>>(workers.size(), statements), q.settings, &out);
+  // Not after a kill: the cluster is failed then, and the restore would wait behind the call
+  // that is stuck.
+  if (q.settings.on_cpu && ran.killed.empty()) {
+    // Runs even after a cancel: the client's interrupt must not leave GPU execution off. A
+    // grace period of 0 is no timeout, so the restore gets one second at least.
+    auto limits      = q.settings;
+    limits.timeout_s = std::max<uint64_t>(limits.grace_s, 1);
+    auto const restored =
+      send(workers,
+           std::vector<std::vector<std::string>>(workers.size(), {"SET gpu_execution = true"}),
+           limits,
+           nullptr);
+    for (uint32_t i = 0; i < restored.workers.size() && ran.broken.empty(); ++i) {
+      if (!restored.workers[i].error) { continue; }
+      ran.broken = "worker " + std::to_string(i) + " could not turn gpu_execution back on: " +
+                   restored.workers[i].error->RawMessage();
+    }
+  }
+  bool const answered = std::none_of(
+    ran.workers.begin(), ran.workers.end(), [](auto const& one) { return one.error.has_value(); });
+  if (answered) {
+    // Only worker 0's answer is returned: the others are released before it is read.
+    for (std::size_t i = 1; i < ran.workers.size(); ++i) {
+      ran.workers[i].result.reset();
+    }
+    out.take(std::move(ran.workers[0].result));
+  }
+  return ran;
+}
+
+void statement_dispatcher::cancel(query const&, std::vector<worker>& workers)
+{
+  std::lock_guard lock{running_mutex_};
+  cancel_running(workers);
+}
+
+void statement_dispatcher::cancel_running(std::vector<worker>& workers)
+{
+  if (!running_ || running_->cancel.exchange(true)) { return; }
+  for (auto const& r : workers) {
+    auto one     = std::make_shared<canceller>();
+    one->shared  = running_;
+    one->index   = r.index;
+    one->catalog = r.catalog;
+    one->session = r.session;
+    cancelling_.push_back(one);
+    std::thread(canceller::run, std::ref(db_), std::move(one)).detach();
+  }
+}
+
+run_outcome statement_dispatcher::send(std::vector<worker>& workers,
+                                       std::vector<std::vector<std::string>> const& statements,
+                                       run_settings const& settings,
+                                       chunk_sink* watch)
+{
+  auto shared = std::make_shared<calls>(workers.size());
+  std::vector<std::thread> threads;
+  for (std::size_t i = 0; i < workers.size(); ++i) {
+    shared->each[i].channel    = workers[i].channel;
+    shared->each[i].statements = statements[i];
+  }
+  threads.reserve(workers.size());
+  try {
+    for (std::size_t i = 0; i < workers.size(); ++i) {
+      threads.emplace_back([shared, i] { shared->run(i); });
+    }
+  } catch (...) {
+    // Some workers already run the statement and the others never will: the caller fails the
+    // cluster.
+    shared->cancel = true;
+    for (auto& started : threads) {
+      started.join();
+    }
+    throw;
+  }
+  {
+    std::lock_guard lock{running_mutex_};
+    running_ = shared;
+  }
+
+  run_outcome out;
+  auto const started = steady_clock::now();
+  std::optional<steady_clock::time_point> cancelled_at;
+  std::optional<steady_clock::time_point> killed_at;
+  // The calls that the cancel found running: their errors can be the cancel's own.
+  std::vector<bool> running_at_cancel(workers.size(), false);
+  for (;;) {
+    {
+      std::unique_lock lock{shared->mutex};
+      if (shared->changed.wait_for(lock, 100ms, [&] { return shared->remaining == 0; })) { break; }
+    }
+    auto const now = steady_clock::now();
+    if (!cancelled_at) {
+      if (watch && watch->closed()) {
+        out.cancelled = "interrupted";
+      } else if (settings.timeout_s != 0 &&
+                 now - started > std::chrono::seconds(settings.timeout_s)) {
+        out.cancelled = "timed out after " + std::to_string(settings.timeout_s) + " s";
+      } else if (shared->cancel) {
+        out.cancelled = "cancelled";
+      } else {
+        continue;
+      }
+      cancelled_at = now;
+      {
+        std::lock_guard lock{shared->mutex};
+        for (std::size_t i = 0; i < workers.size(); ++i) {
+          running_at_cancel[i] = !shared->each[i].done;
+        }
+      }
+      std::lock_guard lock{running_mutex_};
+      cancel_running(workers);
+    } else if (!killed_at && now - *cancelled_at > std::chrono::seconds(settings.grace_s)) {
+      // A spawned worker's process is the gateway's own: killing it ends the call. A registered
+      // one is left to the cluster's failure, which the next statement's restart handles.
+      killed_at = now;
+      std::lock_guard workers_lock{workers_mutex_};
+      std::lock_guard lock{shared->mutex};
+      for (uint32_t i = 0; i < workers.size(); ++i) {
+        if (shared->each[i].done) { continue; }
+        out.killed.push_back(i);
+        if (workers[i].pid > 0) { kill(workers[i].pid, SIGKILL); }
+      }
+    } else if (killed_at && now - *killed_at > 10s) {
+      break;  // the calls still stuck are abandoned
+    }
+  }
+
+  std::vector<std::shared_ptr<canceller>> cancelling;
+  {
+    std::lock_guard lock{running_mutex_};
+    running_.reset();
+    cancelling.swap(cancelling_);
+  }
+  auto const cancel_deadline = steady_clock::now() + 5s;
+  for (auto& one : cancelling) {
+    one->stop = true;
+  }
+  for (auto& one : cancelling) {
+    std::unique_lock lock{one->mutex};
+    one->finished_cv.wait_until(lock, cancel_deadline, [&] { return one->finished; });
+  }
+  std::lock_guard lock{shared->mutex};
+  out.workers.resize(workers.size());
+  for (std::size_t i = 0; i < workers.size(); ++i) {
+    auto& call               = shared->each[i];
+    out.workers[i].cancelled = running_at_cancel[i];
+    if (call.done) {
+      threads[i].join();
+      out.workers[i].result = std::move(call.result);
+      out.workers[i].error  = std::move(call.error);
+    } else {
+      threads[i].detach();
+      out.workers[i].abandoned = true;
+      out.workers[i].error     = duckdb::ErrorData(
+        duckdb::ExceptionType::IO, "worker " + std::to_string(i) + " did not answer; abandoned");
+    }
+  }
+  return out;
+}
+
+}  // namespace sirius_gateway
