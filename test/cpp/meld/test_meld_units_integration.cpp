@@ -323,6 +323,8 @@ TEST_CASE_METHOD(MeldUnitsFixture,
                  "[meld_units][integration]")
 {
   compare_without_meld("SELECT sum(l_quantity::INTEGER) FROM lineitem WHERE l_discount > 0.03");
+  compare_without_meld(
+    "SELECT l_linenumber, sum(l_quantity::INTEGER) FROM lineitem GROUP BY l_linenumber");
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
