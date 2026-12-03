@@ -101,7 +101,7 @@ struct rows_data : TableFunctionData {
 };
 
 struct run_data : TableFunctionData {
-  std::shared_ptr<sirius_gateway::worker_result> result;
+  std::shared_ptr<sirius_gateway::statement> statement;
   unique_ptr<FunctionData> Copy() const override { return make_uniq<run_data>(*this); }
 };
 
@@ -410,8 +410,9 @@ unique_ptr<FunctionData> queries_bind(ClientContext&,
   return std::move(data);
 }
 
-/// DuckDB needs the result's schema at bind time, and only worker 0's result has it, so the bind
-/// runs the statement on every worker.
+/// DuckDB needs the result's schema at bind time. The coordinator has it from its own plan of a
+/// read; for any other statement only worker 0's result has it, so the bind runs the statement on
+/// every worker.
 unique_ptr<FunctionData> run_bind(ClientContext& context,
                                   TableFunctionBindInput& input,
                                   vector<LogicalType>& types,
@@ -423,16 +424,17 @@ unique_ptr<FunctionData> run_bind(ClientContext& context,
   // Off: the statement runs as it did before the gateway had a coordinator.
   if (context.TryGetCurrentSetting("sirius_gateway_coordinator", coordinated) &&
       !coordinated.IsNull() && !coordinated.GetValue<bool>()) {
-    data->result = gateway_of(input).run(context, sql);
+    data->statement =
+      std::make_shared<sirius_gateway::whole_result>(gateway_of(input).run(context, sql));
   } else {
-    data->result = input.info->Cast<gateway_info>().coordinator.accept(context, sql);
+    data->statement = input.info->Cast<gateway_info>().coordinator.accept(context, sql);
   }
-  types = data->result->types;
-  for (auto const& name : data->result->names) {
+  types = data->statement->types();
+  for (auto const& name : data->statement->names()) {
     names.emplace_back(name);
   }
   // Quack renames repeated names on the way from a worker; the gateway's own catalog answer, with
-  // no workers, has them as written.
+  // no workers, has them as written, and so has the gateway's own plan.
   QueryResult::DeduplicateColumns(names);
   if (types.empty()) {
     types = {LogicalType::BOOLEAN};
@@ -441,15 +443,16 @@ unique_ptr<FunctionData> run_bind(ClientContext& context,
   return std::move(data);
 }
 
-void scan_run(ClientContext&, TableFunctionInput& input, DataChunk& output)
+/// A read that the gateway planned runs here, when its scan starts.
+unique_ptr<GlobalTableFunctionState> init_run(ClientContext& context, TableFunctionInitInput& input)
 {
-  auto& chunks = input.bind_data->Cast<run_data>().result->chunks;
-  auto& state  = input.global_state->Cast<scan_state>();
-  if (state.offset < chunks.size()) {
-    output.Reference(*chunks[state.offset++]);
-  } else {
-    output.SetCardinality(0);
-  }
+  input.bind_data->Cast<run_data>().statement->open(context);
+  return make_uniq<GlobalTableFunctionState>();
+}
+
+void scan_run(ClientContext& context, TableFunctionInput& input, DataChunk& output)
+{
+  input.bind_data->Cast<run_data>().statement->next(context, output);
 }
 
 void route_function(DataChunk& args, ExpressionState& state, Vector& result)
@@ -515,7 +518,9 @@ void LoadInternal(ExtensionLoader& loader)
                               {LogicalType::VARCHAR, LogicalType::INTEGER},
                               scan_rows,
                               test_worker_setup_bind));
-  loader.RegisterFunction(add("sirius_gateway_run", {LogicalType::VARCHAR}, scan_run, run_bind));
+  TableFunction run("sirius_gateway_run", {LogicalType::VARCHAR}, scan_run, run_bind, init_run);
+  run.function_info = gateway;
+  loader.RegisterFunction(run);
 
   // The Quack callback that routes each client statement:
   // SET GLOBAL quack_authorization_function = 'sirius_gateway_route'.

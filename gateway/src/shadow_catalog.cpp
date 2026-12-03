@@ -22,6 +22,7 @@ bool kept(duckdb::CatalogType type)
     case duckdb::CatalogType::MACRO_ENTRY:
     case duckdb::CatalogType::TABLE_MACRO_ENTRY:
     case duckdb::CatalogType::TYPE_ENTRY:
+    case duckdb::CatalogType::SEQUENCE_ENTRY:
     case duckdb::CatalogType::SCHEMA_ENTRY:
     case duckdb::CatalogType::SECRET_ENTRY: return true;
     default: return false;
@@ -128,6 +129,8 @@ bind_result shadow_catalog::bind(std::string const& sql)
         bound.names.push_back(name.GetIdentifierName());
       }
       bound.read_only = planner.properties.IsReadOnly();
+      bound.returns_rows =
+        planner.properties.return_type == duckdb::StatementReturnType::QUERY_RESULT;
       out.bound = std::move(bound);
     });
   } catch (std::exception& e) {

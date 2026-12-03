@@ -1,8 +1,16 @@
 #include "coordinator.hpp"
 
+#include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/main/query_result_stream.hpp"
+
 #include <algorithm>
+#include <chrono>
+#include <thread>
 
 namespace sirius_gateway {
+
+using std::chrono::steady_clock;
+using namespace std::chrono_literals;
 
 char const* to_string(phase at)
 {
@@ -32,6 +40,13 @@ void client_sink::take(std::unique_ptr<duckdb::QueryResult> taken)
 
 bool client_sink::closed() { return context_.IsInterrupted(); }
 
+void whole_result::open(duckdb::ClientContext&) { offset_ = 0; }
+
+void whole_result::next(duckdb::ClientContext&, duckdb::DataChunk& out)
+{
+  if (offset_ < result_->chunks.size()) { out.Reference(*result_->chunks[offset_++]); }
+}
+
 /// Shows the statement in queries() from its arrival: among the live ones until it ends, then
 /// among the ended ones.
 class coordinator::record {
@@ -42,19 +57,8 @@ class coordinator::record {
     arrival_ = owner_.arrivals_++;
     owner_.live_.emplace(arrival_, row());
   }
-  ~record()
-  {
-    // Left by an exception before the statement ended: the client interrupted it in the queue, or
-    // no workers could run it.
-    if (q_.at != phase::done && q_.at != phase::failed && q_.at != phase::cancelled) {
-      q_.at = phase::failed;
-    }
-    constexpr std::size_t kept = 32;
-    std::lock_guard lock{owner_.mutex_};
-    owner_.live_.erase(arrival_);
-    owner_.ended_.push_front(row());
-    if (owner_.ended_.size() > kept) { owner_.ended_.pop_back(); }
-  }
+  /// A statement that is dropped before its end: the client left a result that it had not read.
+  ~record() { end(failure::cancelled); }
 
   void move(phase at)
   {
@@ -63,12 +67,20 @@ class coordinator::record {
     owner_.live_[arrival_] = row();
   }
 
+  /// The statement's end; a second end changes nothing.
   void end(failure why)
   {
-    q_.why = why;
-    q_.at  = why == failure::none        ? phase::done
-             : why == failure::cancelled ? phase::cancelled
-                                         : phase::failed;
+    if (ended_) { return; }
+    ended_                     = true;
+    q_.why                     = why;
+    q_.at                      = why == failure::none        ? phase::done
+                                 : why == failure::cancelled ? phase::cancelled
+                                                             : phase::failed;
+    constexpr std::size_t kept = 32;
+    std::lock_guard lock{owner_.mutex_};
+    owner_.live_.erase(arrival_);
+    owner_.ended_.push_front(row());
+    if (owner_.ended_.size() > kept) { owner_.ended_.pop_back(); }
   }
 
   /// Whether a statement that arrived before this one, and has not ended, may change what this
@@ -90,56 +102,260 @@ class coordinator::record {
   coordinator& owner_;
   query& q_;
   bool changes_;
+  bool ended_            = false;
   std::uint64_t arrival_ = 0;
 };
 
-std::optional<duckdb::ErrorData> coordinator::bind(query& q, log_position& stood)
-{
-  std::lock_guard lock{shadow_mutex_};
-  stood      = shadow_.sync(gateway_.ddl_log_from(shadow_.at()));
-  auto found = shadow_.bind(q.sql);
-  q.bound    = std::move(found.bound);
-  q.unbound  = found.error ? found.error->Message() : std::string{};
-  return found.refuses ? std::move(found.error) : std::nullopt;
-}
+/// A statement from accept() to its end. A read that the gateway planned outlives accept(): it
+/// runs when its result is opened, is the sink of its own run, and holds the turn until its rows
+/// are read.
+class coordinator::accepted final : public statement, private chunk_sink {
+ public:
+  accepted(coordinator& owner, std::string const& sql)
+    : owner_(owner), q_{0, sql}, shown_(owner, q_)
+  {
+  }
+  ~accepted() override { finish(failure::cancelled); }
 
-std::shared_ptr<worker_result> coordinator::accept(duckdb::ClientContext& context,
-                                                   std::string const& sql)
-{
-  query q;
-  q.sql = sql;
-  record shown{*this, q};
-  try {
-    refuse_several_statements(sql);
-    log_position stood;
-    auto refusal = bind(q, stood);
-    // A statement ahead may define what this one lacks, so only the turn can tell.
-    if (refusal && !shown.behind_a_change()) { refusal->Throw(); }
-    if (q.bound) { shown.move(phase::bound); }
-    gateway_.wait_for_workers(context, sql);
-    shown.move(phase::queued);
-    gateway_state::turn turn{gateway_, context};
+  /// Binds and plans the statement, and runs it unless it is a read that can wait for open().
+  /// @return Its whole result if it ran; null if it waits.
+  std::shared_ptr<worker_result> admit(duckdb::ClientContext& context)
+  {
+    std::shared_ptr<worker_result> whole;
+    guarded([&] {
+      refuse_several_statements(q_.sql);
+      refusal_ = bind();
+      // A statement ahead may define what this one lacks, so only the turn can tell.
+      if (refusal_ && !shown_.behind_a_change()) { refusal_->Throw(); }
+      // A statement that changes state must run to its end whatever the client does with its
+      // result, and a catalog read may run with GPU execution off, which is turned on again
+      // on the same session. A NULL type is one the gateway cannot know: a variable that only
+      // the workers have set.
+      streamed_ = !refusal_ && q_.planned && q_.planned->read_only && q_.planned->returns_rows &&
+                  !reads_only_catalog(q_.sql) &&
+                  std::none_of(q_.planned->types.begin(), q_.planned->types.end(), [](auto& type) {
+                    return type.id() == duckdb::LogicalTypeId::SQLNULL;
+                  });
+      if (streamed_) {
+        types_ = q_.planned->types;
+        names_ = q_.planned->names;
+        return;
+      }
+      client_sink out{context};
+      run(context, out);
+      finish(failure::none);
+      whole = std::move(out.result);
+    });
+    return whole;
+  }
+
+  duckdb::vector<duckdb::LogicalType> const& types() const override { return types_; }
+  std::vector<std::string> const& names() const override { return names_; }
+
+  void open(duckdb::ClientContext& context) override
+  {
+    if (opened_) {
+      throw duckdb::InvalidInputException(
+        "this result was read already: the gateway passes it on as worker 0 sends it, and "
+        "keeps no copy");
+    }
+    opened_ = true;
+    guarded([&] {
+      client_ = &context;
+      run(context, *this);
+      if (!rows_) {
+        finish(failure::statement_error);
+        throw duckdb::IOException(
+          "query %d: worker 0's result cannot be read: %s", q_.number, unread_);
+      }
+      if (rows_->ColumnCount() != types_.size()) {
+        auto const columns = rows_->ColumnCount();
+        finish(failure::statement_error);
+        throw duckdb::IOException(
+          "query %d: worker 0 returned %d columns where the gateway planned %d: the gateway's "
+          "copy of the catalog is not the workers'",
+          q_.number,
+          columns,
+          types_.size());
+      }
+    });
+  }
+
+  void next(duckdb::ClientContext& context, duckdb::DataChunk& out) override
+  {
+    if (!rows_) { return; }
+    guarded([&] {
+      auto const timeout = std::chrono::seconds(q_.settings.timeout_s);
+      for (std::chrono::microseconds wait = 50us;;) {
+        duckdb::unique_ptr<duckdb::DataChunk> chunk;
+        auto const state = rows_->TryFetch(chunk);
+        if (state == duckdb::QueryResultState::READY) {
+          if (chunk->size() == 0) { continue; }
+          emit(context, *chunk, out);
+          return;
+        }
+        if (state == duckdb::QueryResultState::FINISHED) {
+          finish(failure::none);
+          return;
+        }
+        if (state == duckdb::QueryResultState::EXECUTION_ERROR) {
+          auto const broke = owner_.gateway_.stream_broke(q_, rows_->GetErrorObject());
+          finish(broke.why);
+          broke.error->Throw();
+        }
+        // No chunk yet. The run's own cancel ladder has ended, so the client and the timeout
+        // are watched here.
+        if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
+        if (q_.settings.timeout_s != 0 && steady_clock::now() - started_ > timeout) {
+          finish(failure::cancelled);
+          throw duckdb::IOException("query %d: timed out after %d s, while its result was read",
+                                    q_.number,
+                                    q_.settings.timeout_s);
+        }
+        std::this_thread::sleep_for(wait);
+        wait = std::min<std::chrono::microseconds>(wait * 2, 5ms);
+      }
+    });
+  }
+
+ private:
+  bool lazy() const override { return true; }
+  void take(std::unique_ptr<duckdb::QueryResult> result) override
+  {
+    try {
+      rows_ = std::make_unique<duckdb::QueryResultStream<>>(
+        duckdb::unique_ptr<duckdb::QueryResult>(result.release()));
+    } catch (std::exception& e) {
+      unread_ = duckdb::ErrorData(e).RawMessage();
+    }
+  }
+  bool closed() override { return client_->IsInterrupted(); }
+
+  /// Binds the statement as the DDL log now stands, and plans it if it binds.
+  /// @return The error, if the statement is one that every worker would refuse.
+  std::optional<duckdb::ErrorData> bind()
+  {
+    auto found = owner_.bind(q_.sql, stood_);
+    q_.planned.reset();
+    q_.unbound = found.error ? found.error->Message() : std::string{};
+    if (found.bound) {
+      q_.planned = plan(std::move(*found.bound), q_.sql);
+      shown_.move(phase::bound);
+    }
+    return found.refuses ? std::move(found.error) : std::nullopt;
+  }
+
+  /// Queues the statement, takes the turn and runs it on the workers; throws its error.
+  void run(duckdb::ClientContext& context, chunk_sink& out)
+  {
+    owner_.gateway_.wait_for_workers(context, q_.sql);
+    shown_.move(phase::queued);
+    turn_ = std::make_unique<gateway_state::turn>(owner_.gateway_, context);
     // The statements that were ahead are in the DDL log now: if it changed, so may have what
     // this one binds to.
-    if (gateway_.ddl_log_end() != stood) { refusal = bind(q, stood); }
-    if (refusal) { refusal->Throw(); }
-    shown.move(phase::running);
-    client_sink out{context};
-    auto const ran = gateway_.run_locked(context, q, false, out);
-    shown.end(ran.why);
-    if (ran.error) { ran.error->Throw(); }
-    return out.result;
-  } catch (duckdb::InterruptException&) {
-    shown.end(failure::cancelled);
-    throw;
-  } catch (...) {
-    // Thrown, not returned as a verdict: the gateway refused it, no workers could run it, or the
-    // cluster failed right after it ran.
-    if (q.why == failure::none) {
-      shown.end(q.attempts == 0 ? failure::refused : failure::worker_lost);
+    if (owner_.gateway_.ddl_log_end() != stood_) { refusal_ = bind(); }
+    if (refusal_) { refusal_->Throw(); }
+    shown_.move(phase::running);
+    started_       = steady_clock::now();
+    auto const ran = owner_.gateway_.run_locked(context, q_, false, out);
+    if (ran.error) {
+      finish(ran.why);
+      ran.error->Throw();
     }
-    throw;
   }
+
+  /// Moves @p chunk into @p out, cast to the types the client was told if worker 0 sent others:
+  /// the gateway plans without the workers' own settings and variables.
+  void emit(duckdb::ClientContext& context, duckdb::DataChunk& chunk, duckdb::DataChunk& out)
+  {
+    if (chunk.GetTypes() == types_) {
+      out.Move(chunk);
+      return;
+    }
+    for (duckdb::idx_t column = 0; column < types_.size(); ++column) {
+      duckdb::VectorOperations::Cast(context, chunk.data[column], out.data[column], chunk.size());
+    }
+    out.SetChildCardinality(chunk.size());
+  }
+
+  /// The statement's end; a second end changes nothing.
+  void finish(failure why)
+  {
+    if (rows_ && why != failure::none) {
+      // Closing a result that was not read to its end asks worker 0 to cancel it. A worker that
+      // does not answer must not hold the turn meanwhile.
+      try {
+        std::thread([rows = std::move(rows_)]() mutable { rows.reset(); }).detach();
+      } catch (std::exception&) {  // no thread: closed here, as rows_ is reset below
+      }
+    }
+    rows_.reset();
+    shown_.end(why);
+    turn_.reset();
+  }
+
+  /// Runs @p body; an exception that leaves it ends the statement.
+  template <class Body>
+  void guarded(Body&& body)
+  {
+    try {
+      body();
+    } catch (duckdb::InterruptException&) {
+      finish(failure::cancelled);
+      throw;
+    } catch (...) {
+      // Thrown, not given as a verdict: the gateway refused it, no workers could run it, or the
+      // cluster failed right after it ran.
+      finish(q_.attempts == 0 ? failure::refused : failure::worker_lost);
+      throw;
+    }
+  }
+
+  coordinator& owner_;
+  query q_;
+  record shown_;
+  /// The DDL log position of the last bind.
+  log_position stood_;
+  /// The gateway's refusal, held until the turn if a statement ahead may lift it.
+  std::optional<duckdb::ErrorData> refusal_;
+  bool streamed_ = false;
+  bool opened_   = false;
+  duckdb::vector<duckdb::LogicalType> types_;
+  std::vector<std::string> names_;
+  std::unique_ptr<gateway_state::turn> turn_;
+  duckdb::ClientContext* client_ = nullptr;
+  steady_clock::time_point started_;
+  /// Worker 0's result while it is read; `unread_` says why it could not be opened.
+  std::unique_ptr<duckdb::QueryResultStream<>> rows_;
+  std::string unread_;
+};
+
+bind_result coordinator::bind(std::string const& sql, log_position& stood)
+{
+  std::lock_guard lock{shadow_mutex_};
+  stood = shadow_.sync(gateway_.ddl_log_from(shadow_.at()));
+  return shadow_.bind(sql);
+}
+
+planned_query coordinator::plan(bound_statement bound, std::string const& sql)
+{
+  planned_query planned;
+  // The parser's answer stands; the bind adds what only it can see, such as a nextval().
+  planned.read_only    = bound.read_only && !changes_state(sql);
+  planned.returns_rows = bound.returns_rows;
+  planned.types        = std::move(bound.types);
+  planned.names        = std::move(bound.names);
+  return planned;
+}
+
+std::shared_ptr<statement> coordinator::accept(duckdb::ClientContext& context,
+                                               std::string const& sql)
+{
+  auto taken = std::make_shared<accepted>(*this, sql);
+  if (auto whole = taken->admit(context)) {
+    return std::make_shared<whole_result>(std::move(whole));
+  }
+  return taken;
 }
 
 std::vector<query_status> coordinator::queries()

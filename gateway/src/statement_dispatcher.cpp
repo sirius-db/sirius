@@ -26,6 +26,8 @@ struct statement_dispatcher::calls {
     std::vector<std::string> statements;
     std::unique_ptr<duckdb::QueryResult> result;
     std::optional<duckdb::ErrorData> error;
+    /// The last statement is submitted, not run to its end: its result is read as a stream.
+    bool lazy = false;
     bool done = false;  // under mutex
   };
   explicit calls(std::size_t workers) : each(workers), remaining(workers) {}
@@ -68,7 +70,8 @@ void statement_dispatcher::calls::run(std::size_t index)
                                   "cancelled before this worker started it");
         break;
       }
-      result = call.channel->Query(sql);
+      result = call.lazy && &sql == &call.statements.back() ? call.channel->Submit(sql)
+                                                            : call.channel->Query(sql);
       if (result->HasError()) {
         error = result->GetErrorObject();
         break;
@@ -126,8 +129,11 @@ run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, ch
   // is still everyone's.
   if (q.settings.on_cpu) { statements.push_back("SET gpu_execution = false"); }
   statements.push_back(q.sql);
-  auto ran = send(
-    workers, std::vector<std::vector<std::string>>(workers.size(), statements), q.settings, &out);
+  auto ran = send(workers,
+                  std::vector<std::vector<std::string>>(workers.size(), statements),
+                  q.settings,
+                  &out,
+                  out.lazy());
   // Not after a kill: the cluster is failed then, and the restore would wait behind the call
   // that is stuck.
   if (q.settings.on_cpu && ran.killed.empty()) {
@@ -181,9 +187,11 @@ void statement_dispatcher::cancel_running(std::vector<worker>& workers)
 run_outcome statement_dispatcher::send(std::vector<worker>& workers,
                                        std::vector<std::vector<std::string>> const& statements,
                                        run_settings const& settings,
-                                       chunk_sink* watch)
+                                       chunk_sink* watch,
+                                       bool lazy)
 {
-  auto shared = std::make_shared<calls>(workers.size());
+  auto shared          = std::make_shared<calls>(workers.size());
+  shared->each[0].lazy = lazy;
   std::vector<std::thread> threads;
   for (std::size_t i = 0; i < workers.size(); ++i) {
     shared->each[i].channel    = workers[i].channel;
