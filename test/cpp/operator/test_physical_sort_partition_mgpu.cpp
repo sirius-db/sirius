@@ -353,8 +353,6 @@ TEST_CASE("SORT_PARTITION cuts batches on every GPU at the boundaries SORT_SAMPL
   CHECK(sample_op.num_boundary_rows() == 0);
 }
 
-// Behind a range exchange a task takes several sorted pieces: each range gets their rows as one
-// sorted run, not one slice per piece.
 TEST_CASE("SORT_PARTITION spreads a key value that fills several ranges over those ranges",
           "[operator][order][sort_partition]")
 {
@@ -440,7 +438,7 @@ TEST_CASE("SORT_PARTITION spreads a key value that fills several ranges over tho
     seen.insert(seen.end(), keys.begin(), keys.end());
   }
   REQUIRE(seen == all_keys);
-  // Half of the rows share one key, which three boundaries repeat. Cut at its first row alone,
+  // Half of the rows share one key, which four boundaries repeat. Cut at its first row alone,
   // one range would hold that half; spread, it fills three ranges of a sixth each.
   CHECK(frequent_ranges == 3);
   CHECK(largest <= all_keys.size() / 4);
@@ -448,6 +446,8 @@ TEST_CASE("SORT_PARTITION spreads a key value that fills several ranges over tho
   partition_op.on_finalize_operator();
 }
 
+// Behind a range exchange a task takes several sorted pieces: each range gets their rows as one
+// sorted run, not one slice per piece.
 TEST_CASE("SORT_PARTITION sorts the slices of several batches into one run per range",
           "[operator][order][sort_partition]")
 {
