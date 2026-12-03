@@ -212,6 +212,14 @@ expression_evaluator::expression_evaluator(
 {
 }
 
+bool expression_evaluator::joins_ast(std::size_t ast_op_count, evaluation_mode mode) const noexcept
+{
+  if (mode == evaluation_mode::AST) { return true; }
+  if (ast_op_count < _min_ast_size) { return false; }
+  return _policy.strategy != expression_evaluator_strategy::AST_JIT ||
+         ast_op_count <= max_ast_jit_op_count;
+}
+
 std::unique_ptr<cudf::column> expression_evaluator::evaluate_ast(expr_ref root_expr)
 {
   std::vector<cudf::column_view> combined_column_views;

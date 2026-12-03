@@ -7,7 +7,7 @@
 
 pub mod handles;
 
-/// Raw configuration bindings to the public C ABI.
+/// Raw configuration and plan construction bindings to the public C ABI.
 pub mod c_api;
 
 #[doc(hidden)]

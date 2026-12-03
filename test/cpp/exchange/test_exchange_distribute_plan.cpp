@@ -116,14 +116,12 @@ class physical_planner : public sirius::planner::sirius_physical_plan_generator 
 };
 
 /// Tables `big` and `big2` (100,000 rows each), `huge` (1,000,000) and `small` (10 rows), with
-/// columns k and v, as Parquet files planned through read_parquet, and one-process plans of SQL
-/// over them.
-struct fixture {
+/// columns k and v, as Parquet files behind views of one Sirius database.
+struct tables {
   sirius::test::scratch_dir scratch{"distribute_plan"};
   std::unique_ptr<sirius::test::shared_test_env> env;
-  std::unique_ptr<duckdb::Connection> con;
 
-  fixture()
+  tables()
   {
     pause_shared_envs();
     auto const config = scratch.path() / "sirius.yaml";
@@ -139,13 +137,12 @@ struct fixture {
         REQUIRE_FALSE(r->HasError());
       }
     }
-    env = std::make_unique<sirius::test::shared_test_env>(config);
-    con = std::make_unique<duckdb::Connection>(env->make_connection());
-    REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
+    env      = std::make_unique<sirius::test::shared_test_env>(config);
+    auto con = env->make_connection();
     for (auto const* name : {"big", "big2", "huge", "small"}) {
       REQUIRE_FALSE(con
-                      ->Query(std::string{"CREATE VIEW "} + name +
-                              " AS SELECT * FROM read_parquet(" + path(name) + ")")
+                      .Query(std::string{"CREATE VIEW "} + name +
+                             " AS SELECT * FROM read_parquet(" + path(name) + ")")
                       ->HasError());
     }
   }
@@ -178,6 +175,36 @@ struct fixture {
   [[nodiscard]] std::string path(std::string const& name) const
   {
     return sirius::test::sql_literal((scratch.path() / (name + ".parquet")).string());
+  }
+};
+
+/// The tables of the running test case. Its sections only plan over them, so they are built for
+/// the first section and kept for the others; they go when the case ends, before any other test
+/// opens a database.
+std::unique_ptr<tables> case_tables;
+
+struct drop_case_tables : Catch::EventListenerBase {
+  using EventListenerBase::EventListenerBase;
+  void testCaseEnded(Catch::TestCaseStats const&) override { case_tables.reset(); }
+};
+CATCH_REGISTER_LISTENER(drop_case_tables)
+
+tables& tables_of_this_case()
+{
+  if (!case_tables) { case_tables = std::make_unique<tables>(); }
+  return *case_tables;
+}
+
+/// A connection of its own to the test case's tables, so what a section sets ends with the
+/// section, and one-process plans of SQL over them.
+struct fixture {
+  tables& shared;
+  std::unique_ptr<duckdb::Connection> con;
+
+  fixture() : shared(tables_of_this_case())
+  {
+    con = std::make_unique<duckdb::Connection>(shared.env->make_connection());
+    REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
   }
 
   plan lowered(std::string const& sql)

@@ -19,7 +19,7 @@ def main():
     parser.add_argument(
         "--released",
         action="store_true",
-        help="the extension is a release build: it must register no distributed setting",
+        help="the extension is a release build: it must register no distributed setting or function",
     )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sirius-v2-smoke-") as directory:
@@ -35,6 +35,8 @@ CALL enable_logging(storage='stdout');
 SET gpu_execution = false;
 SELECT 'distributed settings: ' || count(*) FROM duckdb_settings()
 WHERE name LIKE 'sirius_exchange%' OR name = 'sirius_distributed_query_id';
+SELECT 'distributed functions: ' || count(DISTINCT function_name) FROM duckdb_functions()
+WHERE function_name LIKE 'sirius_worker_%';
 CREATE TABLE numbers AS SELECT i::BIGINT AS id FROM range(100000) t(i);
 CHECKPOINT;
 COPY numbers TO {literal(parquet)} (FORMAT PARQUET, COMPRESSION ZSTD);
@@ -46,6 +48,7 @@ SELECT SUM(id) FROM read_parquet({literal(parquet)}) WHERE id > 10;
         print(sql, file=sys.stderr, flush=True)
         results = completed = 0
         distributed_settings = None
+        distributed_functions = None
         # Check known sums and GPU completions; forward diagnostics as they arrive.
         expected = str(sum(range(11, 100000)))
         with subprocess.Popen(
@@ -71,15 +74,18 @@ SELECT SUM(id) FROM read_parquet({literal(parquet)}) WHERE id > 10;
                 completed += "Transparent GPU execution: query completed" in line
                 if line.startswith("distributed settings: "):
                     distributed_settings = int(line.split(": ")[1])
+                if line.startswith("distributed functions: "):
+                    distributed_functions = int(line.split(": ")[1])
             if process.wait():
                 raise RuntimeError(f"DuckDB exited {process.returncode}")
         if results != 2 or completed != 2:
             raise AssertionError(
                 f"Expected 2 correct results and 2 GPU executions; got {results} and {completed}"
             )
-        if args.released and distributed_settings != 0:
+        if args.released and (distributed_settings != 0 or distributed_functions != 0):
             raise AssertionError(
-                f"A release build registers {distributed_settings} distributed settings; expected 0"
+                f"A release build registers {distributed_settings} distributed settings and "
+                f"{distributed_functions} distributed functions; expected 0 of each"
             )
         print("Passed native and Parquet GPU smoke checks", file=sys.stderr)
 
