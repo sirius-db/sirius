@@ -36,7 +36,7 @@ SET gpu_execution = false;
 SELECT 'distributed settings: ' || count(*) FROM duckdb_settings()
 WHERE name LIKE 'sirius_exchange%' OR name = 'sirius_distributed_query_id';
 SELECT 'distributed functions: ' || count(DISTINCT function_name) FROM duckdb_functions()
-WHERE function_name IN ('sirius_worker_info', 'sirius_worker_exit');
+WHERE function_name LIKE 'sirius_worker_%';
 CREATE TABLE numbers AS SELECT i::BIGINT AS id FROM range(100000) t(i);
 CHECKPOINT;
 COPY numbers TO {literal(parquet)} (FORMAT PARQUET, COMPRESSION ZSTD);

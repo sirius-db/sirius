@@ -317,8 +317,8 @@ return a wrong answer.
 
 Every Sirius build includes the NIXL fabric (NIXL with its UCX backend, built with Sirius), so a
 distributed query needs no extra build option or runtime path. A released extension is the
-exception: it leaves out the settings of distributed execution. One command builds Sirius and the
-[gateway](distributed-gateway.md):
+exception: it leaves out the settings and functions of distributed execution. One command builds
+Sirius and the [gateway](distributed-gateway.md):
 
 ```bash
 pixi run build-distributed

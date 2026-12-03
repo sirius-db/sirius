@@ -17,7 +17,8 @@ file(
   ${PROJECT_SOURCE_DIR}/include/*.h
   ${PROJECT_SOURCE_DIR}/include/*.hpp)
 foreach(_source IN LISTS _sirius_sources)
-  if(NOT _source IN_LIST _sirius_release_sources)
+  # EXISTS skips a dangling link, such as an editor's lock file.
+  if(EXISTS ${_source} AND NOT _source IN_LIST _sirius_release_sources)
     file(
       STRINGS ${_source} _reads
       LIMIT_COUNT 1
