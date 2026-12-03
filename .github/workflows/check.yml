@@ -48,6 +48,8 @@ jobs:
         uses: dtolnay/rust-toolchain@0c5191052c6bf2ba7dee1704a526ce23acd9a454 # miri
       - name: Check public Rust ownership with Miri
         run: cargo miri test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys --test miri
+      - name: Check wasm-bindgen versions
+        run: pixi run --locked -e browser bash scripts/build_quent_browser.sh --check-versions
       - name: Lint telemetry browser WASM build
         run: pixi run --locked -e browser cargo clippy --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-browser --target wasm32-unknown-unknown -- -D warnings
       - name: Lint telemetry browser native targets
