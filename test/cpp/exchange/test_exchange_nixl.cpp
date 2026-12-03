@@ -418,7 +418,8 @@ TEST_CASE("a NIXL fabric refuses a peer whose frames are another size", "[exchan
   auto const peers   = two_free_peers();
   auto const connect = [&](worker_t worker, std::uint32_t frames, std::size_t frame_bytes) {
     nixl_fabric::config cfg{worker, peers};
-    cfg.connect_timeout = std::chrono::seconds{10};
+    // Long enough for the other worker's backends to come up, which is when its hello arrives.
+    cfg.connect_timeout = std::chrono::seconds{3};
     frame_ring send(frames, frame_bytes);
     frame_ring recv(frames, frame_bytes);
     try {
