@@ -1703,6 +1703,7 @@ void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slo
       op_params.sort_sample_bytes,
       op_params.max_sort_partition_bytes,
       op_params.max_sort_partition_memory_fraction);
+    sample->set_split_equal_keys(true);
     auto* sample_ptr = sample.get();
     auto key_sample  = duckdb::make_uniq<sirius::op::sirius_physical_sort_key_sample>(
       order_ptr, sample_ptr->key_sample());

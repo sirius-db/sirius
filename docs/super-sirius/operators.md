@@ -659,6 +659,7 @@ Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE â†
 - `get_next_task_input_data()` (overridden) claims one waiting batch for the boundary task and moves the state to `SCHEDULED`.
 - The boundary task's peak is set by the key rows of the whole input, not by its one batch. Its input therefore excludes the task from the pipeline's memory history (`operator_data::exclude_from_memory_history()`): `no_history_peak_memory_estimate()` sizes the task (twice its batch plus twice the kept key rows, which are on the GPU copied and merged), and the task's peak is not recorded, so the later one-batch tasks are not sized by it.
 - `execute()` copies the kept key rows to its GPU, merges them, computes boundaries, and moves to `DONE`. Range sizing uses measured input when upstream is finished, otherwise the runtime byte estimate when available, then the planner estimate. It also caps expected rows per range at half cuDF's column limit. If a GPU allocation throws (e.g. OOM), the state stays `SCHEDULED`, the key rows stay, and the rescheduled task retries with the same input, preventing a duplicate boundary task.
+- For a local `ORDER BY`, each boundary also records the fraction of sampled rows equal to its full sort key that precede it. The switch is off by default; the `ORDER BY` planner enables it. Repeated boundary keys are retained because their fractions can identify different cuts within the same key. Distributed boundary hooks carry no fractions.
 - Once `DONE`, the operator falls back to default scheduling and passes through remaining batches unchanged.
 - Counting repeated boundaries is best-effort: a GPU allocation failure or a retryable CUDA launch error records `repeated_boundaries=unavailable` and keeps the completed boundaries. The task is not retried for it, because the distributed hook rejects a second run and the query would fail. Any other error propagates.
 
@@ -666,12 +667,17 @@ Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE â†
 **File:** `src/op/sirius_physical_sort_partition.hpp`
 
 Range-partitions data according to boundaries computed by SORT_SAMPLE. Links to the sample operator via `_sample_op`.
+With a positive equal-key fraction, it cuts within matching rows in each sorted batch. A fixed
+hash of the batch ID supplies a reproducible rounding offset, spreading small batches across
+ranges. With no positive fractions, it uses the existing lower-bound cut. Splitting requires
+boundaries containing every sort key; it preserves key order but may change the order among ties.
 
 Each range slice is published to its original repository partition, retaining indices even when
 intermediate ranges are empty. A FULL barrier separates SORT_PARTITION from MERGE_SORT.
 The operator counts rows, data bytes, and slices per range when `sink()` publishes each slice.
 At finalization, `Sort ranges:` logs the claimed input batch count, sample size, key-row
-count, stride, target and observed range sizes, while
+count, stride, whether equal-key splitting is enabled, the number of boundaries with positive
+fractions, target and observed range sizes, while
 `Sort range sizes:` lists each range's row and byte counts at DEBUG level.
 
 ### `sirius_physical_merge_sort` â€” `MERGE_SORT`
