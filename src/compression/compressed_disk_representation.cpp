@@ -19,6 +19,8 @@
 #include <log/logging.hpp>
 
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <system_error>
 #include <utility>
 
@@ -71,6 +73,20 @@ std::unique_ptr<cucascade::idata_representation> compressed_disk_representation:
 {
   return std::unique_ptr<cucascade::idata_representation>(new compressed_disk_representation(
     get_memory_space(), _file, _header_bytes, _compressed_bytes, _uncompressed_bytes, _num_rows));
+}
+
+void compressed_disk_representation::announce_payload_read(
+  std::weak_ptr<compression::resident_payload_read> read) const
+{
+  std::lock_guard lock{_payload_read_mutex};
+  _payload_read = std::move(read);
+}
+
+std::shared_ptr<compression::resident_payload_read>
+compressed_disk_representation::take_payload_read() const
+{
+  std::lock_guard lock{_payload_read_mutex};
+  return std::exchange(_payload_read, {}).lock();
 }
 
 }  // namespace sirius

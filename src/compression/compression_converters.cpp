@@ -391,11 +391,16 @@ std::unique_ptr<cucascade::idata_representation> decompress_disk_to_gpu(
   auto const& rep   = source.cast<compressed_disk_representation>();
   auto const& space = gpu_decode_space(target_memory_space, "disk-to-GPU decompression", stream);
   rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{space.get_device_id()}};
-  auto ctx = compression::detail::spill_context(rep.get_memory_space());
+  // A read of the payload that the task started ahead of this decode. Its buffer is ordered on
+  // the stream it was allocated on, so a decode on another stream reads the file itself.
+  auto read_ahead = rep.take_payload_read();
+  if (read_ahead != nullptr && !read_ahead->started_on(stream)) { read_ahead.reset(); }
+  auto ctx = read_ahead != nullptr ? read_ahead->context()
+                                   : compression::detail::spill_context(rep.get_memory_space());
   if (!ctx->supports_device_read()) {
     throw std::logic_error("compressed spill: DISK context cannot read device memory");
   }
-  auto object = ctx->open_io_object(rep.path());
+  auto object = read_ahead != nullptr ? read_ahead->object() : ctx->open_io_object(rep.path());
   std::vector<std::uint8_t> header(rep.header_bytes());
   // Cache-unaware primitives: spill files must not populate or be served by a scan cache.
   compression::detail::check_spill_bytes(
@@ -409,8 +414,10 @@ std::unique_ptr<cucascade::idata_representation> decompress_disk_to_gpu(
   // follows. Without the memory for it the buffers are read one by one, as before.
   std::shared_ptr<simpatico::payload_source> resident;
   try {
-    resident = compression::load_resident_payload(
-      rep, *ctx, *object, stream, rmm::mr::get_current_device_resource_ref());
+    resident = read_ahead != nullptr
+                 ? read_ahead->get()
+                 : compression::load_resident_payload(
+                     rep, *ctx, *object, stream, rmm::mr::get_current_device_resource_ref());
   } catch (std::bad_alloc const& e) {
     static_cast<void>(cudaGetLastError());
     SIRIUS_LOG_DEBUG(

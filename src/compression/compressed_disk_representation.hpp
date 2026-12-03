@@ -25,9 +25,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace sirius {
+
+namespace compression {
+class resident_payload_read;
+}  // namespace compression
 
 /**
  * @brief DISK-tier idata_representation backed by a Simpatico-compressed .hpln file.
@@ -82,6 +87,13 @@ class compressed_disk_representation : public simpatico_compressed_representatio
 
   [[nodiscard]] std::int64_t num_rows() const noexcept override { return _num_rows; }
 
+  /// Announces a read of this file's payload that was started ahead of its decode. The
+  /// representation does not own the read: one whose starter dropped it is not found.
+  void announce_payload_read(std::weak_ptr<compression::resident_payload_read> read) const;
+
+  /// The announced read, if its starter still holds it. The announcement is consumed.
+  [[nodiscard]] std::shared_ptr<compression::resident_payload_read> take_payload_read() const;
+
  private:
   /// Deletes the file when the last owner goes away.
   struct owned_file {
@@ -104,6 +116,8 @@ class compressed_disk_representation : public simpatico_compressed_representatio
   std::size_t _compressed_bytes;
   std::size_t _uncompressed_bytes;
   std::int64_t _num_rows;
+  mutable std::mutex _payload_read_mutex;
+  mutable std::weak_ptr<compression::resident_payload_read> _payload_read;
 };
 
 }  // namespace sirius

@@ -16,6 +16,8 @@
 
 #include "op/sirius_physical_operator.hpp"
 
+#include "compression/compressed_disk_representation.hpp"
+#include "compression/compressed_payload_sources.hpp"
 #include "compression/spill_compression.hpp"
 #include "cucascade/utils/overloaded.hpp"
 #include "data/data_batch_utils.hpp"
@@ -26,17 +28,108 @@
 #include "sirius/exception.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
+#include <rmm/cuda_device.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+
+#include <cuda_runtime_api.h>
+
 #include <cucascade/data/data_batch.hpp>
 
 #include <algorithm>
+#include <deque>
 #include <memory>
+#include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace sirius {
 namespace op {
+
+namespace {
+
+/// Device bytes of the payload reads that a task keeps ahead of the batch it converts.
+constexpr std::size_t kPayloadReadAheadBytes = std::size_t{1} << 30;
+
+/**
+ * @brief Starts the disk reads of a task's spilled input batches ahead of their conversion.
+ *
+ * A task converts its input batches to the GPU one by one, and the conversion of a compressed
+ * disk batch waits for its own file. With a group of many spilled batches the task then spends
+ * its load waiting for one file at a time. Here the files of the next batches are read while
+ * the current batch is decoded; a conversion finds its read through the batch's representation
+ * (compressed_disk_representation::take_payload_read). A read that no conversion collected ends
+ * with this object.
+ */
+class payload_read_ahead {
+ public:
+  /// @param space  The GPU memory space the batches are converted to; nullptr or another tier
+  ///               starts no read.
+  payload_read_ahead(std::span<const std::shared_ptr<::cucascade::data_batch>> batches,
+                     const ::cucascade::memory::memory_space* space,
+                     ::cuda::stream_ref stream)
+    : _batches(batches),
+      _space(space),
+      _stream(stream),
+      _enabled(space != nullptr && space->get_tier() == ::cucascade::memory::Tier::GPU)
+  {
+  }
+
+  /// Call before the conversion of the batch at @p position: starts the reads of that batch and
+  /// of the ones after it, up to the byte limit.
+  void advance_to(std::size_t position)
+  {
+    while (!_reads.empty() && _reads.front().position < position) {
+      _bytes -= _reads.front().read->bytes();
+      _reads.pop_front();
+    }
+    _next = std::max(_next, position);
+    while (_enabled && _next < _batches.size() && _bytes < kPayloadReadAheadBytes) {
+      start(_next++);
+    }
+  }
+
+ private:
+  struct started_read {
+    std::size_t position;
+    std::shared_ptr<compression::resident_payload_read> read;
+  };
+
+  void start(std::size_t position)
+  {
+    auto const& batch = _batches[position];
+    if (!batch) { return; }
+    // A batch that is locked now is converted without a read ahead.
+    auto const locked = batch->try_to_read_only();
+    if (!locked.has_value()) { return; }
+    auto const* disk = dynamic_cast<const compressed_disk_representation*>(locked->get_data());
+    if (disk == nullptr) { return; }
+    try {
+      rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{_space->get_device_id()}};
+      auto read = std::make_shared<compression::resident_payload_read>(
+        *disk, _stream, rmm::mr::get_current_device_resource_ref());
+      disk->announce_payload_read(read);
+      _bytes += read->bytes();
+      _reads.push_back({position, std::move(read)});
+    } catch (std::bad_alloc const&) {
+      // No device memory for a copy ahead of its decode: the conversions read their own files.
+      static_cast<void>(cudaGetLastError());
+      _enabled = false;
+    }
+  }
+
+  std::span<const std::shared_ptr<::cucascade::data_batch>> _batches;
+  const ::cucascade::memory::memory_space* _space;
+  ::cuda::stream_ref _stream;
+  bool _enabled;
+  std::size_t _next{0};
+  std::size_t _bytes{0};
+  std::deque<started_read> _reads;
+};
+
+}  // namespace
 
 //===--------------------------------------------------------------------===//
 // operator_data
@@ -196,6 +289,8 @@ void pipelineable_operator_data::prepare_for_processing(
 
   std::vector<cucascade::read_only_data_batch> ro_batches;
   ro_batches.reserve(_data_batches.size());
+  payload_read_ahead read_ahead{
+    _data_batches, _materialize_on_gpu ? requested_memory_space : nullptr, stream};
 
   for (std::size_t position = 0; position < _data_batches.size(); ++position) {
     auto& batch = _data_batches[position];
@@ -203,6 +298,7 @@ void pipelineable_operator_data::prepare_for_processing(
       throw sirius::internal_exception(
         "pipelineable_operator_data: null batch encountered during prepare_for_processing");
     }
+    read_ahead.advance_to(position);
     try {
       // An input the consumer reads itself is read-locked where it is: no conversion, no
       // cross-GPU clone.

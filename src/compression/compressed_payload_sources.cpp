@@ -341,6 +341,26 @@ class resident_payload_source final : public simpatico::payload_source {
   std::size_t _skip;
 };
 
+/// The slices of the one vectored read of a spill file's payload of @p bytes, which starts
+/// @p header bytes into the file, into @p base. Slices end at multiples of the slice size in the
+/// file, so every slice but the first starts at a block-aligned offset, which a backend reading
+/// with O_DIRECT wants; the payload itself starts wherever the header ends.
+std::vector<cucascade::io::slice> resident_read_slices(std::size_t header,
+                                                       std::size_t bytes,
+                                                       std::uint8_t* base)
+{
+  auto const end = header + bytes;
+  std::vector<cucascade::io::slice> slices;
+  slices.reserve(bytes / kResidentReadSliceBytes + 2);
+  for (auto offset = header; offset < end;) {
+    auto const stop =
+      std::min(end, (offset / kResidentReadSliceBytes + 1) * kResidentReadSliceBytes);
+    slices.emplace_back(offset, stop - offset, base + (offset - header));
+    offset = stop;
+  }
+  return slices;
+}
+
 std::shared_ptr<simpatico::payload_source> load_resident(
   const compressed_host_representation& representation,
   ::cuda::stream_ref stream,
@@ -368,24 +388,37 @@ std::shared_ptr<simpatico::payload_source> load_resident_payload(
   auto const bytes  = representation.get_size_in_bytes() - header;
   rmm::device_buffer staged{bytes, stream, mr};
   if (bytes == 0) { return std::make_shared<resident_payload_source>(std::move(staged), 0); }
-  // Slices end at multiples of the slice size in the file, so every slice but the first starts
-  // at a block-aligned offset, which a backend reading with O_DIRECT wants; the payload itself
-  // starts wherever the header ends.
-  auto* const base = static_cast<std::uint8_t*>(staged.data());
-  auto const end   = header + bytes;
-  std::vector<cucascade::io::slice> slices;
-  slices.reserve(bytes / kResidentReadSliceBytes + 2);
-  for (auto offset = header; offset < end;) {
-    auto const stop =
-      std::min(end, (offset / kResidentReadSliceBytes + 1) * kResidentReadSliceBytes);
-    slices.emplace_back(offset, stop - offset, base + (offset - header));
-    offset = stop;
-  }
+  auto const slices =
+    resident_read_slices(header, bytes, static_cast<std::uint8_t*>(staged.data()));
   // Cache-unaware, like every read of a spill file. Declared after the buffer: the read drains
   // before it is released, also when the wait throws.
   detail::spill_request request{ctx.device_readv_async_io(object, slices, stream)};
   detail::check_spill_bytes(request.get(), bytes);
   return std::make_shared<resident_payload_source>(std::move(staged), 0);
+}
+
+resident_payload_read::resident_payload_read(const compressed_disk_representation& representation,
+                                             ::cuda::stream_ref stream,
+                                             rmm::device_async_resource_ref mr)
+  : _ctx(detail::spill_context(representation.get_memory_space())),
+    _object(_ctx->open_io_object(representation.path())),
+    _stream(stream.get()),
+    _bytes(representation.get_size_in_bytes() - representation.header_bytes()),
+    _staged(_bytes, stream, mr)
+{
+  if (!_ctx->supports_device_read()) {
+    throw std::logic_error("compressed spill: DISK context cannot read device memory");
+  }
+  if (_bytes == 0) { return; }
+  auto const slices = resident_read_slices(
+    representation.header_bytes(), _bytes, static_cast<std::uint8_t*>(_staged.data()));
+  _request.emplace(_ctx->device_readv_async_io(*_object, slices, stream));
+}
+
+std::shared_ptr<simpatico::payload_source> resident_payload_read::get()
+{
+  if (_request.has_value()) { detail::check_spill_bytes(_request->get(), _bytes); }
+  return std::make_shared<resident_payload_source>(std::move(_staged), 0);
 }
 
 std::size_t resident_payload_bytes(

@@ -19,9 +19,11 @@
 #include "compression/compressed_disk_representation.hpp"
 #include "compression/compressed_representation.hpp"
 #include "compression/simpatico_compressed_representation.hpp"
+#include "compression/spill_io.hpp"
 
 #include <cudf/utilities/default_stream.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda/stream>
@@ -31,6 +33,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 namespace sirius::compression {
 
@@ -159,6 +162,55 @@ std::shared_ptr<simpatico::payload_source> load_resident_payload(
   const cucascade::io::io_object& object,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
+
+/**
+ * @brief load_resident_payload() of a disk batch in two steps: the constructor starts the read
+ * and get() waits for it, so the files of several batches can be read while one is decoded.
+ *
+ * Keeps the file open and the buffer allocated; the destructor waits for a read that was not
+ * collected. The buffer is allocated on the constructor's stream, so only a decode on that
+ * stream may collect it (started_on()).
+ */
+class resident_payload_read {
+ public:
+  /// @throws std::bad_alloc if the buffer cannot be allocated; nothing was read.
+  resident_payload_read(const compressed_disk_representation& representation,
+                        ::cuda::stream_ref stream,
+                        rmm::device_async_resource_ref mr);
+
+  resident_payload_read(const resident_payload_read&)            = delete;
+  resident_payload_read& operator=(const resident_payload_read&) = delete;
+
+  [[nodiscard]] bool started_on(::cuda::stream_ref stream) const noexcept
+  {
+    return _stream == stream.get();
+  }
+
+  /// The context and the open file of the read, for the header read of the same decode.
+  [[nodiscard]] std::shared_ptr<cucascade::io::ioctx> const& context() const noexcept
+  {
+    return _ctx;
+  }
+  [[nodiscard]] std::shared_ptr<cucascade::io::io_object> const& object() const noexcept
+  {
+    return _object;
+  }
+
+  /// Payload bytes of the read, which the buffer holds until get().
+  [[nodiscard]] std::size_t bytes() const noexcept { return _bytes; }
+
+  /// Waits for the read and hands over the copy. Call once.
+  [[nodiscard]] std::shared_ptr<simpatico::payload_source> get();
+
+ private:
+  std::shared_ptr<cucascade::io::ioctx> _ctx;
+  std::shared_ptr<cucascade::io::io_object> _object;
+  cudaStream_t _stream;
+  std::size_t _bytes;
+  rmm::device_buffer _staged;
+  // After the buffer: the read drains before the buffer is released.
+  std::optional<detail::spill_request> _request;
+};
 
 /// Bytes load_resident_payload() would stage on the device for @p representation: the payload
 /// of a host or disk batch; 0 for any other representation.
