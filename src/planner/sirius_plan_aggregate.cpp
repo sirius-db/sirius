@@ -539,9 +539,9 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
   // Keys borrow immutable heap nodes owned by expressions; moving their unique_ptrs does not move
   // the nodes. Clear the maps before translation drains those owners.
   duckdb::expression_map_t<duckdb::idx_t> masked_inputs;
-  // Equal shareable ORDER BY keys share one projected column, so FIRSTs with equal orders get equal
-  // slots.
-  duckdb::expression_map_t<duckdb::idx_t> order_inputs;
+  // Equal shareable FIRST values and ORDER BY keys share one projected column, so FIRSTs with equal
+  // orders get equal slots and a value that is also its own key is carried once.
+  duckdb::expression_map_t<duckdb::idx_t> first_inputs;
   auto project_input = [&](duckdb::unique_ptr<duckdb::Expression> expression, bool masked) {
     bool const shareable = masked && can_share_expression(*expression);
     if (shareable) {
@@ -555,14 +555,14 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
     if (shareable) { masked_inputs.emplace(*expressions.back(), index); }
     return index;
   };
-  auto project_order_key = [&](duckdb::unique_ptr<duckdb::Expression> key) {
-    bool const shareable = can_share_expression(*key);
+  auto project_first_input = [&](duckdb::unique_ptr<duckdb::Expression> input) {
+    bool const shareable = can_share_expression(*input);
     if (shareable) {
-      auto const found = order_inputs.find(*key);
-      if (found != order_inputs.end()) { return found->second; }
+      auto const found = first_inputs.find(*input);
+      if (found != first_inputs.end()) { return found->second; }
     }
-    auto const index = project_input(std::move(key), false);
-    if (shareable) { order_inputs.emplace(*expressions[index], index); }
+    auto const index = project_input(std::move(input), false);
+    if (shareable) { first_inputs.emplace(*expressions[index], index); }
     return index;
   };
 
@@ -607,14 +607,16 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
     for (auto& child_expr : bound_aggr.GetChildrenMutable()) {
       if (filter) { child_expr = make_filter_mask(filter->Copy(), std::move(child_expr)); }
       auto const type  = child_expr->GetReturnType();
-      auto const index = project_input(std::move(child_expr), filter != nullptr);
+      auto const index = is_first(bound_aggr)
+                           ? project_first_input(std::move(child_expr))
+                           : project_input(std::move(child_expr), filter != nullptr);
       child_expr       = duckdb::make_uniq<duckdb::BoundReferenceExpression>(type, index);
     }
 
     if (auto& order_bys = bound_aggr.GetOrderBysMutable()) {
       for (auto& key : order_bys->orders) {
         auto const type  = key.expression->GetReturnType();
-        auto const index = project_order_key(std::move(key.expression));
+        auto const index = project_first_input(std::move(key.expression));
         key.expression   = duckdb::make_uniq<duckdb::BoundReferenceExpression>(type, index);
       }
     }
@@ -649,7 +651,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
     }
   }
   masked_inputs.clear();
-  order_inputs.clear();
+  first_inputs.clear();
   if (expressions.empty()) { return child; }
   child       = project_shared_filter_predicates(std::move(child), expressions, masked_columns);
   auto inputs = translate_expressions(std::move(expressions));

@@ -3165,7 +3165,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("the GROUP BY form is decoded from arg_min_null")
   {
-    // Columns: id 0, the FIRST's value 1, its ORDER BY key 2.
+    // Columns: id 0, val 1, both the FIRST's value and its ORDER BY key.
     auto plan = generate_sirius_plan(
       *con, "SELECT id, first(val ORDER BY val DESC) FROM big_left GROUP BY id");
     INFO(tree_to_string(plan.get()));
@@ -3176,9 +3176,25 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(
       chain.firsts[0].order ==
       std::vector<order_key>{
-        {.input_idx = 2, .column_order = descending, .null_precedence = nulls_last_descending}});
-    CHECK(chain.block.inputs == std::vector<int>{1, 2});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{1});
+        {.input_idx = 1, .column_order = descending, .null_precedence = nulls_last_descending}});
+    CHECK(chain.block.inputs == std::vector<int>{1});
+    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+  }
+
+  SECTION("a FIRST ordered by its own value carries that column once")
+  {
+    // Columns: g 0, val 1, both the value and the key, so the selector ranks the value's position.
+    auto plan = generate_sirius_plan(
+      *con, "SELECT id % 2 AS g, first(val ORDER BY val) FROM big_left GROUP BY id % 2");
+    INFO(tree_to_string(plan.get()));
+    auto const chain = require_ordered_chain(plan.get());
+    REQUIRE(chain.firsts.size() == 1);
+    CHECK(chain.block.inputs.size() == 1);
+    REQUIRE(chain.block.selectors.size() == 1);
+    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    auto* merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_GROUP_BY);
+    REQUIRE(merge != nullptr);
+    CHECK(merge->Cast<sirius::op::sirius_physical_grouped_aggregate_merge>().partials_are_output());
   }
 
   SECTION("with both aggregate rewriters off the ORDER BY arrives on the FIRST")
@@ -3193,7 +3209,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(
       chain.firsts[0].order ==
       std::vector<order_key>{
-        {.input_idx = 2, .column_order = descending, .null_precedence = nulls_last_descending}});
+        {.input_idx = 1, .column_order = descending, .null_precedence = nulls_last_descending}});
   }
 
   SECTION("with both aggregate rewriters off an ordered any_value keeps its ORDER BY")
@@ -3234,7 +3250,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("with both aggregate rewriters off FIRSTs sharing an ORDER BY project its key once")
   {
-    // Columns: id 0, the first FIRST's value 1, the shared key 2, the second FIRST's value 3.
+    // Columns: id 0, val 1, the first FIRST's value and the shared key, the second FIRST's value 2.
     auto plan = generate_sirius_plan(
       *con,
       "SELECT id, first(val ORDER BY val), first(id ORDER BY val) FROM big_left GROUP BY id",
@@ -3243,13 +3259,13 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 2);
     CHECK(chain.firsts[0].order == chain.firsts[1].order);
-    CHECK(chain.block.inputs == std::vector<int>{1, 3, 2});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{2});
+    CHECK(chain.block.inputs == std::vector<int>{1, 2});
+    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
   }
 
   SECTION("a user-written arg_min_null over create_sort_key is decoded")
   {
-    // Columns: id 0, the value 1, the key 2. DESC NULLS FIRST maps to cuDF's AFTER.
+    // Columns: id 0, val 1, both the value and the key. DESC NULLS FIRST maps to cuDF's AFTER.
     auto plan =
       generate_sirius_plan(*con,
                            "SELECT id, arg_min_null(val, create_sort_key(val, 'DESC NULLS "
@@ -3260,7 +3276,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(
       chain.firsts[0].order ==
       std::vector<order_key>{
-        {.input_idx = 2, .column_order = descending, .null_precedence = cudf::null_order::AFTER}});
+        {.input_idx = 1, .column_order = descending, .null_precedence = cudf::null_order::AFTER}});
     CHECK_FALSE(chain.firsts[0].eligibility.has_value());
   }
 
@@ -3278,7 +3294,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
       REQUIRE(chain.firsts.size() == 1);
       CHECK(chain.firsts[0].order ==
             std::vector<order_key>{
-              {.input_idx = 2, .column_order = column_order, .null_precedence = null_precedence}});
+              {.input_idx = 1, .column_order = column_order, .null_precedence = null_precedence}});
     };
     // ASC NULLS LAST -> DESC NULLS FIRST, and so on; cuDF's AFTER is DuckDB's NULLS FIRST under
     // DESC.
@@ -3328,7 +3344,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(
       chain.firsts[0].order ==
       std::vector<order_key>{
-        {.input_idx = 2, .column_order = descending, .null_precedence = cudf::null_order::AFTER}});
+        {.input_idx = 1, .column_order = descending, .null_precedence = cudf::null_order::AFTER}});
   }
 
   SECTION("a LAST and a FIRST under the reversed order share one row")
@@ -3374,7 +3390,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
       REQUIRE(chain.firsts.size() == 1);
       CHECK(chain.firsts[0].order ==
             std::vector<order_key>{
-              {.input_idx = 2, .column_order = descending, .null_precedence = null_precedence}});
+              {.input_idx = 1, .column_order = descending, .null_precedence = null_precedence}});
     };
     require_decoded("SELECT id, first(DISTINCT val ORDER BY val DESC) FROM big_left GROUP BY id",
                     nulls_last_descending);
@@ -3384,15 +3400,15 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("an ordered FIRST beside a SUM carries its key after the FIRST")
   {
-    // Columns: id 0, the FIRST's value 1, its key 2, the SUM's input 3.
+    // Columns: id 0, val 1, the FIRST's value and its key, the SUM's input 2.
     auto plan = generate_sirius_plan(
       *con, "SELECT id, first(val ORDER BY val), sum(val) FROM big_left GROUP BY id");
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
     CHECK(chain.local->cudf_aggregates ==
           std::vector<cudf::aggregation::Kind>{cudf::aggregation::Kind::SUM});
-    CHECK(chain.block.inputs == std::vector<int>{1, 2});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{1});
+    CHECK(chain.block.inputs == std::vector<int>{1});
+    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
     CHECK(chain.block.selectors[0].order.column_order == std::vector<cudf::order>{ascending});
     CHECK(chain.block.selectors[0].order.null_precedence ==
           std::vector<cudf::null_order>{nulls_last_ascending});
@@ -3439,7 +3455,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(chain.firsts[0].order.size() == 1);
     CHECK(chain.firsts[0].order == chain.firsts[1].order);
     CHECK(chain.firsts[0].order[0].column_order == ascending);
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{2});
+    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
   }
 
   SECTION("FIRSTs sharing a two-key ORDER BY keep both keys")
@@ -3456,20 +3472,22 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(chain.firsts[0].order[0].column_order == ascending);
     CHECK(chain.firsts[0].order[1].column_order == descending);
     CHECK(chain.firsts[0].order[1].null_precedence == nulls_last_descending);
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{2, 3});
+    // Each key is also one of the two FIRSTs' values, so the selector ranks those positions.
+    CHECK(chain.block.inputs == std::vector<int>{1, 2});
+    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0, 1});
   }
 
   SECTION("an unordered FIRST rides the ordered FIRST's row")
   {
-    // Columns: id 0, the ordered FIRST's value 1, its key 2, the unordered FIRST's value 3.
+    // Columns: id 0, val 1, the ordered FIRST's value and its key, the unordered FIRST's value 2.
     auto plan = generate_sirius_plan(
       *con, "SELECT id, first(val ORDER BY val), first(id) FROM big_left GROUP BY id");
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 2);
     CHECK(chain.firsts[1].order.empty());
-    CHECK(chain.block.inputs == std::vector<int>{1, 3, 2});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{2});
+    CHECK(chain.block.inputs == std::vector<int>{1, 2});
+    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
   }
 
   SECTION("a GROUP BY FIRST ordered by its key is unordered")
@@ -3526,20 +3544,20 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("FIRSTs under different ORDER BYs get one selector each")
   {
-    // Columns: id 0, the first value 1, the shared key val 2, the second value 3. Each selector
-    // gathers its own copy of the key.
+    // Columns: id 0, val 1, the first value and the shared key, the second value 2. The first
+    // selector ranks its own value; the second gathers its own copy of the key.
     auto plan = generate_sirius_plan(
       *con,
       "SELECT id, first(val ORDER BY val), first(id ORDER BY val DESC) FROM big_left GROUP BY id");
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 2);
-    CHECK(chain.block.inputs == std::vector<int>{1, 3, 2, 2});
+    CHECK(chain.block.inputs == std::vector<int>{1, 2, 1});
     REQUIRE(chain.block.selectors.size() == 2);
-    CHECK(chain.block.selectors[0].positions == std::vector<cudf::size_type>{0, 2});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{2});
-    CHECK(chain.block.selectors[1].positions == std::vector<cudf::size_type>{1, 3});
-    CHECK(chain.block.selectors[1].order.positions == std::vector<cudf::size_type>{3});
+    CHECK(chain.block.selectors[0].positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.selectors[1].positions == std::vector<cudf::size_type>{1, 2});
+    CHECK(chain.block.selectors[1].order.positions == std::vector<cudf::size_type>{2});
   }
 
   SECTION("a FIRST and a LAST over one ORDER BY get one selector each")
@@ -3555,14 +3573,14 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("an unordered FIRST before an ordered one still rides its row")
   {
-    // Columns: id 0, the unordered value 1, the ordered value 2, its key 3.
+    // Columns: id 0, the unordered value 1, val 2, the ordered value and its key.
     auto plan = generate_sirius_plan(
       *con, "SELECT id, first(id), first(val ORDER BY val) FROM big_left GROUP BY id");
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
-    CHECK(chain.block.inputs == std::vector<int>{1, 2, 3});
+    CHECK(chain.block.inputs == std::vector<int>{1, 2});
     REQUIRE(chain.block.selectors.size() == 1);
-    CHECK(chain.block.selectors[0].positions == std::vector<cudf::size_type>{0, 1, 2});
+    CHECK(chain.block.selectors[0].positions == std::vector<cudf::size_type>{0, 1});
   }
 
   SECTION("FIRSTs sharing an ORDER BY and a FILTER share one mask and one selector")
@@ -3578,8 +3596,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(chain.firsts[0].eligibility == chain.firsts[1].eligibility);
     REQUIRE(chain.block.selectors.size() == 1);
     CHECK(chain.block.selectors[0].eligibility.has_value());
-    // The two values, the key and the mask.
-    CHECK(chain.block.inputs.size() == 4);
+    // The two values and the mask; the key is the first value.
+    CHECK(chain.block.inputs.size() == 3);
   }
 
   SECTION("an unordered FIRST with a FILTER does not ride a selector without one")
@@ -3637,7 +3655,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("an arg_min_null with its own ORDER BY breaks ties on it, unreversed")
   {
-    // Columns: g 0, the value 1, the sort key's term val 2, the own key id 3.
+    // Columns: g 0, val 1, both the value and the sort key's term, the own key id 2.
     auto const [name, t_order] = GENERATE(table<std::string, cudf::order>(
       {{"arg_min_null", cudf::order::ASCENDING}, {"arg_max_null", cudf::order::DESCENDING}}));
     auto const query           = "SELECT id % 2 AS g, " + name +
@@ -3650,8 +3668,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     REQUIRE(chain.firsts.size() == 1);
     CHECK(chain.firsts[0].order ==
           std::vector<order_key>{
-            {.input_idx = 2, .column_order = t_order, .null_precedence = cudf::null_order::AFTER},
-            {.input_idx = 3, .column_order = ascending, .null_precedence = nulls_last_ascending}});
+            {.input_idx = 1, .column_order = t_order, .null_precedence = cudf::null_order::AFTER},
+            {.input_idx = 2, .column_order = ascending, .null_precedence = nulls_last_ascending}});
     CHECK_FALSE(chain.firsts[0].eligibility.has_value());
   }
 }
