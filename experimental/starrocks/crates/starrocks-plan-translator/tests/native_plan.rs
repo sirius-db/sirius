@@ -1,5 +1,4 @@
 //! Replay real, resolved FE assignments without creating an engine context.
-#![cfg(feature = "native-plan")]
 
 use sirius::{Comparison, DataType, Expression, Field, Plan, PlanNode, PlanNodeKind, Schema};
 use starrocks_plan_translator::build_sirius_plan;

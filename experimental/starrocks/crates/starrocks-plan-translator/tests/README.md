@@ -28,8 +28,10 @@ pixi run -e cn python3 crates/starrocks-plan-translator/tests/fixtures/debug_to_
 
 ### Native libSirius plan conversion
 
-With the public Rust builder available and `SIRIUS_BUILD_DIR` pointing to a
-build containing `libsirius.so`, run the converter tests from `experimental/starrocks`:
+Engine-enabled CN builds compile the converter automatically. From
+`experimental/starrocks`, `pixi run cn-test` runs its tests alongside the CN tests.
+To run just the converter tests against an existing `libsirius.so` build,
+set `SIRIUS_BUILD_DIR` to the build directory and run:
 
 ```sh
 pixi run cargo test -p starrocks-plan-translator --features native-plan --test native_plan
