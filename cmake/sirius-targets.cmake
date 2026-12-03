@@ -1,8 +1,39 @@
 set_target_properties(sirius_objects PROPERTIES POSITION_INDEPENDENT_CODE ON
                                                 CXX_VISIBILITY_PRESET hidden)
+# Only the sources that read SIRIUS_DISTRIBUTION_DEFAULTS get the definition, so
+# a change of the option compiles two files and not all of Sirius.
+set(_sirius_release_sources ${PROJECT_SOURCE_DIR}/src/config.cpp
+                            ${PROJECT_SOURCE_DIR}/src/sirius_config.cpp)
+# A source outside that list would read the option as off in a released
+# extension: refuse it.
+file(
+  GLOB_RECURSE
+  _sirius_sources
+  ${PROJECT_SOURCE_DIR}/src/*.cpp
+  ${PROJECT_SOURCE_DIR}/src/*.hpp
+  ${PROJECT_SOURCE_DIR}/src/*.cu
+  ${PROJECT_SOURCE_DIR}/src/*.cuh
+  ${PROJECT_SOURCE_DIR}/src/*.h
+  ${PROJECT_SOURCE_DIR}/include/*.h
+  ${PROJECT_SOURCE_DIR}/include/*.hpp)
+foreach(_source IN LISTS _sirius_sources)
+  if(NOT _source IN_LIST _sirius_release_sources)
+    file(
+      STRINGS ${_source} _reads
+      LIMIT_COUNT 1
+      REGEX "^[ \t]*#[ \t]*(if|elif).*SIRIUS_DISTRIBUTION_DEFAULTS")
+    if(_reads)
+      message(
+        FATAL_ERROR
+          "${_source} reads SIRIUS_DISTRIBUTION_DEFAULTS, which only the sources in "
+          "_sirius_release_sources (cmake/sirius-targets.cmake) get")
+    endif()
+  endif()
+endforeach()
 if(SIRIUS_DISTRIBUTION_DEFAULTS)
-  target_compile_definitions(sirius_objects
-                             PRIVATE SIRIUS_DISTRIBUTION_DEFAULTS)
+  set_source_files_properties(
+    ${_sirius_release_sources} TARGET_DIRECTORY sirius_objects
+    PROPERTIES COMPILE_DEFINITIONS SIRIUS_DISTRIBUTION_DEFAULTS)
 endif()
 if(SIRIUS_DEVELOPER_MODE)
   target_compile_definitions(sirius_objects PRIVATE SIRIUS_DEVELOPER_MODE)
