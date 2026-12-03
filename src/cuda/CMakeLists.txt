@@ -24,7 +24,8 @@ target_sources(
           vss/gemm_topk.cu
           vss/knn_merge.cu
           vss/vector_clustering.cu
-          vss/ivf_flat_index.cu)
+          vss/ivf_flat_index.cu
+          vss/cagra_index.cu)
 
 # The bounded tile kernel sits at 128 registers for two blocks per SM, and
 # separable compilation makes it spill (a standalone copy on an A5000: 83 TOPS

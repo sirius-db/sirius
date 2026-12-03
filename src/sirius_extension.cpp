@@ -90,6 +90,7 @@ extern "C" int cudaProfilerStop();
 #include "gpu_context.hpp"
 #include "gpu_physical_plan_generator.hpp"
 #endif
+#include "cuda/vss/cagra_index.hpp"
 #include "cuda/vss/ivf_flat_index.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection_manager.hpp"
@@ -1795,10 +1796,13 @@ static void SiriusSetQueryLabelFunction(ClientContext& context,
 struct CreateAnnIndexData : public TableFunctionData {
   std::string table_name;
   std::string column_name;
-  std::string index_type  = "ivf_flat";  ///< lowercased; only "ivf_flat" supported today
+  std::string index_type  = "ivf_flat";  ///< lowercased; one of ivf_flat / cagra
   std::string metric      = "l2";        ///< lowercased; one of l2 / cosine
   std::string schema_name = "main";
   int64_t n_lists         = 0;  ///< IVF-Flat list count; 0 = choose a default at build time
+  /// CAGRA graph degrees; 0 = cuVS's defaults.
+  int64_t graph_degree              = 0;
+  int64_t intermediate_graph_degree = 0;
 };
 
 // Per-execution state
@@ -1838,14 +1842,22 @@ static unique_ptr<FunctionData> SiriusCreateAnnIndexBind(ClientContext& context,
       result->index_type = StringUtil::Lower(kv.second.ToString());
     } else if (key == "n_lists") {
       result->n_lists = kv.second.GetValue<int64_t>();
+    } else if (key == "graph_degree") {
+      result->graph_degree = kv.second.GetValue<int64_t>();
+    } else if (key == "intermediate_graph_degree") {
+      result->intermediate_graph_degree = kv.second.GetValue<int64_t>();
     } else if (key == "schema_name") {
       result->schema_name = kv.second.ToString();
     }
   }
 
-  if (result->index_type != "ivf_flat") {
+  if (result->index_type != "ivf_flat" && result->index_type != "cagra") {
     throw BinderException("sirius_create_ann_index: unsupported index_type '" + result->index_type +
-                          "'; only 'ivf_flat' is supported");
+                          "'; one of 'ivf_flat', 'cagra' is supported");
+  }
+  if (result->graph_degree < 0 || result->intermediate_graph_degree < 0) {
+    throw BinderException(
+      "sirius_create_ann_index: graph_degree and intermediate_graph_degree must be >= 0");
   }
   if (result->metric != "l2" && result->metric != "cosine") {
     throw BinderException("sirius_create_ann_index: metric must be one of 'l2', 'cosine', got '" +
@@ -1864,6 +1876,7 @@ static unique_ptr<FunctionData> SiriusCreateAnnIndexBind(ClientContext& context,
 static sirius::vss::index_kind ann_index_kind_from_type(const std::string& index_type)
 {
   if (index_type == "ivf_flat") { return sirius::vss::index_kind::ivf_flat; }
+  if (index_type == "cagra") { return sirius::vss::index_kind::cagra; }
   throw InvalidInputException("sirius_create_ann_index: unsupported index_type '" + index_type +
                               "'");
 }
@@ -1983,7 +1996,8 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
   for (auto const& v : chunk_views) {
     max_chunk_rows = std::max(max_chunk_rows, static_cast<int64_t>(v.size()));
   }
-  if (std::cmp_greater(n_lists, max_chunk_rows)) {
+  bool const is_cagra = data.index_type == "cagra";
+  if (!is_cagra && std::cmp_greater(n_lists, max_chunk_rows)) {
     throw InvalidInputException(
       "sirius_create_ann_index: n_lists=" + std::to_string(n_lists) +
       " exceeds the largest batch size (" + std::to_string(max_chunk_rows) +
@@ -1991,8 +2005,17 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
       "index for this column, if any, was left in place.");
   }
 
+  auto const graph_degree = data.graph_degree > 0 ? static_cast<std::size_t>(data.graph_degree)
+                                                  : sirius::vss::cagra_default_graph_degree;
+  auto const intermediate_graph_degree =
+    data.intermediate_graph_degree > 0 ? static_cast<std::size_t>(data.intermediate_graph_degree)
+                                       : sirius::vss::cagra_default_intermediate_graph_degree;
+
   // Index building footprint reservation
-  std::size_t const footprint = sirius::vss::ivf_flat_reservation_bytes(n_rows, dim, n_lists);
+  std::size_t const footprint =
+    is_cagra
+      ? sirius::vss::cagra_reservation_bytes(n_rows, dim, graph_degree, intermediate_graph_degree)
+      : sirius::vss::ivf_flat_reservation_bytes(n_rows, dim, n_lists);
 
   [[maybe_unused]] auto* pool =
     target_space->get_memory_resource_of<cucascade::memory::Tier::GPU>();
@@ -2068,11 +2091,20 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
     allocator->reset_stream_reservation(build_stream);
   };
 
-  // Build IVF-Flat on the build stream
+  // Build the index on the build stream
   std::unique_ptr<sirius::vss::any_cuvs_index> handle;
   try {
-    handle = sirius::vss::build_ivf_flat_index_from_batches(
-      chunk_views, dim, n_lists, metric, target_space->get_default_allocator(), build_stream);
+    handle =
+      is_cagra
+        ? sirius::vss::build_cagra_index_from_batches(chunk_views,
+                                                      dim,
+                                                      graph_degree,
+                                                      intermediate_graph_degree,
+                                                      metric,
+                                                      target_space->get_default_allocator(),
+                                                      build_stream)
+        : sirius::vss::build_ivf_flat_index_from_batches(
+            chunk_views, dim, n_lists, metric, target_space->get_default_allocator(), build_stream);
   } catch (std::exception const& e) {
     if (removed_existing) {
       throw InvalidInputException(
@@ -2093,7 +2125,7 @@ static void SiriusCreateAnnIndexFunction(ClientContext& context,
   meta.column_name  = data.column_name;
   meta.dim          = dim;
   meta.num_rows     = n_rows;
-  meta.n_lists      = static_cast<int64_t>(n_lists);
+  meta.n_lists      = is_cagra ? 0 : static_cast<int64_t>(n_lists);
   meta.metric       = metric;
   // Resident index footprint, read while the reservation still tracks the arena.
   meta.resident_bytes = allocator->get_allocated_bytes(build_stream);
@@ -2952,6 +2984,8 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
       req.n_clusters = kv.second.GetValue<int64_t>();
     } else if (key == "n_probes") {
       req.n_probes = kv.second.GetValue<int64_t>();
+    } else if (key == "itopk_size") {
+      req.itopk_size = kv.second.GetValue<int64_t>();
     } else if (key == "eps") {
       req.eps = kv.second.GetValue<double>();
     } else if (key == "metric") {
@@ -3036,19 +3070,15 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
   if (req.k < 0) { throw BinderException("sirius_knn_join: k must be >= 0"); }
   if (req.n_clusters < 0) { throw BinderException("sirius_knn_join: n_clusters must be >= 0"); }
   if (req.n_probes < 1) { throw BinderException("sirius_knn_join: n_probes must be >= 1"); }
-  // Approximate search is unimplemented: nothing downstream reads search_mode beyond the
-  // exact/exact-gemm distinction, nor n_clusters/n_probes at all, so accepting them ran an
-  // exhaustive search while the query said otherwise -- results indistinguishable from an
-  // approximate run that happened to be perfect. Refusing is the only honest answer until
-  // there is a real approximate path.
-  // An approximate run is only honest when something actually prunes. The clustering is what
-  // does that, so approx without one would again be an exhaustive search calling itself
-  // approximate -- the exact state the refusal below existed to prevent.
-  if (req.search_mode == vector_join_search_mode::approx && req.clustering.empty()) {
+  if (req.itopk_size < 0) { throw BinderException("sirius_knn_join: itopk_size must be >= 0"); }
+  // An approximate run is only honest when something actually prunes: a clustering, or with
+  // none a CAGRA index over the corpus, which is looked for below once the corpus is resolved.
+  bool const cagra_join =
+    req.search_mode == vector_join_search_mode::approx && req.clustering.empty();
+  if (req.itopk_size > 0 && !cagra_join) {
     throw BinderException(
-      "sirius_knn_join: search_mode => 'approx' needs clustering => '<name>' from "
-      "sirius_kmeans_fit, and cluster_column => '<col>' naming the corpus's cluster id; without "
-      "one it would run an exhaustive search and report itself as approximate");
+      "sirius_knn_join: itopk_size only applies to a CAGRA join: search_mode => 'approx' "
+      "without clustering");
   }
   if (!req.clustering.empty()) {
     if (req.search_mode != vector_join_search_mode::approx) {
@@ -3167,6 +3197,41 @@ static unique_ptr<FunctionData> VectorJoinBindImpl(ClientContext& context,
                           "]; both sides must share the same vector dimensionality");
   }
   req.dim = left_dim;
+
+  if (cagra_join) {
+    // A graph index answers "the k nearest", not "everything within eps".
+    if (req.mode == vector_join_mode::threshold) {
+      throw BinderException(
+        "sirius_knn_join: a CAGRA join (search_mode => 'approx' without clustering) is a top-k "
+        "join; a threshold join takes clustering => '<name>' from sirius_kmeans_fit");
+    }
+    // The index's neighbour ids are rows of the pin it was built from.
+    auto const index = req.build_from_scan
+                         ? nullptr
+                         : sirius_ctx->get_cuvs_index_cache().find_by_column(
+                             req.right.catalog,
+                             req.right.schema,
+                             req.right.table,
+                             req.right.column,
+                             sirius::vss::ann_distance_type_from_metric(req.metric),
+                             sirius::vss::index_kind::cagra);
+    if (index == nullptr) {
+      throw BinderException(
+        "sirius_knn_join: search_mode => 'approx' needs clustering => '<name>' from "
+        "sirius_kmeans_fit, or a CAGRA index on the pinned '" +
+        req.right.table + "." + req.right.column +
+        "' (sirius_create_ann_index(..., index_type => 'cagra', metric => '" + req.metric +
+        "')); without one it would run an exhaustive search and report itself as approximate");
+    }
+    auto const pin = sirius_ctx->get_scan_manager().find_pinned_entry_for_duckdb_table(
+      req.right.catalog, req.right.schema, req.right.table);
+    if (pin == nullptr || index->meta.num_rows != static_cast<std::int64_t>(pin->num_rows)) {
+      throw BinderException("sirius_knn_join: the CAGRA index on '" + req.right.table + "." +
+                            req.right.column +
+                            "' does not cover the current pin of the table; run "
+                            "sirius_create_ann_index again after pinning");
+    }
+  }
 
   // Lists remember the pin they were built from; after the corpus is pinned again they answer in
   // a row space that is gone. The join would find out only while the scheduler asks it for work,
@@ -3618,16 +3683,19 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   CreateTableFunctionInfo unpin_table_info(unpin_table);
   catalog.CreateTableFunction(transaction, unpin_table_info);
 
-  // sirius_create_ann_index(table, column, metric=>, index_type=>, n_lists=>, schema_name=>)
+  // sirius_create_ann_index(table, column, metric=>, index_type=>, n_lists=>, graph_degree=>,
+  //   intermediate_graph_degree=>, schema_name=>)
   TableFunction create_ann_index("sirius_create_ann_index",
                                  {LogicalType::VARCHAR, LogicalType::VARCHAR},
                                  SiriusCreateAnnIndexFunction,
                                  SiriusCreateAnnIndexBind,
                                  SiriusCreateAnnIndexInit);
-  create_ann_index.named_parameters["metric"]      = LogicalType::VARCHAR;
-  create_ann_index.named_parameters["index_type"]  = LogicalType::VARCHAR;
-  create_ann_index.named_parameters["n_lists"]     = LogicalType::BIGINT;
-  create_ann_index.named_parameters["schema_name"] = LogicalType::VARCHAR;
+  create_ann_index.named_parameters["metric"]                    = LogicalType::VARCHAR;
+  create_ann_index.named_parameters["index_type"]                = LogicalType::VARCHAR;
+  create_ann_index.named_parameters["n_lists"]                   = LogicalType::BIGINT;
+  create_ann_index.named_parameters["graph_degree"]              = LogicalType::BIGINT;
+  create_ann_index.named_parameters["intermediate_graph_degree"] = LogicalType::BIGINT;
+  create_ann_index.named_parameters["schema_name"]               = LogicalType::VARCHAR;
   CreateTableFunctionInfo create_ann_index_info(create_ann_index);
   catalog.CreateTableFunction(transaction, create_ann_index_info);
 
@@ -3713,7 +3781,8 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   catalog.CreateTableFunction(transaction, kmeans_centroids_info);
 
   // sirius_knn_join(left_table, left_column, right_table, right_column, k =>, metric =>,
-  //   search_mode =>, join_mode =>, n_clusters =>, n_probes =>, eps =>, output_type =>,
+  //   search_mode =>, join_mode =>, n_clusters =>, n_probes =>, itopk_size =>, eps =>,
+  //   output_type =>,
   //   left_schema_name =>, right_schema_name =>,
   //   left_output_columns =>, right_output_columns =>)
   TableFunction vector_join(
@@ -3729,6 +3798,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   vector_join.named_parameters["join_mode"]            = LogicalType::VARCHAR;
   vector_join.named_parameters["n_clusters"]           = LogicalType::BIGINT;
   vector_join.named_parameters["n_probes"]             = LogicalType::BIGINT;
+  vector_join.named_parameters["itopk_size"]           = LogicalType::BIGINT;
   vector_join.named_parameters["eps"]                  = LogicalType::DOUBLE;
   vector_join.named_parameters["output_type"]          = LogicalType::VARCHAR;
   vector_join.named_parameters["left_schema_name"]     = LogicalType::VARCHAR;

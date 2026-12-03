@@ -59,6 +59,7 @@ class reservation;
 
 namespace sirius::vss {
 struct cluster_lists;
+struct pinned_index_entry;
 }  // namespace sirius::vss
 
 namespace sirius::op {
@@ -406,6 +407,10 @@ class sirius_physical_vector_join_stream : public sirius_physical_partition_cons
   /// The corpus in cluster order, when the clustering was built into lists rather than carried
   /// as a column of the table. Owned by the index cache, like the centroids.
   const sirius::vss::cluster_lists* _lists{nullptr};
+  /// The CAGRA index over the pinned corpus, when the join is approximate without a clustering:
+  /// each probe batch is then one graph search instead of a fold over the corpus. Shared with
+  /// the index cache, so it outlives a concurrent drop.
+  std::shared_ptr<const sirius::vss::pinned_index_entry> _cagra;
   /// HOST-tier lists registered in this query's repository manager under port "lists", which
   /// is what lets the downgrade executor spill them when the host fills; emptied when the
   /// operator finishes so the manager does not report them as leaked.

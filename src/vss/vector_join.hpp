@@ -34,7 +34,8 @@ enum class vector_join_mode : std::uint8_t {
 /// - exact:      brute force, L2 computed Unexpanded, no GEMM.
 /// - exact_gemm: brute force, L2 computed Expanded (with GEMM). Exact for
 ///               normalized / moderate-magnitude vectors.
-/// - approx:     not implemented yet
+/// - approx:     prunes the corpus: through a clustering when the request names one, through a
+///               CAGRA index on the corpus column otherwise.
 enum class vector_join_search_mode : std::uint8_t {
   exact,
   exact_gemm,
@@ -89,6 +90,7 @@ struct vector_join_request {
   std::int64_t k{0};           ///< top-k
   std::int64_t n_clusters{0};  ///< number of clusters of k-means cluster
   std::int64_t n_probes{1};    ///< nearest clusters each point is assigned to
+  std::int64_t itopk_size{0};  ///< CAGRA search candidates per row; 0 = cuVS's default
   std::int64_t dim{0};         ///< vector dimensionality
   double eps{0.0};             ///< distance/similarity threshold
   vector_join_output_type output_type{vector_join_output_type::distance};

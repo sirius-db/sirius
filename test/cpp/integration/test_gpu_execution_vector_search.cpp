@@ -995,7 +995,7 @@ TEST_CASE_METHOD(VectorSearchFixture,
     // Unsupported index_type.
     expect_error(*con,
                  "SELECT * FROM sirius_create_ann_index('idx_err', 'vec', index_type => 'hnsw');",
-                 "only 'ivf_flat'");
+                 "unsupported index_type");
     // Invalid metric.
     expect_error(*con,
                  "SELECT * FROM sirius_create_ann_index('idx_err', 'vec', metric => 'bogus');",
