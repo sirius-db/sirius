@@ -261,6 +261,59 @@ target_compile_definitions(
     $<BUILD_INTERFACE:SIRIUS_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}">)
 
 # -----------------------------------------------------------------------------
+# sirius_distributed_unittest — the tests a change to distributed execution is
+# checked with, as a binary of their own: a header edit then compiles about 60
+# test objects and not all of sirius_unittest. A test file joins when one of its
+# cases carries one of the tags below; the first five files are what they share.
+# -----------------------------------------------------------------------------
+set(_distributed_test_sources
+    test/cpp/unittest.cpp test/cpp/utils/pipeline_conversion_test_utils.cpp
+    test/cpp/utils/s3_backend.cpp test/cpp/utils/sirius_test_env.cpp
+    test/cpp/utils/utils.cpp)
+foreach(_source IN LISTS TEST_SOURCES)
+  file(
+    STRINGS ${PROJECT_SOURCE_DIR}/${_source} _tagged
+    LIMIT_COUNT 1
+    REGEX "\\[(topology_config|config|exchange|planner)\\]")
+  if(_tagged)
+    list(APPEND _distributed_test_sources ${_source})
+  endif()
+endforeach()
+list(REMOVE_DUPLICATES _distributed_test_sources)
+add_executable(
+  sirius_distributed_unittest EXCLUDE_FROM_ALL
+  ${_distributed_test_sources}
+  src/sirius_extension_entry.cpp
+  test/cpp/utils/sirius_extension_loader.cpp
+  $<TARGET_OBJECTS:sirius_public_api_test>
+  $<TARGET_OBJECTS:sirius_connector_registry_test>
+  $<TARGET_OBJECTS:sirius_pin_table_test>)
+target_include_directories(
+  sirius_distributed_unittest
+  PRIVATE $<TARGET_PROPERTY:sirius_unittest,INCLUDE_DIRECTORIES>)
+target_compile_definitions(
+  sirius_distributed_unittest
+  PRIVATE $<TARGET_PROPERTY:sirius_unittest,COMPILE_DEFINITIONS>)
+target_link_libraries(
+  sirius_distributed_unittest
+  PRIVATE sirius_core duckdb_static ZLIB::ZLIB Catch2::Catch2
+          ${SIRIUS_CURL_TARGET} ${CMAKE_DL_LIBS})
+sirius_link_duckdb_extensions(sirius_distributed_unittest PRIVATE)
+target_link_options(sirius_distributed_unittest PRIVATE
+                    $<TARGET_PROPERTY:sirius_unittest,LINK_OPTIONS>)
+set_target_properties(
+  sirius_distributed_unittest
+  PROPERTIES ENABLE_EXPORTS ON
+             CXX_SCAN_FOR_MODULES OFF
+             CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
+if(VCPKG_BUILD)
+  set_target_properties(sirius_distributed_unittest
+                        PROPERTIES NO_SYSTEM_FROM_IMPORTED ON)
+endif()
+
+# -----------------------------------------------------------------------------
 # test/io/parquet_benchmark — standalone benchmark binary for
 # cucascade::io::datasource
 # -----------------------------------------------------------------------------

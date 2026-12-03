@@ -89,9 +89,11 @@ uint64_t derived_default_batch_size()
 }  // namespace config
 
 #ifdef SIRIUS_DISTRIBUTION_DEFAULTS
-bool const telemetry_config::default_enable_quent = false;
+bool const telemetry_config::default_enable_quent       = false;
+bool const distributed_config::default_register_options = false;
 #else
-bool const telemetry_config::default_enable_quent = true;
+bool const telemetry_config::default_enable_quent       = true;
+bool const distributed_config::default_register_options = true;
 #endif
 
 namespace {
@@ -192,7 +194,8 @@ static std::optional<std::string> rest_fan_out_error(scan_manager::scan_manager_
 namespace {
 
 struct topology {
-  /// 0 = auto: use every GPU visible to topology discovery (CUDA_VISIBLE_DEVICES-aware).
+  /// 0 (`num_gpus: all`, the default): every GPU visible to topology discovery
+  /// (CUDA_VISIBLE_DEVICES-aware).
   std::variant<size_t, std::vector<int>> num_gpus_or_gpu_ids{size_t{0}};
   /// 0 = all active GPUs per query (default). Positive value limits each query to the first
   /// N entries of the sorted active-GPU list, reserving the rest for future concurrent queries.
@@ -1254,13 +1257,14 @@ void sirius_config::reserve_rest_reactor_cpus()
   if (_scan_manager_config.startup_cpus.empty())
     _scan_manager_config.startup_cpus = cucascade::memory::discover_cpu_constraints().allowed_cpus;
   auto const& allowed = _scan_manager_config.startup_cpus;
-  // Explicit pool affinity may narrow the rank boundary, never expand it.
+  // Explicit pool affinity may narrow the process boundary, never expand it.
   for (auto* pool : pools) {
     auto cpus = pool->cpu_affinity_list.empty()
                   ? allowed
                   : cucascade::memory::intersect_cpu_affinity(pool->cpu_affinity_list, allowed);
     if (cpus.empty())
-      throw configuration_input_error("thread pool affinity has no CPUs within the rank boundary");
+      throw configuration_input_error(
+        "thread pool affinity has no CPUs within the process boundary");
     pool->cpu_affinity_list = std::move(cpus);
   }
   if (!_scan_manager_config.reserve_rest_reactor_cpus) {

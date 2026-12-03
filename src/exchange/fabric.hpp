@@ -24,9 +24,9 @@
 namespace sirius::exchange {
 
 /// A process taking part in an exchange: 0 to world size - 1.
-using rank_t = std::uint32_t;
+using worker_t = std::uint32_t;
 
-/// The exchange's id for one logical flow of batches, the same on every rank.
+/// The exchange's id for one logical flow of batches, the same on every worker.
 using stream_id = std::uint64_t;
 
 /**
@@ -68,7 +68,7 @@ class frame_ring {
 
 /// A notification a peer sent, alone or with a write.
 struct fabric_notification {
-  rank_t from;
+  worker_t from;
   std::string body;
 };
 
@@ -76,7 +76,7 @@ struct fabric_notification {
  * @brief What the exchange needs from NIXL: one-sided writes into a peer's receive ring, and
  * small notifications.
  *
- * The transport's engine thread is the only caller, except rank() and world_size(), which may be
+ * The transport's engine thread is the only caller, except worker() and world_size(), which may be
  * called from any thread. Nothing here blocks.
  */
 class fabric {
@@ -85,8 +85,8 @@ class fabric {
 
   virtual ~fabric() = default;
 
-  [[nodiscard]] virtual rank_t rank() const noexcept       = 0;
-  [[nodiscard]] virtual rank_t world_size() const noexcept = 0;
+  [[nodiscard]] virtual worker_t worker() const noexcept     = 0;
+  [[nodiscard]] virtual worker_t world_size() const noexcept = 0;
 
   /**
    * @brief Starts writing @p bytes from offset @p src of the local send ring to offset @p dst of
@@ -95,15 +95,18 @@ class fabric {
    * @p peer receives @p notification only once every byte has landed.
    * @return an id for status().
    */
-  [[nodiscard]] virtual std::uint64_t write(
-    rank_t peer, std::size_t src, std::size_t dst, std::size_t bytes, std::string notification) = 0;
+  [[nodiscard]] virtual std::uint64_t write(worker_t peer,
+                                            std::size_t src,
+                                            std::size_t dst,
+                                            std::size_t bytes,
+                                            std::string notification) = 0;
 
   /// Where write @p id stands; done or failed forgets it. The send-ring bytes may be reused
   /// once it is done.
   [[nodiscard]] virtual write_status status(std::uint64_t id) = 0;
 
   /// Sends @p peer a notification with no data. Notifications and writes may arrive in any order.
-  virtual void notify(rank_t peer, std::string notification) = 0;
+  virtual void notify(worker_t peer, std::string notification) = 0;
 
   /// Appends the notifications received since the last call to @p out.
   virtual void poll(std::vector<fabric_notification>& out) = 0;

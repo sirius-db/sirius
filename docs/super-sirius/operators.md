@@ -650,9 +650,9 @@ store this operator shares with it (`key_sample()`) before the batch reaches the
 
 `sort_sample_bytes` is the input to see before the boundaries are chosen. The default, 0, waits
 for all of it. Input that ends before a nonzero value is reached is used whole. In a distributed
-plan, a sort whose rows are exchanged between ranks and that is left at 0 takes one scan batch,
-because ranks weight their samples by this budget (`set_cross_rank_boundaries()`). A sort that
-stays on rank 0 still waits for all its input.
+plan, a sort whose rows are exchanged between workers and that is left at 0 takes one scan batch,
+because workers weight their samples by this budget (`set_cross_worker_boundaries()`). A sort that
+stays on worker 0 still waits for all its input.
 
 Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`.
 - `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.

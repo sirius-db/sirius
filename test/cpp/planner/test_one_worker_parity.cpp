@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-// One rank is not distributed: with sirius_exchange_peers unset or naming one peer, Sirius plans
+// One worker is not distributed: with sirius_exchange_peers unset or naming one peer, Sirius plans
 // and runs a query as it does without the distributed settings, and connects to nothing.
 
 #include <catch.hpp>
@@ -136,10 +136,10 @@ std::string gpu_result(duckdb::Connection& con, std::string const& sql)
 }  // namespace
 
 TEST_CASE("one peer plans and runs like no peer, and connects to nothing",
-          "[planner][one_rank_parity]")
+          "[planner][one_worker_parity]")
 {
   pause_shared_envs();
-  sirius::test::scratch_dir scratch{"one_rank_parity"};
+  sirius::test::scratch_dir scratch{"one_worker_parity"};
   write_tables(scratch.path());
   auto const config = scratch.path() / "sirius.yaml";
   write_config(config);
@@ -166,7 +166,7 @@ TEST_CASE("one peer plans and runs like no peer, and connects to nothing",
   }
 
   REQUIRE_FALSE(con.Query("SET sirius_exchange_peers = '127.0.0.1:62999'")->HasError());
-  REQUIRE_FALSE(con.Query("SET sirius_exchange_rank = 0")->HasError());
+  REQUIRE_FALSE(con.Query("SET sirius_exchange_worker = 0")->HasError());
   for (std::size_t i = 0; i < queries.size(); ++i) {
     INFO(queries[i]);
     CHECK(lowered_shape(con, queries[i]) == shapes[i]);

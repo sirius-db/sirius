@@ -36,16 +36,17 @@ namespace sirius::exchange {
 class exchange_service;
 
 /**
- * @brief Every rank contributes one small table on @p stream; each gets all of them.
+ * @brief Every worker contributes one small table on @p stream; each gets all of them.
  *
- * Blocks until every rank's table has arrived, so every rank must call it with the same stream
+ * Blocks until every worker's table has arrived, so every worker must call it with the same stream
  * id. Meant for small tables, such as sort samples and filters. Never call it on the transport's
  * engine thread (e.g. from an inbound callback or a finalize it triggers): that thread delivers
  * the tables this waits for. Tables copied back from host are ordered on @p cuda_stream.
  *
- * @param mine This rank's table, on the GPU; null or empty to contribute nothing.
+ * @param mine This worker's table, on the GPU; null or empty to contribute nothing.
  * @param gpu Where tables that landed elsewhere are brought before they are returned.
- * @return One entry per rank, in rank order, on the GPU; null for a rank that contributed nothing.
+ * @return One entry per worker, in worker order, on the GPU; null for a worker that contributed
+ * nothing.
  * @throws the exchange's error, or sirius::internal_exception after @p timeout.
  */
 [[nodiscard]] std::vector<std::shared_ptr<cucascade::data_batch>> all_gather(
@@ -57,10 +58,10 @@ class exchange_service;
   std::chrono::milliseconds timeout = std::chrono::minutes{10});
 
 /**
- * @brief Takes part in @p stream's all-gather with nothing, without waiting for the other ranks.
+ * @brief Takes part in @p stream's all-gather with nothing, without waiting for the other workers.
  *
- * Every rank gets this rank's end; what they send here is dropped. For a rank that would ignore the
- * gathered tables, so that it never waits on a peer that may be waiting on it.
+ * Every worker gets this worker's end; what they send here is dropped. For a worker that would
+ * ignore the gathered tables, so that it never waits on a peer that may be waiting on it.
  */
 void leave_all_gather(exchange_service& service, stream_id stream);
 

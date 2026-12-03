@@ -898,11 +898,20 @@ class SiriusContext : public ClientContextState {
     sirius::operator_params const& params);
 
   /// \brief Numbers a distributed query planned on @p context, from 1, and ties it to the
-  /// connection's execution window. Every rank runs the same statements, so the same query gets
+  /// connection's execution window. Every worker runs the same statements, so the same query gets
   /// the same number, and its exchanges the same stream ids. That holds for one statement stream
   /// only, so one connection per process runs distributed queries.
-  /// @throws sirius::invalid_input_exception when another connection already runs them.
-  [[nodiscard]] uint64_t next_distributed_query(ClientContext& context);
+  /// @param assigned Nonzero: the number to use, chosen by whoever sends every worker its
+  /// statements (`sirius_distributed_query_id`). Gaps are fine: the numbers skipped here are
+  /// retired at once, since this worker never hands them out.
+  /// @throws sirius::invalid_input_exception when another connection already runs them, or
+  /// when @p assigned does not exceed the last number used (a plan rebuilt within the statement
+  /// that numbered it).
+  [[nodiscard]] uint64_t next_distributed_query(ClientContext& context, uint64_t assigned = 0);
+
+  /// \brief Shuts the exchange down, freeing its listener port and shared-memory mirrors. For a
+  /// process about to exit; release_resources() does the same on teardown.
+  void shutdown_exchange();
 
   /// \brief @p context is closing: if it runs distributed queries, the next connection to plan
   /// one takes over, and numbering continues where it stopped.
@@ -916,7 +925,7 @@ class SiriusContext : public ClientContextState {
     std::shared_ptr<sirius::exchange::exchange_service> service);
 
   /// \brief This process's distributed session, or null until its first distributed use (a
-  /// distributed plan, or SET sirius_exchange_rank with the peers set). Once set, it stays until
+  /// distributed plan, or SET sirius_exchange_worker with the peers set). Once set, it stays until
   /// this context is destroyed.
   [[nodiscard]] sirius::exchange::distributed_session* distributed() const noexcept
   {
@@ -928,7 +937,7 @@ class SiriusContext : public ClientContextState {
   void adopt_distributed_query(ClientContext& context, uint64_t query);
 
   /// \brief Window @p window's query failed with @p error: if it is a distributed query, every
-  /// peer's run of it fails too, rather than waiting for this rank's batches.
+  /// peer's run of it fails too, rather than waiting for this worker's batches.
   void abort_distributed_query(sirius::query_id_t window, std::exception_ptr const& error) noexcept;
 
   /// \brief Whether the Sirius context has been initialized (config loaded, GPU ready).
