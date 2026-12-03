@@ -156,6 +156,7 @@ void sirius_engine::reset()
   total_pipelines   = 0;
   sirius_pipelines.clear();
   new_scheduled.clear();
+  repository_wirings.clear();
 }
 
 void sirius_engine::cancel_tasks()
@@ -251,6 +252,15 @@ void sirius_engine::execute()
                                           .query_id  = query_id_,
                                         },
                                         [&client = context] { return client.IsInterrupted(); });
+      // create_query stamped the scheduler priorities the spill order reads, and no task has
+      // been dispatched yet.
+      if (auto repo_manager = sirius_ctx->get_data_repository_manager(query_id_)) {
+        sirius_ctx->get_data_repository_registry().set_spill_order(
+          query_id_,
+          std::make_shared<const sirius::data::data_repository_manager_registry::spill_order_fn>(
+            pipeline::make_spill_order(repository_wirings, *repo_manager)));
+      }
+      repository_wirings.clear();
       sirius_ctx->get_task_scheduler().start_query(*query_);
       sirius_ctx->get_scan_manager().start_preparation(query_id_);
     });
@@ -389,8 +399,9 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   // Materialize plan-time wiring descriptors into runtime repositories and ports.
   pipeline::materialize_repository_wiring(result.repository_wirings, *repo_manager);
 
-  new_scheduled   = std::move(result.scheduled_pipelines);
-  total_pipelines = result.meta_pipeline_count;
+  new_scheduled      = std::move(result.scheduled_pipelines);
+  repository_wirings = std::move(result.repository_wirings);
+  total_pipelines    = result.meta_pipeline_count;
 
   // Collect all pipelines for progress tracking
   root_pipeline->get_pipelines(sirius_pipelines, true);

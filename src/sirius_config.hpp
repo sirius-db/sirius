@@ -67,7 +67,8 @@ uint64_t derived_default_batch_size();
 constexpr uint64_t DEFAULT_SCAN_TASK_BATCH_SIZE = DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_HASH_PARTITION_BYTES = DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_CONCAT_BATCH_BYTES   = DEFAULT_BATCH_SIZE;
-constexpr uint64_t DEFAULT_SORT_SAMPLE_BYTES    = DEFAULT_BATCH_SIZE;
+/// 0: SORT_SAMPLE picks its range boundaries from all the input.
+constexpr uint64_t DEFAULT_SORT_SAMPLE_BYTES = 0;
 
 /// Fallback BUILD_PROBE budgets with the default hash partition size equal to batch size.
 /// Resolution derives the index budget from startup hash_partition_bytes; the resident budget
@@ -229,7 +230,8 @@ struct operator_params {
   /// join is larger is split into tasks over row ranges of the left batch.
   uint64_t cross_join_task_bytes = config::DEFAULT_BATCH_SIZE;
 
-  /// Target size (bytes) of data to sample before computing sort partition boundaries.
+  /// Bytes of sorted input SORT_SAMPLE sees before it picks the range boundaries. 0 waits for
+  /// all the input.
   uint64_t sort_sample_bytes = config::DEFAULT_SORT_SAMPLE_BYTES;
 
   /// Estimated per-GPU cuco hash-table byte budget for BUILD_PROBE, computed from measured rows.
@@ -289,6 +291,14 @@ struct operator_params {
 
   /// More than one rank: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
+
+  /// sort_sample_bytes as a sort whose rows are exchanged between ranks takes it. Ranks weight
+  /// their samples by this budget, so such a sort left at 0 takes one scan batch. A sort that
+  /// stays on one rank takes sort_sample_bytes as it is.
+  [[nodiscard]] uint64_t distributed_sort_sample_bytes() const noexcept
+  {
+    return sort_sample_bytes == 0 ? scan_task_batch_size : sort_sample_bytes;
+  }
 
   /// Emit build-key min/max filters in addition to membership filters.
   bool enable_dynamic_zone_map_filter = false;
@@ -679,17 +689,11 @@ struct sirius_config {
   friend class parsed_sirius_config;
 
   /// Apply the knobs derived from the rest of the configuration: the readahead
-  /// scan budgets, the @c pipeline_width stamp, the multi-GPU backend
-  /// override and the uring prefetch reactors, in that order. Called by
+  /// scan budgets, the @c pipeline_width stamp and the uring prefetch
+  /// reactors, in that order. Called by
   /// parsed_sirius_config::resolve after memory capacities and operator
   /// defaults are resolved.
   void finalize_derived_config();
-
-  /// When @c _memory_space_configs contains more than one GPU memory space,
-  /// force @c _scan_manager_config.backend to @c io_backend::native (the
-  /// native backend is required for multi-GPU IO routing). Emits a WARNING when
-  /// the override takes effect. Called from @ref finalize_derived_config.
-  void enforce_native_backend_for_multi_gpu();
 
   /// Re-default @c _scan_manager_config.rest.n_max_concurrent_scans to a
   /// multiple of the configured pipeline pool size. Object-store reads are

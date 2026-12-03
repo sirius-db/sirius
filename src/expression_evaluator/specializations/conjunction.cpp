@@ -68,8 +68,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::conjunction const& a
   }
   auto const ast_op_count = alt.cudf_ast_op_count();
 
-  if (is_cudf_ast_strategy(_policy.strategy) &&
-      (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)) {
+  if (is_cudf_ast_strategy(_policy.strategy) && joins_ast(ast_op_count, mode)) {
     auto const ast_op = conjunction_op_to_ast(alt.op);
 
     auto output = evaluate(*alt.children[0], evaluation_mode::AST);
@@ -210,11 +209,11 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_conjunction_selecti
     }
     pending = undecided_rows(pending.get(), outcome->view());
     passed  = passed ? cudf::binary_operation(passed->view(),
-                                             outcome->view(),
-                                             cudf::binary_operator::LOGICAL_OR,
-                                             condition,
-                                             _stream,
-                                             _mr)
+                                              outcome->view(),
+                                              cudf::binary_operator::LOGICAL_OR,
+                                              condition,
+                                              _stream,
+                                              _mr)
                      : std::move(outcome);
   }
   auto result = is_and ? std::move(pending) : std::move(passed);

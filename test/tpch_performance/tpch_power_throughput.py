@@ -68,6 +68,7 @@ Example:
 import argparse
 import contextlib
 import csv
+import hashlib
 import json
 import math
 import os
@@ -134,6 +135,20 @@ def sql(cur, stmt):
     query lock and blocks the next query on any cursor.
     """
     return cur.execute(stmt).fetchall()
+
+
+# SIRIUS_PRE_SQL statements, replayed on every benchmark cursor: Sirius settings
+# such as expression_evaluator_strategy and enable_dictionary_carrier are
+# connection-local, and each DuckDB cursor is a new connection that starts
+# from the defaults.
+_SESSION_SQL = []
+
+
+def session_cursor(con):
+    cur = con.cursor()
+    for stmt in _SESSION_SQL:
+        sql(cur, stmt)
+    return cur
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +232,7 @@ def stage_refresh_sets(con, refresh_dir, sets):
     unstaged RF2 embeds. Row counts are checked against the files here, which
     keeps power_run's post-RF1 count verification meaningful in staged mode.
     """
-    cur = con.cursor()
+    cur = session_cursor(con)
     try:
         _set_cpu_execution(cur)
         start = time.perf_counter()
@@ -265,7 +280,7 @@ def stage_refresh_sets(con, refresh_dir, sets):
 
 
 def drop_staged_refresh_sets(con, sets):
-    cur = con.cursor()
+    cur = session_cursor(con)
     try:
         _set_cpu_execution(cur)
         for n in sets:
@@ -519,10 +534,10 @@ def cpu_pass(cpu, plan, timeout_s):
     return rows_by_q
 
 
-def validate_pass(cpu, gpu_rows_by_q, plan, label, timeout_s):
-    """Diff stored GPU rows against fresh DuckDB CPU runs on the current state."""
+def validate_pass(cpu_rows_by_q, gpu_rows_by_q, label):
+    """Diff stored GPU rows against the CPU rows of the same refresh state."""
     failures = {}
-    for q, cpu_rows in cpu_pass(cpu, plan, timeout_s).items():
+    for q, cpu_rows in cpu_rows_by_q.items():
         msg = compare_rows(cpu_rows, gpu_rows_by_q[q])
         if msg is None:
             log(f"  [{label}] q{q}: OK")
@@ -570,6 +585,192 @@ def stash_gpu_rows(run_dir, label, rows_by_q):
         pickle.dump(rows_by_q, f, protocol=pickle.HIGHEST_PROTOCOL)
 
 
+# ---------------------------------------------------------------------------
+# Stored CPU references
+# ---------------------------------------------------------------------------
+#
+# With fixed predicates, the CPU result of every validated refresh state is a
+# function of the input database, the refresh sets and the query text alone, so
+# it can be computed once (--save-reference) and reused (--reference). A
+# reference directory holds one <label>.pickle per state plus manifest.json,
+# written last, carrying the fingerprint of what the states were built from.
+
+REFERENCE_FORMAT = 1
+REFERENCE_MANIFEST = "manifest.json"
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def reference_refresh_files(throughput_streams):
+    """The refresh files a reference fingerprints: set 1 plus one per stream."""
+    return [
+        name
+        for n in range(1, throughput_streams + 2)
+        for name in (f"orders.tbl.u{n}", f"lineitem.tbl.u{n}", f"delete.{n}")
+    ]
+
+
+def reference_fingerprint(input_path, refresh_dir, sf, plan, throughput_streams):
+    """Identify the inputs a reference was built from.
+
+    The base database is identified by size and mtime: hashing hundreds of GB
+    per run would cost more than the replay it replaces, and any write to the
+    file (a checkpoint included) moves its mtime. The refresh sets are small
+    enough to hash.
+    """
+    refresh = {
+        name: _sha256(refresh_file(refresh_dir, name))
+        for name in reference_refresh_files(throughput_streams)
+    }
+    st = os.stat(input_path)
+    queries = json.dumps(
+        [[q, s] for q, s in plan if q not in REFRESH_INVARIANT_QUERIES]
+    )
+    return {
+        "format": REFERENCE_FORMAT,
+        "sf": sf,
+        "throughput_streams": throughput_streams,
+        "queries_sha256": hashlib.sha256(queries.encode()).hexdigest(),
+        "input": {"size": st.st_size, "mtime_ns": st.st_mtime_ns},
+        "refresh_sha256": refresh,
+    }
+
+
+def _reference_path(ref_dir, label):
+    return os.path.join(ref_dir, f"{label}.pickle")
+
+
+def save_reference_state(ref_dir, label, rows_by_q):
+    os.makedirs(ref_dir, exist_ok=True)
+    with open(_reference_path(ref_dir, label), "wb") as f:
+        pickle.dump(rows_by_q, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def write_reference_manifest(ref_dir, fingerprint, labels):
+    tmp = os.path.join(ref_dir, REFERENCE_MANIFEST + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump({"fingerprint": fingerprint, "labels": labels}, f, indent=2)
+    os.replace(tmp, os.path.join(ref_dir, REFERENCE_MANIFEST))
+    log(f"Reference written to {ref_dir} ({len(labels)} states)")
+
+
+def load_reference_manifest(ref_dir):
+    """Read a reference's manifest and check that every state it needs is there.
+
+    Runs before the benchmark, so an incomplete reference is rejected before
+    any timing instead of after it.
+    """
+    path = os.path.join(ref_dir, REFERENCE_MANIFEST)
+    try:
+        with open(path) as f:
+            manifest = json.load(f)
+        streams = manifest["fingerprint"]["throughput_streams"]
+        listed = set(manifest["labels"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"--reference: unreadable {path}: {e}") from None
+    needed = {"after_rf1", "after_rf2"}
+    if streams:
+        needed |= set(throughput_snapshot_labels(streams))
+    missing = sorted(
+        label
+        for label in needed | listed
+        if label not in listed or not os.path.isfile(_reference_path(ref_dir, label))
+    )
+    if missing:
+        raise SystemExit(f"--reference: {ref_dir} is missing states {missing}")
+    return manifest
+
+
+def load_reference_state(ref_dir, label):
+    with open(_reference_path(ref_dir, label), "rb") as f:
+        return pickle.load(f)
+
+
+def throughput_snapshot_labels(throughput_streams):
+    """Knowledge-base states after the power run: baseline, then each commit."""
+    labels = ["baseline"]
+    for pair in range(1, throughput_streams + 1):
+        n = pair + 1  # set 1 belongs to the power run
+        labels += [f"after_rf1_set{n}", f"after_rf2_set{n}"]
+    return labels
+
+
+def reference_rejection(reason, throughput_streams):
+    """A verdict failing every state a rejected reference would have checked."""
+    log(f"  {reason}")
+    verdict = {label: {"reference": reason} for label in ("after_rf1", "after_rf2")}
+    if throughput_streams:
+        verdict["throughput"] = {"reference": reason}
+    return verdict
+
+
+def reference_validation(args, run_dir, throughput_streams):
+    """Diff the stashed GPU rows against a stored reference; no CPU replay.
+
+    Returns the same verdict shape as deferred_validation. A reference that
+    was built from different inputs, or that fails to load, fails validation
+    instead of passing it; the timings are measured by now, so the run still
+    writes its scores.
+    """
+    log(f"=== Validation: stored CPU reference {args.reference} ===")
+    try:
+        return _compare_with_reference(args, run_dir, throughput_streams)
+    # SystemExit too: helpers such as refresh_file exit on a missing file.
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - a validation failure
+        return reference_rejection(f"reference unreadable: {e}", throughput_streams)
+
+
+def _compare_with_reference(args, run_dir, throughput_streams):
+    ref_dir = args.reference
+
+    stored = args.reference_manifest["fingerprint"]
+    plan = stream_queries(0, args)
+    if throughput_streams and throughput_streams != stored["throughput_streams"]:
+        return reference_rejection(
+            f"reference covers {stored['throughput_streams']} throughput "
+            f"streams, run has {throughput_streams}",
+            throughput_streams,
+        )
+    current = reference_fingerprint(
+        args.input, args.refresh_dir, args.sf, plan, stored["throughput_streams"]
+    )
+    if current != stored:
+        diff = sorted(
+            k for k in stored.keys() | current.keys() if stored.get(k) != current.get(k)
+        )
+        return reference_rejection(
+            f"fingerprint mismatch in {diff}; rebuild with --save-reference",
+            throughput_streams,
+        )
+
+    verdict = {}
+    for label in ("after_rf1", "after_rf2"):
+        rows_path = _gpu_rows_path(run_dir, label)
+        if not os.path.exists(rows_path):
+            continue
+        with open(rows_path, "rb") as f:
+            gpu_rows = pickle.load(f)
+        verdict[label] = validate_pass(
+            load_reference_state(ref_dir, label), gpu_rows, label.replace("_", " ")
+        )
+    tp_rows_path = _gpu_rows_path(run_dir, "throughput")
+    if throughput_streams and os.path.exists(tp_rows_path):
+        snapshots = {
+            label: load_reference_state(ref_dir, label)
+            for label in throughput_snapshot_labels(throughput_streams)
+        }
+        with open(tp_rows_path, "rb") as f:
+            stream_rows = pickle.load(f)
+        verdict["throughput"] = validate_throughput(stream_rows, snapshots)
+    return verdict
+
+
 def deferred_validation(args, run_dir, throughput_streams):
     """Diff the stored GPU rows against pure DuckDB, in a fresh process.
 
@@ -605,6 +806,7 @@ def deferred_validation(args, run_dir, throughput_streams):
         "query_timeout": args.query_timeout,
         "keep_scratch_db": args.keep_scratch_db,
         "throughput_streams": throughput_streams,
+        "save_reference": args.save_reference,
     }
     spec_path = os.path.join(run_dir, "_validate_spec.json")
     with open(spec_path, "w") as f:
@@ -649,38 +851,64 @@ def validation_worker(spec_path):
         ),
     )
     scratch = spec["scratch"]
+    tp_streams = spec.get("throughput_streams", 0)
+    ref_dir = spec.get("save_reference")
+    if ref_dir:
+        # Fingerprint the input before the copy, the state the replay starts from.
+        fingerprint = reference_fingerprint(
+            spec["input"], spec["refresh_dir"], spec["sf"], plan, tp_streams
+        )
     copy_database(spec["input"], scratch)
     verdict = {}
+    saved = []
+
+    def snapshot(label):
+        rows = cpu_pass(cur, plan, spec["query_timeout"])
+        if ref_dir:
+            save_reference_state(ref_dir, label, rows)
+            saved.append(label)
+        return rows
+
     con = duckdb.connect(scratch)
     try:
         cur = con.cursor()
         limit = cur.execute("SELECT current_setting('memory_limit')").fetchone()[0]
         log(f"  DuckDB memory_limit: {limit} (whole machine; no pinned pool held)")
+        cpu_rows = None
         for label, refresh in (
             ("after_rf1", rf1_statements(spec["refresh_dir"], 1)),
             ("after_rf2", rf2_statements(spec["refresh_dir"], 1)),
         ):
             run_refresh(cur, refresh, label.upper().replace("AFTER_", ""))
             rows_path = _gpu_rows_path(run_dir, label)
-            if not os.path.exists(rows_path):
+            if not ref_dir and not os.path.exists(rows_path):
+                cpu_rows = None
                 continue
-            with open(rows_path, "rb") as f:
-                gpu_rows = pickle.load(f)
-            verdict[label] = validate_pass(
-                cur, gpu_rows, plan, label.replace("_", " "), spec["query_timeout"]
-            )
-        tp_streams = spec["throughput_streams"]
+            cpu_rows = snapshot(label)
+            if os.path.exists(rows_path):
+                with open(rows_path, "rb") as f:
+                    gpu_rows = pickle.load(f)
+                verdict[label] = validate_pass(
+                    cpu_rows, gpu_rows, label.replace("_", " ")
+                )
         tp_rows_path = _gpu_rows_path(run_dir, "throughput")
-        if tp_streams and os.path.exists(tp_rows_path):
+        if tp_streams and (ref_dir or os.path.exists(tp_rows_path)):
             # Knowledge base: the CPU results at every state a concurrent
             # stream could have observed — the post-power baseline (the state
-            # this connection is in right now, RF1/RF2 of set 1 applied) plus
-            # each RF1/RF2 commit of the throughput refresh stream.
+            # this connection is in right now, RF1/RF2 of set 1 applied, so
+            # the post-RF2 rows when those were computed) plus each RF1/RF2
+            # commit of the throughput refresh stream.
             log(
                 f"=== Throughput knowledge base: baseline + {2 * tp_streams} "
                 "refresh states ==="
             )
-            snapshots = {"baseline": cpu_pass(cur, plan, spec["query_timeout"])}
+            if cpu_rows is None:
+                snapshots = {"baseline": snapshot("baseline")}
+            else:
+                snapshots = {"baseline": cpu_rows}
+                if ref_dir:
+                    save_reference_state(ref_dir, "baseline", cpu_rows)
+                    saved.append("baseline")
             for pair in range(1, tp_streams + 1):
                 n = pair + 1  # set 1 belongs to the power run
                 for rf_label, statements in (
@@ -688,10 +916,13 @@ def validation_worker(spec_path):
                     (f"after_rf2_set{n}", rf2_statements(spec["refresh_dir"], n)),
                 ):
                     run_refresh(cur, statements, rf_label)
-                    snapshots[rf_label] = cpu_pass(cur, plan, spec["query_timeout"])
-            with open(tp_rows_path, "rb") as f:
-                stream_rows = pickle.load(f)
-            verdict["throughput"] = validate_throughput(stream_rows, snapshots)
+                    snapshots[rf_label] = snapshot(rf_label)
+            if os.path.exists(tp_rows_path):
+                with open(tp_rows_path, "rb") as f:
+                    stream_rows = pickle.load(f)
+                verdict["throughput"] = validate_throughput(stream_rows, snapshots)
+        if ref_dir:
+            write_reference_manifest(ref_dir, fingerprint, saved)
     finally:
         con.close()
         if not spec["keep_scratch_db"]:
@@ -817,7 +1048,6 @@ def open_benchmark_db(
     compression_plan_dir=None,
     pin_layout=None,
     duckdb_memory_limit="32GB",
-    pin_compression=None,
 ):
     """Connect writable, LOAD Sirius, CHECKPOINT, pin the TPC-H tables.
 
@@ -838,29 +1068,24 @@ def open_benchmark_db(
     log(f"Loading Sirius extension from {EXTENSION_PATH}")
     sql(con, f"LOAD '{EXTENSION_PATH}'")
     sql(con, "CHECKPOINT")
-    if pin_compression is None:
-        pin_compression = bool(compression_plan_dir)
-    sql(
-        con,
-        f"SET pin_table_compression = {'true' if pin_compression else 'false'}",
-    )
-    if pin_compression and not compression_plan_dir:
-        log("Enabling Simpatico pin compression (automatic plans)")
+    # Whether pins are compressed at all is the engine's setting
+    # (pin_table_compression, on by default; the --config YAML or SIRIUS_PRE_SQL
+    # can turn it off). The runner only points pin_table at plan files.
     if compression_plan_dir:
-        log(f"Enabling Simpatico pin compression (plans: {compression_plan_dir})")
+        log(f"Simpatico pin compression plans: {compression_plan_dir}")
         sql(
             con,
             f"SET pin_table_input_compression_plan_dir = '{compression_plan_dir}'",
         )
     pre_sql = os.environ.get("SIRIUS_PRE_SQL", "").strip()
-    if pre_sql:
+    _SESSION_SQL[:] = [s.strip() for s in pre_sql.split(";") if s.strip()]
+    if _SESSION_SQL:
         # Same contract as performance_test.py: engine settings applied after
         # LOAD, before any pin — e.g. expression_evaluator_strategy = 'ast_jit'.
+        # session_cursor repeats them on every cursor the phases open.
         log(f"Executing SIRIUS_PRE_SQL: {pre_sql}")
-        for stmt in pre_sql.split(";"):
-            stmt = stmt.strip()
-            if stmt:
-                sql(con, stmt)
+        for stmt in _SESSION_SQL:
+            sql(con, stmt)
     if pin_layout is not None:
         # Mixed-tier layout: each entry names its own tier and column set (see
         # load_pin_layout). Refreshed rows still land in the insert delta /
@@ -1017,10 +1242,9 @@ def benchmark_db(args, run_dir, filename):
     con = open_benchmark_db(
         scratch,
         args.pin,
-        args.compression_plan_dir if args.pin_compression else None,
+        args.compression_plan_dir,
         args.pin_layout_entries,
         args.duckdb_memory_limit,
-        pin_compression=args.pin_compression,
     )
     if args.rollback_scratch:
         # Keep every refresh mutation out of the base file so deleting the .wal
@@ -1039,25 +1263,21 @@ def benchmark_db(args, run_dir, filename):
         _ROLLBACK_SCRATCH = scratch
         log("Rollback scratch armed: WAL-only mutations, restore = delete .wal")
     try:
-        if args.pin_compression:
+        if args.pin != "none":
+            # Reported, not enforced: compression is the engine's choice.
             compressed, skipped = pin_compression_counts(os.environ["SIRIUS_LOG_DIR"])
-            expected = (
-                len(args.pin_layout_entries)
-                if args.pin_layout_entries is not None
-                else len(union_columns_by_table())
-            )
+            args.pins_compressed = compressed
             if compressed:
                 log(f"Simpatico engaged: {compressed} pinned table(s) compressed")
-            elif skipped == expected and expected > 0:
+            elif skipped:
                 log(
-                    f"Simpatico: all {skipped} pins skipped by the automatic table-size gate; "
-                    "continuing with uncompressed pins"
+                    f"Simpatico: no pinned table compressed ({skipped} skipped by the "
+                    "automatic table-size gate)"
                 )
             else:
-                raise SystemExit(
-                    "--pin-compression was requested but no pinned table was "
-                    "compressed; the run would silently measure uncompressed "
-                    "data. Check the sirius log for '[pin_table]' warnings."
+                log(
+                    "Simpatico: no pinned table compressed (pin_table_compression "
+                    "off, or see the sirius log for '[pin_table]' warnings)"
                 )
         yield con
     finally:
@@ -1108,9 +1328,9 @@ def clamp_query_times(query_times):
 
 def power_run(con, args, run_dir, writer):
     plan = stream_queries(0, args)
-    gpu = con.cursor()
-    cpu = con.cursor()
-    rf = con.cursor()
+    gpu = session_cursor(con)
+    cpu = session_cursor(con)
+    rf = session_cursor(con)
     try:
         sql(gpu, "SET gpu_execution = true")
         sql(cpu, "SET gpu_execution = false")
@@ -1258,7 +1478,7 @@ def power_run(con, args, run_dir, writer):
 
 
 def throughput_run(con, args, run_dir, writer, streams):
-    check_cur = con.cursor()
+    check_cur = session_cursor(con)
     sql(check_cur, "SET gpu_execution = false")
     try:
         check_refresh_matches_base(
@@ -1289,7 +1509,7 @@ def throughput_run(con, args, run_dir, writer, streams):
     def query_stream(i):
         cur = None
         try:
-            cur = con.cursor()
+            cur = session_cursor(con)
             sql(cur, "SET gpu_execution = true")
             set_session_label(cur, f"tput_s{i}")
             plan = stream_queries(i, args)
@@ -1317,7 +1537,7 @@ def throughput_run(con, args, run_dir, writer, streams):
     def refresh_stream():
         cur = None
         try:
-            cur = con.cursor()
+            cur = session_cursor(con)
             sql(cur, "SET gpu_execution = false")
             if args.refresh_write_config:
                 apply_refresh_write_config(cur)
@@ -1362,7 +1582,7 @@ def throughput_run(con, args, run_dir, writer, streams):
     # ONE range spanning the whole measurement interval instead.
     nsys_cur = None
     if args.nsys_per_query:
-        nsys_cur = con.cursor()
+        nsys_cur = session_cursor(con)
         _nsys_range_start(nsys_cur, "throughput_interval", 0)
     for t in threads:
         t.start()
@@ -1413,7 +1633,7 @@ def write_summary(run_dir, args, streams, power, throughput, qphh):
     out("=" * 72)
     predicates = "qgen" if args.vary_predicates else "fixed"
     pin_label = ("layout" if args.pin_layout_entries else args.pin) + (
-        "+simpatico" if args.pin_compression else ""
+        "+simpatico" if args.pins_compressed else ""
     )
     refresh_label = "staged" if args.staged_refresh else "legacy"
     out(
@@ -1511,9 +1731,7 @@ def write_run_info(run_dir, args, streams):
         f"pin: {args.pin}",
         f"update_set_offset: {args.update_set_offset}",
         f"pin_layout: {args.pin_layout or '(uniform)'}",
-        f"pin_compression: {args.pin_compression}",
-        f"compression_plan_dir: "
-        f"{args.compression_plan_dir if args.pin_compression else '(off)'}",
+        f"compression_plan_dir: {args.compression_plan_dir or '(automatic)'}",
         f"mode: {args.mode}",
         f"staged_refresh: {args.staged_refresh}",
         f"refresh_write_config: {args.refresh_write_config}",
@@ -1521,6 +1739,8 @@ def write_run_info(run_dir, args, streams):
         f"query_dir: {args.query_dir if args.vary_predicates else '(fixed)'}",
         f"validation: {args.validation}",
         f"throughput_validation: {args.throughput_validation}",
+        f"reference: {args.reference or '(replay on CPU)'}",
+        f"save_reference: {args.save_reference}",
         f"baseline_pass: {args.baseline_pass}",
         f"warmup_pass: {args.warmup_pass}",
         f"config: {os.environ.get('SIRIUS_CONFIG_FILE', '(default)')}",
@@ -1584,18 +1804,13 @@ def parse_args():
         "Must cover every column the 22 queries read.",
     )
     p.add_argument(
-        "--pin-compression",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Compress the pinned tables with Simpatico; needs a pinned tier. "
-        "Plans are selected automatically unless --compression-plan-dir is given",
-    )
-    p.add_argument(
         "--compression-plan-dir",
         type=str,
         default=None,
         help="Directory of per-table Simpatico plan files (<table>.<ext>) for "
-        "--pin-compression; tables without one get automatic plans",
+        "compressed pins; needs a pinned tier. Without it, pins compressed under "
+        "the engine's pin_table_compression setting (on by default) select plans "
+        "automatically",
     )
     p.add_argument(
         "--staged-refresh",
@@ -1655,6 +1870,25 @@ def parse_args():
         "in --mode both also match every throughput stream's results against "
         "the 2N+1 possible refresh states (default: on unless "
         "--vary-predicates)",
+    )
+    reference = p.add_mutually_exclusive_group()
+    reference.add_argument(
+        "--save-reference",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help="Also store the validation child's CPU results for every validated "
+        "refresh state in DIR (must not exist yet), for reuse by --reference",
+    )
+    reference.add_argument(
+        "--reference",
+        type=str,
+        default=None,
+        metavar="DIR",
+        help="Validate against CPU results stored by --save-reference instead "
+        "of copying the input and replaying the refreshes on the CPU. A "
+        "reference built from a different input, refresh sets, query text or "
+        "stream count fails validation",
     )
     p.add_argument(
         "--baseline-pass",
@@ -1775,6 +2009,29 @@ def main():
         raise SystemExit("--update-set-offset requires --no-validation")
     if args.validation is None:
         args.validation = not args.vary_predicates and not args.update_set_offset
+    if (args.save_reference or args.reference) and not args.validation:
+        raise SystemExit("--save-reference and --reference need validation")
+    # A reference is built and checked by the power run's validation, which
+    # throughput-only mode does not run.
+    if (args.save_reference or args.reference) and args.mode == "throughput":
+        raise SystemExit(
+            "--save-reference and --reference need the power run (--mode power|both)"
+        )
+    if args.save_reference:
+        args.save_reference = os.path.abspath(args.save_reference)
+        os.makedirs(os.path.dirname(args.save_reference), exist_ok=True)
+        # mkdir is the reservation: of two runs saving to the same path, only
+        # one gets it, so their states cannot interleave under one manifest.
+        try:
+            os.mkdir(args.save_reference)
+        except FileExistsError:
+            raise SystemExit(
+                f"--save-reference: {args.save_reference} already exists"
+            ) from None
+    args.reference_manifest = None
+    if args.reference:
+        args.reference = os.path.abspath(args.reference)
+        args.reference_manifest = load_reference_manifest(args.reference)
 
     if args.refresh_write_config is None:
         args.refresh_write_config = args.staged_refresh
@@ -1797,13 +2054,15 @@ def main():
             "baseline (--mode both)"
         )
 
-    # Simpatico compression happens at pin time, so it needs a pinned tier. A plan
-    # directory must name at least one TPC-H table, or it would change nothing.
+    # Plan files apply at pin time, so they need a pinned tier, and a directory
+    # naming no TPC-H table would change nothing.
     compression_tables = []
-    if args.pin_compression:
+    args.pins_compressed = None
+    if args.compression_plan_dir:
         if args.pin == "none":
-            raise SystemExit("--pin-compression needs a pinned tier (--pin gpu|host)")
-    if args.pin_compression and args.compression_plan_dir is not None:
+            raise SystemExit(
+                "--compression-plan-dir needs a pinned tier (--pin gpu|host)"
+            )
         args.compression_plan_dir = os.path.abspath(args.compression_plan_dir)
         if not os.path.isdir(args.compression_plan_dir):
             raise SystemExit(
@@ -1831,6 +2090,12 @@ def main():
     for n in needed:
         rf1_statements(args.refresh_dir, n)
         rf2_statements(args.refresh_dir, n)
+    if args.reference_manifest:
+        # Checking the reference hashes every refresh file it was built from,
+        # which for a --mode both reference is more than a power run reads.
+        stored = args.reference_manifest["fingerprint"]
+        for name in reference_refresh_files(stored["throughput_streams"]):
+            refresh_file(args.refresh_dir, name)
     staged_sets = needed if args.staged_refresh else []
     if args.vary_predicates:
         wanted = [0] if args.mode in ("power", "both") else []
@@ -1868,13 +2133,11 @@ def main():
     log(f"Predicates:    {'qgen per stream' if args.vary_predicates else 'fixed'}")
     if args.vary_predicates:
         log(f"Query dir:     {args.query_dir}")
-    if args.pin_compression and compression_tables:
+    if compression_tables:
         log(
-            f"Compression:   simpatico ({len(compression_tables)} table plans: "
-            f"{', '.join(compression_tables)})"
+            f"Compression plans: {len(compression_tables)} tables "
+            f"({', '.join(compression_tables)})"
         )
-    elif args.pin_compression:
-        log("Compression:   simpatico (automatic plans)")
 
     power = throughput = None
     # A failing throughput run must not discard a power run that already
@@ -1918,7 +2181,10 @@ def main():
         tp_streams = (
             streams if (throughput is not None and args.throughput_validation) else 0
         )
-        verdict = deferred_validation(args, run_dir, tp_streams)
+        if args.reference:
+            verdict = reference_validation(args, run_dir, tp_streams)
+        else:
+            verdict = deferred_validation(args, run_dir, tp_streams)
         tp_verdict = verdict.pop("throughput", None)
         power["validation"].update(verdict)
         if throughput is not None and tp_verdict is not None:
@@ -1937,13 +2203,12 @@ def main():
         "update_set_offset": args.update_set_offset,
         "pin_layout": args.pin_layout,
         "pin_layout_entries": args.pin_layout_entries,
-        "pin_compression": args.pin_compression,
-        "compression_plan_dir": (
-            args.compression_plan_dir if args.pin_compression else None
-        ),
+        "pins_compressed": args.pins_compressed,
+        "compression_plan_dir": args.compression_plan_dir,
         "staged_refresh": args.staged_refresh,
         "refresh_write_config": args.refresh_write_config,
         "vary_predicates": args.vary_predicates,
+        "validation_reference": args.reference,
         "query_dir": args.query_dir if args.vary_predicates else None,
         "input": args.input,
         "refresh_dir": args.refresh_dir,

@@ -4,15 +4,27 @@ Crates for driving [Sirius](https://github.com/sirius-db/sirius) from Rust.
 
 | Crate | Role |
 |-------|------|
-| [`sirius-sys`](crates/sirius-sys) | Raw bindings and native library linking for the public C ABI. |
-| [`sirius`](crates/sirius) | Safe configuration wrappers over `sirius-sys`. |
+| [`sirius-sys`](crates/sirius-sys) | Raw C ABI declarations, owning handles, and native library linking. |
+| [`sirius`](crates/sirius) | Public Rust API for configuration and physical plan construction. |
+| [`sirius-plan-builder`](crates/sirius-plan-builder) | Safe bindings for constructing and inspecting physical plans. |
 | [`sirius-ffi`](crates/sirius-ffi) | Existing C++ FFI bridge, execution wrappers, and object-store bindings. |
 
 Before [#2436](https://github.com/sirius-db/sirius/pull/2436), `sirius` and
 `sirius-sys` referred to the C++ bridge. These names now refer to the public C ABI
 crates; the existing C++ bridge lives in `sirius-ffi`.
 
-The `telemetry/*` crates are unrelated: CMake links those into the engine.
+CMake uses Corrosion to build `sirius-engine` as a single Rust static library
+for libsirius. It includes the Quent telemetry bridge and `sirius-substrait`,
+the crate reserved for importing Substrait plans.
+
+## Plan construction
+
+The [plan example](crates/sirius/examples/plan.rs) builds a local Parquet scan with
+a caller-supplied schema, filters rows where `id > 10`, and prints the plan.
+Construction checks expression types and scopes without opening the file or initializing a GPU.
+The C++ wrapper and the Rust builder call the same C plan functions, implemented in
+`src/c_api/plan.cpp`. CMake compiles the plan and error implementations into an
+internal object target that both libsirius and the standalone builder tests use.
 
 ## Configuration
 
@@ -32,7 +44,9 @@ sharing immutable settings. The file is read only by `from_yaml()`; later file
 changes do not affect a loaded builder. Configuration errors retain their
 I/O, YAML syntax, or invalid-setting category in `ConfigError`.
 
-Configuration construction calls the C ABI directly. Building `sirius`
+The `sirius` crate forbids unsafe Rust. It uses owning handles in
+`sirius_sys::handles` to call the C ABI. Those handles manage native reference
+counts and copy diagnostics before releasing them. Building `sirius`
 and `sirius-sys` requires no C++ compilation. The configuration types
 implement `Send` and `Sync`: they may be moved or shared between threads,
 including concurrent building and cloning.
@@ -53,21 +67,21 @@ adds execution support.
 
 ## Building and testing
 
-All three crates link a Sirius library artifact. Only `sirius-ffi` compiles a C++20
+Standalone consumers link a Sirius library artifact. Only `sirius-ffi` compiles a C++20
 bridge and requires a matching C++ toolchain. Build Sirius first, then use cargo:
 
 ```bash
 pixi run make                       # builds the Sirius extension (+ artifact + headers)
 # build + link the tests (no GPU needed):
-pixi run cargo test --locked --no-run --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi
+pixi run cargo test --locked --no-run --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi -p sirius-plan-builder
 ```
 
-The `sirius-ffi` execution tests need a GPU; the public configuration tests do not
+The `sirius-ffi` execution tests need a GPU; the public configuration and plan tests do not
 initialize the engine. Point the runtime loader at the build-tree library:
 
 ```bash
 LD_LIBRARY_PATH="$PWD/build/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  pixi run cargo test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi
+  pixi run cargo test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi -p sirius-plan-builder
 ```
 
 ## Documentation
@@ -99,7 +113,7 @@ and `sirius-sys` references without native compilation or linking. The
 
 `sirius-sys/build.rs` supplies library linking for both API paths.
 `sirius-ffi/build.rs` compiles the execution bridge against the public `include`
-directory. Configuration uses the C declarations in
+directory. Configuration and plan construction use the C declarations in
 `sirius-sys/src/c_api.rs`. Neither path includes internal engine headers.
 
 ## Environment
@@ -140,9 +154,10 @@ rustup toolchain install nightly --profile minimal --component miri --component 
 cargo +nightly miri test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys --test miri
 ```
 
-CI runs these tests for `sirius` and `sirius-sys` without a GPU or native library.
+Select `--test miri` to run the ownership tests without a GPU or native library.
+Run the doctests with ordinary `cargo test` against the native implementation.
 The test executables supply Rust-owned C ABI stand-ins so Miri can inspect pointer
 access, ownership, diagnostic lifetimes, and failure cleanup. They do not model
-YAML parsing or validate C++/CUDA behavior. The existing native configuration and
+YAML parsing or validate C++/CUDA behavior. The native configuration, plan and
 GPU suites continue to check the real library. Legacy `sirius-ffi` is outside
 this Miri suite.

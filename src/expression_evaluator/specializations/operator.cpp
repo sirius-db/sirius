@@ -261,8 +261,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::unary_op const& alt,
 
   auto const ast_op_count = alt.cudf_ast_op_count();
 
-  if (is_cudf_ast_strategy(_policy.strategy) &&
-      (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)) {
+  if (is_cudf_ast_strategy(_policy.strategy) && joins_ast(ast_op_count, mode)) {
     auto child        = evaluate(*alt.child, evaluation_mode::AST);
     auto build_output = [&](expr_ref const& produced) -> evaluate_result {
       return evaluate_result(compose(produced, {&child}));
@@ -352,14 +351,15 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
   auto const all_constants = std::all_of(alt.values.begin(), alt.values.end(), [](auto const& v) {
     return v && v->template holds<sirius::ast::constant>();
   });
-  // cuDF contains treats NaNs and signed zeros as equal. Keep its constant-list lookup under
-  // MATERIALIZE; the path below also handles NULL list entries and NOT IN. Nonconstant floating
-  // lists still need the NaN-aware comparison chain, including when MATERIALIZE is selected.
-  auto const constant_lookup = !is_cudf_ast_strategy(_policy.strategy) && all_constants;
+  // cuDF contains treats NaNs and signed zeros as equal, as DuckDB does. MATERIALIZE always uses
+  // its constant-list lookup; the AST strategies use it only for long lists, keeping short ones
+  // fused into the enclosing AST. The path below also handles NULL list entries and NOT IN.
+  // Nonconstant floating lists still need the NaN-aware comparison chain under every strategy.
+  auto const constant_lookup = all_constants && (!is_cudf_ast_strategy(_policy.strategy) ||
+                                                 alt.values.size() > max_ast_in_list_size);
   auto const floating = floating_comparison(alt.probe->return_type(), alt.probe->return_type());
-  if ((floating && !constant_lookup) ||
-      (is_cudf_ast_strategy(_policy.strategy) &&
-       (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size))) {
+  if (!constant_lookup &&
+      (floating || (is_cudf_ast_strategy(_policy.strategy) && joins_ast(ast_op_count, mode)))) {
     D_ASSERT(!alt.values.empty());
 
     // `x IN (a, b)` is `x = a OR x = b` under Kleene logic, so a match stays TRUE when another
@@ -560,11 +560,11 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::in_list const& alt,
   for (std::size_t value_idx = 1; value_idx < alt.values.size(); ++value_idx) {
     auto next_eq_column = equals(evaluate(*alt.values[value_idx], evaluation_mode::MATERIALIZE));
     output              = cudf::binary_operation(output->view(),
-                                    next_eq_column->view(),
-                                    cudf::binary_operator::NULL_LOGICAL_OR,
-                                    output_type,
-                                    _stream,
-                                    _mr);
+                                                 next_eq_column->view(),
+                                                 cudf::binary_operator::NULL_LOGICAL_OR,
+                                                 output_type,
+                                                 _stream,
+                                                 _mr);
   }
   return negate_if_needed(std::move(output));
 }

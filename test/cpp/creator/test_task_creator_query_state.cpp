@@ -28,16 +28,32 @@
 #include "creator/config.hpp"
 #include "creator/task_creator.hpp"
 #include "operator/operator_test_utils.hpp"  // IWYU pragma: keep
+#include "pipeline/sirius_pipeline_task_states.hpp"
 #include "query_id.hpp"
-
-#include <duckdb.hpp>  // IWYU pragma: keep
+#include "utils/readahead_test_utils.hpp"
+#include "utils/telemetry_utils.hpp"
 
 #include <memory>
+#include <stdexcept>
+#include <utility>
 
 namespace {
 
 using sirius::creator::task_creator;
 using sirius::creator::task_creator_config;
+
+class observed_task_creator : public task_creator {
+ public:
+  using task_creator::task_creator;
+
+  const sirius::telemetry::telemetry_context& pipeline_telemetry(
+    const sirius::planner::query& query)
+  {
+    auto state     = get_query_task_global_state(query.query_id());
+    auto source_id = query.get_scan_operators().front()->get_operator_id();
+    return state->global_states.at(source_id)->get_telemetry_context();
+  }
+};
 
 //! Minimal harness: a task_creator plus the memory manager it requires. No task_scheduler is
 //! wired because none of the per-query lifecycle entry points below dispatch tasks.
@@ -48,11 +64,11 @@ struct query_state_fixture {
   {
   }
 
-  duckdb::DuckDB db{nullptr};
-  duckdb::Connection con{db};
+  std::shared_ptr<const sirius::telemetry::telemetry_context> telemetry =
+    sirius::test::make_test_telemetry_context();
   std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> memory_manager;
   sirius::exec::query_lifecycle_registry lifecycle;
-  task_creator creator;
+  observed_task_creator creator;
 };
 
 const sirius::query_id_t kQueryA = sirius::make_query_id(1);
@@ -64,19 +80,35 @@ TEST_CASE("task_creator holds independent state per query", "[task_creator][quer
 {
   query_state_fixture f;
 
-  // Binding a client context is what registers a query's entry.
-  f.creator.set_client_context(kQueryA, *f.con.context);
-  f.creator.set_client_context(kQueryB, *f.con.context);
+  auto second_telemetry = sirius::test::make_test_telemetry_context();
+  std::weak_ptr first   = f.telemetry;
+  std::weak_ptr second  = second_telemetry;
+  f.creator.register_query(kQueryA, std::move(f.telemetry));
+  f.creator.register_query(kQueryB, std::move(second_telemetry));
+  REQUIRE_THROWS_AS(f.creator.register_query(kQueryA, nullptr), std::invalid_argument);
+  REQUIRE_FALSE(first.expired());
+  REQUIRE_FALSE(second.expired());
 
-  // Dropping one query leaves the other's entry intact and independently droppable.
+  sirius::test::single_scan_query query_a(kQueryA);
+  sirius::test::single_scan_query query_b(kQueryB);
+  f.creator.prepare_for_query(query_a.get(),
+                              std::make_shared<sirius::pipeline::completion_handler>());
+  f.creator.prepare_for_query(query_b.get(),
+                              std::make_shared<sirius::pipeline::completion_handler>());
+  CHECK(&f.creator.pipeline_telemetry(query_a.get()) == first.lock().get());
+  CHECK(&f.creator.pipeline_telemetry(query_b.get()) == second.lock().get());
+
   f.creator.reset(kQueryA);
-  REQUIRE_NOTHROW(f.creator.reset(kQueryB));
+  CHECK(first.expired());
+  CHECK_FALSE(second.expired());
+  f.creator.reset(kQueryB);
+  CHECK(second.expired());
 }
 
 TEST_CASE("task_creator reset of an unregistered query is a no-op", "[task_creator][query_state]")
 {
   query_state_fixture f;
-  f.creator.set_client_context(kQueryA, *f.con.context);
+  f.creator.register_query(kQueryA, f.telemetry);
 
   // Cleanup runs for every execution window, including ones that never bind a query (a
   // pin_table window, or a query that fails before prepare_for_query).
@@ -88,7 +120,7 @@ TEST_CASE("task_creator reset of an unregistered query is a no-op", "[task_creat
 TEST_CASE("task_creator reset is idempotent for one query", "[task_creator][query_state]")
 {
   query_state_fixture f;
-  f.creator.set_client_context(kQueryA, *f.con.context);
+  f.creator.register_query(kQueryA, f.telemetry);
 
   // StandaloneQueryScope::finish() and its noexcept destructor backstop both route to cleanup,
   // so a failed query can reset twice.
@@ -100,8 +132,8 @@ TEST_CASE("task_creator discard_pending_tasks targets a single query",
           "[task_creator][query_state]")
 {
   query_state_fixture f;
-  f.creator.set_client_context(kQueryA, *f.con.context);
-  f.creator.set_client_context(kQueryB, *f.con.context);
+  f.creator.register_query(kQueryA, f.telemetry);
+  f.creator.register_query(kQueryB, f.telemetry);
 
   // Draining one query must not require the other to have queued anything, and an unknown
   // query drains cleanly — the queue stays open for every other producer either way.
@@ -117,8 +149,8 @@ TEST_CASE("task_creator discard_pending_tasks targets a single query",
 TEST_CASE("task_creator reset_all drops every query's state", "[task_creator][query_state]")
 {
   query_state_fixture f;
-  f.creator.set_client_context(kQueryA, *f.con.context);
-  f.creator.set_client_context(kQueryB, *f.con.context);
+  f.creator.register_query(kQueryA, f.telemetry);
+  f.creator.register_query(kQueryB, f.telemetry);
 
   // Teardown path (SiriusContext::release_resources), so that a state a window failed to clean up
   // does not survive into ~task_creator during database destruction.
@@ -130,7 +162,7 @@ TEST_CASE("task_creator reset requires the owner's lifetime barrier", "[task_cre
 {
   query_state_fixture f;
   f.lifecycle.open_query(kQueryA);
-  f.creator.set_client_context(kQueryA, *f.con.context);
+  f.creator.register_query(kQueryA, f.telemetry);
   REQUIRE_THROWS_AS(f.creator.reset(kQueryA), std::logic_error);
   auto work = f.lifecycle.try_acquire_work(kQueryA);
   f.lifecycle.quiesce_and_wait_for_submissions(kQueryA);
