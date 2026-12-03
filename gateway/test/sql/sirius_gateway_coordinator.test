@@ -218,35 +218,56 @@ FROM sirius_gateway_run('SELECT five FROM w');
 ----
 worker 0:
 
-# With the coordinator off the gateway binds nothing, and the workers refuse the statement.
-statement ok
-SET sirius_gateway_coordinator = false;
-
-statement ok
-SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
-
-statement error
-FROM sirius_gateway_run('SELECT no_such_column FROM (SELECT 1 AS a)');
+# A read that the gateway planned has its schema from that plan, so it runs when the client starts
+# to read it, and its rows are passed on as worker 0 sends them: here more than one chunk of them.
+query II
+SELECT count(*), sum(i) FROM sirius_gateway_run('SELECT i FROM range(100000) r(i)');
 ----
-worker 0:
+100000	4999950000
+
+query TT
+SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT i FROM range(100000) r(i)';
+----
+done	NULL
+
+# A client that stops reading ends the query on the workers, and the next statement runs.
+query I
+SELECT count(*) FROM (FROM sirius_gateway_run('SELECT i FROM range(1000000) r(i)') LIMIT 3);
+----
+3
+
+query T
+SELECT phase FROM sirius_gateway_queries() WHERE sql = 'SELECT i FROM range(1000000) r(i)';
+----
+cancelled
 
 query I
-SELECT max(last_query_id) = getvariable('before') + 1 FROM sirius_gateway_status();
+FROM sirius_gateway_run('SELECT x FROM v');
 ----
-true
+7
 
+# The bind sees what the parser cannot: a SELECT that moves a sequence changes state, so it is in
+# the DDL log, and fresh workers get the sequence where it stood.
 statement ok
-SET sirius_gateway_coordinator = true;
-
-statement error
-FROM sirius_gateway_run('SELECT no_such_column FROM (SELECT 1 AS a)');
-----
-no_such_column
+FROM sirius_gateway_run('CREATE SEQUENCE ticket');
 
 query I
-SELECT max(last_query_id) = getvariable('before') + 1 FROM sirius_gateway_status();
+FROM sirius_gateway_run('SELECT nextval(''ticket'')');
 ----
-true
+1
+
+query I
+SELECT count(*) FROM sirius_gateway_log() WHERE sql = 'SELECT nextval(''ticket'')';
+----
+1
+
+statement ok
+FROM sirius_gateway_restart();
+
+query I
+FROM sirius_gateway_run('SELECT nextval(''ticket'')');
+----
+2
 
 query I
 SELECT state FROM sirius_gateway_stop();

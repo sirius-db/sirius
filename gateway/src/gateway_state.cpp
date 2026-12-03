@@ -202,39 +202,6 @@ std::string try_save_ddl_log(std::filesystem::path const& file, std::vector<log_
   }
 }
 
-/// Whether @p sql only reads the catalog: SELECTs that write nothing and whose every source, at
-/// any depth, is a `duckdb_*()`, `pragma_*()` or `sirius_worker_info()` table function or one of
-/// the statement's CTEs. Quack sends such reads on every client's ATTACH. @p touches is set when
-/// one of those functions is read, which `SELECT 1` does not.
-bool reads_only_catalog(std::string const& sql, bool* touches = nullptr)
-{
-  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
-  try {
-    parser.ParseQuery(sql);
-  } catch (std::exception&) {
-    return false;
-  }
-  if (parser.statements.empty()) { return false; }
-  for (auto& stmt : parser.statements) {
-    if (stmt->type != duckdb::StatementType::SELECT_STATEMENT) { return false; }
-    statement_facts facts;
-    try {
-      facts = facts_of(*stmt);
-    } catch (std::exception&) {
-      return false;
-    }
-    if (facts.reads_table || facts.writes) { return false; }
-    for (auto const& name : facts.table_functions) {
-      if (!duckdb::StringUtil::StartsWith(name, "duckdb_") &&
-          !duckdb::StringUtil::StartsWith(name, "pragma_") && name != "sirius_worker_info") {
-        return false;
-      }
-      if (touches) { *touches = true; }
-    }
-  }
-  return true;
-}
-
 /// The worker another worker's error names as the one that failed first, if any: peers see a
 /// worker's failure as "exchange: query K failed on worker R: ..." or "exchange: worker R failed:
 /// ...".
@@ -351,6 +318,35 @@ char const* to_string(failure why)
     case failure::refused: return "refused";
   }
   return "unknown";
+}
+
+bool reads_only_catalog(std::string const& sql, bool* touches)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+  } catch (std::exception&) {
+    return false;
+  }
+  if (parser.statements.empty()) { return false; }
+  for (auto& stmt : parser.statements) {
+    if (stmt->type != duckdb::StatementType::SELECT_STATEMENT) { return false; }
+    statement_facts facts;
+    try {
+      facts = facts_of(*stmt);
+    } catch (std::exception&) {
+      return false;
+    }
+    if (facts.reads_table || facts.writes) { return false; }
+    for (auto const& name : facts.table_functions) {
+      if (!duckdb::StringUtil::StartsWith(name, "duckdb_") &&
+          !duckdb::StringUtil::StartsWith(name, "pragma_") && name != "sirius_worker_info") {
+        return false;
+      }
+      if (touches) { *touches = true; }
+    }
+  }
+  return true;
 }
 
 bool changes_state(std::string const& sql)
@@ -470,6 +466,10 @@ gateway_state::turn::turn(gateway_state& gateway, ClientContext& context) : gate
 
 gateway_state::turn::~turn()
 {
+  {
+    std::lock_guard lock{gateway_.state_mutex_};
+    gateway_.running_query_id_ = 0;
+  }
   std::lock_guard lock{gateway_.queue_mutex_};
   leave();
 }
@@ -1303,23 +1303,22 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
     q.number          = ++query_id_;
     running_query_id_ = q.number;
   }
-  struct not_running {
-    gateway_state& gateway;
-    ~not_running()
-    {
-      std::lock_guard lock{gateway.state_mutex_};
-      gateway.running_query_id_ = 0;
-    }
-  } clear_running{*this};
-
   q.settings        = run_settings_of(context);
   q.settings.on_cpu = !options_.sirius_extension.empty() && reads_only_catalog(q.sql);
   ++q.attempts;
   auto const ran     = dispatch(q, out);
-  bool const changes = changes_state(q.sql);
+  bool const changes = q.planned ? !q.planned->read_only : changes_state(q.sql);
   if (auto failed = classify(ran, q, replay || changes); failed.error) { return failed; }
   log_change(context, q.sql, !replay && changes);
   return {};
+}
+
+verdict gateway_state::stream_broke(query const& q, duckdb::ErrorData const& error)
+{
+  run_outcome ran;
+  ran.workers.resize(workers_.size());
+  ran.workers[0].error = error;
+  return classify(ran, q, false);
 }
 
 run_settings run_settings_of(ClientContext& context)

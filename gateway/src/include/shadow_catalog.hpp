@@ -17,6 +17,8 @@ struct bound_statement {
   std::vector<std::string> names;
   /// Whether the bind found nothing that the statement modifies.
   bool read_only = false;
+  /// Whether its result is rows, not a count of changes or nothing.
+  bool returns_rows = false;
 };
 
 /// How a bind ended: with the bound statement, or with the error.
@@ -28,10 +30,10 @@ struct bind_result {
   bool refuses = false;
 };
 
-/// The gateway's own copy of what a statement needs to bind: the views, macros, types, schemas,
-/// settings and secrets of the workers, in a DuckDB instance of its own. It is made from the DDL
-/// log, and from the workers' init SQL before it. Tables are not kept: a statement over one does
-/// not bind here.
+/// The gateway's own copy of what a statement needs to bind: the views, macros, types, sequences,
+/// schemas, settings and secrets of the workers, in a DuckDB instance of its own. It is made from
+/// the DDL log, and from the workers' init SQL before it. Tables are not kept: a statement over one
+/// does not bind here.
 class shadow_catalog {
  public:
   /// Applies what @p log has that the copy has not; starts over if the log's generation is new.

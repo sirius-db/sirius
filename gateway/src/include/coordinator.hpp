@@ -17,15 +17,25 @@ namespace sirius_gateway {
 enum class phase { received, bound, queued, running, done, failed, cancelled };
 char const* to_string(phase at);
 
+/// What the gateway knows of a statement that it bound, before a worker runs it.
+struct planned_query {
+  /// Neither the bind nor the parser found anything that it changes.
+  bool read_only = false;
+  /// Its result is rows, with this schema; otherwise a count, or nothing.
+  bool returns_rows = false;
+  duckdb::vector<duckdb::LogicalType> types;
+  std::vector<std::string> names;
+};
+
 /// One statement of a client, from its text to its end.
 struct query {
   /// K, the same on each worker; 0 until the query runs.
   std::uint64_t number = 0;
   std::string sql;
   phase at = phase::received;
-  /// The statement as the gateway bound it. Empty: it names something the gateway does not keep,
-  /// and `unbound` says what; it runs all the same, and the workers bind it.
-  std::optional<bound_statement> bound;
+  /// Empty: the statement names something the gateway does not keep, and `unbound` says what.
+  /// It runs all the same: the workers bind it, and worker 0's result gives its schema.
+  std::optional<planned_query> planned;
   std::string unbound;
   /// How many times it ran on the workers.
   unsigned attempts = 0;
@@ -37,7 +47,10 @@ struct query {
 class chunk_sink {
  public:
   virtual ~chunk_sink() = default;
-  /// Takes the result, with its chunks still to read.
+  /// Whether it reads the result after the run, chunk by chunk as worker 0 sends them. The
+  /// dispatcher then hands it a result that worker 0 has started, not one read to its end.
+  virtual bool lazy() const { return false; }
+  /// Takes the result, with its chunks still to read. It must not throw.
   virtual void take(std::unique_ptr<duckdb::QueryResult> result) = 0;
   /// Whether the client gave up on the statement.
   virtual bool closed() = 0;
@@ -84,10 +97,12 @@ class statement_dispatcher final : public dispatcher {
   /// sent every 100 ms to each worker still running; a worker still running after the grace period
   /// is killed, and a call still stuck after that is abandoned.
   /// @param watch The client's sink, or null for calls that no client can cancel.
+  /// @param lazy Worker 0's last statement is submitted, and its result left to read as a stream.
   run_outcome send(std::vector<worker>& workers,
                    std::vector<std::vector<std::string>> const& statements,
                    run_settings const& settings,
-                   chunk_sink* watch);
+                   chunk_sink* watch,
+                   bool lazy = false);
 
  private:
   struct calls;
@@ -117,6 +132,34 @@ struct query_status {
   bool changes = false;
 };
 
+/// A statement in the coordinator's hands, until its result is read.
+class statement {
+ public:
+  virtual ~statement() = default;
+  /// The result's schema; no column for a statement that returns none.
+  virtual duckdb::vector<duckdb::LogicalType> const& types() const = 0;
+  virtual std::vector<std::string> const& names() const            = 0;
+  /// Starts a read of the result from its first chunk. A statement that did not run when it was
+  /// accepted runs here, and its result can be read once.
+  virtual void open(duckdb::ClientContext& context) = 0;
+  /// Moves the next chunk into @p out; when none is left, @p out stays empty.
+  virtual void next(duckdb::ClientContext& context, duckdb::DataChunk& out) = 0;
+};
+
+/// A result that is whole: its statement ran before the client read it.
+class whole_result final : public statement {
+ public:
+  explicit whole_result(std::shared_ptr<worker_result> result) : result_(std::move(result)) {}
+  duckdb::vector<duckdb::LogicalType> const& types() const override { return result_->types; }
+  std::vector<std::string> const& names() const override { return result_->names; }
+  void open(duckdb::ClientContext& context) override;
+  void next(duckdb::ClientContext& context, duckdb::DataChunk& out) override;
+
+ private:
+  std::shared_ptr<worker_result> result_;
+  std::size_t offset_ = 0;
+};
+
 /// The life of each client statement: its record, its place in the queue, its run on the workers
 /// and its end. The gateway keeps the workers; the coordinator decides what a statement needs of
 /// them.
@@ -124,19 +167,22 @@ class coordinator {
  public:
   explicit coordinator(gateway_state& gateway) : gateway_(gateway) {}
 
-  /// Takes @p sql from its text to its end, and returns worker 0's result.
-  std::shared_ptr<worker_result> accept(duckdb::ClientContext& context, std::string const& sql);
+  /// Takes @p sql into its life: binds and plans it, and refuses it if it has an error of its own.
+  /// A read that the gateway planned runs when its result is opened, and its rows come as worker 0
+  /// sends them. Any other statement runs here, to its end.
+  std::shared_ptr<statement> accept(duckdb::ClientContext& context, std::string const& sql);
   /// The statements that have not ended, in order of arrival, then the last ones that have,
   /// newest first.
   std::vector<query_status> queries();
 
  private:
-  /// A statement's row in queries() while accept() runs it.
+  /// A statement's row in queries() until it ends.
   class record;
-  /// Binds @p q against the gateway's copy of the workers' catalog, brought up to the DDL log.
+  class accepted;
+  /// Binds @p sql against the gateway's copy of the workers' catalog, brought up to the DDL log.
   /// @param stood Receives the log position of the bind.
-  /// @return The error, if the statement is one that every worker would refuse.
-  std::optional<duckdb::ErrorData> bind(query& q, log_position& stood);
+  bind_result bind(std::string const& sql, log_position& stood);
+  static planned_query plan(bound_statement bound, std::string const& sql);
 
   gateway_state& gateway_;
   std::mutex mutex_;

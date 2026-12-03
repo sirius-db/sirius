@@ -233,6 +233,9 @@ class gateway_state {
   /// @param replay Whether @p q comes from the DDL log, so is neither logged nor recovered.
   /// @throws duckdb::IOException if no workers can run it.
   verdict run_locked(duckdb::ClientContext& context, query& q, bool replay, chunk_sink& out);
+  /// What an error means that came while worker 0's result was read, after every worker had
+  /// answered. By the holder of the turn.
+  verdict stream_broke(query const& q, duckdb::ErrorData const& error);
 
   struct worker_status {
     uint32_t index;
@@ -377,6 +380,11 @@ void refuse_several_statements(std::string const& sql);
 /// Whether a fresh worker must see the effect of @p sql again: everything but a read. Parse only;
 /// a text that does not parse changes nothing.
 bool changes_state(std::string const& sql);
+/// Whether @p sql only reads the catalog: SELECTs that write nothing and whose every source, at
+/// any depth, is a `duckdb_*()`, `pragma_*()` or `sirius_worker_info()` table function or one of
+/// the statement's CTEs. Quack sends such reads on every client's ATTACH. @p touches is set when
+/// one of those functions is read, which `SELECT 1` does not.
+bool reads_only_catalog(std::string const& sql, bool* touches = nullptr);
 /// Whether @p sql carries credentials (CREATE SECRET, a secret-like setting, an ATTACH token),
 /// which the gateway neither saves nor shows.
 bool holds_credentials(std::string const& sql);
