@@ -18,7 +18,6 @@
 // over columns Meld reads where cuDF holds them. The values are dyadic, so every sum is exact.
 
 #include "meld/meld_unit.hpp"
-#include "sirius/exception.hpp"
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
@@ -27,6 +26,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/error.hpp>
 #include <rmm/mr/limiting_resource_adaptor.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
@@ -107,6 +107,36 @@ meld.plan version "0.99.0" {
       meld.yield %total, %rows : !meld.nullable<f64>, i64
     } : !meld.relation<i64, !meld.nullable<f64>, i64>
     meld.yield %answer : !meld.relation<i64, !meld.nullable<f64>, i64>
+  }
+}
+)";
+
+// The grouped sum without its key, which Meld chooses among the columns on the host.
+constexpr char const* chosen_grouped_sum_plan = R"(
+meld.plan version "0.99.0" {
+  meld.extension_urn @arithmetic
+      "https://github.com/substrait-io/substrait/blob/main/extensions/functions_arithmetic.yaml"
+  meld.extension_urn @aggregate
+      "https://github.com/substrait-io/substrait/blob/main/extensions/functions_aggregate_generic.yaml"
+  meld.function @sum in @arithmetic "sum:fp64"
+  meld.function @count in @aggregate "count:"
+
+  meld.root names ["total", "rows"] {
+    %t = meld.named_table ["t"] columns ["x", "y"] : !meld.relation<i64, f64>
+    %grouped = meld.aggregate %t keys {
+    ^bb0(%x: i64, %y: f64):
+      meld.yield %x : i64
+    } measures {
+    ^bb0(%x: i64, %y: f64):
+      %total = meld.measure all @sum(%y) : (f64) -> !meld.nullable<f64>
+      %rows = meld.measure all @count() : () -> i64
+      meld.yield %total, %rows : !meld.nullable<f64>, i64
+    } : !meld.relation<i64, !meld.nullable<f64>, i64>
+    %chosen = meld.project %grouped {
+    ^bb0(%x: i64, %total: !meld.nullable<f64>, %rows: i64):
+      meld.yield %total, %rows : !meld.nullable<f64>, i64
+    } : !meld.relation<!meld.nullable<f64>, i64>
+    meld.yield %chosen : !meld.relation<!meld.nullable<f64>, i64>
   }
 }
 )";
@@ -269,7 +299,8 @@ TEST_CASE("meld_unit takes the device memory of a run from the resource it is gi
   CHECK(allocations.get_allocations_counter().value == 0);
 }
 
-TEST_CASE("meld_unit fails a run the resource it is given cannot hold", "[meld_unit]")
+TEST_CASE("meld_unit fails a run the resource it is given cannot hold, as Sirius retries",
+          "[meld_unit]")
 {
   auto unit = checked(filtered_sum_plan);
   auto x    = doubles({0.5, 1.25, 8.0});
@@ -281,7 +312,39 @@ TEST_CASE("meld_unit fails a run the resource it is given cannot hold", "[meld_u
 
   CHECK_THROWS_AS(
     unit->run(batch, cudf::get_default_stream(), rmm::device_async_resource_ref{tiny}),
-    sirius::internal_exception);
+    rmm::out_of_memory);
+}
+
+TEST_CASE("meld_unit answers a batch no group is in with no rows", "[meld_unit]")
+{
+  auto unit = checked(grouped_sum_plan);
+  auto x    = longs({});
+  auto y    = doubles({});
+  cudf::table_view batch({x->view(), y->view()});
+
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  CHECK(answer->num_columns() == 3);
+  CHECK(answer->num_rows() == 0);
+}
+
+TEST_CASE("meld_unit answers no rows for a batch no group is in, when Meld finishes on the host",
+          "[meld_unit]")
+{
+  auto unit = checked(chosen_grouped_sum_plan);
+  auto x    = longs({});
+  auto y    = doubles({});
+  cudf::table_view batch({x->view(), y->view()});
+
+  auto const left = sirius::meld::meld_unit::answers_left_on_device();
+  auto answer =
+    unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+  // Copied over, as one chunk per column, empty or not.
+  CHECK(sirius::meld::meld_unit::answers_left_on_device() == left);
+  REQUIRE(answer->num_columns() == 2);
+  CHECK(answer->num_rows() == 0);
+  CHECK(answer->view().column(0).type() == cudf::data_type{cudf::type_id::FLOAT64});
+  CHECK(answer->view().column(1).type() == cudf::data_type{cudf::type_id::INT64});
 }
 
 TEST_CASE("meld_unit reads a sliced batch from its offset", "[meld_unit]")

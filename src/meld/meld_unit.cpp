@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <mutex>
 #include <optional>
 
@@ -141,6 +142,7 @@ class resource_allocator final : public mlir::meld::DeviceAllocator {
       return _mr.allocate(
         stream_of(stream), static_cast<std::size_t>(bytes), rmm::CUDA_ALLOCATION_ALIGNMENT);
     } catch (rmm::out_of_memory const& error) {
+      if (!_out_of_memory) { _out_of_memory = std::current_exception(); }
       return arrow::Status::OutOfMemory(error.what());
     } catch (std::exception const& error) {
       return arrow::Status::ExecutionError(error.what());
@@ -153,6 +155,11 @@ class resource_allocator final : public mlir::meld::DeviceAllocator {
       stream_of(stream), pointer, static_cast<std::size_t>(bytes), rmm::CUDA_ALLOCATION_ALIGNMENT);
   }
 
+  void rethrow_out_of_memory() const
+  {
+    if (_out_of_memory) { std::rethrow_exception(_out_of_memory); }
+  }
+
  private:
   static ::cuda::stream_ref stream_of(void* stream)
   {
@@ -160,6 +167,7 @@ class resource_allocator final : public mlir::meld::DeviceAllocator {
   }
 
   rmm::device_async_resource_ref _mr;
+  std::exception_ptr _out_of_memory;
 };
 
 mlir::meld::RunOptions gpu_options(int device, mlir::meld::DeviceAllocator& memory)
@@ -345,12 +353,20 @@ std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
       gpu_options(rmm::get_current_cuda_device().value(), memory));
   }();
   if (mlir::failed(answers)) {
+    memory.rethrow_out_of_memory();
     throw internal_exception(session.why("Meld could not run the plan"));
   }
   auto const& answer = answers->front();
-  auto table         = to_cudf(answer.table, stream, mr);
   // Meld gives its memory back on a stream of its own, which the copies have to be done with
-  // first.
+  // first, including those queued before one failed.
+  auto table = [&] {
+    try {
+      return to_cudf(answer.table, stream, mr);
+    } catch (...) {
+      stream.sync();
+      throw;
+    }
+  }();
   stream.sync();
   batches_run_so_far.fetch_add(1, std::memory_order_relaxed);
   rows_answered_so_far.fetch_add(static_cast<std::uint64_t>(answer.table.rows),

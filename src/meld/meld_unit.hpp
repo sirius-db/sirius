@@ -73,7 +73,8 @@ class meld_unit {
    * takes for the run comes from @p mr, and is given back by the time the call returns. Meld
    * leaves a grouped answer on the GPU, its groups packed there, and copies over the one row an
    * ungrouped aggregate folds to on the host; either is copied into a table allocated from @p mr.
-   * Throws sirius::internal_exception when Meld fails.
+   * Throws the rmm::out_of_memory @p mr threw when Meld runs out of memory, and
+   * sirius::internal_exception otherwise.
    */
   [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
                                                  ::cuda::stream_ref stream,
