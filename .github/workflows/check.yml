@@ -31,9 +31,7 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.84.2
-          environments: |
-            bindings
-            browser
+          environments: bindings browser
           locked: true
           cache: false
       - name: Check generated Rust declarations
