@@ -648,6 +648,7 @@ sort_key_sample::device_keys sort_key_sample::on_device(cucascade::memory::memor
         out.buffers.push_back(std::move(copied));
         out.key_rows += static_cast<std::size_t>(view.num_rows());
         out.tables.push_back(view);
+        out.input_rows.push_back(entry->rows);
         continue;
       }
     }
@@ -666,6 +667,7 @@ sort_key_sample::device_keys sort_key_sample::on_device(cucascade::memory::memor
     if (copied) { out.buffers.push_back(std::move(copied)); }
     out.key_rows += static_cast<std::size_t>(view.num_rows());
     out.tables.push_back(view);
+    out.input_rows.push_back(entry->rows);
   }
   return out;
 }

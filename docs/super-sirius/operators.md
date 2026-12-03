@@ -660,6 +660,12 @@ Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE �
 - Once `DONE`, the operator falls back to default scheduling and passes through remaining batches unchanged.
 - Counting repeated boundaries is best-effort: a GPU allocation failure or a retryable CUDA launch error records `repeated_boundaries=unavailable` and keeps the completed boundaries. The task is not retried for it, because the distributed hook rejects a second run and the query would fail. Any other error propagates.
 
+With a cross-rank hook (a distributed sort) the boundary work is two tasks, so that no GPU worker thread waits for another rank: `NOT_DONE → SHARING → SHARED → SCHEDULED → DONE`.
+- The first task (`SHARING`) merges the kept key rows and gives the hook this rank's sample (`share()`). It ends in `SHARED` without waiting for the other ranks.
+- In `SHARED` no task exists. `all_ports_empty()` stays false, so the pipeline stays open, and `get_next_task_hint()` signals READY once the hook is `ready()`. The hook's wake-up schedules the pipeline when the last rank's sample arrives.
+- The second task (`SCHEDULED`) takes the boundaries the hook makes from every rank's sample (`make()`) and moves to `DONE`.
+- Neither task takes a batch: their input is an `input_free_operator_data`. The sorted batches stay in the port, where they can be spilled, and pass through once the state is `DONE`. A rank with no input runs both tasks too, since the other ranks wait for its part.
+
 ### `sirius_physical_sort_partition` — `SORT_PARTITION`
 **File:** `src/op/sirius_physical_sort_partition.hpp`
 

@@ -158,29 +158,59 @@ neither routed nor sent, so a range exchange needs no boundaries when no rank ha
   that a gather does not target hands on none, since an aggregate there would make a row of
   nothing.
 - A failed exchange is the exception of the source's next task.
+- **A gate** (`hold_until()`) keeps arrivals until this rank has made something their consumer
+  needs. The range exchange of a sort uses it: a rank that has its boundaries sends at once, and
+  the receiving rank's `SORT_PARTITION` must not cut those rows before its own boundaries exist.
 
 `exchange_service` is one process's end of every exchange. It holds what arrives for a stream
 before the stream's source is planned, and replays it when the source attaches.
 
 ### Collectives (`src/exchange/all_gather.*`)
 
-`all_gather()` sends one small table from every rank to every rank and blocks until all have
-arrived. It is used three ways:
+An all-gather sends one small table from every rank to every rank. It has two forms:
 
-- **`SORT_SAMPLE` in distributed mode.** Each rank shares up to 1024 evenly spaced rows of its
-  sorted sample, and every rank merges them all in rank order. From the same global sample each
-  rank derives the same world − 1 range boundaries for the exchange after it, and its own
-  `SORT_PARTITION` boundaries from inside its range. A rank's say is scaled by how much of
-  `sort_sample_bytes` its sample reached, so a range-exchanged sort left at the default (0, all
-  input) takes one scan batch instead; a sort that stays on rank 0 has no exchange and still
-  waits for all its input. A rank with no input still runs its boundary
-  task (`runs_without_input()`), since the others wait for it. `distribute_plan()` sets a
-  `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE` (`set_cross_rank_boundaries()`),
-  which the operator asks for its boundaries instead of cutting its own sample. It cannot be set
-  again once the boundary task is claimed. It waits up to 10 minutes for the other ranks' samples,
-  keeps what it gathered for a retry of the task, and frees it once the boundaries are made.
-- **The plan-shape check** (below).
-- **The Bloom merge** (below).
+- `pending_all_gather` sends this rank's table when it is made and keeps the others' as they
+  arrive. It never waits. A callback tells the caller when every table is in, or when the
+  exchange has failed, and the tables stay held until it is destroyed, so a retried task can
+  take them again. Given a time limit, it fails once a rank has missed it. No thread waits for
+  that either: the transport's engine thread passes the time to every attached receiver about
+  every 100 ms (`transport::options::on_tick`, `inbound::on_tick`).
+- `all_gather()` is the same with a wait, for a caller that may block: it returns once every
+  rank's table has arrived.
+
+It is used three ways:
+
+- **`SORT_SAMPLE` in distributed mode**, without waiting. Each rank shares up to 1024 evenly
+  spaced rows of its sorted sample, and every rank merges them all in rank order. From the same
+  global sample each rank derives the same world − 1 range boundaries for the exchange after it,
+  and its own `SORT_PARTITION` boundaries from inside its range. A rank's say is scaled by how
+  much of `sort_sample_bytes` its sample reached, so a range-exchanged sort left at the default
+  (0, all input) takes one scan batch instead; a sort that stays on rank 0 has no exchange and
+  still waits for all its input.
+
+  The boundary work is two tasks, and neither takes a batch:
+
+  ```mermaid
+  flowchart LR
+      T1["task 1<br/>merge key rows,<br/>send this rank's summary"] --> W(["no task, no thread:<br/>the pipeline stays open"])
+      W -->|"last rank's summary arrives:<br/>the transport schedules the pipeline"| T2["task 2<br/>merge every summary,<br/>make the boundaries"]
+      T2 --> P["batches pass through<br/>to the range exchange"]
+  ```
+
+  A rank with no input still runs both, since the others wait for its part. The sorted batches
+  stay in the operator's port, where they can be spilled, until the boundaries are made.
+  `distribute_plan()` sets a `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE`
+  (`set_cross_rank_boundaries()`), which the operator asks instead of cutting its own sample:
+  `share()` in task 1, `ready()` when the task creator asks for a task, `make()` in task 2.
+  `share()` synchronizes its CUDA stream before it returns, since task 2 reads the rank's own
+  summary on another stream. It
+  cannot be set again once the first task is claimed. A query that fails on any rank fails the
+  gather on every rank. A rank that has not shared 10 minutes after this one did fails it too
+  (`default_timeout`): a rank that died says nothing, and the transport's stall timeout counts
+  only while it has work in flight. It keeps
+  what it gathered for a retry of task 2, and frees it once the boundaries are made.
+- **The plan-shape check** (below), with a wait, on the client thread.
+- **The Bloom merge** (below), with a wait.
 
 `leave_all_gather()` takes part in an all-gather with nothing and returns at once, dropping what
 the others send. A rank that would ignore the gathered tables uses it, so it never waits on a peer
@@ -256,8 +286,12 @@ else. Where an operator needs the other ranks in the middle of its work, it asks
 - The implementation holds the `exchange_service` and its stream ids.
 - Only `distribute_plan()` builds one and sets it, through one call per hook
   (`install_sort_boundaries()`, `install_filter_merge()`), and it adds to the plan shape there.
-- Two hooks on every operator cover the rest: `add_finalize_listener()` (act when an operator's
-  pipeline ends) and `runs_without_input()` (a task owed with no input).
+- One hook on every operator covers the rest: `add_finalize_listener()` (act when an operator's
+  pipeline ends). A task owed with no input is one whose input is an
+  `input_free_operator_data`.
+- An implementation must not hold a GPU worker thread while it waits for another rank. It gives
+  its part in one task, lets the task end, and has the operator's pipeline scheduled again when
+  the other ranks' parts are in, as `sample_all_gather_boundaries` does.
 
 A new behaviour adds an implementation, an interface if its operator has none that fits, and a
 case in `distribute_plan()`: not an operator class.
@@ -367,8 +401,8 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
   ordered gather's batches, and batches held for a stream not yet attached stay outside any
   repository and cannot spill. Sends block once a rank's queued sends exceed 1 GiB
   (`transport::options::max_queued_bytes`; #2376).
-- **Blocking collectives:** `SORT_SAMPLE` and Bloom merges block a GPU worker thread until every
-  rank's contribution arrives (#2375).
+- **Blocking collectives:** a Bloom merge blocks a GPU worker thread until every rank's
+  contribution arrives (#2375). `SORT_SAMPLE` no longer does.
 - **Failures:** a query that fails on one rank (an error, an exhausted retry) is aborted on every
   rank: the rank tells its peers (`exchange_service::abort`), and each fails that query's sources
   and all-gathers at once instead of waiting; the next query runs normally. A query whose
@@ -401,7 +435,7 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
 | `[exchange][transport]` | All-to-all on 3 and 4 ranks over the loopback fabric; one credit per peer; shuffled notifications; no room; failed writes |
 | `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every rank; `VALUES` on rank 0 |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across ranks; one file split in two; balance by bytes |
-| `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
+| `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs, and with a rank that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a rank whose planning fails |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_rank_parity]` | One configured peer plans and runs like none |

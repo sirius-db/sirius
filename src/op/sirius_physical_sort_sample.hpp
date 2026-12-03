@@ -32,11 +32,16 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
 namespace sirius {
+namespace exec {
+class query_lifecycle_registry;
+}  // namespace exec
+
 namespace op {
 
 class sirius_physical_sort_sample : public sirius_physical_operator {
@@ -69,7 +74,16 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     return sirius::OrderPreservationType::NO_ORDER;
   }
 
-  enum class BoundaryState : uint8_t { NOT_DONE, SCHEDULED, DONE };
+  //! Where the boundary work stands. With a cross-rank hook it takes two tasks, SHARING then
+  //! SCHEDULED, with no task while the other processes' samples are awaited (SHARED). Without
+  //! one it takes one task: NOT_DONE, SCHEDULED, DONE.
+  enum class BoundaryState : uint8_t {
+    NOT_DONE,
+    SHARING,    //!< The task that gives this process's sample is claimed.
+    SHARED,     //!< This process's sample is given.
+    SCHEDULED,  //!< The task that makes the boundaries is claimed.
+    DONE
+  };
 
   static constexpr const SiriusPhysicalOperatorType TYPE = SiriusPhysicalOperatorType::SORT_SAMPLE;
 
@@ -144,20 +158,16 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   }
 
   //! READY for the boundary task once the input has ended, or once key rows of sort_sample_bytes()
-  //! of it were added when that is not 0; afterwards as the base class.
+  //! of it were added when that is not 0; afterwards as the base class. With a cross-rank hook,
+  //! READY again for the task that makes the boundaries once every process has shared its sample.
   std::optional<task_creation_hint> get_next_task_hint() override;
 
   //! One batch for the boundary task, which reads its sample from key_sample(), then one batch at
-  //! a time. The boundary task's input excludes it from the pipeline's memory history: see
+  //! a time. With a cross-rank hook the two boundary tasks take no batch
+  //! (input_free_operator_data), so the batches stay in the port until the boundaries are made.
+  //! A boundary task stays out of the pipeline's memory history: see
   //! no_history_peak_memory_estimate().
   std::unique_ptr<operator_data> get_next_task_input_data() override;
-
-  //! While the boundary task is claimed, the peak of that task: its batch as any task takes it,
-  //! and the kept key rows on the GPU twice. The task is sized by this each time it runs. It stays
-  //! out of the pipeline's memory history, which would scale its peak by the size of the later
-  //! batches.
-  [[nodiscard]] std::size_t no_history_peak_memory_estimate(
-    input_stats const& stats) const override;
 
   //! Get the computed partition boundaries (P-1 rows, sort key columns only)
   const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
@@ -179,30 +189,29 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! @p sample_bytes of input instead, unless that is 0 too.
   //! @throws std::logic_error once the boundary task has been claimed.
   void set_cross_rank_boundaries(std::shared_ptr<cross_rank_sort_boundaries> hook,
-                                 uint64_t sample_bytes = 0)
-  {
-    if (boundary_state() != BoundaryState::NOT_DONE) {
-      throw std::logic_error(
-        "[sirius_physical_sort_sample::set_cross_rank_boundaries] the plan cannot change during "
-        "execution");
-    }
-    _cross_rank_boundaries = std::move(hook);
-    if (_sort_sample_bytes == 0) { _sort_sample_bytes = sample_bytes; }
-  }
+                                 uint64_t sample_bytes = 0);
   //! The hook set by set_cross_rank_boundaries(), or null when this operator's sample stands alone.
   [[nodiscard]] cross_rank_sort_boundaries* cross_rank_boundaries() const noexcept
   {
     return _cross_rank_boundaries.get();
   }
 
-  //! With a hook the boundary task is still owed, input or not, until it has been claimed.
+  //! The hook's wake-up schedules this operator's pipeline under a work lease of @p lifecycle:
+  //! it comes from a thread that does not hold the plan.
+  void set_query_lifecycle(exec::query_lifecycle_registry& lifecycle);
+
+  //! The pipeline the hook's wake-up schedules.
+  void set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline) override;
+
+  //! With a hook the boundary tasks are owed, input or not, until the boundaries are made.
   [[nodiscard]] bool all_ports_empty() override;
-  //! With a hook the boundary task runs with no input, since the other processes wait for it.
-  //! get_next_task_input_data() has already claimed it (SCHEDULED) when the task creator asks.
-  [[nodiscard]] bool runs_without_input() const override
-  {
-    return _cross_rank_boundaries != nullptr && boundary_state() != BoundaryState::DONE;
-  }
+
+  //! A boundary task is sized from the key rows it copies to the GPU and merges, each with the
+  //! input rows it stands for, and from its batch if it takes one. It leaves no record in the
+  //! pipeline's memory history, which sizes the tasks that pass batches through: one without a
+  //! batch has no input bytes, and the input of one with a batch excludes it.
+  [[nodiscard]] std::size_t no_history_peak_memory_estimate(
+    const input_stats& stats) const override;
 
   //! A device INT32 column holding @p indices.
   static std::unique_ptr<cudf::column> index_column(std::vector<int32_t> const& indices,
@@ -218,10 +227,22 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
 
+  //! The rows of a sorted sample of @p rows rows that hold the first input row of part i of
+  //! @p parts equal parts of the sampled input, for i in [@p first, @p parts).
+  //! @p rows_through[j] is the input rows that the sample's rows 0 to j stand for; empty when
+  //! every row stands for as many. A row that stands for more than a part is given more than once.
+  [[nodiscard]] static std::vector<int32_t> rows_at_parts(
+    std::span<std::uint64_t const> rows_through,
+    std::size_t rows,
+    std::size_t first,
+    std::size_t parts);
+
  private:
-  //! Evenly spaced boundaries for @p num_parts partitions from this operator's own sorted
-  //! @p sample_keys, with at most one partition per key row.
+  //! Boundaries for @p num_parts partitions of as many input rows each, from this operator's own
+  //! sorted @p sample_keys, with at most one partition per key row. @p rows_through as in
+  //! rows_at_parts().
   sort_boundaries local_boundaries(cudf::table_view sample_keys,
+                                   std::span<std::uint64_t const> rows_through,
                                    std::size_t num_parts,
                                    cucascade::memory::memory_space* space,
                                    ::cuda::stream_ref stream);
@@ -260,22 +281,39 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                          cucascade::memory::memory_space& space,
                                          ::cuda::stream_ref stream) const;
 
-  //! Ends the boundary task with one range, or with the hook's answer to an empty sample.
-  //! @p stats holds what is known of the input; the range fields are set here.
-  void set_boundaries_without_sample(range_sample_stats stats, ::cuda::stream_ref stream);
-  //! Sets the boundaries from @p key_tables, each sorted and taken at @p stride.
+  //! Ends the boundary task with one range. @p stats holds what is known of the input; the range
+  //! fields are set here.
+  void set_boundaries_without_sample(range_sample_stats stats);
+  //! Sets the boundaries from the key rows in @p sample.
   void set_boundaries(sample_summary const& summary,
                       range_sizing const& sizing,
                       key_order const& keys,
-                      std::vector<cudf::table_view> const& key_tables,
-                      std::size_t stride,
+                      sort_key_sample::device_keys const& sample,
                       cucascade::memory::memory_space& space,
                       ::cuda::stream_ref stream);
+  //! The first task with a cross-rank hook: gives the hook the key rows in @p sample. Ends in
+  //! SHARED.
+  void share_sample(sample_summary const& summary,
+                    range_sizing const& sizing,
+                    key_order const& keys,
+                    sort_key_sample::device_keys const& sample,
+                    cucascade::memory::memory_space& space,
+                    ::cuda::stream_ref stream);
+  //! The second task with a cross-rank hook: takes the boundaries the hook makes from every
+  //! process's sample.
+  void set_shared_boundaries(::cuda::stream_ref stream);
 
   [[nodiscard]] BoundaryState boundary_state() const noexcept
   {
     return _boundary_state.load(std::memory_order_acquire);
   }
+
+  //! What a boundary task holds on its GPU beside its batch: the kept key rows and the input
+  //! rows each stands for, copied and merged.
+  [[nodiscard]] std::size_t boundary_sample_bytes() const;
+
+  //! Nominates this operator's pipeline for a task from a thread that does not hold the plan.
+  struct pipeline_wake;
 
   //! See key_sample().
   std::shared_ptr<sort_key_sample> _key_sample = std::make_shared<sort_key_sample>();
@@ -288,10 +326,9 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   range_sample_stats _range_stats;
   std::atomic<std::uint64_t> _input_batches{0};
 
-  //! Boundary computation lifecycle: NOT_DONE → SCHEDULED (input claimed) → DONE.
-  //! get_next_task_input_data() transitions to SCHEDULED under the task-creation lock;
-  //! execute() completes the transition to DONE. On OOM the state stays SCHEDULED so the
-  //! rescheduled task retries while task_creator does not spawn a duplicate boundary task.
+  //! See BoundaryState. get_next_task_input_data() claims a boundary task (SHARING, SCHEDULED)
+  //! under the task-creation lock; execute() ends it (SHARED, DONE). On OOM the state stays
+  //! claimed, so the rescheduled task retries while task_creator spawns no duplicate.
   std::atomic<BoundaryState> _boundary_state{BoundaryState::NOT_DONE};
 
   //! See sort_sample_bytes() (from sirius_config operator_params)
@@ -305,6 +342,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
 
   //! See set_cross_rank_boundaries().
   std::shared_ptr<cross_rank_sort_boundaries> _cross_rank_boundaries;
+  //! What the hook calls when every process's sample is in.
+  std::shared_ptr<pipeline_wake> _wake;
 };
 
 }  // namespace op

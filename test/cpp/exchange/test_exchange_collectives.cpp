@@ -30,6 +30,7 @@
 #include "op/dynamic_filter/complete_build_inventory.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
+#include "op/input_free_operator_data.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
@@ -47,12 +48,14 @@
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -186,7 +189,6 @@ struct distributed_sampling {
   sirius::exchange::stream_id stream{0};
   cucascade::memory::memory_space* gpu{nullptr};
   std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries;
-  std::chrono::milliseconds timeout = sirius::op::sample_all_gather_boundaries::default_timeout;
 };
 
 /// A SORT_SAMPLE on column 0, ascending unless told otherwise, with partitions small enough that
@@ -220,8 +222,7 @@ std::unique_ptr<sirius_physical_sort_sample> make_sample(
     *sampling.gpu,
     std::vector<cudf::order>{sirius::op::to_cudf_order(order)},
     std::vector<cudf::null_order>{sirius::op::to_cudf_null_order(order, nulls)},
-    std::move(sampling.set_exchange_boundaries),
-    sampling.timeout));
+    std::move(sampling.set_exchange_boundaries)));
   return sample;
 }
 
@@ -238,6 +239,36 @@ void hand_over(sirius_physical_sort_sample& sample,
                std::vector<std::shared_ptr<cucascade::data_batch>> const& input)
 {
   sirius::test::sort_range::keep_key_rows(sample, input, utils::default_stream());
+}
+
+/// Runs one of @p sample's two boundary tasks, which take no batch: the first gives this rank's
+/// sample, the second makes the boundaries from every rank's.
+void run_boundary_task(sirius_physical_sort_sample& sample)
+{
+  sirius::op::input_free_operator_data task{0};
+  task.prepare_for_processing(env().gpu, utils::default_stream());
+  static_cast<void>(sample.execute(task, utils::default_stream()));
+}
+
+/// Waits, as the task creator does without a thread, until @p ready holds.
+template <typename Ready>
+void wait_until(Ready ready)
+{
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      throw std::runtime_error("not ready within 30 s");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+}
+
+/// Both boundary tasks of @p sample: the second once every rank's sample is in.
+void make_boundaries(sirius_physical_sort_sample& sample)
+{
+  run_boundary_task(sample);
+  wait_until([&] { return sample.cross_rank_boundaries()->ready(); });
+  run_boundary_task(sample);
 }
 
 using sirius::op::dynamic_filter_publish_plan;
@@ -606,48 +637,238 @@ TEST_CASE("an aborted query wakes an all-gather waiting on its peer", "[exchange
   CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{30});
 }
 
-TEST_CASE("an aborted query wakes a SORT_SAMPLE waiting on its peer's sample",
+TEST_CASE("a SORT_SAMPLE does not wait for a peer's sample, and an aborted query ends the wait",
           "[exchange][collectives]")
 {
   ranks c(2);
   auto const stream = sirius::exchange::make_stream_id(9, 1);
-  auto sample       = make_sample({c.all[0].service,
-                                   stream,
-                                   env().gpu,
-                                   [](std::shared_ptr<cudf::table const>) {},
-                                   std::chrono::minutes{2}});
-  // Rank 1 never samples: its query fails instead, as a cancelled or failed statement's does.
-  std::thread peer([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds{100});
-    c.all[1].service->abort(sirius::exchange::query_of(stream), "injected failure");
-  });
+  auto sample =
+    make_sample({c.all[0].service, stream, env().gpu, [](std::shared_ptr<cudf::table const>) {}});
   std::vector<std::shared_ptr<cucascade::data_batch>> const input{keys_batch(0, 1, 20'000)};
   hand_over(*sample, input);
-  pipelineable_operator_data data{input};
-  auto const start = std::chrono::steady_clock::now();
-  CHECK_THROWS_WITH(sample->execute(data, utils::default_stream()),
+
+  // Rank 1 never samples. This rank's task gives its sample and ends: no thread waits.
+  run_boundary_task(*sample);
+  CHECK(gathering(*sample).holds_gathered_samples());
+  CHECK_FALSE(sample->cross_rank_boundaries()->ready());
+  CHECK_FALSE(sample->boundaries_computed());
+  CHECK_FALSE(sample->all_ports_empty());
+  CHECK(sample->get_next_task_input_data() == nullptr);
+
+  // Rank 1's query fails instead, as a cancelled or failed statement's does: the task that makes
+  // the boundaries is created, and fails.
+  c.all[1].service->abort(sirius::exchange::query_of(stream), "injected failure");
+  wait_until([&] { return sample->cross_rank_boundaries()->ready(); });
+  auto task = sample->get_next_task_input_data();
+  REQUIRE(task != nullptr);
+  task->prepare_for_processing(env().gpu, utils::default_stream());
+  CHECK_THROWS_WITH(sample->execute(*task, utils::default_stream()),
                     Catch::Matchers::ContainsSubstring("injected failure"));
-  peer.join();
-  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{30});
   CHECK_FALSE(sample->boundaries_computed());
 }
 
-TEST_CASE("a SORT_SAMPLE gives up on a rank that sends no sample within its wait time",
+TEST_CASE("sharing a sample does not wait, and the last sample in wakes every rank",
+          "[exchange][collectives]")
+{
+  rank_t const world = 2;
+  ranks c(world);
+  // Before the hooks, which call into it until they are gone.
+  std::vector<std::atomic<int>> wakes(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (rank_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      23,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [](std::shared_ptr<cudf::table const>) {}));
+    hooks[r]->on_ready([&wakes, r] { ++wakes[r]; });
+  }
+  auto const keys = keys_table(0, 1, 1'000);
+  sirius::op::cross_rank_sort_boundaries::request const mine{keys->view(), 1 << 20, 1 << 20, 4, {}};
+
+  // Rank 0 shares while rank 1 has not: it returns, and its boundaries cannot be made yet.
+  hooks[0]->share(mine, utils::default_stream());
+  CHECK(hooks[0]->holds_gathered_samples());
+  CHECK_FALSE(hooks[0]->ready());
+  CHECK_FALSE(hooks[1]->ready());
+  CHECK(wakes[0].load() == 0);
+  CHECK_THROWS_AS(hooks[0]->make(utils::default_stream()), sirius::internal_exception);
+
+  hooks[1]->share(mine, utils::default_stream());
+  wait_until([&] { return hooks[0]->ready() && hooks[1]->ready(); });
+  wait_until([&] { return wakes[0].load() > 0 && wakes[1].load() > 0; });
+
+  // A retry of the sharing task sends nothing again.
+  CHECK_NOTHROW(hooks[0]->share(mine, utils::default_stream()));
+  for (rank_t r = 0; r < world; ++r) {
+    static_cast<void>(hooks[r]->make(utils::default_stream()));
+    CHECK_FALSE(hooks[r]->holds_gathered_samples());
+    CHECK(hooks[r]->ready());
+  }
+  // The summaries went with the boundaries.
+  CHECK_THROWS_AS(hooks[0]->make(utils::default_stream()), sirius::internal_exception);
+}
+
+TEST_CASE("a rank's sample summary follows the input rows its key rows stand for",
+          "[exchange][collectives]")
+{
+  rank_t const world = 2;
+  ranks c(world);
+  std::vector<std::shared_ptr<cudf::table const>> boundaries(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (rank_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      24,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [&boundaries, r](std::shared_ptr<cudf::table const> b) { boundaries[r] = std::move(b); }));
+  }
+  // Keys 0 to 999. The first 500 key rows stand for one input row each and the last 500 for nine,
+  // so nine tenths of the input are above key 500.
+  auto const keys = keys_table(0, 1, 1'000);
+  std::vector<std::uint64_t> rows_through;
+  for (std::uint64_t row = 1; row <= 500; ++row) {
+    rows_through.push_back(row);
+  }
+  for (std::uint64_t row = 1; row <= 500; ++row) {
+    rows_through.push_back(500 + 9 * row);
+  }
+  sirius::op::cross_rank_sort_boundaries::request const mine{
+    keys->view(), 1 << 20, 1 << 20, 4, {}, rows_through};
+
+  for (rank_t r = 0; r < world; ++r) {
+    hooks[r]->share(mine, utils::default_stream());
+  }
+  wait_until([&] { return hooks[0]->ready() && hooks[1]->ready(); });
+  for (rank_t r = 0; r < world; ++r) {
+    static_cast<void>(hooks[r]->make(utils::default_stream()));
+    REQUIRE(boundaries[r] != nullptr);
+    // The exchange's one boundary is the middle of the input, not of the key rows (key 500).
+    CHECK(keys_of(*boundaries[r]) == std::vector<std::int64_t>{722});
+  }
+}
+
+TEST_CASE("a pending all-gather sends without waiting and keeps the tables it is sent",
+          "[exchange][collectives]")
+{
+  rank_t const world = 2;
+  ranks c(world);
+  auto const stream = sirius::exchange::make_stream_id(11, 1);
+  std::atomic<int> calls{0};
+  sirius::exchange::pending_all_gather first(
+    *c.all[0].service, stream, keys_batch(0, 1, 10), [&calls] { ++calls; });
+  // Rank 1 has not taken part: nothing waited for it, and there is nothing to take yet.
+  CHECK_FALSE(first.complete());
+  CHECK(first.arrived() < world);
+  CHECK(calls.load() == 0);
+  CHECK_FALSE(first.wait(std::chrono::milliseconds{50}));
+  CHECK_THROWS_AS(first.tables(*env().gpu, utils::default_stream()), sirius::internal_exception);
+
+  sirius::exchange::pending_all_gather second(*c.all[1].service, stream, keys_batch(100, 1, 10));
+  REQUIRE(first.wait(std::chrono::seconds{30}));
+  REQUIRE(second.wait(std::chrono::seconds{30}));
+  CHECK(first.complete());
+  CHECK(first.arrived() == world);
+  wait_until([&] { return calls.load() > 0; });
+
+  // The tables stay held: a caller that fails after taking them takes them again.
+  for (int pass = 0; pass < 2; ++pass) {
+    auto const tables = first.tables(*env().gpu, utils::default_stream());
+    REQUIRE(tables.size() == world);
+    REQUIRE(tables[0]);
+    REQUIRE(tables[1]);
+    CHECK(keys_of(*tables[0]).front() == 0);
+    CHECK(keys_of(*tables[1]).front() == 100);
+  }
+}
+
+TEST_CASE("an aborted query completes a pending all-gather with its error",
           "[exchange][collectives]")
 {
   ranks c(2);
-  auto sample = make_sample({c.all[0].service,
-                             sirius::exchange::make_stream_id(10, 1),
-                             env().gpu,
-                             [](std::shared_ptr<cudf::table const>) {},
-                             std::chrono::milliseconds{200}});
-  std::vector<std::shared_ptr<cucascade::data_batch>> const input{keys_batch(0, 1, 20'000)};
-  hand_over(*sample, input);
-  pipelineable_operator_data data{input};
-  auto const start = std::chrono::steady_clock::now();
-  CHECK_THROWS_AS(sample->execute(data, utils::default_stream()), sirius::internal_exception);
-  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{30});
-  CHECK_FALSE(sample->boundaries_computed());
+  auto const stream = sirius::exchange::make_stream_id(12, 1);
+  std::atomic<int> calls{0};
+  sirius::exchange::pending_all_gather pending(
+    *c.all[0].service, stream, nullptr, [&calls] { ++calls; });
+  CHECK_FALSE(pending.complete());
+  c.all[1].service->abort(sirius::exchange::query_of(stream), "injected failure");
+  REQUIRE(pending.wait(std::chrono::seconds{30}));
+  wait_until([&] { return calls.load() > 0; });
+  CHECK(pending.complete());
+  CHECK_THROWS_WITH(pending.tables(*env().gpu, utils::default_stream()),
+                    Catch::Matchers::ContainsSubstring("injected failure"));
+}
+
+TEST_CASE("a pending all-gather with a time limit fails once a rank has missed it",
+          "[exchange][collectives]")
+{
+  // Before the ranks, whose engine threads call into it.
+  std::atomic<int> calls{0};
+  ranks c(2);
+  auto const stream = sirius::exchange::make_stream_id(14, 1);
+  // Rank 1 never takes part, and no thread waits for it here.
+  sirius::exchange::pending_all_gather pending(
+    *c.all[0].service,
+    stream,
+    keys_batch(0, 1, 10),
+    [&calls] { ++calls; },
+    std::chrono::milliseconds{500});
+  CHECK_FALSE(pending.complete());
+  wait_until([&] { return calls.load() > 0; });
+  CHECK(pending.complete());
+  CHECK_THROWS_WITH(pending.tables(*env().gpu, utils::default_stream()),
+                    Catch::Matchers::ContainsSubstring("1 of 2 ranks in 500 ms"));
+}
+
+TEST_CASE("a pending all-gather that every rank joined in time stays good past its limit",
+          "[exchange][collectives]")
+{
+  rank_t const world = 2;
+  ranks c(world);
+  auto const stream = sirius::exchange::make_stream_id(15, 1);
+  auto const limit  = std::chrono::milliseconds{300};
+  sirius::exchange::pending_all_gather first(
+    *c.all[0].service, stream, keys_batch(0, 1, 10), {}, limit);
+  sirius::exchange::pending_all_gather second(
+    *c.all[1].service, stream, keys_batch(100, 1, 10), {}, limit);
+  REQUIRE(first.wait(std::chrono::seconds{30}));
+  REQUIRE(second.wait(std::chrono::seconds{30}));
+  std::this_thread::sleep_for(3 * limit);
+  auto const tables = first.tables(*env().gpu, utils::default_stream());
+  REQUIRE(tables.size() == world);
+  REQUIRE(tables[1]);
+  CHECK(keys_of(*tables[1]).front() == 100);
+}
+
+TEST_CASE("a rank that never shares its sample fails the others at the gather's limit",
+          "[exchange][collectives]")
+{
+  // Before the ranks, whose engine threads call into it.
+  std::atomic<int> wakes{0};
+  ranks c(2);
+  sirius::op::sample_all_gather_boundaries hook(
+    c.all[0].service,
+    25,
+    *env().gpu,
+    std::vector<cudf::order>{cudf::order::ASCENDING},
+    std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+    [](std::shared_ptr<cudf::table const>) {},
+    std::chrono::milliseconds{500});
+  hook.on_ready([&wakes] { ++wakes; });
+  auto const keys = keys_table(0, 1, 1'000);
+  sirius::op::cross_rank_sort_boundaries::request const mine{keys->view(), 1 << 20, 1 << 20, 4, {}};
+
+  // Rank 1 never shares. Sharing returns at once; the limit ends the wait and wakes the pipeline.
+  hook.share(mine, utils::default_stream());
+  CHECK_FALSE(hook.ready());
+  wait_until([&] { return hook.ready(); });
+  wait_until([&] { return wakes.load() > 0; });
+  CHECK_THROWS_WITH(hook.make(utils::default_stream()),
+                    Catch::Matchers::ContainsSubstring("1 of 2 ranks in 500 ms"));
 }
 
 TEST_CASE("an all-gather that times out leaves its stream free to attach again",
@@ -770,8 +991,7 @@ TEST_CASE("distributed SORT_SAMPLE sets the same exchange boundaries on every ra
   inputs[1] = {keys_batch(0, 7, 20'000)};
   on_every_rank(world, [&](rank_t r) {
     hand_over(*samples[r], inputs[r]);
-    pipelineable_operator_data data{inputs[r]};
-    static_cast<void>(samples[r]->execute(data, utils::default_stream()));
+    make_boundaries(*samples[r]);
   });
 
   for (rank_t r = 0; r < world; ++r) {
@@ -798,7 +1018,7 @@ TEST_CASE("distributed SORT_SAMPLE sets the same exchange boundaries on every ra
   CHECK(samples[2]->get_num_partitions() == 1);
 }
 
-TEST_CASE("an OOM after the boundary all-gather retries without gathering again",
+TEST_CASE("an OOM in the task that makes the boundaries retries without gathering again",
           "[exchange][collectives]")
 {
   rank_t const world = 2;
@@ -812,7 +1032,7 @@ TEST_CASE("an OOM after the boundary all-gather retries without gathering again"
                    22,
                    env().gpu,
                    [&boundaries, &failed_once, r](std::shared_ptr<cudf::table const> b) {
-                     // Runs after the all-gather has returned.
+                     // Runs once every rank's sample is in.
                      if (r == 0 && !std::exchange(failed_once, true)) {
                        throw rmm::out_of_memory("injected after the all-gather");
                      }
@@ -825,14 +1045,15 @@ TEST_CASE("an OOM after the boundary all-gather retries without gathering again"
   auto const start = std::chrono::steady_clock::now();
   on_every_rank(world, [&](rank_t r) {
     hand_over(*samples[r], inputs[r]);
-    pipelineable_operator_data data{inputs[r]};
+    run_boundary_task(*samples[r]);
+    wait_until([&] { return samples[r]->cross_rank_boundaries()->ready(); });
     if (r == 0) {
-      CHECK_THROWS_AS(samples[r]->execute(data, utils::default_stream()), rmm::out_of_memory);
+      CHECK_THROWS_AS(run_boundary_task(*samples[r]), rmm::out_of_memory);
       CHECK_FALSE(samples[r]->boundaries_computed());
       // Kept for the retry.
       CHECK(gathering(*samples[r]).holds_gathered_samples());
     }
-    static_cast<void>(samples[r]->execute(data, utils::default_stream()));
+    run_boundary_task(*samples[r]);
   });
   CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{30});
   for (rank_t r = 0; r < world; ++r) {
@@ -881,6 +1102,8 @@ TEST_CASE("a DESC NULLS LAST range exchange keeps rank order and puts NULLs on t
       make_local_sample(duckdb::OrderType::DESCENDING, duckdb::OrderByNullType::NULLS_LAST);
     sirius::planner::install_sort_boundaries(*sample, sink, c.all[r].service, 34, *env().gpu);
     hand_over(*sample, inputs[r]);
+    make_boundaries(*sample);
+    // The batches reach the sink only now: the boundary tasks take none.
     pipelineable_operator_data data{inputs[r]};
     auto out    = sample->execute(data, utils::default_stream());
     auto routed = sink.execute(*out, utils::default_stream());
@@ -951,6 +1174,8 @@ TEST_CASE("a range exchange on gathered boundaries leaves every rank a sorted ra
     auto sample = make_local_sample();
     sirius::planner::install_sort_boundaries(*sample, sink, c.all[r].service, 32, *env().gpu);
     hand_over(*sample, inputs[r]);
+    make_boundaries(*sample);
+    // The batches reach the sink only now: the boundary tasks take none.
     pipelineable_operator_data data{inputs[r]};
     auto out    = sample->execute(data, utils::default_stream());
     auto routed = sink.execute(*out, utils::default_stream());

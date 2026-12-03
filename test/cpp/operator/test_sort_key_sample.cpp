@@ -409,6 +409,35 @@ TEST_CASE("Sort key sample keeps a row of every batch shorter than the stride, w
   CHECK(kept(backward, *space) == expected);
 }
 
+TEST_CASE("Sort key sample gives the rows of the batch each table of key rows stands for",
+          "[sort_key_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  constexpr std::size_t max_key_rows = 16;
+  // Two batches shorter than the stride among two longer ones.
+  std::vector<run> const runs{{0, 1000}, {5000, 1}, {6000, 3}, {9000, 200}};
+  sort_key_sample sample(max_key_rows);
+  for (auto const& r : runs) {
+    auto batch = sorted_batch(*space, r);
+    add(sample, *batch, *space);
+  }
+
+  auto const keys = sample.on_device(*space, cudf::get_default_stream());
+  REQUIRE(keys.stride > 1);
+  REQUIRE(keys.tables.size() == runs.size());
+  REQUIRE(keys.input_rows.size() == keys.tables.size());
+  std::vector<std::size_t> input_rows;
+  for (std::size_t table = 0; table < keys.tables.size(); ++table) {
+    CHECK(static_cast<std::size_t>(keys.tables[table].num_rows()) ==
+          sort_key_sample::key_row_count(keys.input_rows[table], keys.stride));
+    input_rows.push_back(keys.input_rows[table]);
+  }
+  std::sort(input_rows.begin(), input_rows.end());
+  CHECK(input_rows == std::vector<std::size_t>{1, 3, 200, 1000});
+  CHECK(std::accumulate(input_rows.begin(), input_rows.end(), std::size_t{0}) == keys.input.rows);
+}
+
 TEST_CASE("Sort key sample keeps one row a batch when there are more batches than its cap",
           "[sort_key_sample]")
 {
