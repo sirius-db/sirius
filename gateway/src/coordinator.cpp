@@ -214,6 +214,10 @@ class coordinator::accepted final : public statement, private chunk_sink {
         // No chunk yet. The run's own cancel ladder has ended, so the client and the timeout
         // are watched here.
         if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
+        if (owner_.gateway_.lost(0)) {
+          finish(failure::worker_lost);
+          throw duckdb::IOException("query %d: lost worker 0 while its result was read", q_.number);
+        }
         if (q_.settings.timeout_s != 0 && steady_clock::now() - started_ > timeout) {
           finish(failure::cancelled);
           throw duckdb::IOException("query %d: timed out after %d s, while its result was read",
@@ -356,9 +360,57 @@ planned_query coordinator::plan(bound_statement bound, std::string const& sql)
   return planned;
 }
 
+coordinator::~coordinator()
+{
+  {
+    std::lock_guard lock{monitor_mutex_};
+    stopping_ = true;
+  }
+  monitor_wake_.notify_all();
+  if (monitor_.joinable()) { monitor_.join(); }
+}
+
+void coordinator::watch()
+{
+  // The global settings, read without a connection: a connection would keep the database open,
+  // and this thread must not be the one that closes it.
+  auto const setting = [&](char const* name, duckdb::Value fallback) {
+    duckdb::Value value;
+    return db_.TryGetCurrentSetting(name, value) && !value.IsNull() ? value : fallback;
+  };
+  std::unique_lock lock{monitor_mutex_};
+  while (!stopping_) {
+    auto const interval =
+      setting("sirius_gateway_health_interval", duckdb::Value::UBIGINT(5)).GetValue<uint64_t>();
+    auto const sql = setting("sirius_gateway_worker_health_sql", duckdb::Value("")).ToString();
+    bool const on =
+      interval != 0 && !sql.empty() &&
+      setting("sirius_gateway_coordinator", duckdb::Value::BOOLEAN(true)).GetValue<bool>();
+    monitor_wake_.wait_for(lock,
+                           std::chrono::seconds(on ? std::min<uint64_t>(interval, 3600) : 1),
+                           [&] { return stopping_; });
+    if (stopping_ || !on) { continue; }
+    auto const lost_after = std::chrono::seconds(std::min<uint64_t>(
+      setting("sirius_gateway_health_timeout", duckdb::Value::UBIGINT(0)).GetValue<uint64_t>(),
+      365ULL * 24 * 3600));
+    lock.unlock();
+    try {
+      gateway_.check_workers(sql, 2s, lost_after);
+    } catch (std::exception&) {  // the next round tries again
+    }
+    lock.lock();
+  }
+}
+
 std::shared_ptr<statement> coordinator::accept(duckdb::ClientContext& context,
                                                std::string const& sql)
 {
+  {
+    std::lock_guard lock{monitor_mutex_};
+    if (!monitor_.joinable() && !stopping_) {
+      monitor_ = std::thread([this] { watch(); });
+    }
+  }
   auto taken = std::make_shared<accepted>(*this, sql);
   if (auto whole = taken->admit(context)) {
     return std::make_shared<whole_result>(std::move(whole));

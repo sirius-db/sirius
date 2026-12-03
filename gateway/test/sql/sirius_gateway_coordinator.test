@@ -20,6 +20,10 @@ SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
 statement ok
 SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway_coordinator';
 
+# The monitor makes no round of health calls on its own here: the test asks for each.
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 0;
+
 query I
 SELECT count(*) FROM sirius_gateway_start(2, quack_base_port := 19600) WHERE state = 'up' AND cluster = 'ready';
 ----
@@ -332,7 +336,7 @@ statement ok
 FROM sirius_gateway_run('SELECT count(*) FROM duckdb_tables()');
 
 statement ok
-FROM sirius_gateway_run('SELECT sum(a) + ${i} FROM files');
+FROM sirius_gateway_run('SELECT sum(a) + {i} FROM files');
 
 statement error
 FROM sirius_gateway_run('SELECT no_such_column FROM v');
@@ -353,6 +357,84 @@ query I
 SELECT count(*) FROM sirius_gateway_queries() WHERE phase NOT IN ('done', 'failed', 'cancelled');
 ----
 0
+
+# The monitor asks each worker how it is, on the worker's second session, and the status shows the
+# answer: whether the worker answered, and the query it says it runs. A CPU worker has no
+# sirius_worker_info(), so the health call is a stand-in here, and the test asks for each round.
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT 7 AS query';
+
+query TI
+SELECT DISTINCT health, worker_query FROM sirius_gateway_check_workers();
+----
+ok	7
+
+# A health call that fails is reported. The worker answered, so nothing else happens.
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'FROM no_such_function()';
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health LIKE 'the health call failed:%' AND cluster = 'ready';
+----
+2
+
+statement ok
+SET GLOBAL sirius_gateway_worker_health_sql = 'SELECT 7 AS query';
+
+# With sirius_gateway_health_timeout set, a worker that cannot be reached is lost at once: the
+# cluster fails before any statement meets the worker, and the next statement restarts the workers.
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 60;
+
+query T
+SELECT state FROM sirius_gateway_test_signal(1, 9) WHERE worker = 1;
+----
+exited
+
+query TT
+SELECT DISTINCT cluster, error LIKE 'worker 1 (worker_1) does not answer its health call%restarts the workers%' FROM sirius_gateway_check_workers();
+----
+failed	true
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+# A worker that is there but gives no answer is lost once it has given none for that long.
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 1;
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health = 'ok' AND cluster = 'ready';
+----
+2
+
+statement ok
+FROM sirius_gateway_test_signal(0, 19);
+
+query T
+SELECT DISTINCT cluster FROM sirius_gateway_check_workers();
+----
+failed
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE worker = 0 AND last_error LIKE 'lost: worker 0 (worker_0) does not answer its health call (no answer within%';
+----
+1
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+7
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+statement ok
+SET GLOBAL sirius_gateway_health_timeout = 0;
 
 query I
 SELECT state FROM sirius_gateway_stop();

@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -254,6 +255,18 @@ class gateway_state {
                                                     std::string const& sql,
                                                     std::chrono::milliseconds patience,
                                                     std::string& why);
+  /// One round of health calls: runs @p sql on every worker's second session, and keeps each
+  /// answer for status(): whether the worker answered, and the `query` column if the answer has
+  /// one.
+  /// @param patience How long one call waits.
+  /// @param lost_after A worker that cannot be reached, or has given no answer for this long, is
+  ///        lost: the cluster fails, and the statement that runs is cancelled as one that lost a
+  ///        worker. 0 only reports.
+  void check_workers(std::string const& sql,
+                     std::chrono::milliseconds patience,
+                     std::chrono::seconds lost_after);
+  /// Whether a round of health calls found worker @p index lost since the workers started.
+  bool lost(uint32_t index);
   /// Answers a catalog read from worker 0's second session, without the turn. The workers'
   /// catalogs are the same, but that session is not the one statements run on: it has neither
   /// their temporary objects nor the settings and variables they set.
@@ -281,6 +294,11 @@ class gateway_state {
     std::string error;
     /// The worker's last failure to join, to answer, or to keep running; empty if none.
     std::string last_error;
+    /// The worker's last answer to the health call: "ok", or why it is not; empty before the
+    /// first call.
+    std::string health;
+    /// The distributed query the worker said it runs, or 0.
+    uint64_t worker_query = 0;
   };
   std::vector<worker_status> status();
   uint64_t last_query_id();
@@ -390,6 +408,17 @@ class gateway_state {
   /// sirius_gateway_start or sirius_gateway_stop clears it.
   bool auto_start_ = true;
   std::string reason_;
+  /// Per worker name: its last answer to the health call, and when it last answered at all.
+  struct health {
+    std::string text;
+    uint64_t query = 0;
+    std::chrono::steady_clock::time_point answered;
+  };
+  std::map<std::string, health> health_;
+  /// Workers that a round of health calls found lost, since the workers started.
+  std::set<uint32_t> lost_;
+  /// The query on the workers now, for a round of health calls to cancel; null if none.
+  query* running_            = nullptr;
   uint64_t control_serial_   = 0;
   uint64_t query_id_         = 0;
   uint64_t running_query_id_ = 0;
