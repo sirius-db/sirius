@@ -12,6 +12,19 @@ set(_nvrtc_device_runtime_umbrella
     "${_nvrtc_device_runtime_dir}/device_runtime.cuh")
 file(STRINGS "${_nvrtc_device_runtime_umbrella}" _nvrtc_device_runtime_includes
      REGEX "^#include \"(optional/)?[A-Za-z0-9_]+\\.cuh\"")
+# An #include the regex above does not match (indented, or `# include`) still
+# compiles under nvcc but would be missing from the embedded string.
+file(STRINGS "${_nvrtc_device_runtime_umbrella}"
+     _nvrtc_device_runtime_all_includes REGEX "^[ \t]*#[ \t]*include")
+list(LENGTH _nvrtc_device_runtime_includes _nvrtc_device_runtime_parsed_count)
+list(LENGTH _nvrtc_device_runtime_all_includes _nvrtc_device_runtime_all_count)
+if(NOT _nvrtc_device_runtime_parsed_count EQUAL _nvrtc_device_runtime_all_count)
+  message(
+    FATAL_ERROR
+      "${_nvrtc_device_runtime_umbrella} has ${_nvrtc_device_runtime_all_count} "
+      "#include lines but only ${_nvrtc_device_runtime_parsed_count} are of the "
+      "form `#include \"[optional/]name.cuh\"` at the start of a line")
+endif()
 set(_nvrtc_device_runtime_fragments)
 set(_nvrtc_device_runtime_optional_fragments)
 foreach(_line IN LISTS _nvrtc_device_runtime_includes)

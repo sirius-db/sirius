@@ -258,6 +258,8 @@ jobs:
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} \
             build/release/simpatico_codegen/tests/cache/test_cache_environment
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_jit_kernel_cache_single_flight
           pixi run -e ${{ matrix.cuda.pixi-environment }} python \
             src/compression/simpatico_codegen/tests/cache/test_cache_process.py \
             --worker build/release/simpatico_codegen/tests/cache/test_cache_worker \

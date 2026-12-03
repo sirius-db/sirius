@@ -13,8 +13,8 @@ advance together.
 | --- | --- | --- |
 | Request identity | `simpatico-request-v3` | `request_identity()` |
 | Environment identity | `simpatico-environment-v3` | `environment_identity()` |
-| Meld request identity | `simpatico-meld-request-v2` | `describe()` in [meld_backend.cpp](src/bridge/meld_backend.cpp) |
-| Meld environment identity | `simpatico-meld-environment-v2` | `meld_environment()` in [meld_backend.cpp](src/bridge/meld_backend.cpp) |
+| Meld request identity | `simpatico-meld-request-v3` | `describe()` in [meld_backend.cpp](src/bridge/meld_backend.cpp) |
+| Meld environment identity | `simpatico-meld-environment-v3` | `meld_environment()` in [meld_backend.cpp](src/bridge/meld_backend.cpp) |
 | Disk path layout | `v3/` | `CompilationIdentity::relative_path()` |
 | Disk record marker | `SIMPJIT3` | `disk_cache.cpp` (compile-time version check) |
 
