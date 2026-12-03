@@ -413,8 +413,11 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
 
 ## Tests
 
-The tags select tests of `sirius_unittest`. `pixi run make` builds it: `pixi run build-distributed`
-leaves it out.
+`pixi run build-distributed-tests` builds what `pixi run build-distributed` builds and
+`sirius_distributed_unittest`: the test files with a case tagged `[topology_config]`, `[config]`,
+`[exchange]` or `[planner]`, about 60 objects. `pixi run test-distributed` runs those tags, the
+[gateway's SQL tests](distributed-gateway.md#tests) and the script tests. The other tags below are
+in `sirius_unittest` only, which `pixi run make` builds.
 
 | Tag | Covers |
 |---|---|

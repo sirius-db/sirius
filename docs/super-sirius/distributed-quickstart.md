@@ -41,7 +41,8 @@ pixi run sirius-client            # a DuckDB shell whose statements go to the ga
 | Free TCP ports, open between the machines | The gateway listens on 9494. The worker on a node's i-th GPU listens on 9500 + i (Quack) and 27000 + i (exchange) |
 
 `pixi run build-distributed` builds Sirius, which includes NIXL, and the gateway
-(`make -C gateway release`). It leaves the unit tests out: `pixi run make` builds them. See
+(`make -C gateway release`). It leaves the unit tests out: `pixi run build-distributed-tests` also
+builds those of distributed execution, and `pixi run make` builds all of them. See
 [Settings and build](distributed-sirius.md#settings-and-build).
 
 Distributed execution needs a build from source. The released extension (`INSTALL sirius`) does

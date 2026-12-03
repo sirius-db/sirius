@@ -129,6 +129,13 @@ make TEST_BUILD_TARGET= -C "$PIXI_PROJECT_ROOT" &&
 make -C "$PIXI_PROJECT_ROOT/gateway" release
 """
 
+[tasks.build-distributed-tests]
+description = "Build Sirius, the gateway and the unit tests of distributed execution."
+cmd = """
+make TEST_BUILD_TARGET=sirius_distributed_unittest -C "$PIXI_PROJECT_ROOT" &&
+make -C "$PIXI_PROJECT_ROOT/gateway" release
+"""
+
 [tasks.test-gateway]
 description = "Run the gateway's SQL tests on CPU workers; needs the gateway build."
 cmd = 'cd "$PIXI_PROJECT_ROOT/gateway" && ./build/release/test/unittest "test/*"'
@@ -136,6 +143,11 @@ cmd = 'cd "$PIXI_PROJECT_ROOT/gateway" && ./build/release/test/unittest "test/*"
 [tasks.test-scripts]
 description = "Run the unit tests of the launch scripts."
 cmd = 'python -m unittest discover -s "$PIXI_PROJECT_ROOT/test/scripts" -p "test_*.py" -v'
+
+[tasks.test-distributed]
+description = "Run the unit tests of distributed execution, the gateway's SQL tests and the script tests."
+cmd = '"$PIXI_PROJECT_ROOT/build/release/test/cpp/sirius_distributed_unittest" --order decl "[topology_config],[config],[exchange],[planner]"'
+depends-on = ["test-gateway", "test-scripts"]
 
 [tasks.sirius-gateway]
 description = "Start the distributed gateway (scripts/sirius_gateway.sh; --help for options)."

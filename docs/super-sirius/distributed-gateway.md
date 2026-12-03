@@ -332,7 +332,9 @@ build/release/test/unittest "test/sql/*"
 
 The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are unit-tested in
 `test/cpp/exchange/test_exchange_query_windows.cpp` and `test_exchange_plan_reuse.cpp`.
-`pixi run make` builds the unit tests: `build-distributed` leaves them out. GPU runs are manual.
+`pixi run build-distributed-tests` builds the unit tests of distributed execution, and
+`pixi run test-distributed` runs them with the SQL tests above on CPU workers and the script tests.
+GPU runs are manual.
 
 ## Files
 
