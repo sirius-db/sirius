@@ -310,7 +310,8 @@ the gateway set it up as its only worker), and `sirius_worker_exit()`
 - **A cancel during planning** (the shape all-gather ignores interrupts) can escalate to killing
   the workers.
 - **CI:** nothing builds or tests `gateway/` automatically. `pixi run test-gateway` runs its SQL
-  tests on CPU workers, and `pixi run test-scripts` the tests of the launch scripts.
+  tests on CPU workers, `pixi run test-distributed-sql` those on GPU workers, and
+  `pixi run test-scripts` the tests of the launch scripts.
 
 ## Tests
 
@@ -330,11 +331,25 @@ build/release/test/unittest "test/sql/*"
 | `sirius_gateway_replay.test` | A saved entry that fails on replay skipped and dropped; `replay_saved := true`; a state dir the gateway cannot write |
 | `sirius_gateway_autostart.test` | The first statement starting the registered workers, `sirius_gateway_min_workers` and `sirius_gateway_join_wait`, a worker registered by a client while a statement waits, no start after a stop |
 
+On two GPU workers that the gateway starts on GPU 0, the files of `gateway/test/sql/distributed/`,
+with `pixi run test-distributed-sql` (it needs `pixi run build-distributed` and one GPU; the command
+above and `pixi run test-gateway` skip these files):
+
+| File | Covers |
+|---|---|
+| `distributed/aggregate.test` | Grouped, global and filtered aggregates |
+| `distributed/join.test` | A small build side, both sides exchanged by the key, a filtered build side |
+| `distributed/sort.test` | A full sort, a limit above a sort, a sort of an aggregate |
+
+Each file writes its Parquet files, runs a query through `sirius_gateway_run` and again on the
+runner's own DuckDB, and the two answers must be equal. A new behaviour that shows in a query's
+answer gets a file there: it needs no compile. Wire formats, credits, failed writes and the shape of
+a plan stay C++ unit tests.
+
 The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are unit-tested in
 `test/cpp/exchange/test_exchange_query_windows.cpp` and `test_exchange_plan_reuse.cpp`.
 `pixi run build-distributed-tests` builds the unit tests of distributed execution, and
 `pixi run test-distributed` runs them with the SQL tests above on CPU workers and the script tests.
-GPU runs are manual.
 
 ## Files
 
