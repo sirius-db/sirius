@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gateway_state.hpp"
+#include "shadow_catalog.hpp"
 
 #include <cstdint>
 #include <deque>
@@ -13,7 +14,7 @@
 namespace sirius_gateway {
 
 /// Where a statement is in its life.
-enum class phase { received, queued, running, done, failed, cancelled };
+enum class phase { received, bound, queued, running, done, failed, cancelled };
 char const* to_string(phase at);
 
 /// One statement of a client, from its text to its end.
@@ -22,6 +23,10 @@ struct query {
   std::uint64_t number = 0;
   std::string sql;
   phase at = phase::received;
+  /// The statement as the gateway bound it. Empty: it names something the gateway does not keep,
+  /// and `unbound` says what; it runs all the same, and the workers bind it.
+  std::optional<bound_statement> bound;
+  std::string unbound;
   /// How many times it ran on the workers.
   unsigned attempts = 0;
   failure why       = failure::none;
@@ -106,6 +111,10 @@ struct query_status {
   unsigned attempts    = 0;
   failure why          = failure::none;
   std::string sql;
+  /// Why the gateway did not bind it; empty if it did.
+  std::string unbound;
+  /// Whether it may change what a later statement binds to.
+  bool changes = false;
 };
 
 /// The life of each client statement: its record, its place in the queue, its run on the workers
@@ -124,12 +133,19 @@ class coordinator {
  private:
   /// A statement's row in queries() while accept() runs it.
   class record;
+  /// Binds @p q against the gateway's copy of the workers' catalog, brought up to the DDL log.
+  /// @param stood Receives the log position of the bind.
+  /// @return The error, if the statement is one that every worker would refuse.
+  std::optional<duckdb::ErrorData> bind(query& q, log_position& stood);
 
   gateway_state& gateway_;
   std::mutex mutex_;
   std::uint64_t arrivals_ = 0;
   std::map<std::uint64_t, query_status> live_;
   std::deque<query_status> ended_;
+  /// Guards shadow_: one bind at a time.
+  std::mutex shadow_mutex_;
+  shadow_catalog shadow_;
 };
 
 }  // namespace sirius_gateway

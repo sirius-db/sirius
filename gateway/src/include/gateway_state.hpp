@@ -175,6 +175,18 @@ struct log_entry {
   bool secret = false;
 };
 
+/// A place in the DDL log: the log's generation, which is new whenever the log lost entries or
+/// the workers' init SQL changed, and a number of entries.
+struct log_position {
+  uint64_t generation = 0;
+  std::size_t entries = 0;
+  bool operator==(log_position const& other) const
+  {
+    return generation == other.generation && entries == other.entries;
+  }
+  bool operator!=(log_position const& other) const { return !(*this == other); }
+};
+
 /// Per-database gateway: the workers, the FIFO of statements, the query number K and the DDL log.
 /// Every statement, and every start, stop and restart, takes the one turn in arrival order.
 class gateway_state {
@@ -254,6 +266,16 @@ class gateway_state {
                   std::string const& init_sql);
   uint64_t waiting();
   std::vector<log_entry> ddl_log();
+  /// The DDL log for a reader that keeps a copy of what it defines.
+  struct log_view {
+    log_position end;
+    /// The entries the reader has not seen: all of them if its generation is old.
+    std::vector<log_entry> entries;
+    std::string worker_init;
+  };
+  /// @param seen Where the reader stands.
+  log_view ddl_log_from(log_position seen);
+  log_position ddl_log_end();
 
  private:
   struct worker_plan {
@@ -340,6 +362,7 @@ class gateway_state {
   uint64_t query_id_         = 0;
   uint64_t running_query_id_ = 0;
   std::vector<log_entry> ddl_log_;
+  uint64_t log_generation_ = 0;
   /// ddl_log_ was read from the state directory and no replay of it has finished: its entries
   /// may fail for reasons outside the log, and are then skipped rather than fatal.
   bool saved_log_pending_ = false;
@@ -351,6 +374,9 @@ class gateway_state {
 /// @throws duckdb::InvalidInputException for a text of several statements: a worker commits each
 /// on its own, so if a later one failed the earlier ones would stay, and nothing would log them.
 void refuse_several_statements(std::string const& sql);
+/// Whether a fresh worker must see the effect of @p sql again: everything but a read. Parse only;
+/// a text that does not parse changes nothing.
+bool changes_state(std::string const& sql);
 /// Whether @p sql carries credentials (CREATE SECRET, a secret-like setting, an ATTACH token),
 /// which the gateway neither saves nor shows.
 bool holds_credentials(std::string const& sql);

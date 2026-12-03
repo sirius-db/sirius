@@ -1,11 +1,14 @@
 #include "coordinator.hpp"
 
+#include <algorithm>
+
 namespace sirius_gateway {
 
 char const* to_string(phase at)
 {
   switch (at) {
     case phase::received: return "received";
+    case phase::bound: return "bound";
     case phase::queued: return "queued";
     case phase::running: return "running";
     case phase::done: return "done";
@@ -33,7 +36,7 @@ bool client_sink::closed() { return context_.IsInterrupted(); }
 /// among the ended ones.
 class coordinator::record {
  public:
-  record(coordinator& owner, query& q) : owner_(owner), q_(q)
+  record(coordinator& owner, query& q) : owner_(owner), q_(q), changes_(changes_state(q.sql))
   {
     std::lock_guard lock{owner_.mutex_};
     arrival_ = owner_.arrivals_++;
@@ -68,13 +71,37 @@ class coordinator::record {
                                          : phase::failed;
   }
 
+  /// Whether a statement that arrived before this one, and has not ended, may change what this
+  /// one binds to.
+  bool behind_a_change() const
+  {
+    std::lock_guard lock{owner_.mutex_};
+    return std::any_of(owner_.live_.begin(), owner_.live_.find(arrival_), [](auto const& ahead) {
+      return ahead.second.changes;
+    });
+  }
+
  private:
-  query_status row() const { return {q_.number, q_.at, q_.attempts, q_.why, q_.sql}; }
+  query_status row() const
+  {
+    return {q_.number, q_.at, q_.attempts, q_.why, q_.sql, q_.unbound, changes_};
+  }
 
   coordinator& owner_;
   query& q_;
+  bool changes_;
   std::uint64_t arrival_ = 0;
 };
+
+std::optional<duckdb::ErrorData> coordinator::bind(query& q, log_position& stood)
+{
+  std::lock_guard lock{shadow_mutex_};
+  stood      = shadow_.sync(gateway_.ddl_log_from(shadow_.at()));
+  auto found = shadow_.bind(q.sql);
+  q.bound    = std::move(found.bound);
+  q.unbound  = found.error ? found.error->Message() : std::string{};
+  return found.refuses ? std::move(found.error) : std::nullopt;
+}
 
 std::shared_ptr<worker_result> coordinator::accept(duckdb::ClientContext& context,
                                                    std::string const& sql)
@@ -84,9 +111,18 @@ std::shared_ptr<worker_result> coordinator::accept(duckdb::ClientContext& contex
   record shown{*this, q};
   try {
     refuse_several_statements(sql);
+    log_position stood;
+    auto refusal = bind(q, stood);
+    // A statement ahead may define what this one lacks, so only the turn can tell.
+    if (refusal && !shown.behind_a_change()) { refusal->Throw(); }
+    if (q.bound) { shown.move(phase::bound); }
     gateway_.wait_for_workers(context, sql);
     shown.move(phase::queued);
     gateway_state::turn turn{gateway_, context};
+    // The statements that were ahead are in the DDL log now: if it changed, so may have what
+    // this one binds to.
+    if (gateway_.ddl_log_end() != stood) { refusal = bind(q, stood); }
+    if (refusal) { refusal->Throw(); }
     shown.move(phase::running);
     client_sink out{context};
     auto const ran = gateway_.run_locked(context, q, false, out);
@@ -97,7 +133,8 @@ std::shared_ptr<worker_result> coordinator::accept(duckdb::ClientContext& contex
     shown.end(failure::cancelled);
     throw;
   } catch (...) {
-    // Thrown, not returned as a verdict: no worker ran it, or the cluster failed right after.
+    // Thrown, not returned as a verdict: the gateway refused it, no workers could run it, or the
+    // cluster failed right after it ran.
     if (q.why == failure::none) {
       shown.end(q.attempts == 0 ? failure::refused : failure::worker_lost);
     }

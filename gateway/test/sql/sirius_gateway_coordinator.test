@@ -106,6 +106,148 @@ SELECT query, phase FROM sirius_gateway_queries() WHERE sql LIKE '%x + 2%';
 ----
 6	done
 
+# The gateway binds each statement before the workers see it, against its own copy of their views,
+# macros, types, settings and secrets, which it makes from the DDL log.
+query I
+FROM sirius_gateway_run('SELECT x - 2 FROM v');
+----
+40
+
+query TT
+SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT x - 2 FROM v';
+----
+done	NULL
+
+# A statement with an error of its own is refused: it gets no number and reaches no worker.
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM v');
+----
+no_such_column
+
+statement error
+FROM sirius_gateway_run('SELEC 1');
+----
+syntax error
+
+query ITTI
+SELECT query, phase, failure, attempts FROM sirius_gateway_queries() WHERE sql IN ('SELECT no_such_column FROM v', 'SELEC 1');
+----
+NULL	failed	refused	0
+NULL	failed	refused	0
+
+query I
+SELECT max(last_query_id) = getvariable('before') FROM sirius_gateway_status();
+----
+true
+
+# The gateway keeps no tables: a statement over one is not bound, the status says why, and the
+# workers bind it as they did. Its errors are the workers'.
+statement ok
+FROM sirius_gateway_run('CREATE TABLE t AS SELECT 7 AS k');
+
+query I
+FROM sirius_gateway_run('SELECT k FROM t');
+----
+7
+
+query T
+SELECT phase FROM sirius_gateway_queries() WHERE sql = 'SELECT k FROM t' AND unbound LIKE '%Table with name t does not exist%';
+----
+done
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM t');
+----
+worker 0:
+
+query TT
+SELECT phase, failure FROM sirius_gateway_queries() WHERE sql = 'SELECT no_such_column FROM t';
+----
+failed	statement_error
+
+# The copy follows the DDL log: a view that is replaced, a macro, a type and a setting.
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW v AS SELECT 42 AS x, 1 AS y');
+
+statement ok
+FROM sirius_gateway_run('CREATE MACRO twice(a) AS a * 2');
+
+statement ok
+FROM sirius_gateway_run('CREATE TYPE mood AS ENUM (''sad'', ''ok'')');
+
+statement ok
+FROM sirius_gateway_run('SET VARIABLE offset_by = 100');
+
+query IIT
+FROM sirius_gateway_run('SELECT twice(x) + getvariable(''offset_by''), y, ''ok''::mood FROM v');
+----
+184	1	ok
+
+query T
+SELECT unbound FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT twice(x)%';
+----
+NULL
+
+# A view over a table cannot be made in the copy, and the older view of that name does not stay
+# there: a statement over it is not bound.
+statement ok
+FROM sirius_gateway_run('CREATE OR REPLACE VIEW v AS SELECT k AS x FROM t');
+
+query I
+FROM sirius_gateway_run('SELECT x + 0 FROM v');
+----
+7
+
+query I
+SELECT unbound IS NOT NULL FROM sirius_gateway_queries() WHERE sql = 'SELECT x + 0 FROM v';
+----
+true
+
+# A view that is dropped leaves the copy too.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW w AS SELECT 5 AS five');
+
+statement ok
+FROM sirius_gateway_run('DROP VIEW w');
+
+statement error
+FROM sirius_gateway_run('SELECT five FROM w');
+----
+worker 0:
+
+# With the coordinator off the gateway binds nothing, and the workers refuse the statement.
+statement ok
+SET sirius_gateway_coordinator = false;
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM (SELECT 1 AS a)');
+----
+worker 0:
+
+query I
+SELECT max(last_query_id) = getvariable('before') + 1 FROM sirius_gateway_status();
+----
+true
+
+statement ok
+SET sirius_gateway_coordinator = true;
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM (SELECT 1 AS a)');
+----
+no_such_column
+
+query I
+SELECT max(last_query_id) = getvariable('before') + 1 FROM sirius_gateway_status();
+----
+true
+
 query I
 SELECT state FROM sirius_gateway_stop();
 ----

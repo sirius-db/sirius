@@ -387,10 +387,11 @@ unique_ptr<FunctionData> queries_bind(ClientContext&,
                                       vector<LogicalType>& types,
                                       vector<Identifier>& names)
 {
-  names     = {"query", "phase", "attempts", "failure", "sql"};
+  names     = {"query", "phase", "attempts", "failure", "unbound", "sql"};
   types     = {LogicalType::UBIGINT,
                LogicalType::VARCHAR,
                LogicalType::UINTEGER,
+               LogicalType::VARCHAR,
                LogicalType::VARCHAR,
                LogicalType::VARCHAR};
   auto data = make_uniq<rows_data>();
@@ -401,6 +402,7 @@ unique_ptr<FunctionData> queries_bind(ClientContext&,
                           q.why == sirius_gateway::failure::none
                             ? Value(LogicalType::VARCHAR)
                             : Value(sirius_gateway::to_string(q.why)),
+                          q.unbound.empty() ? Value(LogicalType::VARCHAR) : Value(q.unbound),
                           Value(sirius_gateway::holds_credentials(q.sql)
                                   ? "-- not shown: this statement carries credentials"
                                   : q.sql)});

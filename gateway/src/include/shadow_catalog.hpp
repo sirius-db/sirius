@@ -1,0 +1,55 @@
+#pragma once
+
+#include "duckdb.hpp"
+#include "gateway_state.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace sirius_gateway {
+
+/// A statement as the gateway bound it, before any worker ran it.
+struct bound_statement {
+  duckdb::vector<duckdb::LogicalType> types;
+  std::vector<std::string> names;
+  /// Whether the bind found nothing that the statement modifies.
+  bool read_only = false;
+};
+
+/// How a bind ended: with the bound statement, or with the error.
+struct bind_result {
+  std::optional<bound_statement> bound;
+  std::optional<duckdb::ErrorData> error;
+  /// The error is the statement's own (its syntax, a column, a type), so every worker would
+  /// refuse it too. Otherwise it names something the gateway does not keep, such as a table.
+  bool refuses = false;
+};
+
+/// The gateway's own copy of what a statement needs to bind: the views, macros, types, schemas,
+/// settings and secrets of the workers, in a DuckDB instance of its own. It is made from the DDL
+/// log, and from the workers' init SQL before it. Tables are not kept: a statement over one does
+/// not bind here.
+class shadow_catalog {
+ public:
+  /// Applies what @p log has that the copy has not; starts over if the log's generation is new.
+  /// @return The log position the copy now stands at.
+  log_position sync(gateway_state::log_view const& log);
+  log_position at() const { return at_; }
+  /// Binds and plans @p sql against the copy. Nothing runs.
+  bind_result bind(std::string const& sql);
+
+ private:
+  void start_over(std::string const& worker_init);
+  /// Runs the statements of @p sql that define, change or drop something the copy keeps.
+  void apply(std::string const& sql);
+
+  std::unique_ptr<duckdb::DuckDB> db_;
+  std::unique_ptr<duckdb::Connection> session_;
+  log_position at_;
+  bool started_ = false;
+};
+
+}  // namespace sirius_gateway
