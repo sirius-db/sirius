@@ -1315,16 +1315,14 @@ such as `can_have_nan` change the bounds a footer reads as). They are reused whi
 size, inode and modification time are unchanged, but never while that time is less than 10 seconds
 old (the rule DuckDB's own file caches use), and while an S3 object's size and strong ETag are
 unchanged; an object without a strong ETag counts as a miss on each eligible scan. The glob's
-listing supplies
-these, so checking costs no request; a local file listed without them (an explicit file list) costs
-one `stat`. A scan's merged statistics are kept with the ids of the per-file statistics they were
-made from and reused while the cache still answers every file with those statistics,
-one entry per set of paths a scan is given (at most 128),
-so a glob that gains files replaces its entry; footers that must be read are read in parallel on DuckDB's
-worker threads. Scans with
-`union_by_name`, explicit `column_statistics` or a `schema` are left alone. At TPC-H SF1000 this makes the
-`delim_join_as_cte = true` plan of Q21 build its `NOT EXISTS` anti join on the small side (1.34 s
-to 0.50 s).
+listing supplies these, so checking costs no request; a local file listed without them (an explicit
+file list) costs one `stat`. A scan's merged statistics are kept with the ids of the per-file
+statistics they were made from and reused while the cache still answers every file with those
+statistics, one entry per set of paths a scan is given (at most 128), so a glob that gains files
+replaces its entry; footers that must be read are read in parallel on DuckDB's worker threads.
+Scans with `union_by_name`, explicit `column_statistics` or a `schema` are left alone. At TPC-H
+SF1000 this makes the `delim_join_as_cte = true` plan of Q21 build its `NOT EXISTS` anti join on
+the small side (1.34 s to 0.50 s).
 
 The footers are read when a query scans files whose statistics are not cached, unless they were
 read ahead or a read limit skips the scan:
@@ -1336,32 +1334,29 @@ with those options reuse them; other reader options need their own records, subj
 
 Reading the footers costs planning time in proportion to the number of files, and remote footer
 work can require network requests. The two read limits bound it: by default one scan reads at most
-1,024 remote and 16,384 local footers. Before reading, the pass counts
-the footers a scan needs that are not cached for the file's current version, remote and local
-files apart. If either count is over its limit the scan is planned as DuckDB bound it: no footer is
-read and the scan gets neither statistics nor a footer row count. For local files the count stops
-at the first miss that exceeds the local limit: the admission pass does not check the remaining
-files of such a scan. It is all or nothing because the
-statistics of some files are not statistics of the scan. A remote file named in an explicit list,
-which the listing did not describe, counts as a read even when cached, since checking it takes a
-request. Explicit analysis and pin-time footer warming are exempt from the two limits. An eligible
-later scan can reuse warmed records in the same process when its reader options and the files'
-validated versions match. The
-two SQL settings are per connection; `SET GLOBAL` and `RESET GLOBAL` are refused, and the
-engine-wide values come from the YAML.
+1,024 remote and 16,384 local footers. Before reading, the pass counts the footers a scan needs
+that are not cached for the file's current version, remote and local files apart. If either count
+is over its limit the scan is planned as DuckDB bound it: no footer is read and the scan gets
+neither statistics nor a footer row count. For local files the count stops at the first miss that
+exceeds the local limit: the admission pass does not check the remaining files of such a scan. It
+is all or nothing because the statistics of some files are not statistics of the scan. A remote
+file named in an explicit list, which the listing did not describe, counts as a read even when
+cached, since checking it takes a request. Explicit analysis and pin-time footer warming are exempt
+from the two limits. An eligible later scan can reuse warmed records in the same process when its
+reader options and the files' validated versions match. The two SQL settings are per connection;
+`SET GLOBAL` and `RESET GLOBAL` are refused, and the engine-wide values come from the YAML.
 
 The statistics of every file read stay cached, for each set of reader options, so the cache grows
 with the number of distinct files scanned. The per-file cache has no capacity limit. A bounded
 cache could turn a previously warmed file into a miss; that miss counts toward admission, and an
 admitted scan may need to read the footer again. A read limit bounds misses, not the total scan
-size. A scan's
-footer row count belongs to the plan whose planning
-covered the scan, and to the copies Sirius makes of that plan; another statement over the same
-paths does not supply it. It is unknown when `parquet_footer_statistics` is off, when a limit is
-exceeded, when a footer cannot be read, and when DuckDB replaces the scan's file list while
-optimizing, as partition pruning does. A collected count is kept, without a capacity limit, while
-the plan or a Sirius copy holding the scan's file list exists; it is also missing when DuckDB
-copies a scan while optimizing. Entries of file lists that are gone are dropped lazily.
+size. A scan's footer row count belongs to the plan whose planning covered the scan, and to the
+copies Sirius makes of that plan; another statement over the same paths does not supply it. It is
+unknown when `parquet_footer_statistics` is off, when a limit is exceeded, when a footer cannot be
+read, and when DuckDB replaces the scan's file list while optimizing, as partition pruning does. A
+collected count is kept, without a capacity limit, while the plan or a Sirius copy holding the
+scan's file list exists; it is also missing when DuckDB copies a scan while optimizing. Entries of
+file lists that are gone are dropped lazily.
 
 ```sql
 SELECT files FROM sirius_analyze_parquet('/data/tpch_sf1000/lineitem/*.parquet');
