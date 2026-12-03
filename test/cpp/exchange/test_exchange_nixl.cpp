@@ -184,11 +184,42 @@ std::pair<std::unique_ptr<nixl_worker>, std::unique_ptr<nixl_worker>> two_worker
   return {std::move(r0), std::move(r1)};
 }
 
+/// UCX as a launcher gives it to a worker (scripts/launcher_env.sh), on the loopback interface the
+/// workers of one process listen on, for as long as this lives. Left to itself UCX opens every NIC
+/// of the host for each backend, and on a multi-rail host the workers may then not connect. A
+/// value that is already exported stays.
+class launcher_ucx_env {
+ public:
+  launcher_ucx_env()
+  {
+    set("UCX_TLS", "cuda_copy,cuda_ipc,tcp,self");
+    set("UCX_NET_DEVICES", "lo");
+  }
+  ~launcher_ucx_env()
+  {
+    for (auto const* name : _set) {
+      ::unsetenv(name);
+    }
+  }
+  launcher_ucx_env(launcher_ucx_env const&)            = delete;
+  launcher_ucx_env& operator=(launcher_ucx_env const&) = delete;
+
+ private:
+  void set(char const* name, char const* value)
+  {
+    if (std::getenv(name) != nullptr) { return; }
+    ::setenv(name, value, 1);
+    _set.push_back(name);
+  }
+  std::vector<char const*> _set;
+};
+
 }  // namespace
 
 TEST_CASE("two workers in one process exchange batches over NIXL or through host staging",
           "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   // Host staging: frames go device to host into the peer's shared-memory mirror, then host to
   // device.
   auto const staging =
@@ -208,6 +239,7 @@ TEST_CASE("two workers in one process exchange batches over NIXL or through host
 
 TEST_CASE("a fabric that cannot reach its peer leaves nothing in /dev/shm", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   nixl_fabric::config cfg{0, two_free_peers()};
   cfg.connect_timeout = std::chrono::milliseconds{500};
   cfg.staging         = nixl_fabric::host_staging::always;
@@ -258,6 +290,7 @@ TEST_CASE(
 
 TEST_CASE("two workers connect through make_nixl_exchange and exchange a batch", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   using sirius::exchange::exchange_service;
   auto const peers = two_free_peers();
   sirius::exchange::nixl_exchange_options const opts{
