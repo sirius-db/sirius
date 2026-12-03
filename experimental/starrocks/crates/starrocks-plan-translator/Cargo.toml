@@ -16,3 +16,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 thrift.workspace = true
+
+[[test]]
+name = "native_plan"
+required-features = ["native-plan"]
