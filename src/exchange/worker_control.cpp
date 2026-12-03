@@ -31,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <string>
@@ -254,6 +255,154 @@ void describe_scan(ClientContext&, TableFunctionInput& input, DataChunk& output)
   data.done = true;
 }
 
+struct explain_data : TableFunctionData {
+  /// One row for each record of the description, with a value for each column.
+  std::vector<vector<Value>> rows;
+};
+
+/// Per execution, as one_row: the next row to return.
+struct explain_rows : GlobalTableFunctionState {
+  idx_t next = 0;
+};
+
+unique_ptr<GlobalTableFunctionState> explain_init(ClientContext&, TableFunctionInitInput&)
+{
+  return make_uniq<explain_rows>();
+}
+
+/// cuDF's enumerators as text: a range exchange's keys are printed as the description holds them,
+/// not as the ORDER BY that they came from.
+char const* order_name(cudf::order order)
+{
+  return order == cudf::order::ASCENDING ? "ASCENDING" : "DESCENDING";
+}
+
+char const* order_name(cudf::null_order order)
+{
+  return order == cudf::null_order::AFTER ? "AFTER" : "BEFORE";
+}
+
+/// sirius_worker_explain(sql): the description that sirius_worker_describe makes of @p sql, as
+/// rows: its exchanges, then its hash joins, its range-exchanged sorts and its scans, each kind in
+/// the order of its records. A row holds what its record holds, and NULL in the columns of the
+/// other kinds. Left out: the file paths, which change with the place of the files, the
+/// fingerprint, the hash seed and the keys' cast types.
+unique_ptr<FunctionData> explain_bind(ClientContext& context,
+                                      TableFunctionBindInput& input,
+                                      vector<LogicalType>& types,
+                                      vector<Identifier>& names)
+{
+  if (input.inputs[0].IsNull()) {
+    throw InvalidInputException("sirius_worker_explain needs a statement");
+  }
+  auto const sirius = context.registered_state->Get<SiriusContext>("sirius_state");
+  if (!sirius) { throw InvalidInputException("sirius_worker_explain: Sirius is not loaded"); }
+  auto const description =
+    sirius::planner::decode(sirius->describe_distributed_plan(context, input.inputs[0].ToString()));
+  using sirius::planner::plan_description;
+  // Every row: which kind of record, and its place among the records of that kind.
+  names = {"kind", "position"};
+  types = {LogicalType::VARCHAR, LogicalType::UBIGINT};
+  // An exchange.
+  auto const exchange_columns = names.size();
+  names.insert(names.end(),
+               {"routing", "keys", "key_order", "null_keys_to_every_worker", "target", "ordered"});
+  types.insert(types.end(),
+               {LogicalType::VARCHAR,
+                LogicalType::LIST(LogicalType::UBIGINT),
+                LogicalType::LIST(LogicalType::VARCHAR),
+                LogicalType::BOOLEAN,
+                LogicalType::UBIGINT,
+                LogicalType::BOOLEAN});
+  // A hash join.
+  auto const join_columns = names.size();
+  names.insert(names.end(), {"broadcast", "filters", "bloom_keys", "filter_streams"});
+  types.insert(
+    types.end(),
+    {LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::UBIGINT, LogicalType::UBIGINT});
+  // A sort whose rows are range-exchanged.
+  auto const sort_columns = names.size();
+  names.insert(names.end(), {"sample_bytes"});
+  types.insert(types.end(), {LogicalType::UBIGINT});
+  // A scan.
+  auto const scan_columns = names.size();
+  names.insert(names.end(), {"files", "bytes"});
+  types.insert(types.end(), {LogicalType::UBIGINT, LogicalType::UBIGINT});
+
+  auto data = make_uniq<explain_data>();
+  // A record's row: NULL in every column but the first two and those of its kind, which start at
+  // column `first`.
+  auto const add = [&](char const* kind, std::size_t position, std::size_t first, auto... values) {
+    auto& row = data->rows.emplace_back();
+    for (auto const& type : types) {
+      row.emplace_back(type);
+    }
+    row[0] = Value(kind);
+    row[1] = Value::UBIGINT(position);
+    ((row[first++] = std::move(values)), ...);
+  };
+  for (std::size_t i = 0; i < description.exchanges.size(); ++i) {
+    auto const& [spec, ordered] = description.exchanges[i];
+    vector<Value> keys;
+    for (auto const key : spec.key_columns) {
+      keys.push_back(Value::UBIGINT(static_cast<uint64_t>(key)));
+    }
+    vector<Value> key_order;
+    for (std::size_t k = 0; k < spec.column_order.size(); ++k) {
+      key_order.emplace_back(std::string{order_name(spec.column_order[k])} + " " +
+                             order_name(spec.null_precedence[k]));
+    }
+    add("exchange",
+        i,
+        exchange_columns,
+        Value(sirius::op::exchange_spec::name(spec.routing)),
+        Value::LIST(LogicalType::UBIGINT, std::move(keys)),
+        Value::LIST(LogicalType::VARCHAR, std::move(key_order)),
+        Value::BOOLEAN(spec.null_keys_to_every_worker),
+        Value::UBIGINT(spec.target),
+        Value::BOOLEAN(ordered));
+  }
+  for (std::size_t i = 0; i < description.joins.size(); ++i) {
+    auto const& join = description.joins[i];
+    add("join",
+        i,
+        join_columns,
+        Value::BOOLEAN(join.broadcast),
+        Value(plan_description::join::name(join.filters)),
+        Value::UBIGINT(join.bloom_keys),
+        Value::UBIGINT(join.filter_streams));
+  }
+  for (std::size_t i = 0; i < description.sorts.size(); ++i) {
+    add("sort", i, sort_columns, Value::UBIGINT(description.sorts[i].sample_bytes));
+  }
+  for (std::size_t i = 0; i < description.scans.size(); ++i) {
+    auto const& scan = description.scans[i];
+    // Remote files have no sizes in the description.
+    add("scan",
+        i,
+        scan_columns,
+        Value::UBIGINT(scan.files.size()),
+        scan.bytes.empty()
+          ? Value(LogicalType::UBIGINT)
+          : Value::UBIGINT(std::accumulate(scan.bytes.begin(), scan.bytes.end(), uint64_t{0})));
+  }
+  return std::move(data);
+}
+
+void explain_scan(ClientContext&, TableFunctionInput& input, DataChunk& output)
+{
+  auto& next       = input.global_state->Cast<explain_rows>().next;
+  auto const& rows = input.bind_data->Cast<explain_data>().rows;
+  if (next == rows.size()) { return; }
+  idx_t count = 0;
+  for (; next < rows.size() && count < STANDARD_VECTOR_SIZE; ++next, ++count) {
+    for (idx_t column = 0; column < output.data.size(); ++column) {
+      output.data[column].Append(rows[next][column]);
+    }
+  }
+  output.CheckCardinality(count);
+}
+
 struct use_plan_data : TableFunctionData {
   uint64_t query = 0;
   std::string description;
@@ -322,6 +471,10 @@ void register_worker_control_functions(DatabaseInstance& instance)
     "sirius_worker_describe", {LogicalType::VARCHAR}, describe_scan, describe_bind, one_row_init);
   CreateTableFunctionInfo describe_info(describe);
   catalog.CreateTableFunction(transaction, describe_info);
+  TableFunction explain(
+    "sirius_worker_explain", {LogicalType::VARCHAR}, explain_scan, explain_bind, explain_init);
+  CreateTableFunctionInfo explain_info(explain);
+  catalog.CreateTableFunction(transaction, explain_info);
   TableFunction use_plan("sirius_worker_use_plan",
                          {LogicalType::UBIGINT, LogicalType::BLOB},
                          use_plan_scan,

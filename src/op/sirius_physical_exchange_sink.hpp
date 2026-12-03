@@ -45,6 +45,18 @@ struct exchange_spec {
     gather,     ///< Every row to worker `target`.
   };
 
+  /// The enumerator of @p routing as text, for `sirius_worker_explain`.
+  [[nodiscard]] static constexpr char const* name(mode routing) noexcept
+  {
+    switch (routing) {
+      case mode::hash: return "hash";
+      case mode::range: return "range";
+      case mode::broadcast: return "broadcast";
+      case mode::gather: return "gather";
+    }
+    return "unknown";
+  }
+
   /// Distinct from PARTITION's seed, which partitions each worker's share afterwards.
   static constexpr std::uint32_t default_hash_seed = 0x9e3779b9u;
 

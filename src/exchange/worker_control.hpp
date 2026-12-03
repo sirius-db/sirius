@@ -43,6 +43,11 @@ namespace sirius::exchange {
 /// - `sirius_worker_describe(sql)`: the decisions of the distributed plan of `sql`, as the calling
 ///   connection would plan it for its workers, in one BLOB (`planner::plan_description`). Nothing
 ///   runs, and no query is numbered;
+/// - `sirius_worker_explain(sql)`: that description as rows, for a person or a SQL test to read:
+///   one for each exchange (how it routes, its keys and their order, its target), hash join
+///   (whether its build is broadcast, what becomes of its filters), range-exchanged sort (its
+///   sample size) and scan (how many files, and their size), in that order. A column of another
+///   kind of record is NULL;
 /// - `CALL sirius_worker_use_plan(K, description)`: keeps such a description for distributed
 ///   query K. The planner of K then builds what it says and decides nothing: no all-gather of
 ///   descriptions. A gateway describes a query on one worker and gives every worker the answer.

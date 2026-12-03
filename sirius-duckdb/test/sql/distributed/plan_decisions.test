@@ -1,0 +1,155 @@
+# name: test/sql/distributed/plan_decisions.test
+# description: the decisions of a distributed plan for two and for three workers, as one Sirius process plans them with no peer running
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+require parquet
+
+test-env SIRIUS_EXTENSION_PATH build/release/extension/sirius/sirius.duckdb_extension
+
+# An error that mentions HTTP would otherwise let the runner skip the rest of the file.
+set ignore_error_messages
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# This session's own statements stay with DuckDB: sirius_worker_explain plans its argument for the GPUs and runs nothing.
+statement ok
+SET gpu_execution = false;
+
+# A distributed plan splits Parquet files only: two tables of 100,000 rows, one of 10 rows, and one in three files.
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(100000)) TO '{TEST_DIR}/plan_decisions_big.parquet';
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(100000)) TO '{TEST_DIR}/plan_decisions_big2.parquet';
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(10)) TO '{TEST_DIR}/plan_decisions_small.parquet';
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(0, 1000)) TO '{TEST_DIR}/plan_decisions_parts_0.parquet';
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(1000, 2000)) TO '{TEST_DIR}/plan_decisions_parts_1.parquet';
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(2000, 3000)) TO '{TEST_DIR}/plan_decisions_parts_2.parquet';
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/plan_decisions_big.parquet');
+
+statement ok
+CREATE VIEW big2 AS FROM read_parquet('{TEST_DIR}/plan_decisions_big2.parquet');
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/plan_decisions_small.parquet');
+
+statement ok
+CREATE VIEW parts AS FROM read_parquet('{TEST_DIR}/plan_decisions_parts_*.parquet');
+
+# Without peers a session plans for one process, and there is nothing to explain.
+statement error
+FROM sirius_worker_explain('SELECT b.v FROM big b JOIN small s ON b.k = s.k');
+----
+sirius_exchange_peers is not set
+
+# Worker first: with the peers already set, SET sirius_exchange_worker would connect to them.
+statement ok
+SET sirius_exchange_worker = 0;
+
+# Two workers. No process listens on these addresses.
+statement ok
+SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2';
+
+# A small build side goes whole to every worker: one broadcast exchange, none on the probe side, and a gather of the result.
+query TITTT
+SELECT kind, position, routing, broadcast, filters FROM sirius_worker_explain('SELECT b.v FROM big b JOIN small s ON b.k = s.k') WHERE kind <> 'scan';
+----
+exchange	0	broadcast	NULL	NULL
+exchange	1	gather	NULL	NULL
+join	0	NULL	true	none
+
+# The gather sends to worker 0, and keeps no order of the senders: nothing below it sorts.
+query IT
+SELECT target, ordered FROM sirius_worker_explain('SELECT b.v FROM big b JOIN small s ON b.k = s.k') WHERE routing = 'gather';
+----
+0	false
+
+# A join that emits unmatched build rows is never broadcast, however small its build: both sides are exchanged by the join key.
+query TITTT
+SELECT kind, position, routing, keys, broadcast FROM sirius_worker_explain('SELECT b.v, s.v FROM big b FULL OUTER JOIN small s ON b.k = s.k') WHERE kind <> 'scan';
+----
+exchange	0	hash	[0]	NULL
+exchange	1	hash	[0]	NULL
+exchange	2	gather	[]	NULL
+join	0	NULL	NULL	false
+
+# On two workers a build as large as its probe side is broadcast too: it is at most the probe side's bytes divided by workers - 1.
+query TITT
+SELECT kind, position, routing, broadcast FROM sirius_worker_explain('SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k WHERE b.v < 5 AND c.v < 5') WHERE kind <> 'scan';
+----
+exchange	0	broadcast	NULL
+exchange	1	gather	NULL
+join	0	NULL	true
+
+# An ORDER BY is a range exchange on its keys, and its result is gathered in the order of the workers. Each key's order is cuDF's, where AFTER puts the NULLs of a descending key first.
+query ITTTT
+SELECT position, routing, keys, key_order, ordered FROM sirius_worker_explain('SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k') WHERE kind = 'exchange';
+----
+0	range	[1, 0]	[DESCENDING AFTER, ASCENDING AFTER]	false
+1	gather	[]	[]	true
+
+# The workers' samples of that sort are weighted by the session's sort_sample_bytes.
+statement ok
+SET sort_sample_bytes = 4096;
+
+query II
+SELECT position, sample_bytes FROM sirius_worker_explain('SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k') WHERE kind = 'sort';
+----
+0	4096
+
+statement ok
+RESET sort_sample_bytes;
+
+# A scan holds every file of its table, which the workers share out: three files and their size for a view over three.
+query IIT
+SELECT position, files, bytes = (SELECT sum(size) FROM read_blob('{TEST_DIR}/plan_decisions_parts_*.parquet')) FROM sirius_worker_explain('SELECT sum(v) FROM parts') WHERE kind = 'scan';
+----
+0	3	true
+
+# Three workers, on the same connection.
+statement ok
+SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2,127.0.0.1:3';
+
+# The build that two workers broadcast is now larger than the probe side's bytes divided by workers - 1: both sides are exchanged by the join key, and the join merges every worker's filter.
+query TITTTT
+SELECT kind, position, routing, keys, broadcast, filters FROM sirius_worker_explain('SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k WHERE b.v < 5 AND c.v < 5') WHERE kind <> 'scan';
+----
+exchange	0	hash	[0]	NULL	NULL
+exchange	1	hash	[0]	NULL	NULL
+exchange	2	gather	[]	NULL	NULL
+join	0	NULL	NULL	false	merged
+
+# The merge takes one stream for the join's one key, and its Bloom filters have the smallest size, 65,536 keys.
+query II
+SELECT bloom_keys, filter_streams FROM sirius_worker_explain('SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k WHERE b.v < 5 AND c.v < 5') WHERE kind = 'join';
+----
+65536	1
+
+# A hashed MARK join sends the build rows with a NULL key to every worker. Exchange 1 is the build side's.
+query ITT
+SELECT position, routing, null_keys_to_every_worker FROM sirius_worker_explain('SELECT k, k IN (SELECT k FROM big2) FROM big') WHERE kind = 'exchange';
+----
+0	hash	false
+1	hash	true
+2	gather	false
+
+# The 10 rows are still broadcast on three workers.
+query TITT
+SELECT kind, position, routing, broadcast FROM sirius_worker_explain('SELECT b.v FROM big b JOIN small s ON b.k = s.k') WHERE kind <> 'scan';
+----
+exchange	0	broadcast	NULL
+exchange	1	gather	NULL
+join	0	NULL	true

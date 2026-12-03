@@ -102,6 +102,16 @@ struct plan_description {
       cancelled,  ///< Too small a build, or a join type whose filter cannot wait for a merge.
       merged,     ///< Every worker's Bloom filter is merged.
     };
+    /// The enumerator of @p filters as text, for `sirius_worker_explain`.
+    [[nodiscard]] static constexpr char const* name(filter_publication filters) noexcept
+    {
+      switch (filters) {
+        case filter_publication::none: return "none";
+        case filter_publication::cancelled: return "cancelled";
+        case filter_publication::merged: return "merged";
+      }
+      return "unknown";
+    }
     /// The build side goes whole to every worker, and the probe side stays where it is.
     bool broadcast             = false;
     filter_publication filters = filter_publication::none;
