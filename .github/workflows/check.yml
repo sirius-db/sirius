@@ -31,7 +31,9 @@ jobs:
       - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.84.2
-          environments: bindings
+          environments: |
+            bindings
+            browser
           locked: true
           cache: false
       - name: Check generated Rust declarations
@@ -46,6 +48,14 @@ jobs:
         uses: dtolnay/rust-toolchain@0c5191052c6bf2ba7dee1704a526ce23acd9a454 # miri
       - name: Check public Rust ownership with Miri
         run: cargo miri test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys --test miri
+      - name: Lint telemetry browser WASM build
+        run: pixi run --locked -e browser cargo clippy --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-browser --target wasm32-unknown-unknown -- -D warnings
+      - name: Lint telemetry browser native targets
+        run: pixi run --locked -e browser cargo clippy --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-browser --features generate --all-targets -- -D warnings
+      - name: Test telemetry browser
+        run: pixi run --locked -e browser cargo test --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-browser --features generate
+      - name: Lint telemetry server
+        run: pixi run --locked -e browser cargo clippy --locked --manifest-path rust/Cargo.toml -p sirius-telemetry-server --all-targets -- -D warnings
 
   lint:
     runs-on: ubuntu-24.04
