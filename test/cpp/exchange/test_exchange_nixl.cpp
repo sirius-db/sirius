@@ -307,6 +307,7 @@ TEST_CASE("two workers in one process exchange batches over NIXL or through host
 
 TEST_CASE("two workers in one process exchange batches over TCP lanes", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   // Frames go device to host into a lane's send slot, host to host over the lane into the
   // peer's mirror, then host to device: the path to a worker on another host.
   // 3 lanes have 6 send slots for the peer's 4 credits, so a write always finds one. 1 lane has
@@ -340,6 +341,7 @@ TEST_CASE("a fabric that cannot reach its peer leaves nothing in /dev/shm", "[ex
 
 TEST_CASE("a fabric leaves a mirror of its name that a live process holds", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   // What a worker with this process id in another PID namespace that shares /dev/shm looks like.
   auto const mirror = mirror_path(0);
   int theirs        = ::open(mirror.c_str(), O_CREAT | O_RDWR, 0600);
@@ -409,6 +411,7 @@ TEST_CASE(
 
 TEST_CASE("a NIXL fabric refuses a peer whose frames are another size", "[exchange][nixl]")
 {
+  launcher_ucx_env const ucx;
   // Both receive rings are 256 KiB, in 4 frames of 64 KiB and in 2 of 128 KiB, so the ring bytes
   // agree. The first worker to take the other's hello refuses it; the other may hear nothing more
   // and time out.
