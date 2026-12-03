@@ -2581,7 +2581,7 @@ TEST_CASE("Arrow in-flight reads preserve coordinator stop intent", "[arrow_driv
     }
     // The second read can enter while the first batch is still queued for publication.
     // Make the first commit part of the fixture before stopping the in-flight read.
-    if ((entered && publications.load() != 0) || completion.has_error()) break;
+    if ((entered && publications.load() == 1) || completion.has_error()) break;
   }
   auto const publications_before_stop = publications.load();
   auto const error_before_stop        = completion.has_error();

@@ -293,7 +293,10 @@ set(TEST_SOURCES
     test/cpp/operator/test_host_table_chunk_reader.cpp
     test/cpp/operator/test_physical_concat.cpp
     test/cpp/operator/test_physical_dense_count_join.cpp
+    test/cpp/operator/test_physical_sort_key_sample.cpp
     test/cpp/operator/test_physical_sort_sample.cpp
+    test/cpp/operator/test_sort_range_layout.cpp
+    test/cpp/operator/test_sort_key_sample.cpp
     test/cpp/operator/test_physical_filter.cpp
     test/cpp/operator/test_physical_gpu_values.cpp
     test/cpp/operator/test_output_order.cpp
@@ -416,6 +419,7 @@ set(TEST_SOURCES
     test/cpp/scan/test_gpu_native_decode.cpp
     test/cpp/scan/test_owning_table_view.cpp
     test/cpp/scan/test_parquet_byte_range.cpp
+    test/cpp/scan/test_cufile_scan.cpp
     test/cpp/scan/test_parquet_schema_mapping.cpp
     test/cpp/scan/test_parquet_null_count_pruning.cpp
     test/cpp/scan/test_residual_filter.cpp
