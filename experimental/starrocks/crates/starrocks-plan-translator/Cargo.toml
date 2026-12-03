@@ -3,7 +3,12 @@ name = "starrocks-plan-translator"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Plan construction links libsirius, but never initializes the engine.
+native-plan = ["dep:sirius"]
+
 [dependencies]
+sirius = { path = "../../../../rust/crates/sirius", optional = true }
 prost.workspace = true
 starrocks-thrift = { path = "../starrocks-thrift" }
 substrait.workspace = true
