@@ -67,6 +67,16 @@ class expression_evaluator {
 
  public:
   static constexpr std::size_t default_min_ast_size = 2;
+  /// All-constant IN lists longer than this use a `cudf::contains` lookup under every strategy
+  /// instead of a chain of equality comparisons. Each list entry is a separate input of the cuDF
+  /// JIT kernel, and cuDF releases before 26.12 failed to compile kernels with a few hundred
+  /// inputs.
+  static constexpr std::size_t max_ast_in_list_size = 16;
+  /// Under AST_JIT, a subtree that lowers to more cuDF AST operators than this does not become one
+  /// AST: its operands are evaluated separately, each as its own AST when it fits, and combined
+  /// with unary/binary kernels. Every operand of an AST is a separate input of the cuDF JIT
+  /// kernel, and cuDF releases before 26.12 failed to compile kernels with a few hundred inputs.
+  static constexpr std::size_t max_ast_jit_op_count = 128;
 
   /**
    * @brief The result of adding an expression to the executor's AST tree.
@@ -497,6 +507,13 @@ class expression_evaluator {
 
   // evaluate(), evaluating each expression with evaluate_predicate() when @p predicates is set.
   std::unique_ptr<cudf::table> evaluate_roots(cudf::table_view input, bool predicates);
+
+  // Whether a node whose subtree lowers to @p ast_op_count cuDF AST operators is evaluated as part
+  // of an AST: always when an enclosing AST requested it, otherwise when the subtree reaches
+  // _min_ast_size and, under AST_JIT, stays within max_ast_jit_op_count. An enclosing AST's count
+  // includes its operands', so an AST started within the limit stays within it. Callers check the
+  // strategy themselves.
+  [[nodiscard]] bool joins_ast(std::size_t ast_op_count, evaluation_mode mode) const noexcept;
 
   // Execute the AST tree rooted at the given expression reference and return the result as a
   // column.

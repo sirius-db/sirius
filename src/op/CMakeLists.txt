@@ -25,6 +25,7 @@ target_sources(
           scan/dynamic_filter_merge.cpp
           scan/sirius_physical_dynamic_filter.cpp
           scan/host_keep_mask.cpp
+          scan/key_range_pruning.cpp
           scan/owning_table_view.cpp
           scan/parquet_batch_layout.cpp
           scan/parquet_byte_range.cpp
@@ -96,8 +97,10 @@ target_sources(
           sirius_physical_replicate.cpp
           sirius_physical_parquet_sink.cpp
           sirius_physical_result_collector.cpp
+          sirius_physical_sort_key_sample.cpp
           sirius_physical_sort_partition.cpp
           sirius_physical_sort_sample.cpp
+          sort_key_sample.cpp
           distributed/sample_all_gather_boundaries.cpp
           distributed/bloom_all_gather_merge.cpp
           sirius_physical_table_scan.cpp

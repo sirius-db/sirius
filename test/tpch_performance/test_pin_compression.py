@@ -40,7 +40,7 @@ class PinCompressionTests(unittest.TestCase):
                     ),
                 )
 
-    def test_power_runner_sets_compression_before_pinning(self):
+    def test_power_runner_leaves_compression_to_the_engine(self):
         for plan_dir in (None, "/plans"):
             with self.subTest(plan_dir=plan_dir):
                 con = Mock()
@@ -52,28 +52,57 @@ class PinCompressionTests(unittest.TestCase):
                         "/tpch.duckdb", "gpu", compression_plan_dir=plan_dir
                     )
                 statements = [call.args[0] for call in con.execute.call_args_list]
-                intended = (
-                    f"SET pin_table_compression = {'true' if plan_dir else 'false'}"
+                self.assertFalse(
+                    any(s.startswith("SET pin_table_compression ") for s in statements)
                 )
-                self.assertIn(intended, statements)
-                first_pin = next(
+                plan_sets = [
                     i
-                    for i, statement in enumerate(statements)
-                    if statement.startswith("CALL pin_table(")
-                )
-                self.assertLess(statements.index(intended), first_pin)
+                    for i, s in enumerate(statements)
+                    if "pin_table_input_compression_plan_dir" in s
+                ]
+                if plan_dir:
+                    first_pin = next(
+                        i
+                        for i, statement in enumerate(statements)
+                        if statement.startswith("CALL pin_table(")
+                    )
+                    self.assertEqual(len(plan_sets), 1)
+                    self.assertLess(plan_sets[0], first_pin)
+                else:
+                    self.assertEqual(plan_sets, [])
 
-    def test_power_runner_compresses_with_automatic_plans_without_a_plan_dir(self):
+    def test_power_runner_pre_sql_can_still_turn_compression_off(self):
         con = Mock()
+        pre_sql = "SET pin_table_compression = false"
         with (
             patch.object(power.duckdb, "connect", return_value=con),
-            patch.dict(os.environ, {"SIRIUS_PRE_SQL": ""}),
+            patch.dict(os.environ, {"SIRIUS_PRE_SQL": pre_sql}),
         ):
-            power.open_benchmark_db("/tpch.duckdb", "gpu", pin_compression=True)
-        statements = [call.args[0] for call in con.execute.call_args_list]
-        self.assertIn("SET pin_table_compression = true", statements)
-        self.assertFalse(
-            any("pin_table_input_compression_plan_dir" in s for s in statements)
+            power.open_benchmark_db("/tpch.duckdb", "gpu")
+        statements = [call.args[0].strip() for call in con.execute.call_args_list]
+        first_pin = next(
+            i for i, s in enumerate(statements) if s.startswith("CALL pin_table(")
+        )
+        self.assertLess(statements.index(pre_sql), first_pin)
+
+    def test_power_runner_pre_sql_reaches_every_cursor(self):
+        # Sirius settings are connection-local and a cursor is a new connection,
+        # so the measured queries' cursors need the statements too.
+        con = Mock()
+        pre_sql = "SET expression_evaluator_strategy = 'ast_jit'; SET enable_dictionary_carrier = true"
+        with (
+            patch.object(power.duckdb, "connect", return_value=con),
+            patch.dict(os.environ, {"SIRIUS_PRE_SQL": pre_sql}),
+            patch.object(power, "_SESSION_SQL", []),
+        ):
+            power.open_benchmark_db("/tpch.duckdb", "none")
+            cur = power.session_cursor(con)
+        self.assertEqual(
+            [call.args[0] for call in cur.execute.call_args_list],
+            [
+                "SET expression_evaluator_strategy = 'ast_jit'",
+                "SET enable_dictionary_carrier = true",
+            ],
         )
 
     def test_compressed_pin_count_counts_only_pins_with_compressed_chunks(self):

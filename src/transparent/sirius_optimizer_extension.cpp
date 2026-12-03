@@ -70,17 +70,30 @@ bool parquet_footer_statistics_enabled(const duckdb::ClientContext& context)
   return lookup_result && !setting.IsNull() && setting.GetValue<bool>();
 }
 
-/// Whether a plan optimization is on: its `operator_params` switch as `query_operator_options`
-/// resolves it, without creating the session's overrides. Those snapshot the global
-/// configuration, which would stop the session from seeing later changes to it.
+/// Whether a plan optimization is on: its `operator_params` switch, read without creating the
+/// session's overrides (see current_operator_option). Off when Sirius has no runtime.
 bool plan_optimization_enabled(duckdb::ClientContext& context,
                                bool sirius::operator_params::* option)
 {
-  auto const state = duckdb::get_sirius_connection_state(context);
-  if (state && state->execution_options) { return (*state->execution_options).*option; }
-  if (state && state->operator_overrides) { return (*state->operator_overrides).*option; }
-  auto const runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  return runtime && runtime->get_config().get_operator_params().*option;
+  return duckdb::current_operator_option(context, option).value_or(false);
+}
+
+/// The thresholds of the partial aggregate pushdown. They are its defaults unless the test-only
+/// settings, which exist only when test options are enabled, say otherwise.
+sirius::planner::partial_aggregate_pushdown_options partial_aggregate_pushdown_thresholds(
+  duckdb::ClientContext& context)
+{
+  sirius::planner::partial_aggregate_pushdown_options options;
+  auto const read = [&]<typename T>(char const* name, T& threshold) {
+    duckdb::Value setting;
+    if (context.TryGetCurrentSetting(name, setting) && !setting.IsNull()) {
+      threshold = setting.GetValue<T>();
+    }
+  };
+  read("partial_aggregate_min_kept_share", options.min_kept_share);
+  read("partial_aggregate_max_extra_keys", options.max_extra_keys);
+  read("partial_aggregate_min_rows_per_key", options.min_rows_per_key);
+  return options;
 }
 
 /// The smallest GPU's downgrade threshold: the bytes a GPU holds before Sirius starts moving data
@@ -263,24 +276,28 @@ void prepare_for_sirius(duckdb::OptimizerExtensionInput& input, duckdb::LogicalO
   auto conn_state = duckdb::get_sirius_connection_state(context);
   if (!conn_state || conn_state->is_internal_query_active()) { return; }
   // Decide before optimization can remove scans, including when GPU execution is off.
-  auto const& properties = input.optimizer.binder.GetStatementProperties();
-  auto const declined    = should_use_duckdb(context, &plan, &properties);
+  auto const& properties   = input.optimizer.binder.GetStatementProperties();
+  auto const declined      = should_use_duckdb(context, &plan, &properties);
+  bool const gpu_execution = gpu_execution_enabled(context);
+  // Already DuckDB's: declined, planned a second time for the CPU, or GPU execution is off. The
+  // post-optimizer hook captures no plan for any of these.
+  bool const left_to_duckdb =
+    declined != decline_reason::none || conn_state->replanning_for_cpu() || !gpu_execution;
   if (parquet_footer_statistics_enabled(context)) {
-    auto const scans = add_parquet_footer_statistics(context, plan);
+    // DuckDB plans with the statistics and row counts too; only GPU admission reads the string
+    // sizes.
+    auto const scans = add_parquet_footer_statistics(context, plan, !left_to_duckdb);
     if (scans > 0) { SIRIUS_LOG_DEBUG("Gave {} Parquet scans their footer statistics", scans); }
   } else {
     forget_parquet_scan_row_counts(plan);
   }
-  bool const gpu_execution = gpu_execution_enabled(context);
   // Only a statement that can reach the GPU is rewritten; anything else must get the plan DuckDB
   // makes alone. That takes a statement that returns rows, and not the second planning pass of a
   // query Sirius has already left to DuckDB. `INSERT ... SELECT` and `CREATE TABLE AS` return
   // none, and Sirius never runs them. A `COPY` returns none either, so the Parquet export Sirius
   // does run is planned without these rewrites.
-  bool const headed_to_gpu = declined == decline_reason::none &&
-                             !conn_state->replanning_for_cpu() && ctx->is_initialized() &&
-                             properties.return_type == duckdb::StatementReturnType::QUERY_RESULT &&
-                             gpu_execution;
+  bool const headed_to_gpu = !left_to_duckdb && ctx->is_initialized() &&
+                             properties.return_type == duckdb::StatementReturnType::QUERY_RESULT;
   // After the statistics, which give Parquet scans the row counts one rewrite's size guard reads;
   // before the proofs, which describe the plan the built-in optimizers will receive. A query that
   // Sirius turns down later is planned again without the rewrites (`mark_plan_rewritten`).
@@ -474,8 +491,10 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     if (plan_optimization_enabled(context,
                                   &sirius::operator_params::enable_partial_aggregate_below_join)) {
       try {
-        pushed_aggregates = sirius::planner::push_partial_aggregates_below_joins(
-          context, input.optimizer.binder, copy);
+        pushed_aggregates =
+          sirius::planner::push_partial_aggregates_below_joins(
+            context, input.optimizer.binder, copy, partial_aggregate_pushdown_thresholds(context))
+            .pushed;
       } catch (std::exception& e) {
         SIRIUS_LOG_WARN(
           "Transparent execution: partial aggregate pushdown failed, planning without it: {}",

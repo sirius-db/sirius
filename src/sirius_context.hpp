@@ -366,7 +366,13 @@ class SiriusConnectionState : public ClientContextState {
   /// objects across DatabaseInstances still get distinct ids).
   [[nodiscard]] uint64_t connection_id() const noexcept { return connection_id_; }
 
+  /// The statement's connection when this is a Sirius internal connection, else null. Set
+  /// before the internal connection runs anything, so IO threads may read it.
+  void set_internal_outer(weak_ptr<ClientContext> outer) { internal_outer_ = std::move(outer); }
+  [[nodiscard]] shared_ptr<ClientContext> internal_outer() const { return internal_outer_.lock(); }
+
  private:
+  weak_ptr<ClientContext> internal_outer_;
   uint64_t planning_generation_   = 0;
   uint64_t captured_generation_   = 0;
   uint64_t declined_generation_   = 0;
@@ -480,6 +486,8 @@ class SiriusContext : public ClientContextState {
     uint64_t discarded_speculative_work = 0;
     uint64_t window_tasks_started       = 0;
     std::map<std::string, uint64_t> parquet_reader_calls, native_decoder_calls;
+    uint64_t key_range_row_groups_tested  = 0;
+    uint64_t key_range_row_groups_skipped = 0;
     std::map<std::string, uint64_t> readahead_registrations;
     uint64_t prefetcher_conversions = 0;
     std::map<uint64_t, sirius::op::scan::scan_publication_observation> publications_by_query;
@@ -553,6 +561,10 @@ class SiriusContext : public ClientContextState {
   /// \brief Initialize the Sirius context with the given configuration.
   void initialize(const sirius::parsed_sirius_config& config);
 
+  /// \brief Initialize the Sirius context with the user's configuration: it is resolved against
+  /// this machine (sirius::create_sirius_config) once telemetry is up.
+  void initialize(const sirius::config::user_config& config);
+
   /**
    * @brief Suppress QueryBegin/QueryEnd side-effects for internal DuckDB connections.
    *
@@ -597,6 +609,11 @@ class SiriusContext : public ClientContextState {
 
     unique_ptr<QueryResult> Query(const string& sql);
     unique_ptr<QueryResult> Submit(const string& sql);
+    /// Runs @p read with this connection's context, in its transaction: a catalog lookup made
+    /// there sees what the connection's queries see. An exception from @p read, whatever its
+    /// type, invalidates that transaction, so a caller that goes on to query should have
+    /// @p read report failure by other means.
+    void read_catalog(const std::function<void(ClientContext&)>& read);
 
    private:
     struct implementation;
@@ -1258,6 +1275,31 @@ bool like_swar_fastpath_enabled(ClientContext& context);
 /// The registered default carries the YAML value (see InitialGPUConfigs), so a
 /// `sirius.operator_params` entry is what a connection inherits until it sets its own.
 bool compressed_materialization_enabled(ClientContext& context);
+
+/// \brief Read the per-session `enable_dictionary_carrier` setting, resolved per connection like
+/// `enable_compressed_materialization`. A distributed connection plans no dictionary carrier.
+bool dictionary_carrier_enabled(ClientContext& context);
+
+/// \brief One operator option as `query_operator_options` resolves it for \p context, read
+/// without creating the session's overrides.
+///
+/// The overrides snapshot the global configuration, so creating them stops the session from seeing
+/// later changes to it. Code that runs for every statement, such as the optimizer extension, reads
+/// its options through here. nullopt when Sirius has no runtime on the connection. Not for
+/// `like_swar_fastpath`, which `query_operator_options` takes from its own setting.
+template <typename T>
+[[nodiscard]] std::optional<T> current_operator_option(ClientContext& context,
+                                                       T sirius::operator_params::* option)
+{
+  auto const state = get_sirius_connection_state(context);
+  if (state && state->execution_options) { return (*state->execution_options).*option; }
+  if (state && state->operator_overrides) { return (*state->operator_overrides).*option; }
+  auto const runtime = context.registered_state
+                         ? context.registered_state->Get<SiriusContext>("sirius_state")
+                         : nullptr;
+  if (!runtime) { return std::nullopt; }
+  return runtime->get_config().get_operator_params().*option;
+}
 
 /// \brief Print the "GPU execution failed, falling back to DuckDB" banner with the GPU error.
 ///

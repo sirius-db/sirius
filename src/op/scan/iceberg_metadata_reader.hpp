@@ -17,6 +17,7 @@
 #pragma once
 
 #include "op/scan/table_scan/scan_contract.hpp"
+#include "sirius_config.hpp"
 
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/join/distinct_hash_join.hpp>
@@ -31,8 +32,10 @@
 #include <duckdb/main/client_context.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -43,6 +46,10 @@
 namespace cucascade::io {
 class ioctx;
 }  // namespace cucascade::io
+
+namespace cucascade::memory {
+class memory_space;
+}  // namespace cucascade::memory
 
 namespace sirius::op::scan {
 
@@ -96,11 +103,14 @@ struct inventory_result {
   uint64_t equality_count = 0;
 };
 struct inventory_query_error : std::runtime_error {
-  inventory_query_error(std::string const& message, bool missing)
-    : std::runtime_error(message), missing_result(missing)
+  inventory_query_error(std::string const& message, bool missing, bool unconfirmed = false)
+    : std::runtime_error(message), missing_result(missing), unconfirmed_table(unconfirmed)
   {
   }
   bool missing_result;
+  /// The lookup did not confirm that it reads the table the scan bound: it resolved another
+  /// table, or one it could not identify. what() says which.
+  bool unconfirmed_table;
 };
 // Inspect only Avro manifest schemas (LIMIT 0), once per data manifest. Empty
 // partition records prove missing columns cannot be supplied by partition metadata.
@@ -108,11 +118,16 @@ std::unordered_set<std::string> iceberg_files_without_partition_values(
   duckdb::ClientContext&, iceberg_delete_inventory const&);
 
 /// @p expected_table_uuid is checked by iceberg_metadata() when the loaded extension accepts it.
-inventory_result read_delete_inventory(duckdb::ClientContext&,
-                                       std::string const&,
-                                       std::optional<int64_t>,
-                                       std::string_view injection           = {},
-                                       std::string_view expected_table_uuid = {});
+/// When it does not and @p unconfirmed_table is set, that runs first on the connection that
+/// reads the inventory, in the same transaction, and says why the table resolved there is not
+/// confirmed to be the bound one (empty when it is the bound one); a reason fails the read.
+inventory_result read_delete_inventory(
+  duckdb::ClientContext&,
+  std::string const&,
+  std::optional<int64_t>,
+  std::string_view injection                                                  = {},
+  std::string_view expected_table_uuid                                        = {},
+  std::function<std::string(duckdb::ClientContext&)> const& unconfirmed_table = {});
 
 /// Ceilings on the equality deletes one statement loads, charged from the manifests' record
 /// counts and file sizes before any delete file is opened; a table above them is declined. The
@@ -122,6 +137,12 @@ inline constexpr int64_t kMaxEqualityDeleteRowsPerStatement  = 64LL * 1024 * 102
 inline constexpr int64_t kMaxEqualityDeleteBytesPerStatement = 1024LL * 1024 * 1024;
 /// Not a memory bound: every batch is probed once per applicable delete group.
 inline constexpr std::size_t kMaxEqualityDeleteFilesPerDataFile = 64;
+/// What one plan may spend on key bounds: the `iceberg_equality_key_*` operator parameters.
+struct equality_key_bounds_limits {
+  std::size_t max_bytes        = config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES;
+  std::size_t max_comparisons  = config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_COMPARISONS;
+  std::size_t max_bound_length = config::DEFAULT_ICEBERG_EQUALITY_KEY_BOUND_MAX_LENGTH;
+};
 
 /// Running total of the equality deletes a statement has agreed to load.
 struct equality_delete_charge {
@@ -145,6 +166,19 @@ struct equality_plan_error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+/// The bound type of the key with a field ID, or nullopt for a key whose bounds are not compared.
+using equality_key_types = std::function<std::optional<duckdb::LogicalType>(int32_t)>;
+
+/// Whether the [lower, upper] bounds two manifests record for a key of @p type prove that no
+/// value is in both files. False for a type whose bounds are not compared, a bound that is empty
+/// or not how a manifest serializes @p type, and string bounds beyond ASCII, whose order differs
+/// between writers.
+[[nodiscard]] bool equality_key_ranges_disjoint(duckdb::LogicalType const& type,
+                                                std::string_view a_lower,
+                                                std::string_view a_upper,
+                                                std::string_view b_lower,
+                                                std::string_view b_upper);
+
 /**
  * @brief Decide which equality-delete files apply to which data file of @p inventory.
  *
@@ -154,16 +188,24 @@ struct equality_plan_error : std::runtime_error {
  * partition. A manifest whose live entries are not the inventory's throws
  * @ref equality_plan_error. `keys` is left empty; the plan gate resolves them.
  *
+ * With @p key_types, a delete file is also left out for a data file it cannot match: one of its
+ * keys has bounds recorded for both files that are disjoint, and the two files do not both hold
+ * a NULL in it. The delete files' bounds come with their entries; the data manifests are read
+ * for theirs, once for the statement, when a delete file records a usable range.
+ *
  * @param max_files_per_data_file A data file's list stops growing one past this.
+ * @param limits What the plan may spend on bounds; a limit of zero prunes nothing.
  */
 iceberg_equality_plan read_equality_plan(duckdb::ClientContext&,
                                          iceberg_delete_inventory const& inventory,
-                                         std::size_t max_files_per_data_file);
+                                         std::size_t max_files_per_data_file,
+                                         equality_key_types const& key_types      = {},
+                                         equality_key_bounds_limits const& limits = {});
 iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext&,
                                                  std::string const&,
                                                  iceberg_delete_inventory&&);
 
-/// Equality-delete files that share their key columns and apply to exactly the same data files.
+/// Equality-delete files that share their key columns and their scope.
 struct EqualityDeleteGroup {
   /// GPU-resident deduplicated keys: one column per key, in @ref key_field_ids order, in the
   /// bound key types.
@@ -176,8 +218,24 @@ struct EqualityDeleteGroup {
   std::unique_ptr<cudf::distinct_hash_join> hash_join;
 };
 
-/// Ascending indices into @ref IcebergDeleteData::equality_delete_groups.
+/// Ascending indices into the groups of an @ref equality_replica.
 using equality_group_list = std::vector<uint32_t>;
+
+/// A table's equality-delete groups as built on one device. Every replica of a table holds the
+/// same groups in the same order.
+struct equality_replica {
+  rmm::cuda_device_id device;
+  std::vector<EqualityDeleteGroup> groups;
+};
+
+/// How the delete files of a plan form groups, and the groups each data file is probed against.
+struct equality_grouping {
+  /// Group -> its delete files, as indices into the plan's files: they share keys and scope.
+  std::vector<std::vector<uint32_t>> files;
+  /// Data file -> its groups. Data files with the same groups share one list object.
+  std::unordered_map<std::string, std::shared_ptr<equality_group_list const>> by_data_file;
+};
+[[nodiscard]] equality_grouping group_equality_deletes(iceberg_equality_plan const& plan);
 
 /**
  * @brief Fully materialized Iceberg delete data for one table.
@@ -190,21 +248,30 @@ struct IcebergDeleteData {
   /// V2 positional deletes and V3 deletion vectors merged: data_file_path -> sorted positions.
   std::unordered_map<std::string, std::vector<int64_t>> positional_deletes;
 
-  /// Built on one device; the plan gate declines multi-GPU configurations.
-  std::vector<EqualityDeleteGroup> equality_delete_groups;
-  /// The device @ref equality_delete_groups live on. They are released with it current.
-  std::optional<rmm::cuda_device_id> equality_device;
+  /// One per GPU the query can be admitted to, none when no group applies to a data file. Each
+  /// is released with its device current. Mutable: admission releases the ones it leaves out
+  /// through the scan's const payload.
+  mutable std::vector<equality_replica> equality_replicas;
   ~IcebergDeleteData();
 
+  /// Releases the tables on every device outside @p devices. Not synchronized: call before a
+  /// batch probes.
+  void release_equality_replicas_outside(std::span<int const> devices) const;
+
+  /// The groups built on @p device. Throws when there are none: skipping the probe would return
+  /// deleted rows, and another device's tables need not be addressable from this one.
+  [[nodiscard]] std::vector<EqualityDeleteGroup> const& equality_groups_on(
+    rmm::cuda_device_id device) const;
+
   /// Every data file of the snapshot (keyed as the manifest wrote the path) -> the groups that
-  /// apply to it. Files with the same applicability share one list object. Empty when the table
+  /// apply to it. Files with the same groups share one list object. Empty when the table
   /// has no equality deletes; otherwise a scanned file missing from it must be refused.
   std::unordered_map<std::string, std::shared_ptr<equality_group_list const>>
     equality_groups_by_data_file;
 
   [[nodiscard]] bool empty() const
   {
-    return positional_deletes.empty() && equality_delete_groups.empty() &&
+    return positional_deletes.empty() && equality_replicas.empty() &&
            equality_groups_by_data_file.empty();
   }
 };
@@ -224,11 +291,17 @@ EqualityDeleteGroup build_equality_group(std::vector<int32_t> key_field_ids,
                                          ::cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr);
 
-/// A stream and an allocator of the device equality-delete tables are built on. The caller makes
-/// that device current for the load.
+/// A device equality-delete tables are built on, with a stream and an allocator of it.
 struct equality_build_resources {
+  rmm::cuda_device_id device;
   ::cuda::stream_ref stream;
   rmm::device_async_resource_ref mr;
+  /// The context an `s3://` delete file is opened on, with its statement's credentials. Unset
+  /// or returning null, such a file fails the load. The first entry's is the one used.
+  std::function<std::shared_ptr<cucascade::io::ioctx>(std::string const& path)> remote_ioctx = {};
+  /// The GPU memory space @ref mr allocates from. Keys are copied between the devices of two
+  /// entries through it; null stages such a copy on the host, which then needs a space as well.
+  cucascade::memory::memory_space const* space = nullptr;
 };
 
 /**
@@ -240,10 +313,11 @@ struct equality_build_resources {
  * table has no deletes" and never "the deletes could not be read" — treating the second as the
  * first drops deletes silently and returns rows the table removed.
  *
- * @param metadata_ioctx Routes the equality-delete parquet and footer reads. Single-GPU is
- *                       sufficient (planning-time reads). Shared because every datasource
- *                       opened on it co-owns it; nullptr throws.
- * @param equality_resources Required when @p discovery has equality deletes; absent throws.
+ * @param metadata_ioctx Routes the local equality-delete parquet and footer reads. Shared
+ *                       because every datasource opened on it co-owns it; nullptr throws.
+ * @param equality_resources One per GPU a scan task can run on; the delete tables are built
+ *                       once on each. The first reads the delete files and the others copy its
+ *                       keys. Required when @p discovery has equality deletes; empty throws.
  * The caller supplies discovery from the scan's snapshot-scoped inventory.
  */
 std::shared_ptr<const IcebergDeleteData> load_delete_payload(
@@ -251,7 +325,7 @@ std::shared_ptr<const IcebergDeleteData> load_delete_payload(
   std::string const& table_path,
   std::shared_ptr<cucascade::io::ioctx> const& metadata_ioctx,
   iceberg_delete_discovery const& discovery,
-  std::optional<equality_build_resources> equality_resources = std::nullopt);
+  std::vector<equality_build_resources> equality_resources = {});
 
 /// Legacy payload builds. Monotonic; retained for the existing scan-local read oracle.
 uint64_t iceberg_delete_data_uncached_read_count();

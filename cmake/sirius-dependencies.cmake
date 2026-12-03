@@ -4,9 +4,9 @@ find_package(raft REQUIRED CONFIG) # raft must be found before cuvs
 find_package(cuvs REQUIRED CONFIG)
 find_package(spdlog REQUIRED CONFIG)
 find_package(yaml-cpp REQUIRED CONFIG)
-# CRoaring decodes Iceberg Puffin deletion vectors (portable Roaring). Host-side
-# only; the same library duckdb-iceberg uses for the same blob, so the two
-# readers agree by construction.
+# CRoaring is the reference for Iceberg Puffin deletion vectors (portable
+# Roaring) and the library duckdb-iceberg decodes them with. The Sirius reader
+# parses the format itself; the unit tests check it against CRoaring.
 find_package(roaring REQUIRED CONFIG)
 find_package(absl REQUIRED CONFIG)
 find_package(utf8proc REQUIRED CONFIG)
@@ -61,9 +61,10 @@ if(VCPKG_BUILD)
   find_package(cuco CONFIG REQUIRED)
 else()
   include(FetchContent)
+  set(_cuco_ref 4b26118c99866221f99f35f4e3bc74afdbe063bc)
   FetchContent_Declare(
     cuco
-    URL https://github.com/NVIDIA/cuCollections/archive/4b26118c99866221f99f35f4e3bc74afdbe063bc.tar.gz
+    URL https://github.com/NVIDIA/cuCollections/archive/${_cuco_ref}.tar.gz
     URL_HASH
       SHA256=cfff0dfe8552ca2a8e3c53d04c26ab4d95364d14c159aaf8a37b3971b78b609d
     SOURCE_SUBDIR do-not-build FIND_PACKAGE_ARGS CONFIG)
@@ -73,6 +74,10 @@ else()
     add_library(cuco::cuco INTERFACE IMPORTED)
     set_target_properties(cuco::cuco PROPERTIES INTERFACE_INCLUDE_DIRECTORIES
                                                 "${cuco_SOURCE_DIR}/include")
+    set(SIRIUS_CUCO_SOURCE_DIR "${cuco_SOURCE_DIR}")
+    if(NOT FETCHCONTENT_SOURCE_DIR_CUCO)
+      set(SIRIUS_CUCO_SOURCE_REF "${_cuco_ref}")
+    endif()
   endif()
 endif()
 
@@ -147,6 +152,40 @@ endif()
 # the SIRIUS_NVTX_DOMAIN_NAME compile definition both include trees consume.
 set(SIRIUS_NVTX_DOMAIN_NAME "${PROJECT_NAME}")
 
+# Meld's execution units in place of a pipeline's operators (src/meld). All of
+# Meld, not just the decoders Simpatico takes, so it turns Simpatico's Meld
+# decoders on as well, which then link the MeldDecoderCompiler built here rather
+# than building their own. Off by default; the default pixi environment has the
+# MLIR and Arrow it needs.
+option(SIRIUS_ENABLE_MELD_UNITS "Run pipelines through Meld's execution units"
+       OFF)
+if(SIRIUS_ENABLE_MELD_UNITS)
+  if(NOT EXISTS "${SIMPATICO_MELD_SOURCE_DIR}/CMakeLists.txt")
+    message(
+      FATAL_ERROR
+        "SIRIUS_ENABLE_MELD_UNITS needs SIMPATICO_MELD_SOURCE_DIR to name Meld's "
+        "source tree; '${SIMPATICO_MELD_SOURCE_DIR}' is not one")
+  endif()
+  set(SIMPATICO_ENABLE_MELD
+      ON
+      CACHE BOOL "Build Meld's decoders beside the NVRTC JIT" FORCE)
+  block(PROPAGATE SIRIUS_MELD_INCLUDE_DIRS)
+  # Meld is C++20, and the 17 cached for DuckDB would otherwise win over it.
+  set(CMAKE_CXX_STANDARD 20)
+  set(MELD_INCLUDE_TESTS OFF)
+  set(MELD_BUILD_APPS OFF)
+  add_subdirectory("${SIMPATICO_MELD_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/meld"
+                   EXCLUDE_FROM_ALL)
+  # Meld names its headers, and MLIR's, for the whole of its tree rather than
+  # for its targets.
+  get_directory_property(
+    SIRIUS_MELD_INCLUDE_DIRS DIRECTORY "${SIMPATICO_MELD_SOURCE_DIR}"
+                                       INCLUDE_DIRECTORIES)
+  endblock()
+  message(
+    STATUS "Sirius: Meld's execution units from ${SIMPATICO_MELD_SOURCE_DIR}")
+endif()
+
 # Simpatico GPU compression engine Tests disabled here — run them via the
 # standalone simpatico_codegen build. Benchmark harness
 # (compress_with_plan_benchmark) is built by default.
@@ -168,5 +207,4 @@ if(VCPKG_BUILD)
   endif()
 endif()
 
-# Rust telemetry instrumentation (C++ FFI via Corrosion)
-add_subdirectory(rust/crates/telemetry/bridge)
+add_subdirectory(rust)

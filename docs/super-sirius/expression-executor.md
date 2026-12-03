@@ -158,7 +158,9 @@ The result is a tree of AST trees whose edges are AST breakers. Each AST tree is
 
 For nodes that use size-based mode selection, the `min_ast_size` constructor parameter (default `2`) controls whether a subtree is materialized operator-by-operator or built as an AST. The evaluator uses `cudf_ast_op_count()` to estimate its size; a subtree below the threshold normally materializes unless its parent requests AST mode. This is a heuristic, not a universal rule: floating comparisons, BETWEEN, and floating membership may require NaN-aware ASTs independently of the threshold.
 
-`MATERIALIZE` and `AST_INTERPRET` with `min_ast_size = ∞` are therefore not interchangeable. In particular, an all-constant FLOAT/DOUBLE IN list uses `cudf::contains` under `MATERIALIZE`, but follows the floating comparison AST path under `AST_INTERPRET` even when the threshold exceeds the expression size. Floating lists with nonconstant entries retain the comparison chain under either strategy. AST evaluation requested under `MATERIALIZE` is interpreted; only `AST_JIT` selects the JIT backend.
+Under `AST_JIT` the size also has an upper bound, `expression_evaluator::max_ast_jit_op_count` (128). Every operand of an AST is a separate input of the cuDF JIT kernel, and cuDF releases before 26.12 failed to compile kernels with a few hundred inputs. A subtree over the bound does not start an AST: it evaluates its operands separately, each starting its own AST when it fits, and combines them with unary/binary kernels. An AST started within the bound stays within it, because a node's count includes its operands'. The NaN-aware paths above are exempt, so a nonconstant floating IN list of hundreds of entries can still exceed it.
+
+`MATERIALIZE` and `AST_INTERPRET` with `min_ast_size = ∞` are therefore not interchangeable. In particular, an all-constant FLOAT/DOUBLE IN list of at most `max_ast_in_list_size` entries uses `cudf::contains` under `MATERIALIZE`, but follows the floating comparison AST path under `AST_INTERPRET` even when the threshold exceeds the expression size. Floating lists with nonconstant entries retain the comparison chain under either strategy. AST evaluation requested under `MATERIALIZE` is interpreted; only `AST_JIT` selects the JIT backend.
 
 ### `evaluation_mode` (internal)
 
@@ -202,6 +204,10 @@ mutable process globals. Standalone callers may omit the policy to use fixed def
 | CASE/WHEN | `sirius::ast::case_expr` | `CASE WHEN x > 0 THEN 'pos' ELSE 'neg' END` |
 | BETWEEN | `sirius::ast::between` | `x BETWEEN 10 AND 20` |
 | Aggregate | `sirius::ast::aggregate` | `SUM(x)`, `COUNT(*)` |
+
+`list()` is supported for a single non-nested input column in grouped and ungrouped aggregates. Its scalar consumers used by TPC-Havoc Q01_V07 are also supported: `list_aggr(list, 'sum'|'avg')`, `list_zip(lists...)`, `list_transform(list, x -> expression)`, and `len(list)`. `list_transform` accepts one lambda parameter and does not support captured columns. `list_zip` pads shorter lists with NULL elements, and tuple extraction such as `x[1]` in the lambda uses a constant, one-based index. Aggregate and scalar list calls with unsupported shapes are rejected during planning and fall back to DuckDB.
+
+For integer and decimal lists, `list_avg` sums the elements exactly and uses the bound element type to choose the division precision. `list_sum` and `list_avg` fall back for HUGEINT, UHUGEINT, and DECIMAL precision above 28, where the accumulator may overflow. List casts can widen TINYINT elements to BIGINT and FLOAT elements to DOUBLE. Other list-to-list casts that change the element type fall back during planning.
 
 `coalesce` is materialized via `cudf::replace_nulls` iteratively across children: the first child is materialized (scalars are lifted to a column); each subsequent child replaces the residual nulls in the running result. Children are only evaluated when the running result still has nulls. The result is wrapped via `materialize_as_ast_column` so COALESCE composes inside AST-capable parents. `cudf_ast_op_count` returns 0 — `coalesce` always takes the materialize-only path.
 
@@ -301,6 +307,10 @@ The AST lowering for IN joins per-entry equality comparisons with `NULL_LOGICAL_
 
 Under `MATERIALIZE`, all-constant lists (including FLOAT/DOUBLE) use `cudf::contains` over the non-NULL entries; this lookup treats NaNs and signed zeros as equal. When the list also has a NULL, the evaluator combines the result with a NULL scalar using `NULL_LOGICAL_OR`. Floating lists with nonconstant entries retain the NaN-aware comparison chain.
 
+The AST strategies use the same lookup for all-constant lists with more than `expression_evaluator::max_ast_in_list_size` (16) entries, and materialize its result as a column the enclosing AST references. Shorter lists stay fused into the AST as a comparison chain. A long chain is slower than a hash lookup, and under `AST_JIT` every list entry is a separate kernel input: cuDF releases before 26.12 failed to compile kernels with a few hundred of them, as in TPC-DS q8's 400-entry list. Many short lists in one expression, or a long list with a nonconstant entry, can still add up to that many inputs; `max_ast_jit_op_count` (see [`min_ast_size`](#min_ast_size--per-subtree-mode-selection)) splits such expressions into several kernels. Tests are tagged `[large_in_list]`.
+
+cuDF's JIT cache keeps the entry of a kernel whose compilation failed. Only the first caller sees the compiler error; every later caller of the same kernel in the process receives `std::future_error` (broken promise). `sirius::cudf_compat::compute_column_jit` rethrows that as an `internal_exception` naming the failed JIT compilation.
+
 ### String concatenation
 
 String concatenation covers the `concat(a, b, …)` function and the `||` operator, which have **different** NULL semantics and therefore resolve to **distinct** ids: `concat()` ignores NULL arguments (`concat(NULL, 'x') = 'x'`) and maps to `function_id::concat`; the `||` operator propagates NULL (`'a' || NULL = NULL`) and maps to `function_id::concat_operator` (DuckDB lowers `||` to a function named `"||"`). Both are dispatched as a materialize-only function in `src/expression_evaluator/specializations/function.cpp`: every argument is materialized, any scalar argument is broadcast to a full-length column via `cudf::make_column_from_scalar`, and the columns are joined with `cudf::strings::concatenate` using an empty separator. The two semantics are selected by the narep scalar: a valid empty string for `concat()` (NULL → `""`, ignored) and an invalid narep for `||` (NULL → NULL, propagated).
@@ -364,8 +374,9 @@ The helper uses a libcudf JIT transform with public CCCL overflow helpers and er
 collection; DATE inputs are bitcast to day counts without copying. Scalar operands
 use one-row columns broadcast by `cudf::scalar_column_view`, with the output row
 count passed explicitly so scalar-only and empty inputs retain the input shape.
-Offsets preserve NULLs and infinity and reject finite overflow or infinity-sentinel
-collisions. Date differences widen both day counts before subtraction and return
+Offsets preserve NULLs and infinity and reject finite overflow, infinity-sentinel
+collisions, and day counts below -infinity (`INT32_MIN`) as input or result, like
+DuckDB. Date differences widen both day counts before subtraction and return
 BIGINT. These operations materialize under every evaluator strategy; standalone
 cuDF AST translation declines them because it cannot implement the checks.
 The existing reference evaluator restores compressed operands before execution.
@@ -379,10 +390,12 @@ Tests are tagged `[decimal_integer_cast]`.
 
 ### Division and modulo
 
-`//` and `%` check valid operand pairs for zero divisors and signed-minimum/-1 overflow before
-calling cuDF. Both operators raise for the latter pair in the pinned DuckDB version. NULLs in
-either operand suppress the check for that row. A detected exceptional pair triggers CPU replay,
-which preserves DuckDB's `error_on_division_by_zero` setting. A guarded
+`//` and `%` check valid operand pairs for zero divisors and signed-minimum/-1 pairs before
+calling cuDF. NULLs in either operand suppress the check for that row. A zero divisor triggers CPU
+replay, which preserves DuckDB's `error_on_division_by_zero` setting. So does a signed-minimum/-1
+pair under `//`, whose quotient overflows and raises in DuckDB. Its remainder is 0, so `%` stays on
+the GPU and matches DuckDB: when such a pair occurs without a zero divisor, the kernel divides by 1
+wherever the divisor is -1, which leaves every remainder unchanged. A guarded
 `CASE WHEN b = 0 THEN NULL ELSE a // b END` stays on the GPU: the division is retried on the rows
 that ELSE selects (see [Conditional evaluation](#conditional-evaluation-and-row-dependent-errors)).
 With fallback disabled, the GPU reports the unsupported exceptional pair without executing it.
@@ -417,8 +430,13 @@ from the operand's, stay on the CPU. `negate` is an AST breaker. Tests are tagge
 `round_floating_point` (`src/cuda/sirius_round_floating_point.cu`), one elementwise kernel that
 reproduces DuckDB's `RoundOperatorPrecision`: the value is rounded in double precision as
 `round(x * 10^n) / 10^n`, or `round(x / 10^-n) * 10^-n` for negative `n`, with ties away from
-zero. A non-finite result yields the input for `n >= 0` and 0 for `n < 0`. The output is bit
-identical to DuckDB. The precision must be a constant INTEGER.
+zero. For `n` from 1 to 22 the product `x * 10^n` can round onto a midpoint that `x` itself is not
+on: `2.675 * 100` is `267.5` while the stored `2.675` is just below it. The kernel then takes the
+product's rounding error from `fma(x, 10^n, -product)` and rounds to the side the exact product
+lies on, so `round(2.675::DOUBLE, 2)` is `2.67`; a zero error is a true tie and rounds away from
+zero. The product is computed with `__dmul_rn` so that nvcc cannot contract it into a fused
+multiply-add. A non-finite result yields the input; a negative `n` whose `10^-n` overflows rounds
+finite values to 0. The output is bit identical to DuckDB. The precision must be a constant INTEGER.
 DECIMAL and integer inputs and a column precision fall back to the CPU at plan time.
 
 ### Absolute value

@@ -58,6 +58,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <cucascade/cudf/disk_io_context.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
@@ -98,6 +99,12 @@ namespace {
 static constexpr std::string_view CONFIG_FILE_NAME     = "sirius.yaml";
 static constexpr std::string_view CONFIG_FILE_DIR      = ".sirius";
 static constexpr std::string_view CONFIG_FILE_ENV_NAME = "SIRIUS_CONFIG_FILE";
+/// Where 1 (or true, on, yes) in SIRIUS_WRITE_EFFECTIVE_CONFIG writes the configuration Sirius
+/// runs with, under ~/.sirius.
+static constexpr std::string_view EFFECTIVE_CONFIG_FILE_NAME = "effective_config.yaml";
+/// Unset, empty or 0 (false, off, no): Sirius writes no effective configuration. 1 (true, on,
+/// yes): ~/.sirius/effective_config.yaml. Any other value is the path to write it to.
+static constexpr std::string_view EFFECTIVE_CONFIG_ENV_NAME = "SIRIUS_WRITE_EFFECTIVE_CONFIG";
 
 optional_ptr<TableCatalogEntry> find_update_target(PhysicalOperator const& op)
 {
@@ -190,6 +197,17 @@ void reject_update_to_pinned_table(SiriusContext& sirius_context,
 ///   1. SIRIUS_CONFIG_FILE environment variable (explicit path)
 ///   2. ./sirius.yaml in the current working directory
 ///   3. ~/.sirius/sirius.yaml in the user's home directory
+/// $HOME/.sirius, or std::nullopt when HOME is unset or not an absolute path (an empty HOME
+/// would otherwise resolve against the working directory).
+std::optional<std::filesystem::path> sirius_home_dir()
+{
+  const char* home = std::getenv("HOME");
+  if (home == nullptr) { return std::nullopt; }
+  std::filesystem::path dir(home);
+  if (!dir.is_absolute()) { return std::nullopt; }
+  return dir / std::string(CONFIG_FILE_DIR);
+}
+
 /// Returns std::nullopt if none of the candidates exist.
 std::optional<std::string> get_config_file_path()
 {
@@ -202,14 +220,43 @@ std::optional<std::string> get_config_file_path()
   if (std::filesystem::exists(cwd_path)) { return cwd_path.string(); }
 
   // 3. Home directory
-  const char* home_dir = std::getenv("HOME");
-  if (home_dir != nullptr) {
-    auto home_path = std::filesystem::path(home_dir) / std::string(CONFIG_FILE_DIR) /
-                     std::string(CONFIG_FILE_NAME);
+  if (auto const dir = sirius_home_dir()) {
+    auto home_path = *dir / std::string(CONFIG_FILE_NAME);
     if (std::filesystem::exists(home_path)) { return home_path.string(); }
   }
 
   return std::nullopt;
+}
+
+/// Record what Sirius runs with where SIRIUS_WRITE_EFFECTIVE_CONFIG asks; nothing when it is
+/// unset. A failure to write is logged, never fatal.
+void write_effective_config_file(const sirius::sirius_config& resolved,
+                                 const sirius::config::user_config& user)
+{
+  auto const* write = std::getenv(std::string(EFFECTIVE_CONFIG_ENV_NAME).c_str());
+  if (write == nullptr) { return; }
+  std::string value(write);
+  std::ranges::transform(value, value.begin(), [](unsigned char c) { return std::tolower(c); });
+  if (value.empty() || value == "0" || value == "false" || value == "off" || value == "no") {
+    return;
+  }
+  std::filesystem::path path;
+  if (value != "1" && value != "true" && value != "on" && value != "yes") { path = write; }
+  if (path.empty()) {
+    auto const dir = sirius_home_dir();
+    if (!dir) {
+      SIRIUS_LOG_INFO("HOME is not an absolute path; not writing the effective configuration");
+      return;
+    }
+    path = *dir / std::string(EFFECTIVE_CONFIG_FILE_NAME);
+  }
+  try {
+    sirius::write_effective_config(path, resolved, user);
+    SIRIUS_LOG_INFO("Wrote the effective configuration to {}", path.string());
+  } catch (const std::exception& e) {
+    SIRIUS_LOG_WARN(
+      "Could not write the effective configuration to {}: {}", path.string(), e.what());
+  }
 }
 
 bool sirius_disabled_by_env()
@@ -292,6 +339,10 @@ void SiriusContext::QueryBegin(ClientContext& context)
   // decorates.
   try {
     auto query = context.GetCurrentQuery();
+    // The literals of CREATE SECRET and ATTACH are credentials: log the kind, not the text.
+    if (auto const kind = sirius::credential_statement_kind(query); !kind.empty()) {
+      query = std::string(kind) + " <text withheld: may hold credentials>";
+    }
     // Collapse every run of whitespace (incl. newlines/tabs) to a single space,
     // trim leading/trailing whitespace, and log the full normalized query so
     // log_analysis tools can correlate by SQL text without truncation.
@@ -384,6 +435,9 @@ struct SiriusContext::internal_connection::implementation {
   implementation(ClientContext& outer, AttachedDatabase& database, bool read_only)
     : connection(*outer.db), guard(*connection.context)
   {
+    if (auto state = get_sirius_connection_state(*connection.context)) {
+      state->set_internal_outer(outer.shared_from_this());
+    }
     auto result = connection.Query(read_only ? "BEGIN TRANSACTION READ ONLY" : "BEGIN TRANSACTION");
     if (!read_only) {
       if (!result || result->HasError()) {
@@ -465,6 +519,16 @@ unique_ptr<QueryResult> SiriusContext::internal_connection::Submit(const string&
   // Keep the same read-only transaction and statement restrictions while the
   // caller drains chunks under this connection's InternalQueryGuard.
   return impl_->connection.Submit(impl_->parse(sql));
+}
+
+void SiriusContext::internal_connection::read_catalog(
+  const std::function<void(ClientContext&)>& read)
+{
+  auto& context = *impl_->connection.context;
+  if (!context.transaction.HasActiveTransaction() || !MetaTransaction::Get(context).IsReadOnly()) {
+    throw InvalidInputException("Sirius internal connection lost its read-only transaction");
+  }
+  context.RunFunctionInTransaction([&] { read(context); });
 }
 
 SiriusContext::internal_connection SiriusContext::open_internal_connection(ClientContext& outer)
@@ -925,6 +989,11 @@ void SiriusContext::restore_cudf_pinned_memory_resource() noexcept
   prev_pinned_mr_.reset();
 }
 
+void SiriusContext::initialize(const sirius::config::user_config& config)
+{
+  initialize(sirius::parsed_sirius_config::from_user_config(config));
+}
+
 void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
 {
   if (is_initialized_) { throw std::runtime_error("Sirius context is already initialized."); }
@@ -986,6 +1055,38 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   for (auto const& gpu : topo.gpus) {
     SIRIUS_LOG_INFO(
       "  GPU {}: {} (numa={}, pci={})", gpu.id, gpu.name, gpu.numa_node, gpu.pci_bus_id);
+  }
+
+  // cuFile's registered arenas live outside RMM for the life of the process. Take them
+  // before the GPU pools claim the devices, rather than from what the pools leave free:
+  // for cuFile scans, and for spills to a DISK space that adopts cuCascade's shared cuFile
+  // context (it allows GDS on a GDS mount), which would otherwise take them at the first spill.
+  {
+    std::vector<int> gpu_ids;
+    std::vector<std::size_t> pool_bytes;
+    bool spills_through_cufile = false;
+    for (auto const& space : config_.get_memory_space_configs()) {
+      if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
+        gpu_ids.push_back(gpu->device_id);
+        pool_bytes.push_back(gpu->memory_capacity);
+      }
+      auto const* disk = std::get_if<cucascade::memory::disk_memory_space_config>(&space);
+      if (disk == nullptr || disk->io_context != nullptr || !disk->allow_gds ||
+          spills_through_cufile) {
+        continue;
+      }
+      try {
+        spills_through_cufile = cucascade::disk_mount_uses_gds(disk->mount_paths);
+      } catch (std::exception const& e) {
+        SIRIUS_LOG_WARN(
+          "SiriusContext: cannot tell whether DISK mount '{}' serves GPUDirect Storage ({}); no "
+          "cuFile arena is reserved for its spills ahead of the GPU memory pools",
+          disk->mount_paths,
+          e.what());
+      }
+    }
+    sirius::scan_manager::reserve_cufile_arenas(
+      config_.get_scan_manager_config(), gpu_ids, spills_through_cufile, pool_bytes);
   }
 
   memory_manager_ = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(
@@ -1700,6 +1801,10 @@ SiriusContext::transparent_execution_stats SiriusContext::get_transparent_execut
   snapshot.iceberg_inventory_bytes_peak =
     physical_counters_->iceberg_inventory_bytes_peak.load(std::memory_order_relaxed);
   snapshot.split_physical_checks = physical_counters_->checks.load(std::memory_order_relaxed);
+  snapshot.key_range_row_groups_tested =
+    physical_counters_->key_range_row_groups_tested.load(std::memory_order_relaxed);
+  snapshot.key_range_row_groups_skipped =
+    physical_counters_->key_range_row_groups_skipped.load(std::memory_order_relaxed);
   snapshot.split_flushed_for_schema =
     physical_counters_->split_flushed_for_schema.load(std::memory_order_relaxed);
   snapshot.arrow_schema_drift_refusals =
@@ -1941,6 +2046,18 @@ bool compressed_materialization_enabled(ClientContext& context)
   // Reached only when the extension option is not registered, which is every caller that runs
   // without a loaded Sirius extension.
   return sirius::operator_params{}.enable_compressed_materialization;
+}
+
+bool dictionary_carrier_enabled(ClientContext& context)
+{
+  // The exchange wire cannot send a dictionary, and decoding one at the exchange would leave the
+  // operators above it planned for the carrier.
+  if (query_operator_options(context)->distributed()) { return false; }
+  Value setting;
+  if (context.TryGetCurrentSetting("enable_dictionary_carrier", setting) && !setting.IsNull()) {
+    return setting.GetValue<bool>();
+  }
+  return sirius::operator_params{}.enable_dictionary_carrier;
 }
 
 void print_cpu_fallback_banner(std::string_view reason)
@@ -2505,6 +2622,7 @@ void SiriusContextExtensionCallback::initialize_context()
 
   auto context = duckdb::make_shared_ptr<SiriusContext>();
   context->initialize(config_);
+  write_effective_config_file(context->get_config(), config_.get_user_config());
   context_ = std::move(context);
 }
 

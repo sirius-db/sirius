@@ -374,7 +374,9 @@ is kept beside it as `config.yml`.
 | `hot` | `cucs` | `lru` | back-to-back per query | nothing |
 
 **Config overrides come from `--profile` and `--pin parquet`.** With neither, the supplied
-YAML is used unchanged; otherwise the runner can write `effective_config.yml`.
+YAML is used unchanged; otherwise the runner can write `effective_config.yml`. Either way, Sirius
+writes the configuration it resolved at startup (every named value, plus defaults and the values it
+derived from the machine) to `<bench>/resolved_config.yaml`.
 
 The runner requests dataset-file eviction once at startup, even when `--profile` is omitted. `cold` keeps the
 *connection* (and so the GPU context and compiled plans) — it targets caches, not the process.
@@ -405,7 +407,7 @@ runner registers views over those keys.
 
 Key flags:
 - `--scale-factor SF` — dataset scale used to render Q11's `0.0001 / SF` threshold. Pass it explicitly; omission defaults to SF1 with a warning for rollout compatibility.
-- `--data-source parquet|duckdb` — input source/format (default `parquet`). `parquet`: `--input` is a directory of TPC-H parquet files (scanned via `read_parquet` → `GPU_PARQUET_SCAN`). `duckdb`: `--input` is a single `.duckdb` file whose native tables are scanned via the GPU-native `seq_scan` → `GPU_DUCKDB_NATIVE_SCAN`. Works in all modes (incl. `nsys-profile`), and `--pin` works for both. (This is the harness's own 2-value flag — see the disambiguation note below, distinct from the legacy shell `--data-source`.)
+- `--data-source parquet|duckdb|iceberg` — input source/format (default `parquet`). `parquet`: `--input` is a directory of TPC-H parquet files (scanned via `read_parquet` → `GPU_PARQUET_SCAN`). `duckdb`: `--input` is a single `.duckdb` file whose native tables are scanned via the GPU-native `seq_scan` → `GPU_DUCKDB_NATIVE_SCAN`. Works in all modes (incl. `nsys-profile`), and `--pin` works for both. (This is the harness's own 2-value flag — see the disambiguation note below, distinct from the legacy shell `--data-source`.) `iceberg`: `--input` is the `catalog.schema` of an Iceberg REST catalog and `--catalog-setup FILE` names a SQL file that attaches it (`CREATE SECRET ...; ATTACH ...`); the file holds credentials, so keep it outside the repository. It runs before Sirius is loaded, which keeps its statements out of `sirius.log`, so it cannot create `SIRIUS_S3` secrets. Needs the httpfs, avro and iceberg extensions installed. Serial runs without `--pin` or `--precmd` only.
 - `--engine gpu|cpu|both` — which engine to benchmark.
 - `--iterations N` — per-query iteration count.
 - `--profile cold|lukewarm|hot` (optional) — cache state to measure; see "Profiles" above. When given it overrides `cache.mode` / `cache.eviction` in `--config`; when omitted the config is left alone.
@@ -561,16 +563,17 @@ predicates — the runner rejects `--validation`.
 Each query runs as its own `READ ONLY` transaction. q15 is a CTE in the 3.0.1 templates, so no
 query creates a view and nothing is shared between concurrent streams.
 
-`--pin-compression` pins the tables Simpatico-compressed (either tier): the runner sets
-`pin_table_compression`, and each table's plans are selected automatically (see
+The runner sets no compression state of its own, like `performance_test.py`: pins compress under
+the engine's `pin_table_compression` setting (on by default; turn it off in the `--config` YAML or
+with `SIRIUS_PRE_SQL`), and each table's plans are selected automatically (see
 [Compressed Pinning](../../docs/super-sirius/compressed-pinning.md)). `--compression-plan-dir`
 points `pin_table_input_compression_plan_dir` at a directory of per-table plan overrides, such as
 the explore-generated TPC-H plans under `src/compression/simpatico_codegen/plans/tpch_sf1000`.
-Compression happens at pin time, so the flag requires a pinned tier.
+Plans apply at pin time, so the flag requires a pinned tier.
 A table whose plan file does not cover the pinned columns degrades to uncompressed with
-a `[pin_table]` WARN in the log; the runner counts pins with compressed chunks from the final
-compression coverage records. If none compressed, it continues only when every expected pin
-has both an automatic table-size skip record and a completed, uncompressed coverage record.
+a `[pin_table]` WARN in the log. After pinning, the runner counts pins with compressed chunks
+from the final compression coverage records, logs the result and records it as `pins_compressed`
+in `metrics.json`; it does not stop the run when none compressed.
 It reports that the run uses uncompressed pins; other zero-compression outcomes still abort.
 Refreshed rows live in the uncompressed insert delta / delete mask on top of
 the compressed base, which is exactly the recurring cost the post-RF passes measure.
@@ -614,8 +617,10 @@ sqrt(Power · Throughput)`.
   second entry stays on the GPU instead of falling back to DuckDB CPU. After any layout change,
   grep the run's `log_dir` for `Transparent execution fallback` — a scored run must have zero.
 - `SIRIUS_PRE_SQL` (same contract as `performance_test.py`) is executed after `LOAD` and before
-  any pin — e.g. `SET expression_evaluator_strategy = 'ast_jit'`. Compression settings should ride
-  the runner's own `--pin-compression`/`--compression-plan-dir` flags instead.
+  any pin — e.g. `SET expression_evaluator_strategy = 'ast_jit'`, or
+  `SET pin_table_compression = false` to pin uncompressed. Sirius settings are connection-local
+  and every phase runs on its own DuckDB cursor (a new connection), so the runner repeats these
+  statements on each cursor it opens.
 - **Quent telemetry structure**: the runner labels every query (`CALL sirius_set_query_label`,
   zero-padded `q01`..`q22`) and buckets each phase into its own telemetry query group
   (`CALL sirius_set_session_label` — sticky per connection): groups `warmup`,
@@ -635,9 +640,10 @@ sqrt(Power · Throughput)`.
   `dropped` / `no_window` / `conflict`, plus orphan reports and partial overlaps — is written to
   `<run_dir>/nsys_range_map.json`, and every bundle pointer carries an `nsys_status`.
 - `bench/sf1000-repro/run-power.sh` wraps all of the above into the repro-parity official run:
-  optional patched libcudf via `LD_PRELOAD` (`CUDF_SO`), `ast_jit`, the fused scan-filter +
-  late-mat gates with the same defaults as `run.sh`, tuned config, repro compression plans, and
-  the SF1000 mixed-tier layout. Late-mat is inert on duckdb pins (the defer policy refuses
+  optional patched libcudf via `LD_PRELOAD` (`CUDF_SO`), the same `SIRIUS_PRE_SQL` settings as
+  `run.sh` (pin compression, `ast_jit`, dictionary carrier; `parquet_metadata_cache` is left out
+  because the input is not Parquet), the default-on fused scan-filter + late-mat gates, tuned
+  config, and the SF1000 mixed-tier layout. Late-mat is inert on duckdb pins (the defer policy refuses
   non-parquet sources); fused scan-filter engages on compressed GPU pins and automatically backs
   off on chunks carrying MVCC keep-masks.
 - RF1/RF2 run as plain DuckDB CPU DML; the GPU does not execute INSERT/DELETE. The GPU serves the
@@ -692,6 +698,22 @@ sqrt(Power · Throughput)`.
   under `throughput.validation` and exit non-zero like power validation.
   A PASS checks membership in a collected committed state; it does not establish that the
   matched state was visible during the query's transaction or within its timing interval.
+- Stored references: with fixed predicates the CPU results depend only on the input database,
+  the refresh sets, the query text and the stream count, so they can be computed once.
+  `--save-reference <dir>` makes the validation child also store every state it computes (post-RF1,
+  post-RF2 and the 2N+1 throughput snapshots) as `<label>.pickle` plus a `manifest.json` written
+  last. `--reference <dir>` then diffs the stashed GPU rows against those files in the benchmark
+  process, skipping the base-database copy and the CPU replay (hours at SF1000). The manifest
+  fingerprints the input (size and mtime, as hashing it would cost more than the replay), the
+  SHA-256 of every refresh file used, the query text and the stream count. A run that differs in
+  any of these fails validation rather than passing against the wrong answers; rebuild the
+  reference after regenerating or rewriting the input. A power-only run can use a
+  `--mode both` reference; throughput-only mode rejects both flags, since the power run's
+  validation is what builds and checks a reference. `--save-reference` creates its directory up
+  front and refuses one that exists, so two runs cannot write into the same reference.
+  `--reference` checks before the benchmark that the manifest lists, and the directory holds,
+  every state the run needs; a reference that still fails to load afterwards fails validation, and
+  the timings and scores are written anyway.
 - Concurrency: stream count controls client submission independently of the Sirius
   `max_concurrent_queries` admission limit (default 1). Increase the engine limit to allow
   overlapping execution. Every result is fetched fully before that stream submits its next query.
@@ -756,17 +778,22 @@ pixi run python test/tpch_performance/tpch_power_throughput.py \
 # Power run only, no clean pass, timing only
 pixi run python test/tpch_performance/tpch_power_throughput.py \
     --sf 1 --mode power --no-baseline-pass --no-validation
+
+# Validate once on the CPU and keep the results; later runs reuse them
+pixi run python test/tpch_performance/tpch_power_throughput.py --sf 1 --save-reference ref_sf1
+pixi run python test/tpch_performance/tpch_power_throughput.py --sf 1 --reference ref_sf1
 ```
 
 Key flags: `--config <yaml>` (**required** unless `SIRIUS_CONFIG_FILE` is set — the runner refuses
 to start without an explicit config; there is no default path), `--mode power|throughput|both`,
 `--streams N`, `--pin gpu|host|none` (`none` disables pinning and thereby GPU serving of refreshed
 tables — debug only), `--pin-layout <json>` (mixed-tier pin entries; see above),
-`--pin-compression/--no-pin-compression` (Simpatico-compressed pins; needs
-a pinned tier), `--compression-plan-dir <dir>`, `--vary-predicates/--no-vary-predicates`
+`--compression-plan-dir <dir>` (per-table plan files for compressed pins; needs a pinned tier),
+`--vary-predicates/--no-vary-predicates`
 (per-stream qgen parameters; rejects `--validation`), `--query-dir <dir>`,
 `--validation/--no-validation` (fixed predicates only; covers the throughput streams too in
-`--mode both`), `--staged-refresh/--no-staged-refresh`
+`--mode both`), `--save-reference <dir>` / `--reference <dir>` (store the CPU validation results
+once, then validate against them without the replay; see above), `--staged-refresh/--no-staged-refresh`
 (pre-stage update sets as native tables, untimed; see above — spec-legal per clause 2.5.3.1),
 `--refresh-write-config/--no-refresh-write-config` (write-path settings on the refresh cursors;
 defaults to following `--staged-refresh`), `--baseline-pass/--no-baseline-pass`,
