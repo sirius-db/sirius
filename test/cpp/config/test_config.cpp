@@ -39,12 +39,12 @@ TEST_CASE("operator parameters start with hardware-independent defaults", "[conf
   CHECK(params.max_dynamic_filter_bloom_bytes_per_gpu() == 4 * params.scan_task_batch_size);
 }
 
-TEST_CASE("a sort exchanged between ranks and left at all input samples one scan batch",
+TEST_CASE("a sort exchanged between workers and left at all input samples one scan batch",
           "[config_opt][defaults]")
 {
   operator_params params;
   params.scan_task_batch_size = 4096;
-  // A sort that stays on one rank takes sort_sample_bytes itself, which stays 0.
+  // A sort that stays on one worker takes sort_sample_bytes itself, which stays 0.
   CHECK(params.sort_sample_bytes == 0);
   CHECK(params.distributed_sort_sample_bytes() == 4096);
   params.sort_sample_bytes = 512;

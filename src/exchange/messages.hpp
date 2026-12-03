@@ -66,7 +66,7 @@ struct error_message {
   bool operator==(error_message const&) const = default;
 };
 
-/// The sender's run of query @p query failed: every stream of that query is over, on every rank.
+/// The sender's run of query @p query failed: every stream of that query is over, on every worker.
 struct abort_message {
   std::uint64_t query{0};
   std::string what;

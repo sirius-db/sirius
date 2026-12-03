@@ -18,6 +18,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--duckdb", type=Path, required=True)
     parser.add_argument("--extension", type=Path, required=True)
+    parser.add_argument(
+        "--released",
+        action="store_true",
+        help="the extension is a release build: it must register no distributed setting or function",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sirius-v2-smoke-") as directory:
         scratch = Path(directory)
@@ -30,6 +35,10 @@ LOAD {literal(args.extension.resolve())};
 SET sirius_log_backend = 'duckdb';
 CALL enable_logging(storage='stdout');
 SET gpu_execution = false;
+SELECT 'distributed settings: ' || count(*) FROM duckdb_settings()
+WHERE name LIKE 'sirius_exchange%' OR name = 'sirius_distributed_query_id';
+SELECT 'distributed functions: ' || count(DISTINCT function_name) FROM duckdb_functions()
+WHERE function_name LIKE 'sirius_worker_%';
 CREATE TABLE numbers AS SELECT i::BIGINT AS id FROM range(100000) t(i);
 CHECKPOINT;
 COPY numbers TO {literal(parquet)} (FORMAT PARQUET, COMPRESSION ZSTD);
@@ -43,6 +52,8 @@ SELECT SUM(id) FROM numbers WHERE id + 1 > 11;
         print(sql, file=sys.stderr, flush=True)
         results = completed = 0
         compiles = None
+        distributed_settings = None
+        distributed_functions = None
         # Check known sums and GPU completions; forward diagnostics as they arrive.
         expected = str(sum(range(11, 100000)))
         with subprocess.Popen(
@@ -74,6 +85,10 @@ SELECT SUM(id) FROM numbers WHERE id + 1 > 11;
                 completed += "Transparent GPU execution: query completed" in line
                 if match := re.search(r"\[jit-stats .*\bcompiles=(\d+)", line):
                     compiles = int(match.group(1))
+                if line.startswith("distributed settings: "):
+                    distributed_settings = int(line.split(": ")[1])
+                if line.startswith("distributed functions: "):
+                    distributed_functions = int(line.split(": ")[1])
             if process.wait():
                 raise RuntimeError(f"DuckDB exited {process.returncode}")
         if results != 3 or completed != 3:
@@ -83,6 +98,11 @@ SELECT SUM(id) FROM numbers WHERE id + 1 > 11;
         if not compiles:
             raise AssertionError(
                 f"Expected an NVRTC kernel compilation; got {compiles}"
+            )
+        if args.released and (distributed_settings != 0 or distributed_functions != 0):
+            raise AssertionError(
+                f"A release build registers {distributed_settings} distributed settings and "
+                f"{distributed_functions} distributed functions; expected 0 of each"
             )
         print("Passed native, Parquet and nvrtc_jit GPU smoke checks", file=sys.stderr)
 

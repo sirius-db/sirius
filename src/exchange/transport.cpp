@@ -42,8 +42,8 @@ namespace {
 
 using clock = std::chrono::steady_clock;
 
-/// Where sender @p from's frames sit in receiver @p to's ring: one slot per peer, in rank order.
-std::uint32_t slot_of(rank_t from, rank_t to) { return from < to ? from : from - 1; }
+/// Where sender @p from's frames sit in receiver @p to's ring: one slot per peer, in worker order.
+std::uint32_t slot_of(worker_t from, worker_t to) { return from < to ? from : from - 1; }
 
 std::uint32_t frames_for(std::uint64_t stream_bytes, std::size_t frame_bytes)
 {
@@ -126,14 +126,14 @@ struct transport::engine {
     std::uint32_t frames{0};
   };
   std::vector<peer_out> out;
-  /// stage() starts at this peer, one further each pass, so low ranks get no head start on the
+  /// stage() starts at this peer, one further each pass, so low workers get no head start on the
   /// shared send frames.
-  rank_t first_peer{0};
+  worker_t first_peer{0};
   std::vector<std::uint32_t> free_send;
 
   struct staged_frame {
     cudaEvent_t copied;
-    rank_t peer;
+    worker_t peer;
     std::uint32_t send_frame;
     frame_message message;
     /// The batch, held until its last frame is staged.
@@ -147,7 +147,7 @@ struct transport::engine {
   };
   std::vector<posted_write> writes;
 
-  using landing_key = std::tuple<rank_t, stream_id, std::uint64_t>;
+  using landing_key = std::tuple<worker_t, stream_id, std::uint64_t>;
   /// A batch being received. Frames that arrive before its header (frame 0) or before a tier has
   /// room wait, holding their receive frames; seen and copied count frames by index.
   struct landing {
@@ -173,7 +173,7 @@ struct transport::engine {
     std::uint64_t delivered{0};
     std::optional<std::uint64_t> expected;
   };
-  std::map<std::pair<rank_t, stream_id>, stream_end> ends;
+  std::map<std::pair<worker_t, stream_id>, stream_end> ends;
   /// Ends in `ends` that promised more batches than were delivered so far: work a peer owes.
   std::size_t owed_ends{0};
   std::vector<bool> recv_in_use;
@@ -209,9 +209,9 @@ struct transport::engine {
     out.resize(world);
     credits_back.resize(world);
     recv_in_use.assign(recv_ring.frames(), false);
-    for (rank_t peer = 0; peer < world; ++peer) {
-      if (peer == fab.rank()) { continue; }
-      auto const first = slot_of(fab.rank(), peer) * credits_per_peer;
+    for (worker_t peer = 0; peer < world; ++peer) {
+      if (peer == fab.worker()) { continue; }
+      auto const first = slot_of(fab.worker(), peer) * credits_per_peer;
       for (std::uint32_t i = 0; i < credits_per_peer; ++i) {
         out[peer].credits.push_back(first + i);
       }
@@ -242,13 +242,13 @@ struct transport::engine {
 
   // ---- receiving -----------------------------------------------------------------------------
 
-  void on_frame(rank_t from, frame_message m)
+  void on_frame(worker_t from, frame_message m)
   {
-    auto const first = slot_of(from, fab.rank()) * credits_per_peer;
+    auto const first = slot_of(from, fab.worker()) * credits_per_peer;
     if (m.recv_frame < first || m.recv_frame >= first + credits_per_peer ||
         recv_in_use[m.recv_frame]) {
       throw sirius::invalid_input_exception(
-        "exchange: rank {} wrote receive frame {}, which it does not hold", from, m.recv_frame);
+        "exchange: worker {} wrote receive frame {}, which it does not hold", from, m.recv_frame);
     }
     recv_in_use[m.recv_frame] = true;
     landing_key const key{from, m.stream, m.batch};
@@ -256,7 +256,7 @@ struct transport::engine {
     if (m.k == 0) {
       if (l.header) {
         throw sirius::invalid_input_exception(
-          "exchange: rank {} sent batch {} of stream {} twice", from, m.batch, m.stream);
+          "exchange: worker {} sent batch {} of stream {} twice", from, m.batch, m.stream);
       }
       l.header = decode_header(m.header);
       l.seen.assign(frames_for(l.header->stream_bytes, frame_bytes()), false);
@@ -296,7 +296,7 @@ struct transport::engine {
     return true;
   }
 
-  void check_end(rank_t from, stream_id stream)
+  void check_end(worker_t from, stream_id stream)
   {
     auto const it = ends.find({from, stream});
     if (it == ends.end() || !it->second.expected || it->second.delivered != *it->second.expected) {
@@ -321,9 +321,9 @@ struct transport::engine {
       what = ex.what();
     } catch (...) {
     }
-    cb.on_abort(query, fab.rank(), what);
-    for (rank_t peer = 0; peer < fab.world_size(); ++peer) {
-      if (peer != fab.rank()) { fab.notify(peer, encode(abort_message{query, what})); }
+    cb.on_abort(query, fab.worker(), what);
+    for (worker_t peer = 0; peer < fab.world_size(); ++peer) {
+      if (peer != fab.worker()) { fab.notify(peer, encode(abort_message{query, what})); }
     }
   }
 
@@ -365,7 +365,7 @@ struct transport::engine {
       if (end.expected && end.delivered == *end.expected) { --owed_ends; }
       check_end(from, stream);
     }
-    for (rank_t peer = 0; peer < credits_back.size(); ++peer) {
+    for (worker_t peer = 0; peer < credits_back.size(); ++peer) {
       if (credits_back[peer].empty()) { continue; }
       fab.notify(peer, encode(credit_message{std::move(credits_back[peer])}));
       credits_back[peer].clear();
@@ -379,9 +379,9 @@ struct transport::engine {
   bool stage(std::mutex& mutex)
   {
     bool progress    = false;
-    auto const peers = static_cast<rank_t>(out.size());
+    auto const peers = static_cast<worker_t>(out.size());
     first_peer       = (first_peer + 1) % peers;
-    for (rank_t i = 0; i < peers; ++i) {
+    for (worker_t i = 0; i < peers; ++i) {
       auto const peer = (first_peer + i) % peers;
       auto& p         = out[peer];
       if (!p.current) {
@@ -458,16 +458,16 @@ struct transport::engine {
 
   // ---- both ----------------------------------------------------------------------------------
 
-  void handle(rank_t from, message m)
+  void handle(worker_t from, message m)
   {
     if (auto* f = std::get_if<frame_message>(&m)) {
       on_frame(from, std::move(*f));
     } else if (auto* c = std::get_if<credit_message>(&m)) {
-      auto const first = slot_of(fab.rank(), from) * credits_per_peer;
+      auto const first = slot_of(fab.worker(), from) * credits_per_peer;
       for (auto const frame : c->frames) {
         if (frame < first || frame >= first + credits_per_peer) {
           throw sirius::invalid_input_exception(
-            "exchange: rank {} returned frame {}, not one of ours", from, frame);
+            "exchange: worker {} returned frame {}, not one of ours", from, frame);
         }
         out[from].credits.push_back(frame);
       }
@@ -475,11 +475,11 @@ struct transport::engine {
       auto& end = ends[{from, e->stream}];
       if (end.expected) {
         throw sirius::invalid_input_exception(
-          "exchange: rank {} ended stream {} twice", from, e->stream);
+          "exchange: worker {} ended stream {} twice", from, e->stream);
       }
       if (end.delivered > e->batches) {
         throw sirius::invalid_input_exception(
-          "exchange: rank {} ended stream {} after {} batches, having sent {}",
+          "exchange: worker {} ended stream {} after {} batches, having sent {}",
           from,
           e->stream,
           e->batches,
@@ -492,7 +492,7 @@ struct transport::engine {
       cb.on_abort(a->query, from, std::move(a->what));
     } else {
       throw sirius::internal_exception(
-        "exchange: rank {} failed: {}", from, std::get<error_message>(m).what);
+        "exchange: worker {} failed: {}", from, std::get<error_message>(m).what);
     }
   }
 };
@@ -511,30 +511,36 @@ transport::transport(fabric& fabric,
 
 transport::~transport()
 {
+  stop();
+  // The engine still holds unsent batches, whose deleters use the members declared after it.
+  _engine.reset();
+}
+
+void transport::stop()
+{
   {
     std::lock_guard lock{_mutex};
     _stop = true;
   }
   _room.notify_all();
-  _thread.join();
-  // The engine still holds unsent batches, whose deleters use the members declared after it.
-  _engine.reset();
+  _released.notify_all();
+  if (_thread.joinable()) { _thread.join(); }
 }
 
-rank_t transport::rank() const noexcept { return _engine->fab.rank(); }
-rank_t transport::world_size() const noexcept { return _engine->fab.world_size(); }
+worker_t transport::worker() const noexcept { return _engine->fab.worker(); }
+worker_t transport::world_size() const noexcept { return _engine->fab.world_size(); }
 
-void transport::send(stream_id stream, rank_t to, std::shared_ptr<cucascade::data_batch> batch)
+void transport::send(stream_id stream, worker_t to, std::shared_ptr<cucascade::data_batch> batch)
 {
   auto& e = *_engine;
   if (to >= world_size()) {
-    throw sirius::invalid_input_exception("exchange: no rank {} of {}", to, world_size());
+    throw sirius::invalid_input_exception("exchange: no worker {} of {}", to, world_size());
   }
   {
     std::lock_guard lock{_mutex};
     if (_error) { std::rethrow_exception(_error); }
   }
-  if (to == rank()) {
+  if (to == worker()) {
     std::uint64_t index = 0;
     {
       std::lock_guard lock{_mutex};
@@ -574,8 +580,9 @@ void transport::send(stream_id stream, rank_t to, std::shared_ptr<cucascade::dat
   });
   if (_error) { std::rethrow_exception(_error); }
   // Nothing more is queued for a cancelled query, so its senders do not wait for room that only
-  // its own cleanup frees. `held` is dropped after `lock`, as below.
-  if (_cancelled.contains(query)) { return; }
+  // its own cleanup frees; nor once stopped, when nothing drains the queues. `held` is dropped
+  // after `lock`, as below.
+  if (_stop || _cancelled.contains(query)) { return; }
   // A copy, not a move: if the push throws, `held` stays the last owner and is dropped after `lock`
   // is released, since its deleter takes _mutex.
   auto& next = e.sent[to][stream];
@@ -596,22 +603,22 @@ void transport::released(distributed_query_id query)
 bool transport::wait_sent(distributed_query_id query, std::chrono::milliseconds timeout)
 {
   std::unique_lock lock{_mutex};
-  _released.wait_for(lock, timeout, [&] { return !_held.contains(query); });
+  _released.wait_for(lock, timeout, [&] { return _stop || !_held.contains(query); });
   return !_held.contains(query);
 }
 
-void transport::close(stream_id stream, rank_t to)
+void transport::close(stream_id stream, worker_t to)
 {
   auto& e = *_engine;
   if (to >= world_size()) {
-    throw sirius::invalid_input_exception("exchange: no rank {} of {}", to, world_size());
+    throw sirius::invalid_input_exception("exchange: no worker {} of {}", to, world_size());
   }
   {
     std::lock_guard lock{_mutex};
     if (_error) { std::rethrow_exception(_error); }
     // The count goes with the stream's end: nothing is sent on it after close().
     auto const sent = e.sent[to].extract(stream);
-    if (to != rank()) {
+    if (to != worker()) {
       e.queues[to].push_back({stream, sent.empty() ? 0 : sent.mapped(), nullptr});
       return;
     }
@@ -635,10 +642,10 @@ void transport::cancel(distributed_query_id query)
   _room.notify_all();
 }
 
-void transport::forget(distributed_query_id query)
+void transport::forget(distributed_query_id first, distributed_query_id last)
 {
   std::lock_guard lock{_mutex};
-  _cancelled.erase(query);
+  _cancelled.erase(_cancelled.lower_bound(first), _cancelled.upper_bound(last));
 }
 
 void transport::run()
@@ -660,8 +667,8 @@ void transport::run()
         aborts.swap(_aborts);
       }
       for (auto const& a : aborts) {
-        for (rank_t peer = 0; peer < e.fab.world_size(); ++peer) {
-          if (peer != e.fab.rank()) { e.fab.notify(peer, encode(a)); }
+        for (worker_t peer = 0; peer < e.fab.world_size(); ++peer) {
+          if (peer != e.fab.worker()) { e.fab.notify(peer, encode(a)); }
         }
         progress = true;
       }
@@ -703,14 +710,14 @@ void transport::run()
       what = ex.what();
     } catch (...) {
     }
-    for (rank_t peer = 0; peer < e.fab.world_size(); ++peer) {
-      if (peer == e.fab.rank()) { continue; }
+    for (worker_t peer = 0; peer < e.fab.world_size(); ++peer) {
+      if (peer == e.fab.worker()) { continue; }
       try {
         e.fab.notify(peer, encode(error_message{what}));
       } catch (std::exception const& ex) {
-        SIRIUS_LOG_WARN("exchange: could not tell rank {} of the failure: {}", peer, ex.what());
+        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure: {}", peer, ex.what());
       } catch (...) {
-        SIRIUS_LOG_WARN("exchange: could not tell rank {} of the failure", peer);
+        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure", peer);
       }
     }
     // Freed now, not at ~transport: wait_sent() lets their query release its memory once they
@@ -741,18 +748,18 @@ void transport::run()
     return;
   }
   // Stopping. Ends and aborts already asked for need no credits, so they still go: a peer waits
-  // for an end, and the rank closing it may tear down at once, as a barrier's last rank does.
+  // for an end, and the worker closing it may tear down at once, as a barrier's last worker does.
   // Queued batches stay in the engine and are dropped with it.
-  std::vector<std::pair<rank_t, std::string>> notes_out;
+  std::vector<std::pair<worker_t, std::string>> notes_out;
   {
     std::lock_guard lock{_mutex};
     for (auto const& a : _aborts) {
-      for (rank_t peer = 0; peer < e.fab.world_size(); ++peer) {
-        if (peer != e.fab.rank()) { notes_out.emplace_back(peer, encode(a)); }
+      for (worker_t peer = 0; peer < e.fab.world_size(); ++peer) {
+        if (peer != e.fab.worker()) { notes_out.emplace_back(peer, encode(a)); }
       }
     }
     _aborts.clear();
-    for (rank_t peer = 0; peer < e.queues.size(); ++peer) {
+    for (worker_t peer = 0; peer < e.queues.size(); ++peer) {
       for (auto const& q : e.queues[peer]) {
         if (!q.out) { notes_out.emplace_back(peer, encode(end_message{q.stream, q.batch})); }
       }
@@ -763,9 +770,9 @@ void transport::run()
       e.fab.notify(peer, std::move(note));
     } catch (std::exception const& ex) {
       SIRIUS_LOG_WARN(
-        "exchange: could not send rank {} an end or abort at shutdown: {}", peer, ex.what());
+        "exchange: could not send worker {} an end or abort at shutdown: {}", peer, ex.what());
     } catch (...) {
-      SIRIUS_LOG_WARN("exchange: could not send rank {} an end or abort at shutdown", peer);
+      SIRIUS_LOG_WARN("exchange: could not send worker {} an end or abort at shutdown", peer);
     }
   }
 }

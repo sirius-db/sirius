@@ -492,7 +492,7 @@ TEST_CASE("Evenly partition basic with num partitions larger than input size",
 TEST_CASE("Hash partition after a partitioning with the same seed leaves buckets empty",
           "[operator][hash_partition]")
 {
-  // An exchange routes rows to 2 ranks; PARTITION then splits one rank's share into 4.
+  // An exchange routes rows to 2 workers; PARTITION then splits one worker's share into 4.
   auto* mem_space                                        = get_shared_mem_space();
   std::vector<cudf::data_type> column_types              = {cudf::data_type{cudf::type_id::INT64},
                                                             cudf::data_type{cudf::type_id::INT32}};
@@ -501,16 +501,16 @@ TEST_CASE("Hash partition after a partitioning with the same seed leaves buckets
   auto input_batch = create_batch_with_random_data(4000, column_types, ranges, *mem_space);
 
   auto count_empty_buckets = [&](uint32_t exchange_seed) {
-    std::shared_ptr<data_batch> rank_share;
+    std::shared_ptr<data_batch> worker_share;
     {
-      auto ro    = input_batch->to_read_only();
-      rank_share = gpu_partition_impl::hash_partition(
+      auto ro      = input_batch->to_read_only();
+      worker_share = gpu_partition_impl::hash_partition(
         ro, {0}, {}, 2, cudf::get_default_stream(), *mem_space, {}, exchange_seed)[0];
     }
-    auto ro = rank_share->to_read_only();
+    auto ro = worker_share->to_read_only();
     auto buckets =
       gpu_partition_impl::hash_partition(ro, {0}, 4, cudf::get_default_stream(), *mem_space);
-    validate_hash_partition(*rank_share, buckets, 4);
+    validate_hash_partition(*worker_share, buckets, 4);
     int empty = 0;
     for (auto const& bucket : buckets) {
       if (sirius::get_cudf_table_view(*bucket).num_rows() == 0) { ++empty; }
@@ -518,7 +518,7 @@ TEST_CASE("Hash partition after a partitioning with the same seed leaves buckets
     return empty;
   };
 
-  // Same seed: a rank's rows all share one parity of hash % 2, and hash % 4 keeps that parity, so
+  // Same seed: a worker's rows all share one parity of hash % 2, and hash % 4 keeps that parity, so
   // 2 of the 4 buckets stay empty.
   CHECK(count_empty_buckets(cudf::DEFAULT_HASH_SEED) == 2);
   CHECK(count_empty_buckets(sirius::op::exchange_spec::default_hash_seed) == 0);

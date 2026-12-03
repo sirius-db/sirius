@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sirius {
@@ -50,7 +51,7 @@ class distributed_session {
   /// here and in from() is one that service() refuses a change to.
   struct settings {
     std::vector<std::string> peers;
-    std::uint32_t rank = 0;
+    std::uint32_t worker = 0;
     exchange::host_staging host_staging{};
     bool operator==(settings const&) const = default;
 
@@ -79,12 +80,15 @@ class distributed_session {
   void set_service_for_testing(std::shared_ptr<exchange_service> service);
 
   /**
-   * @brief Numbers a distributed query of connection @p connection, from 1. Every rank runs the
+   * @brief Numbers a distributed query of connection @p connection, from 1. Every worker runs the
    * same statements, so the same query gets the same number, and its exchanges the same stream
    * ids. That holds for one statement stream only, so one connection per process runs them.
-   * @throws sirius::invalid_input_exception when another connection already runs them.
+   * @param assigned Nonzero: the number to use, chosen by whoever sends every worker its
+   * statements. The numbers skipped are retired at once, or when the exchange connects.
+   * @throws sirius::invalid_input_exception when another connection already runs them, or when
+   * @p assigned does not exceed the last number used.
    */
-  [[nodiscard]] std::uint64_t next_query(std::uint64_t connection);
+  [[nodiscard]] std::uint64_t next_query(std::uint64_t connection, std::uint64_t assigned = 0);
 
   /// Connection @p connection is closing: the next to number a query takes over, and the
   /// numbering continues.
@@ -102,7 +106,7 @@ class distributed_session {
   /// Window @p window's query failed with @p error: every peer's run of it fails too.
   void abort(std::uint64_t window, std::exception_ptr const& error) noexcept;
 
-  /// Window @p window failed to begin with @p error: aborts its query on every rank, retires it
+  /// Window @p window failed to begin with @p error: aborts its query on every worker, retires it
   /// here and unties the window. The destructor of a scope that failed to begin does not run, so
   /// nothing else would.
   void fail_window_begin(std::uint64_t window, std::exception_ptr const& error) noexcept;
@@ -120,6 +124,8 @@ class distributed_session {
   std::shared_ptr<exchange_service> _service;
   std::optional<settings> _settings;
   std::uint64_t _queries = 0;
+  /// Numbers skipped before the exchange connected (first, last), retired once it does.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> _skipped_before_connect;
   /// The connection that runs this process's distributed queries.
   std::optional<std::uint64_t> _connection;
   /// Each open execution window's distributed query. A window may retire while another

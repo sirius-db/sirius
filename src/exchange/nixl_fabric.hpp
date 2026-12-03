@@ -38,7 +38,7 @@ namespace sirius::exchange {
 /**
  * @brief The fabric over NIXL's UCX backend.
  *
- * Each rank runs a NIXL agent whose listener thread serves its metadata on its own port. The
+ * Each worker runs a NIXL agent whose listener thread serves its metadata on its own port. The
  * constructor registers both rings, fetches every peer's metadata from that peer's listener, and
  * trades a hello notification with each peer giving its receive ring's address, size and device.
  * It returns once every peer has answered, so the transport starts with every peer reachable.
@@ -47,7 +47,7 @@ namespace sirius::exchange {
  *
  * **Host staging.** UCX moves GPU memory between processes with `cuda_ipc`, which needs peer
  * access between the two GPUs. Without it (GPUs under different PCIe switches on many hosts) UCX
- * falls back to a far slower path. A rank therefore also keeps a pinned host mirror of its
+ * falls back to a far slower path. A worker therefore also keeps a pinned host mirror of its
  * receive ring in POSIX shared memory, when NVML reports a GPU on its host without peer access to
  * its own (or staging is always). A write to a peer whose GPU this GPU cannot reach directly
  * is a device-to-host copy into that peer's mirror, followed by a notification naming the bytes;
@@ -59,8 +59,8 @@ class nixl_fabric : public fabric {
   using host_staging = exchange::host_staging;
 
   struct config {
-    rank_t rank{0};
-    /// "host:port" of every rank's listener, indexed by rank; its size is the world size.
+    worker_t worker{0};
+    /// "host:port" of every worker's listener, indexed by worker; its size is the world size.
     std::vector<std::string> peers;
     std::chrono::milliseconds connect_timeout{std::chrono::minutes{2}};
     host_staging staging{host_staging::automatic};
@@ -76,23 +76,23 @@ class nixl_fabric : public fabric {
   nixl_fabric(nixl_fabric const&)            = delete;
   nixl_fabric& operator=(nixl_fabric const&) = delete;
 
-  [[nodiscard]] rank_t rank() const noexcept override { return _rank; }
-  [[nodiscard]] rank_t world_size() const noexcept override
+  [[nodiscard]] worker_t worker() const noexcept override { return _worker; }
+  [[nodiscard]] worker_t world_size() const noexcept override
   {
-    return static_cast<rank_t>(_peers.size());
+    return static_cast<worker_t>(_peers.size());
   }
 
-  [[nodiscard]] std::uint64_t write(rank_t peer,
+  [[nodiscard]] std::uint64_t write(worker_t peer,
                                     std::size_t src,
                                     std::size_t dst,
                                     std::size_t bytes,
                                     std::string notification) override;
   [[nodiscard]] write_status status(std::uint64_t id) override;
-  void notify(rank_t peer, std::string notification) override;
+  void notify(worker_t peer, std::string notification) override;
   void poll(std::vector<fabric_notification>& out) override;
 
   /// Whether writes to @p peer go through its host mirror rather than NIXL.
-  [[nodiscard]] bool host_staged(rank_t peer) const { return _peers.at(peer).staged; }
+  [[nodiscard]] bool host_staged(worker_t peer) const { return _peers.at(peer).staged; }
 
  private:
   struct peer {
@@ -113,19 +113,19 @@ class nixl_fabric : public fabric {
   /// A host-staged write: its device-to-host copy, then the notification that says it landed.
   struct staged_write {
     CUevent_st* copied;
-    rank_t peer;
+    worker_t peer;
     std::string notification;
   };
 
   /// A peer's host-staged write being copied into the receive ring; its notification waits.
   struct landing {
     CUevent_st* copied;
-    rank_t from;
+    worker_t from;
     std::string notification;
   };
 
-  /// Maps rank @p r's receive mirror and registers it with CUDA.
-  void map_mirror(rank_t r);
+  /// Maps worker @p r's receive mirror and registers it with CUDA.
+  void map_mirror(worker_t r);
   CUevent_st* take_event();
   /// Frees what the constructor acquired so far: for the destructor, and a constructor that
   /// throws.
@@ -135,19 +135,19 @@ class nixl_fabric : public fabric {
   /// write's copy into the receive ring (its notification waits in _landings).
   void receive();
 
-  rank_t _rank;
+  worker_t _worker;
   frame_ring& _send;
   frame_ring& _recv;
   int _device{0};
   std::vector<peer> _peers;
-  std::unordered_map<std::string, rank_t> _rank_of;
+  std::unordered_map<std::string, worker_t> _worker_of;
   std::unique_ptr<nixlAgent> _agent;
   nixlBackendH* _backend{nullptr};
   std::map<std::uint64_t, nixlXferReqH*> _writes;
   std::uint64_t _next_write{1};
   std::vector<fabric_notification> _backlog;
 
-  /// This rank's receive mirror (null with host_staging::never) and its shared-memory name.
+  /// This worker's receive mirror (null with host_staging::never) and its shared-memory name.
   std::byte* _mirror{nullptr};
   std::string _mirror_name;
   CUstream_st* _d2h{nullptr};

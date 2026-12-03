@@ -116,7 +116,7 @@ std::vector<duckdb::LogicalGet const*> expected_probe_targets(
   if (join.children.size() != 2 || !probe_filter_join_type_admissible(join.join_type)) {
     return targets;
   }
-  // Each rank builds from its share of the rows, so the run-time check on the join that relies on
+  // Each worker builds from its share of the rows, so the run-time check on the join that relies on
   // the prediction has no row count to compare with.
   if (params.distributed()) { return targets; }
   bool const right_family = join.join_type == duckdb::JoinType::RIGHT_SEMI ||

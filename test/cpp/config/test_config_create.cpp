@@ -246,7 +246,7 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.mark", o.mark_join_build_switch_ratio)(
     "op.distinct", o.enable_runtime_distinct_build_probe)("op.df", o.enable_dynamic_filter)(
     "op.df_multi", o.enable_dynamic_filter_multi_partition)("op.peers", o.exchange_peers)(
-    "op.rank", o.exchange_rank)("op.staging", o.exchange_host_staging)(
+    "op.worker", o.exchange_worker)("op.staging", o.exchange_host_staging)(
     "op.df_zone", o.enable_dynamic_zone_map_filter)("op.df_rg_prune",
                                                     o.enable_dynamic_filter_row_group_pruning)(
     "op.df_cover", o.dynamic_filter_domain_coverage_threshold)(
