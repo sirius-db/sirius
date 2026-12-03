@@ -65,6 +65,7 @@
 
 #include <catch.hpp>
 #include <duckdb/catalog/catalog.hpp>
+#include <duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp>
 #include <duckdb/common/vector_operations/unary_executor.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/main/config.hpp>
@@ -102,6 +103,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -416,40 +418,171 @@ class admission_target_guard {
   uint64_t _original = 0;
 };
 
-struct plan_tree_shape_fixture {
-  plan_tree_shape_fixture()
+/// The file database that the sections of one test case share: Sirius loaded with minimal.yaml,
+/// and the base tables. Opening it starts a whole SiriusContext, which the cases only plan against.
+class plan_tree_shape_database {
+ public:
+  plan_tree_shape_database()
   {
     auto cfg = std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "config" / "data" /
                "minimal.yaml";
-    db  = sirius::test::open_sirius_db(_db_path.path().c_str(), cfg);
-    con = std::make_unique<Connection>(*db);
+    _db = sirius::test::open_sirius_db(_db_path.path().c_str(), cfg);
+    {
+      Connection builder(*_db);
 
-    // big_left is larger so the optimizer keeps small_right as the build side.
-    con->Query("CREATE TABLE big_left (id INTEGER, val INTEGER)");
-    con->Query(
-      "INSERT INTO big_left VALUES (0,0),(1,3),(2,6),(3,9),(4,12),(5,15),(6,18),(7,21),(8,24),"
-      "(9,27),(10,30),(11,33),(12,36),(13,39),(14,42),(15,45),(16,48),(17,51),(18,54),(19,57)");
-    con->Query("CREATE TABLE small_right (rid INTEGER, other INTEGER)");
-    con->Query("INSERT INTO small_right VALUES (0, 0), (1, 1)");
-    con->Query("CREATE TABLE decimal_values (amount DECIMAL(15,2))");
-    con->Query("INSERT INTO decimal_values VALUES (1.00), (2.50), (3.75)");
+      // big_left is larger so the optimizer keeps small_right as the build side.
+      builder.Query("CREATE TABLE big_left (id INTEGER, val INTEGER)");
+      builder.Query(
+        "INSERT INTO big_left VALUES (0,0),(1,3),(2,6),(3,9),(4,12),(5,15),(6,18),(7,21),(8,24),"
+        "(9,27),(10,30),(11,33),(12,36),(13,39),(14,42),(15,45),(16,48),(17,51),(18,54),(19,57)");
+      builder.Query("CREATE TABLE small_right (rid INTEGER, other INTEGER)");
+      builder.Query("INSERT INTO small_right VALUES (0, 0), (1, 1)");
+      builder.Query("CREATE TABLE decimal_values (amount DECIMAL(15,2))");
+      builder.Query("INSERT INTO decimal_values VALUES (1.00), (2.50), (3.75)");
 
-    // Complete a left-deep join whose outer probe key comes from the inner build side.
-    con->Query("CREATE TABLE small_c (ckey INTEGER, cother INTEGER)");
-    con->Query("INSERT INTO small_c VALUES (0, 0), (1, 1)");
+      // Complete a left-deep join whose outer probe key comes from the inner build side.
+      builder.Query("CREATE TABLE small_c (ckey INTEGER, cother INTEGER)");
+      builder.Query("INSERT INTO small_c VALUES (0, 0), (1, 1)");
 
-    // parts/items carry TPC-H q17's shape: a correlated aggregate over the fact side of a
-    // filtered join, with 20 items per part. The filter on the outer rows keeps DuckDB's delim
-    // CTE in the plan.
-    con->Query("CREATE TABLE parts (pk INTEGER, pname VARCHAR)");
-    con->Query("INSERT INTO parts SELECT range, concat('p', range % 3) FROM range(500)");
-    con->Query("CREATE TABLE items (fk INTEGER, qty INTEGER)");
-    con->Query("INSERT INTO items SELECT range % 500, range * 7 % 23 FROM range(10000)");
+      // parts/items carry TPC-H q17's shape: a correlated aggregate over the fact side of a
+      // filtered join, with 20 items per part. The filter on the outer rows keeps DuckDB's delim
+      // CTE in the plan.
+      builder.Query("CREATE TABLE parts (pk INTEGER, pname VARCHAR)");
+      builder.Query("INSERT INTO parts SELECT range, concat('p', range % 3) FROM range(500)");
+      builder.Query("CREATE TABLE items (fk INTEGER, qty INTEGER)");
+      builder.Query("INSERT INTO items SELECT range % 500, range * 7 % 23 FROM range(10000)");
+    }
+    _built_state = database_wide_state();
   }
 
-  // Declared before db/con so the backing file outlives the database.
+  DuckDB& db() { return *_db; }
+  const std::string& path() const { return _db_path.path(); }
+
+  /// Runs `set_up` in one transaction on a connection of its own, unless a set-up of that name
+  /// has already committed in this database.
+  template <typename SetUp>
+  void once(const std::string& name, const SetUp& set_up)
+  {
+    if (_set_ups.contains(name)) { return; }
+    Connection builder(*_db);
+    builder.BeginTransaction();
+    set_up(builder);
+    builder.Commit();
+    _set_ups.insert(name);
+  }
+
+  void use_up() { _used_up = true; }
+  bool used_up() const { return _used_up; }
+
+  /// Names what a section left behind for the next one without using up the database; empty when
+  /// the database-wide state is as it was built.
+  std::string leaked_state()
+  {
+    auto const now = database_wide_state();
+    std::string leaked;
+    for (std::size_t i = 0; i < now.size(); ++i) {
+      if (now[i] != _built_state[i]) {
+        leaked +=
+          now[i].first + " was " + _built_state[i].second + " and is " + now[i].second + ". ";
+      }
+    }
+    return leaked;
+  }
+
+ private:
+  using named_values = std::vector<std::pair<std::string, std::string>>;
+
+  /// The state that every connection of the database sees and that this file's cases write.
+  named_values database_wide_state()
+  {
+    Connection probe(*_db);
+    std::string disabled_optimizers;
+    for (auto const optimizer : DBConfig::GetConfig(*_db->instance).options.disabled_optimizers) {
+      disabled_optimizers += OptimizerTypeToString(optimizer) + " ";
+    }
+    auto const sirius = probe.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    auto const params =
+      sirius ? sirius->get_config().get_operator_params() : sirius::operator_params{};
+    idx_t overloads = 0;
+    probe.context->RunFunctionInTransaction([&] {
+      auto& catalog = Catalog::GetSystemCatalog(*probe.context);
+      overloads =
+        catalog
+          .GetEntry<ScalarFunctionCatalogEntry>(
+            *probe.context, QualifiedName(catalog.GetName(), DEFAULT_SCHEMA, "create_sort_key"))
+          .functions.Size();
+    });
+    return {{"default_collation",
+             "'" + duckdb::Settings::Get<duckdb::DefaultCollationSetting>(*_db->instance) + "'"},
+            {"disabled_optimizers", "[ " + disabled_optimizers + "]"},
+            {"enable_dynamic_filter", std::to_string(params.enable_dynamic_filter)},
+            {"admission_bytes_per_gpu", std::to_string(params.admission_bytes_per_gpu)},
+            {"the number of create_sort_key overloads", std::to_string(overloads)}};
+  }
+
+  // Declared before the database so the backing file outlives it.
   scoped_temp_db_path _db_path;
-  std::unique_ptr<DuckDB> db;
+  std::unique_ptr<DuckDB> _db;
+  std::unordered_set<std::string> _set_ups;
+  bool _used_up = false;
+  named_values _built_state;
+};
+
+std::unique_ptr<plan_tree_shape_database> g_case_database;
+
+plan_tree_shape_database& case_database()
+{
+  if (!g_case_database) { g_case_database = std::make_unique<plan_tree_shape_database>(); }
+  return *g_case_database;
+}
+
+/// Closes the case database when its test case ends: the next case, of any file, starts with no
+/// SiriusContext of this file alive.
+struct plan_tree_shape_database_listener : Catch::EventListenerBase {
+  using EventListenerBase::EventListenerBase;
+
+  void testCaseEnded(Catch::TestCaseStats const&) override { g_case_database.reset(); }
+};
+
+CATCH_REGISTER_LISTENER(plan_tree_shape_database_listener)
+
+struct plan_tree_shape_fixture {
+  plan_tree_shape_fixture()
+  {
+    if (auto leak = case_database().leaked_state(); !leak.empty()) {
+      // Dropped first, so this section and the later ones run on a clean database and the leak is
+      // reported once.
+      g_case_database.reset();
+      FAIL_CHECK(
+        "an earlier section of this test case changed database-wide state without "
+        "use_up_database(): "
+        << leak);
+    }
+    // No statement runs on `con` before the case body. A connection copies the shared operator
+    // options at its first plan, so dynamic_filter_switch_guard and admission_target_guard take
+    // effect in a section only when they are set before that.
+    con = std::make_unique<Connection>(case_database().db());
+  }
+
+  ~plan_tree_shape_fixture()
+  {
+    con.reset();
+    if (g_case_database && g_case_database->used_up()) { g_case_database.reset(); }
+  }
+
+  const std::string& db_path() const { return case_database().path(); }
+
+  /// Tables that every section of a case reads are created by the first section that asks.
+  template <typename SetUp>
+  void once(const std::string& name, const SetUp& set_up)
+  {
+    case_database().once(name, set_up);
+  }
+
+  /// For a section that changes state every connection of the database sees (a GLOBAL setting,
+  /// the system catalog): call it before the change, and the next section gets a new database.
+  void use_up_database() { case_database().use_up(); }
+
   std::unique_ptr<Connection> con;
 };
 
@@ -1773,7 +1906,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - on native tables it matches DuckDB's own filter dependency",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  create_domain_filter_tables(*con);
+  once("domain filter tables", create_domain_filter_tables);
   auto const sql = GENERATE(from_range(native_delim_cte_queries()));
   INFO(sql);
   auto plan = bind_unoptimized(*con, sql);
@@ -1801,7 +1934,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - Parquet scans are proven although DuckDB records nothing",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  scoped_file_removal const parquet{_db_path.path() + ".items.parquet"};
+  scoped_file_removal const parquet{db_path() + ".items.parquet"};
   REQUIRE_FALSE(con->Query("COPY items TO '" + parquet.path + "' (FORMAT parquet)")->HasError());
   auto plan = bind_unoptimized(*con,
                                "SELECT i.fk FROM read_parquet('" + parquet.path +
@@ -1837,15 +1970,17 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - user CTEs named like DuckDB's delim CTEs are not proven",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  REQUIRE_FALSE(con
-                  ->Query("CREATE TABLE t1 AS SELECT (i % 1000)::INTEGER AS b, i::INTEGER AS x "
-                          "FROM range(20000) t(i)")
-                  ->HasError());
-  REQUIRE_FALSE(
-    con
-      ->Query(
-        "CREATE TABLE t3 AS SELECT i::INTEGER AS b, (i % 4)::INTEGER AS g FROM range(10) t(i)")
-      ->HasError());
+  once("t1 and t3", [](Connection& builder) {
+    REQUIRE_FALSE(builder
+                    .Query("CREATE TABLE t1 AS SELECT (i % 1000)::INTEGER AS b, i::INTEGER AS x "
+                           "FROM range(20000) t(i)")
+                    ->HasError());
+    REQUIRE_FALSE(
+      builder
+        .Query(
+          "CREATE TABLE t3 AS SELECT i::INTEGER AS b, (i % 4)::INTEGER AS g FROM range(10) t(i)")
+        ->HasError());
+  });
   auto const sql = GENERATE(from_range(named_like_delim_cte_queries()));
   INFO(sql);
   auto plan = bind_unoptimized(*con, sql);
@@ -1866,7 +2001,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - a delim CTE named off its own table index is not proven",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  create_domain_filter_tables(*con);
+  once("domain filter tables", create_domain_filter_tables);
   bool const rename_dedup = GENERATE(false, true);
   INFO((rename_dedup ? "dedup CTE renamed" : "delim CTE renamed"));
   auto plan = bind_unoptimized(*con, native_delim_cte_queries().front());
@@ -1885,7 +2020,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - DuckDB gets back exactly its own filter dependency",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  create_domain_filter_tables(*con);
+  once("domain filter tables", create_domain_filter_tables);
   auto const sql = GENERATE(from_range(native_delim_cte_queries()));
   INFO(sql);
   auto plan = bind_unoptimized(*con, sql);
@@ -1927,7 +2062,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                  "delim CTE proof - DuckDB's pushes into delim CTEs survive loading Sirius",
                  "[plan_tree_shape][isolated_context][delim_cte_proof]")
 {
-  create_domain_filter_tables(*con);
+  once("domain filter tables", create_domain_filter_tables);
   auto const gpu_execution = GENERATE(true, false);
   INFO("gpu_execution: " << gpu_execution);
   sirius::test::scoped_sirius_setting gpu(*con, "gpu_execution", gpu_execution);
@@ -2096,21 +2231,32 @@ TEST_CASE_METHOD(
   bool const enable_accumulation = GENERATE(false, true);
   bool const probe_not_null      = GENERATE(false, true);
   CAPTURE(join_type, key_type, enable_accumulation, probe_not_null);
-  REQUIRE_FALSE(
-    con->Query("CREATE TABLE right_probe(k " + key_type + (probe_not_null ? " NOT NULL" : "") + ")")
-      ->HasError());
-  REQUIRE_FALSE(con->Query("INSERT INTO right_probe SELECT range FROM range(20)")->HasError());
-  REQUIRE_FALSE(
-    con->Query("CREATE TABLE right_build(k " + key_type + ", keep INTEGER)")->HasError());
-  REQUIRE_FALSE(con->Query("INSERT INTO right_build VALUES (0,0), (1,1), (NULL,0)")->HasError());
+  // The tables' schema follows the generated values, so each variant has a table of its own.
+  std::string const probe_table = "right_probe_" + key_type + (probe_not_null ? "_not_null" : "");
+  std::string const build_table = "right_build_" + key_type;
+  once(probe_table, [&](Connection& builder) {
+    REQUIRE_FALSE(builder
+                    .Query("CREATE TABLE " + probe_table + "(k " + key_type +
+                           (probe_not_null ? " NOT NULL" : "") + ")")
+                    ->HasError());
+    REQUIRE_FALSE(
+      builder.Query("INSERT INTO " + probe_table + " SELECT range FROM range(20)")->HasError());
+  });
+  once(build_table, [&](Connection& builder) {
+    REQUIRE_FALSE(
+      builder.Query("CREATE TABLE " + build_table + "(k " + key_type + ", keep INTEGER)")
+        ->HasError());
+    REQUIRE_FALSE(
+      builder.Query("INSERT INTO " + build_table + " VALUES (0,0), (1,1), (NULL,0)")->HasError());
+  });
 
   dynamic_filter_switch_guard switch_on(*con, /*enabled=*/true);
   sirius::test::scoped_sirius_setting accumulation(
     *con, "enable_dynamic_filter_multi_partition", enable_accumulation);
-  auto plan = generate_sirius_plan(*con,
-                                   "SELECT r.k FROM right_build r " + join_type +
-                                     " JOIN right_probe l ON r.k IS NOT DISTINCT FROM l.k "
-                                     "WHERE r.keep = 0");
+  auto plan =
+    generate_sirius_plan(*con,
+                         "SELECT r.k FROM " + build_table + " r " + join_type + " JOIN " +
+                           probe_table + " l ON r.k IS NOT DISTINCT FROM l.k WHERE r.keep = 0");
   INFO(tree_to_string(plan.get()));
 
   auto joins = collect(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
@@ -2898,8 +3044,9 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     // collation case runs the same shape but can only watch the fallback counter, which every guard
     // moves, so this is where that arm's message is pinned.
     //
-    // default_collation is GLOBAL_DEFAULT-scoped, but Catch2 rebuilds the fixture -- and with it
-    // the DuckDB instance -- for every leaf section, so the setting dies with this section.
+    // default_collation is GLOBAL_DEFAULT-scoped: every connection of the DuckDB instance reads it,
+    // so the setting has to die with the instance, which this section uses up.
+    use_up_database();
     auto collate = con->Query("SET default_collation = 'nocase'");
     REQUIRE(collate);
     REQUIRE_FALSE(collate->HasError());
@@ -2912,6 +3059,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   {
     // Target 0 reads child column 1 and target 1 is the collated call, so the uncovered output
     // column 0 shares an index with a target that is a plain reference.
+    use_up_database();
     auto collate = con->Query("SET default_collation = 'nocase'");
     REQUIRE(collate);
     REQUIRE_FALSE(collate->HasError());
@@ -3016,6 +3164,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   // `val` where the overload ranks by -val.
   SECTION("an ordered FIRST over a registered create_sort_key overload is refused")
   {
+    // The system catalog belongs to the DuckDB instance, so the overload has to go with it.
+    use_up_database();
     con->context->RunFunctionInTransaction([&]() {
       ScalarFunction negated_key(
         "create_sort_key",
@@ -4105,12 +4255,14 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   std::string const nested_join = GENERATE("INNER", "LEFT", "RIGHT", "FULL OUTER");
   bool const key_from_left      = GENERATE(false, true);
   CAPTURE(nested_join, key_from_left);
-  REQUIRE_FALSE(con->Query("CREATE TABLE rf_a(id INTEGER, k INTEGER)")->HasError());
-  REQUIRE_FALSE(con->Query("INSERT INTO rf_a VALUES (1,7),(2,NULL)")->HasError());
-  REQUIRE_FALSE(con->Query("CREATE TABLE rf_b(id INTEGER, k INTEGER)")->HasError());
-  REQUIRE_FALSE(con->Query("INSERT INTO rf_b VALUES (1,7),(3,NULL)")->HasError());
-  REQUIRE_FALSE(con->Query("CREATE TABLE rf_keys(k INTEGER, keep INTEGER)")->HasError());
-  REQUIRE_FALSE(con->Query("INSERT INTO rf_keys VALUES (NULL,1),(10,1),(7,0)")->HasError());
+  once("rf_a, rf_b and rf_keys", [](Connection& builder) {
+    REQUIRE_FALSE(builder.Query("CREATE TABLE rf_a(id INTEGER, k INTEGER)")->HasError());
+    REQUIRE_FALSE(builder.Query("INSERT INTO rf_a VALUES (1,7),(2,NULL)")->HasError());
+    REQUIRE_FALSE(builder.Query("CREATE TABLE rf_b(id INTEGER, k INTEGER)")->HasError());
+    REQUIRE_FALSE(builder.Query("INSERT INTO rf_b VALUES (1,7),(3,NULL)")->HasError());
+    REQUIRE_FALSE(builder.Query("CREATE TABLE rf_keys(k INTEGER, keep INTEGER)")->HasError());
+    REQUIRE_FALSE(builder.Query("INSERT INTO rf_keys VALUES (NULL,1),(10,1),(7,0)")->HasError());
+  });
   dynamic_filter_switch_guard switch_on(*con, true);
   auto plan =
     generate_sirius_plan(*con,
