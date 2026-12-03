@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "exchange/distributed_session.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
@@ -23,6 +24,8 @@
 #include <utils/sirius_test_env.hpp>
 
 #include <memory>
+#include <optional>
+#include <string>
 #include <tuple>
 
 using window = duckdb::SiriusContext::StandaloneQueryScope;
@@ -100,6 +103,41 @@ TEST_CASE("a gateway-assigned query number is used and must increase", "[exchang
                   sirius::invalid_input_exception);
   // Without one, numbering continues after the assigned number.
   CHECK(ctx->next_distributed_query(*conn.context) == last + 11);
+}
+
+TEST_CASE("a distributed session keeps a plan description for the query of its number",
+          "[exchange][query_windows]")
+{
+  sirius::exchange::distributed_session session;
+  CHECK_FALSE(session.take_plan(5));
+  session.keep_plan(5, "five");
+  session.keep_plan(7, "seven");
+  // A gateway's numbers only rise: what was kept for a lower number is of a query that is past.
+  session.keep_plan(6, "six");
+  CHECK_FALSE(session.take_plan(5));
+  CHECK(session.take_plan(6) == std::optional<std::string>{"six"});
+  // Taken once: a statement that runs again is numbered again, and described again.
+  CHECK_FALSE(session.take_plan(6));
+  CHECK(session.take_plan(7) == std::optional<std::string>{"seven"});
+}
+
+TEST_CASE("sirius_worker_describe and sirius_worker_use_plan refuse what they cannot use",
+          "[exchange][query_windows]")
+{
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  auto conn        = sirius::test::g_integration_env->make_connection();
+  auto const error = [&](std::string const& sql) {
+    auto result = conn.Query(sql);
+    return result->HasError() ? result->GetError() : std::string{};
+  };
+  // No unit test connects a real exchange: this connection runs no distributed queries.
+  CHECK(error("FROM sirius_worker_describe('SELECT 1')").find("runs no distributed queries") !=
+        std::string::npos);
+  CHECK(error("FROM sirius_worker_use_plan(3, 'abc'::BLOB)").find("cut short") !=
+        std::string::npos);
+  CHECK(error("FROM sirius_worker_use_plan(0, ''::BLOB)").find("needs a query number") !=
+        std::string::npos);
 }
 
 TEST_CASE("sirius_worker_cancel interrupts the connection that holds the number, and no other",

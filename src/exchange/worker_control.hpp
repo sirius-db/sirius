@@ -36,7 +36,13 @@ namespace sirius::exchange {
 ///   (`sirius_distributed_query_id`), on whichever connection holds that number now, and fails
 ///   distributed query K on every worker. Called on another connection than the one that runs
 ///   the statement. A number that no connection holds is left alone, so a cancel that comes late
-///   does not end the next statement.
+///   does not end the next statement;
+/// - `sirius_worker_describe(sql)`: the decisions of the distributed plan of `sql`, as the calling
+///   connection would plan it for its workers, in one BLOB (`planner::plan_description`). Nothing
+///   runs, and no query is numbered;
+/// - `CALL sirius_worker_use_plan(K, description)`: keeps such a description for distributed
+///   query K. The planner of K then builds what it says and decides nothing: no all-gather of
+///   descriptions. A gateway describes a query on one worker and gives every worker the answer.
 void register_worker_control_functions(duckdb::DatabaseInstance& instance);
 
 /// Records that this process's exchange connected to its peers, or that it was set up as a

@@ -38,6 +38,8 @@
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/storage_manager.hpp"
+#include "exchange/distributed_session.hpp"
+#include "exchange/exchange_service.hpp"
 #include "expression/ast/utils.hpp"
 #include "expression/function_id.hpp"
 #include "helper/type_conversions.hpp"
@@ -383,10 +385,65 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       throw std::runtime_error(
         "[sirius_physical_plan_generator::build_parquet_table_info] No input files to scan");
     }
-    auto const listed_bytes = op_params.distributed()
-                                ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
-                                : std::vector<std::optional<std::uint64_t>>{};
-    assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    auto listed_bytes = op_params.distributed()
+                          ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
+                          : std::vector<std::optional<std::uint64_t>>{};
+    auto const lists =
+      op_params.distributed()
+        ? context.registered_state->Get<scan_lists_state>(scan_lists_state::kStateKey)
+        : nullptr;
+    try {
+      if (lists && lists->given) {
+        // Another worker described this plan: the scan takes that worker's list, which must have
+        // the files this worker bound, with the sizes that worker saw.
+        auto const described =
+          std::find_if(lists->given->begin(), lists->given->end(), [&](auto const& scan) {
+            return scan.files == resolved_file_paths;
+          });
+        if (described == lists->given->end()) {
+          throw sirius::invalid_input_exception(
+            "distributed execution: this worker lists other files for a scan than the plan's "
+            "description: {} files from {}. Every worker must see the same files",
+            resolved_file_paths.size(),
+            resolved_file_paths.front());
+        }
+        listed_bytes.assign(described->bytes.begin(), described->bytes.end());
+        // A remote list is described without sizes.
+        SIRIUS_LOG_INFO("distributed scan: {} files, their {} from the plan's description",
+                        resolved_file_paths.size(),
+                        described->bytes.empty() ? "list" : "sizes");
+      } else if (lists) {
+        // The sizes are asked for once, here: the list goes into this worker's description, and
+        // the split below takes the same sizes.
+        auto const listed =
+          std::ranges::count_if(listed_bytes, [](auto const& size) { return size.has_value(); });
+        auto bytes = local_file_bytes(resolved_file_paths, listed_bytes);
+        if (!bytes.empty()) {
+          SIRIUS_LOG_INFO(
+            "distributed scan: {} files, the size of {} from their listing", bytes.size(), listed);
+        }
+        listed_bytes.assign(bytes.begin(), bytes.end());
+        lists->lowered.push_back({resolved_file_paths, std::move(bytes)});
+      }
+      assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    } catch (sirius::invalid_input_exception const& e) {
+      // This worker's file list is not the one of the plan's description, or a file cannot be
+      // sized. The other workers may already wait for this worker, in the all-gather of
+      // descriptions or, with a description they were given, for its rows; and this worker
+      // never numbers the query, so nothing else would tell them.
+      auto const sirius_ctx =
+        op_params.distributed_query_id != 0
+          ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+          : nullptr;
+      if (sirius_ctx) {
+        try {
+          sirius_ctx->get_exchange_service(op_params)->abort(op_params.distributed_query_id,
+                                                             e.what());
+        } catch (...) {  // best effort: the failure itself goes on
+        }
+      }
+      throw;
+    }
   }
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
@@ -2465,6 +2522,34 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
   if (contract_provenance.injections.pause_after_certify_ms)
     std::this_thread::sleep_for(
       std::chrono::milliseconds{contract_provenance.injections.pause_after_certify_ms});
+  // A description that another worker made of this query (sirius_worker_use_plan): this worker
+  // then builds what it says. A worker that only describes numbers no query.
+  std::optional<plan_description> given;
+  if (op_params.distributed() && !describe_into && op_params.distributed_query_id != 0 &&
+      sirius_ctx) {
+    if (auto* session = sirius_ctx->distributed()) {
+      if (auto const bytes = session->take_plan(op_params.distributed_query_id)) {
+        given = decode(*bytes);
+      }
+    }
+  }
+  // The scans' file lists, while the scans are lowered.
+  struct scan_lists {
+    duckdb::ClientContext& context;
+    duckdb::shared_ptr<scan_lists_state> state;
+    scan_lists(duckdb::ClientContext& c, bool distributed) : context(c)
+    {
+      if (!distributed) { return; }
+      state = duckdb::make_shared_ptr<scan_lists_state>();
+      context.registered_state->Remove(scan_lists_state::kStateKey);
+      context.registered_state->Insert(scan_lists_state::kStateKey, state);
+    }
+    ~scan_lists()
+    {
+      if (state) { context.registered_state->Remove(scan_lists_state::kStateKey); }
+    }
+  } lists{context, op_params.distributed()};
+  if (lists.state && given) { lists.state->given = &given->scans; }
   prepare_scan_statement(*plan, op_params, context);
   insert_gpu_pipeline_operators_recursive(
     plan, op_params, context, sirius_ctx.get(), contract_provenance);
@@ -2478,6 +2563,14 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       throw sirius::internal_exception(
         "distributed execution: sirius_exchange_peers set on a connection without Sirius state");
     }
+    if (describe_into) {
+      // sirius_worker_describe: the decisions only. No query is numbered, and the plan is left
+      // without its exchanges, for the caller to drop.
+      *describe_into = describe_plan(
+        plan, op_params.exchange_peers.size(), op_params.distributed_sort_sample_bytes());
+      describe_into->scans = std::move(lists.state->lowered);
+      return;
+    }
     auto* gpu = sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
     sirius::planner::distribute_plan(
       plan,
@@ -2485,7 +2578,9 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       *gpu,
       sirius_ctx->next_distributed_query(context, op_params.distributed_query_id),
       sirius_ctx->get_query_lifecycle_registry(),
-      op_params.distributed_sort_sample_bytes());
+      op_params.distributed_sort_sample_bytes(),
+      std::move(lists.state->lowered),
+      given ? &*given : nullptr);
   }
 }
 

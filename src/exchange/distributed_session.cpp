@@ -228,6 +228,22 @@ void distributed_session::retire(std::uint64_t window)
   service->forget(query);
 }
 
+void distributed_session::keep_plan(std::uint64_t query, std::string description)
+{
+  std::lock_guard lock{_mutex};
+  _plans.erase(_plans.begin(), _plans.lower_bound(query));
+  _plans[query] = std::move(description);
+}
+
+std::optional<std::string> distributed_session::take_plan(std::uint64_t query)
+{
+  std::lock_guard lock{_mutex};
+  std::optional<std::string> kept;
+  if (auto const it = _plans.find(query); it != _plans.end()) { kept = std::move(it->second); }
+  _plans.erase(_plans.begin(), _plans.upper_bound(query));
+  return kept;
+}
+
 void distributed_session::shutdown()
 {
   // Plans can hold the service past this (a prepared statement), so dropping the reference

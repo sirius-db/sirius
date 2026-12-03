@@ -748,6 +748,82 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
   CHECK(distribute(plans, c, f, 8) == std::vector<std::string>(2));
 }
 
+TEST_CASE("a worker builds the description that another worker made, and compares nothing",
+          "[exchange][planner]")
+{
+  fixture f;
+  // Three workers: on two, a build as large as its probe is broadcast.
+  workers c(3, f.gpu());
+  auto const sql = "SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k";
+  // One worker describes. Describing changes nothing: the plan has no exchange after it.
+  auto described         = f.lowered(sql);
+  auto const description = sirius::planner::describe_plan(described, 3);
+  CHECK(find(*described, T::EXCHANGE_SINK) == nullptr);
+  CHECK(description.fingerprint == sirius::planner::plan_fingerprint(*described));
+  // Both sides of the join hashed, and the result gathered.
+  REQUIRE(description.joins.size() == 1);
+  CHECK_FALSE(description.joins[0].broadcast);
+  CHECK(description.exchanges.size() == 3);
+  // Its bytes are what a gateway carries to the other workers.
+  auto const given = sirius::planner::decode(sirius::planner::encode(description));
+
+  // Worker 1 alone builds it. Without a description it would wait here for worker 0's, in the
+  // all-gather: with one it waits for nobody.
+  auto built = f.lowered(sql);
+  sirius::planner::distribute_plan(built, c.all[1].service, f.gpu(), 7, c.lifecycle, 0, {}, &given);
+  auto* join = find(*built, T::HASH_JOIN);
+  REQUIRE(join);
+  auto [probe, build] = join_sides(*join);
+  for (auto* side : {probe, build}) {
+    REQUIRE(sink_below(*side));
+    CHECK(sink_below(*side)->spec().routing == exchange_spec::mode::hash);
+  }
+  // And it is what the workers build when each decides for itself.
+  auto plans = plan_on_every_worker(f, sql, 3);
+  REQUIRE(distribute(plans, c, f, 8) == std::vector<std::string>(3));
+  CHECK(sirius::planner::plan_fingerprint(*built) == sirius::planner::plan_fingerprint(*plans[1]));
+
+  SECTION("a description of another plan is refused, and the plan is left alone")
+  {
+    auto other = f.lowered("SELECT k FROM big");
+    CHECK_THROWS_WITH(sirius::planner::distribute_plan(
+                        other, c.all[1].service, f.gpu(), 9, c.lifecycle, 0, {}, &given),
+                      Catch::Matchers::ContainsSubstring("made for another plan"));
+    CHECK(find(*other, T::EXCHANGE_SINK) == nullptr);
+  }
+
+  SECTION("a description with a record too few is refused")
+  {
+    auto short_of_one = given;
+    short_of_one.exchanges.pop_back();
+    auto again = f.lowered(sql);
+    CHECK_THROWS_AS(sirius::planner::distribute_plan(
+                      again, c.all[1].service, f.gpu(), 10, c.lifecycle, 0, {}, &short_of_one),
+                    sirius::invalid_input_exception);
+  }
+
+  SECTION("a description with a record too many is refused")
+  {
+    auto one_more = given;
+    one_more.exchanges.push_back(one_more.exchanges.back());
+    auto again = f.lowered(sql);
+    CHECK_THROWS_WITH(sirius::planner::distribute_plan(
+                        again, c.all[1].service, f.gpu(), 9, c.lifecycle, 0, {}, &one_more),
+                      Catch::Matchers::ContainsSubstring("this worker's plan has no place for"));
+  }
+
+  SECTION("a description of this plan's operators that routes on another key is refused")
+  {
+    auto other_key = given;
+    other_key.exchanges.at(0).spec.key_columns.at(0) += 1;
+    auto again = f.lowered(sql);
+    CHECK_THROWS_WITH(
+      sirius::planner::distribute_plan(
+        again, c.all[1].service, f.gpu(), 9, c.lifecycle, 0, {}, &other_key),
+      Catch::Matchers::ContainsSubstring("exchange 0 of the plan's description is not the one"));
+  }
+}
+
 TEST_CASE("distribute_plan fails on every worker when the workers planned differently",
           "[exchange][planner]")
 {

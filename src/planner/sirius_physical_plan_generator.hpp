@@ -75,6 +75,8 @@ class Binder;
 
 namespace sirius::planner {
 
+struct plan_description;
+
 /// Rewrite nested decorrelated `[NOT] EXISTS (... WHERE t.k = outer.k AND t.x <> outer.x)`
 /// subqueries over the same table in the optimized, unresolved plan into one scan of `t`: the outer
 /// rows become a CTE, LEFT JOINed against `MIN(t.x), MAX(t.x) GROUP BY k` per subquery over `t`
@@ -320,6 +322,11 @@ class sirius_physical_plan_generator {
   //! Delim CTE reads whose rows may be restricted (see planner/delim_cte_proof.hpp). Null when the
   //! plan was not captured with proofs; then no read is treated as restrictable.
   std::shared_ptr<delim_cte_proofs const> cte_reader_proofs;
+
+  //! Set by sirius_worker_describe: a distributed plan is then only described into this, for
+  //! another worker to build (planner/distributed_plan.hpp). No query is numbered, and the plan
+  //! that create_plan returns has no exchanges.
+  plan_description* describe_into = nullptr;
 
   //! Base scans that joins above the operator being planned expect to bind a dynamic filter to
   //! (see expected_probe_targets). A join adds its own while it plans its probe side.

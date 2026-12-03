@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -124,6 +125,16 @@ class distributed_session {
   /// the batches it sent, then forgets the query's exchange state.
   void retire(std::uint64_t window);
 
+  /// Keeps the bytes of a plan description that another worker made for distributed query
+  /// @p query: this worker's planner then builds what it says, and decides and compares nothing
+  /// (`planner::instantiate_plan`). Descriptions of lower numbers are dropped: a gateway's numbers
+  /// only rise.
+  void keep_plan(std::uint64_t query, std::string description);
+
+  /// The description kept for @p query, which is taken out with those of lower numbers; none if
+  /// none was kept.
+  [[nodiscard]] std::optional<std::string> take_plan(std::uint64_t query);
+
   /// Stops the exchange; later queries find none. For SiriusContext::terminate().
   void shutdown();
 
@@ -140,6 +151,8 @@ class distributed_session {
   /// Each open execution window's distributed query. A window may retire while another
   /// connection's window runs, so it names its own.
   std::unordered_map<std::uint64_t, std::uint64_t> _by_window;
+  /// Plan descriptions kept for the queries of these numbers.
+  std::map<std::uint64_t, std::string> _plans;
 };
 
 }  // namespace sirius::exchange

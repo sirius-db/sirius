@@ -42,6 +42,7 @@
 #include "memory/resource_ref_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/topology_index.hpp"
+#include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
@@ -1428,6 +1429,108 @@ void SiriusContext::set_exchange_service_for_testing(
   std::shared_ptr<sirius::exchange::exchange_service> service)
 {
   distributed_session_for_use().set_service_for_testing(std::move(service));
+}
+
+namespace {
+
+// A statement is described as its run plans it, which is with GPU execution on: both optimizer
+// hooks and the S3 file system read the setting. The caller of sirius_worker_describe has it off,
+// to keep its own statement with DuckDB. The connection has its own setting back when this goes
+// out of scope.
+class scoped_gpu_execution {
+ public:
+  explicit scoped_gpu_execution(ClientContext& context) : context_(context)
+  {
+    auto& db_config = DBConfig::GetConfig(context);
+    optional_ptr<ConfigurationOption const> option;
+    index_   = db_config.TryGetSettingIndex("gpu_execution", option).GetIndex();
+    was_set_ = context.config.user_settings.IsSet(index_);
+    if (was_set_) {
+      context.config.user_settings.TryGetSetting(db_config.user_settings, index_, previous_);
+    }
+    context.config.user_settings.SetUserSetting(index_, Value::BOOLEAN(true));
+  }
+  ~scoped_gpu_execution()
+  {
+    if (was_set_) {
+      context_.config.user_settings.SetUserSetting(index_, previous_);
+    } else {
+      context_.config.user_settings.ClearSetting(index_);
+    }
+  }
+  scoped_gpu_execution(scoped_gpu_execution const&)            = delete;
+  scoped_gpu_execution& operator=(scoped_gpu_execution const&) = delete;
+
+ private:
+  ClientContext& context_;
+  idx_t index_ = 0;
+  Value previous_;
+  bool was_set_ = false;
+};
+
+}  // namespace
+
+std::string SiriusContext::describe_distributed_plan(ClientContext& context, std::string const& sql)
+{
+  if (!query_operator_options(context)->distributed()) {
+    throw InvalidInputException(
+      "sirius_worker_describe: this connection runs no distributed queries; "
+      "sirius_exchange_peers is not set on it");
+  }
+  auto const conn_state = get_sirius_connection_state(context);
+  scoped_gpu_execution const gpu_execution{context};
+  std::optional<SiriusConnectionState::nested_planning> nested;
+  if (conn_state) { nested.emplace(*conn_state); }
+  auto const plan_statement = [&] {
+    Parser parser(context);
+    parser.ParseQuery(sql);
+    if (parser.statements.size() != 1) {
+      throw InvalidInputException(
+        "sirius_worker_describe takes one statement, and this text holds %d",
+        parser.statements.size());
+    }
+    Planner planner(context);
+    planner.CreatePlan(std::move(parser.statements[0]));
+    Optimizer optimizer(*planner.binder, context);
+    return optimizer.Optimize(std::move(planner.plan));
+  };
+  // As OnFinalizePrepare gets the plan of a statement that runs: the one the optimizer hook
+  // captured while DuckDB planned the statement, else the statement planned again from its text.
+  unique_ptr<LogicalOperator> logical_plan;
+  std::shared_ptr<sirius::planner::delim_cte_proofs const> cte_reader_proofs;
+  if (conn_state) {
+    plan_statement();
+    if (conn_state->attempt_declined()) {
+      throw InvalidInputException(
+        "sirius_worker_describe: this connection leaves the statement to DuckDB");
+    }
+    logical_plan = conn_state->take_captured_plan_if_current();
+    if (logical_plan) {
+      cte_reader_proofs = conn_state->take_captured_cte_reader_proofs_if_current();
+    }
+  }
+  if (!logical_plan) {
+    InternalQueryGuard guard(context);  // suppress recursive optimizer hooks
+    logical_plan = plan_statement();
+  }
+  // The run lowers a copy of the plan, where the plan can be copied.
+  unique_ptr<LogicalOperator> copy;
+  try {
+    copy = sirius::transparent::copy_logical_plan(*logical_plan, context);
+  } catch (NotImplementedException&) {
+  }
+  SlotGuard plan_window(*this, context, sirius::exec::query_admission::access::planning);
+  auto planner = conn_state
+                   ? std::make_unique<sirius::planner::sirius_physical_plan_generator>(
+                       context,
+                       sirius::planner::scan_contract_provenance{std::nullopt,
+                                                                 conn_state->planning_generation()})
+                   : std::make_unique<sirius::planner::sirius_physical_plan_generator>(context);
+  sirius::planner::plan_description description;
+  planner->cte_reader_proofs = std::move(cte_reader_proofs);
+  planner->describe_into     = &description;
+  planner->create_plan(copy ? std::move(copy) : std::move(logical_plan));
+  return sirius::planner::encode(description);
 }
 
 void SiriusContext::adopt_distributed_query(ClientContext& context, uint64_t query)
