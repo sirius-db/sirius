@@ -117,6 +117,7 @@ def verify_inputs(path):
 
 def case_evidence(root):
     evidence = {}
+    seen_contexts = set()
     for name in ("gpu", "forced-cpu"):
         case = root / name
         files = {
@@ -135,13 +136,33 @@ def case_evidence(root):
             raise ValueError(
                 "Expected canonical per-case telemetry within the evidence directory"
             )
-        streams = sorted(telemetry.glob("*/*.ndjson"))
-        if not streams:
-            raise ValueError("No per-case telemetry streams")
-        evidence[name] = {
-            **files,
-            **{str(path.relative_to(root)): digest(path) for path in streams},
-        }
+        if telemetry in seen_contexts:
+            raise ValueError("Cases share a telemetry context")
+        seen_contexts.add(telemetry)
+        entities = ["Query", "Task"]
+        if name == "gpu":
+            entities += [
+                "Plan",
+                "Operator",
+                "ExecutorThread",
+                "ThreadGroup",
+                "GpuDevice",
+                "QueryGroup",
+                "Worker",
+                "Engine",
+                "DataBatch",
+            ]
+        for entity in entities:
+            streams = list((telemetry / entity).iterdir())
+            if len(streams) != 1 or streams[0].suffix != ".ndjson":
+                raise ValueError(f"Expected one {entity} telemetry stream for {name}")
+            stream = streams[0]
+            if stream.resolve(strict=True) != stream:
+                raise ValueError(
+                    f"Expected canonical {entity} telemetry stream for {name}"
+                )
+            files[str(stream.relative_to(root))] = digest(stream)
+        evidence[name] = files
     return evidence
 
 
@@ -378,6 +399,7 @@ def main(argv=None):
         interrupts.check()
         if args.input_receipt is not None:
             report["inputs"] = verify_inputs(args.input_receipt)
+            report["loaded_module_identity"] = "NOT RUN by this launcher"
             evidence = Path(os.environ["SIRIUS_PAIMON_E2E_ARTIFACTS"])
             if not evidence.is_absolute() or evidence.resolve(strict=True) != evidence:
                 raise ValueError("Expected canonical case evidence directory")

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -192,6 +193,26 @@ class E2ERunnerTests(unittest.TestCase):
             "    (root / telemetry / 'Query').mkdir(parents=True)\n"
             "    (root / telemetry / 'Query' / 'observed.ndjson').write_text('')\n"
         )
+        report = self.invoke(ending=ending, extra=extra, env=env, expected=1)
+        self.assertIn("Task", report["error"])
+        shutil.rmtree(artifacts)
+        artifacts.mkdir()
+        (self.attempt / "report.json").unlink()
+        ending += (
+            "    entities = ('Task', 'Plan', 'Operator', 'ExecutorThread', 'ThreadGroup', "
+            "'GpuDevice', 'QueryGroup', 'Worker', 'Engine', 'DataBatch')\n"
+            "    for entity in entities if role == 'gpu' else ('Task',):\n"
+            "        (root / telemetry / entity).mkdir()\n"
+            "        (root / telemetry / entity / 'observed.ndjson').write_text('')\n"
+        )
+        same_context = ending + (
+            "(root / 'forced-cpu' / 'telemetry-directory.txt').write_text('telemetry/gpu')\n"
+        )
+        report = self.invoke(ending=same_context, extra=extra, env=env, expected=1)
+        self.assertIn("Cases share a telemetry context", report["error"])
+        shutil.rmtree(artifacts)
+        artifacts.mkdir()
+        (self.attempt / "report.json").unlink()
         report = self.invoke(ending=ending, extra=extra, env=env)
         self.assertEqual(report["inputs"]["revisions"], pins["revisions"])
         self.assertEqual(report["inputs"]["artifacts"], pins["artifacts"])
