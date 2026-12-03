@@ -1315,6 +1315,14 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   // can attach to register its worker, and attaching starts no workers.
   if (!replay && answer_from_gateway(q.sql, out)) { return {}; }
   make_ready(context, replay);
+  if (!replay) {
+    std::optional<std::pair<uint32_t, int>> armed;
+    {
+      std::lock_guard lock{state_mutex_};
+      armed = std::exchange(armed_signal_, std::nullopt);
+    }
+    if (armed) { signal_worker(armed->first, armed->second); }
+  }
   {
     std::lock_guard lock{state_mutex_};
     q.number          = ++query_id_;
@@ -1533,6 +1541,7 @@ run_settings run_settings_of(ClientContext& context)
     std::min<uint64_t>(std::stoull(setting(context, "sirius_gateway_cancel_grace", "30")), year);
   settings.number_setting =
     setting(context, "sirius_gateway_query_id_setting", "sirius_distributed_query_id");
+  settings.read_retries = std::stoull(setting(context, "sirius_gateway_read_retries", "1"));
   return settings;
 }
 
@@ -1574,6 +1583,12 @@ void gateway_state::signal_worker(uint32_t index, int signal)
   for (int i = 0; signal == SIGKILL && i < 500 && !worker_exited(*process); ++i) {
     std::this_thread::sleep_for(10ms);
   }
+}
+
+void gateway_state::signal_worker_at_next_statement(uint32_t index, int signal)
+{
+  std::lock_guard lock{state_mutex_};
+  armed_signal_ = std::pair{index, signal};
 }
 
 void gateway_state::test_serve(start_options const& options,

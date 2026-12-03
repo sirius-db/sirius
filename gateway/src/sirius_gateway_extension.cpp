@@ -361,14 +361,26 @@ unique_ptr<FunctionData> status_bind(ClientContext&,
 }
 
 /// Test hook: sends a signal to one worker's process, to stand in for a crash (SIGKILL) or a worker
-/// that stops answering (SIGSTOP). Console only, like every sirius_gateway_* function.
+/// that stops answering (SIGSTOP); with at_next_statement, when the next statement is about to go
+/// to the workers. Console only, like every sirius_gateway_* function.
 unique_ptr<FunctionData> test_signal_bind(ClientContext&,
                                           TableFunctionBindInput& input,
                                           vector<LogicalType>& types,
                                           vector<Identifier>& names)
 {
-  gateway_of(input).signal_worker(input.inputs[0].GetValue<uint32_t>(),
-                                  input.inputs[1].GetValue<int32_t>());
+  auto const worker = input.inputs[0].GetValue<uint32_t>();
+  auto const signal = input.inputs[1].GetValue<int32_t>();
+  bool later        = false;
+  for (auto const& [name, value] : input.named_parameters) {
+    if (StringUtil::Lower(name.GetIdentifierName()) == "at_next_statement") {
+      later = !value.IsNull() && value.GetValue<bool>();
+    }
+  }
+  if (later) {
+    gateway_of(input).signal_worker_at_next_statement(worker, signal);
+  } else {
+    gateway_of(input).signal_worker(worker, signal);
+  }
   return status_rows(gateway_of(input), types, names);
 }
 
@@ -538,10 +550,14 @@ void LoadInternal(ExtensionLoader& loader)
   loader.RegisterFunction(add("sirius_gateway_log", {}, scan_rows, log_bind));
   loader.RegisterFunction(add("sirius_gateway_queries", {}, scan_rows, queries_bind));
   loader.RegisterFunction(add("sirius_gateway_check_workers", {}, scan_rows, check_workers_bind));
-  loader.RegisterFunction(add("sirius_gateway_test_signal",
-                              {LogicalType::INTEGER, LogicalType::INTEGER},
-                              scan_rows,
-                              test_signal_bind));
+  auto test_signal = add("sirius_gateway_test_signal",
+                         {LogicalType::INTEGER, LogicalType::INTEGER},
+                         scan_rows,
+                         test_signal_bind);
+  // Sent when the next statement is about to go to the workers, so that it loses the worker.
+  test_signal.GetSignature().AddKeywordOnly(
+    "at_next_statement", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+  loader.RegisterFunction(test_signal);
   loader.RegisterFunction(add("sirius_gateway_test_worker_setup",
                               {LogicalType::VARCHAR, LogicalType::INTEGER},
                               scan_rows,
@@ -675,6 +691,10 @@ void LoadInternal(ExtensionLoader& loader)
          "of each read; false runs it as the gateway did without one",
          LogicalType::BOOLEAN,
          Value::BOOLEAN(true));
+  option("sirius_gateway_read_retries",
+         "Times a read runs again after it lost a worker; the workers restart first",
+         LogicalType::UBIGINT,
+         Value::UBIGINT(1));
   option("sirius_gateway_health_interval",
          "Seconds between the monitor's rounds of health calls on the workers' "
          "second sessions; 0 makes none",
