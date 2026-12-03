@@ -52,15 +52,24 @@
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
+#include <fcntl.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -136,6 +145,119 @@ struct registry_test_generator : sirius::planner::sirius_physical_plan_generator
   using sirius_physical_plan_generator::create_plan;
   using sirius_physical_plan_generator::sirius_physical_plan_generator;
 };
+
+/** One child process of the registry-trust case: how to start it and what the parent saw of it. */
+struct registry_child {
+  std::string phase;
+  std::string executable;
+  std::string filter;
+  std::vector<sirius::test::child_process_environment::override> environment;
+
+  std::filesystem::path output_path;
+  std::chrono::steady_clock::time_point deadline;
+  pid_t pid       = -1;
+  bool running    = false;
+  bool finished   = false;
+  int spawn_error = 0;
+  bool timed_out  = false;
+  pid_t waited    = 0;
+  int status      = 0;
+  std::string output;
+};
+
+void start_registry_child(registry_child& child)
+{
+  child.output_path =
+    std::filesystem::temp_directory_path() /
+    ("sirius_registry_trust_child_" + std::to_string(::getpid()) + "_" + child.phase + ".log");
+  auto const fd = ::open(child.output_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  if (fd < 0) {
+    child.spawn_error = errno;
+    return;
+  }
+  sirius::test::child_process_environment environment{child.environment};
+  char* arguments[] = {child.executable.data(), child.filter.data(), nullptr};
+  posix_spawn_file_actions_t actions;
+  child.spawn_error = ::posix_spawn_file_actions_init(&actions);
+  if (child.spawn_error == 0) {
+    child.spawn_error = ::posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO);
+    if (child.spawn_error == 0)
+      child.spawn_error = ::posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO);
+    if (child.spawn_error == 0)
+      child.spawn_error = ::posix_spawn_file_actions_addclose(&actions, fd);
+    if (child.spawn_error == 0)
+      child.spawn_error = ::posix_spawn(
+        &child.pid, child.executable.c_str(), &actions, nullptr, arguments, environment.data());
+    (void)::posix_spawn_file_actions_destroy(&actions);
+  }
+  (void)::close(fd);
+  child.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  child.running  = child.spawn_error == 0;
+}
+
+void finish_registry_child(registry_child& child)
+{
+  std::ifstream input(child.output_path);
+  std::ostringstream output;
+  output << input.rdbuf();
+  child.output = output.str();
+  std::error_code ignored;
+  std::filesystem::remove(child.output_path, ignored);
+  child.running  = false;
+  child.finished = true;
+}
+
+/**
+ * Runs the children in list order, at most @p jobs at a time; with one job each child ends
+ * before the next starts. Returns when every child is reaped.
+ */
+void run_registry_children(std::vector<registry_child>& children, std::size_t jobs)
+{
+  // Leaves no process behind when an exception ends the loop below.
+  struct kill_running {
+    std::vector<registry_child>& children;
+    ~kill_running()
+    {
+      for (auto& child : children) {
+        if (!child.running) continue;
+        (void)::kill(child.pid, SIGKILL);
+        while (::waitpid(child.pid, &child.status, 0) < 0 && errno == EINTR) {}
+        std::error_code ignored;
+        std::filesystem::remove(child.output_path, ignored);
+      }
+    }
+  } guard{children};
+
+  std::size_t next    = 0;
+  std::size_t running = 0;
+  while (next < children.size() || running > 0) {
+    while (running < jobs && next < children.size()) {
+      auto& child = children[next++];
+      start_registry_child(child);
+      if (child.running)
+        ++running;
+      else
+        finish_registry_child(child);
+    }
+    bool reaped = false;
+    for (auto& child : children) {
+      if (!child.running) continue;
+      // Wait for this pid only: the test process can own other children.
+      child.waited = ::waitpid(child.pid, &child.status, WNOHANG);
+      if (child.waited < 0 && errno == EINTR) continue;
+      if (child.waited == 0) {
+        if (std::chrono::steady_clock::now() < child.deadline) continue;
+        (void)::kill(child.pid, SIGKILL);
+        while (::waitpid(child.pid, &child.status, 0) < 0 && errno == EINTR) {}
+        child.timed_out = true;
+      }
+      finish_registry_child(child);
+      --running;
+      reaped = true;
+    }
+    if (!reaped && running > 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+}
 }  // namespace
 
 TEST_CASE("Read-view equality ignores independent evidence", "[scan][contracts]")
@@ -923,6 +1045,7 @@ TEST_CASE("Scan registry rejects registered replacements before or after first l
     WARN("Set SIRIUS_EXTENSION_PATH to include dynamic scan-registration checks.");
   else
     REQUIRE(std::filesystem::is_regular_file(extension));
+  std::vector<registry_child> children;
   for (auto const* phase : {"cold",
                             "warm",
                             "cold_same",
@@ -960,41 +1083,48 @@ TEST_CASE("Scan registry rejects registered replacements before or after first l
     INFO(phase);
     if (extension.empty() && std::string_view(phase).find("dynamic") != std::string_view::npos)
       continue;
-    bool const iceberg = std::string_view(phase).starts_with("iceberg_");
-    bool const preload = iceberg || std::string_view(phase).starts_with("preload");
-    // The parent test process may leave integration.yaml in the environment after pausing its
-    // shared database.  A child must not reserve that config's 50% GPU pool beside the parent;
-    // callback verification needs only a small Sirius context.
-    sirius::test::child_process_environment environment{
-      {{"SIRIUS_REGISTRY_TRUST_PHASE", phase},
-       {"SIRIUS_TEST_SHARED_CONFIG_OVERRIDE", config.string()},
-       {"SIRIUS_REGISTRY_PRELOAD_CHILD", preload ? "1" : "0"}}};
+    bool const iceberg   = std::string_view(phase).starts_with("iceberg_");
+    bool const preload   = iceberg || std::string_view(phase).starts_with("preload");
     bool const dynamic   = std::string_view(phase).find("dynamic") != std::string_view::npos;
     auto executable_path = std::filesystem::read_symlink("/proc/self/exe");
     if (dynamic) executable_path = executable_path.parent_path() / "sirius_extension_host";
     REQUIRE(std::filesystem::is_regular_file(executable_path));
-    std::string executable = executable_path.string();
-    std::string filter     = iceberg ? "Iceberg trust bootstrap load order child"
-                             : preload ? "Scan registry rejects replacement before Sirius load child"
-                                       : "Scan registry first lookup child";
-    char* arguments[]      = {executable.data(), filter.data(), nullptr};
-    pid_t pid{};
-    REQUIRE(::posix_spawn(
-              &pid, executable.c_str(), nullptr, nullptr, arguments, environment.data()) == 0);
-    int status{};
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    pid_t waited{};
-    while ((waited = ::waitpid(pid, &status, WNOHANG)) == 0 &&
-           std::chrono::steady_clock::now() < deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    if (waited == 0) {
-      ::kill(pid, SIGKILL);
-      ::waitpid(pid, &status, 0);
-      FAIL("registry lookup child timed out");
-    }
-    REQUIRE(waited == pid);
-    REQUIRE(WIFEXITED(status));
-    CHECK(WEXITSTATUS(status) == 0);
+    registry_child child;
+    child.phase      = phase;
+    child.executable = executable_path.string();
+    child.filter     = iceberg   ? "Iceberg trust bootstrap load order child"
+                       : preload ? "Scan registry rejects replacement before Sirius load child"
+                                 : "Scan registry first lookup child";
+    // The parent test process may leave integration.yaml in the environment after pausing its
+    // shared database.  A child must not reserve that config's 50% GPU pool beside the parent;
+    // callback verification needs only a small Sirius context.
+    child.environment = {{"SIRIUS_REGISTRY_TRUST_PHASE", phase},
+                         {"SIRIUS_TEST_SHARED_CONFIG_OVERRIDE", config.string()},
+                         {"SIRIUS_REGISTRY_PRELOAD_CHILD", preload ? "1" : "0"}};
+    children.push_back(std::move(child));
+  }
+
+  // The state under test is per process, so four children run at a time.
+  // SIRIUS_TEST_CHILD_JOBS=1 runs one after the other, to tell a failure that needs an overlap.
+  std::size_t jobs = 4;
+  if (auto const* value = std::getenv("SIRIUS_TEST_CHILD_JOBS"))
+    jobs = static_cast<std::size_t>(std::max(1L, std::strtol(value, nullptr, 10)));
+  run_registry_children(children, jobs);
+
+  // Print every child's output before an assertion can end the case.
+  for (auto const& child : children)
+    std::cout << child.output;
+  std::cout << std::flush;
+  auto const results = std::ranges::count_if(children, &registry_child::finished);
+  REQUIRE(results == std::ssize(children));
+  for (auto const& child : children) {
+    INFO(child.phase);
+    INFO(child.output);
+    REQUIRE(child.spawn_error == 0);
+    REQUIRE_FALSE(child.timed_out);
+    REQUIRE(child.waited == child.pid);
+    REQUIRE(WIFEXITED(child.status));
+    CHECK(WEXITSTATUS(child.status) == 0);
   }
 }
 
