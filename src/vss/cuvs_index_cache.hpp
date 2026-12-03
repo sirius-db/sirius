@@ -40,16 +40,15 @@ namespace sirius::vss {
 
 /// Which cuVS index algorithm a pinned entry holds. Drives how a search
 /// operator down-casts the type-erased index back to its concrete cuVS type.
-/// Only @c ivf_flat is built today; the rest are placeholders.
 enum class index_kind : std::uint8_t {
   ivf_flat,
+  cagra,
   /// Not a search index: the centroid matrix of a clustering (sirius_kmeans_fit), held here
   /// because it wants what an index does -- a name, GPU residency and session lifetime.
   kmeans_centroids,
   /// The cluster-ordered copy of a corpus a clustering was built into (cluster_lists).
   cluster_lists,
   // ivf_pq,  // not supported yet
-  // cagra,  // not supported yet
 };
 
 /// Small, copyable description of a pinned cuVS index. Kept separate from the
@@ -208,16 +207,17 @@ class cuvs_index_cache {
   /// entry is erased or replaced afterward (no eviction).
   [[nodiscard]] std::shared_ptr<const pinned_index_entry> find(std::string_view name) const;
 
-  /// Find a pinned index by its auto-routing identity, i.e., the first entry whose
+  /// Find a pinned index by its auto-routing identity, i.e., the first entry of @p kind whose
   /// metadata matches (@p catalog, @p schema, @p table, @p column, @p metric).
-  /// Returns nullptr if no pinned index covers that column under that metric.
+  /// Returns nullptr if no pinned index of that kind covers that column under that metric.
   /// Metrics are compared up to canonicalization.
   [[nodiscard]] std::shared_ptr<const pinned_index_entry> find_by_column(
     std::string_view catalog,
     std::string_view schema,
     std::string_view table,
     std::string_view column,
-    cuvs::distance::DistanceType metric) const;
+    cuvs::distance::DistanceType metric,
+    index_kind kind = index_kind::ivf_flat) const;
 
   /// List all pinned indexes (across metrics) on this column.
   [[nodiscard]] std::vector<index_metadata> indexes_on_column(std::string_view catalog,

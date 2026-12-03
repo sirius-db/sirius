@@ -19,6 +19,7 @@
 #include "creator/task_creator.hpp"
 #include "cuda/vss/brute_force_search.hpp"
 #include "cuda/vss/brute_force_threshold.hpp"
+#include "cuda/vss/cagra_index.hpp"
 #include "cuda/vss/cudf_raft_interop.hpp"
 #include "cuda/vss/knn_merge.hpp"
 #include "data/data_batch_utils.hpp"
@@ -1169,6 +1170,27 @@ void sirius_physical_vector_join_stream::initialize_locked()
   _right_pin = right_pin;
   _left_pin  = left_pin;
 
+  // Approximate without a clustering: the corpus is searched through its CAGRA index, whose
+  // neighbour ids are rows of the pin it was built over.
+  if (_request.search_mode == vss::vector_join_search_mode::approx && _centroids == nullptr) {
+    if (_sirius_ctx != nullptr && right_pin != nullptr) {
+      _cagra = _sirius_ctx->get_cuvs_index_cache().find_by_column(
+        right.catalog,
+        right.schema,
+        right.table,
+        right.column,
+        vss::ann_distance_type_from_metric(_request.metric),
+        vss::index_kind::cagra);
+    }
+    if (_cagra == nullptr ||
+        _cagra->meta.num_rows != static_cast<std::int64_t>(right_pin->num_rows)) {
+      throw std::runtime_error(
+        "[sirius_physical_vector_join_stream] no CAGRA index over the current pin of '" +
+        right.table + "." + right.column +
+        "'; run sirius_create_ann_index(..., index_type => 'cagra') after pinning");
+    }
+  }
+
   // Both sides go behind the same seam. The probe side used to be required GPU-resident on
   // the argument that it is the small one; that is false for any join where both sides are
   // large (rec-sys candidate generation is the motivating case). One task already handles one
@@ -2182,7 +2204,14 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
   // The clustered path replaces the whole-corpus fold below. It is a separate branch rather
   // than a predicate inside it because the two iterate different things: the exhaustive fold
   // walks corpus chunks, while this walks (probe run x neighbouring cluster) pairs.
-  if (_centroids != nullptr) {
+  if (_cagra != nullptr) {
+    // One graph search for the whole probe batch; the index holds the corpus, so no chunk of it
+    // is staged, and its ids are already pin rows.
+    auto knn = vss::search_cagra_index(
+      res, *_cagra->index, queries, k_join, static_cast<std::size_t>(_request.itopk_size), mr);
+    acc_neighbors = std::move(knn.neighbors);
+    acc_distances = std::move(knn.distances);
+  } else if (_centroids != nullptr) {
     auto const dbg = std::getenv("SIRIUS_VECTOR_JOIN_PHASE_DEBUG") != nullptr;
     auto phase_t0  = std::chrono::steady_clock::now();
     auto phase     = [&](const char* name) {
@@ -3979,7 +4008,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
 
   // An empty right table joins to nothing: the answer is empty, as DuckDB's is.
   bool const nothing_searched =
-    !radius_join && (!acc_neighbors || (_centroids == nullptr && exhaustive_rows_seen == 0));
+    !radius_join &&
+    (!acc_neighbors || (_centroids == nullptr && _cagra == nullptr && exhaustive_rows_seen == 0));
   if (nothing_searched && _right_total_rows > 0) {
     throw std::runtime_error(
       "[sirius_physical_vector_join_stream] right table produced no rows to join against");
@@ -4183,8 +4213,9 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
 
   // A streamed corpus also holds the staged chunk itself; it is drawn from this task's
   // budget, so it has to be reserved here too.
+  // A CAGRA join reads the corpus through its index: no chunk of it is staged and no GEMM runs.
   std::size_t staged_chunk = 0;
-  if (_corpus && _corpus->is_streaming()) { staged_chunk = _max_chunk_bytes; }
+  if (_cagra == nullptr && _corpus && _corpus->is_streaming()) { staged_chunk = _max_chunk_bytes; }
   // A streamed probe side holds its chunk for the whole task, so it is live alongside the
   // corpus chunk rather than instead of it. A probe block holds its rows joined into one matrix,
   // after the chunks they were cut from are dropped.
@@ -4198,7 +4229,7 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
   // Left out, a task under a small pool reserved a fraction of what it used, ran out mid-fold
   // and was restarted from its first chunk, over and over.
   std::size_t gemm_scratch = 0;
-  if (gemm_search_enabled()) {
+  if (_cagra == nullptr && gemm_search_enabled()) {
     auto const row_bytes       = static_cast<std::size_t>(_request.dim + 4) * sizeof(float);
     std::size_t max_chunk_rows = 0;
     for (std::size_t i = 0; _corpus && i < _corpus->num_chunks(); ++i) {
@@ -4235,8 +4266,17 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
     }
   }
 
+  // A CAGRA search up to 512 candidates a row works in shared memory. Past that cuVS runs its
+  // multi-CTA kernel, which keeps ~32 B a candidate (its results and visited set) for each of up
+  // to 65,535 rows at a time.
+  std::size_t cagra_scratch = 0;
+  if (_cagra != nullptr) {
+    auto const itopk = std::max(static_cast<std::size_t>(_request.itopk_size), k);
+    if (itopk > 512) { cagra_scratch = std::min<std::size_t>(n_left, 65535) * itopk * 32; }
+  }
+
   return (block * 6) + std::max(cuvs_scratch, gemm_scratch) + staged_chunk + routed +
-         (std::size_t{1} << 20);
+         cagra_scratch + (std::size_t{1} << 20);
 }
 
 std::size_t sirius_physical_vector_join_stream::no_history_peak_memory_estimate(
