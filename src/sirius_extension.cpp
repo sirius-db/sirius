@@ -91,6 +91,7 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "exec/stream_plan_bindings.hpp"
+#include "exec/thread_util.hpp"
 #include "helper/type_conversions.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
 #include "io/s3/sirius_httpfs.hpp"  // sirius::io::s3::sirius_httpfs
@@ -3130,6 +3131,37 @@ static void SetPinTableUniqueExactMaxBytes(ClientContext& context, SetScope scop
                    params->unique_exact_max_bytes);
 }
 
+/// The value of one of the Iceberg key-bound limits, which have no NULL.
+static uint64_t iceberg_key_bound_limit(Value const& parameter, char const* name)
+{
+  if (parameter.IsNull()) { throw InvalidInputException(std::string(name) + " cannot be NULL"); }
+  return UBigIntValue::Get(parameter);
+}
+
+static void SetIcebergEqualityKeyBoundsMaxBytes(ClientContext& context,
+                                                SetScope scope,
+                                                Value& parameter)
+{
+  get_operator_params(context, scope)->iceberg_equality_key_bounds_max_bytes =
+    iceberg_key_bound_limit(parameter, "iceberg_equality_key_bounds_max_bytes");
+}
+
+static void SetIcebergEqualityKeyBoundsMaxComparisons(ClientContext& context,
+                                                      SetScope scope,
+                                                      Value& parameter)
+{
+  get_operator_params(context, scope)->iceberg_equality_key_bounds_max_comparisons =
+    iceberg_key_bound_limit(parameter, "iceberg_equality_key_bounds_max_comparisons");
+}
+
+static void SetIcebergEqualityKeyBoundMaxLength(ClientContext& context,
+                                                SetScope scope,
+                                                Value& parameter)
+{
+  get_operator_params(context, scope)->iceberg_equality_key_bound_max_length =
+    iceberg_key_bound_limit(parameter, "iceberg_equality_key_bound_max_length");
+}
+
 static void SetEnableRuntimeDistinctBuildProbe(ClientContext& context,
                                                SetScope scope,
                                                Value& parameter)
@@ -3251,6 +3283,16 @@ static void SetEnableDynamicZoneMapFilter(ClientContext& context, SetScope scope
   params->enable_dynamic_zone_map_filter = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated config ENABLE_DYNAMIC_ZONE_MAP_FILTER to {}",
                    params->enable_dynamic_zone_map_filter);
+}
+
+static void SetEnableDynamicFilterRowGroupPruning(ClientContext& context,
+                                                  SetScope scope,
+                                                  Value& parameter)
+{
+  auto* params                                    = get_operator_params(context, scope);
+  params->enable_dynamic_filter_row_group_pruning = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_DYNAMIC_FILTER_ROW_GROUP_PRUNING to {}",
+                   params->enable_dynamic_filter_row_group_pruning);
 }
 
 static void SetEnableDynamicFilterMultiPartition(ClientContext& context,
@@ -3797,6 +3839,14 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetEnableDynamicZoneMapFilter);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "enable_dynamic_filter_row_group_pruning",
+                    "skip Parquet row groups outside a dynamic filter's key range; false turns "
+                    "the skip off",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_dynamic_filter_row_group_pruning),
+                    SetEnableDynamicFilterRowGroupPruning);
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "scan_task_batch_size",
                     "override the internally derived scan batch target",
                     LogicalType::UBIGINT,
@@ -3931,8 +3981,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "parquet_footer_statistics",
-    "Whether a scan of several Parquet files gives DuckDB's optimizer the merged statistics of "
-    "all their footers, which DuckDB itself reads only with union_by_name",
+    "Whether the footer-statistics pass gives DuckDB's optimizer merged statistics for eligible "
+    "multi-file Parquet scans within their read limits",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(true));
 
@@ -4002,7 +4052,9 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             SetHashPartitionBytes);
 
   config.AddExtensionOption("sort_sample_bytes",
-                            "Target bytes to sample before computing sort partition boundaries",
+                            "Bytes of sorted input to see before choosing sort range boundaries "
+                            "(0 = all input; one scan batch for a sort whose rows are exchanged "
+                            "between ranks)",
                             LogicalType::UBIGINT,
                             Value::UBIGINT(operator_defaults.sort_sample_bytes),
                             SetSortSampleBytes);
@@ -4120,6 +4172,31 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     Value::UBIGINT(operator_defaults.unique_exact_max_bytes),
     SetPinTableUniqueExactMaxBytes);
 
+  config.AddExtensionOption(
+    "iceberg_equality_key_bounds_max_bytes",
+    "Host bytes of Iceberg equality-delete key bounds one scan's plan keeps; a plan that would "
+    "keep more prunes no delete file. 0 turns the pruning off",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.iceberg_equality_key_bounds_max_bytes),
+    SetIcebergEqualityKeyBoundsMaxBytes);
+
+  config.AddExtensionOption(
+    "iceberg_equality_key_bounds_max_comparisons",
+    "Times one plan compares the bounds of a key between an Iceberg equality-delete file and a "
+    "data file; past it delete files stay on the lists they were not compared for. 0 turns the "
+    "pruning off",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.iceberg_equality_key_bounds_max_comparisons),
+    SetIcebergEqualityKeyBoundsMaxComparisons);
+
+  config.AddExtensionOption(
+    "iceberg_equality_key_bound_max_length",
+    "Longest Iceberg equality-delete key bound, in bytes, a plan keeps and compares; a longer "
+    "one counts as not recorded. 0 turns the pruning off",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(operator_defaults.iceberg_equality_key_bound_max_length),
+    SetIcebergEqualityKeyBoundMaxLength);
+
   add_sirius_option(
     config,
     option_visibility::internal,
@@ -4168,15 +4245,16 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "enable_dictionary_carrier",
-    "Keep VARCHAR columns whose Simpatico pin is dictionary-encoded as DICTIONARY32 carriers past "
-    "the scan, so grouped aggregates group on the codes (off by default)",
+    "Keep dictionary-encoded VARCHAR columns (Simpatico pins, DuckDB-native storage) as "
+    "DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes (off by "
+    "default)",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(operator_defaults.enable_dictionary_carrier),
     SetEnableDictionaryCarrier);
 
   config.AddExtensionOption(
     "admission_bytes_per_gpu",
-    "Target projected scan-output bytes per GPU at admission; 0 disables the estimate and "
+    "Target projected scan bytes per GPU at admission; 0 disables the estimate and "
     "leaves the allocation to topology.gpus_per_query",
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.admission_bytes_per_gpu),
@@ -4267,6 +4345,11 @@ static void LoadInternal(ExtensionLoader& loader)
 
   auto& db     = loader.GetDatabaseInstance();
   auto& config = DBConfig::GetConfig(db);
+
+  // DuckDB may run LOAD on a worker it pinned to one core. The configuration plans CPU
+  // placement from the calling thread's mask and every Sirius thread inherits it, so read the
+  // configuration and start the runtime with the process's affinity instead.
+  sirius::exec::scoped_process_affinity const process_affinity;
 
   // SIRIUS_DISABLE means: no Sirius runtime initialization and no mask
   // publication (the extension binary itself may still be loaded).

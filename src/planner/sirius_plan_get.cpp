@@ -107,6 +107,22 @@ std::optional<std::string> remote_scheme(std::string const& path)
   }
 }
 
+/// The columns of @p columns that field @p id names: the first one, and whether there is another.
+std::pair<duckdb::MultiFileColumnDefinition const*, bool> columns_of_field(
+  duckdb::vector<duckdb::MultiFileColumnDefinition> const& columns, int32_t id)
+{
+  duckdb::MultiFileColumnDefinition const* found = nullptr;
+  for (auto const& column : columns) {
+    if (column.identifier.IsNull() ||
+        column.identifier.type().id() != duckdb::LogicalTypeId::INTEGER ||
+        column.identifier.GetValue<int32_t>() != id)
+      continue;
+    if (found != nullptr) return {found, true};
+    found = &column;
+  }
+  return {found, false};
+}
+
 // Plans the live equality deletes of a snapshot into @p inventory, or says why the GPU path
 // cannot apply them: resolves each key field ID to a bound column and enforces the GPU limits.
 std::optional<pre_decline> plan_equality_deletes(duckdb::LogicalGet& op,
@@ -119,14 +135,31 @@ std::optional<pre_decline> plan_equality_deletes(duckdb::LogicalGet& op,
     counters && counters->track_units && counters->equality_files_per_data_file_limit_for_testing
       ? *counters->equality_files_per_data_file_limit_for_testing
       : op::scan::kMaxEqualityDeleteFilesPerDataFile;
+  auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(op.bind_data.get());
+  // The bound type of a key this path compares, so that its recorded bounds can rule a delete
+  // file out for a data file. A key the checks below refuse has no type here.
+  auto const key_type = [&](int32_t id) -> std::optional<duckdb::LogicalType> {
+    if (bind == nullptr) return std::nullopt;
+    auto const [column, twice] = columns_of_field(
+      bind->reader_bind.schema.empty() ? bind->columns : bind->reader_bind.schema, id);
+    if (column == nullptr || twice || !column->children.empty() ||
+        !op::scan::equality_key_cudf_type(column->type))
+      return std::nullopt;
+    return column->type;
+  };
+  auto const options = duckdb::query_operator_options(context);
+  op::scan::equality_key_bounds_limits const bounds_limits{
+    options->iceberg_equality_key_bounds_max_bytes,
+    options->iceberg_equality_key_bounds_max_comparisons,
+    options->iceberg_equality_key_bound_max_length};
   op::scan::iceberg_equality_plan plan;
   try {
-    plan = op::scan::read_equality_plan(context, inventory, files_limit);
+    plan = op::scan::read_equality_plan(context, inventory, files_limit, key_type, bounds_limits);
   } catch (op::scan::equality_plan_error const& e) {
     return iceberg_decline(scan_reason::iceberg_equality_plan_unproven, e.what());
   }
-  // The plan keeps the delete files that apply to a data file, and only those are opened. A
-  // live delete that applies to none is never read, so its format does not matter, like its URI.
+  // The plan keeps the delete files on a data file's list, and only those are opened. A live
+  // delete on none is never read, so its format does not matter, like its URI.
   //
   // The spec also allows Avro and ORC delete files. The format is in the inventory, so no
   // delete file is opened to find out.
@@ -156,7 +189,6 @@ std::optional<pre_decline> plan_equality_deletes(duckdb::LogicalGet& op,
     }
   }
 
-  auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(op.bind_data.get());
   if (bind == nullptr) {
     return iceberg_decline(scan_reason::iceberg_equality_key_unsupported,
                            "the binding does not expose the table schema, so equality-delete "
@@ -174,15 +206,8 @@ std::optional<pre_decline> plan_equality_deletes(duckdb::LogicalGet& op,
       };
       // Top level only. A key the table has since dropped is not in the bound schema at all;
       // the spec still requires it, and this path cannot project it.
-      duckdb::MultiFileColumnDefinition const* found = nullptr;
-      for (auto const& column : columns) {
-        if (column.identifier.IsNull() ||
-            column.identifier.type().id() != duckdb::LogicalTypeId::INTEGER ||
-            column.identifier.GetValue<int32_t>() != id)
-          continue;
-        if (found != nullptr) return unsupported("which the bound schema lists twice");
-        found = &column;
-      }
+      auto const [found, twice] = columns_of_field(columns, id);
+      if (twice) return unsupported("which the bound schema lists twice");
       if (found == nullptr)
         return unsupported(
           "which is not a top-level column of the bound schema (dropped or "
@@ -539,6 +564,73 @@ void carry_as_dictionary(cudf::data_type& carrier,
                    id.GetPrimaryIndex());
 }
 
+// An unpinned DuckDB-native scan carries an unfiltered string column as DICTIONARY32
+// when its storage dictionary-encodes it (@p dictionary_encoded, by table column index): the reader
+// then returns its codes and keys without gathering strings.
+std::vector<cudf::data_type> source_dictionary_schema(
+  duckdb::LogicalGet& op,
+  const duckdb::vector<duckdb::ColumnIndex>& ids,
+  std::unordered_set<std::size_t> const& dictionary_encoded)
+{
+  std::vector<cudf::data_type> result;
+  result.reserve(op.types.size());
+  bool changed = false;
+  for (std::size_t output_idx = 0; output_idx < op.types.size(); output_idx++) {
+    auto const native = sirius::get_cudf_type(sirius::from_duckdb(op.types[output_idx]));
+    if (!native) { return {}; }
+    result.push_back(*native);
+    if (native->id() != cudf::type_id::STRING) { continue; }
+    auto const ids_position = scan_ids_position(op, output_idx, ids.size());
+    if (!ids_position || !ids[*ids_position].HasPrimaryIndex() ||
+        ids[*ids_position].IsVirtualColumn() || scan_filters_column(op, *ids_position) ||
+        !dictionary_encoded.contains(ids[*ids_position].GetPrimaryIndex())) {
+      continue;
+    }
+    carry_as_dictionary(result.back(), output_idx, ids[*ids_position]);
+    changed = true;
+  }
+  return changed ? result : std::vector<cudf::data_type>{};
+}
+
+// A DuckDB table column whose distinct-count estimate is at most this is a dictionary candidate.
+// DuckDB picks dictionary segments for such columns; a split that stores one otherwise decodes to
+// strings, the carrier's STRING form.
+constexpr duckdb::idx_t native_dictionary_carrier_max_distinct = 1 << 16;
+
+// The table columns among @p ids that a DuckDB-native scan's storage dictionary-encodes.
+std::unordered_set<std::size_t> source_dictionary_columns(
+  duckdb::ClientContext& context,
+  duckdb::LogicalGet& op,
+  const duckdb::vector<duckdb::ColumnIndex>& ids)
+{
+  std::unordered_set<std::size_t> result;
+  if (op.function.GetName() != "seq_scan") { return result; }
+  auto* bind = dynamic_cast<duckdb::TableScanBindData*>(op.bind_data.get());
+  if (bind == nullptr || !bind->table.IsDuckTable()) { return result; }
+  auto& table = bind->table.Cast<duckdb::DuckTableEntry>();
+  for (auto const& id : ids) {
+    if (!id.HasPrimaryIndex() || id.IsVirtualColumn()) { continue; }
+    auto const primary = id.GetPrimaryIndex();
+    if (primary >= op.returned_types.size() ||
+        op.returned_types[primary].id() != duckdb::LogicalTypeId::VARCHAR) {
+      continue;
+    }
+    auto const stats = table.GetStatistics(context, primary);
+    if (!stats) { continue; }
+    auto const distinct = stats->GetDistinctCount();
+    if (distinct == 0 || distinct > native_dictionary_carrier_max_distinct) { continue; }
+    // Keys bounded by every distinct value at the longest length; a column that may exceed the
+    // carrier cap would have its dictionary built only for the scan to decode it.
+    if (duckdb::StringStats::HasMaxStringLength(*stats) &&
+        distinct * (duckdb::StringStats::MaxStringLength(*stats) + sizeof(cudf::size_type)) >
+          sirius::dictionary_carrier_max_keys_bytes) {
+      continue;
+    }
+    result.insert(primary);
+  }
+  return result;
+}
+
 std::vector<cudf::data_type> scan_physical_schema(duckdb::LogicalGet& op,
                                                   duckdb::SiriusContext* state,
                                                   bool compressed_materialization_on,
@@ -556,7 +648,7 @@ std::vector<cudf::data_type> scan_physical_schema(duckdb::LogicalGet& op,
   // unpinned scan follows the native path, and a pinned-native column is not narrowed while
   // serving. A pin that cannot serve every requested column also takes the native disk-read path,
   // avoiding recurring range verification and downcasts.
-  auto const projection = entry->cache_info.column_projection_for(ids);
+  auto const projection = entry->cache_info.column_projection_for(ids, scan_source_names(op));
   if (projection.empty()) { return {}; }
 
   std::vector<cudf::data_type> result;
@@ -870,12 +962,21 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     }
   }
 
-  auto physical_types = scan_physical_schema(op,
+  auto physical_types            = scan_physical_schema(op,
                                              sirius_state.get(),
                                              compressed_materialization_on,
                                              dictionary_carrier_on,
                                              column_ids,
                                              serves_insert_deltas ? nullptr : pinned);
+  bool source_dictionary_sidecar = false;
+  if (physical_types.empty() && pinned == nullptr && !marked_decline && sirius_state &&
+      dictionary_carrier_on) {
+    auto const eligible = source_dictionary_columns(context, op, column_ids);
+    if (!eligible.empty()) {
+      physical_types            = source_dictionary_schema(op, column_ids, eligible);
+      source_dictionary_sidecar = !physical_types.empty();
+    }
+  }
 
   if (!op.children.empty()) {
     throw duckdb::NotImplementedException("Table Input Output functions are not supported yet");
@@ -1230,7 +1331,8 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       std::move(op.virtual_columns),
       projected_output_count,
       op.returned_types);
-    node->named_parameters             = std::move(op.named_parameters);
+    node->named_parameters = std::move(op.named_parameters);
+    planned_scan_sources.insert_or_assign(node.get(), &op);
     node->read_views                   = read_views;
     node->scan_node_id                 = next_scan_node_id++;
     node->table_index                  = op.table_index.index;
@@ -1310,12 +1412,14 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
     node->set_physical_types(std::move(physical_types));
     node->sidecar_from_gpu_tier_pin =
       pinned != nullptr && pinned->tier == cucascade::memory::Tier::GPU;
+    node->sidecar_from_source_dictionaries = source_dictionary_sidecar;
     if (sirius_state) {
       sirius_state->get_event_publisher().publish_compressed_materialization(
         sirius::event::compressed_materialization_activity::scan_sidecar_installed);
     }
   }
-  node->named_parameters             = std::move(op.named_parameters);
+  node->named_parameters = std::move(op.named_parameters);
+  planned_scan_sources.insert_or_assign(node.get(), &op);
   node->read_views                   = read_views;
   node->scan_node_id                 = next_scan_node_id++;
   node->table_index                  = op.table_index.index;

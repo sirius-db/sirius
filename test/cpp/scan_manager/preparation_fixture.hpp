@@ -31,24 +31,37 @@ struct hold {
   std::mutex mutex;
   std::condition_variable cv;
   bool entered = false, released = false;
-  void wait()
+  void wait(std::chrono::seconds timeout = 5s)
   {
-    std::unique_lock l(mutex);
-    entered = true;
-    cv.notify_all();
-    if (!cv.wait_for(l, 5s, [&] { return released; }))
-      throw std::runtime_error("test hold expired");
+    if (!wait_impl(timeout)) throw std::runtime_error("test hold expired");
   }
-  bool await()
+  bool wait_for_release(std::chrono::seconds timeout) noexcept
+  {
+    try {
+      return wait_impl(timeout);
+    } catch (...) {
+      return false;
+    }
+  }
+  bool await(std::chrono::seconds timeout = 1s)
   {
     std::unique_lock l(mutex);
-    return cv.wait_for(l, 1s, [&] { return entered; });
+    return cv.wait_for(l, timeout, [&] { return entered; });
   }
   void release()
   {
     std::lock_guard l(mutex);
     released = true;
     cv.notify_all();
+  }
+
+ private:
+  bool wait_impl(std::chrono::seconds timeout)
+  {
+    std::unique_lock l(mutex);
+    entered = true;
+    cv.notify_all();
+    return cv.wait_for(l, timeout, [&] { return released; });
   }
 };
 struct tagged : sirius::op::scan::scan_info {

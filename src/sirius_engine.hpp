@@ -26,6 +26,7 @@
 #include "op/sirius_physical_result_collector.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/pipeline_build_context.hpp"
+#include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/query.hpp"
@@ -102,6 +103,8 @@ class sirius_engine {
   std::shared_ptr<pipeline::sirius_pipeline> create_child_pipeline(
     pipeline::sirius_pipeline& current, op::sirius_physical_operator& op);
   std::vector<std::shared_ptr<pipeline::sirius_pipeline>> new_scheduled;
+  //! The wirings of `new_scheduled`, kept until execute() installs the query's spill order.
+  std::vector<pipeline::repository_wiring> repository_wirings;
   //! Wait for the query to finish
   void wait_for_query_finish();
   //! Mutex for thread-safe access to query finish

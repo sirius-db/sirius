@@ -458,6 +458,12 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
     auto& bound_aggr = aggr->Cast<duckdb::BoundAggregateExpression>();
     auto& order_bys  = bound_aggr.GetOrderBysMutable();
     if (!order_bys) { continue; }
+    if (sirius::from_duckdb_aggregate_name(bound_aggr.Function().GetName().GetIdentifierName()) ==
+        sirius::aggregate_id::list) {
+      throw duckdb::NotImplementedException(
+        "list() ORDER BY is not supported on the GPU (falling back to CPU): " +
+        bound_aggr.ToString());
+    }
     if (order_bys->Simplify(groups, grouping_sets) || bound_aggr.GetChildren().empty() ||
         ignores_row_order(bound_aggr)) {
       order_bys.reset();
@@ -1187,9 +1193,19 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
   for (auto const& expression : op.expressions) {
     auto const& aggregate = expression->Cast<duckdb::BoundAggregateExpression>();
     if (aggregate.GetFilter()) { throw_if_aggregate_filter_unsupported(aggregate); }
+    auto const id =
+      sirius::from_duckdb_aggregate_name(aggregate.Function().GetName().GetIdentifierName());
+    if (id == sirius::aggregate_id::list && has_grouping_sets) {
+      throw duckdb::NotImplementedException(
+        "list() with grouping sets is not supported on the GPU (falling back to CPU)");
+    }
+    if (id == sirius::aggregate_id::list && aggregate.GetChildren().size() == 1 &&
+        aggregate.GetChildren()[0]->GetReturnType().IsNested()) {
+      throw duckdb::NotImplementedException(
+        "list() over nested values is not supported on the GPU (falling back to CPU)");
+    }
     if (!aggregate.IsDistinct()) { continue; }
-    if (sirius::from_duckdb_aggregate_name(aggregate.Function().GetName().GetIdentifierName()) !=
-        sirius::aggregate_id::count) {
+    if (id != sirius::aggregate_id::count) {
       throw duckdb::NotImplementedException(op.groups.empty()
                                               ? "DISTINCT in ungrouped aggregates other than "
                                                 "COUNT not supported in GPU"
