@@ -443,6 +443,12 @@ struct operator_params {
   std::int64_t parquet_footer_statistics_max_local_reads  = 16384;
 };
 
+/// Distributed execution: whether this build registers its settings and functions.
+struct distributed_config {
+  /// Off in released extensions (SIRIUS_DISTRIBUTION_DEFAULTS), on otherwise.
+  static bool const default_register_options;
+};
+
 struct telemetry_config {
   /// Off in released extensions (SIRIUS_DISTRIBUTION_DEFAULTS), on otherwise.
   static bool const default_enable_quent;

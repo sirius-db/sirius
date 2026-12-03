@@ -107,6 +107,7 @@ extern "C" int cudaProfilerStop();
 #include "pin_table.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/duckdb.hpp"
+#include "sirius_config.hpp"
 #include "sirius_context.hpp"
 #include "sirius_interface.hpp"
 #include "sirius_registration.hpp"
@@ -156,11 +157,7 @@ bool test_options_enabled() noexcept
 /// extension (SIRIUS_DISTRIBUTION_DEFAULTS) does not: distributed Sirius runs from a source build.
 bool distributed_options_enabled() noexcept
 {
-#ifdef SIRIUS_DISTRIBUTION_DEFAULTS
-  return false;
-#else
-  return true;
-#endif
+  return sirius::distributed_config::default_register_options;
 }
 
 enum class option_visibility { user, internal, distributed };

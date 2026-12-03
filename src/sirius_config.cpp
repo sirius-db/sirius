@@ -89,9 +89,11 @@ uint64_t derived_default_batch_size()
 }  // namespace config
 
 #ifdef SIRIUS_DISTRIBUTION_DEFAULTS
-bool const telemetry_config::default_enable_quent = false;
+bool const telemetry_config::default_enable_quent       = false;
+bool const distributed_config::default_register_options = false;
 #else
-bool const telemetry_config::default_enable_quent = true;
+bool const telemetry_config::default_enable_quent       = true;
+bool const distributed_config::default_register_options = true;
 #endif
 
 namespace {
