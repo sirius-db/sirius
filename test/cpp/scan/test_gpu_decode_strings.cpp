@@ -558,6 +558,35 @@ TEST_CASE("gpu_decode_strings UNCOMPRESSED - validity at unaligned row offsets",
   require_validity(*column, valid, stream.value());
 }
 
+TEST_CASE("gpu_decode_strings UNCOMPRESSED - throws on validity past total_rows",
+          "[scan][decode][strings][uncompressed]")
+{
+  constexpr uint32_t N = 20;
+  rmm::cuda_stream stream;
+  rmm::mr::cuda_async_memory_resource mr;
+  std::vector<std::string> rows;
+  for (uint32_t i = 0; i < N; ++i)
+    rows.push_back("r" + std::to_string(i));
+  auto bytes = make_uncompressed_segment(rows);
+  rmm::device_buffer d_seg(bytes.data(), bytes.size(), stream);
+  staged_validity validity(std::vector<bool>(N + 5, true), {3, N + 5}, stream);
+
+  gpu_string_column_decode_input col;
+  col.total_rows = N;
+  col.has_nulls  = true;
+  col.data.push_back({CompressionType::COMPRESSION_UNCOMPRESSED,
+                      {{static_cast<uint8_t const*>(d_seg.data()),
+                        static_cast<uint32_t>(d_seg.size()),
+                        0,
+                        N,
+                        0,
+                        8u}}});
+  col.validity.push_back(validity.run);
+
+  REQUIRE_THROWS_WITH(gpu_decode_strings_column(col, stream, mr),
+                      Catch::Matchers::ContainsSubstring("past total_rows"));
+}
+
 TEST_CASE("gpu_decode_strings UNCOMPRESSED - tolerates unaligned segment base",
           "[scan][decode][strings][uncompressed]")
 {

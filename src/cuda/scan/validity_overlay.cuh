@@ -32,7 +32,7 @@
 namespace sirius::cuda::scan {
 
 /// Writes every segment of the UNCOMPRESSED validity @p run into @p d_mask, a cuDF
-/// null mask covering the column. A segment sets exactly the mask bits
+/// null mask covering the column's @p total_rows rows. A segment sets exactly the mask bits
 /// `[row_offset, row_offset + row_count)`, from bit 0 onward of its bytes in DuckDB's
 /// little-endian bit order (the same as cuDF's), and leaves every other bit as it was.
 ///
@@ -40,10 +40,12 @@ namespace sirius::cuda::scan {
 /// row counts are arbitrary, so segments of a column can share a byte or a mask word.
 /// The segments must be disjoint.
 ///
-/// Throws `std::runtime_error`, prefixed with @p caller, on a non-UNCOMPRESSED codec or
-/// a segment whose bytes cannot hold `row_count` bits.
+/// Throws `std::runtime_error`, prefixed with @p caller, on a non-UNCOMPRESSED codec, a
+/// segment whose bytes cannot hold `row_count` bits, or a segment that extends past
+/// @p total_rows.
 void overlay_validity_run(gpu_codec_run const& run,
                           cudf::bitmask_type* d_mask,
+                          uint32_t total_rows,
                           char const* caller,
                           ::cuda::stream_ref stream,
                           rmm::device_async_resource_ref mr);

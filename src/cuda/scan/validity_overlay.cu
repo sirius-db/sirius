@@ -88,6 +88,7 @@ __global__ void overlay_validity_kernel(validity_segment const* segments, cudf::
 
 void overlay_validity_run(gpu_codec_run const& run,
                           cudf::bitmask_type* d_mask,
+                          uint32_t total_rows,
                           char const* caller,
                           ::cuda::stream_ref stream,
                           rmm::device_async_resource_ref mr)
@@ -106,6 +107,12 @@ void overlay_validity_run(gpu_codec_run const& run,
       throw std::runtime_error(std::string{caller} + ": validity segment bytes_size (" +
                                std::to_string(seg.bytes_size) + ") < required " +
                                std::to_string(bytes));
+    }
+    if (uint64_t{seg.row_offset} + seg.row_count > total_rows) {
+      throw std::runtime_error(std::string{caller} + ": validity segment rows [" +
+                               std::to_string(seg.row_offset) + ", " +
+                               std::to_string(uint64_t{seg.row_offset} + seg.row_count) +
+                               ") extend past total_rows " + std::to_string(total_rows));
     }
     h_segments.push_back({seg.d_bytes, seg.row_offset, seg.row_count});
   }

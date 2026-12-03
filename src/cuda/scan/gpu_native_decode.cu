@@ -444,8 +444,12 @@ auto decode_column_validity(gpu_column_decode_input const& col,
   auto null_mask = cudf::create_null_mask(
     static_cast<cudf::size_type>(col.total_rows), cudf::mask_state::ALL_VALID, stream, mr);
   for (auto const& run : col.validity) {
-    overlay_validity_run(
-      run, static_cast<cudf::bitmask_type*>(null_mask.data()), "gpu_decode_table", stream, mr);
+    overlay_validity_run(run,
+                         static_cast<cudf::bitmask_type*>(null_mask.data()),
+                         col.total_rows,
+                         "gpu_decode_table",
+                         stream,
+                         mr);
   }
   return null_mask;
 }

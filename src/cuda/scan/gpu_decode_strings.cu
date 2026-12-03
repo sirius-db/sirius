@@ -369,6 +369,7 @@ std::unique_ptr<cudf::column> decode_strings_column(
     for (auto const& run : col.validity) {
       overlay_validity_run(run,
                            static_cast<cudf::bitmask_type*>(null_mask.data()),
+                           total_rows,
                            "gpu_decode_strings_column",
                            stream,
                            mr);
@@ -529,7 +530,8 @@ std::unique_ptr<cudf::column> gpu_decode_strings_dictionary_column(
     for (auto const& run : col.validity) {
       overlay_validity_run(run,
                            static_cast<cudf::bitmask_type*>(null_mask.data()),
-                           "gpu_decode_strings_column",
+                           total_rows,
+                           "gpu_decode_strings_dictionary_column",
                            stream,
                            mr);
     }
