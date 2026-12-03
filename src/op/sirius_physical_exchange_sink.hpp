@@ -102,6 +102,13 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   /// order; rank i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
   void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
 
+  /// PARTIAL behind a partial aggregate, so its output is sent while the scans below it still
+  /// run; the base rule otherwise. Behind the default FULL barrier a rank first held everything
+  /// its partial aggregate made, which for a key with many groups is about the size of the
+  /// table, and spilled it before sending the first row.
+  [[nodiscard]] MemoryBarrierType input_barrier_for(
+    sirius_physical_operator const& producer) const override;
+
   /// Splits each batch into its ranks' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
   /// may already have sent earlier slices.
