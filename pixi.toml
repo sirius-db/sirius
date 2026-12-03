@@ -125,9 +125,8 @@ cmd = '''sirius-duckdb/build/release/duckdb -unsigned -cmd "LOAD 'sirius-duckdb/
 [tasks.build-distributed]
 description = "Build Sirius and the gateway, without the unit tests."
 cmd = """
-bash -c 'make -C "$PIXI_PROJECT_ROOT/gateway" release & gateway=$!;
-make TEST_BUILD_TARGET= -C "$PIXI_PROJECT_ROOT"; sirius=$?;
-wait $gateway && exit $sirius'
+make TEST_BUILD_TARGET= -C "$PIXI_PROJECT_ROOT" &&
+make -C "$PIXI_PROJECT_ROOT/gateway" release
 """
 
 [tasks.test-gateway]
