@@ -166,11 +166,12 @@ struct readahead_query {
 
   std::shared_ptr<scan_info> add_split(std::shared_ptr<cio::controlled_ioctx> const& context,
                                        std::string path,
-                                       bool partial = false)
+                                       bool partial              = false,
+                                       std::optional<int> device = 0)
   {
     auto ds = open(context, std::move(path));
     std::vector<cudf::io::text::byte_range_info> ranges{{0, read_size}};
-    ds->fadvise(ranges, 0);
+    ds->fadvise(ranges, device);
     std::vector<scan_info::fadvise_entry> entries{{ds, ranges}};
     // A datasource without a cache request refuses prefetch, leaving demand
     // responsible for that part even when the first datasource succeeds.
@@ -474,6 +475,38 @@ TEST_CASE("inline prefetch completion records coverage without retaining capacit
   query.manager->stop();
   CHECK(budget->active(backend) == 0);
   fixture.reactor().after_enqueue = {};
+}
+
+TEST_CASE("readahead prefetch reads carry a NUMA hint at low priority",
+          "[cache][readahead][scan-tickets][numa]")
+{
+  // The readahead issues its host reads through the cache's prefetch.  The split's request names
+  // its GPU, and the cache's topology index maps that GPU to its NUMA node, so every read must
+  // reach the backend with that node and a NUMA-aware backend dispatches it to a local reactor.
+  // The fixture's GPU 0 sits on node 0, and its host space (node 0) stages every chunk.
+  constexpr int device = 0;
+  cache_fixture fixture;
+  auto budget  = std::make_shared<shared_scan_budget>();
+  auto backend = fixture.backend();
+  readahead_query query(budget, 1);
+  auto split = query.add_split(fixture.context, "controlled://numa", false, device);
+  query.manager->start();
+  held_request io{fixture.reactor().take_next()};
+  REQUIRE(io);
+  REQUIRE_FALSE((*io).slices.empty());
+  auto const gpu_node = sirius::test::single_gpu_index_for_prefetch()->numa_node_of(device);
+  REQUIRE(gpu_node == 0);
+  for (auto const& slice : (*io).slices) {
+    CHECK_FALSE(slice.has_device_request());
+    CHECK(slice.hint.priority == cucascade::io::io_priority::low);
+    CHECK(slice.hint.preferred_numa == gpu_node);
+  }
+  complete_success(*io);
+  REQUIRE(
+    await_condition([&] { return query.outcomes(readahead_query::outcome::prefetched) == 1; }));
+  query.update(split, readahead_query::stage::disposed);
+  query.manager->stop();
+  CHECK(budget->active(backend) == 0);
 }
 
 // ===========================================================================

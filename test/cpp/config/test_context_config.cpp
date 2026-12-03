@@ -83,8 +83,9 @@ cucascade::memory::gpu_memory_space_config gpu_space(const sirius::sirius_config
 
 TEST_CASE("hardware thread defaults round and clamp each pool", "[config][thread_defaults]")
 {
-  // REST reactors are clamp(T/6, 8, 16) without kTLS and clamp(T/6, 4, 16) with it, unless the
-  // pool is sized from fewer than 16 NIC IRQ CPUs.
+  // REST reactors target clamp(T/6, 8, 16) without kTLS and clamp(T/6, 4, 16) with it, unless the
+  // pool is sized from fewer than 16 NIC IRQ CPUs.  Both reactor counts are per GPU: the REST
+  // target rounds up over the GPUs, the uring target (2 or 4) rounds down, at least one each.
   struct example {
     unsigned int cpu;
     std::size_t gpus;
@@ -96,14 +97,17 @@ TEST_CASE("hardware thread defaults round and clamp each pool", "[config][thread
          example{20, 1, {7, 4, 2, 18, 8, 2}, 4},
          example{31, 1, {8, 4, 3, 18, 8, 2}, 5},
          example{32, 1, {8, 4, 4, 18, 8, 4}, 5},
-         example{39, 2, {7, 4, 2, 18, 8, 4}, 6},
-         example{64, 8, {4, 4, 1, 18, 10, 4}, 10},
-         example{96, 4, {8, 4, 3, 18, 16, 4}, 16},
-         example{192, 8, {8, 4, 3, 18, 16, 4}, 16},
+         example{39, 2, {7, 4, 2, 18, 4, 2}, 3},
+         example{64, 8, {4, 4, 1, 18, 2, 1}, 2},
+         example{96, 4, {8, 4, 3, 18, 4, 1}, 4},
+         example{192, 8, {8, 4, 3, 18, 2, 1}, 2},
          example{std::numeric_limits<unsigned int>::max(), 1, {8, 4, 4, 18, 16, 4}, 16},
-         example{32, std::numeric_limits<std::size_t>::max(), {4, 4, 1, 18, 8, 4}, 5},
+         example{32, std::numeric_limits<std::size_t>::max(), {4, 4, 1, 18, 1, 1}, 1},
        }) {
     CAPTURE(row.cpu, row.gpus);
+    // The GPU count the derivation divides by: bounded by the CPU count, at least one.
+    auto const divisor = std::clamp<std::size_t>(row.gpus, 1, std::max(1U, row.cpu));
+    auto const per_gpu = [&](std::size_t total) { return (total + divisor - 1) / divisor; };
     auto const check_non_rest = [&](sirius::exec::hardware_thread_defaults const& actual) {
       CHECK(actual.pipeline == row.expected.pipeline);
       CHECK(actual.task_creator == row.expected.task_creator);
@@ -120,13 +124,13 @@ TEST_CASE("hardware thread defaults round and clamp each pool", "[config][thread
     check_non_rest(with_ktls);
     CHECK(with_ktls.rest_reactors == row.rest_with_ktls);
 
-    // Fewer than 16 NIC IRQ CPUs: one reactor per IRQ CPU, still at least the floor.
+    // Fewer than 16 NIC IRQ CPUs: one reactor per IRQ CPU over the pool, still at least the floor.
     for (auto const [irq_cpus, expected] :
          {std::pair<std::size_t, std::size_t>{1, 4}, {4, 4}, {6, 6}, {15, 15}}) {
       CAPTURE(irq_cpus);
       auto const from_nic = sirius::exec::derive_thread_defaults(row.cpu, row.gpus, true, irq_cpus);
       check_non_rest(from_nic);
-      CHECK(from_nic.rest_reactors == expected);
+      CHECK(from_nic.rest_reactors == per_gpu(expected));
     }
     // 16 or more IRQ CPUs: the CPU-count default.
     for (std::size_t const irq_cpus : {16, 17, 64}) {

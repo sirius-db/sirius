@@ -1275,8 +1275,25 @@ void sirius_config::reserve_rest_reactor_cpus()
     return;
   }
   exec::thread_util::scoped_thread_affinity affinity(allowed);
-  _rest_reactor_cpus = reserve_cpus_for_rest_reactors(
-    _scan_manager_config, cucascade::io::rest::planned_reactor_cpus, allowed, pools);
+  // cuCascade sizes the REST pool per served GPU, and the scan manager's io registry serves the
+  // configured GPU spaces.  Plan for those rather than for every visible GPU.
+  std::vector<int> gpu_ids;
+  for (auto const& space : _memory_space_configs) {
+    if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
+      gpu_ids.push_back(gpu->device_id);
+    }
+  }
+  auto const plan_served = [&gpu_ids](std::size_t n_reactors,
+                                      cucascade::io::rest::config const& rest) {
+    if (!rest.devices.empty() || gpu_ids.empty()) {
+      return cucascade::io::rest::planned_reactor_cpus(n_reactors, rest);
+    }
+    auto served    = rest;
+    served.devices = gpu_ids;
+    return cucascade::io::rest::planned_reactor_cpus(n_reactors, served);
+  };
+  _rest_reactor_cpus =
+    reserve_cpus_for_rest_reactors(_scan_manager_config, plan_served, allowed, pools);
 }
 
 void sirius_config::derive_rest_scan_budget()

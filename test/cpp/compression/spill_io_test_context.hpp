@@ -215,12 +215,25 @@ class spill_io_test_context final : public cucascade::io::ioctx {
     return _inner->align_and_coalesce(ranges, alignment);
   }
 
+  // Keep the hinted (io_req_hint) overloads of the base visible beside the overrides below.
+  using cucascade::io::ioctx::host_read_async_io;
+  using cucascade::io::ioctx::host_read_io;
+  using cucascade::io::ioctx::host_readv_async_io;
+
   std::size_t host_read_io(const cucascade::io::io_object& obj,
                            std::size_t offset,
                            std::size_t size,
                            std::uint8_t* dst) override
   {
-    auto const bytes = _inner->host_read_io(obj, offset, size, dst);
+    return host_read_io(obj, offset, size, dst, cucascade::io::io_req_hint{});
+  }
+  std::size_t host_read_io(const cucascade::io::io_object& obj,
+                           std::size_t offset,
+                           std::size_t size,
+                           std::uint8_t* dst,
+                           cucascade::io::io_req_hint hint) override
+  {
+    auto const bytes = _inner->host_read_io(obj, offset, size, dst, hint);
     std::lock_guard lock(_mutex);
     ++_observed.host_read_calls;
     _observed.host_read_bytes += bytes;

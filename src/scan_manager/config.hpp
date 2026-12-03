@@ -261,21 +261,22 @@ struct scan_manager_config {
   /// IO backend that serves managed reads.
   io_backend backend{io_backend::native};
 
-  /// Number of uring read reactors for the local-disk IO path, spread over the GPUs Sirius
-  /// reads into: `max(1, uring_n_reactors / #GPUs)` per GPU (each one worker thread and one
-  /// ring; each allocates its pinned staging at @c ioctx::start()).  Every GPU also gets one
-  /// write reactor, started by its first write.
+  /// Number of uring reactors per GPU Sirius reads into, for the local-disk IO path (each one
+  /// worker thread and one ring, bound to its GPU and placed on the GPU's NUMA node; each
+  /// allocates its pinned staging at @c ioctx::start()).  A reactor serves both reads and
+  /// writes of its GPU.  Host reads prefer a reactor on the NUMA node they are hinted to (else
+  /// the submitting thread's node).  Without GPUs this is the size of the one pool.
   std::size_t uring_n_reactors{default_uring_n_reactors};
 
-  /// Number of REST reactors for the S3/object-store IO path (each one worker
-  /// thread with its own io_uring ring and HTTP/1.1 connection pool), per routed
-  /// REST context and shared by all GPUs.  Each distinct resolved object-store
-  /// configuration (endpoint or credentials) builds its own context, so N
-  /// resident configurations hold N pools of this size, each with up to
-  /// @c rest.max_connections slots per reactor.  0 sizes each pool from the
-  /// egress NIC: one reactor per NIC queue IRQ CPU, pinned to it
-  /// (@c rest.pin_to_irq_cpus), when the IRQs are steered to a strict subset of
-  /// the NIC's NUMA-node cores; 2 unpinned reactors otherwise.
+  /// Number of REST reactors per GPU Sirius reads into, for the S3/object-store IO path (each
+  /// one worker thread with its own io_uring ring and HTTP/1.1 connection pool, placed on its
+  /// GPU's NUMA node), per routed REST context.  Each distinct resolved object-store
+  /// configuration (endpoint or credentials) builds its own context, so N resident
+  /// configurations hold N pools of `rest_n_reactors x #GPUs` reactors, each with up to
+  /// @c rest.max_connections slots per reactor.  0 sizes each whole pool from the egress NIC
+  /// (at least one reactor per GPU): one reactor per NIC queue IRQ CPU, pinned to it
+  /// (@c rest.pin_to_irq_cpus) when that CPU is local to the reactor's GPU, when the IRQs are
+  /// steered to a strict subset of the NIC's NUMA-node cores; 2 reactors otherwise.
   std::size_t rest_n_reactors{2};
 
   /// Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator,

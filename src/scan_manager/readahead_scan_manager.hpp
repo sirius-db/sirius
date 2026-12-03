@@ -149,6 +149,16 @@ struct readahead_counters {
 /// Held by @c shared_ptr (splits report into it from their own threads) and
 /// inherits @c enable_shared_from_this so an in-flight prefetch completion can
 /// find the manager again without keeping it alive.
+///
+/// NUMA placement: the worker never builds host reads itself; it drives each
+/// split's datasources through the cache's prefetch.  Each prefetch request
+/// carries the split's GPU (the scan input fadvises with its preferred device),
+/// and the cache resolves that GPU to its NUMA node through the topology index
+/// Sirius builds it with.  The request's staging chunks are allocated on that
+/// node, and every readahead host read reaches the reactors with it in
+/// @c io_req_hint::preferred_numa (at @c io_priority::low), so the backend
+/// prefers a reactor local to the split's GPU whichever CPU this worker runs on.
+/// See test_readahead_tickets.cpp "readahead prefetch reads carry a NUMA hint".
 class readahead_scan_manager : public std::enable_shared_from_this<readahead_scan_manager>,
                                public event::query_event_subscriber {
  public:

@@ -28,7 +28,9 @@ struct hardware_thread_defaults {
   int task_creator;
   int downgrade;
   int scan_manager;
+  /// REST reactors per served GPU (cuCascade's @c rest_n_reactors unit).
   std::size_t rest_reactors;
+  /// io_uring reactors per served GPU (cuCascade's @c uring_n_reactors unit).
   std::size_t uring_reactors;
 };
 
@@ -46,13 +48,15 @@ inline constexpr std::size_t rest_reactors_min_user_tls = 8;
 /// GPU pools split T/(2G) as 75% pipeline, 25% downgrade, then round down and
 /// clamp independently. Unknown CPU count / no configured GPUs use one.
 /// Task creator and scan manager use fixed defaults, independent of T and G.
-/// uring reactors are 2 below 32 hardware threads and 4 otherwise.
 ///
-/// REST reactors are clamp(N, lo, 16), lo = 4 with @p kernel_tls and 8 without.  N is
-/// @p nic_irq_cpus when that is in (0, 16), otherwise T/6.  The caller passes the egress NIC's
-/// IRQ CPU count only when the pool is sized from the NIC (kernel TLS loaded and the queue IRQs
-/// steered to a subset of the NIC's NUMA node cores, see @c rest_reactors_sized_from_nic), and 0
-/// otherwise.
+/// cuCascade builds its io_uring and REST reactor pools per served GPU, so both reactor counts
+/// are per GPU: a pool-wide target divided over G, at least one per GPU.  The uring target is 2
+/// below 32 hardware threads and 4 otherwise, rounded down per GPU (`max(1, target / G)`).  The
+/// REST target is clamp(N, lo, 16), lo = 4 with @p kernel_tls and 8 without, rounded up per GPU
+/// (`ceil(target / G)`) so the pool keeps at least that many reactors.  N is @p nic_irq_cpus
+/// when that is in (0, 16), otherwise T/6.  The caller passes the egress NIC's IRQ CPU count only
+/// when the pool is sized from the NIC (kernel TLS loaded and the queue IRQs steered to a subset
+/// of the NIC's NUMA node cores, see @c rest_reactors_sized_from_nic), and 0 otherwise.
 [[nodiscard]] constexpr hardware_thread_defaults derive_thread_defaults(
   unsigned int cpu_threads,
   std::size_t gpu_count,
@@ -69,14 +73,15 @@ inline constexpr std::size_t rest_reactors_min_user_tls = 8;
   auto const rest_base = nic_irq_cpus > 0 && nic_irq_cpus < rest_reactors_max
                            ? static_cast<std::uint64_t>(nic_irq_cpus)
                            : t / 6;
-  auto const rest_min  = kernel_tls ? rest_reactors_min_kernel_tls : rest_reactors_min_user_tls;
-  return {.pipeline      = bounded(3 * t / (8 * g), 4, 8),
-          .task_creator  = 4,
-          .downgrade     = bounded(t / (8 * g), 1, 4),
-          .scan_manager  = 18,
-          .rest_reactors = static_cast<std::size_t>(
-            std::clamp<std::uint64_t>(rest_base, rest_min, rest_reactors_max)),
-          .uring_reactors = t >= 32 ? 4U : 2U};
+  auto const rest_min   = kernel_tls ? rest_reactors_min_kernel_tls : rest_reactors_min_user_tls;
+  auto const rest_total = std::clamp<std::uint64_t>(rest_base, rest_min, rest_reactors_max);
+  std::uint64_t const uring_total = t >= 32 ? 4U : 2U;
+  return {.pipeline       = bounded(3 * t / (8 * g), 4, 8),
+          .task_creator   = 4,
+          .downgrade      = bounded(t / (8 * g), 1, 4),
+          .scan_manager   = 18,
+          .rest_reactors  = static_cast<std::size_t>((rest_total + g - 1) / g),
+          .uring_reactors = static_cast<std::size_t>(std::max<std::uint64_t>(1, uring_total / g))};
 }
 
 }  // namespace sirius::exec

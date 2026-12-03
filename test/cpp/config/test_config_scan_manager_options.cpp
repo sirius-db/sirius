@@ -171,7 +171,7 @@ TEST_CASE("scan manager values are checked", "[config][config_scan_manager]")
   REQUIRE(read_error("      uring_n_reactors: -1\n") ==
           "'sirius.executor.scan_manager.uring_n_reactors': must be a nonnegative integer, got "
           "'-1'"
-          "; io_uring reactors for local-disk reads");
+          "; io_uring reactors per GPU for local-disk IO");
   REQUIRE(read_error("      uring:\n        slices_per_pass: 65\n") ==
           "'sirius.executor.scan_manager.uring.slices_per_pass': must be between 0 and 64 (0 = no "
           "cap: fill every free staging slot), got 65"

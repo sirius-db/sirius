@@ -853,13 +853,13 @@ struct scan_manager_options : block_base<scan_manager_options> {
   config_option<std::size_t> uring_n_reactors =
     option<std::size_t>("uring_n_reactors")
       .validate(positive<std::size_t>{})
-      .describe("io_uring reactors for local-disk reads")
+      .describe("io_uring reactors per GPU for local-disk IO")
       .build();
   /// Unset: derived from the egress NIC and the CPU count when the configuration is resolved;
   /// 0 lets cuCascade size each pool from the NIC.
   config_option<std::size_t> rest_n_reactors = option<std::size_t>("rest_n_reactors")
                                                  .mark_production()
-                                                 .describe("REST reactors for object-store reads")
+                                                 .describe("REST reactors per GPU for object-store reads")
                                                  .build();
   config_option<bool> reserve_rest_reactor_cpus =
     option<bool>("reserve_rest_reactor_cpus")
