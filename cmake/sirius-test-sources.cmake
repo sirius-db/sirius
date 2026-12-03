@@ -396,6 +396,10 @@ set(TEST_SOURCES
     test/cpp/integration/test_s3_tpch.cpp)
 # cmake-format: on
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SIRIUS_ENABLE_PAIMON_SDK)
+  list(APPEND TEST_SOURCES test/cpp/integration/test_paimon_e2e.cpp)
+endif()
+
 # Orphaned test files (present in the tree but missing from TEST_SOURCES) are
 # caught by the check-orphan-tests pre-commit hook
 # (scripts/check_orphan_tests.py) rather than a configure-time glob — see

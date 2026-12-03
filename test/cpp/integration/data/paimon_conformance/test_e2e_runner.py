@@ -26,11 +26,20 @@ class E2ERunnerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.binary = self.root / "test-binary"
 
     def invoke(
-        self, xml=XML, ending="", *, expected=0, bad_hash=False, timeout=3, mode=0o755
+        self,
+        xml=XML,
+        ending="",
+        *,
+        expected=0,
+        bad_hash=False,
+        timeout=3,
+        mode=0o755,
+        extra=(),
+        env=None,
     ):
         self.binary.write_text(
             f"#!{sys.executable}\n"
@@ -64,10 +73,12 @@ class E2ERunnerTests(unittest.TestCase):
                 str(output),
                 "--timeout",
                 str(timeout),
+                *extra,
             ],
             capture_output=True,
             text=True,
             timeout=10,
+            env=env,
         )
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         reports = list(output.glob("run-*/report.json"))
@@ -105,6 +116,100 @@ class E2ERunnerTests(unittest.TestCase):
                 self.root = Path(tmp)
                 self.binary = self.root / "child"
                 self.assertEqual(self.invoke(xml, expected=1)["state"], "FAIL")
+
+    def test_missing_input_receipt_stops_before_launch(self):
+        report = self.invoke(
+            extra=("--input-receipt", str(self.root / "missing.json")), expected=1
+        )
+        self.assertEqual(report["process"]["termination"], "not_started")
+
+    def test_qualification_records_frozen_inputs_and_case_logs(self):
+        warehouse = self.root / "warehouse"
+        warehouse.mkdir()
+        fixture = warehouse / "LATEST"
+        fixture.write_text("2")
+        fixture_manifest = self.root / "manifest.json"
+        fixture_manifest.write_text(
+            json.dumps(
+                {
+                    "files": {
+                        "warehouse/LATEST": hashlib.sha256(
+                            fixture.read_bytes()
+                        ).hexdigest()
+                    }
+                }
+            )
+        )
+        providers = ("duckdb_host", "sirius", "paimon_provider", "paimon_sdk", "config")
+        paths = {role: self.root / role for role in providers}
+        for role, p in paths.items():
+            p.write_text(role)
+        paths["fixture_manifest"] = fixture_manifest
+        artifacts = self.root / "evidence"
+        artifacts.mkdir()
+        env = dict(
+            os.environ,
+            SIRIUS_PAIMON_TEST_EXTENSION=str(paths["paimon_provider"]),
+            SIRIUS_METADATA_TEST_WAREHOUSE=str(warehouse),
+            SIRIUS_TEST_INTEGRATION_CONFIG=str(paths["config"]),
+            SIRIUS_PAIMON_E2E_ARTIFACTS=str(artifacts),
+        )
+        pin_file = self.root / "inputs.json"
+        pins = {
+            "revisions": {
+                role: "1" * 40
+                for role in (
+                    "base",
+                    "head",
+                    "duckdb",
+                    "sirius",
+                    "paimon_provider",
+                    "paimon_sdk",
+                )
+            },
+            "artifacts": {
+                role: {
+                    "path": str(p),
+                    "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                }
+                for role, p in paths.items()
+            },
+        }
+        pin_file.write_text(json.dumps(pins))
+        extra = ("--input-receipt", str(pin_file))
+        report = self.invoke(extra=extra, env=env, expected=1)
+        self.assertIn("sql.log", report["error"])
+        self.assertEqual(report["process"]["exit_status"], 0)
+        (self.attempt / "report.json").unlink()
+        ending = (
+            "root = pathlib.Path(os.environ['SIRIUS_PAIMON_E2E_ARTIFACTS'])\n"
+            "for role in ('gpu', 'forced-cpu'):\n"
+            "    (root / role).mkdir()\n"
+            "    for name in ('sql.log', 'result.txt', 'sirius-original.yaml'):\n"
+            "        (root / role / name).write_text(role + name)\n"
+            "    telemetry = pathlib.Path('telemetry', role)\n"
+            "    (root / role / 'telemetry-directory.txt').write_text(str(telemetry))\n"
+            "    (root / telemetry / 'Query').mkdir(parents=True)\n"
+            "    (root / telemetry / 'Query' / 'observed.ndjson').write_text('')\n"
+        )
+        report = self.invoke(ending=ending, extra=extra, env=env)
+        self.assertEqual(report["inputs"]["revisions"], pins["revisions"])
+        self.assertEqual(report["inputs"]["artifacts"], pins["artifacts"])
+        self.assertEqual(set(report["case_evidence"]), {"gpu", "forced-cpu"})
+        self.assertIn(
+            "telemetry/gpu/Query/observed.ndjson", report["case_evidence"]["gpu"]
+        )
+        self.assertEqual(
+            report["case_evidence"]["forced-cpu"]["result.txt"],
+            hashlib.sha256(
+                (artifacts / "forced-cpu" / "result.txt").read_bytes()
+            ).hexdigest(),
+        )
+        paths["paimon_provider"].write_text("wrong provider")
+        (self.attempt / "report.json").unlink()
+        report = self.invoke(extra=extra, env=env, expected=1)
+        self.assertIn("paimon_provider", report["error"])
+        self.assertEqual(report["process"]["termination"], "not_started")
 
     def test_fifo_xml_fails_without_waiting_for_a_writer(self):
         report = self.invoke(

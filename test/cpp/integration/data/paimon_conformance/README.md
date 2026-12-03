@@ -68,6 +68,18 @@ the Linux CUDA environment, the same unittest command can run through an isolate
 CPU-only Pixi environment containing Python 3.12. The subprocess fixtures check
 harness behavior, including rejection of failed, incomplete or undiscovered tests.
 
+The route checker also has a CPU replay suite. It compiles the live C++ checker
+against the pinned DuckDB submodule's yyjson sources. Its fixture retains the
+checker inputs from a prior successful GPU and forced-CPU pair, with paths,
+process and telemetry IDs, and the timestamp origin replaced. The tests replay
+both inputs and reject targeted changes to their route evidence.
+
+```bash
+git submodule update --init --depth=1 duckdb
+pixi run --locked python3 -m unittest discover \
+  -s test/cpp/integration/data/paimon_conformance -p route_replay_test.py -v
+```
+
 ### Native GPU and forced-CPU pair
 
 Use a Linux SDK-ON `sirius_unittest` with the ordinary Paimon GPU path available,
@@ -86,16 +98,35 @@ following variables to absolute, canonical paths before launching the pair:
 SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
   test/cpp/integration/data/paimon_conformance/run_e2e.py \
   --binary "$SIRIUS_UNITTEST" --sha256 "$SIRIUS_UNITTEST_SHA256" \
+  --input-receipt "$SIRIUS_PAIMON_INPUT_RECEIPT" \
   --output "$SIRIUS_PAIMON_E2E_ARTIFACTS/attempts"
 ```
 
-The launcher selects both `[paimon_e2e]` cases and stores Catch2 XML, process
-status and logs in a new attempt directory. The two cases read `append_basic`
-snapshot 2 with fallback disabled and compare its typed rows to the independent
-append oracle. The positive checks the matched GPU scan. The forced-CPU case
-requires the same checker to reject that route. Both cases probe the original
-connection after the measured query. Keep both the attempt and the case logs
-with the source, executable, provider, SDK/module and fixture identities.
+The two `[paimon_e2e]` cases read `append_basic` snapshot 2 with fallback disabled
+and compare its typed rows to the independent append oracle. The same checker
+requires matched GPU execution for the positive and rejects an authenticated
+CPU delegation with no GPU work for the forced-CPU case. Both probe the
+original connection after the measured query.
+
+The launcher writes Catch2 XML, process status and child logs in a new attempt
+directory. For qualification, supply a JSON receipt from the frozen build and
+installation. Its `revisions` object contains the full `base`, `head`, `duckdb`,
+`sirius`, `paimon_provider` and `paimon_sdk` Git SHAs. Its `artifacts` object
+maps `duckdb_host`, `sirius`, `paimon_provider`, `paimon_sdk`, `config` and
+`fixture_manifest` to objects with an absolute canonical `path` and `sha256`.
+List other loaded SDK and format modules the same way. The runner rechecks the
+pinned bytes and corpus inventory, and records the receipt and hashes of the
+case logs. Retain the as-loaded module records, same-binary discovery XML and
+telemetry alongside the attempt. Record the combined verdicts using
+[#2213](https://github.com/sirius-db/sirius/issues/2213).
+
+Select `[paimon_e2e_history]` separately on the same frozen test binary and save
+its discovery and execution XML. The case runs ordinary SQL with fallback off
+and compares explicit snapshot 1 with the default latest snapshot, using the
+independent three-row and four-row expectations. The successful latest query
+must fail comparison against the historical expectation. Track this result
+separately from the two route cases. Empty and unknown snapshot checks are
+outside this historical test.
 
 ### CPU reader
 

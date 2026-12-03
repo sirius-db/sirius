@@ -301,13 +301,20 @@ struct isolated_query_observation {
   std::uint64_t planning_generation;
   std::uint64_t task_starts;
   std::uint64_t process_id;
+  bool authenticated_cpu_delegation;
+};
+
+struct expected_snapshot {
+  std::uint64_t id;
+  std::uint64_t rows;
 };
 
 using stream_reader = std::function<std::string(std::string const&)>;
 
 class cpu_route_rejection final : public std::runtime_error {
  public:
-  cpu_route_rejection() : std::runtime_error("Actual gpu_execution=false rejects GPU qualification")
+  cpu_route_rejection()
+    : std::runtime_error("Observed authenticated CPU delegation without GPU work")
   {
   }
 };
@@ -315,10 +322,9 @@ class cpu_route_rejection final : public std::runtime_error {
 void require_gpu(std::string const& log,
                  std::string const& sql,
                  stream_reader const& read,
-                 bool gpu_enabled,
-                 isolated_query_observation const& observation)
+                 isolated_query_observation const& observation,
+                 expected_snapshot expected)
 {
-  if (!gpu_enabled) throw cpu_route_rejection();
   std::istringstream input(log);
   std::string line, instance, connection, ordinal, window, query;
   std::string physical_pipeline_id, physical_scan, physical_collector;
@@ -340,16 +346,15 @@ void require_gpu(std::string const& log,
   static const std::regex imported{
     R"(^Native Arrow import joined contract=([0-9]+) generation=([0-9]+) unit=([0-9]+) rows=([0-9]+) device=([0-9]+)$)"};
   static const std::regex eof{
-    R"(^Paimon reader EOF contract=([0-9]+) generation=([0-9]+) attempt=([0-9]+) snapshot=2$)"};
+    R"(^Paimon reader EOF contract=([0-9]+) generation=([0-9]+) attempt=([0-9]+) snapshot=([0-9]+)$)"};
   static const std::regex retired{
     R"(^Native Arrow ledger retirement contract=([0-9]+) generation=([0-9]+) permits=0 units=0$)"};
   std::string contract, generation;
   std::set<std::uint64_t> units;
   std::set<std::uint64_t> import_devices;
-  unsigned rows         = 0;
+  std::uint64_t rows    = 0;
   unsigned native_stage = 0;
   while (std::getline(input, line)) {
-    // Live records are bare messages. The archive replay normalizes site-prefixed logs.
     std::smatch match;
     if (std::regex_match(line, match, begin)) {
       if (match[4] == sql || match[4] == sql + ";") {
@@ -429,16 +434,17 @@ void require_gpu(std::string const& log,
       if (std::regex_match(line, match, imported) && native_stage == 0) {
         if (match[1] != contract || (!generation.empty() && match[2] != generation) ||
             match[2] == "0" || match[2] != std::to_string(observation.planning_generation) ||
-            !units.emplace(std::stoull(match[3])).second || match[4].length() != 1)
+            !units.emplace(std::stoull(match[3])).second)
           throw std::runtime_error("Native Arrow import owner or unit mismatch");
         generation       = match[2];
-        auto const count = std::stoul(match[4]);
-        if (count == 0 || count > 4 || rows + count > 4)
-          throw std::runtime_error("Unexpected snapshot-2 native row count");
+        auto const count = std::stoull(match[4]);
+        if (match[4] != std::to_string(count) || count == 0 || count > expected.rows - rows)
+          throw std::runtime_error("Unexpected native row count");
         rows += count;
         import_devices.emplace(std::stoull(match[5]));
-      } else if (std::regex_match(line, match, eof) && native_stage == 0 && rows == 4 &&
-                 match[1] == contract && match[2] == generation && std::stoull(match[3]) != 0) {
+      } else if (std::regex_match(line, match, eof) && native_stage == 0 && rows == expected.rows &&
+                 match[1] == contract && match[2] == generation && std::stoull(match[3]) != 0 &&
+                 match[4] == std::to_string(expected.id)) {
         native_stage = 1;
       } else if (std::regex_match(line, match, retired) && native_stage == 1 &&
                  match[1] == contract && match[2] == generation) {
@@ -457,6 +463,13 @@ void require_gpu(std::string const& log,
     } else if (native_record) {
       throw std::runtime_error("Malformed native evidence");
     }
+  }
+  if (observation.authenticated_cpu_delegation) {
+    if (ordinal.empty()) throw std::runtime_error("Missing measured SQL for CPU delegation");
+    if (!contract.empty() || !window.empty() || observation.task_starts != 0 ||
+        !read("Query").empty() || !read("Task").empty())
+      throw std::runtime_error("CPU delegation conflicts with GPU evidence");
+    throw cpu_route_rejection();
   }
   if (query.empty() || !ended || !pool_device || !pool_end || native_stage != 2)
     throw std::runtime_error("Incomplete measured GPU window or native evidence");

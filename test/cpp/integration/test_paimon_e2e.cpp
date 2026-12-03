@@ -58,18 +58,24 @@ bool setting(duckdb::Connection& connection, std::string const& name)
   return value.GetValue<bool>();
 }
 
-void require_snapshot_rows(duckdb::QueryResult& result)
+using append_row = std::tuple<std::int64_t, std::optional<std::string>>;
+
+std::vector<append_row> expected_append_rows(std::uint64_t snapshot)
 {
-  using row_type = std::tuple<std::int64_t, std::optional<std::string>>;
-  // Independent append_b write intent, with explicit scale and duplicate.
-  std::vector<row_type> const expected{{1, "10.00"}, {1, "10.00"}, {2, std::nullopt}, {3, "5.00"}};
+  // Independent append_a and append_b write intent, with scale and duplicate.
+  std::vector<append_row> rows{{1, "10.00"}, {1, "10.00"}, {2, std::nullopt}};
+  if (snapshot == 2) rows.emplace_back(3, "5.00");
+  return rows;
+}
+
+std::vector<append_row> read_append_rows(duckdb::QueryResult& result)
+{
   REQUIRE(result.ColumnCount() == 2);
   REQUIRE(result.GetNames()[0].GetIdentifierName() == "id");
   REQUIRE(result.GetNames()[1].GetIdentifierName() == "amount");
   REQUIRE(result.GetTypes()[0] == duckdb::LogicalType::BIGINT);
   REQUIRE(result.GetTypes()[1] == duckdb::LogicalType::DECIMAL(12, 2));
-  REQUIRE(result.RowCount() == expected.size());
-  std::vector<row_type> actual;
+  std::vector<append_row> actual;
   for (duckdb::idx_t row = 0; row < result.RowCount(); ++row) {
     auto id     = result.Collection().GetValue(0, row);
     auto amount = result.Collection().GetValue(1, row);
@@ -78,7 +84,7 @@ void require_snapshot_rows(duckdb::QueryResult& result)
                         amount.IsNull() ? std::nullopt : std::optional{amount.ToString()});
   }
   std::sort(actual.begin(), actual.end());
-  REQUIRE(actual == expected);
+  return actual;
 }
 
 class cpu_binding_witness {
@@ -184,9 +190,12 @@ class recorded_sql_log {
 fs::path only_entry(fs::path const& parent)
 {
   auto entries = fs::directory_iterator(parent);
-  REQUIRE(entries != fs::directory_iterator{});
-  auto const path = entries->path();
-  REQUIRE(++entries == fs::directory_iterator{});
+  // Catch's success reporter can consume the single-pass iterator operand.
+  auto const has_entry = entries != fs::directory_iterator{};
+  REQUIRE(has_entry);
+  auto const path          = entries->path();
+  auto const has_one_entry = ++entries == fs::directory_iterator{};
+  REQUIRE(has_one_entry);
   REQUIRE_FALSE(fs::is_symlink(path));
   return path;
 }
@@ -202,7 +211,10 @@ std::set<fs::path> telemetry_contexts(fs::path const& root)
   return paths;
 }
 
-void qualify_append_snapshot(bool gpu)
+void qualify_append_snapshot(bool gpu,
+                             std::uint64_t snapshot,
+                             char const* case_directory,
+                             bool omit_snapshot = false)
 {
   auto const extension    = canonical_input("SIRIUS_PAIMON_TEST_EXTENSION");
   auto const warehouse    = canonical_input("SIRIUS_METADATA_TEST_WAREHOUSE");
@@ -211,8 +223,10 @@ void qualify_append_snapshot(bool gpu)
   auto const table        = warehouse / "reference.db" / "append_basic";
   REQUIRE(fs::is_regular_file(extension));
   REQUIRE(fs::canonical(table) == table);
-  REQUIRE(fs::is_regular_file(table / "snapshot" / "snapshot-2"));
-  auto const directory = artifacts / (gpu ? "gpu" : "forced-cpu");
+  auto const snapshots = table / "snapshot";
+  REQUIRE(fs::is_regular_file(snapshots / ("snapshot-" + std::to_string(snapshot))));
+  REQUIRE(paimon_q::read_file(snapshots / "LATEST") == "2");
+  auto const directory = artifacts / case_directory;
   REQUIRE(fs::create_directory(directory));
 
   const auto configuration_bytes = paimon_q::read_file(input_config);
@@ -238,9 +252,10 @@ void qualify_append_snapshot(bool gpu)
   std::ofstream receipt(directory / "result.txt");
   receipt.exceptions(std::ios::failbit | std::ios::badbit);
 
-  auto const sql = "SELECT id, amount FROM paimon_scan(" +
-                   duckdb::Value(table.string()).ToSQLString() + ", snapshot_from_id=2)";
-  bool actual_gpu = false;
+  auto const selector = omit_snapshot ? "" : ", snapshot_from_id=" + std::to_string(snapshot);
+  auto const sql      = "SELECT id, amount FROM paimon_scan(" +
+                   duckdb::Value(table.string()).ToSQLString() + selector + ")";
+  auto const expected = expected_append_rows(snapshot);
   std::string messages;
   paimon_q::isolated_query_observation observation{};
   {
@@ -259,7 +274,7 @@ void qualify_append_snapshot(bool gpu)
     run_sql(connection, "SET enable_duckdb_fallback=false");
     run_sql(connection, "SET enable_paimon_gpu=true");
     if (gpu) run_sql(connection, "SET gpu_execution=true");
-    actual_gpu = setting(connection, "gpu_execution");
+    auto const actual_gpu = setting(connection, "gpu_execution");
     REQUIRE(actual_gpu == gpu);
     REQUIRE(setting(connection, "enable_paimon_gpu"));
     REQUIRE_FALSE(setting(connection, "enable_duckdb_fallback"));
@@ -296,7 +311,8 @@ void qualify_append_snapshot(bool gpu)
                    ordinal,
                    state->planning_generation(),
                    after.window_tasks_started - before.window_tasks_started,
-                   static_cast<std::uint64_t>(::getpid())};
+                   static_cast<std::uint64_t>(::getpid()),
+                   delegated};
     receipt << "query_ordinal=" << ordinal
             << " planning_generation=" << observation.planning_generation
             << " gpu_execution=" << actual_gpu << " fallback=false"
@@ -305,7 +321,12 @@ void qualify_append_snapshot(bool gpu)
             << " gpu_task_starts=" << observation.task_starts << '\n'
             << result->ToString() << '\n';
     receipt.flush();
-    require_snapshot_rows(*result);
+    auto const actual = read_append_rows(*result);
+    REQUIRE(actual == expected);
+    if (omit_snapshot) {
+      REQUIRE(actual != expected_append_rows(1));
+      receipt << "snapshot_1_oracle=typed_result_mismatch\n";
+    }
     REQUIRE(after.executions == before.executions + (gpu ? 1 : 0));
     REQUIRE(after.fallbacks == before.fallbacks);
     REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks);
@@ -328,6 +349,7 @@ void qualify_append_snapshot(bool gpu)
   }
 
   REQUIRE(paimon_q::read_file(input_config) == configuration_bytes);
+  REQUIRE(paimon_q::read_file(snapshots / "LATEST") == "2");
   const auto contexts_after = telemetry_contexts(telemetry);
   std::vector<fs::path> added;
   std::set_difference(contexts_after.begin(),
@@ -337,22 +359,25 @@ void qualify_append_snapshot(bool gpu)
                       std::back_inserter(added));
   REQUIRE(added.size() == 1);
   const auto& stream_root = added.front();
-  auto read_stream        = [&](std::string const& entity) {
+  {
+    std::ofstream stream_directory(directory / "telemetry-directory.txt");
+    stream_directory.exceptions(std::ios::failbit | std::ios::badbit);
+    stream_directory << stream_root.lexically_relative(artifacts).string();
+    stream_directory.close();
+  }
+  auto read_stream = [&](std::string const& entity) {
     auto const path = only_entry(stream_root / entity);
     REQUIRE(fs::is_regular_file(path));
     REQUIRE(path.extension() == ".ndjson");
     return paimon_q::read_file(path);
   };
+  paimon_q::expected_snapshot const expected_route{snapshot, expected.size()};
   if (gpu) {
-    REQUIRE_NOTHROW(paimon_q::require_gpu(messages, sql, read_stream, actual_gpu, observation));
+    REQUIRE_NOTHROW(paimon_q::require_gpu(messages, sql, read_stream, observation, expected_route));
   } else {
-    REQUIRE(observation.task_starts == 0);
-    REQUIRE(read_stream("Query").empty());
-    REQUIRE(read_stream("Task").empty());
-    REQUIRE(messages.find("telemetry_query=") == std::string::npos);
-    REQUIRE(messages.find("Native Arrow import joined") == std::string::npos);
-    REQUIRE_THROWS_AS(paimon_q::require_gpu(messages, sql, read_stream, actual_gpu, observation),
-                      paimon_q::cpu_route_rejection);
+    REQUIRE_THROWS_AS(
+      paimon_q::require_gpu(messages, sql, read_stream, observation, expected_route),
+      paimon_q::cpu_route_rejection);
     receipt << "cpu_binding=authenticated-and-delegated gpu_qualification=cpu_route_rejection\n";
   }
   receipt.close();
@@ -361,10 +386,17 @@ void qualify_append_snapshot(bool gpu)
 
 TEST_CASE("Paimon E2E append snapshot GPU", "[.][paimon_e2e][isolated_context]")
 {
-  qualify_append_snapshot(true);
+  qualify_append_snapshot(true, 2, "gpu");
 }
 
 TEST_CASE("Paimon E2E forced CPU rejects GPU qualification", "[.][paimon_e2e][isolated_context]")
 {
-  qualify_append_snapshot(false);
+  qualify_append_snapshot(false, 2, "forced-cpu");
+}
+
+TEST_CASE("Paimon E2E binds a retained historical snapshot",
+          "[.][paimon_e2e_history][isolated_context]")
+{
+  qualify_append_snapshot(true, 1, "history");
+  qualify_append_snapshot(true, 2, "history-latest-control", true);
 }

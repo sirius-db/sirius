@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import stat
@@ -23,6 +24,7 @@ import time
 import xml.etree.ElementTree as ET
 
 from process_anchor import LAUNCH_FAILED
+from corpus_checks import validate_inventory
 
 
 CASES = {
@@ -66,6 +68,81 @@ def regular_reader(path):
 def digest(path):
     with regular_reader(path) as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_inputs(path):
+    with regular_reader(path) as stream:
+        raw = stream.read()
+    receipt = json.loads(raw)
+    if not isinstance(receipt, dict) or set(receipt) != {"revisions", "artifacts"}:
+        raise ValueError("Expected one input receipt with revisions and artifacts")
+    revisions = receipt["revisions"]
+    for role in ("base", "head", "duckdb", "sirius", "paimon_provider", "paimon_sdk"):
+        if not re.fullmatch("[a-f0-9]{40}", revisions.get(role, "")):
+            raise ValueError(f"Missing or invalid source revision for {role}")
+
+    artifacts = receipt["artifacts"]
+    required = {
+        "duckdb_host",
+        "sirius",
+        "paimon_provider",
+        "paimon_sdk",
+        "config",
+        "fixture_manifest",
+    }
+    if missing := required - artifacts.keys():
+        raise ValueError(f"Missing input artifacts: {sorted(missing)}")
+    for role, artifact in artifacts.items():
+        file = Path(artifact["path"])
+        if not file.is_absolute() or file.resolve(strict=True) != file:
+            raise ValueError(f"Expected canonical artifact path for {role}")
+        if digest(file) != artifact["sha256"]:
+            raise ValueError(f"Input artifact SHA-256 mismatch for {role}")
+
+    for role, variable in (
+        ("paimon_provider", "SIRIUS_PAIMON_TEST_EXTENSION"),
+        ("config", "SIRIUS_TEST_INTEGRATION_CONFIG"),
+    ):
+        if artifacts[role]["path"] != os.environ.get(variable):
+            raise ValueError(f"Input {role} does not match {variable}")
+    fixture = Path(artifacts["fixture_manifest"]["path"])
+    if str(fixture.parent / "warehouse") != os.environ.get(
+        "SIRIUS_METADATA_TEST_WAREHOUSE"
+    ):
+        raise ValueError("Fixture manifest does not describe the selected warehouse")
+    with regular_reader(fixture) as stream:
+        validate_inventory(fixture.parent, json.load(stream))
+    return {"receipt_sha256": hashlib.sha256(raw).hexdigest(), **receipt}
+
+
+def case_evidence(root):
+    evidence = {}
+    for name in ("gpu", "forced-cpu"):
+        case = root / name
+        files = {
+            filename: digest(case / filename)
+            for filename in (
+                "sql.log",
+                "result.txt",
+                "sirius-original.yaml",
+                "telemetry-directory.txt",
+            )
+        }
+        with regular_reader(case / "telemetry-directory.txt") as stream:
+            telemetry = root / os.fsdecode(stream.read())
+        prefix = telemetry.relative_to(root)
+        if prefix == Path(".") or telemetry.resolve(strict=True) != telemetry:
+            raise ValueError(
+                "Expected canonical per-case telemetry within the evidence directory"
+            )
+        streams = sorted(telemetry.glob("*/*.ndjson"))
+        if not streams:
+            raise ValueError("No per-case telemetry streams")
+        evidence[name] = {
+            **files,
+            **{str(path.relative_to(root)): digest(path) for path in streams},
+        }
+    return evidence
 
 
 def verify_xml(raw):
@@ -275,6 +352,9 @@ def main(argv=None):
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument(
+        "--input-receipt", type=Path, help="Frozen input pins for qualification"
+    )
     args = parser.parse_args(argv)
     if os.name != "posix":
         parser.error("This runner requires POSIX process-group cleanup")
@@ -296,6 +376,16 @@ def main(argv=None):
     }
     try:
         interrupts.check()
+        if args.input_receipt is not None:
+            report["inputs"] = verify_inputs(args.input_receipt)
+            evidence = Path(os.environ["SIRIUS_PAIMON_E2E_ARTIFACTS"])
+            if not evidence.is_absolute() or evidence.resolve(strict=True) != evidence:
+                raise ValueError("Expected canonical case evidence directory")
+            report["case_evidence_root"] = str(evidence)
+            if any(os.path.lexists(evidence / name) for name in ("gpu", "forced-cpu")):
+                raise ValueError(
+                    "Case evidence directory already contains a pair attempt"
+                )
         binary = args.binary.resolve(strict=True)
         observed = digest(binary)
         report.update(
@@ -323,6 +413,10 @@ def main(argv=None):
             raw_xml = stream.read()
         report["cases"] = verify_xml(raw_xml)
         report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
+        if args.input_receipt is not None:
+            if verify_inputs(args.input_receipt) != report["inputs"]:
+                raise ValueError("Input receipt changed during execution")
+            report["case_evidence"] = case_evidence(evidence)
         interrupts.check()
         report["state"] = "PASS"
         status = 0

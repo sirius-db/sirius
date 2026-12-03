@@ -1,0 +1,114 @@
+{
+  "forced-cpu": {
+    "log": [
+      "QueryBegin: instance=fixture connection=1 query=5 SQL: SELECT id, amount FROM paimon_scan('reference.db/append_basic', snapshot_from_id=2)"
+    ],
+    "observation": [
+      1,
+      5,
+      5,
+      0,
+      101,
+      1
+    ],
+    "sql": "SELECT id, amount FROM paimon_scan('reference.db/append_basic', snapshot_from_id=2)",
+    "streams": {
+      "Query": [],
+      "Task": []
+    }
+  },
+  "gpu": {
+    "log": [
+      "QueryBegin: instance=fixture connection=2 query=6 SQL: SELECT id, amount FROM paimon_scan('reference.db/append_basic', snapshot_from_id=2)",
+      "Paimon reader backing contract=1 requested_bytes=16777216 charged_bytes=16777216",
+      "[window] begin instance=fixture connection=2 window=2 query=6 outcome=-",
+      "[gpu_pool] GPU:0 QueryBegin instance=fixture connection=2 window=2 query=6 allocated=0 bytes peak=0 bytes reserved=0 bytes",
+      "Pipeline #0: GPU_SCAN (id=0) -> RESULT_COLLECTOR (id=1)",
+      "query 2 telemetry_query=00000000000000000000000000000001",
+      "Native Arrow import joined contract=1 generation=6 unit=0 rows=3 device=0",
+      "Native Arrow import joined contract=1 generation=6 unit=1 rows=1 device=0",
+      "Paimon reader EOF contract=1 generation=6 attempt=1 snapshot=2",
+      "Native Arrow ledger retirement contract=1 generation=6 permits=0 units=0",
+      "[gpu_pool] GPU:0 QueryEnd instance=fixture connection=2 window=2 query=6 allocated=0 bytes peak=1600 bytes reserved=0 bytes",
+      "[window] end instance=fixture connection=2 window=2 query=6 outcome=ok"
+    ],
+    "observation": [
+      2,
+      6,
+      6,
+      2,
+      101,
+      0
+    ],
+    "sql": "SELECT id, amount FROM paimon_scan('reference.db/append_basic', snapshot_from_id=2)",
+    "streams": {
+      "DataBatch": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000014\",\"timestamp\":545128469,\"data\":{\"Constructed\":{\"seq\":0,\"data_batch_id\":0,\"producer_pipeline_id\":{\"target\":\"00000000-0000-0000-0000-000000000005\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000014\",\"timestamp\":545132979,\"data\":{\"Stationary\":{\"seq\":1,\"memory\":{\"target\":\"00000000-0000-0000-0000-00000000000c\",\"data\":{\"bytes\":112}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000015\",\"timestamp\":545190571,\"data\":{\"Constructed\":{\"seq\":0,\"data_batch_id\":1,\"producer_pipeline_id\":{\"target\":\"00000000-0000-0000-0000-000000000005\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000015\",\"timestamp\":545223262,\"data\":{\"Stationary\":{\"seq\":1,\"memory\":{\"target\":\"00000000-0000-0000-0000-000000000016\",\"data\":{\"bytes\":112}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000015\",\"timestamp\":545301264,\"data\":{\"Destructed\":{\"seq\":2}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000014\",\"timestamp\":545304644,\"data\":{\"Destructed\":{\"seq\":2}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000017\",\"timestamp\":545872930,\"data\":{\"Constructed\":{\"seq\":0,\"data_batch_id\":2,\"producer_pipeline_id\":{\"target\":\"00000000-0000-0000-0000-000000000005\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000017\",\"timestamp\":545873741,\"data\":{\"Stationary\":{\"seq\":1,\"memory\":{\"target\":\"00000000-0000-0000-0000-00000000000c\",\"data\":{\"bytes\":16}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000018\",\"timestamp\":545882451,\"data\":{\"Constructed\":{\"seq\":0,\"data_batch_id\":3,\"producer_pipeline_id\":{\"target\":\"00000000-0000-0000-0000-000000000005\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000018\",\"timestamp\":545896481,\"data\":{\"Stationary\":{\"seq\":1,\"memory\":{\"target\":\"00000000-0000-0000-0000-000000000016\",\"data\":{\"bytes\":16}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000018\",\"timestamp\":545929362,\"data\":{\"Destructed\":{\"seq\":2}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000017\",\"timestamp\":545930952,\"data\":{\"Destructed\":{\"seq\":2}}}"
+      ],
+      "Engine": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000013\",\"timestamp\":0,\"data\":{\"Init\":{\"label\":\"siriusDB\"}}}"
+      ],
+      "ExecutorThread": [
+        "{\"id\":\"00000000-0000-0000-0000-00000000000b\",\"timestamp\":320572167,\"data\":{\"Spawned\":{\"label\":\"gpu_pipeline-gpu0-exec-0\",\"group_id\":{\"target\":\"00000000-0000-0000-0000-00000000000f\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000e\",\"timestamp\":320636919,\"data\":{\"Spawned\":{\"label\":\"gpu_pipeline-gpu0-exec-1\",\"group_id\":{\"target\":\"00000000-0000-0000-0000-00000000000f\",\"data\":null}}}}"
+      ],
+      "GpuDevice": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000012\",\"timestamp\":10501,\"data\":{\"Declaration\":{\"label\":\"gpu-0\",\"worker_id\":{\"target\":\"00000000-0000-0000-0000-000000000004\",\"data\":null},\"ordinal\":0}}}"
+      ],
+      "Operator": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000005\",\"timestamp\":473130096,\"data\":{\"Declaration\":{\"plan_id\":{\"target\":\"00000000-0000-0000-0000-000000000003\",\"data\":null},\"label\":\"GPU_SCAN(0) -> RESULT_COLLECTOR(1)\",\"type_name\":\"Pipeline Id 0\",\"custom_attributes\":[]}}}"
+      ],
+      "Plan": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000003\",\"timestamp\":473133756,\"data\":{\"Declaration\":{\"query_id\":{\"target\":\"00000000-0000-0000-0000-000000000001\",\"data\":null},\"label\":\"pipeline_plan\",\"edges\":[],\"worker_id\":{\"target\":\"00000000-0000-0000-0000-000000000004\",\"data\":null}}}}"
+      ],
+      "Query": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"timestamp\":473049444,\"data\":{\"Init\":{\"seq\":0,\"instance_name\":\"unnamed_query\",\"query_group_id\":{\"target\":\"00000000-0000-0000-0000-000000000002\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"timestamp\":473059544,\"data\":{\"Planning\":{\"seq\":1}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"timestamp\":473118986,\"data\":{\"Executing\":{\"seq\":2}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000001\",\"timestamp\":546100597,\"data\":{\"Finished\":{\"seq\":3}}}"
+      ],
+      "QueryGroup": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000002\",\"timestamp\":7301,\"data\":{\"Declaration\":{\"label\":\"siriusDB-default-session-2351571\",\"engine_id\":{\"target\":\"00000000-0000-0000-0000-000000000013\",\"data\":null}}}}"
+      ],
+      "Task": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":543738790,\"data\":{\"Created\":{\"seq\":0,\"pipeline_uuid\":{\"target\":\"00000000-0000-0000-0000-000000000005\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":543753420,\"data\":{\"Queued\":{\"seq\":1,\"queue\":{\"target\":\"00000000-0000-0000-0000-000000000007\",\"data\":{\"entries\":1}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":543768251,\"data\":{\"Routing\":{\"seq\":2,\"preferred_device_id\":0,\"manager_thread\":{\"target\":\"00000000-0000-0000-0000-000000000008\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":543772681,\"data\":{\"Queued\":{\"seq\":3,\"queue\":{\"target\":\"00000000-0000-0000-0000-000000000009\",\"data\":{\"entries\":1}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":543784731,\"data\":{\"Reserving\":{\"seq\":4,\"requested_bytes\":1600,\"input_basis\":200,\"peak_estimate\":1600,\"bytes_to_materialize\":0,\"manager_thread\":{\"target\":\"00000000-0000-0000-0000-00000000000a\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":543827152,\"data\":{\"Preparing\":{\"seq\":5,\"origin_tier\":\"SOURCE\",\"target_tier\":\"GPU\",\"input_bytes\":200,\"executor_thread\":{\"target\":\"00000000-0000-0000-0000-00000000000b\",\"data\":null},\"reservation\":{\"target\":\"00000000-0000-0000-0000-00000000000c\",\"data\":{\"bytes\":1600}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":543862443,\"data\":{\"Computing\":{\"seq\":6,\"current_operator_id\":0,\"input_bytes\":200,\"input_batch_ids\":[],\"peak_allocated_bytes\":0,\"executor_thread\":{\"target\":\"00000000-0000-0000-0000-00000000000b\",\"data\":null},\"reservation\":{\"target\":\"00000000-0000-0000-0000-00000000000c\",\"data\":{\"bytes\":1600}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":545176981,\"data\":{\"Computing\":{\"seq\":7,\"current_operator_id\":1,\"input_bytes\":112,\"input_batch_ids\":[0],\"peak_allocated_bytes\":768,\"executor_thread\":{\"target\":\"00000000-0000-0000-0000-00000000000b\",\"data\":null},\"reservation\":{\"target\":\"00000000-0000-0000-0000-00000000000c\",\"data\":{\"bytes\":1600}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000006\",\"timestamp\":545317065,\"data\":{\"Finalizing\":{\"seq\":8,\"success\":true}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545779028,\"data\":{\"Created\":{\"seq\":0,\"pipeline_uuid\":{\"target\":\"00000000-0000-0000-0000-000000000005\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545780128,\"data\":{\"Queued\":{\"seq\":1,\"queue\":{\"target\":\"00000000-0000-0000-0000-000000000007\",\"data\":{\"entries\":1}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545787308,\"data\":{\"Routing\":{\"seq\":2,\"preferred_device_id\":0,\"manager_thread\":{\"target\":\"00000000-0000-0000-0000-000000000008\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545788408,\"data\":{\"Queued\":{\"seq\":3,\"queue\":{\"target\":\"00000000-0000-0000-0000-000000000009\",\"data\":{\"entries\":1}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545804689,\"data\":{\"Reserving\":{\"seq\":4,\"requested_bytes\":583,\"input_basis\":152,\"peak_estimate\":583,\"bytes_to_materialize\":0,\"manager_thread\":{\"target\":\"00000000-0000-0000-0000-00000000000a\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545822839,\"data\":{\"Preparing\":{\"seq\":5,\"origin_tier\":\"SOURCE\",\"target_tier\":\"GPU\",\"input_bytes\":152,\"executor_thread\":{\"target\":\"00000000-0000-0000-0000-00000000000e\",\"data\":null},\"reservation\":{\"target\":\"00000000-0000-0000-0000-00000000000c\",\"data\":{\"bytes\":583}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545825359,\"data\":{\"Computing\":{\"seq\":6,\"current_operator_id\":0,\"input_bytes\":152,\"input_batch_ids\":[],\"peak_allocated_bytes\":0,\"executor_thread\":{\"target\":\"00000000-0000-0000-0000-00000000000e\",\"data\":null},\"reservation\":{\"target\":\"00000000-0000-0000-0000-00000000000c\",\"data\":{\"bytes\":583}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545879261,\"data\":{\"Computing\":{\"seq\":7,\"current_operator_id\":1,\"input_bytes\":16,\"input_batch_ids\":[2],\"peak_allocated_bytes\":512,\"executor_thread\":{\"target\":\"00000000-0000-0000-0000-00000000000e\",\"data\":null},\"reservation\":{\"target\":\"00000000-0000-0000-0000-00000000000c\",\"data\":{\"bytes\":583}}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000d\",\"timestamp\":545933292,\"data\":{\"Finalizing\":{\"seq\":8,\"success\":true}}}"
+      ],
+      "ThreadGroup": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000010\",\"timestamp\":8741,\"data\":{\"Declaration\":{\"label\":\"shared-thread-group\",\"worker_id\":{\"target\":\"00000000-0000-0000-0000-000000000004\",\"data\":null},\"gpu_device_id\":null}}}",
+        "{\"id\":\"00000000-0000-0000-0000-000000000011\",\"timestamp\":11431,\"data\":{\"Declaration\":{\"label\":\"gpu-0-manager-threads\",\"worker_id\":{\"target\":\"00000000-0000-0000-0000-000000000004\",\"data\":null},\"gpu_device_id\":{\"target\":\"00000000-0000-0000-0000-000000000012\",\"data\":null}}}}",
+        "{\"id\":\"00000000-0000-0000-0000-00000000000f\",\"timestamp\":11841,\"data\":{\"Declaration\":{\"label\":\"gpu-0-executor-threads\",\"worker_id\":{\"target\":\"00000000-0000-0000-0000-000000000004\",\"data\":null},\"gpu_device_id\":{\"target\":\"00000000-0000-0000-0000-000000000012\",\"data\":null}}}}"
+      ],
+      "Worker": [
+        "{\"id\":\"00000000-0000-0000-0000-000000000004\",\"timestamp\":5781,\"data\":{\"Init\":{\"parent_engine_id\":{\"target\":\"00000000-0000-0000-0000-000000000013\",\"data\":null},\"process_id\":\"101\",\"tag\":\"worker\"}}}"
+      ]
+    }
+  }
+}
