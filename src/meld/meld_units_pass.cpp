@@ -81,6 +81,13 @@ std::optional<partial_aggregate> partial_of(op::sirius_physical_grouped_aggregat
     why = "it computes grouping sets";
     return std::nullopt;
   }
+  for (auto const& slot : aggregate.aggregate_slots) {
+    if (!std::holds_alternative<op::plain_slot>(slot) &&
+        !std::holds_alternative<op::avg_slot>(slot)) {
+      why = "Meld only supports COUNT, SUM, MIN, MAX and AVG";
+      return std::nullopt;
+    }
+  }
   partial_aggregate partial;
   for (auto key : aggregate.group_idx) {
     partial.keys.push_back(static_cast<std::uint32_t>(key));
@@ -97,7 +104,7 @@ std::optional<partial_aggregate> partial_of(op::sirius_physical_grouped_aggregat
       case cudf::aggregation::Kind::SUM: partial.partials.push_back({kind::sum, column}); break;
       case cudf::aggregation::Kind::MIN: partial.partials.push_back({kind::min, column}); break;
       case cudf::aggregation::Kind::MAX: partial.partials.push_back({kind::max, column}); break;
-      default: why = "Meld does not support DISTINCT or STDDEV aggregates"; return std::nullopt;
+      default: why = "Meld does not support one of its cuDF aggregations"; return std::nullopt;
     }
   }
   partial.types = aggregate.local_types;
