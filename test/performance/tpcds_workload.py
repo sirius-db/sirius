@@ -2,9 +2,10 @@
 """TPC-DS workload adapter for performance_test.py (`--benchmark tpcds`).
 
 Queries are the 99 texts shipped with DuckDB's tpcds extension. Inputs are a
-directory with one `<table>.parquet` file or one `<table>/` directory of parquet
-files per table (generate_tpcds_data.sh writes the former), or a native
-`.duckdb` file with `--data-source duckdb`.
+directory with `<table>.parquet`, `<table>_<N>.parquet` or `<table>/*.parquet`
+per table (generate_tpcds_data.sh writes the first), or a native `.duckdb` file
+with `--data-source duckdb`. Only the tables the selected queries read need to
+exist.
 
 Pins are column-level: a query pins the columns of each table it references.
 Every TPC-DS column name carries its table's prefix (`ss_`, `d_`, ...), so the
@@ -34,7 +35,12 @@ def parse_queries(spec):
         if not token:
             continue
         lo, _, hi = token.partition("-")
-        queries.extend(range(int(lo), int(hi or lo) + 1))
+        lo, hi = int(lo), int(hi or lo)
+        if hi < lo:
+            raise ValueError(f"descending query range {token!r}")
+        queries.extend(range(lo, hi + 1))
+    if not queries:
+        raise ValueError(f"no TPC-DS queries in {spec!r}")
     bad = [q for q in queries if not 1 <= q <= QUERY_COUNT]
     if bad:
         raise ValueError(f"TPC-DS queries are 1-{QUERY_COUNT}; got {bad}")
@@ -111,19 +117,32 @@ def referenced_columns(sql, schema):
 
 
 def table_files(source, table):
-    """Parquet files for `table` and the glob that expands to exactly them."""
-    single = os.path.join(source, f"{table}.parquet")
-    sub_dir = os.path.join(source, table, "*.parquet")
-    files = sorted(glob.glob(sub_dir))
-    if os.path.isfile(single):
+    """Parquet files for `table` and the glob that expands to exactly them.
+
+    A table is one `<table>.parquet`, numbered `<table>_<N>.parquet` files, or a
+    `<table>/` directory. The numbered pattern requires a digit after the
+    underscore because table names share prefixes (`store`, `store_sales`).
+    """
+    layouts = {}
+    for pattern in (
+        os.path.join(source, f"{table}.parquet"),
+        os.path.join(source, f"{table}_[0-9]*.parquet"),
+        os.path.join(source, table, "*.parquet"),
+    ):
+        files = sorted(glob.glob(pattern))
         if files:
-            raise RuntimeError(f"both {single} and {sub_dir} exist for table {table}")
-        return [single], single
-    if not files:
+            layouts[pattern] = files
+    if not layouts:
         raise FileNotFoundError(
             f"no parquet files for TPC-DS table {table} in {source}"
         )
-    return files, sub_dir
+    if len(layouts) > 1:
+        raise RuntimeError(
+            f"table {table} has files in more than one layout ({', '.join(layouts)}); "
+            "pin_table needs a single glob"
+        )
+    ((pattern, files),) = layouts.items()
+    return files, pattern
 
 
 class Tpcds:
@@ -145,7 +164,7 @@ class Tpcds:
         self.iterations = None
         self.files, self.globs = {}, {}
         if data_source == "parquet":
-            for table in self.tables:
+            for table in self.union_columns():
                 self.files[table], self.globs[table] = table_files(self.source, table)
 
     # -- connection lifecycle (mirrors ScaleBench) -------------------------

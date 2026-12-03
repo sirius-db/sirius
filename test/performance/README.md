@@ -1,6 +1,6 @@
 # TPC-H, TPC-DS and scale_bench Performance Testing
 
-This directory contains benchmarking, profiling, and performance testing tools for comparing DuckDB (CPU) vs Sirius (GPU) on TPC-H queries at various scale factors.
+This directory contains benchmarking, profiling, and performance testing tools for comparing DuckDB (CPU) vs Sirius (GPU) on TPC-H, TPC-DS and scale_bench queries at various scale factors. `performance_test.py` runs all three (`--benchmark tpch|tpcds|scale_bench`, default `tpch`).
 
 ## scale_bench
 
@@ -129,12 +129,20 @@ For iterative workloads that JSON profile describes the final result SELECT;
 
 `--benchmark tpcds` runs the 99 queries from DuckDB's `tpcds` extension
 (`--queries 1-10,14` selects a subset) with the DuckDB fallback disabled. The
-input is a parquet directory with `<table>.parquet` or `<table>/*.parquet` per
-table (e.g. from `generate_tpcds_data.sh` or DuckDB's `EXPORT DATABASE`), or a
-`.duckdb` file with `--data-source duckdb`. Profiles
+input is a parquet directory with `<table>.parquet`, `<table>_<N>.parquet` or
+`<table>/*.parquet` per table (e.g. from `generate_tpcds_data.sh` or DuckDB's
+`EXPORT DATABASE`), or a `.duckdb` file with `--data-source duckdb`. Only the
+tables the selected queries read need to exist. Profiles
 and `--pin gpu|host|parquet` work as for TPC-H; pins cover the columns each
 query references. `--keep-going` records a failing query as `NaN` with
-`<engine>/q<N>/error.txt` instead of aborting the run (also useful for TPC-H).
+`<engine>/q<N>/error.txt` instead of aborting the run (also useful for TPC-H);
+the run still exits non-zero when anything failed, and Ctrl-C stops it.
+
+Validation is the TPC-H check, which is looser than the retired
+`test/tpcds_performance` scripts' `diff -q`: rows that differ only in order, or
+in floats within `abs_tol`, pass, and only the last iteration's `result.txt`
+is compared. Queries whose `ORDER BY` leaves ties (e.g. at a `LIMIT`) need the
+order-insensitive comparison.
 
 Generate data with DuckDB's `dsdgen()` (`--format duckdb` is the default;
 `--row-group-size` applies to parquet):
@@ -162,12 +170,28 @@ DATA=/path/to/tpcds_sf100 pixi run bash test/performance/run_tpcds.sh \
   --engine both --validation --keep-going --iterations 2 --pin gpu
 ```
 
-DuckDB reference results only need to be captured once per dataset: copy the
-`duckdb/q<N>/result.txt` files of an `--engine cpu` run (plus its
-`result_mode.json`) to `<dataset>_duckdb_results/duckdb/` next to the dataset
-(`/path/to/tpcds_sf100_duckdb_results` above). When that directory exists and
-neither `--engine` nor `--duckdb-results` is passed, `run_tpcds.sh` runs only
-the GPU and validates against the saved results (`REF=<dir>` overrides it).
+`tpcds_sirius.yaml` preallocates 160 × 8 × 64 MiB ≈ 82 GB of pinned host
+memory at startup (200 GB capacity) and fails on hosts without that much; pass
+`CFG=test/cpp/integration/integration.yaml` (or your own config) on smaller
+machines.
+
+DuckDB reference results only need to be captured once per dataset. Copy the
+whole `duckdb/` directory of an `--engine cpu` run to
+`<dataset>_duckdb_results/` next to the dataset
+(`/path/to/tpcds_sf100_duckdb_results/duckdb/q<N>/` above), so a query whose
+CPU run failed keeps its `error.txt` and fails validation instead of passing
+against an earlier iteration's result:
+
+```bash
+cp -r <bench>/duckdb /path/to/tpcds_sf100_duckdb_results/
+```
+
+When that directory exists and neither `--engine` nor `--duckdb-results` is
+passed, `run_tpcds.sh` runs only the GPU and validates against the saved
+results (`REF=<dir>` overrides it). Such a run has no DuckDB timings, so
+`comparison.txt` shows `N/A` for the DuckDB columns and the speedup. References
+saved by the retired scripts (`duckdb/result_q<N>.txt`) are not read; capture
+them again once with `--engine cpu`.
 
 ## Prerequisites
 

@@ -14,8 +14,9 @@ disable-model-invocation: true
 
 You are running SQL benchmarks for Sirius, a GPU-accelerated SQL query engine built on DuckDB. This skill manages data generation, benchmark execution across two engines (Super Sirius, DuckDB CPU), and result comparison.
 
-This skill covers **TPC-H and scale_bench** through the existing Python runner.
-TPC-DS retains separate scripts and is outside this skill's current workflow.
+This skill covers **TPC-H, TPC-DS and scale_bench** through the Python runner.
+TPC-DS is `--benchmark tpcds` with a TPC-DS `--input` and no `--scale-factor`;
+see the TPC-DS section of `test/performance/README.md`.
 
 ## Choose the Benchmark Type
 

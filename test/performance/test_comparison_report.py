@@ -60,7 +60,12 @@ class ComparisonReportTests(unittest.TestCase):
             self.assertIn("success", rows["Q1"])
             self.assertEqual(rows["Q2"].count("N/A"), 5)
             self.assertIn("validation", rows["Q10"])
-            self.assertIn("4.00x", rows["TOTAL"])
+            # Q10 failed on Sirius, so the totals cover Q1 alone.
+            total = rows["TOTAL (1/3 queries)"]
+            self.assertEqual(
+                [c.strip() for c in total.split("|")[1:6]],
+                ["2.00s", "1.00s", "4.00s", "0.50s", "2.00x"],
+            )
             self.assertEqual(table[-1], "Validation: 1 error, 1 success, 1 validation")
 
     def test_gpu_only_run_without_validation(self):

@@ -1,4 +1,5 @@
 # bench/sf1000-repro/sirius-sf1000.yaml with host memory scaled down; no disk tier.
+# Still preallocates 160 x 8 x 64 MiB ~= 82 GB of pinned host memory at startup.
 sirius:
     topology:
         num_gpus: 1

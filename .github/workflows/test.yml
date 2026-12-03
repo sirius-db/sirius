@@ -443,17 +443,24 @@ jobs:
           python test/performance/performance_test.py --benchmark tpcds \
             --input test_datasets/tpcds_parquet_sf1 --config "$SIRIUS_CONFIG_FILE" \
             --engine both --validation --iterations 2 --keep-going --output runs/tpcds || true
-          RUN_DIR=$(ls -td runs/tpcds/tpcds_*/ | head -1)
+          RUN_DIR=$(ls -td runs/tpcds/tpcds_*/ 2>/dev/null | head -1)
+          if [ -z "$RUN_DIR" ] || [ ! -f "$RUN_DIR/validation.csv" ]; then
+            echo "::warning::TPC-DS snapshot: the run produced no results (non-blocking)"
+            [ -n "$RUN_DIR" ] && echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
           {
             echo "## TPC-DS Performance (SF1)"
             echo '```'
-            cat "$RUN_DIR/comparison.txt"
+            cat "$RUN_DIR/comparison.txt" 2>/dev/null || echo "(no comparison.txt)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          ERRORS=$(tail -n +2 "$RUN_DIR/validation.csv" | grep -cE ',error$' || true)
-          [ "$ERRORS" -gt 0 ] && echo "::warning::TPC-DS snapshot: $ERRORS queries errored (non-blocking)"
-          true
+          # csv.writer ends rows with CRLF.
+          FAILED=$(tail -n +2 "$RUN_DIR/validation.csv" | tr -d '\r' | grep -cE ',(error|validation)$' || true)
+          if [ "$FAILED" -gt 0 ]; then
+            echo "::warning::TPC-DS snapshot: $FAILED queries failed or mismatched (non-blocking)"
+          fi
 
       - name: Upload TPC-DS run artifacts
         if: always() && steps.tpcds.outputs.run_dir != ''

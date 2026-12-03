@@ -1,4 +1,4 @@
-# TPC-H performance tools
+# TPC-H, TPC-DS and scale_bench performance tools
 
 For benchmarking, profiling, data generation, and output details, read [README.md](README.md) when needed.
 

@@ -3,7 +3,8 @@
 
 The table shows each engine's first and last iteration per query, the DuckDB to
 Sirius speedup on the last iteration, and the validation status when the run
-validated. performance_test.py writes it at the end of every serial run; run
+validated. The TOTAL row sums the queries that completed on every engine that
+ran, and says how many those are when some failed. performance_test.py writes it at the end of every serial run; run
 this module directly to regenerate it:
 
     python test/performance/comparison_report.py <benchmark_dir>
@@ -80,14 +81,34 @@ def comparison_table(benchmark_dir):
     header = ["Query", *columns, "Speedup (last)"]
     if validation:
         header.append("Validation")
+    ran = [engine for engine, _ in ENGINES if engine in runtimes]
+    times = {q: {e: first_last(e, q) for e, _ in ENGINES} for q in queries}
+    # A query failed on one engine would drop out of only that engine's sum and
+    # skew the speedup, so the totals cover the queries every engine completed.
+    complete = [
+        q
+        for q in queries
+        if all(t is not None and math.isfinite(t) for e in ran for t in times[q][e])
+    ]
+    times["TOTAL"] = {
+        e: tuple(
+            sum(times[q][e][i] for q in complete) if e in ran and complete else None
+            for i in (0, 1)
+        )
+        for e, _ in ENGINES
+    }
     rows = []
     for query in [*queries, "TOTAL"]:
-        cells = [query.upper() if query != "TOTAL" else query]
-        last = {}
+        if query != "TOTAL":
+            label = query.upper()
+        elif len(complete) < len(queries):
+            label = f"TOTAL ({len(complete)}/{len(queries)} queries)"
+        else:
+            label = "TOTAL"
+        cells = [label]
         for engine, _ in ENGINES:
-            first, last[engine] = first_last(engine, query)
-            cells += [_seconds(first), _seconds(last[engine])]
-        cells.append(_speedup(last["duckdb"], last["sirius"]))
+            cells += [_seconds(t) for t in times[query][engine]]
+        cells.append(_speedup(times[query]["duckdb"][1], times[query]["sirius"][1]))
         if validation:
             cells.append(validation.get(query, "") if query != "TOTAL" else "")
         rows.append(cells)

@@ -74,7 +74,8 @@ All commands run from the **project root** directory.
 
 Select `--benchmark scale_bench` for named queries over an existing local
 Parquet dataset. TPC-H remains the default; do not supply `--scale-factor` for
-scale_bench. TPC-DS continues to use its separate scripts.
+scale_bench. TPC-DS uses the same runner with `--benchmark tpcds`; see the
+TPC-DS section of `README.md`.
 
 ```bash
 pixi run python test/performance/performance_test.py \

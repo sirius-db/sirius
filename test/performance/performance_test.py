@@ -1126,7 +1126,17 @@ def _run_one_or_record(
         return False
 
 
+def _is_interrupt(exc):
+    """DuckDB turns Ctrl-C during a query into RuntimeError("Query interrupted")."""
+    return isinstance(exc, duckdb.InterruptException) or (
+        type(exc) is RuntimeError and str(exc) == "Query interrupted"
+    )
+
+
 def _record_failure(writer, benchmark_dir, name, qnum, it, exc, stage="query"):
+    if _is_interrupt(exc):
+        raise exc
+    writer.failures = getattr(writer, "failures", 0) + 1
     message = " ".join(str(exc).split())
     log(f"  {query_name(qnum)} iter{it} {stage} FAILED on {name}: {message[:500]}")
     writer.record(name, qnum, it, float("nan"))
@@ -1290,7 +1300,7 @@ def run_grouped(
                         try:
                             _execute_multi(con, _unpin_sql(writer, qnum))
                         except Exception as exc:
-                            if not keep_going:
+                            if not keep_going or _is_interrupt(exc):
                                 raise
                             log(f"  WARNING: unpin after {query_name(qnum)}: {exc}")
         finally:
@@ -2935,6 +2945,12 @@ def _main(args, workload=None):
 
     print_runtime_summary(runtime_csv)
     log(f"Wrote {write_comparison(benchmark_dir)}")
+    failures = getattr(writer, "failures", 0)
+    if failures:
+        raise SystemExit(
+            f"{failures} query run(s) failed under --keep-going; see error.txt "
+            f"under {benchmark_dir}"
+        )
     if (
         do_validate
         and workload is not None
@@ -2969,7 +2985,7 @@ def main():
         try:
             queries = check_arguments(args)
             workload = Tpcds(args.input, queries, args.data_source)
-        except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        except (ValueError, FileNotFoundError, RuntimeError, duckdb.Error) as exc:
             raise SystemExit(str(exc)) from exc
         workload.iterations = args.iterations
         return _main(args, workload)
