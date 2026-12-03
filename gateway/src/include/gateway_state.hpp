@@ -104,6 +104,27 @@ struct worker_result {
   std::vector<std::unique_ptr<duckdb::DataChunk>> chunks;
 };
 
+/// Why a statement did not succeed.
+enum class failure {
+  none,
+  /// It failed as a statement, alike on every worker or on a read: the workers keep serving.
+  statement_error,
+  /// A worker, or the exchange between the workers, was lost: the workers restart.
+  worker_lost,
+  /// Only some workers made its state change: the workers restart.
+  partial_change,
+  /// The client or the statement timeout cancelled it. The workers restart if one had to be
+  /// killed.
+  cancelled
+};
+
+/// What became of one run of a statement: nothing wrong, or the error for the client and its kind.
+struct verdict {
+  failure why = failure::none;
+  /// Set unless `why` is none.
+  std::optional<duckdb::ErrorData> error;
+};
+
 /// One DDL log entry. `secret`: it carries credentials, so it is replayed, but neither saved nor
 /// shown.
 struct log_entry {
@@ -220,10 +241,33 @@ class gateway_state {
   /// Under state_mutex_: the registered worker named @p name, or null.
   worker_spec* find_registered(std::string const& name);
   void stop_locked();
+  /// One run of @p sql, in phases: answer_from_gateway, make_ready, the query number, dispatch,
+  /// classify, log_change, then worker 0's result.
   /// @param replay Whether @p sql comes from the DDL log, so is neither logged nor recovered.
-  std::shared_ptr<worker_result> run_locked(duckdb::ClientContext& context,
-                                            std::string const& sql,
-                                            bool replay);
+  /// @param result If not null, receives worker 0's result when the verdict has no error.
+  /// @throws duckdb::IOException if no workers can run it.
+  verdict run_locked(duckdb::ClientContext& context,
+                     std::string const& sql,
+                     bool replay,
+                     std::shared_ptr<worker_result>* result = nullptr);
+  /// With no workers running, a catalog read's answer from the gateway's own catalog; null for
+  /// any other statement.
+  std::shared_ptr<worker_result> answer_from_gateway(std::string const& sql);
+  /// Leaves the workers ready for a statement: starts them if none run, and restarts them all if
+  /// the cluster is failed or a worker is gone. A replay does neither.
+  void make_ready(duckdb::ClientContext& context, bool replay);
+  /// Sends @p sql to every worker as query @p query; a catalog read runs with GPU execution off.
+  fan_out_result dispatch(duckdb::ClientContext& context,
+                          std::string const& sql,
+                          uint64_t query,
+                          fan_out_policy policy);
+  /// What the workers' outcomes amount to; `why` is none if every worker succeeded. Fails the
+  /// cluster for the kinds that leave the workers out of step.
+  /// @param changes Whether the statement changes state.
+  verdict classify(fan_out_result const& ran, uint64_t query, fan_out_policy policy, bool changes);
+  /// Appends a statement that every worker ran to the DDL log, if @p logged, and saves the log.
+  /// @throws duckdb::IOException if the cluster failed since the statement ran.
+  void log_change(duckdb::ClientContext& context, std::string const& sql, bool logged);
   /// Runs @p statements on every worker, each worker's in order, workers in parallel. If @p context
   /// is interrupted or the timeout passes, no worker starts another statement, and quack_cancel is
   /// sent every 100 ms to each worker still running; a worker still running after the grace period
