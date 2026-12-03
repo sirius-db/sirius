@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -87,17 +88,25 @@ class dispatcher {
 /// Sends the same statement to each worker, which plans it.
 class statement_dispatcher final : public dispatcher {
  public:
+  /// Runs a statement on a worker's second session, and does not wait long for it.
+  /// @return Why it did not run or failed; empty if it ran.
+  using second_session = std::function<std::string(uint32_t worker, std::string const& sql)>;
+
   /// @param workers_mutex Guards the workers' processes against the readers of their state.
-  statement_dispatcher(duckdb::DatabaseInstance& db, std::mutex& workers_mutex);
+  /// @param control Carries the cancel of a query by its number.
+  statement_dispatcher(duckdb::DatabaseInstance& db,
+                       std::mutex& workers_mutex,
+                       second_session control);
   ~statement_dispatcher() override;
 
   run_outcome run(query& q, std::vector<worker>& workers, chunk_sink& out) override;
   void cancel(query const& q, std::vector<worker>& workers) override;
 
   /// Runs @p statements on every worker, each worker's in order, workers in parallel. If @p watch
-  /// is closed or the timeout passes, no worker starts another statement, and quack_cancel is
-  /// sent every 100 ms to each worker still running; a worker still running after the grace period
-  /// is killed, and a call still stuck after that is abandoned.
+  /// is closed or the timeout passes, no worker starts another statement, and the cancel is sent
+  /// every 100 ms to each worker still running: @p settings' cancel statement on the worker's
+  /// second session, or quack_cancel if it has none. A worker still running after the grace
+  /// period is killed, and a call still stuck after that is abandoned.
   /// @param watch The client's sink, or null for calls that no client can cancel.
   /// @param lazy Worker 0's last statement is submitted, and its result left to read as a stream.
   run_outcome send(std::vector<worker>& workers,
@@ -114,6 +123,7 @@ class statement_dispatcher final : public dispatcher {
 
   duckdb::DatabaseInstance& db_;
   std::mutex& workers_mutex_;
+  second_session control_;
   /// Guards the two fields below, which cancel() reads from another thread.
   std::mutex running_mutex_;
   /// The calls of the send in progress, or null.

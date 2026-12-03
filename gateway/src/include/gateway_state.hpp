@@ -178,6 +178,10 @@ struct run_settings {
   std::string number_setting;
   /// How many times a read that lost a worker runs again.
   uint64_t read_retries = 0;
+  /// The statement that cancels the query on a worker, run on the worker's second session, with
+  /// `{query}` for the query's number. Empty: quack_cancel on the first session, which has no
+  /// number and stops whatever runs there.
+  std::string cancel_sql;
   /// GPU execution is off while it runs: a catalog read on GPU workers.
   bool on_cpu = false;
 };

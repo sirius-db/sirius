@@ -1,4 +1,5 @@
 #include "coordinator.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 
 #include <signal.h>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <optional>
 #include <thread>
+#include <utility>
 
 namespace sirius_gateway {
 
@@ -37,14 +39,17 @@ struct statement_dispatcher::calls {
   std::vector<call> each;
   /// Set once the statement is cancelled: no worker starts another statement of its list.
   std::atomic<bool> cancel{false};
+  /// The statement that cancels these calls' query by its number; empty: quack_cancel.
+  std::string cancel_sql;
   std::mutex mutex;
   std::condition_variable changed;
   std::size_t remaining;
 };
 
-/// Sends quack_cancel every 100 ms to one worker while its call is still running, until told to
-/// stop. A cancel to a worker that does not answer blocks, so each worker has its own, apart from
-/// the send, which never waits on them for long.
+/// Sends the cancel every 100 ms to one worker while its call is still running, until told to
+/// stop: the query's own cancel statement on the worker's second session, or quack_cancel on the
+/// first, which has no number. A cancel to a worker that does not answer blocks, so each worker
+/// has its own, apart from the send, which never waits on them for long.
 struct statement_dispatcher::canceller {
   std::shared_ptr<calls> shared;
   std::size_t index = 0;  // of the worker's call in shared->each
@@ -55,7 +60,9 @@ struct statement_dispatcher::canceller {
   std::condition_variable finished_cv;
   bool finished = false;
 
-  static void run(duckdb::DatabaseInstance& db, std::shared_ptr<canceller> self);
+  static void run(duckdb::DatabaseInstance& db,
+                  second_session const& control,
+                  std::shared_ptr<canceller> self);
 };
 
 void statement_dispatcher::calls::run(std::size_t index)
@@ -89,17 +96,28 @@ void statement_dispatcher::calls::run(std::size_t index)
 }
 
 void statement_dispatcher::canceller::run(duckdb::DatabaseInstance& db,
+                                          second_session const& control,
                                           std::shared_ptr<canceller> self)
 {
   try {
-    Connection control{db};
+    Connection admin{db};
+    bool reported = false;
     while (!self->stop) {
       {
         std::lock_guard lock{self->shared->mutex};
         if (self->shared->each[self->index].done) { break; }
       }
-      control.Query("FROM quack_cancel(" + KeywordHelper::WriteQuoted(self->catalog) + ", " +
+      if (self->shared->cancel_sql.empty()) {
+        admin.Query("FROM quack_cancel(" + KeywordHelper::WriteQuoted(self->catalog) + ", " +
                     KeywordHelper::WriteQuoted(self->session) + ")");
+      } else if (auto const why =
+                   control(static_cast<uint32_t>(self->index), self->shared->cancel_sql);
+                 !why.empty() && !std::exchange(reported, true)) {
+        std::fprintf(stderr,
+                     "sirius_gateway: the cancel on worker %zu's second session failed: %s\n",
+                     self->index,
+                     why.c_str());
+      }
       std::this_thread::sleep_for(100ms);
     }
   } catch (std::exception& e) {  // the send's grace period still bounds the statement
@@ -111,8 +129,10 @@ void statement_dispatcher::canceller::run(duckdb::DatabaseInstance& db,
   self->finished_cv.notify_all();
 }
 
-statement_dispatcher::statement_dispatcher(duckdb::DatabaseInstance& db, std::mutex& workers_mutex)
-  : db_(db), workers_mutex_(workers_mutex)
+statement_dispatcher::statement_dispatcher(duckdb::DatabaseInstance& db,
+                                           std::mutex& workers_mutex,
+                                           second_session control)
+  : db_(db), workers_mutex_(workers_mutex), control_(std::move(control))
 {
 }
 
@@ -129,9 +149,13 @@ run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, ch
   // is still everyone's.
   if (q.settings.on_cpu) { statements.push_back("SET gpu_execution = false"); }
   statements.push_back(q.sql);
+  // The cancel names this query, so one that comes late finds nothing to stop.
+  auto limits = q.settings;
+  limits.cancel_sql =
+    duckdb::StringUtil::Replace(limits.cancel_sql, "{query}", std::to_string(q.number));
   auto ran = send(workers,
                   std::vector<std::vector<std::string>>(workers.size(), statements),
-                  q.settings,
+                  limits,
                   &out,
                   out.lazy());
   // Not after a kill: the cluster is failed then, and the restore would wait behind the call
@@ -139,7 +163,6 @@ run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, ch
   if (q.settings.on_cpu && ran.killed.empty()) {
     // Runs even after a cancel: the client's interrupt must not leave GPU execution off. A
     // grace period of 0 is no timeout, so the restore gets one second at least.
-    auto limits      = q.settings;
     limits.timeout_s = std::max<uint64_t>(limits.grace_s, 1);
     auto const restored =
       send(workers,
@@ -180,7 +203,7 @@ void statement_dispatcher::cancel_running(std::vector<worker>& workers)
     one->catalog = r.catalog;
     one->session = r.session;
     cancelling_.push_back(one);
-    std::thread(canceller::run, std::ref(db_), std::move(one)).detach();
+    std::thread(canceller::run, std::ref(db_), control_, std::move(one)).detach();
   }
 }
 
@@ -192,6 +215,7 @@ run_outcome statement_dispatcher::send(std::vector<worker>& workers,
 {
   auto shared          = std::make_shared<calls>(workers.size());
   shared->each[0].lazy = lazy;
+  shared->cancel_sql   = settings.cancel_sql;
   std::vector<std::thread> threads;
   for (std::size_t i = 0; i < workers.size(); ++i) {
     shared->each[i].channel    = workers[i].channel;

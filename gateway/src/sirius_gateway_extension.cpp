@@ -691,6 +691,13 @@ void LoadInternal(ExtensionLoader& loader)
          "of each read; false runs it as the gateway did without one",
          LogicalType::BOOLEAN,
          Value::BOOLEAN(true));
+  option("sirius_gateway_worker_cancel_sql",
+         "Statement that cancels query {query} on a worker, run on the worker's "
+         "second session. auto is CALL sirius_worker_cancel({query}) for Sirius workers; "
+         "empty, and auto for workers without Sirius, is quack_cancel on the first "
+         "session, which has no number",
+         LogicalType::VARCHAR,
+         Value("auto"));
   option("sirius_gateway_read_retries",
          "Times a read runs again after it lost a worker; the workers restart first",
          LogicalType::UBIGINT,
