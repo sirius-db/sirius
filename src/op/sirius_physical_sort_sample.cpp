@@ -501,6 +501,8 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
   // Counted before they are dropped.
   stats.repeated_boundaries = count_repeated_boundaries(made.table.get(), stream);
   drop_repeated_boundaries(made, stream, space.get_default_allocator());
+  // partition boundaries may be read on another stream as soon as the state is DONE.
+  stream.sync();
   _num_partitions           = made.num_partitions;
   _partition_boundaries     = std::move(made.table);
   _equal_key_fractions      = std::move(made.equal_key_fractions);
