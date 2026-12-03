@@ -317,8 +317,9 @@ gathered scalar): worker 0 sends its rows by key, and the other workers' copies 
 A `GPU_VALUES` (a `VALUES` list, or a `count(*)` DuckDB answered from Parquet metadata) is on
 worker 0 the same way: every worker planned the same rows, so the other workers' copies emit none.
 
-A hash join's build side is broadcast when its estimated size is at most 1 GiB and at most the
-probe side's divided by workers − 1, and when its join type emits build rows only with a probe match.
+A hash join's build side is broadcast when its estimated size is at most 1 GiB
+(`sirius_distributed_max_broadcast_join_size`) and at most the probe side's divided by
+workers − 1, and when its join type emits build rows only with a probe match.
 A hashed `MARK` join (`IN`, `NOT IN`, `ANY`) sends build rows with a NULL key to every worker: one
 NULL build key makes an unmatched probe row's mark NULL rather than false, on whichever worker that
 row is. Each worker also sends one row of its build input to every worker, so a worker's share is empty
@@ -566,6 +567,51 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[nixl_bandwidth]` (hidden) | All-to-all bandwidth, one worker per process: `TEST='[nixl_bandwidth]' scripts/distributed_test_nixl.sh 4` |
 | `[nixl_pairs]` (hidden) | GPU pairs on two nodes, 1 GB to 64 KB batches, both directions, every value checked: `scripts/distributed_test_nixl_pairs.sh <node1>,<node2>` |
 | `[dynamic_filter][probe]` | Merging two Blooms of one capacity |
+
+### Testing a change to distributed planning
+
+A change to the plan rewrite is tested from SQL, in `.test` files that DuckDB's test runner reads.
+A new file needs no compile. There are three tiers:
+
+| Tier | Files | Task | Runs | Shows | Needs |
+|---|---|---|---|---|---|
+| 1 | `sirius-duckdb/test/sql/distributed/` | `pixi run test-distributed-plan` | One Sirius process that plans for N workers | What a plan decides for N workers, and what the rewrite refuses | `pixi run build-distributed`, one GPU |
+| 2 | `gateway/test/sql/` | `pixi run test-gateway` | A gateway and CPU workers that stand in for Sirius | How the gateway asks worker 0 for a description, gives it to every worker, and runs a read without one | The gateway build, no GPU |
+| 3 | `gateway/test/sql/distributed/` | `pixi run test-distributed-sql` | A gateway and two GPU workers | That every worker takes worker 0's description and builds it, and that the answer is plain DuckDB's | `pixi run build-distributed`, one GPU |
+
+**Tier 1** plans a statement and runs nothing. A session plans for N workers when it sets its own
+position and then N addresses. The position comes first: with the peers already set,
+`SET sirius_exchange_worker` connects. No process listens on the addresses.
+
+```sql
+SET gpu_execution = false;
+SET sirius_exchange_worker = 0;
+SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2';
+SELECT kind, routing, broadcast, filters
+FROM sirius_worker_explain('SELECT b.v FROM big b JOIN small s ON b.k = s.k');
+```
+
+`sirius_worker_explain(sql)` returns what the session's distributed plan of `sql` decides, as
+rows: one row for each exchange, join, sort and scan. A test selects the columns that it compares.
+The rows are the records of the description that `sirius_worker_describe(sql)` returns as one
+BLOB, without the file paths, the fingerprint, the hash seed and the keys' cast types; a scan's
+sizes are one total. Both functions need GPU execution off on the
+calling session, so that DuckDB runs the call. A statement that the rewrite refuses is a
+`statement error` record with the refusal's text.
+
+**Tier 3** runs each statement through the gateway and again on the runner's own DuckDB, and the
+two answers must be equal ([the files](distributed-gateway.md#tests)). After a read that shares
+a plan, `shared_plan` in `sirius_gateway_queries()` must be true: a describe that fails is silent
+otherwise, and the read runs with each worker's own plan. `plan_shapes.test` runs statements that
+the optimizer hooks rewrite for the GPU. A worker refuses a description made for another plan than
+its own, so the file fails if worker 0 describes the plan without the rewrite.
+
+Tests stay in C++ where SQL cannot set up the input or see the result: the wire format (byte
+layouts and round trips), the transport and NIXL (credits, timeouts, cancellation, failed
+writes), the exchange operators and collectives (which worker receives which row), the session's
+query numbers, the split of byte ranges, and descriptions altered by hand (a worker given a
+description of another plan or of other files). The C++ cases that the SQL files repeat are not
+deleted yet.
 
 ## Files
 

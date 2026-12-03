@@ -418,7 +418,9 @@ On the workers, Sirius adds `sirius_worker_info()`, which returns the process's 
 `boot_id`, whether it has `joined` a set of workers (its exchange connected to its peers, or
 the gateway set it up as its only worker), and the distributed `query` it runs; `sirius_worker_exit()`; `sirius_worker_cancel(K)`;
 `sirius_worker_describe(sql)`, which returns the decisions of the calling session's distributed
-plan of `sql` as one BLOB, `description`, and runs nothing; and
+plan of `sql` as one BLOB, `description`, and runs nothing; `sirius_worker_explain(sql)`, which
+returns that description as rows, one for each exchange, hash join, range-exchanged sort and
+scan; and
 `sirius_worker_use_plan(K, description)`, which keeps such a description for query K, whose
 planner then follows it (`src/exchange/worker_control.cpp`; see [Shared plan](#shared-plan)).
 A released extension has none of these.
@@ -577,12 +579,22 @@ above and `pixi run test-gateway` skip these files):
 | `distributed/join.test` | A small build side, a join of a table with itself, a filtered build side, a full outer join; `shared_plan` is true |
 | `distributed/sort.test` | A full sort, a limit above a sort, a sort of an aggregate; `shared_plan` is true |
 | `distributed/cancel.test` | A read cancelled while its plan is made, with and without a shared plan; the workers keep serving |
+| `distributed/plan_shapes.test` | Two statements that Sirius rewrites for the GPU, run from worker 0's plan: a sum moved below a join (the shape of TPC-H q10) and a subquery's average taken from the outer rows (q17). A worker refuses the description if worker 0 described the plan without the rewrite |
 
 Each file writes its Parquet files, runs a query through `sirius_gateway_run` and again on the
-runner's own DuckDB, and the two answers must be equal. A new behaviour that shows in a query's
-answer gets a file there: it needs no compile. Wire formats, credits, failed writes and the shape of
-a plan stay C++ unit tests. `pixi run test-distributed-sql` sets `SIRIUS_ENABLE_TEST_OPTIONS=1`,
-which `cancel.test` needs for the test option that holds its plan.
+runner's own DuckDB, and the two answers must be equal. Each file also checks `shared_plan` after
+a read: a describe that fails is silent otherwise, and the read runs with each worker's own plan.
+A new behaviour that shows in a query's answer gets a file there: it needs no compile.
+`pixi run test-distributed-sql` sets `SIRIUS_ENABLE_TEST_OPTIONS=1`, which `cancel.test` needs for
+the test option that holds its plan.
+
+What a plan decides for N workers is tested from SQL without a gateway: the files of
+`sirius-duckdb/test/sql/distributed/`, with `pixi run test-distributed-plan`, plan in one Sirius
+process and run nothing (see
+[Testing a change to distributed planning](distributed-sirius.md#testing-a-change-to-distributed-planning)).
+Wire formats, credits, failed writes, which worker receives which row, the session's query
+numbers and descriptions altered by hand stay C++ unit tests. The C++ cases that the SQL files
+repeat are not deleted yet.
 
 The query-number rules, `sirius_worker_info`'s boot id, `joined` and running query, and
 `sirius_worker_cancel` are unit-tested in `test/cpp/exchange/test_exchange_query_windows.cpp` and
@@ -617,4 +629,4 @@ is the same after its bytes in `test_distributed_scan_refusals.cpp`.
 | `scripts/sirius_worker_cpus.py` | Picks the CPUs a worker runs on, for `sirius_worker.sh` |
 | `scripts/sirius_worker.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
 | `scripts/sirius_net.sh` | Picks this host's address and interface in `priority_networks` |
-| `src/exchange/worker_control.cpp` | `sirius_worker_info` (pid, boot id, joined, running query), `sirius_worker_exit`, `sirius_worker_cancel`, `sirius_worker_describe`, `sirius_worker_use_plan` |
+| `src/exchange/worker_control.cpp` | `sirius_worker_info` (pid, boot id, joined, running query), `sirius_worker_exit`, `sirius_worker_cancel`, `sirius_worker_describe`, `sirius_worker_explain`, `sirius_worker_use_plan` |
