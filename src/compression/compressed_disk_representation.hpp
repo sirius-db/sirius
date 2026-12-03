@@ -87,12 +87,16 @@ class compressed_disk_representation : public simpatico_compressed_representatio
 
   [[nodiscard]] std::int64_t num_rows() const noexcept override { return _num_rows; }
 
-  /// Announces a read of this file's payload that was started ahead of its decode. The
-  /// representation does not own the read: one whose starter dropped it is not found.
-  void announce_payload_read(std::weak_ptr<compression::resident_payload_read> read) const;
+  /// Announces a read of this file's payload that was started on @p stream ahead of its decode.
+  /// The representation does not own the read: one whose starter dropped it is not found.
+  void announce_payload_read(std::weak_ptr<compression::resident_payload_read> read,
+                             ::cuda::stream_ref stream) const;
 
-  /// The announced read, if its starter still holds it. The announcement is consumed.
-  [[nodiscard]] std::shared_ptr<compression::resident_payload_read> take_payload_read() const;
+  /// The read announced for @p stream, if its starter still holds it; the announcement is then
+  /// consumed. The read's buffer is ordered on the stream it was started on, so a decode on
+  /// another stream gets nothing and never owns the read.
+  [[nodiscard]] std::shared_ptr<compression::resident_payload_read> take_payload_read(
+    ::cuda::stream_ref stream) const;
 
  private:
   /// Deletes the file when the last owner goes away.
@@ -118,6 +122,7 @@ class compressed_disk_representation : public simpatico_compressed_representatio
   std::int64_t _num_rows;
   mutable std::mutex _payload_read_mutex;
   mutable std::weak_ptr<compression::resident_payload_read> _payload_read;
+  mutable cudaStream_t _payload_read_stream{nullptr};
 };
 
 }  // namespace sirius

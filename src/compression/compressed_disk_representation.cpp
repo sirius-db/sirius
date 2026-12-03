@@ -76,16 +76,18 @@ std::unique_ptr<cucascade::idata_representation> compressed_disk_representation:
 }
 
 void compressed_disk_representation::announce_payload_read(
-  std::weak_ptr<compression::resident_payload_read> read) const
+  std::weak_ptr<compression::resident_payload_read> read, ::cuda::stream_ref stream) const
 {
   std::lock_guard lock{_payload_read_mutex};
-  _payload_read = std::move(read);
+  _payload_read        = std::move(read);
+  _payload_read_stream = stream.get();
 }
 
 std::shared_ptr<compression::resident_payload_read>
-compressed_disk_representation::take_payload_read() const
+compressed_disk_representation::take_payload_read(::cuda::stream_ref stream) const
 {
   std::lock_guard lock{_payload_read_mutex};
+  if (_payload_read_stream != stream.get()) { return nullptr; }
   return std::exchange(_payload_read, {}).lock();
 }
 

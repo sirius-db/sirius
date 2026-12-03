@@ -391,12 +391,10 @@ std::unique_ptr<cucascade::idata_representation> decompress_disk_to_gpu(
   auto const& rep   = source.cast<compressed_disk_representation>();
   auto const& space = gpu_decode_space(target_memory_space, "disk-to-GPU decompression", stream);
   rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{space.get_device_id()}};
-  // A read of the payload that the task started ahead of this decode. Its buffer is ordered on
-  // the stream it was allocated on, so a decode on another stream reads the file itself.
-  auto read_ahead = rep.take_payload_read();
-  if (read_ahead != nullptr && !read_ahead->started_on(stream)) { read_ahead.reset(); }
-  auto ctx = read_ahead != nullptr ? read_ahead->context()
-                                   : compression::detail::spill_context(rep.get_memory_space());
+  // A read of the payload that the task started ahead of this decode, on this stream.
+  auto read_ahead = rep.take_payload_read(stream);
+  auto ctx        = read_ahead != nullptr ? read_ahead->context()
+                                          : compression::detail::spill_context(rep.get_memory_space());
   if (!ctx->supports_device_read()) {
     throw std::logic_error("compressed spill: DISK context cannot read device memory");
   }
@@ -411,7 +409,9 @@ std::unique_ptr<cucascade::idata_representation> decompress_disk_to_gpu(
   // its own costs a request and a wait per buffer, one after the other, at unaligned offsets.
   // The copy is freed before the decode, so the conversion's peak is unchanged: two compressed
   // sizes while the leaves are filled stay below the compressed plus the decoded size that
-  // follows. Without the memory for it the buffers are read one by one, as before.
+  // follows. Without the memory for it the buffers are read one by one, as before. A task that
+  // reads ahead (take_payload_read) also holds the copies of its next batches meanwhile, which
+  // its reservation covers: it charges the stored size of every batch it converts.
   std::shared_ptr<simpatico::payload_source> resident;
   try {
     resident = read_ahead != nullptr

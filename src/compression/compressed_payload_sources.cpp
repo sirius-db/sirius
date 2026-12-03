@@ -402,7 +402,6 @@ resident_payload_read::resident_payload_read(const compressed_disk_representatio
                                              rmm::device_async_resource_ref mr)
   : _ctx(detail::spill_context(representation.get_memory_space())),
     _object(_ctx->open_io_object(representation.path())),
-    _stream(stream.get()),
     _bytes(representation.get_size_in_bytes() - representation.header_bytes()),
     _staged(_bytes, stream, mr)
 {

@@ -37,8 +37,8 @@
 
 #include <algorithm>
 #include <deque>
+#include <exception>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -50,8 +50,11 @@ namespace op {
 
 namespace {
 
-/// Device bytes of the payload reads that a task keeps ahead of the batch it converts.
-constexpr std::size_t kPayloadReadAheadBytes = std::size_t{1} << 30;
+/// Limits of the payload reads that a task keeps ahead of the batch it converts: their device
+/// bytes, and how many batches ahead they reach. A read holds its file open, so the second
+/// limit also bounds the open files when the batches are small.
+constexpr std::size_t kPayloadReadAheadBytes   = std::size_t{1} << 30;
+constexpr std::size_t kPayloadReadAheadBatches = 16;
 
 /**
  * @brief Starts the disk reads of a task's spilled input batches ahead of their conversion.
@@ -78,15 +81,16 @@ class payload_read_ahead {
   }
 
   /// Call before the conversion of the batch at @p position: starts the reads of that batch and
-  /// of the ones after it, up to the byte limit.
+  /// of the ones after it, up to the limits.
   void advance_to(std::size_t position)
   {
     while (!_reads.empty() && _reads.front().position < position) {
       _bytes -= _reads.front().read->bytes();
       _reads.pop_front();
     }
-    _next = std::max(_next, position);
-    while (_enabled && _next < _batches.size() && _bytes < kPayloadReadAheadBytes) {
+    _next            = std::max(_next, position);
+    auto const reach = std::min(_batches.size(), position + kPayloadReadAheadBatches);
+    while (_enabled && _next < reach && _bytes < kPayloadReadAheadBytes) {
       start(_next++);
     }
   }
@@ -110,11 +114,12 @@ class payload_read_ahead {
       rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{_space->get_device_id()}};
       auto read = std::make_shared<compression::resident_payload_read>(
         *disk, _stream, rmm::mr::get_current_device_resource_ref());
-      disk->announce_payload_read(read);
+      disk->announce_payload_read(read, _stream);
       _bytes += read->bytes();
       _reads.push_back({position, std::move(read)});
-    } catch (std::bad_alloc const&) {
-      // No device memory for a copy ahead of its decode: the conversions read their own files.
+    } catch (std::exception const&) {
+      // No device memory for a copy ahead of its decode, or the file did not open: the
+      // conversions read their own files, and the one that cannot reports why.
       static_cast<void>(cudaGetLastError());
       _enabled = false;
     }

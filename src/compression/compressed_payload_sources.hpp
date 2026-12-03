@@ -169,7 +169,7 @@ std::shared_ptr<simpatico::payload_source> load_resident_payload(
  *
  * Keeps the file open and the buffer allocated; the destructor waits for a read that was not
  * collected. The buffer is allocated on the constructor's stream, so only a decode on that
- * stream may collect it (started_on()).
+ * stream may collect it.
  */
 class resident_payload_read {
  public:
@@ -180,11 +180,6 @@ class resident_payload_read {
 
   resident_payload_read(const resident_payload_read&)            = delete;
   resident_payload_read& operator=(const resident_payload_read&) = delete;
-
-  [[nodiscard]] bool started_on(::cuda::stream_ref stream) const noexcept
-  {
-    return _stream == stream.get();
-  }
 
   /// The context and the open file of the read, for the header read of the same decode.
   [[nodiscard]] std::shared_ptr<cucascade::io::ioctx> const& context() const noexcept
@@ -205,7 +200,6 @@ class resident_payload_read {
  private:
   std::shared_ptr<cucascade::io::ioctx> _ctx;
   std::shared_ptr<cucascade::io::io_object> _object;
-  cudaStream_t _stream;
   std::size_t _bytes;
   rmm::device_buffer _staged;
   // After the buffer: the read drains before the buffer is released.
