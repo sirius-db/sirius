@@ -63,4 +63,9 @@ add_custom_command(
           "${PROJECT_SOURCE_DIR}/cmake/embed_nvrtc_device_runtime.cmake"
   COMMENT "Embedding the NVRTC device runtime into ${_nvrtc_device_runtime_out}"
   VERBATIM)
+# Two targets compile the generated source (the library and the NVRTC compile
+# test); the custom target keeps its command from running once per target.
+add_custom_target(sirius_nvrtc_device_runtime_source
+                  DEPENDS "${_nvrtc_device_runtime_out}")
+add_dependencies(sirius_objects sirius_nvrtc_device_runtime_source)
 target_sources(sirius_objects PRIVATE "${_nvrtc_device_runtime_out}")
