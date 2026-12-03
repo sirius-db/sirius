@@ -261,31 +261,42 @@ target_compile_definitions(
     $<BUILD_INTERFACE:SIRIUS_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}">)
 
 # -----------------------------------------------------------------------------
-# sirius_distributed_unittest — the tests a change to distributed execution is
-# checked with, as a binary of their own: a header edit then compiles about 60
-# test objects and not all of sirius_unittest. A test file joins when one of its
-# cases carries one of the tags below; the first five files are what they share.
+# sirius_distributed_unittest — the tests a change to the exchange or to the
+# distributed plan is checked with, as a binary of their own: a header edit then
+# compiles these 19 test objects and not all of sirius_unittest. The first five
+# files are what they share. What a plan decides is tested from SQL
+# (sirius-duckdb/test/sql/distributed), with no build.
 # -----------------------------------------------------------------------------
 set(_distributed_test_sources
-    test/cpp/unittest.cpp test/cpp/utils/pipeline_conversion_test_utils.cpp
-    test/cpp/utils/s3_backend.cpp test/cpp/utils/sirius_test_env.cpp
-    test/cpp/utils/utils.cpp)
-foreach(_source IN LISTS TEST_SOURCES)
-  file(
-    STRINGS ${PROJECT_SOURCE_DIR}/${_source} _tagged
-    LIMIT_COUNT 1
-    REGEX "\\[(topology_config|config|exchange|planner)\\]")
-  if(_tagged)
-    list(APPEND _distributed_test_sources ${_source})
+    test/cpp/unittest.cpp
+    test/cpp/utils/pipeline_conversion_test_utils.cpp
+    test/cpp/utils/s3_backend.cpp
+    test/cpp/utils/sirius_test_env.cpp
+    test/cpp/utils/utils.cpp
+    test/cpp/exchange/test_distributed_session.cpp
+    test/cpp/exchange/test_exchange_batch_io.cpp
+    test/cpp/exchange/test_exchange_byte_ranges.cpp
+    test/cpp/exchange/test_exchange_collectives.cpp
+    test/cpp/exchange/test_exchange_distribute_plan.cpp
+    test/cpp/exchange/test_exchange_nixl.cpp
+    test/cpp/exchange/test_exchange_operators.cpp
+    test/cpp/exchange/test_exchange_plan_reuse.cpp
+    test/cpp/exchange/test_exchange_query_windows.cpp
+    test/cpp/exchange/test_exchange_transport.cpp
+    test/cpp/exchange/test_exchange_wire.cpp
+    test/cpp/planner/test_distributed_scan_refusals.cpp
+    test/cpp/planner/test_describe_run_plan.cpp
+    test/cpp/planner/test_one_worker_parity.cpp)
+foreach(_source IN LISTS _distributed_test_sources)
+  if(NOT _source IN_LIST TEST_SOURCES)
+    message(FATAL_ERROR "${_source} is not in TEST_SOURCES")
   endif()
 endforeach()
-list(REMOVE_DUPLICATES _distributed_test_sources)
 add_executable(
   sirius_distributed_unittest EXCLUDE_FROM_ALL
   ${_distributed_test_sources}
   src/sirius_extension_entry.cpp
   test/cpp/utils/sirius_extension_loader.cpp
-  $<TARGET_OBJECTS:sirius_public_api_test>
   $<TARGET_OBJECTS:sirius_connector_registry_test>
   $<TARGET_OBJECTS:sirius_pin_table_test>)
 target_include_directories(

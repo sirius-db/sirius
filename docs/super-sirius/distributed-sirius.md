@@ -544,10 +544,11 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
 ## Tests
 
 `pixi run build-distributed-tests` builds what `pixi run build-distributed` builds and
-`sirius_distributed_unittest`: the test files with a case tagged `[topology_config]`, `[config]`,
-`[exchange]` or `[planner]`, about 60 objects. `pixi run test-distributed` runs those tags, the
-[gateway's SQL tests](distributed-gateway.md#tests) and the script tests. The other tags below are
-in `sirius_unittest` only, which `pixi run make` builds. `pixi run test-distributed-sql` runs SQL
+`sirius_distributed_unittest`: the 14 test files of the exchange and of the distributed plan with
+the five files they share, 19 test objects. `pixi run test-distributed` runs them, the
+[gateway's SQL tests](distributed-gateway.md#tests) and the script tests. Every other test, among
+them the `[config]` and `[topology_config]` cases of the distributed settings, is in
+`sirius_unittest` only, which `pixi run make` builds. `pixi run test-distributed-sql` runs SQL
 files on two GPU workers and compares each answer with DuckDB's: it needs no test binary.
 
 | Tag | Covers |

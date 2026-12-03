@@ -146,7 +146,7 @@ cmd = 'python -m unittest discover -s "$PIXI_PROJECT_ROOT/test/scripts" -p "test
 
 [tasks.test-distributed]
 description = "Run the unit tests of distributed execution, the gateway's SQL tests and the script tests."
-cmd = '"$PIXI_PROJECT_ROOT/build/release/test/cpp/sirius_distributed_unittest" --order decl "[topology_config],[config],[exchange],[planner]"'
+cmd = '"$PIXI_PROJECT_ROOT/build/release/test/cpp/sirius_distributed_unittest" --order decl'
 depends-on = ["test-gateway", "test-scripts"]
 
 [tasks.test-distributed-sql]
