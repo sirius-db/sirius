@@ -184,6 +184,12 @@ struct run_settings {
   std::string cancel_sql;
   /// GPU execution is off while it runs: a catalog read on GPU workers.
   bool on_cpu = false;
+  /// The statement that asks worker 0 for its plan of a read, with `{sql}` for the read as a
+  /// string literal. Empty: every worker plans the read itself.
+  std::string describe_sql;
+  /// The statement that gives a worker the plan to follow, on the worker's second session, with
+  /// `{query}` for the query's number and `{description}` for the plan as a BLOB.
+  std::string use_plan_sql;
 };
 run_settings run_settings_of(duckdb::ClientContext& context);
 
@@ -248,7 +254,7 @@ class gateway_state {
   /// or until the client interrupts. Registering takes the turn, so the wait must not hold it.
   void wait_for_workers(duckdb::ClientContext& context, std::string const& sql);
   /// One run of @p q, by the holder of the turn, in phases: answer_from_gateway, make_ready, the
-  /// query number, dispatch, classify, log_change. Worker 0's result goes to @p out.
+  /// query number, share_plan, dispatch, classify, log_change. Worker 0's result goes to @p out.
   /// @param replay Whether @p q comes from the DDL log, so is neither logged nor recovered.
   /// @throws duckdb::IOException if no workers can run it.
   verdict run_locked(duckdb::ClientContext& context, query& q, bool replay, chunk_sink& out);
@@ -368,6 +374,13 @@ class gateway_state {
   /// Leaves the workers ready for a statement: starts them if none run, and restarts them all if
   /// the cluster is failed or a worker is gone. A replay does neither.
   void make_ready(duckdb::ClientContext& context, bool replay);
+  /// Before the dispatch of a read: worker 0 describes its plan, once per query, and every worker
+  /// is given the description for @p q's number, so that none decides a plan of its own. A read
+  /// with no description, or one that a worker did not take, runs as without this: the second
+  /// under a new number, which no worker has a description for.
+  /// @param watch The client's sink: closed, it cancels the describe.
+  /// @return The error, if the describe was cancelled or left the workers unfit: the run ends.
+  verdict share_plan(query& q, chunk_sink& watch);
   /// Hands @p q to the dispatcher, and fails the cluster if the run left the workers unfit.
   run_outcome dispatch(query& q, chunk_sink& out);
   /// What the workers' outcomes amount to; `why` is none if every worker succeeded. Fails the

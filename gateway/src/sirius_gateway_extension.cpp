@@ -426,12 +426,13 @@ unique_ptr<FunctionData> queries_bind(ClientContext&,
                                       vector<LogicalType>& types,
                                       vector<Identifier>& names)
 {
-  names     = {"query", "phase", "attempts", "failure", "unbound", "sql"};
+  names     = {"query", "phase", "attempts", "failure", "unbound", "shared_plan", "sql"};
   types     = {LogicalType::UBIGINT,
                LogicalType::VARCHAR,
                LogicalType::UINTEGER,
                LogicalType::VARCHAR,
                LogicalType::VARCHAR,
+               LogicalType::BOOLEAN,
                LogicalType::VARCHAR};
   auto data = make_uniq<rows_data>();
   for (auto const& q : input.info->Cast<gateway_info>().coordinator.queries()) {
@@ -442,6 +443,7 @@ unique_ptr<FunctionData> queries_bind(ClientContext&,
                             ? Value(LogicalType::VARCHAR)
                             : Value(sirius_gateway::to_string(q.why)),
                           q.unbound.empty() ? Value(LogicalType::VARCHAR) : Value(q.unbound),
+                          Value::BOOLEAN(q.shared_plan),
                           Value(sirius_gateway::holds_credentials(q.sql)
                                   ? "-- not shown: this statement carries credentials"
                                   : q.sql)});
@@ -698,6 +700,17 @@ void LoadInternal(ExtensionLoader& loader)
          "session, which has no number",
          LogicalType::VARCHAR,
          Value("auto"));
+  option("sirius_gateway_worker_describe_sql",
+         "Query that returns worker 0's description of its plan of the read {sql}, "
+         "as one BLOB. auto is SELECT description FROM sirius_worker_describe({sql}) for "
+         "Sirius workers; empty, and auto for workers without Sirius, shares no plan",
+         LogicalType::VARCHAR,
+         Value("auto"));
+  option("sirius_gateway_worker_use_plan_sql",
+         "Statement that gives a worker the plan {description}, a BLOB, to follow for "
+         "query {query}, run on the worker's second session; empty shares no plan",
+         LogicalType::VARCHAR,
+         Value("CALL sirius_worker_use_plan({query}, {description})"));
   option("sirius_gateway_read_retries",
          "Times a read runs again after it lost a worker; the workers restart first",
          LogicalType::UBIGINT,

@@ -157,24 +157,9 @@ run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, ch
                   std::vector<std::vector<std::string>>(workers.size(), statements),
                   limits,
                   &out,
-                  out.lazy());
-  // Not after a kill: the cluster is failed then, and the restore would wait behind the call
-  // that is stuck.
-  if (q.settings.on_cpu && ran.killed.empty()) {
-    // Runs even after a cancel: the client's interrupt must not leave GPU execution off. A
-    // grace period of 0 is no timeout, so the restore gets one second at least.
-    limits.timeout_s = std::max<uint64_t>(limits.grace_s, 1);
-    auto const restored =
-      send(workers,
-           std::vector<std::vector<std::string>>(workers.size(), {"SET gpu_execution = true"}),
-           limits,
-           nullptr);
-    for (uint32_t i = 0; i < restored.workers.size() && ran.broken.empty(); ++i) {
-      if (!restored.workers[i].error) { continue; }
-      ran.broken = "worker " + std::to_string(i) + " could not turn gpu_execution back on: " +
-                   restored.workers[i].error->RawMessage();
-    }
-  }
+                  out.lazy(),
+                  q.started);
+  if (q.settings.on_cpu) { restore_gpu(workers, workers.size(), limits, ran); }
   bool const answered = std::none_of(
     ran.workers.begin(), ran.workers.end(), [](auto const& one) { return one.error.has_value(); });
   if (answered) {
@@ -183,6 +168,54 @@ run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, ch
       ran.workers[i].result.reset();
     }
     out.take(std::move(ran.workers[0].result));
+  }
+  return ran;
+}
+
+void statement_dispatcher::restore_gpu(std::vector<worker>& workers,
+                                       std::size_t count,
+                                       run_settings limits,
+                                       run_outcome& ran)
+{
+  // Not after a kill: the cluster is failed then, and the restore would wait behind the call
+  // that is stuck.
+  if (!ran.killed.empty()) { return; }
+  // Runs even after a cancel: the client's interrupt must not leave GPU execution off. A
+  // grace period of 0 is no timeout, so the restore gets one second at least.
+  limits.timeout_s = std::max<uint64_t>(limits.grace_s, 1);
+  std::vector<std::vector<std::string>> statements(workers.size());
+  std::fill_n(statements.begin(), count, std::vector<std::string>{"SET gpu_execution = true"});
+  auto const restored = send(workers, statements, limits, nullptr);
+  for (uint32_t i = 0; i < restored.workers.size() && ran.broken.empty(); ++i) {
+    if (!restored.workers[i].error) { continue; }
+    ran.broken = "worker " + std::to_string(i) + " could not turn gpu_execution back on: " +
+                 restored.workers[i].error->RawMessage();
+  }
+}
+
+run_outcome statement_dispatcher::describe(query& q,
+                                           std::vector<worker>& workers,
+                                           chunk_sink& watch,
+                                           bool on_cpu)
+{
+  // Worker 0 alone, on its first session: it plans with the settings of the session that the
+  // statement then runs on.
+  std::vector<std::vector<std::string>> statements(workers.size());
+  if (on_cpu) { statements[0].push_back("SET gpu_execution = false"); }
+  statements[0].push_back(duckdb::StringUtil::Replace(
+    q.settings.describe_sql, "{sql}", KeywordHelper::WriteQuoted(q.sql)));
+  // The cancel is quack_cancel: the call runs no query that a number could name.
+  auto limits = q.settings;
+  limits.cancel_sql.clear();
+  auto ran = send(workers, statements, limits, &watch, false, q.started);
+  if (on_cpu) { restore_gpu(workers, 1, limits, ran); }
+  auto const& answer = ran.workers[0];
+  if (answer.error || !answer.result) { return ran; }
+  auto const row = answer.result->Fetch();
+  if (!row || row->size() == 0) { return ran; }
+  auto const bytes = row->GetValue(0, 0);
+  if (!bytes.IsNull() && bytes.type().id() == duckdb::LogicalTypeId::BLOB) {
+    q.description = duckdb::StringValue::Get(bytes);
   }
   return ran;
 }
@@ -211,7 +244,8 @@ run_outcome statement_dispatcher::send(std::vector<worker>& workers,
                                        std::vector<std::vector<std::string>> const& statements,
                                        run_settings const& settings,
                                        chunk_sink* watch,
-                                       bool lazy)
+                                       bool lazy,
+                                       steady_clock::time_point started)
 {
   auto shared          = std::make_shared<calls>(workers.size());
   shared->each[0].lazy = lazy;
@@ -241,7 +275,6 @@ run_outcome statement_dispatcher::send(std::vector<worker>& workers,
   }
 
   run_outcome out;
-  auto const started = steady_clock::now();
   std::optional<steady_clock::time_point> cancelled_at;
   std::optional<steady_clock::time_point> killed_at;
   // The calls that the cancel found running: their errors can be the cancel's own.
