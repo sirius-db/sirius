@@ -7,6 +7,19 @@ endif()
 if(SIRIUS_DEVELOPER_MODE)
   target_compile_definitions(sirius_objects PRIVATE SIRIUS_DEVELOPER_MODE)
 endif()
+
+set(SIRIUS_PLAN_BUILDER_LIBRARIES absl::strings utf8proc::utf8proc)
+add_library(sirius_plan_builder OBJECT src/c_api/plan.cpp src/c_api/error.cpp)
+set_target_properties(
+  sirius_plan_builder
+  PROPERTIES POSITION_INDEPENDENT_CODE ON
+             CXX_VISIBILITY_PRESET hidden
+             CXX_SCAN_FOR_MODULES OFF)
+target_compile_features(sirius_plan_builder PRIVATE cxx_std_20)
+target_include_directories(sirius_plan_builder PRIVATE include src)
+target_link_libraries(sirius_plan_builder
+                      PUBLIC ${SIRIUS_PLAN_BUILDER_LIBRARIES})
+
 add_library(sirius_core STATIC $<TARGET_OBJECTS:sirius_objects>)
 set_target_properties(sirius_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -14,7 +27,8 @@ add_library(sirius_shared SHARED src/sirius_library_anchor.cpp
                                  $<TARGET_OBJECTS:sirius_objects>)
 # Link the isolated implementations into both Sirius libraries.
 foreach(_target sirius_core sirius_shared)
-  target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>)
+  target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>
+                                    $<TARGET_OBJECTS:sirius_plan_builder>)
 endforeach()
 
 if(VCPKG_BUILD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -42,6 +56,11 @@ endif()
 # Shared configuration for the engine targets
 set(SIRIUS_CLANG_CXX_WARNING_OPTIONS -Wunreachable-code -Wimplicit-fallthrough
                                      -Wrange-loop-analysis -Wnull-dereference)
+target_compile_options(
+  sirius_plan_builder
+  PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:${SIRIUS_CLANG_CXX_WARNING_OPTIONS}>"
+)
 
 set(SIRIUS_LINK_LIBRARIES
     cudf::cudf
@@ -62,8 +81,7 @@ set(SIRIUS_LINK_LIBRARIES
     PkgConfig::LIBURING
     OpenSSL::Crypto
     absl::any_invocable
-    absl::strings
-    utf8proc::utf8proc
+    ${SIRIUS_PLAN_BUILDER_LIBRARIES}
     # NVML: the NIXL fabric checks peer access between GPUs other processes own.
     CUDA::nvml)
 if(SIRIUS_ENABLE_MELD_UNITS)
