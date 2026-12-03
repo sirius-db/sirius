@@ -253,6 +253,41 @@ TEST_CASE("sirius_config rejects a negative gpus_per_query", "[topology_config][
   CHECK_THROWS(cfg.load_from_file(yaml.path));
 }
 
+TEST_CASE("sirius_config defaults gpu_placement to prefix", "[topology_config][config]")
+{
+  scoped_yaml yaml("sirius_gpu_placement_absent.yaml",
+                   "sirius:\n"
+                   "  topology:\n"
+                   "    gpus_per_query: 2\n");
+
+  sirius::sirius_config cfg;
+  REQUIRE_NOTHROW(cfg.load_from_file(yaml.path));
+  CHECK(cfg.gpu_placement() == sirius::planner::gpu_placement_policy::prefix);
+}
+
+TEST_CASE("sirius_config parses topology.gpu_placement", "[topology_config][config]")
+{
+  scoped_yaml yaml("sirius_gpu_placement.yaml",
+                   "sirius:\n"
+                   "  topology:\n"
+                   "    gpu_placement: least_loaded\n");
+
+  sirius::sirius_config cfg;
+  REQUIRE_NOTHROW(cfg.load_from_file(yaml.path));
+  CHECK(cfg.gpu_placement() == sirius::planner::gpu_placement_policy::least_loaded);
+}
+
+TEST_CASE("sirius_config rejects an unknown gpu_placement", "[topology_config][config]")
+{
+  scoped_yaml yaml("sirius_gpu_placement_unknown.yaml",
+                   "sirius:\n"
+                   "  topology:\n"
+                   "    gpu_placement: round_robin\n");
+
+  sirius::sirius_config cfg;
+  CHECK_THROWS(cfg.load_from_file(yaml.path));
+}
+
 TEST_CASE("sirius_config rejects a zero avg_variable_column_bytes", "[topology_config][config]")
 {
   // Zero would make variable-width columns contribute nothing to the per-row width, so a

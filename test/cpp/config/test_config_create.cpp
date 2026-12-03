@@ -137,7 +137,8 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
       d("space", "other");
     }
   }
-  d("gpus_per_query", c.gpus_per_query())("max_concurrent_queries", c.max_concurrent_queries());
+  d("gpus_per_query", c.gpus_per_query())("gpu_placement", c.gpu_placement())(
+    "max_concurrent_queries", c.max_concurrent_queries());
   auto const& creator = c.get_task_creator_config();
   describe_pool(d, "task_creator", creator.thread_pool);
   d("task_creator.strategy", creator.strategy)("task_creator.priority", creator.priority);
@@ -450,6 +451,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(hosts >= 1);
   CHECK(disks == 1);
   CHECK(c.gpus_per_query() == 1);
+  CHECK(c.gpu_placement() == sirius::planner::gpu_placement_policy::least_loaded);
   CHECK(c.max_concurrent_queries() == 2);
 
   auto const& creator = c.get_task_creator_config().thread_pool;
