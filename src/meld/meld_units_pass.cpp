@@ -25,17 +25,14 @@
 #include "meld/meld_unit.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
-#include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
-#include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 
 #include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -178,16 +175,10 @@ std::unique_ptr<meld_unit> unit_for(partial_aggregate const& aggregate,
   return unit;
 }
 
-/// The operators the pass put in place of others, by the operator each replaced.
-using replacements =
-  std::unordered_map<op::sirius_physical_operator const*, op::sirius_physical_operator*>;
-
 /// Hands the aggregate in @p slot and the filters and projections between it and its scan to Meld,
 /// where Meld takes them, putting a @p Meld_aggregate in its place, and answers whether it did.
 template <typename Meld_aggregate, typename Aggregate>
-bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
-                     char const* what,
-                     replacements& replaced)
+bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot, char const* what)
 {
   auto& aggregate = static_cast<Aggregate&>(*slot);
   std::vector<op::sirius_physical_operator*> chain;
@@ -221,49 +212,25 @@ bool place_aggregate(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
     auto scan                  = std::move(chain.front()->children.front());
     aggregate.children.front() = std::move(scan);
   }
-  auto const* original = slot.get();
-  slot                 = duckdb::make_uniq<Meld_aggregate>(std::move(aggregate), std::move(unit));
-  replaced[original]   = slot.get();
+  slot = duckdb::make_uniq<Meld_aggregate>(std::move(aggregate), std::move(unit));
   return true;
 }
 
-void place(op::sirius_physical_operator& op, std::size_t& placed, replacements& replaced)
+void place(op::sirius_physical_operator& op, std::size_t& placed)
 {
   if (op.type == SiriusPhysicalOperatorType::RESULT_COLLECTOR) {
-    place(static_cast<op::sirius_physical_result_collector&>(op).plan, placed, replaced);
+    place(static_cast<op::sirius_physical_result_collector&>(op).plan, placed);
   }
   for (auto& child : op.children) {
-    place(*child, placed, replaced);
+    place(*child.get(), placed);
     if (child->children.size() != 1) { continue; }
     if (child->type == SiriusPhysicalOperatorType::UNGROUPED_AGGREGATE) {
       placed += place_aggregate<meld_ungrouped_aggregate, op::sirius_physical_ungrouped_aggregate>(
-        child, "an ungrouped aggregate", replaced);
+        child, "an ungrouped aggregate");
     } else if (child->type == SiriusPhysicalOperatorType::HASH_GROUP_BY) {
       placed += place_aggregate<meld_grouped_aggregate, op::sirius_physical_grouped_aggregate>(
-        child, "a grouped aggregate", replaced);
+        child, "a grouped aggregate");
     }
-  }
-}
-
-/// Points each merge whose aggregate the pass replaced at what replaced it.
-void repoint(op::sirius_physical_operator& op, replacements const& replaced)
-{
-  if (op.type == SiriusPhysicalOperatorType::RESULT_COLLECTOR) {
-    repoint(static_cast<op::sirius_physical_result_collector&>(op).plan, replaced);
-  }
-  op::sirius_physical_operator** child_op = nullptr;
-  if (op.type == SiriusPhysicalOperatorType::MERGE_AGGREGATE) {
-    child_op = &static_cast<op::sirius_physical_ungrouped_aggregate_merge&>(op).child_op;
-  } else if (op.type == SiriusPhysicalOperatorType::MERGE_GROUP_BY) {
-    child_op = &static_cast<op::sirius_physical_grouped_aggregate_merge&>(op).child_op;
-  }
-  if (child_op) {
-    if (auto found = replaced.find(*child_op); found != replaced.end()) {
-      *child_op = found->second;
-    }
-  }
-  for (auto& child : op.children) {
-    repoint(*child, replaced);
   }
 }
 
@@ -283,9 +250,7 @@ void add_meld_units_option(duckdb::DBConfig& config)
 std::size_t place_meld_units(op::sirius_physical_operator& plan)
 {
   std::size_t placed = 0;
-  replacements replaced;
-  place(plan, placed, replaced);
-  repoint(plan, replaced);
+  place(plan, placed);
   return placed;
 }
 
