@@ -87,19 +87,6 @@ bool changes_state(duckdb::SQLStatement& stmt)
   }
 }
 
-bool changes_state(std::string const& sql)
-{
-  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
-  try {
-    parser.ParseQuery(sql);
-  } catch (std::exception&) {
-    return false;
-  }
-  return std::any_of(parser.statements.begin(), parser.statements.end(), [](auto const& stmt) {
-    return changes_state(*stmt);
-  });
-}
-
 /// The number of statements in @p sql; 0 for a text that does not parse, which every worker
 /// refuses.
 duckdb::idx_t statement_count(std::string const& sql)
@@ -364,6 +351,19 @@ char const* to_string(failure why)
     case failure::refused: return "refused";
   }
   return "unknown";
+}
+
+bool changes_state(std::string const& sql)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+  } catch (std::exception&) {
+    return false;
+  }
+  return std::any_of(parser.statements.begin(), parser.statements.end(), [](auto const& stmt) {
+    return changes_state(*stmt);
+  });
 }
 
 void refuse_several_statements(std::string const& sql)
@@ -695,6 +695,7 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     std::lock_guard lock{state_mutex_};
     state_ = cluster_state::starting;
     reason_.clear();
+    if (discard_log || options.worker_init != options_.worker_init) { ++log_generation_; }
     if (discard_log) {
       ddl_log_.clear();
       saved_log_pending_   = false;
@@ -1071,7 +1072,8 @@ void gateway_state::recover_locked(ClientContext& context)
   std::fprintf(stderr, "sirius_gateway: %s\n", skipped.c_str());
   auto const save_error = try_save_ddl_log(file, kept);
   std::lock_guard lock{state_mutex_};
-  ddl_log_           = std::move(kept);
+  ddl_log_ = std::move(kept);
+  ++log_generation_;
   saved_log_pending_ = false;
   // Shown in sirius_gateway_status's error column until the next state change or start.
   reason_ = skipped + (save_error.empty() ? "" : "; " + save_error);
@@ -1461,6 +1463,22 @@ std::vector<log_entry> gateway_state::ddl_log()
 {
   std::lock_guard lock{state_mutex_};
   return ddl_log_;
+}
+
+gateway_state::log_view gateway_state::ddl_log_from(log_position seen)
+{
+  std::lock_guard lock{state_mutex_};
+  auto const from =
+    seen.generation == log_generation_ ? std::min(seen.entries, ddl_log_.size()) : 0;
+  return {{log_generation_, ddl_log_.size()},
+          {ddl_log_.begin() + static_cast<std::ptrdiff_t>(from), ddl_log_.end()},
+          options_.worker_init};
+}
+
+log_position gateway_state::ddl_log_end()
+{
+  std::lock_guard lock{state_mutex_};
+  return {log_generation_, ddl_log_.size()};
 }
 
 }  // namespace sirius_gateway
