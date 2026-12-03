@@ -514,6 +514,81 @@ FROM sirius_gateway_run('SELECT s + 300 FROM seven');
 ----
 307
 
+# A cancel names its query: the gateway calls each worker on the worker's second session with the
+# query's number, so a cancel that comes late finds nothing to stop. A Sirius worker has
+# sirius_worker_cancel(K) for that (test/cpp/exchange/test_exchange_query_windows.cpp). A CPU worker
+# has not, so a stand-in only records the call here: the workers do not stop, and are killed after
+# the grace period.
+statement ok
+SET GLOBAL sirius_gateway_worker_cancel_sql = 'COPY (SELECT {query} AS k, (SELECT port FROM quack_server_list()) AS port, true AS called) TO ''{TEST_DIR}/sirius_gateway_coordinator/cancels'' (FORMAT csv, PARTITION_BY (k, port), OVERWRITE_OR_IGNORE)';
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement ok
+SET sirius_gateway_cancel_grace = 2;
+
+statement ok
+SET VARIABLE before = (SELECT max(last_query_id) FROM sirius_gateway_status());
+
+statement error
+FROM sirius_gateway_run('SELECT sum(i) FROM range(1000000000000) r(i)');
+----
+did not stop within 2 s of the cancel
+
+# Each worker was called, with that query's number and no other.
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_coordinator/cancels/k=*/port=*/*.csv') WHERE file LIKE '%/k=' || (getvariable('before') + 1) || '/port=1960_/%';
+----
+2
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_coordinator/cancels/k=*/port=*/*.csv');
+----
+2
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+# The next statement has another number, and nothing cancels it.
+query I
+FROM sirius_gateway_run('SELECT s FROM seven');
+----
+7
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/sirius_gateway_coordinator/cancels/k=*/port=*/*.csv');
+----
+2
+
+# auto, the default: quack_cancel for workers without Sirius, which stops them.
+statement ok
+SET GLOBAL sirius_gateway_worker_cancel_sql = 'auto';
+
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement error
+FROM sirius_gateway_run('SELECT sum(i) FROM range(1000000000000) r(i)');
+----
+cancelled on every worker
+
+query TT
+SELECT phase, failure FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT sum(i) FROM range(1000000000000)%' ORDER BY query DESC LIMIT 1;
+----
+cancelled	cancelled
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+statement ok
+SET sirius_gateway_cancel_grace = 30;
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
 query I
 SELECT state FROM sirius_gateway_stop();
 ----

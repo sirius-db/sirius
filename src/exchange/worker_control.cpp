@@ -17,10 +17,12 @@
 #include "exchange/worker_control.hpp"
 
 #include "exchange/distributed_session.hpp"
+#include "exchange/exchange_service.hpp"
 #include "log/logging.hpp"
 #include "sirius_context.hpp"
 
 #include <duckdb/catalog/catalog.hpp>
+#include <duckdb/main/connection_manager.hpp>
 #include <duckdb/main/database.hpp>
 #include <duckdb/parser/parsed_data/create_table_function_info.hpp>
 #include <unistd.h>
@@ -149,6 +151,64 @@ void exit_scan(ClientContext& context, TableFunctionInput& input, DataChunk& out
   data.done = true;
 }
 
+struct cancel_data : TableFunctionData {
+  uint64_t query = 0;
+};
+
+unique_ptr<FunctionData> cancel_bind(ClientContext&,
+                                     TableFunctionBindInput& input,
+                                     vector<LogicalType>& types,
+                                     vector<Identifier>& names)
+{
+  if (input.inputs[0].IsNull() || input.inputs[0].GetValue<uint64_t>() == 0) {
+    throw InvalidInputException("sirius_worker_cancel needs a query number, from 1");
+  }
+  auto data   = make_uniq<cancel_data>();
+  data->query = input.inputs[0].GetValue<uint64_t>();
+  types       = {LogicalType::UBIGINT, LogicalType::BOOLEAN};
+  names       = {"query", "cancelled"};
+  return std::move(data);
+}
+
+/// Interrupts the statement that a gateway numbered @p query, on whichever connection holds that
+/// number now, and fails the distributed query of that number here and on every peer, so that no
+/// worker waits for another. A number that no connection holds is left alone: its statement has
+/// ended, and the next one has another number.
+bool cancel_query(ClientContext& context, uint64_t query)
+{
+  bool cancelled = false;
+  for (auto const& connection : ConnectionManager::Get(context).GetConnectionList()) {
+    if (connection.get() == &context) { continue; }
+    auto const state = get_sirius_connection_state(*connection);
+    if (state && state->operator_overrides &&
+        state->operator_overrides->distributed_query_id == query) {
+      connection->Interrupt();
+      cancelled = true;
+    }
+  }
+  if (!cancelled) { return false; }
+  // A statement that waits on the exchange does not see the interrupt.
+  if (auto const sirius = context.registered_state->Get<SiriusContext>("sirius_state")) {
+    if (auto* session = sirius->distributed()) {
+      if (auto const service = session->service()) {
+        service->abort(query, "cancelled by the gateway");
+      }
+    }
+  }
+  return true;
+}
+
+void cancel_scan(ClientContext& context, TableFunctionInput& input, DataChunk& output)
+{
+  auto& data = input.global_state->Cast<one_row>();
+  if (data.done) { return; }
+  auto const query = input.bind_data->Cast<cancel_data>().query;
+  output.data[0].Append(Value::UBIGINT(query));
+  output.data[1].Append(Value::BOOLEAN(cancel_query(context, query)));
+  output.CheckCardinality(1);
+  data.done = true;
+}
+
 }  // namespace
 
 void note_exchange_joined() noexcept { exchange_joined = true; }
@@ -163,6 +223,10 @@ void register_worker_control_functions(DatabaseInstance& instance)
   TableFunction exit("sirius_worker_exit", {}, exit_scan, exit_bind, one_row_init);
   CreateTableFunctionInfo exit_info(exit);
   catalog.CreateTableFunction(transaction, exit_info);
+  TableFunction cancel(
+    "sirius_worker_cancel", {LogicalType::UBIGINT}, cancel_scan, cancel_bind, one_row_init);
+  CreateTableFunctionInfo cancel_info(cancel);
+  catalog.CreateTableFunction(transaction, cancel_info);
 }
 
 }  // namespace sirius::exchange

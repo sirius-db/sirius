@@ -412,7 +412,13 @@ bool holds_credentials(std::string const& sql)
 }
 
 gateway_state::gateway_state(duckdb::DatabaseInstance& db)
-  : db_(db), statements_(std::make_unique<statement_dispatcher>(db, state_mutex_))
+  : db_(db),
+    statements_(std::make_unique<statement_dispatcher>(
+      db, state_mutex_, [this](uint32_t index, std::string const& sql) {
+        std::string why;
+        auto const answer = control_call(index, sql, 2s, why);
+        return answer && answer->HasError() ? answer->GetError() : why;
+      }))
 {
 }
 
@@ -755,7 +761,9 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
       setup[r.index] = worker_setup_sql(options_, plan.peers, r.index);
     }
     client_sink client{context};
-    auto const setup_done = statements_->send(workers_, setup, run_settings_of(context), &client);
+    auto limits = run_settings_of(context);
+    limits.cancel_sql.clear();  // the setup has no query number
+    auto const setup_done = statements_->send(workers_, setup, limits, &client);
     // A worker refused at connect (several GPUs, no fabric memory under 'require') answers at once
     // and never listens, so every other worker waits out its connect timeout: report the refusal.
     // A worker whose call the gateway cancelled (timeout, interrupt) is not the cause either.
@@ -1330,6 +1338,11 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   }
   q.settings        = run_settings_of(context);
   q.settings.on_cpu = !options_.sirius_extension.empty() && reads_only_catalog(q.sql);
+  // A worker without Sirius has no sirius_worker_cancel.
+  if (q.settings.cancel_sql == "auto") {
+    q.settings.cancel_sql =
+      options_.sirius_extension.empty() ? "" : "CALL sirius_worker_cancel({query})";
+  }
   ++q.attempts;
   struct on_workers {
     gateway_state& gateway;
@@ -1542,6 +1555,7 @@ run_settings run_settings_of(ClientContext& context)
   settings.number_setting =
     setting(context, "sirius_gateway_query_id_setting", "sirius_distributed_query_id");
   settings.read_retries = std::stoull(setting(context, "sirius_gateway_read_retries", "1"));
+  settings.cancel_sql   = setting(context, "sirius_gateway_worker_cancel_sql", "auto");
   return settings;
 }
 

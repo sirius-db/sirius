@@ -102,6 +102,39 @@ TEST_CASE("a gateway-assigned query number is used and must increase", "[exchang
   CHECK(ctx->next_distributed_query(*conn.context) == last + 11);
 }
 
+TEST_CASE("sirius_worker_cancel interrupts the connection that holds the number, and no other",
+          "[exchange][query_windows]")
+{
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  auto runs         = sirius::test::g_integration_env->make_connection();
+  auto control      = sirius::test::g_integration_env->make_connection();
+  auto const cancel = [&](uint64_t query) {
+    auto result =
+      control.Query("SELECT cancelled FROM sirius_worker_cancel(" + std::to_string(query) + ")");
+    REQUIRE_FALSE(result->HasError());
+    auto chunk = result->Fetch();
+    REQUIRE(chunk);
+    REQUIRE(chunk->size() == 1);
+    return chunk->GetValue(0, 0).GetValue<bool>();
+  };
+  // A gateway numbers each statement on the connection that runs it.
+  REQUIRE_FALSE(runs.Query("SET sirius_distributed_query_id = 41")->HasError());
+  // Another number is another statement: one that has ended, or one still to come.
+  CHECK_FALSE(cancel(40));
+  CHECK_FALSE(runs.context->IsInterrupted());
+  CHECK(cancel(41));
+  CHECK(runs.context->IsInterrupted());
+  // The next statement on that connection starts clean, under its own number.
+  REQUIRE_FALSE(runs.Query("SET sirius_distributed_query_id = 42")->HasError());
+  CHECK_FALSE(runs.context->IsInterrupted());
+  CHECK_FALSE(cancel(41));
+  CHECK_FALSE(runs.context->IsInterrupted());
+  CHECK(control.Query("SELECT * FROM sirius_worker_cancel(0)")->HasError());
+  // Left as it was found: other tests number their own queries from 0.
+  REQUIRE_FALSE(runs.Query("RESET sirius_distributed_query_id")->HasError());
+}
+
 TEST_CASE("sirius_worker_info names this process, one boot id for its life, and whether it joined",
           "[exchange][query_windows]")
 {
