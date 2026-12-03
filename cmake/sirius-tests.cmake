@@ -21,12 +21,7 @@ set_target_properties(
              CXX_STANDARD 20
              CXX_STANDARD_REQUIRED ON
              RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
-# The test binary's link waits for each helper program. add_dependencies would
-# hold every test object until the helper has linked the Sirius library.
-set_property(
-  TARGET sirius_unittest
-  APPEND
-  PROPERTY LINK_DEPENDS $<TARGET_FILE:sirius_extension_host>)
+add_dependencies(sirius_unittest sirius_extension_host)
 
 # Compile the public API test separately so engine tests remain C++20.
 add_library(
@@ -170,10 +165,7 @@ set_target_properties(
              CXX_STANDARD 20
              CXX_STANDARD_REQUIRED ON
              RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
-set_property(
-  TARGET sirius_unittest
-  APPEND
-  PROPERTY LINK_DEPENDS $<TARGET_FILE:sirius_nvtx_startup>)
+add_dependencies(sirius_unittest sirius_nvtx_startup)
 
 # DuckDB unity builds emit strong symbols for static constexpr members that
 # conflict with inline definitions from headers included in test files.
@@ -237,10 +229,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(sirius_cuda_fault_test BEFORE
                                PRIVATE ${_VCPKG_INC})
   endif()
-  set_property(
-    TARGET sirius_unittest
-    APPEND
-    PROPERTY LINK_DEPENDS $<TARGET_FILE:sirius_cuda_fault_test>)
+  add_dependencies(sirius_unittest sirius_cuda_fault_test)
 endif()
 
 # Isolated opt-in host allocation fault tests; the runner supplies exact
