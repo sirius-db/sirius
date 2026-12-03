@@ -212,7 +212,7 @@ sirius_rust_third_party_components(
   MANIFEST_PATH
   "${PROJECT_SOURCE_DIR}/rust/Cargo.toml"
   PACKAGE
-  telemetry-bridge
+  sirius-engine
   TARGET
   "${Rust_CARGO_TARGET_CACHED}")
 file(GLOB_RECURSE rust_manifests CONFIGURE_DEPENDS
