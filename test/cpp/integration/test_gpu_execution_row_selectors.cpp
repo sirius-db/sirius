@@ -200,6 +200,7 @@ TEST_CASE_METHOD(RowSelectorFixture,
   run_ok(
     "INSERT INTO sel_mode VALUES (1, 'a'), (1, 'b'), (1, 'b'), (2, 'c'), (2, 'c'), (2, 'c'), "
     "(2, 'a'), (2, 'a'), (3, NULL), (3, NULL), (3, 'd'), (4, NULL);");
+  run_ok("CHECKPOINT;");
   compare_gpu_vs_cpu("SELECT k, mode(x) FROM sel_mode GROUP BY k");
 }
 

@@ -3510,14 +3510,15 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
   }
 
-  SECTION("DISTINCT ON with a hidden ORDER BY key appends only that key")
+  SECTION("DISTINCT ON carries a hidden ORDER BY key as its own FIRST")
   {
-    // Columns: id 0, val 1, then the hidden key val % 7 at 2.
+    // Columns: id 0, val 1, then the hidden key val % 7 at 2. The sort above reads the key, so it
+    // is a FIRST beside val and the selector ranks the two carried columns, appending nothing.
     auto plan = generate_sirius_plan(
       *con, "SELECT DISTINCT ON (id) id, val FROM big_left ORDER BY val % 7, val DESC");
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
-    REQUIRE(chain.firsts.size() == 1);
+    REQUIRE(chain.firsts.size() == 2);
     REQUIRE(chain.block.selectors.size() == 1);
     REQUIRE(chain.block.inputs.size() == 2);
     CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{1, 0});
