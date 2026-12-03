@@ -11,9 +11,9 @@
 #include <duckdb/storage/buffer/block_handle.hpp>
 #include <duckdb/storage/buffer_manager.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,8 +43,9 @@ inline void require_result_drain_parked(duckdb::QueryResult& result)
   REQUIRE_FALSE(buffer.HasObservableUnit());
 }
 
-inline std::vector<duckdb::BufferHandle> evict_unpinned_result_blocks(
-  duckdb::Connection& connection)
+// Evicts every unpinned block, then returns the bytes of column-data blocks
+// that are still loaded: those are pinned.
+inline duckdb::idx_t pinned_column_data_after_eviction(duckdb::Connection& connection)
 {
   auto& manager = duckdb::BufferManager::GetBufferManager(*connection.context);
   // Buffer-managed result blocks must be spillable for the eviction sweep to
@@ -71,15 +72,12 @@ inline std::vector<duckdb::BufferHandle> evict_unpinned_result_blocks(
   REQUIRE(exhausted);
   REQUIRE(probe->GetMemory().IsUnloaded());
 
-  // Overwrite recycled storage before the parked chunk reaches its sink.
-  // Keep these allocations alive until the first public chunk is fetched.
-  std::vector<duckdb::BufferHandle> pressure;
-  for (int i = 0; i < 16; ++i) {
-    auto block = manager.Allocate(duckdb::MemoryTag::EXTENSION, block_size);
-    std::memset(block.GetDataMutable(), 0xa5, block_size);
-    pressure.push_back(std::move(block));
-  }
-  return pressure;
+  auto const usage       = manager.GetMemoryUsageInfo();
+  auto const column_data = std::find_if(usage.begin(), usage.end(), [](auto const& info) {
+    return info.tag == duckdb::MemoryTag::COLUMN_DATA;
+  });
+  REQUIRE(column_data != usage.end());
+  return column_data->size;
 }
 
 // Shared by the loadable-extension host and the ordinary integration fixture,
@@ -127,12 +125,21 @@ inline void check_result_drain_ownership(duckdb::Connection& connection,
     query("SET enable_duckdb_fallback=true");
   }
 
+  auto const idle = pinned_column_data_after_eviction(connection);
   std::vector<duckdb::unique_ptr<duckdb::DataChunk>> held;
   {
     auto submitted = connection.Submit(sql);
     REQUIRE_FALSE(submitted->HasError());
     require_result_drain_parked(*submitted);
-    auto pressure = evict_unpinned_result_blocks(connection);
+    // The scan must pin the blocks of the parked chunk. Only the GPU result is
+    // buffer-managed: CPU replay collects in memory and has nothing to pin, so
+    // its cases cover the source state's lifetime and the public chunks.
+    auto const parked = pinned_column_data_after_eviction(connection);
+    if (replay) {
+      REQUIRE(parked == idle);
+    } else {
+      REQUIRE(parked > idle);
+    }
     if (mode == "retain") {
       submitted->Complete();
       REQUIRE_FALSE(submitted->HasError());
@@ -145,7 +152,6 @@ inline void check_result_drain_ownership(duckdb::Connection& connection,
       INFO((stream.HasError() ? stream.GetError() : "success"));
       REQUIRE(first);
       held.push_back(std::move(first));
-      pressure.clear();
       if (mode == "drain") {
         while (auto chunk = stream.Fetch())
           held.push_back(std::move(chunk));
