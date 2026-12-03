@@ -2541,8 +2541,10 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
     if (describe_into) {
       // sirius_worker_describe: the decisions only. No query is numbered, and the plan is left
       // without its exchanges, for the caller to drop.
-      *describe_into = describe_plan(
-        plan, op_params.exchange_peers.size(), op_params.distributed_sort_sample_bytes());
+      *describe_into       = describe_plan(plan,
+                                     op_params.exchange_peers.size(),
+                                     op_params.distributed_sort_sample_bytes(),
+                                     op_params.distributed_max_broadcast_join_size);
       describe_into->scans = std::move(lists.state->made);
       return;
     }
@@ -2555,7 +2557,8 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       sirius_ctx->get_query_lifecycle_registry(),
       op_params.distributed_sort_sample_bytes(),
       lists.state.get(),
-      given ? &*given : nullptr);
+      given ? &*given : nullptr,
+      op_params.distributed_max_broadcast_join_size);
   }
 }
 

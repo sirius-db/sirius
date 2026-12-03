@@ -85,10 +85,6 @@ constexpr std::size_t min_bloom_keys = std::size_t{1} << 16;
 constexpr std::size_t max_bloom_keys = std::size_t{1} << 30;
 /// A hash join whose estimated build has fewer rows publishes no merged Bloom filters.
 constexpr std::size_t min_merged_build_rows = std::size_t{1} << 14;
-/// A join's build side is broadcast, and its probe side stays where it is, when the whole build
-/// fits this budget on every GPU and sending it to every worker moves fewer bytes than hashing both
-/// sides would.
-constexpr std::uint64_t max_broadcast_build_bytes = std::uint64_t{1} << 30;
 /// Width assumed for a variable-width column when estimating bytes.
 constexpr std::uint64_t estimated_var_bytes = 32;
 
@@ -164,6 +160,10 @@ struct rewriter {
   std::size_t world           = 0;
   /// What a range-exchanged sort left at all input sees before its boundaries; 0 changes nothing.
   std::uint64_t sort_sample_bytes = 0;
+  /// A join's build side is broadcast, and its probe side stays where it is, when the whole build
+  /// fits this budget on every GPU and sending it to every worker moves fewer bytes than hashing
+  /// both sides would.
+  std::uint64_t max_broadcast_join_size = 0;
 
   /// Instantiating: the decisions, and what this process builds them with.
   plan_description const* given = nullptr;
@@ -289,7 +289,7 @@ struct rewriter {
     plan_description::join decided;
     auto const bbytes = estimated_bytes(build_input);
     decided.broadcast =
-      emits_build_rows_only_with_probe(join.join_type) && bbytes <= max_broadcast_build_bytes &&
+      emits_build_rows_only_with_probe(join.join_type) && bbytes <= max_broadcast_join_size &&
       bbytes <= estimated_bytes(probe_input) / std::max<std::uint64_t>(world - 1, 1);
     if (decided.broadcast || !join.publishes_dynamic_filters()) { return decided; }
     auto const build_rows = join.children[1]->estimated_cardinality;
@@ -864,14 +864,16 @@ std::uint64_t plan_fingerprint(op::sirius_physical_operator const& plan)
 
 plan_description describe_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                                std::size_t world,
-                               std::uint64_t sort_sample_bytes)
+                               std::uint64_t sort_sample_bytes,
+                               std::uint64_t max_broadcast_join_size)
 {
   plan_description description;
   description.fingerprint = plan_fingerprint(*plan);
   rewriter r;
-  r.described         = &description;
-  r.world             = world;
-  r.sort_sample_bytes = sort_sample_bytes;
+  r.described               = &description;
+  r.world                   = world;
+  r.sort_sample_bytes       = sort_sample_bytes;
+  r.max_broadcast_join_size = max_broadcast_join_size;
   r.rewrite(plan);
   return description;
 }
@@ -914,7 +916,8 @@ std::optional<plan_description> prepare(duckdb::unique_ptr<op::sirius_physical_o
                                         exec::query_lifecycle_registry& lifecycle,
                                         std::uint64_t sort_sample_bytes,
                                         plan_scans* scans,
-                                        plan_description const* given)
+                                        plan_description const* given,
+                                        std::uint64_t max_broadcast_join_size)
 {
   if (given) {
     // Another worker decided, for every worker: nothing to decide here. Each scan took its
@@ -930,7 +933,8 @@ std::optional<plan_description> prepare(duckdb::unique_ptr<op::sirius_physical_o
     return std::nullopt;
   }
   // Each worker decides for itself, and the workers then compare what they decided.
-  auto description = describe_plan(plan, service->world_size(), sort_sample_bytes);
+  auto description =
+    describe_plan(plan, service->world_size(), sort_sample_bytes, max_broadcast_join_size);
   if (scans) { description.scans = std::move(scans->made); }
   instantiate_plan(plan, description, service, gpu, query, lifecycle);
   return description;
@@ -963,10 +967,19 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      exec::query_lifecycle_registry& lifecycle,
                      std::uint64_t sort_sample_bytes,
                      plan_scans* scans,
-                     plan_description const* given)
+                     plan_description const* given,
+                     std::uint64_t max_broadcast_join_size)
 {
   try {
-    start(prepare(plan, service, gpu, query, lifecycle, sort_sample_bytes, scans, given),
+    start(prepare(plan,
+                  service,
+                  gpu,
+                  query,
+                  lifecycle,
+                  sort_sample_bytes,
+                  scans,
+                  given,
+                  max_broadcast_join_size),
           *service,
           gpu,
           query);

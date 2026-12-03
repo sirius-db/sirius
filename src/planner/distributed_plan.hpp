@@ -20,6 +20,7 @@
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "sirius_config.hpp"
 
 #include <duckdb/main/client_context_state.hpp>
 
@@ -168,12 +169,15 @@ struct plan_description {
  * rewrite" in docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange.
  *
  * @param sort_sample_bytes As distribute_plan's.
+ * @param max_broadcast_join_size As distribute_plan's.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer.
  */
-[[nodiscard]] plan_description describe_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
-                                             std::size_t world,
-                                             std::uint64_t sort_sample_bytes = 0);
+[[nodiscard]] plan_description describe_plan(
+  duckdb::unique_ptr<op::sirius_physical_operator>& plan,
+  std::size_t world,
+  std::uint64_t sort_sample_bytes       = 0,
+  std::uint64_t max_broadcast_join_size = config::DEFAULT_DISTRIBUTED_MAX_BROADCAST_JOIN_SIZE);
 
 /**
  * @brief Builds @p description into @p plan: this worker's exchanges, filter merges and sort
@@ -220,19 +224,24 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
+ * @param max_broadcast_join_size The largest estimated build side, in bytes, that a hash join
+ *        sends whole to every worker (`operator_params::distributed_max_broadcast_join_size`).
+ *        Not read with a description that was given: that one holds the decision.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker's description differs, on every
  *         worker.
  */
-void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
-                     std::shared_ptr<exchange::exchange_service> service,
-                     cucascade::memory::memory_space& gpu,
-                     std::uint64_t query,
-                     exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes = 0,
-                     plan_scans* scans               = nullptr,
-                     plan_description const* given   = nullptr);
+void distribute_plan(
+  duckdb::unique_ptr<op::sirius_physical_operator>& plan,
+  std::shared_ptr<exchange::exchange_service> service,
+  cucascade::memory::memory_space& gpu,
+  std::uint64_t query,
+  exec::query_lifecycle_registry& lifecycle,
+  std::uint64_t sort_sample_bytes       = 0,
+  plan_scans* scans                     = nullptr,
+  plan_description const* given         = nullptr,
+  std::uint64_t max_broadcast_join_size = config::DEFAULT_DISTRIBUTED_MAX_BROADCAST_JOIN_SIZE);
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before

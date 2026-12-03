@@ -77,6 +77,8 @@ constexpr uint64_t DEFAULT_SORT_SAMPLE_BYTES = 0;
 constexpr uint64_t DEFAULT_MAX_BUILD_HASH_TABLE_BYTES     = 8 * DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_MAX_BUILD_PROBE_RESIDENT_BYTES = 8 * DEFAULT_BATCH_SIZE;
 constexpr uint64_t DEFAULT_MAX_BROADCAST_JOIN_SIZE        = 256ULL * 1024 * 1024;  // 256 MiB
+/// The limit between workers; DEFAULT_MAX_BROADCAST_JOIN_SIZE is between the GPUs of one process.
+constexpr uint64_t DEFAULT_DISTRIBUTED_MAX_BROADCAST_JOIN_SIZE = 1024ULL * 1024 * 1024;  // 1 GiB
 
 /// What one plan may spend on the key bounds of Iceberg equality deletes; see operator_params.
 constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES       = 256ULL * 1024 * 1024;
@@ -303,6 +305,15 @@ struct operator_params {
   /// Nonzero: the number of the next distributed query, set by a gateway that numbers every
   /// worker's queries. Must increase; zero numbers queries per process.
   uint64_t distributed_query_id = 0;
+
+  /// Distributed execution: the largest estimated build side, in bytes, that a hash join sends
+  /// whole to every worker, its probe side staying where it is, instead of exchanging both sides
+  /// by the join keys (max_broadcast_join_size is the limit between the GPUs of one process). Such
+  /// a build is also at most the probe side's bytes divided by workers - 1. At 0 only a build
+  /// estimated at no rows is broadcast. A session setting, without a YAML key, as the other
+  /// distributed fields.
+  uint64_t distributed_max_broadcast_join_size =
+    config::DEFAULT_DISTRIBUTED_MAX_BROADCAST_JOIN_SIZE;
 
   /// More than one worker: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }

@@ -1504,7 +1504,7 @@ They exist in builds from source only: a released extension (built with
 See [Distributed Execution](distributed-sirius.md). The exchange belongs to the process, not the
 connection: with `sirius_exchange_peers` already set, `SET sirius_exchange_worker` connects it and
 waits for every peer; set the other way round, the first distributed query connects it. Once it is
-connected, none of these settings can change, on any connection.
+connected, the three `sirius_exchange_*` settings cannot change, on any connection.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -1517,6 +1517,7 @@ connected, none of these settings can change, on any connection.
 | `sirius_exchange_recv_frames_per_peer` | 8 | Receive frames (credits) each peer may fill; ring memory grows with this times the peers. A TCP lane carries one frame, so fewer frames than lanes leave lanes idle. Same on every worker. |
 | `sirius_exchange_tcp_lanes` | 0 | TCP lanes per worker to workers on other hosts (at most 64). 0 shares 16 among the workers on this host, at least 2 each. Set it before `sirius_exchange_worker`. |
 | `sirius_distributed_query_id` | 0 | Number of the next distributed query, which numbers its exchange streams. Set by the [gateway](distributed-gateway.md) on every worker; it must increase, and gaps are fine. 0 numbers queries per process. |
+| `sirius_distributed_max_broadcast_join_size` | 1 GiB | Largest estimated build side, in bytes, that a hash join sends whole to every worker while its probe side stays where it is. Such a build is also at most the probe side's size divided by workers − 1. A larger build is exchanged by the join keys, as the probe side is. Unlike the exchange's settings, it is read when a statement is planned and can change between statements. Workers that each plan for themselves need the same value, or their plans differ and the query fails; workers that a [gateway](distributed-gateway.md) gives one worker's plan follow that plan. `max_broadcast_join_size` is the limit between the GPUs of one process. |
 
 ### Pinned Tables
 

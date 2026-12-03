@@ -431,7 +431,8 @@ correctness.
 The settings are in [Distributed Execution](configuration.md#distributed-execution). The exchange
 belongs to the process: with `sirius_exchange_peers` already set, `SET sirius_exchange_worker`
 connects it and waits for every peer; set the other way round, the first distributed query
-connects it. Once it is connected, none of the settings can change, on any connection. Set
+connects it. Once it is connected, the three `sirius_exchange_*` settings cannot change, on any
+connection. Set
 `enable_duckdb_fallback = false` on every worker: one worker falling back to the CPU alone would
 return a wrong answer.
 

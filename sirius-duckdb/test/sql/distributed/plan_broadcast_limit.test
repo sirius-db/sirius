@@ -1,0 +1,75 @@
+# name: test/sql/distributed/plan_broadcast_limit.test
+# description: sirius_distributed_max_broadcast_join_size decides whether a distributed hash join broadcasts its build side
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+require parquet
+
+test-env SIRIUS_EXTENSION_PATH build/release/extension/sirius/sirius.duckdb_extension
+
+# An error that mentions HTTP would otherwise let the runner skip the rest of the file.
+set ignore_error_messages
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# This session's own statements stay with DuckDB: sirius_worker_explain plans its argument for the GPUs and runs nothing.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(100000)) TO '{TEST_DIR}/plan_broadcast_limit_big.parquet';
+
+statement ok
+COPY (SELECT range AS k, range % 7 AS v FROM range(10)) TO '{TEST_DIR}/plan_broadcast_limit_small.parquet';
+
+statement ok
+CREATE VIEW big AS FROM read_parquet('{TEST_DIR}/plan_broadcast_limit_big.parquet');
+
+statement ok
+CREATE VIEW small AS FROM read_parquet('{TEST_DIR}/plan_broadcast_limit_small.parquet');
+
+# Worker first: with the peers already set, SET sirius_exchange_worker would connect to them.
+statement ok
+SET sirius_exchange_worker = 0;
+
+statement ok
+SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2';
+
+# The default is 1 GiB.
+query I
+SELECT current_setting('sirius_distributed_max_broadcast_join_size');
+----
+1073741824
+
+# With the default, a build side of 10 rows goes whole to both workers.
+query TITTT
+SELECT kind, position, routing, keys, broadcast FROM sirius_worker_explain('SELECT b.v FROM big b JOIN small s ON b.k = s.k') WHERE kind <> 'scan';
+----
+exchange	0	broadcast	[]	NULL
+exchange	1	gather	[]	NULL
+join	0	NULL	NULL	true
+
+statement ok
+SET sirius_distributed_max_broadcast_join_size = 0;
+
+# At 0 no build side with rows is broadcast: the same join on the same tables exchanges both sides by the join key.
+query TITTT
+SELECT kind, position, routing, keys, broadcast FROM sirius_worker_explain('SELECT b.v FROM big b JOIN small s ON b.k = s.k') WHERE kind <> 'scan';
+----
+exchange	0	hash	[0]	NULL
+exchange	1	hash	[0]	NULL
+exchange	2	gather	[]	NULL
+join	0	NULL	NULL	false
+
+statement ok
+RESET sirius_distributed_max_broadcast_join_size;
+
+# Back at the default, the build side is broadcast again.
+query TITTT
+SELECT kind, position, routing, keys, broadcast FROM sirius_worker_explain('SELECT b.v FROM big b JOIN small s ON b.k = s.k') WHERE kind <> 'scan';
+----
+exchange	0	broadcast	[]	NULL
+exchange	1	gather	[]	NULL
+join	0	NULL	NULL	true

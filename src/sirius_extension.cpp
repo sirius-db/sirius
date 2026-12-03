@@ -2974,6 +2974,14 @@ static void SetDistributedQueryId(ClientContext& context, SetScope scope, Value&
   get_operator_params(context, scope)->distributed_query_id = UBigIntValue::Get(parameter);
 }
 
+static void SetDistributedMaxBroadcastJoinSize(ClientContext& context,
+                                               SetScope scope,
+                                               Value& parameter)
+{
+  get_operator_params(context, scope)->distributed_max_broadcast_join_size =
+    UBigIntValue::Get(parameter);
+}
+
 static void SetHashPartitionBytes(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto const bytes = UBigIntValue::Get(parameter);
@@ -4200,6 +4208,15 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::UBIGINT,
                     Value::UBIGINT(0),
                     SetDistributedQueryId);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_distributed_max_broadcast_join_size",
+                    "Distributed execution: maximum estimated build-side size in bytes for a "
+                    "hash join to send its build whole to every worker; a larger build is "
+                    "exchanged by the join keys, as the probe side is",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(operator_defaults.distributed_max_broadcast_join_size),
+                    SetDistributedMaxBroadcastJoinSize);
 
   config.AddExtensionOption("hash_partition_bytes",
                             "Target size in bytes per hash partition",
