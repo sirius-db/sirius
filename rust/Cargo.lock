@@ -3146,6 +3146,7 @@ dependencies = [
  "quent-store-build",
  "quent-yaml",
  "serde",
+ "serde_json",
  "sha2",
  "smallvec",
 ]

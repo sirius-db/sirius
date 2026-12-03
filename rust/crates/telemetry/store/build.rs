@@ -2,6 +2,7 @@ use std::path::Path;
 
 use quent_store_build::{Options, generate};
 use sha2::{Digest, Sha256};
+use serde_json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     quent_build_info::emit_source();
@@ -10,9 +11,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", model.display());
 
-    // `sha256:<hex>` digest of the schema, matching the form Quent's simulator and
-    // cudf-polars use to key browser bundles to their analyzer.
-    let digest = Sha256::digest(std::fs::read(&model)?);
+    // `sha256:<hex>` digest of the schema. Parsing the YAML and serializing
+    // to JSON so innocuous changes (whitespace, comments, etc.) don't affect
+    // the computed digest.
+    let parsed = quent_yaml::parse_from_file(&model)?;
+    let canonical = serde_json::to_vec(&parsed.schema)?;
+    let digest = Sha256::digest(canonical);
     let digest = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))

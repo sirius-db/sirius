@@ -13,6 +13,7 @@ quent-analyzer = { workspace = true }
 quent-events = { workspace = true, features = ["serde"] }
 quent-store = { workspace = true, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 smallvec = "1"
 
 [build-dependencies]
