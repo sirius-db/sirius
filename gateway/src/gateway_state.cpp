@@ -101,6 +101,20 @@ duckdb::idx_t statement_count(std::string const& sql)
   return parser.statements.size();
 }
 
+/// Whether @p sql is one SELECT. A transaction statement and an EXPLAIN change nothing either,
+/// but worker 0 describes the plan of a SELECT only.
+bool is_select(std::string const& sql)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+  } catch (std::exception&) {
+    return false;
+  }
+  return parser.statements.size() == 1 &&
+         parser.statements[0]->type == duckdb::StatementType::SELECT_STATEMENT;
+}
+
 /// Creates @p dir for this user alone, or takes one that is there when this user owns it: its
 /// files hold the workers' tokens and the SQL they replay, and whoever owns the directory can
 /// replace them.
@@ -1193,6 +1207,81 @@ void gateway_state::make_ready(ClientContext& context, bool replay)
   }
 }
 
+verdict gateway_state::share_plan(query& q, chunk_sink& watch)
+{
+  auto const restarts = ", so the gateway restarts the workers before the next statement";
+  auto const io       = [](std::string const& message) {
+    return duckdb::ErrorData(duckdb::ExceptionType::IO, message);
+  };
+  if (q.attempts == 1) {
+    run_outcome described;
+    try {
+      described = statements_->describe(q, workers_, watch, !options_.sirius_extension.empty());
+    } catch (...) {
+      // Worker 0 may have GPU execution off still.
+      std::lock_guard lock{state_mutex_};
+      fail_locked("could not ask worker 0 for the plan of a statement" + std::string{restarts});
+      throw;
+    }
+    if (!described.broken.empty()) {
+      std::lock_guard lock{state_mutex_};
+      fail_locked("query " + std::to_string(q.number) + ": " + described.broken + restarts);
+      return {failure::worker_lost, io(reason_)};
+    }
+    // A cancel ends the statement, as one does while it runs. Any other error of the describe
+    // is not reported: the workers plan the statement themselves, and report its own.
+    if (!described.cancelled.empty()) {
+      if (auto stopped = classify(described, q, false); stopped.error) { return stopped; }
+    }
+  }
+  if (q.description.empty()) { return {}; }
+  static char const digits[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(q.description.size() * 2);
+  for (unsigned char const byte : q.description) {
+    hex += digits[byte >> 4];
+    hex += digits[byte & 15];
+  }
+  auto const sql = duckdb::StringUtil::Replace(
+    duckdb::StringUtil::Replace(q.settings.use_plan_sql, "{query}", std::to_string(q.number)),
+    "{description}",
+    "from_hex('" + hex + "')");
+  // Each call's answer is why the worker did not take the description; empty if it did.
+  std::vector<std::future<std::string>> calls;
+  for (uint32_t i = 0; i < workers_.size(); ++i) {
+    calls.push_back(std::async(std::launch::async, [this, i, &sql] {
+      std::string why;
+      auto const answer = control_call(i, sql, 10s, why);
+      return answer && answer->HasError() ? answer->GetError() : why;
+    }));
+  }
+  bool taken = true;
+  for (uint32_t i = 0; i < calls.size(); ++i) {
+    auto const why = calls[i].get();
+    if (!why.empty() && std::exchange(taken, false)) {
+      std::fprintf(stderr,
+                   "sirius_gateway: worker %u did not take the description of query %llu, which "
+                   "runs without one: %s\n",
+                   i,
+                   static_cast<unsigned long long>(q.number),
+                   why.c_str());
+    }
+  }
+  std::lock_guard lock{state_mutex_};
+  // The monitor lost a worker while the workers were given the description. Its cancel found no
+  // statement to stop, and no other follows, so the read would wait for the lost worker.
+  if (state_ == cluster_state::failed) { return {failure::worker_lost, io(reason_)}; }
+  if (taken) {
+    q.shared_plan = true;
+    return {};
+  }
+  // A worker that took the description would follow it, and the others would wait for its
+  // decisions to compare them with their own. Under a new number no worker has a description.
+  q.number          = ++query_id_;
+  running_query_id_ = q.number;
+  return {};
+}
+
 run_outcome gateway_state::dispatch(query& q, chunk_sink& out)
 {
   try {
@@ -1343,6 +1432,12 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
     q.settings.cancel_sql =
       options_.sirius_extension.empty() ? "" : "CALL sirius_worker_cancel({query})";
   }
+  // Nor has it a plan to describe.
+  if (q.settings.describe_sql == "auto") {
+    q.settings.describe_sql = options_.sirius_extension.empty()
+                                ? ""
+                                : "SELECT description FROM sirius_worker_describe({sql})";
+  }
   ++q.attempts;
   struct on_workers {
     gateway_state& gateway;
@@ -1357,11 +1452,22 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
       gateway.running_ = nullptr;
     }
   };
-  auto const ran = [&] {
-    on_workers shown{*this, q};
-    return dispatch(q, out);
-  }();
   bool const changes = q.planned ? !q.planned->read_only : changes_state(q.sql);
+  // One worker decides the plan of a read, and the others follow it: no worker waits for the
+  // others' decisions to compare them with its own.
+  bool const shares = q.coordinated && !changes && is_select(q.sql) && !reads_only_catalog(q.sql) &&
+                      workers_.size() > 1 && !q.settings.describe_sql.empty() &&
+                      !q.settings.use_plan_sql.empty();
+  q.shared_plan = false;
+  q.started     = steady_clock::now();
+  run_outcome ran;
+  {
+    on_workers shown{*this, q};
+    if (shares) {
+      if (auto stopped = share_plan(q, out); stopped.error) { return stopped; }
+    }
+    ran = dispatch(q, out);
+  }
   if (auto failed = classify(ran, q, replay || changes); failed.error) { return failed; }
   log_change(context, q.sql, !replay && changes);
   return {};
@@ -1556,6 +1662,10 @@ run_settings run_settings_of(ClientContext& context)
     setting(context, "sirius_gateway_query_id_setting", "sirius_distributed_query_id");
   settings.read_retries = std::stoull(setting(context, "sirius_gateway_read_retries", "1"));
   settings.cancel_sql   = setting(context, "sirius_gateway_worker_cancel_sql", "auto");
+  settings.describe_sql = setting(context, "sirius_gateway_worker_describe_sql", "auto");
+  settings.use_plan_sql = setting(context,
+                                  "sirius_gateway_worker_use_plan_sql",
+                                  "CALL sirius_worker_use_plan({query}, {description})");
   return settings;
 }
 

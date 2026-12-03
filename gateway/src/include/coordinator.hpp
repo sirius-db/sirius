@@ -3,6 +3,7 @@
 #include "gateway_state.hpp"
 #include "shadow_catalog.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -44,6 +45,16 @@ struct query {
   unsigned attempts = 0;
   failure why       = failure::none;
   run_settings settings;
+  /// The coordinator runs it: it is neither a replay of the DDL log nor a statement that runs
+  /// with the coordinator off.
+  bool coordinated = false;
+  /// Worker 0's description of its plan of the statement, which each run gives to every worker;
+  /// empty if worker 0 gave none.
+  std::string description;
+  /// Whether every worker followed that description in the last run.
+  bool shared_plan = false;
+  /// When this run started: its describe and its statement count the timeout from here.
+  std::chrono::steady_clock::time_point started;
 };
 
 /// Where worker 0's result goes.
@@ -102,6 +113,15 @@ class statement_dispatcher final : public dispatcher {
   run_outcome run(query& q, std::vector<worker>& workers, chunk_sink& out) override;
   void cancel(query const& q, std::vector<worker>& workers) override;
 
+  /// Asks worker 0 how it plans @p q, with @p q's describe statement on the session that
+  /// statements run on, and keeps the answer as @p q's description. Nothing runs. A describe that
+  /// fails, or returns no row, leaves no description. It is cancelled as a run is, with
+  /// quack_cancel: the call is no query that a number names.
+  /// @param watch The client's sink.
+  /// @param on_cpu The workers have Sirius, which would take the call for a query to run: GPU
+  ///        execution is off around it.
+  run_outcome describe(query& q, std::vector<worker>& workers, chunk_sink& watch, bool on_cpu);
+
   /// Runs @p statements on every worker, each worker's in order, workers in parallel. If @p watch
   /// is closed or the timeout passes, no worker starts another statement, and the cancel is sent
   /// every 100 ms to each worker still running: @p settings' cancel statement on the worker's
@@ -109,15 +129,24 @@ class statement_dispatcher final : public dispatcher {
   /// period is killed, and a call still stuck after that is abandoned.
   /// @param watch The client's sink, or null for calls that no client can cancel.
   /// @param lazy Worker 0's last statement is submitted, and its result left to read as a stream.
-  run_outcome send(std::vector<worker>& workers,
-                   std::vector<std::vector<std::string>> const& statements,
-                   run_settings const& settings,
-                   chunk_sink* watch,
-                   bool lazy = false);
+  /// @param started When the timeout started to count, for calls that share one with earlier ones.
+  run_outcome send(
+    std::vector<worker>& workers,
+    std::vector<std::vector<std::string>> const& statements,
+    run_settings const& settings,
+    chunk_sink* watch,
+    bool lazy                                     = false,
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now());
 
  private:
   struct calls;
   struct canceller;
+  /// Turns GPU execution on again on the first @p count workers, after a send that had it off.
+  /// A worker that cannot leaves @p ran broken.
+  void restore_gpu(std::vector<worker>& workers,
+                   std::size_t count,
+                   run_settings limits,
+                   run_outcome& ran);
   /// Under running_mutex_: starts the cancel of the calls that still run, once.
   void cancel_running(std::vector<worker>& workers);
 
@@ -142,6 +171,8 @@ struct query_status {
   std::string unbound;
   /// Whether it may change what a later statement binds to.
   bool changes = false;
+  /// Whether its last run followed one worker's plan on every worker.
+  bool shared_plan = false;
 };
 
 /// A statement in the coordinator's hands, until its result is read.

@@ -96,7 +96,7 @@ class coordinator::record {
  private:
   query_status row() const
   {
-    return {q_.number, q_.at, q_.attempts, q_.why, q_.sql, q_.unbound, changes_};
+    return {q_.number, q_.at, q_.attempts, q_.why, q_.sql, q_.unbound, changes_, q_.shared_plan};
   }
 
   coordinator& owner_;
@@ -114,6 +114,7 @@ class coordinator::accepted final : public statement, private chunk_sink {
   accepted(coordinator& owner, std::string const& sql)
     : owner_(owner), q_{0, sql}, shown_(owner, q_)
   {
+    q_.coordinated = true;
   }
   ~accepted() override { finish(failure::cancelled); }
 

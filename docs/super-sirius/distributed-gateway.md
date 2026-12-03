@@ -167,6 +167,25 @@ its schema), one that changes state, a catalog read, and one with a column whose
 workers know. If worker 0 returns other types than the gateway planned, the rows are cast to the
 planned ones.
 
+**Shared plan.** One worker decides the plan of a read, and the others follow it. Before a read
+first runs, the gateway asks worker 0 to describe its plan: `sirius_worker_describe(sql)`, on the
+session that statements run on, with `gpu_execution` off around the call as for a catalog read.
+Nothing runs there. Each run then gives the description to every worker with the query's number,
+`CALL sirius_worker_use_plan(K, description)` on the second sessions, before it sends the number
+and the read. A worker that has a description for K builds what it says: it decides nothing, and
+does not wait for the other workers' decisions to compare them with its own. A read that runs
+again after it lost a worker gets the same description under its new number. `shared_plan` in
+`sirius_gateway_queries()` says whether the last run followed one.
+
+It fails safe. If worker 0 gives no description, every worker plans the read itself, as it does
+without this, and the error reported is the read's own. If a worker does not take the
+description, the read takes a new number, for which no worker has one, so that no worker follows
+a plan that the others lack. A cancel or the statement timeout during the describe ends the
+statement. A statement that changes state, a catalog read, a single worker and workers without
+Sirius share no plan.
+`sirius_gateway_worker_describe_sql` and `sirius_gateway_worker_use_plan_sql` hold the two
+statements.
+
 **The queue.** One statement has the turn at a time. A catalog read and a refused statement take
 none, so they do not wait behind a long query. `sirius_gateway_status()` counts the queue, and
 `sirius_gateway_queries()` shows who is in it.
@@ -321,7 +340,7 @@ abandoned.
 | `sirius_gateway_stop()` | Stops spawned workers and disconnects registered ones |
 | `sirius_gateway_run(sql)` | Runs `sql`, one statement, on every worker; what the router rewrites statements to. A text of several statements is refused |
 | `sirius_gateway_status()` | One row per worker: process, name, state, cluster state and its `error` (why it is stopped or failed, what it waits for, or a note while it is `ready`: a skipped saved entry, or a log it could not save), `last_error` (the worker's last failure to join, to answer, or to keep running), query numbers, queue, `health` (the worker's last answer to the health call) and `worker_query` (the query it said it runs) |
-| `sirius_gateway_queries()` | One row per query that has not ended, in order of arrival, then the last 32 that have: `query` (its number, NULL if it got none), `phase`, `attempts`, `failure`, `unbound` (why the gateway did not bind it), `sql`. A statement that carries credentials is not shown |
+| `sirius_gateway_queries()` | One row per query that has not ended, in order of arrival, then the last 32 that have: `query` (its number, NULL if it got none), `phase`, `attempts`, `failure`, `unbound` (why the gateway did not bind it), `shared_plan` (whether its last run followed one worker's plan on every worker), `sql`. A statement that carries credentials is not shown |
 | `sirius_gateway_check_workers()` | One round of health calls now, then the status |
 | `sirius_gateway_log()` | The DDL log. A statement that carries credentials shows as `-- not shown: this statement carries credentials` |
 | `sirius_gateway_route(user, sql)` | Quack's authorization callback that routes each client statement: `SET GLOBAL quack_authorization_function = 'sirius_gateway_route'` |
@@ -329,8 +348,10 @@ abandoned.
 
 On the workers, Sirius adds `sirius_worker_info()`, which returns the process's `pid`, its
 `boot_id`, whether it has `joined` a set of workers (its exchange connected to its peers, or
-the gateway set it up as its only worker), and the distributed `query` it runs with the time it
-started (`query_started`); `sirius_worker_exit()`; and `sirius_worker_cancel(K)`
+the gateway set it up as its only worker), and the distributed `query` it runs; `sirius_worker_exit()`; `sirius_worker_cancel(K)`;
+`sirius_worker_describe(sql)`, which returns the decisions of the calling session's distributed
+plan of `sql` as one BLOB and runs nothing; and `sirius_worker_use_plan(K, description)`, which
+keeps such a description for query K, whose planner then follows it
 (`src/exchange/worker_control.cpp`). A released
 extension has none of these.
 
@@ -366,6 +387,8 @@ when they are used, so a change applies from the next statement.
 | `sirius_gateway_worker_exit_sql` | `CALL sirius_worker_exit()` | Ends it, for its launcher to restart it |
 | `sirius_gateway_query_id_setting` | `sirius_distributed_query_id` | Setting that carries K to each worker; empty sends none |
 | `sirius_gateway_coordinator` | true | Runs each statement through the coordinator; false runs it as the gateway did without one |
+| `sirius_gateway_worker_describe_sql` | `auto` | Query that returns worker 0's description of its plan of the read `{sql}`, as one BLOB. `auto` is `SELECT description FROM sirius_worker_describe({sql})` for Sirius workers, and no shared plan for workers without Sirius, as is an empty value |
+| `sirius_gateway_worker_use_plan_sql` | `CALL sirius_worker_use_plan({query}, {description})` | Statement that gives a worker the plan `{description}` to follow for query `{query}`, on the worker's second session; empty shares no plan |
 | `sirius_gateway_read_retries` | 1 | Times a read runs again after it lost a worker |
 | `sirius_gateway_health_interval` | 5 | Seconds between the monitor's rounds of health calls; 0 makes none |
 | `sirius_gateway_worker_health_sql` | `FROM sirius_worker_info()` | The health call; a column named `query` is taken as the query the worker runs |
@@ -465,7 +488,7 @@ build/release/test/unittest "test/sql/*"
 | `sirius_gateway_state.test` | The DDL log in `sirius_gateway_state_dir`, without credential statements, replayed by a gateway that restarted; `sirius_gateway_start` clearing it |
 | `sirius_gateway_replay.test` | A saved entry that fails on replay skipped and dropped; `replay_saved := true`; a state dir the gateway cannot write |
 | `sirius_gateway_autostart.test` | The first statement starting the registered workers, `sirius_gateway_min_workers` and `sirius_gateway_join_wait`, a worker registered by a client while a statement waits, no start after a stop |
-| `sirius_gateway_coordinator.test` | The coordinator: a query's record, a refused statement that reaches no worker, what is and is not bound, a result of many chunks passed on, a client that stops reading, a catalog read without a turn, health calls and a lost worker, a read that runs again after a kill, the cancel by number, and the switch that turns the coordinator off |
+| `sirius_gateway_coordinator.test` | The coordinator: a query's record, a refused statement that reaches no worker, what is and is not bound, a result of many chunks passed on, a client that stops reading, a catalog read without a turn, health calls and a lost worker, a read that runs again after a kill, the cancel by number, a plan that worker 0 describes and every worker follows, and the switch that turns the coordinator off |
 
 On two GPU workers that the gateway starts on GPU 0, the files of `gateway/test/sql/distributed/`,
 with `pixi run test-distributed-sql` (it needs `pixi run build-distributed` and one GPU; the command
