@@ -13,6 +13,7 @@ mod expression;
 mod extensions;
 mod local_file;
 mod relations;
+mod schema;
 
 pub use error::Error;
 
