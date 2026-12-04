@@ -209,15 +209,9 @@ It is part of the coordinator: `sirius_gateway_coordinator = false` turns it off
 describe its plan: `SELECT description FROM sirius_worker_describe('<the read>')`, on the session
 that statements run on, with `gpu_execution` off around the call as for a catalog read. Worker 0
 plans the read as that session would run it, and runs nothing. So worker 0 plans a shared read
-twice. The description is one BLOB of what a distributed plan decides:
-
-- each exchange: how its rows are routed, and on which key columns;
-- each hash join: whether its build side is broadcast, whether its Bloom filters are merged
-  across workers, and for how many keys they are sized;
-- each sort whose rows are range-exchanged: its sample size;
-- each Parquet scan: its files and their sizes;
-- a fingerprint of the plan it was made for: the operator tree, each hash join's type, and
-  whether the join publishes dynamic filters and for how many keys.
+twice. The description is one BLOB of what a distributed plan decides: each exchange, join and
+sort decision, each Parquet scan's files, sizes and shards, and a fingerprint of the plan it was
+made for (see "Description check" in [The plan rewrite](distributed-sirius.md#the-plan-rewrite)).
 
 The statement timeout counts from the start of the describe. A cancel or the timeout during the
 describe ends the statement. The describe is cancelled with `quack_cancel` on worker 0's
@@ -235,7 +229,7 @@ description for the last run.
 If its plan has another fingerprint than the description, the worker fails the statement with
 "the plan's description was made for another plan than this worker's", and fails query K on
 every worker. The statement fails, and the workers keep serving. A worker that lists other files
-for a scan than the description does the same.
+for a scan than the description, or a file of another size, does the same.
 
 **A worker that does not take the description.** If the call fails on a worker, or a worker does
 not answer it within 10 s, the read takes a new number, for which no worker has a description,
@@ -357,6 +351,8 @@ statement restarts every worker and replays the DDL log.
 | The gateway refused the statement when it bound it | Error; no worker saw the statement |
 | A state change that only some workers made, cancelled or not | `failed` |
 | A worker's plan does not match the description it was given | Error on every worker; the workers keep serving |
+| A worker has other files for a scan than the description, or a file of another size | Error on every worker; the workers keep serving |
+| A file changed its size after the query was planned | Error from the worker that opens it; the workers keep serving |
 | A worker did not take the description of a read | No error: the read runs under a new number, and every worker decides its own plan |
 | A worker could not turn `gpu_execution` back on after a catalog read or a describe | `failed` |
 | A DDL-log entry failed while it was replayed on restarted workers | `failed`, naming the entry. Except for the saved log that a fresh gateway replays: see [Limits](#limits) |
@@ -446,8 +442,15 @@ when they are used, so a change applies from the next statement.
   statement over a table is not bound: it is not refused early, and its result is kept whole on
   the gateway. A change that does not go through the DDL log is not in
   the copy: an object a worker's own launcher made, or the effect of `ALTER` on anything but a
-  view. The gateway must see the files a view scans, at the paths the workers use: if it sees
-  other files than they do, the workers refuse the statement.
+  view. The gateway binds a view over files from the files that it sees itself, and does not
+  compare them with the workers': a gateway that sees other files gives a passed-on result the
+  column names and types of its own.
+- **Files of a statement that DuckDB runs:** the rule that every worker has the same files (see
+  "Same files on every worker" in [The plan rewrite](distributed-sirius.md#the-plan-rewrite)) is
+  checked only where Sirius plans the
+  statement: a `SELECT`, and a `COPY` that the GPU takes. `CREATE TABLE AS`, `INSERT ... SELECT`,
+  `EXPLAIN ANALYZE` and any other `COPY` run on DuckDB on every worker, each over all the files
+  that worker lists, and nothing compares those lists.
 - **Catalog reads on the second session:** that session is not the one statements run on. It has
   neither their temporary objects nor the settings and variables a client set, so `duckdb_settings()`
   shows a worker's defaults there.

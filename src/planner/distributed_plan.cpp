@@ -57,6 +57,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <set>
 #include <string>
 #include <utility>
@@ -605,7 +606,7 @@ void require_same_description(plan_description const& description,
 namespace {
 
 /// The first number of a description's bytes: their layout. Another layout is refused.
-constexpr std::uint64_t description_layout = 1;
+constexpr std::uint64_t description_layout = 2;
 
 /// Reads what encode wrote: numbers of 8 bytes, lowest first.
 struct description_reader {
@@ -731,6 +732,15 @@ std::string encode(plan_description const& description)
     for (auto const size : scan.bytes) {
       number(size);
     }
+    number(scan.shards.size());
+    for (auto const& shard : scan.shards) {
+      number(shard.size());
+      for (auto const& split : shard) {
+        number(split.file);
+        number(split.start);
+        number(split.length);
+      }
+    }
   }
   return bytes;
 }
@@ -792,6 +802,22 @@ plan_description decode(std::string_view bytes)
         scan.bytes.size(),
         scan.files.size());
     }
+    scan.shards.resize(in.count(8));
+    for (auto& shard : scan.shards) {
+      shard.resize(in.count(3 * 8));
+      for (auto& split : shard) {
+        split.file   = in.number();
+        split.start  = in.number();
+        split.length = in.number();
+        if (split.file >= scan.files.size()) {
+          throw sirius::invalid_input_exception(
+            "distributed execution: a plan description holds a split of file {} of a scan of {} "
+            "files",
+            split.file,
+            scan.files.size());
+        }
+      }
+    }
   }
   if (in.at != bytes.size()) {
     throw sirius::invalid_input_exception(
@@ -848,34 +874,73 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
   }
 }
 
+namespace {
+
+/// Builds a description into @p plan for this worker, and talks to no other worker: the given
+/// one, or the one this worker makes itself, which it returns for start to compare.
+std::optional<plan_description> prepare(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
+                                        std::shared_ptr<exchange::exchange_service> const& service,
+                                        cucascade::memory::memory_space& gpu,
+                                        std::uint64_t query,
+                                        exec::query_lifecycle_registry& lifecycle,
+                                        std::uint64_t sort_sample_bytes,
+                                        plan_scans* scans,
+                                        plan_description const* given)
+{
+  if (given) {
+    // Another worker decided, for every worker: nothing to decide here. Each scan took its
+    // record of the description when it was lowered, so every record must have been taken.
+    if (auto const bound = scans ? scans->bound : 0; bound != given->scans.size()) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: this worker's plan has {} scans and the plan's description {}",
+        bound,
+        given->scans.size());
+    }
+    SIRIUS_LOG_INFO("distributed plan: query {} follows a given description", query);
+    instantiate_plan(plan, *given, service, gpu, query, lifecycle);
+    return std::nullopt;
+  }
+  // Each worker decides for itself, and the workers then compare what they decided.
+  auto description = describe_plan(plan, service->world_size(), sort_sample_bytes);
+  if (scans) { description.scans = std::move(scans->made); }
+  instantiate_plan(plan, description, service, gpu, query, lifecycle);
+  return description;
+}
+
+/// Where the workers of a query talk before any row moves: those that made their own
+/// descriptions compare them. A worker that was given one has nothing to compare.
+void start(std::optional<plan_description> const& own,
+           exchange::exchange_service& service,
+           cucascade::memory::memory_space& gpu,
+           std::uint64_t query)
+{
+  if (!own) { return; }
+  auto const started = std::chrono::steady_clock::now();
+  require_same_description(*own, service, gpu, query);
+  SIRIUS_LOG_INFO("distributed plan: query {} compared descriptions with {} workers in {} ms",
+                  query,
+                  service.world_size(),
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count());
+}
+
+}  // namespace
+
 void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::shared_ptr<exchange::exchange_service> service,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
                      std::uint64_t sort_sample_bytes,
-                     std::vector<plan_description::scan> scans,
+                     plan_scans* scans,
                      plan_description const* given)
 {
   try {
-    if (given) {
-      // Another worker decided, for every worker: nothing to decide here, and nothing to compare.
-      SIRIUS_LOG_INFO("distributed plan: query {} follows a given description", query);
-      instantiate_plan(plan, *given, service, gpu, query, lifecycle);
-      return;
-    }
-    // Each worker decides for itself, and the workers then compare what they decided.
-    auto description  = describe_plan(plan, service->world_size(), sort_sample_bytes);
-    description.scans = std::move(scans);
-    instantiate_plan(plan, description, service, gpu, query, lifecycle);
-    auto const started = std::chrono::steady_clock::now();
-    require_same_description(description, *service, gpu, query);
-    SIRIUS_LOG_INFO("distributed plan: query {} compared descriptions with {} workers in {} ms",
-                    query,
-                    service->world_size(),
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::steady_clock::now() - started)
-                      .count());
+    start(prepare(plan, service, gpu, query, lifecycle, sort_sample_bytes, scans, given),
+          *service,
+          gpu,
+          query);
   } catch (...) {
     // The query is numbered, so a peer that planned it may already wait for this worker, in the
     // all-gather of descriptions or, with a description it was given, for this worker's rows, and
@@ -935,23 +1000,97 @@ std::vector<std::uint64_t> local_file_bytes(
   for (std::size_t i = 0; i < files.size(); ++i) {
     if (i < listed_bytes.size() && listed_bytes[i]) {
       bytes.push_back(*listed_bytes[i]);
-    } else {
-      bytes.push_back(std::filesystem::file_size(files[i]));
+      continue;
     }
+    std::error_code failed;
+    auto const size = std::filesystem::file_size(files[i], failed);
+    if (failed) {
+      // As a list of other files: the kind that tells the other workers of a numbered query.
+      throw sirius::invalid_input_exception(
+        "distributed execution: this worker cannot size {} of a scan's files: {}. Every worker "
+        "must see the same files",
+        files[i],
+        failed.message());
+    }
+    bytes.push_back(size);
   }
   return bytes;
+}
+
+plan_description::scan build_shards(std::vector<std::string> files,
+                                    std::vector<std::optional<std::uint64_t>> const& listed_bytes,
+                                    std::size_t world)
+{
+  plan_description::scan record;
+  record.bytes = local_file_bytes(files, listed_bytes);
+  record.shards.resize(world);
+  for (std::size_t worker = 0; worker < world && !record.bytes.empty(); ++worker) {
+    record.shards[worker] = byte_ranges_for_worker(record.bytes, worker, world);
+  }
+  // TODO(#2377): split remote files by byte range too, as local ones are.
+  for (std::size_t i = 0; i < files.size() && record.bytes.empty(); ++i) {
+    record.shards[i % world].push_back({i, 0, 0});
+  }
+  record.files = std::move(files);
+  return record;
+}
+
+plan_description::scan const& plan_scans::bind(plan_description::scan own)
+{
+  if (!given) { return made.emplace_back(std::move(own)); }
+  if (bound == given->size()) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: this worker's plan has more scans than the {} of the plan's "
+      "description",
+      given->size());
+  }
+  // The record of this scan is the next one, not any one with these files: a pruned scan of a
+  // table and a whole one differ only in their lists.
+  auto const& record = (*given)[bound++];
+  if (record.files != own.files) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: this worker lists other files for a scan than the plan's "
+      "description: {} files from {}, and the description has {}. Every worker must see the "
+      "same files",
+      own.files.size(),
+      own.files.front(),
+      record.files.size());
+  }
+  // A file of the same name and another size would be cut at offsets made for the other one.
+  for (std::size_t i = 0; i < std::min(own.bytes.size(), record.bytes.size()); ++i) {
+    if (own.bytes[i] == record.bytes[i]) { continue; }
+    throw sirius::invalid_input_exception(
+      "distributed execution: {} has {} bytes on this worker and {} bytes in the plan's "
+      "description. Every worker must see the same files",
+      own.files[i],
+      own.bytes[i],
+      record.bytes[i]);
+  }
+  if (record != own) {
+    throw sirius::invalid_input_exception(
+      "distributed execution: the plan's description gives {} workers their shards of a scan "
+      "of {} files, {} of them sized, and this worker made shards for {} workers, with {} "
+      "files sized",
+      record.shards.size(),
+      record.files.size(),
+      record.bytes.size(),
+      own.shards.size(),
+      own.bytes.size());
+  }
+  return record;
 }
 
 void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
                             std::vector<std::string> files,
                             operator_params const& op_params,
-                            std::vector<std::optional<std::uint64_t>> const& listed_bytes)
+                            std::vector<std::optional<std::uint64_t>> const& listed_bytes,
+                            plan_scans* scans)
 {
   if (!op_params.distributed()) {
     info.resolved_file_paths = std::move(files);
     return;
   }
-  // A worker numbers the files of its own share from 0, so their index and a filter on their name
+  // A worker numbers the files of its own shard from 0, so their index and a filter on their name
   // would mean different files on different workers.
   using kind              = op::scan::scan_plan::parquet_virtual_column_kind;
   auto const names_a_file = [&](auto const& column) {
@@ -968,29 +1107,42 @@ void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
   }
   auto const world  = op_params.exchange_peers.size();
   auto const worker = op_params.exchange_worker;
-  auto const remote = std::any_of(
-    files.begin(), files.end(), [](auto const& f) { return f.find("://") != std::string::npos; });
-  if (remote) {
-    // TODO(#2377): split remote files by byte range too, as local ones are.
-    if (files.size() < world) {
-      throw sirius::not_implemented_exception(
-        "distributed execution: a remote table of {} files across {} workers; each worker needs "
-        "one. "
-        "Split it into at least {} files, or read it from local files, which split by byte range",
-        files.size(),
-        world,
-        world);
-    }
-    for (std::size_t i = worker; i < files.size(); i += world) {
-      info.resolved_file_paths.push_back(std::move(files[i]));
-    }
-    return;
+  auto own          = build_shards(std::move(files), listed_bytes, world);
+  // This worker's own record, or the one of a given description, which the own one must equal.
+  auto const& record = scans ? scans->bind(std::move(own)) : own;
+  if (record.bytes.empty() && record.files.size() < world) {
+    throw sirius::not_implemented_exception(
+      "distributed execution: a remote table of {} files across {} workers; each worker needs "
+      "one. "
+      "Split it into at least {} files, or read it from local files, which split by byte range",
+      record.files.size(),
+      world,
+      world);
   }
-  auto const bytes = local_file_bytes(files, listed_bytes);
-  for (auto const& r : byte_ranges_for_worker(bytes, worker, world)) {
-    info.resolved_file_paths.push_back(std::move(files[r.file]));
-    info.resolved_file_ranges.push_back({{r.start, r.length}});
+  // A worker number that is not below the peers has no shard; the exchange refuses it later.
+  static std::vector<file_byte_range> const none;
+  auto const& shard = worker < record.shards.size() ? record.shards[worker] : none;
+  std::vector<std::string> paths;
+  std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> ranges;
+  std::vector<std::uint64_t> bytes;
+  std::uint64_t mine = 0;
+  for (auto const& split : shard) {
+    paths.push_back(record.files[split.file]);
+    if (record.bytes.empty()) { continue; }  // a remote file, read whole
+    ranges.push_back({{split.start, split.length}});
+    bytes.push_back(record.bytes[split.file]);
+    mine += split.length;
   }
+  SIRIUS_LOG_INFO(
+    "distributed scan: worker {} of {} reads {} of {} bytes, in {} splits of {} files, {}",
+    worker,
+    world,
+    mine,
+    std::accumulate(record.bytes.begin(), record.bytes.end(), std::uint64_t{0}),
+    paths.size(),
+    record.files.size(),
+    scans && scans->given ? "equal to the plan's description" : "from its own listing");
+  info.set_splits(std::move(paths), std::move(ranges), std::move(bytes));
 }
 
 void check_distributed_scan(op::sirius_physical_table_scan const& scan,

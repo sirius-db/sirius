@@ -66,6 +66,18 @@ struct operator_params;
 namespace sirius::planner {
 
 struct connector;
+class plan_scans;
+
+/// A split, the unit of scan work: bytes `[start, start + length)` of file `file` (an index into
+/// the table's files). In the shard of a remote table, whose files have no sizes, a split is a
+/// whole file and its length is 0.
+struct file_byte_range {
+  std::size_t file     = 0;
+  std::uint64_t start  = 0;
+  std::uint64_t length = 0;
+
+  bool operator==(file_byte_range const&) const = default;
+};
 
 /**
  * @brief What a distributed plan decides, as plain data: nothing in it points into a process.
@@ -105,11 +117,13 @@ struct plan_description {
     bool operator==(sort const&) const = default;
   };
 
-  /// A Parquet scan: every file of its table, and the size of each if they are local. Each
-  /// worker takes its share of this list.
+  /// A Parquet scan: every file of its table, the size of each if they are local, and the shard
+  /// of each worker: the splits it reads (build_shards). A worker that follows the description
+  /// reads its shard and chooses nothing, after it made the same record from its own files.
   struct scan {
     std::vector<std::string> files;
     std::vector<std::uint64_t> bytes;
+    std::vector<std::vector<file_byte_range>> shards;
     bool operator==(scan const&) const = default;
   };
 
@@ -168,14 +182,17 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
 
 /**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
- * @p service, each over its own share of the scanned files: describe_plan, then instantiate_plan.
+ * @p service, each over its own shard of the scanned files. It prepares the plan, which talks to
+ * no other worker: describe_plan unless a description is given, then instantiate_plan. Then it
+ * starts it: the workers that made their own descriptions compare them.
  *
  * Exchanges go where the single-process plan already partitions; "The plan rewrite" in
  * docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange. Worker 0's
  * result is the query's; the other workers' are empty, or meaningless after a gather.
  *
- * Every worker must plan the same query: before returning, this blocks until every worker of
- * @p service has planned it, comparing the bytes of their descriptions in an all-gather.
+ * Every worker must plan the same query: without a given description, this blocks before it
+ * returns until every worker of @p service has planned it, comparing the bytes of their
+ * descriptions in an all-gather.
  *
  * Whatever it throws, it first aborts @p query on every worker and retires it on this one: the
  * query is numbered by then, and the other workers would wait for this one, in the all-gather
@@ -183,10 +200,12 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
  *
  * @param query This query's number, the same on every worker: its exchanges' stream ids.
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
- * @param scans The file lists of the plan's scans, as this worker bound them: part of what the
- *        workers compare.
+ * @param scans The records of the plan's scans, as they were lowered: part of what the workers
+ *        compare, or the count of the given records that the scans took. Null is a plan of no
+ *        scans.
  * @param given A description that another worker made of this plan, or null. With one, this
- *        worker builds it, and decides and compares nothing: no all-gather.
+ *        worker builds it and decides nothing: no all-gather. Its scans have taken their
+ *        records of it by then (plan_scans::bind).
  * @param sort_sample_bytes Input a sort whose rows are range-exchanged sees before its
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
@@ -201,25 +220,38 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes           = 0,
-                     std::vector<plan_description::scan> scans = {},
-                     plan_description const* given             = nullptr);
+                     std::uint64_t sort_sample_bytes = 0,
+                     plan_scans* scans               = nullptr,
+                     plan_description const* given   = nullptr);
 
 /**
- * @brief The file lists of a plan's scans while the scans are lowered, which is before
+ * @brief The records of a plan's scans while the scans are lowered, which is before
  * distribute_plan sees the plan. The plan generator registers one on the connection for that
  * time.
  */
-class scan_lists_state : public duckdb::ClientContextState {
+class plan_scans : public duckdb::ClientContextState {
  public:
-  static constexpr const char* kStateKey = "sirius_distributed_scan_lists";
+  static constexpr const char* kStateKey = "sirius_distributed_plan_scans";
 
-  /// Each scan's whole file list as this worker bound it, in the order the scans are lowered:
-  /// they become the scans of this worker's own description.
-  std::vector<plan_description::scan> lowered;
-  /// The scans of a description that another worker made, or null. A scan then takes the sizes
-  /// of the described list with its files, and a scan that lists other files is refused.
+  /// The scans of a description that another worker made, or null.
   std::vector<plan_description::scan> const* given = nullptr;
+  /// The records this worker made for its own description, in the order the scans are lowered.
+  std::vector<plan_description::scan> made;
+  /// How many scans of `given` this worker's scans took, in that order.
+  std::size_t bound = 0;
+
+  /**
+   * @brief The record the scan being lowered reads its shard from.
+   *
+   * Without a given description that is @p own, which joins this worker's own description. With
+   * one it is the next given record, which @p own must equal: every worker lowers a plan's scans
+   * in one order, and every worker must see the same files.
+   *
+   * @param own The record this worker made of the scan (build_shards).
+   * @throws sirius::invalid_input_exception naming how @p own differs from the given record:
+   *         its files, the size of a file, or its shards.
+   */
+  [[nodiscard]] plan_description::scan const& bind(plan_description::scan own);
 };
 
 /**
@@ -227,19 +259,11 @@ class scan_lists_state : public duckdb::ClientContextState {
  * remote files, which are dealt whole.
  *
  * @param listed_bytes As assign_files_to_worker's.
+ * @throws sirius::invalid_input_exception for a file that the file system cannot size.
  */
 [[nodiscard]] std::vector<std::uint64_t> local_file_bytes(
   std::vector<std::string> const& files,
   std::vector<std::optional<std::uint64_t>> const& listed_bytes);
-
-/// Bytes `[start, start + length)` of file `file` (an index into the table's files).
-struct file_byte_range {
-  std::size_t file     = 0;
-  std::uint64_t start  = 0;
-  std::uint64_t length = 0;
-
-  bool operator==(file_byte_range const&) const = default;
-};
 
 /**
  * @brief The byte ranges worker @p worker of @p world scans, of files of @p file_bytes bytes each.
@@ -253,24 +277,42 @@ struct file_byte_range {
   std::span<std::uint64_t const> file_bytes, std::size_t worker, std::size_t world);
 
 /**
- * @brief Sets @p info's files to this worker's share of @p files, or to all of them when
+ * @brief The record of a scan of @p files on @p world workers: the files, the size of each local
+ * one, and every worker's shard. Opens no file.
+ *
+ * Local files are split by byte range (`byte_ranges_for_worker`), so a worker may get no split at
+ * all; remote ones, which take no byte ranges, are dealt whole: file i to worker i mod world.
+ *
+ * @param listed_bytes As assign_files_to_worker's.
+ * @throws sirius::invalid_input_exception for a local file that the file system cannot size.
+ */
+[[nodiscard]] plan_description::scan build_shards(
+  std::vector<std::string> files,
+  std::vector<std::optional<std::uint64_t>> const& listed_bytes,
+  std::size_t world);
+
+/**
+ * @brief Sets @p info's files to this worker's shard of @p files, or to all of them when
  * @p op_params is not distributed.
  *
- * Every worker binds every file of a table. Local files are split by byte range
- * (`byte_ranges_for_worker`), so a worker may get no range at all; remote ones, which take no byte
- * ranges, are dealt whole: files worker, worker + world, ...
+ * Every worker binds every file of a table and makes the scan's record from them (build_shards).
+ * The shard comes from the record @p scans binds: this worker's own, or the one a given
+ * description holds, which this worker's own must equal.
  *
+ * @param scans The records of the plan being lowered; null takes this worker's own record.
  * @param listed_bytes The size of each of @p files where the listing that found them gave one
  *        (a glob's does), in the order of @p files. A file without one, and every file when this
  *        is empty, is asked of the file system: one call per file.
  *
  * @throws sirius::not_implemented_exception for a remote table of fewer files than workers, or a
  *         scan that reads `filename` or `file_index`, which each worker would number from 0.
+ * @throws sirius::invalid_input_exception as build_shards and plan_scans::bind do.
  */
 void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
                             std::vector<std::string> files,
                             operator_params const& op_params,
-                            std::vector<std::optional<std::uint64_t>> const& listed_bytes = {});
+                            std::vector<std::optional<std::uint64_t>> const& listed_bytes = {},
+                            plan_scans* scans = nullptr);
 
 /**
  * @brief Refuses, in distributed mode, a scan that @p source would lower to a read no worker split:

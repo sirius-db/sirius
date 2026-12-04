@@ -234,15 +234,16 @@ TEST_CASE("a worker plans a query from the description it was given for the quer
   REQUIRE(sirius::test::g_integration_env != nullptr);
   if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
   sirius::test::scratch_dir scratch{"worker_use_plan"};
-  auto const scan_of = [&](std::string const& name) {
+  auto const scan_of = [&](std::string const& name, int rows = 1000) {
     auto const file = sirius::test::sql_literal((scratch.path() / (name + ".parquet")).string());
     {
       sirius::test::scoped_sirius_disable disable_sirius;
       duckdb::DuckDB db(nullptr);
       duckdb::Connection gen(db);
-      REQUIRE_FALSE(
-        gen.Query("COPY (SELECT range AS k FROM range(1000)) TO " + file + " (FORMAT PARQUET)")
-          ->HasError());
+      REQUIRE_FALSE(gen
+                      .Query("COPY (SELECT range AS k FROM range(" + std::to_string(rows) +
+                             ")) TO " + file + " (FORMAT PARQUET)")
+                      ->HasError());
     }
     return "SELECT k FROM read_parquet(" + file + ")";
   };
@@ -305,7 +306,7 @@ TEST_CASE("a worker plans a query from the description it was given for the quer
   };
   std::string error;
 
-  SECTION("the plan is built from the description, and nothing is compared")
+  SECTION("the plan is built from the description, and no worker's description is waited for")
   {
     auto const description = described(sql);
     REQUIRE_FALSE(description.empty());
@@ -337,6 +338,26 @@ TEST_CASE("a worker plans a query from the description it was given for the quer
                                                    ::cuda::stream_ref{cudaStream_t{}},
                                                    std::chrono::seconds{60}),
                       Catch::Matchers::ContainsSubstring("than the plan's description"));
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
+  }
+
+  SECTION("a file of the description's name and another size is refused, and the others are told")
+  {
+    auto const description = described(sql);
+    // The same path now holds another file, as on a worker with its own copy of the table.
+    // Before: this worker cut that file at the described file's offsets, with no error.
+    scan_of("t", 5000);
+    use(description);
+    CHECK(lowered(error) == nullptr);
+    CHECK_THAT(error, Catch::Matchers::ContainsSubstring("bytes on this worker and"));
+    auto const started = std::chrono::steady_clock::now();
+    CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
+                                                   sirius::exchange::make_stream_id(query, 1),
+                                                   nullptr,
+                                                   gpu,
+                                                   ::cuda::stream_ref{cudaStream_t{}},
+                                                   std::chrono::seconds{60}),
+                      Catch::Matchers::ContainsSubstring("bytes in the plan's description"));
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
   }
 

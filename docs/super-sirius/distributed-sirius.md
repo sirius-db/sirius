@@ -334,19 +334,34 @@ and ungrouped `COUNT(DISTINCT)` partials), and any other operator. Only Parquet 
 `read_parquet`'s file list are split across workers.
 Running such an operator on each worker's share would return a wrong answer.
 
-- **Scan shares.** A table's local parquet files are laid end to end and cut into equal byte
-  spans, one per worker (`byte_ranges_for_worker`). A worker reads the row groups whose start offset
-  falls in its span ([`parquet_byte_range`](../../src/op/scan/parquet_byte_range.hpp)), so every
-  row group is read once, and a one-file table still splits. A table of one row group lands on
-  one worker. Remote files take no byte ranges: each worker keeps files `worker, worker + world, …`.
-  Every worker binds every file, so DuckDB plans every worker from the same statistics.
+- **Scan shards.** A split is a file or a byte range of a file, and a worker's shard is the
+  splits it reads. When a scan is lowered, one builder (`build_shards`) makes the scan's record:
+  its files, the size of each local file, and every worker's shard. A table's local parquet files
+  are laid end to end and cut into equal byte spans, one per worker (`byte_ranges_for_worker`).
+  A worker reads the row groups whose start offset falls in its span
+  ([`parquet_byte_range`](../../src/op/scan/parquet_byte_range.hpp)), so every row group is read
+  once, and a one-file table still splits. A table of one row group lands on one worker. Remote
+  files take no byte ranges: file `i` goes to worker `i mod world`. The record is part of the
+  plan description, so a worker that follows a description reads the shard that the description
+  gives it. Every worker binds every file, so DuckDB plans every worker from the same statistics.
+- **Same files on every worker.** For now every worker reads the same folder path and is assumed
+  to have the same content there, as copies or on a shared file system. If a worker sees other
+  files (another path, count, order or size), the query returns an error. It never runs on one
+  worker's list alone and never returns a wrong answer. The workers compare their lists when
+  they plan (next item). When a worker then opens a file of its share, the file must still have
+  the size its byte range was cut from, and every row group must start inside the file.
+  Two things are outside this rule. Remote files (a path with `://`) are compared by path
+  only: their listing may give no size, and they are dealt whole. Statements that Sirius leaves
+  to DuckDB are not checked: see [Limits](distributed-gateway.md#limits).
 - **Stream ids** come from the connection's distributed-query count, the same on every worker
   because every worker runs the same statements.
 - **Description check.** Before running, a worker that was given no description all-gathers a
   hash of its plan description's bytes: the operator tree's fingerprint, the exchanges, the join
-  decisions, the sort sample sizes, and each scan's files and sizes. Every worker fails the query
-  if any differs. A worker that was given one by `sirius_worker_use_plan` builds it and compares
-  nothing (see [Shared plan](distributed-gateway.md#shared-plan)).
+  decisions, the sort sample sizes, and each scan's record. Every worker fails the query
+  if any differs. A worker that was given one by `sirius_worker_use_plan` builds it. It compares
+  only its scans with the description's, one by one in the order they are lowered: the record
+  it made of a scan (the files, their sizes, the shards) must be the description's. It stops on
+  a difference (see [Shared plan](distributed-gateway.md#shared-plan)).
 
 ### Adding a distributed behaviour
 
