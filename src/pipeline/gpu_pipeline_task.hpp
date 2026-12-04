@@ -98,7 +98,7 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
   /// Secondary task reservation, independently owned from the GPU reservation.
   std::unique_ptr<cucascade::memory::reservation> host_reservation;
 
-  /// Fully computed, pinned output waiting to resume at the materialized collector.
+  /// Fully computed output waiting to resume at the materialized collector.
   struct result_collection_retry {
     std::size_t staging_bytes;
     std::size_t reclaim_attempts = 0;
@@ -106,6 +106,12 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
     std::chrono::steady_clock::time_point last_reclaim_progress{};
   };
   std::optional<result_collection_retry> collection_retry;
+
+  /**
+   * @brief Check whether the current result batches need a staging reservation.
+   * @return True if any batch is outside the collector's readable HOST representation
+   */
+  [[nodiscard]] bool collection_needs_host_staging() const;
 
   /// Request-size fallback used when an OOM does not expose the failed allocation size.
   static constexpr std::size_t kDefaultRetryRequestBytes = 1024 * 1024;

@@ -18,6 +18,7 @@
 #include "downgrade/downgrade_executor.hpp"
 #include "exec/multi_index_priority_queue.hpp"
 #include "memory/topology_index.hpp"
+#include "op/sirius_physical_operator.hpp"
 #include "parallel/task.hpp"
 #include "pipeline/task_scheduler.hpp"
 #include "scan/test_utils.hpp"
@@ -25,6 +26,9 @@
 #include "sirius_context.hpp"
 #include "utils/convertible_task_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
+
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
 
 #include <absl/cleanup/cleanup.h>
 #include <cucascade/cudf/datasource.hpp>
@@ -829,13 +833,15 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
   std::string config_text = "sirius:\n";
   if (!two_host_pools) { config_text += "  max_concurrent_queries: 2\n"; }
   config_text += R"yaml(
+  operator_params:
+    max_sort_partition_bytes: 16KiB
   topology:
     num_gpus: 1
   space:
     gpu:
       - device_id: 0
         memory_capacity: 2GiB
-        reservation_limit_fraction: 1.0
+        reservation_limit_fraction: 0.5
     host:
       - numa_id: 0
         memory_capacity: 512MiB
@@ -917,12 +923,24 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
 
   SECTION("disposable cache blocks are reclaimed by admission")
   {
+    std::string positioned_query;
+    if (excess_cache) {
+      REQUIRE_FALSE(connection.Query("SET disabled_optimizers = 'top_n'")->HasError());
+      positioned_query = "SELECT i FROM (VALUES (0)";
+      for (int i = 1; i < 20000; ++i) {
+        positioned_query += ", (" + std::to_string(i) + ")";
+      }
+      positioned_query += ") t(i) ORDER BY i DESC LIMIT 18000 OFFSET 1";
+      // Warm the pinned sort scratch before measuring live HOST allocation.
+      REQUIRE_FALSE(connection.Query(positioned_query)->HasError());
+    }
     auto* fs_cache = context->get_scan_manager().io_ctx()->cache();
     REQUIRE(fs_cache != nullptr);
     const auto chunk           = fs_cache->chunk_size();
     const auto non_cache_bytes = resource->get_total_allocated_bytes() - fs_cache->claimed_bytes();
     // Cache allocations can pass the reservation limit and fill the physical pool. A small
     // result then needs to reclaim the excess as well as its own staging block.
+    // Leave physical space for cuDF's pinned scratch while still exceeding the limit.
     const auto cache_fill_target = excess_cache ? 480ull << 20 : host->get_max_memory();
     const auto chunks = (cache_fill_target - resource->get_total_allocated_bytes()) / chunk;
     REQUIRE(chunks > 1);
@@ -1037,6 +1055,73 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
         CHECK(query_result.get()->HasError());
         CHECK(lifecycle.size() == 0);
         check_rows();
+      }
+
+      SECTION("collection can resume above the GPU reservation limit")
+      {
+        auto* gpu = context->get_memory_manager().get_memory_space(Tier::GPU, 0);
+        REQUIRE(gpu != nullptr);
+        rmm::cuda_stream stream;
+        auto gate    = std::make_shared<collection_retry_gate>();
+        auto entered = gate->entered.get_future();
+        sirius::pipeline::host_collection_test_access::before_retry(context->get_task_scheduler(),
+                                                                    [gate](const auto& state) {
+                                                                      if (state.host_reservation) {
+                                                                        gate->wait();
+                                                                      }
+                                                                    });
+        auto future = std::async(std::launch::async, [&] { return connection.Query(query); });
+        absl::Cleanup unblock = [&] { gate->release.set_value(); };
+        REQUIRE(entered.wait_for(5s) == std::future_status::ready);
+        rmm::device_buffer gpu_pressure(
+          gpu->get_max_memory() + 256, stream, gpu->get_default_allocator());
+        stream.synchronize();
+        REQUIRE_FALSE(gpu->make_reservation_or_null(0));
+        std::move(unblock).Invoke();
+        REQUIRE(future.wait_for(5s) == std::future_status::ready);
+        auto result = future.get();
+        INFO((result->HasError() ? result->GetError() : std::string{}));
+        REQUIRE_FALSE(result->HasError());
+        CHECK(result->RowCount() == 4);
+      }
+    }
+    if (excess_cache) {
+      SECTION("positioned output retains its ORDER BY order through HOST retry")
+      {
+        std::vector<std::size_t> retried_positions;
+        sirius::pipeline::host_collection_test_access::before_retry(
+          context->get_task_scheduler(), [&](const auto& state) {
+            auto const& input =
+              dynamic_cast<const sirius::op::pipelineable_operator_data&>(*state._input_data);
+            if (auto position = input.get_position()) { retried_positions.push_back(*position); }
+          });
+        auto gate = std::make_shared<collection_retry_gate>();
+        fs_cache->set_before_reclaim_claim_for_testing(
+          [gate](cache::cached_chunk const&) { gate->wait(); });
+        auto future =
+          std::async(std::launch::async, [&] { return connection.Query(positioned_query); });
+        absl::Cleanup unblock = [&] { gate->release.set_value(); };
+        // Hold the first reclaim so several partitions have to wait for admission.
+        auto& lifecycle = context->get_query_lifecycle_registry();
+        REQUIRE(wait_until([&] {
+          return std::ranges::any_of(lifecycle.diagnostics(),
+                                     [](auto const& status) { return status.memory_waiters > 1; });
+        }));
+        std::move(unblock).Invoke();
+        auto result = future.get();
+        INFO((result->HasError() ? result->GetError() : std::string{}));
+        REQUIRE_FALSE(result->HasError());
+        std::ranges::sort(retried_positions);
+        auto distinct = std::ranges::unique(retried_positions);
+        REQUIRE(std::distance(retried_positions.begin(), distinct.begin()) > 1);
+        REQUIRE(result->RowCount() == 18000);
+        int64_t expected = 19998;
+        while (auto chunk = result->FetchRaw()) {
+          for (std::size_t i = 0; i < chunk->size(); ++i) {
+            REQUIRE(chunk->GetValue(0, i).GetValue<int64_t>() == expected--);
+          }
+        }
+        CHECK(expected == 1998);
       }
     }
 

@@ -353,7 +353,11 @@ void gpu_pipeline_executor::process_task(
     // only once it returns learns nothing it can act on -- by then the stall it
     // would have exploited is over.  A reservation that succeeds outright is the
     // common case and raises nothing.
-    auto reservation = _memory_space->make_reservation_or_null(bytes_needs);
+    const bool direct_collection  = task_state.collection_retry && bytes_needs == 0;
+    const bool needs_host_staging = direct_collection && task_state.collection_needs_host_staging();
+    if (task_state.collection_retry && !needs_host_staging) { task_state.host_reservation.reset(); }
+    auto reservation = direct_collection ? _memory_space->make_reservation_upto(0)
+                                         : _memory_space->make_reservation_or_null(bytes_needs);
     exec::query_lifecycle_registry::memory_wait_guard memory_wait_activity;
     if (!reservation || reservation->size() < bytes_needs) {
       memory_wait_activity =
@@ -512,9 +516,10 @@ void gpu_pipeline_executor::process_task(
         reservation->size());
     }
     memory_wait_activity.reset();
-    if (const auto& retry = task_state.collection_retry; retry && !task_state.host_reservation) {
+    if (needs_host_staging && !task_state.host_reservation) {
       for (const auto& pool : _host_pools) {
-        task_state.host_reservation = memory::try_reserve_host(*pool.space, retry->staging_bytes);
+        task_state.host_reservation =
+          memory::try_reserve_host(*pool.space, task_state.collection_retry->staging_bytes);
         if (task_state.host_reservation) { break; }
       }
       if (!task_state.host_reservation) {
@@ -635,7 +640,7 @@ void gpu_pipeline_executor::process_task(
             auto* host_retry       = dynamic_cast<const host_reschedule_exception*>(&ex);
             if (auto* pipelineable_data =
                   dynamic_cast<op::pipelineable_operator_data*>(intermediate_data.get());
-                pipelineable_data && !host_retry) {
+                pipelineable_data) {
               // We want to release the read-only lock on the data so that when its added back to
               // the task queue it could be downgraded if needed.
               pipelineable_data->remove_read_only_lock();

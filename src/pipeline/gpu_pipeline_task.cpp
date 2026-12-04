@@ -35,6 +35,7 @@
 #include <thrust/system/system_error.h>
 
 #include <absl/cleanup/cleanup.h>
+#include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/error.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -55,6 +56,20 @@ namespace sirius {
 namespace pipeline {
 
 namespace {
+
+bool is_readable_host_result(const cucascade::read_only_data_batch& batch)
+{
+  return dynamic_cast<const cucascade::host_data_representation*>(batch.get_data()) != nullptr;
+}
+
+bool can_collect_result_directly(const op::pipelineable_operator_data& input,
+                                 const cucascade::memory::memory_space* gpu)
+{
+  return std::ranges::all_of(input.get_read_only_batches(), [gpu](const auto& batch) {
+    const auto* space = batch.get_memory_space();
+    return is_readable_host_result(batch) || (gpu && space && space->get_id() == gpu->get_id());
+  });
+}
 
 void validate_operator_output_types(const op::operator_data* data,
                                     const op::sirius_physical_operator& op)
@@ -362,6 +377,12 @@ std::unique_ptr<op::operator_data> run_one_operator(
 }
 
 }  // namespace
+
+bool gpu_pipeline_task_local_state::collection_needs_host_staging() const
+{
+  auto const& input = dynamic_cast<const op::pipelineable_operator_data&>(*_input_data);
+  return !std::ranges::all_of(input.get_read_only_batches(), is_readable_host_result);
+}
 
 std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_input(
   const cucascade::memory::memory_space* target_space) const
@@ -780,8 +801,19 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
            .target = quent::memory_space::MemorySpaceId{_reservation_memory_resource_id},
            .data   = {.bytes = _reservation_bytes},
      }});
+  std::unique_ptr<op::operator_data> materialized;
   try {
-    if (!local_state.collection_retry) {
+    if (local_state.collection_retry) {
+      auto& input = dynamic_cast<op::pipelineable_operator_data&>(*local_state._input_data);
+      auto locked = input.forward_with_read_only_locks(input.get_position());
+      if (can_collect_result_directly(*locked, requested_memory_space)) {
+        materialized = std::move(locked);
+      } else {
+        locked.reset();
+        local_state.host_reservation.reset();
+        input.prepare_for_processing(requested_memory_space, stream);
+      }
+    } else {
       local_state._input_data->prepare_for_processing(requested_memory_space, stream);
     }
     // synchronizing here to ensure the timing collected by Quent and logging for preparing the task
@@ -849,8 +881,6 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   _allocator       = allocator;
   auto input_basis = local_state.get_reservation_size_info()->input_basis;
   std::unique_ptr<op::operator_data> output_data = compute_task(stream);
-  std::unique_ptr<op::operator_data> materialized;
-
   try {
     // Restoring a deferral at the sink (materialize_deferred_input inside publish_output) can
     // allocate as much as any mid-pipeline operator -- the restored payload, carrier casts, a copy
@@ -896,19 +926,16 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
         throw oom_reschedule_exception(
           std::move(output_data), operators.size(), "OOM restoring a deferral at the sink");
       }
-      if (dynamic_cast<op::sirius_physical_materialized_collector*>(sink_op.get()) &&
-          !local_state.collection_retry) {
-        // Hold the computed representations through admission. A collection-only retry needs
-        // neither readback nor the GPU scratch reservation used to compute these batches.
-        auto& input  = dynamic_cast<op::pipelineable_operator_data&>(materialized ? *materialized
-                                                                                 : *output_data);
-        materialized = input.forward_with_read_only_locks(input.get_position());
-      }
       try {
         publish_output(*output_data, materialized.get(), stream);
       } catch (const memory::host_reservation_required& miss) {
-        throw host_reschedule_exception(
-          materialized ? std::move(materialized) : std::move(output_data), operators.size(), miss);
+        auto const& input = dynamic_cast<const op::pipelineable_operator_data&>(
+          materialized ? *materialized : *output_data);
+        // This worker owns the read guards. Carry only the batches and their logical position.
+        throw host_reschedule_exception(std::make_unique<op::pipelineable_operator_data>(
+                                          input.get_data_batches(), input.get_position()),
+                                        operators.size(),
+                                        miss);
       }
     }
 
@@ -984,7 +1011,10 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   const cucascade::memory::memory_space* target_space) const
 {
   auto& ls = _local_state->cast<gpu_pipeline_task_local_state>();
-  if (ls.collection_retry) { return {}; }  // The result is already computed and resident.
+  if (ls.collection_retry) {
+    auto const& input = dynamic_cast<const op::pipelineable_operator_data&>(*ls._input_data);
+    if (can_collect_result_directly(input, target_space)) { return {}; }
+  }
   auto& gs                         = _global_state->cast<gpu_pipeline_task_global_state>();
   std::size_t input_basis          = ls.get_task_consumption_basis();
   std::size_t bytes_to_materialize = ls.get_estimated_bytes_to_materialize_input(target_space);

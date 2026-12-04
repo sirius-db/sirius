@@ -473,8 +473,11 @@ dispatch. If they cannot grant a reservation, the executor releases the GPU rese
 slot and submits a byte-targeted HOST reclamation request. A separate timer handles backoff between
 sweeps of eligible pools and submits each delayed request to the downgrade queue when it is ready.
 The reclaim predicate acquires the HOST reservation and the completion callback transfers it to the
-replacement task before requeuing it. The replacement resumes at collection with its computed
-batches. The collector publishes the task's rows and position together after staging succeeds.
+replacement task before requeuing it. The task carries batch references and position across the
+handoff. Readers are acquired on the worker that uses them. A collection retry takes a nonblocking
+zero-byte GPU reservation for directly readable batches and uses normal GPU admission when spilled
+batches need restoration. The collector publishes the task's rows and position together after
+staging succeeds.
 
 Queue rejection or retry exhaustion fails the affected query. Cancellation closes the query's
 submission gate, and the pending task's work lease keeps its resources alive until the callback
