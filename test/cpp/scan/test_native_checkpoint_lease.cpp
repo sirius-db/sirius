@@ -36,7 +36,18 @@
 #include <optional>
 #include <string>
 
-struct NativeLeaseFixture : sirius::test::GpuExecutionFixture {
+// Runs before GpuExecutionFixture's constructor, which opens a private database when the shared
+// integration environment is not active. A [child_process] case gets that environment only in a
+// child started by run_test_child; anywhere else it must fail here.
+struct require_shared_integration_env {
+  require_shared_integration_env()
+  {
+    REQUIRE(sirius::test::g_integration_env != nullptr);
+    REQUIRE(sirius::test::g_integration_env->is_active());
+  }
+};
+
+struct NativeLeaseFixture : require_shared_integration_env, sirius::test::GpuExecutionFixture {
   ~NativeLeaseFixture()
   {
     auto state = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -258,7 +269,7 @@ void check_metadata_walk_lease(bool cache_hit)
 }  // namespace
 
 TEST_CASE("native checkpoint observer requires its session test option",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -396,7 +407,7 @@ TEST_CASE("never-entered execution windows preserve local CPU fallback",
 }
 
 TEST_CASE("native checkpoint lease starts at execution preparation and releases on success",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -440,21 +451,21 @@ TEST_CASE("native checkpoint lease starts at execution preparation and releases 
 }
 
 TEST_CASE("native metadata cache hits retain checkpoint protection",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   check_metadata_walk_lease(true);
 }
 
 TEST_CASE("fresh parallel native metadata walks retain checkpoint protection",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   check_metadata_walk_lease(false);
 }
 
 TEST_CASE("planning and retained prepared native plans hold no checkpoint lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -495,7 +506,7 @@ TEST_CASE("planning and retained prepared native plans hold no checkpoint lease"
 }
 
 TEST_CASE("native walk refusal is an execution failure and releases before replay",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -544,7 +555,7 @@ TEST_CASE("native walk refusal is an execution failure and releases before repla
 }
 
 TEST_CASE("explicit native walk refusal releases before checkpoint and CPU replay",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -594,7 +605,7 @@ TEST_CASE("explicit native walk refusal releases before checkpoint and CPU repla
 }
 
 TEST_CASE("native checkpoint lease releases on cancellation with a forced checkpoint",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -630,7 +641,7 @@ TEST_CASE("native checkpoint lease releases on cancellation with a forced checkp
 }
 
 TEST_CASE("native checkpoint lease releases on a decode error-result",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -653,7 +664,7 @@ TEST_CASE("native checkpoint lease releases on a decode error-result",
 }
 
 TEST_CASE("framework internal connections remain read-only while a native lease is held",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -702,7 +713,7 @@ TEST_CASE("framework internal connections remain read-only while a native lease 
 }
 
 TEST_CASE("a multi-native plan releases every checkpoint key",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -737,7 +748,7 @@ TEST_CASE("a multi-native plan releases every checkpoint key",
 }
 
 TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transactions",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -792,7 +803,7 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
 }
 
 TEST_CASE("native-first planning cannot deadlock a cold Iceberg metadata connection",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -837,7 +848,7 @@ TEST_CASE("native-first planning cannot deadlock a cold Iceberg metadata connect
 }
 
 TEST_CASE("prepared native re-execution reacquires a fresh checkpoint lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -882,7 +893,7 @@ TEST_CASE("prepared native re-execution reacquires a fresh checkpoint lease",
 }
 
 TEST_CASE("pin_table holds the native checkpoint lease through materialization",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -928,7 +939,7 @@ TEST_CASE("pin_table holds the native checkpoint lease through materialization",
 }
 
 TEST_CASE("epoch-invalidated execution rebuild takes the native checkpoint lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -974,7 +985,7 @@ TEST_CASE("epoch-invalidated execution rebuild takes the native checkpoint lease
 }
 
 TEST_CASE("replay admission uses its completed window rather than a later live lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1050,7 +1061,7 @@ TEST_CASE("replay admission uses its completed window rather than a later live l
 }
 
 TEST_CASE("unwinding an unfinished window releases its native checkpoint lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1087,7 +1098,7 @@ TEST_CASE("unwinding an unfinished window releases its native checkpoint lease",
 }
 
 TEST_CASE("Iceberg metadata settings do not change the database default",
-          "[scan][iceberg][integration]")
+          "[scan][iceberg][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1118,7 +1129,7 @@ TEST_CASE("Iceberg metadata settings do not change the database default",
 }
 
 TEST_CASE("internal metadata queries cannot escape their read-only transaction",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1155,7 +1166,7 @@ TEST_CASE("internal metadata queries cannot escape their read-only transaction",
 }
 
 TEST_CASE("explicit error-result releases its lease before CPU replay",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1211,7 +1222,7 @@ TEST_CASE("failed checkpoint cleanup retains keys and prevents replay",
 }
 
 TEST_CASE("checkpoint leases are released only for their owning query",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1252,7 +1263,7 @@ TEST_CASE("checkpoint leases are released only for their owning query",
 }
 
 TEST_CASE("native and Iceberg planning completes under a waiting forced checkpoint",
-          "[scan][native][checkpoint][iceberg][verdict][integration]")
+          "[scan][native][checkpoint][iceberg][verdict][integration][child_process]")
 {
   if (sirius::test::run_isolated()) return;
   NativeLeaseFixture fixture;
