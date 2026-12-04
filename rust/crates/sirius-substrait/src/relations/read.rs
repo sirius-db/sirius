@@ -9,7 +9,7 @@ impl ConsumeRelation for p::ReadRel {
         self.common.as_ref()
     }
 
-    fn consume_body(&self, consumer: &SubstraitConsumer, _depth: usize) -> Result<PlanNode, Error> {
+    fn consume_body(&self, traversal: &RelationTraversal<'_>) -> Result<PlanNode, Error> {
         Error::require(
             self.projection.is_none() && self.advanced_extension.is_none(),
             "Read projection/extensions are unsupported",
@@ -26,7 +26,7 @@ impl ConsumeRelation for p::ReadRel {
         let scan = PlanNode::scan_parquet(path.as_ref(), &schema.to_native()?)?;
         // Only `filter` affects correctness. Substrait permits the reader to skip `best_effort_filter`.
         if let Some(predicate) = &self.filter {
-            return ComparisonPredicate::parse(predicate, &consumer.functions)?.apply(scan);
+            return ComparisonPredicate::parse(predicate, traversal.functions)?.apply(scan);
         }
         Ok(scan)
     }
