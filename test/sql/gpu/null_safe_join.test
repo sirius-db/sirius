@@ -1,0 +1,1142 @@
+# name: test/sql/gpu/null_safe_join.test
+# description: joins and MARK joins keyed on IS NOT DISTINCT FROM (NULL matches NULL), alone or mixed with '=', run on the GPU and equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/null_safe_join.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# A join keyed on IS NOT DISTINCT FROM must match NULL to NULL, unlike a plain '=' join. The GPU hash
+# join once used null_equality::UNEQUAL for every condition, so NULL keys never matched and these joins
+# undercounted without an error.
+
+# l, r (NullSafeJoinFixture): both sides carry NULL keys, plus a matching non-NULL key and non-matching
+# keys on each side.
+statement ok
+CREATE TABLE l (id INTEGER, k INTEGER);
+
+statement ok
+CREATE TABLE r (id INTEGER, k INTEGER);
+
+statement ok
+INSERT INTO l VALUES (1, 10), (2, NULL), (3, NULL), (4, 20);
+
+statement ok
+INSERT INTO r VALUES (100, 10), (101, NULL), (102, 30);
+
+# ml, mr (MixedKeyJoinFixture): `b` has no NULLs, so the result is independent of null semantics.
+statement ok
+CREATE TABLE ml (a INTEGER, b INTEGER);
+
+statement ok
+CREATE TABLE mr (a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO ml VALUES (10, 100), (10, 200), (20, 100);
+
+statement ok
+INSERT INTO mr VALUES (10, 100), (10, 999), (20, 100);
+
+# mnl, mnr (MixedKeyNullSafeJoinFixture): null-safe NULL matches and a NULL pair in the plain key that
+# must not match.
+statement ok
+CREATE TABLE mnl (id INTEGER, a INTEGER, b INTEGER);
+
+statement ok
+CREATE TABLE mnr (id INTEGER, a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO mnl VALUES (1, 10, 100), (2, 10, NULL), (3, 20, NULL), (4, 30, 300), (5, 40, NULL), (6, NULL, 500);
+
+statement ok
+INSERT INTO mnr VALUES (100, 10, 100), (101, 10, NULL), (102, 20, NULL), (103, 30, 999), (104, NULL, 500);
+
+# mtl, mtr (MixedTypeNullSafeJoinFixture): the null-matching cases of mnl / mnr with mixed key types.
+# `b` needs a SMALLINT-to-INTEGER cast that the cuDF AST cannot translate (it is materialized); `c`
+# needs a SMALLINT-to-BIGINT cast that the cuDF AST supports inline.
+statement ok
+CREATE TABLE mtl (id INTEGER, a INTEGER, b SMALLINT, c SMALLINT);
+
+statement ok
+CREATE TABLE mtr (id INTEGER, a INTEGER, b INTEGER, c BIGINT);
+
+statement ok
+INSERT INTO mtl VALUES (1, 10, 100, 100), (2, 10, NULL, NULL), (3, 20, NULL, NULL), (4, 30, 300, 300), (5, 40, NULL, NULL), (6, NULL, 500, 500);
+
+statement ok
+INSERT INTO mtr VALUES (100, 10, 100, 100), (101, 10, NULL, NULL), (102, 20, NULL, NULL), (103, 30, 999, 999), (104, NULL, 500, 500);
+
+# pml, pmr (hash-partitioned null-safe MARK case): both sides carry NULL keys.
+statement ok
+CREATE TABLE pml AS SELECT i AS id, CASE WHEN i % 97 = 0 THEN NULL ELSE (i * 7) % 400000 END AS k FROM range(300000) AS t(i);
+
+statement ok
+CREATE TABLE pmr AS SELECT i AS id, CASE WHEN i % 89 = 0 THEN NULL ELSE (i * 3) % 500000 END AS k FROM range(600000) AS t(i);
+
+# ppl, ppr_* (hash-partitioned null-propagating MARK case). Probe keys span every partition; 1 in 97
+# probe keys is NULL. Build sides: no NULL; exactly one NULL; NULLs throughout.
+statement ok
+CREATE TABLE ppl AS SELECT i AS id, CASE WHEN i % 97 = 0 THEN NULL ELSE (i * 7) % 400000 END AS k, i % 13 AS g FROM range(300000) AS t(i);
+
+statement ok
+CREATE TABLE ppr_clean AS SELECT i AS id, (i * 3) % 500000 AS k, i % 13 AS g FROM range(600000) AS t(i);
+
+statement ok
+CREATE TABLE ppr_one_null AS SELECT i AS id, CASE WHEN i = 12345 THEN NULL ELSE (i * 3) % 500000 END AS k, i % 13 AS g FROM range(600000) AS t(i);
+
+statement ok
+CREATE TABLE ppr_nulls AS SELECT i AS id, CASE WHEN i % 89 = 0 THEN NULL ELSE (i * 3) % 500000 END AS k, i % 13 AS g FROM range(600000) AS t(i);
+
+# cpl, cpr (hash-partitioned correlated IN case). cpl: 1000 probe groups; 1 in 101 probe rows has a
+# NULL `g` and 1 in 97 a NULL `k`. cpr: build groups 0 to 798, plus a NULL group: groups below 100 hold
+# NULL `k`s, the others hold none, and groups 799 to 999 are empty. Half of the probe `k`s occur in a
+# build group.
+statement ok
+CREATE TABLE cpl AS SELECT i AS id, CASE WHEN i % 101 = 0 THEN NULL ELSE i % 1000 END AS g, CASE WHEN i % 97 = 0 THEN NULL ELSE (i // 1000) % 40 END AS k FROM range(300000) AS t(i);
+
+statement ok
+CREATE TABLE cpr AS SELECT i AS id, CASE WHEN i % 1000 = 799 THEN NULL ELSE i % 1000 END AS g, CASE WHEN i % 1000 < 100 AND (i // 1000) % 7 = 0 THEN NULL ELSE ((i // 1000) % 30) * 2 END AS k FROM range(600000) AS t(i) WHERE i % 1000 < 800;
+
+# pl, pr (PartialNullKeyJoinFixture): two-column keys where a NULL in either column must still match
+# the same NULL on the other side.
+statement ok
+CREATE TABLE pl (id INTEGER, a INTEGER, b INTEGER);
+
+statement ok
+CREATE TABLE pr (id INTEGER, a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO pl VALUES (1, 1, NULL), (2, NULL, NULL), (3, 1, 2);
+
+statement ok
+INSERT INTO pr VALUES (100, 1, NULL), (101, NULL, NULL), (102, 1, 3);
+
+# fl, fr (FloatKeyJoinFixture): DuckDB compares -0.0 equal to 0.0 and NaN equal to NaN; the GPU join
+# must too.
+statement ok
+CREATE TABLE fl (id INTEGER, k DOUBLE);
+
+statement ok
+CREATE TABLE fr (id INTEGER, k DOUBLE);
+
+statement ok
+INSERT INTO fl VALUES (1, -(0.0::DOUBLE)), (2, 'NaN'::DOUBLE), (3, 1.5);
+
+statement ok
+INSERT INTO fr VALUES (100, 0.0), (101, 'NaN'::DOUBLE), (102, 2.5);
+
+# r_empty: the empty right side of the last two cases (both create it empty).
+statement ok
+CREATE TABLE r_empty (id INTEGER, k INTEGER);
+
+statement ok
+CHECKPOINT;
+
+# disabled_optimizer_guard(BUILD_SIDE_PROBE_SIDE) of the C++ file adds one optimizer to the set of
+# disabled optimizers and puts the old set back at the end of the case. The set as it is after LOAD
+# (Sirius disables several optimizers at load) is saved here once. A case with the guard sets that
+# value plus build_side_probe_side, and sets the saved value again at its end.
+# SET VARIABLE is planned as a query, so it runs with the GPU off.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET VARIABLE disabled_optimizers_at_load = current_setting('disabled_optimizers');
+
+# ---- case: gpu_execution null-safe join matches NULL to NULL (IS NOT DISTINCT FROM)
+
+# NULL keys on both sides match each other: (l.k=10, r.k=10) plus the NULL rows (l ids 2, 3) x (r id 101)
+# = 3 matched rows, against 1 for a plain '=' join.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort inner_1
+SELECT l.id, r.id FROM l JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+query I rowsort inner_2
+SELECT count(*) FROM l JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+endloop
+
+# ---- case: gpu_execution plain '=' join still drops NULL keys
+
+# Regression guard: null-safe handling must not leak into ordinary equality joins, where NULL <> NULL
+# means the NULL-keyed rows do not match.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort plain_1
+SELECT l.id, r.id FROM l JOIN r ON l.k = r.k
+----
+
+query I rowsort plain_2
+SELECT count(*) FROM l JOIN r ON l.k = r.k
+----
+
+endloop
+
+# ---- case: gpu_execution null-safe LEFT join matches NULL and pads unmatched
+
+# Every left row is emitted; its NULL key matches r's NULL key, while the unmatched left row (k=20) is
+# NULL-padded on the right.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort left_1
+SELECT l.id, r.id FROM l LEFT JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+endloop
+
+# ---- case: gpu_execution null-safe FULL OUTER join matches NULL to NULL
+
+# FULL OUTER is symmetric, so DuckDB cannot rewrite it away: it exercises the full-outer path with a
+# null-safe key.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort full_1
+SELECT l.id, r.id FROM l FULL OUTER JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+endloop
+
+# ---- case: gpu_execution null-safe RIGHT join hits the right-family path (no swap)
+
+# DuckDB normally lowers RIGHT JOIN to a swapped LEFT JOIN, which would hide the hash join's
+# right-family path. With the build-side/probe-side optimizer disabled the RIGHT join type is kept.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort right_1
+SELECT l.id, r.id FROM l RIGHT JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution mixed '=' and IS NOT DISTINCT FROM join runs on GPU
+
+# Keep null-free mixed keys on the GPU; rejecting them breaks the joins DuckDB makes of correlated
+# subqueries.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mixed_1
+SELECT ml.a, ml.b FROM ml JOIN mr ON ml.a = mr.a AND ml.b IS NOT DISTINCT FROM mr.b
+----
+
+query I rowsort mixed_2
+SELECT count(*) FROM ml JOIN mr ON ml.a = mr.a AND ml.b IS NOT DISTINCT FROM mr.b
+----
+
+endloop
+
+# ---- case: gpu_execution mixed '=' + null-safe INNER join matches NULL to NULL
+
+# Mixed plain and null-safe keys require UNEQUAL hashing plus a NULL_EQUAL predicate.
+# Expected matches: one non-NULL pair and two null-safe NULL pairs.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mn_inner_1
+SELECT mnl.id, mnr.id FROM mnl JOIN mnr ON mnl.a = mnr.a AND mnl.b IS NOT DISTINCT FROM mnr.b
+----
+
+query I rowsort mn_inner_2
+SELECT count(*) FROM mnl JOIN mnr ON mnl.a = mnr.a AND mnl.b IS NOT DISTINCT FROM mnr.b
+----
+
+endloop
+
+# ---- case: gpu_execution mixed '=' + null-safe LEFT join matches NULL and pads unmatched
+
+# All six left rows are emitted; rows 4, 5, and 6 are NULL-padded on the right.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mn_left_1
+SELECT mnl.id, mnr.id FROM mnl LEFT JOIN mnr ON mnl.a = mnr.a AND mnl.b IS NOT DISTINCT FROM mnr.b
+----
+
+endloop
+
+# ---- case: gpu_execution mixed '=' + null-safe SEMI and ANTI joins
+
+# Preserve left SEMI/ANTI planning; row 6 must not match on its plain NULL key.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort mn_semi_anti_1
+SELECT mnl.id FROM mnl SEMI JOIN mnr ON mnl.a = mnr.a AND mnl.b IS NOT DISTINCT FROM mnr.b
+----
+
+query I rowsort mn_semi_anti_2
+SELECT mnl.id FROM mnl ANTI JOIN mnr ON mnl.a = mnr.a AND mnl.b IS NOT DISTINCT FROM mnr.b
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution mixed '=' + null-safe FULL OUTER join matches NULL to NULL
+
+# FULL OUTER cannot be rewritten to a swapped join.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mn_full_1
+SELECT mnl.id, mnr.id FROM mnl FULL OUTER JOIN mnr ON mnl.a = mnr.a AND mnl.b IS NOT DISTINCT FROM mnr.b
+----
+
+endloop
+
+# ---- case: gpu_execution mixed '=' + null-safe RIGHT join hits the right-family path (no swap)
+
+# Preserve RIGHT instead of lowering it to a swapped LEFT join.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mn_right_1
+SELECT mnl.id, mnr.id FROM mnl RIGHT JOIN mnr ON mnl.a = mnr.a AND mnl.b IS NOT DISTINCT FROM mnr.b
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution mixed '=' + null-safe join with an AST-untranslatable cast
+
+# SMALLINT-to-INTEGER must be materialized while preserving three expected matches.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mt_cast_1
+SELECT mtl.id, mtr.id FROM mtl JOIN mtr ON mtl.a = mtr.a AND mtl.b IS NOT DISTINCT FROM mtr.b
+----
+
+query I rowsort mt_cast_2
+SELECT count(*) FROM mtl JOIN mtr ON mtl.a = mtr.a AND mtl.b IS NOT DISTINCT FROM mtr.b
+----
+
+endloop
+
+# ---- case: gpu_execution mixed '=' + null-safe join with a cast and no NULLs
+
+# The pre-routing, null-free case must continue to run without fallback.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mt_nonull_1
+SELECT mtl.id, mtr.id FROM mtl JOIN mtr ON mtl.a = mtr.a AND mtl.b IS NOT DISTINCT FROM mtr.b WHERE mtl.b IS NOT NULL AND mtr.b IS NOT NULL
+----
+
+endloop
+
+# ---- case: gpu_execution mixed '=' + null-safe join with an AST-translatable cast
+
+# SMALLINT-to-BIGINT remains inline because cuDF AST supports the target type.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mt_inline_1
+SELECT mtl.id, mtr.id FROM mtl JOIN mtr ON mtl.a = mtr.a AND mtl.c IS NOT DISTINCT FROM mtr.c
+----
+
+endloop
+
+# ---- case: gpu_execution mixed-type null-safe join does not leak the materialized key
+
+# SELECT * catches synthetic key columns leaking into join output (4 columns of mtl + 4 of mtr).
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIIIII rowsort mt_star_1
+SELECT * FROM mtl JOIN mtr ON mtl.a = mtr.a AND mtl.b IS NOT DISTINCT FROM mtr.b
+----
+
+query IIIIIIII rowsort mt_star_2
+SELECT * FROM mtl LEFT JOIN mtr ON mtl.a = mtr.a AND mtl.b IS NOT DISTINCT FROM mtr.b
+----
+
+endloop
+
+# ---- case: gpu_execution correlated IN MARK join runs on GPU with per-group NULL marks
+
+# A correlated IN is the one MARK shape that mixes key policies: decorrelation makes the correlated
+# predicate null-safe while the IN operand stays a plain `=`. The IN rule then holds within each value
+# of `a`.
+# corr_in_1 to corr_in_3: mnl row 1 matches. Rows 2 and 3 have a NULL `b` against a non-empty group, so
+# they are NULL. Row 4 misses a group with no NULL `b`, and rows 5 and 6 have an empty group (a NULL `a`
+# equals nothing), so all three are FALSE, row 5 despite its NULL `b`.
+# corr_in_4: as a filter, NOT IN keeps only the definite FALSE marks.
+# corr_in_5: no `id` matches a `b`. The miss is NULL where the row's own group holds a NULL `b` (rows 1
+# to 3) and FALSE elsewhere, though other groups hold one.
+# corr_in_6: a null-safe correlation puts mnr's NULL `a` in a group of its own, which mnl row 6 matches.
+# corr_in_7: two correlated columns, so each group is one (a, id) pair.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort corr_in_1
+SELECT mnl.id, mnl.b IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS in_b FROM mnl
+----
+
+query II rowsort corr_in_2
+SELECT mnl.id, mnl.b NOT IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS not_in_b FROM mnl
+----
+
+query II rowsort corr_in_3
+SELECT mnl.id, mnl.b = ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS any_b FROM mnl
+----
+
+query I rowsort corr_in_4
+SELECT mnl.id FROM mnl WHERE mnl.b NOT IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a)
+----
+
+query II rowsort corr_in_5
+SELECT mnl.id, mnl.id IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS in_b FROM mnl
+----
+
+query II rowsort corr_in_6
+SELECT mnl.id, mnl.b IN (SELECT mnr.b FROM mnr WHERE mnr.a IS NOT DISTINCT FROM mnl.a) AS in_b FROM mnl
+----
+
+query II rowsort corr_in_7
+SELECT mnl.id, mnl.b IN (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a AND mnr.id = mnl.id + 99) AS in_b FROM mnl
+----
+
+endloop
+
+# ---- case: gpu_execution correlated ANY MARK join with an inequality runs on GPU
+
+# A correlated `<> ANY` / `= ALL`: the same per-group rule, run as a mixed join hashed on the
+# correlated column with `<>` as its predicate.
+# corr_ne_1: mnl row 4 (300) differs from its group's 999: TRUE. Row 1 (100) equals its group's 100,
+# and the group holds a NULL `b`: NULL.
+# corr_ne_2, corr_ne_3: ALL negates an ANY, so an empty group (rows 5 and 6) is TRUE.
+# corr_ne_4: a null-safe correlation gives mnl row 6 the group of mnr's NULL `a`, whose only `b` (500)
+# it equals: FALSE.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort corr_ne_1
+SELECT mnl.id, mnl.b <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+query II rowsort corr_ne_2
+SELECT mnl.id, mnl.b = ALL (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+query I rowsort corr_ne_3
+SELECT mnl.id FROM mnl WHERE mnl.b = ALL (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a)
+----
+
+query II rowsort corr_ne_4
+SELECT mnl.id, mnl.b <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a IS NOT DISTINCT FROM mnl.a) AS m FROM mnl
+----
+
+endloop
+
+# ---- case: gpu_execution correlated ANY comparing its correlated column falls back
+
+# `mnl.a` is both the correlation key and the compared operand, which a mixed join cannot take.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT mnl.id, mnl.a <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort fb_corr_col_1
+SELECT mnl.id, mnl.a <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort fb_corr_col_1
+SELECT mnl.id, mnl.a <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: gpu_execution correlated IN / ANY on a fixed-size ARRAY falls back
+
+# The cuDF AST has no comparison on nested values, and the per-group NULL rule is not built for them.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT mnl.id, array_value(mnl.b, mnl.id) <> ANY (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort fb_array_1
+SELECT mnl.id, array_value(mnl.b, mnl.id) <> ANY (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort fb_array_1
+SELECT mnl.id, array_value(mnl.b, mnl.id) <> ANY (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT mnl.id, array_value(mnl.b, mnl.id) IN (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort fb_array_2
+SELECT mnl.id, array_value(mnl.b, mnl.id) IN (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort fb_array_2
+SELECT mnl.id, array_value(mnl.b, mnl.id) IN (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: gpu_execution correlated ordered ANY runs on GPU as an aggregate
+
+# DuckDB plans an ordered ANY / ALL (`<`, `<=`, `>`, `>=`) as a min/max aggregate under a SINGLE join,
+# so no MARK join is involved, whichever column is compared.
+# ord_any_1: mnl row 1 (100) is not above its group's 100, and the group holds a NULL `b`: NULL. Row 4
+# (300) is not above 999 in a group with no NULL: FALSE.
+# ord_any_2: row 1 matches. ord_any_3: row 4 matches.
+# ord_any_4, ord_any_5: ALL negates an ANY, so an empty group (rows 5 and 6) is TRUE.
+# ord_any_7: the compared column is the correlated one.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort ord_any_1
+SELECT mnl.id, mnl.b > ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+query II rowsort ord_any_2
+SELECT mnl.id, mnl.b >= ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+query II rowsort ord_any_3
+SELECT mnl.id, mnl.b < ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+query II rowsort ord_any_4
+SELECT mnl.id, mnl.b <= ALL (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+query I rowsort ord_any_5
+SELECT mnl.id FROM mnl WHERE mnl.b <= ALL (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a)
+----
+
+query II rowsort ord_any_6
+SELECT mnl.id, mnl.b > ANY (SELECT mnr.b FROM mnr WHERE mnr.a IS NOT DISTINCT FROM mnl.a) AS m FROM mnl
+----
+
+query II rowsort ord_any_7
+SELECT mnl.id, mnl.a > ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
+----
+
+endloop
+
+# ---- case: gpu_execution correlated IN MARK join with a cast IN operand
+
+# The SMALLINT operand is cast to the subquery's INTEGER, so the IN key is a materialized column on the
+# probe side.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort cast_in_1
+SELECT mtl.id, mtl.b IN (SELECT mtr.b FROM mtr WHERE mtr.a = mtl.a) AS in_b FROM mtl
+----
+
+endloop
+
+# ---- case: gpu_execution all-null-safe MARK join runs on GPU with definite marks
+
+# ns_mark_1: every key null-safe => EQUAL matching and definite marks. mnl rows 2, 3 and 5 have a NULL
+# `b` that must match mnr's NULL `b`.
+# ns_mark_2: both correlated predicates decorrelate to null-safe delim keys, so this is all-null-safe
+# too (it is the query that was [!mayfail] before).
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort ns_mark_1
+SELECT mnl.id, EXISTS (SELECT 1 FROM mnr WHERE mnr.b IS NOT DISTINCT FROM mnl.b) AS has_match FROM mnl
+----
+
+query II rowsort ns_mark_2
+SELECT mnl.id, EXISTS (SELECT 1 FROM mnr WHERE mnr.a = mnl.a AND mnr.b IS NOT DISTINCT FROM mnl.b) AS has_match FROM mnl
+----
+
+endloop
+
+# ---- case: gpu_execution correlated projected EXISTS keeps definite marks on GPU
+
+# exists_1: DuckDB decorrelates a projected correlated EXISTS into an all-null-safe MARK over a build
+# side pre-filtered to `a IS NOT NULL`. The null-safe key is what makes an unmatched row a definite
+# FALSE, so under the old UNEQUAL pin mnl row 6 (a IS NULL, unmatched) came back NULL instead of false.
+# exists_2: NOT EXISTS negates the same mark; a stray NULL would surface here as a missing row.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort exists_1
+SELECT mnl.id, EXISTS (SELECT 1 FROM mnr WHERE mnr.a = mnl.a) AS has_match FROM mnl
+----
+
+query II rowsort exists_2
+SELECT mnl.id, NOT EXISTS (SELECT 1 FROM mnr WHERE mnr.a = mnl.a) AS no_match FROM mnl
+----
+
+endloop
+
+# ---- case: gpu_execution null-safe MARK rejection does not spill onto plain IN/EXISTS
+
+# Regression guard on the plan-time screen: an uncorrelated MARK, whose only key is a plain '=', keeps
+# running on the GPU.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort plain_mark_1
+SELECT mnl.id, mnl.b IN (SELECT mnr.b FROM mnr) AS in_b FROM mnl
+----
+
+query II rowsort plain_mark_2
+SELECT mnl.id, mnl.a IN (SELECT mnr.a FROM mnr) AS in_a FROM mnl
+----
+
+endloop
+
+# ---- case: gpu_execution hash-partitioned null-safe MARK join matches the CPU
+
+# An all-null-safe MARK over a build larger than both hash_partition_bytes and
+# max_build_hash_table_bytes runs hash-partitioned (STANDARD, natural partition count) instead of one
+# forced whole-build BUILD_PROBE partition. Both sides carry NULL keys, so NULL-to-NULL matches and
+# definite FALSE misses are exercised across partitions.
+statement ok
+SET hash_partition_bytes = 1048576;
+
+statement ok
+SET max_build_hash_table_bytes = 524288;
+
+statement ok
+SET scan_task_batch_size = 262144;
+
+# Below the per-partition build size: only the planner's whole-build concat (join_concat_all) folds
+# each partition's build into the one batch a MARK needs.
+statement ok
+SET concat_batch_bytes = 65536;
+
+# Correlated projected EXISTS: decorrelates to an all-null-safe MARK.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort part_ns_1
+SELECT has_match, count(*), sum(id) FROM (SELECT pml.id, EXISTS (SELECT 1 FROM pmr WHERE pmr.k = pml.k) AS has_match FROM pml) GROUP BY has_match
+----
+
+query III rowsort part_ns_2
+SELECT has_match, count(*), sum(id) FROM (SELECT pml.id, EXISTS (SELECT 1 FROM pmr WHERE pmr.k IS NOT DISTINCT FROM pml.k) AS has_match FROM pml) GROUP BY has_match
+----
+
+endloop
+
+statement ok
+RESET concat_batch_bytes;
+
+statement ok
+RESET scan_task_batch_size;
+
+statement ok
+RESET max_build_hash_table_bytes;
+
+statement ok
+RESET hash_partition_bytes;
+
+# ---- case: gpu_execution hash-partitioned null-propagating MARK join matches the CPU
+
+# Null-propagating ('=') MARK joins (IN / NOT IN, = ANY / <> ALL) over a build larger than both
+# hash_partition_bytes and max_build_hash_table_bytes are hash-partitioned too. SQL's NULL rule is
+# global, so a single NULL build key, which lands in one partition, must still turn every unmatched
+# probe row in every other partition into NULL.
+statement ok
+SET hash_partition_bytes = 1048576;
+
+statement ok
+SET max_build_hash_table_bytes = 524288;
+
+statement ok
+SET scan_task_batch_size = 262144;
+
+# Below the per-partition build size: only the planner's whole-build concat (join_concat_all) folds
+# each partition's build into the one batch a MARK needs.
+statement ok
+SET concat_batch_bytes = 65536;
+
+# part_np_1, part_np_2: projected IN / NOT IN marks, including NULL probe keys: true / false / NULL per row.
+# part_np_3: NOT IN as a filter: any NULL build key filters every row out.
+# part_np_4, part_np_5: = ANY / <> ALL spellings.
+foreach build ppr_clean ppr_one_null ppr_nulls
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort part_np_1
+SELECT in_k, count(*), sum(id) FROM (SELECT id, k IN (SELECT k FROM {build}) AS in_k FROM ppl) GROUP BY in_k
+----
+
+query III rowsort part_np_2
+SELECT not_in_k, count(*), sum(id) FROM (SELECT id, k NOT IN (SELECT k FROM {build}) AS not_in_k FROM ppl) GROUP BY not_in_k
+----
+
+query II rowsort part_np_3
+SELECT count(*), sum(id) FROM ppl WHERE k NOT IN (SELECT k FROM {build})
+----
+
+query II rowsort part_np_4
+SELECT m, count(*) FROM (SELECT k = ANY (SELECT k FROM {build}) AS m FROM ppl) GROUP BY m
+----
+
+query II rowsort part_np_5
+SELECT m, count(*) FROM (SELECT k <> ALL (SELECT k FROM {build}) AS m FROM ppl) GROUP BY m
+----
+
+endloop
+
+reset label part_np_1
+
+reset label part_np_2
+
+reset label part_np_3
+
+reset label part_np_4
+
+reset label part_np_5
+
+endloop
+
+# A correlated IN mixes a null-safe correlation key with the plain IN key. Its NULL rule is per value
+# of `g`: 13 large groups here, each holding NULL keys, so every miss is NULL.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort part_np_6
+SELECT in_k, count(*) FROM (SELECT ppl.k IN (SELECT ppr_nulls.k FROM ppr_nulls WHERE ppr_nulls.g = ppl.g) AS in_k FROM ppl) GROUP BY in_k
+----
+
+endloop
+
+statement ok
+RESET concat_batch_bytes;
+
+statement ok
+RESET scan_task_batch_size;
+
+statement ok
+RESET max_build_hash_table_bytes;
+
+statement ok
+RESET hash_partition_bytes;
+
+# ---- case: gpu_execution hash-partitioned correlated IN MARK join matches the CPU
+
+# A correlated IN over a build larger than both hash_partition_bytes and max_build_hash_table_bytes.
+# Its MARK join is hash-partitioned on the correlated column alone, so each mark needs only its own
+# partition's build.
+statement ok
+SET hash_partition_bytes = 1048576;
+
+statement ok
+SET max_build_hash_table_bytes = 524288;
+
+statement ok
+SET scan_task_batch_size = 262144;
+
+# Below the per-partition build size: only the planner's whole-build concat (join_concat_all) folds
+# each partition's build into the one batch a MARK needs.
+statement ok
+SET concat_batch_bytes = 65536;
+
+# The C++ loop over the correlation ("cpr.g = cpl.g", "cpr.g IS NOT DISTINCT FROM cpl.g") is written
+# out: the values have spaces. A NULL probe `g` equals nothing under '=', so its group is empty; under
+# IS NOT DISTINCT FROM it is the build's NULL group.
+# _3: NOT IN as a filter keeps the definite FALSE marks: a miss in a group with no NULL `k`, and every
+# row of an empty group.
+# _4, _5: `<>` as the mixed-join predicate: every build group holds several `k`s, so a non-NULL probe
+# `k` differs from one of its group's, and `= ALL` keeps only the empty groups' rows.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort part_corr_eq_1
+SELECT in_k, count(*), sum(id) FROM (SELECT cpl.id, cpl.k IN (SELECT cpr.k FROM cpr WHERE cpr.g = cpl.g) AS in_k FROM cpl) GROUP BY in_k
+----
+
+query III rowsort part_corr_eq_2
+SELECT not_in_k, count(*), sum(id) FROM (SELECT cpl.id, cpl.k NOT IN (SELECT cpr.k FROM cpr WHERE cpr.g = cpl.g) AS not_in_k FROM cpl) GROUP BY not_in_k
+----
+
+query II rowsort part_corr_eq_3
+SELECT count(*), sum(id) FROM cpl WHERE cpl.k NOT IN (SELECT cpr.k FROM cpr WHERE cpr.g = cpl.g)
+----
+
+query III rowsort part_corr_eq_4
+SELECT m, count(*), sum(id) FROM (SELECT cpl.id, cpl.k <> ANY (SELECT cpr.k FROM cpr WHERE cpr.g = cpl.g) AS m FROM cpl) GROUP BY m
+----
+
+query II rowsort part_corr_eq_5
+SELECT count(*), sum(id) FROM cpl WHERE cpl.k = ALL (SELECT cpr.k FROM cpr WHERE cpr.g = cpl.g)
+----
+
+query III rowsort part_corr_ns_1
+SELECT in_k, count(*), sum(id) FROM (SELECT cpl.id, cpl.k IN (SELECT cpr.k FROM cpr WHERE cpr.g IS NOT DISTINCT FROM cpl.g) AS in_k FROM cpl) GROUP BY in_k
+----
+
+query III rowsort part_corr_ns_2
+SELECT not_in_k, count(*), sum(id) FROM (SELECT cpl.id, cpl.k NOT IN (SELECT cpr.k FROM cpr WHERE cpr.g IS NOT DISTINCT FROM cpl.g) AS not_in_k FROM cpl) GROUP BY not_in_k
+----
+
+query II rowsort part_corr_ns_3
+SELECT count(*), sum(id) FROM cpl WHERE cpl.k NOT IN (SELECT cpr.k FROM cpr WHERE cpr.g IS NOT DISTINCT FROM cpl.g)
+----
+
+query III rowsort part_corr_ns_4
+SELECT m, count(*), sum(id) FROM (SELECT cpl.id, cpl.k <> ANY (SELECT cpr.k FROM cpr WHERE cpr.g IS NOT DISTINCT FROM cpl.g) AS m FROM cpl) GROUP BY m
+----
+
+query II rowsort part_corr_ns_5
+SELECT count(*), sum(id) FROM cpl WHERE cpl.k = ALL (SELECT cpr.k FROM cpr WHERE cpr.g IS NOT DISTINCT FROM cpl.g)
+----
+
+endloop
+
+statement ok
+RESET concat_batch_bytes;
+
+statement ok
+RESET scan_task_batch_size;
+
+statement ok
+RESET max_build_hash_table_bytes;
+
+statement ok
+RESET hash_partition_bytes;
+
+# Below, every key is IS NOT DISTINCT FROM, the join a set operation lowers to. Each case disables
+# build_side_probe_side so the join keeps its left-side type instead of flipping to a RIGHT_ form.
+
+# ---- case: gpu_execution all-null-safe SEMI join matches NULL to NULL
+
+# Ids 1, 2 and 3 survive: l's NULL keys match r's NULL key.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort semi_1
+SELECT l.id, l.k FROM l SEMI JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+query I rowsort semi_2
+SELECT count(*) FROM l SEMI JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution two-key all-null-safe SEMI join matches partial NULLs
+
+# Ids 1 and 2 survive; id 3 differs from (1, 3) in its non-NULL column.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort semi2k_1
+SELECT pl.id, pl.a, pl.b FROM pl SEMI JOIN pr ON pl.a IS NOT DISTINCT FROM pr.a AND pl.b IS NOT DISTINCT FROM pr.b
+----
+
+query I rowsort semi2k_2
+SELECT count(*) FROM pl SEMI JOIN pr ON pl.a IS NOT DISTINCT FROM pr.a AND pl.b IS NOT DISTINCT FROM pr.b
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution all-null-safe SEMI join on DOUBLE keys matches signed zero and NaN
+
+# The CPU keeps ids 1 and 2. Ids only, so the comparison does not depend on how -0.0 prints.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort semi_dbl_1
+SELECT fl.id FROM fl SEMI JOIN fr ON fl.k IS NOT DISTINCT FROM fr.k
+----
+
+query I rowsort semi_dbl_2
+SELECT count(*) FROM fl SEMI JOIN fr ON fl.k IS NOT DISTINCT FROM fr.k
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution all-null-safe ANTI join removes NULL matched by NULL
+
+# Only id 4 survives: l's NULL keys match r's NULL key and are removed.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort anti_1
+SELECT l.id, l.k FROM l ANTI JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+query I rowsort anti_2
+SELECT count(*) FROM l ANTI JOIN r ON l.k IS NOT DISTINCT FROM r.k
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution two-key all-null-safe ANTI join matches partial NULLs
+
+# Only id 3 survives.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort anti2k_1
+SELECT pl.id, pl.a, pl.b FROM pl ANTI JOIN pr ON pl.a IS NOT DISTINCT FROM pr.a AND pl.b IS NOT DISTINCT FROM pr.b
+----
+
+query I rowsort anti2k_2
+SELECT count(*) FROM pl ANTI JOIN pr ON pl.a IS NOT DISTINCT FROM pr.a AND pl.b IS NOT DISTINCT FROM pr.b
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution all-null-safe ANTI join on DOUBLE keys matches signed zero and NaN
+
+# The CPU keeps only id 3.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort anti_dbl_1
+SELECT fl.id FROM fl ANTI JOIN fr ON fl.k IS NOT DISTINCT FROM fr.k
+----
+
+query I rowsort anti_dbl_2
+SELECT count(*) FROM fl ANTI JOIN fr ON fl.k IS NOT DISTINCT FROM fr.k
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution all-null-safe ANTI join against an empty right side keeps every row
+
+# r_empty is created with the other tables, before the CHECKPOINT.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort anti_empty_1
+SELECT l.id, l.k FROM l ANTI JOIN r_empty ON l.k IS NOT DISTINCT FROM r_empty.k
+----
+
+query I rowsort anti_empty_2
+SELECT count(*) FROM l ANTI JOIN r_empty ON l.k IS NOT DISTINCT FROM r_empty.k
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# ---- case: gpu_execution all-null-safe ANTI join against an empty right side keeps every row without BUILD_PROBE
+
+# A zero budget turns BUILD_PROBE, and with it broadcast, off even for a zero-byte build.
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load') || ',build_side_probe_side';
+
+statement ok
+SET max_build_hash_table_bytes = 0;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort anti_empty_nobp_1
+SELECT l.id, l.k FROM l ANTI JOIN r_empty ON l.k IS NOT DISTINCT FROM r_empty.k
+----
+
+query I rowsort anti_empty_nobp_2
+SELECT count(*) FROM l ANTI JOIN r_empty ON l.k IS NOT DISTINCT FROM r_empty.k
+----
+
+endloop
+
+statement ok
+RESET max_build_hash_table_bytes;
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
