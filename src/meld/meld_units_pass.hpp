@@ -30,12 +30,12 @@ namespace sirius::meld {
 void add_meld_units_option(duckdb::DBConfig& config);
 
 /**
- * @brief Hands to Meld each ungrouped aggregate whose input is filters and projections over a
- * table scan, where Meld takes the plan.
+ * @brief Hands to Meld each aggregate, grouped or not, whose input is filters and projections over
+ * a table scan, where Meld takes the plan.
  *
- * The aggregate keeps a Meld unit computing its per-batch partial, and the scan becomes its child
- * in place of the operators the unit computes. What Meld refuses stays as it was. Runs before the
- * plan's parents are set. Returns how many aggregates Meld was given.
+ * A Meld aggregate whose Meld unit computes the per-batch partial takes the aggregate's place, and
+ * the scan becomes its child in place of the operators the unit computes. What Meld refuses stays
+ * as it was. Runs before the plan's parents are set. Returns how many aggregates Meld was given.
  */
 std::size_t place_meld_units(op::sirius_physical_operator& plan);
 

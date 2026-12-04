@@ -586,6 +586,13 @@ class sirius_physical_operator {
 
   virtual std::string params_to_string() const { return ""; }
 
+  //! What the operator adds to its pipeline's Quent declaration, under its name and id there;
+  //! nullopt for nothing.
+  [[nodiscard]] virtual std::optional<quent::DynamicAttributes> telemetry_attributes() const
+  {
+    return std::nullopt;
+  }
+
   virtual std::string to_string() const;
 
   void print() const;
