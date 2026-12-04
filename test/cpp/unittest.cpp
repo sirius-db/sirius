@@ -33,6 +33,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace duckdb;
@@ -68,6 +69,9 @@ static bool is_test_child_process() { return std::getenv("SIRIUS_TEST_CHILD_PROC
  *
  * A [child_process] case runs its body in a child process. The parent only starts and reaps the
  * child, so it activates no environment for the case; the tags above apply in the child.
+ *
+ * The listener also drops the database a test file keeps for its consecutive cases
+ * (sirius::test::keep_for_file), so that one never lives next to an environment.
  */
 struct shared_env_listener : Catch::EventListenerBase {
   using EventListenerBase::EventListenerBase;
@@ -99,9 +103,26 @@ struct shared_env_listener : Catch::EventListenerBase {
     sirius::util::install_segfault_backtrace_handler();
   }
 
+  void testCasePartialEnded(Catch::TestCaseStats const& stats, std::uint64_t) override
+  {
+    // After a failed assertion the next section or case starts on a new database.
+    if (stats.totals.assertions.failed > 0) { sirius::test::drop_kept_unless(); }
+  }
+
+  void testRunEnded(Catch::TestRunStats const&) override
+  {
+    // main() ends with std::quick_exit, which destroys no static object.
+    sirius::test::drop_kept_unless();
+  }
+
   void testCaseStarting(Catch::TestCaseInfo const& info) override
   {
     auto needs = classify(info);
+
+    // A database a file keeps for its cases goes before an environment resumes, and never lives
+    // into a case of another file.
+    sirius::test::drop_kept_unless(needs == env_need::NONE ? std::string_view{info.lineInfo.file}
+                                                           : std::string_view{});
 
     // Pause environments that should not be active for this test
     if (needs != env_need::SHARED && sirius::test::g_shared_env &&

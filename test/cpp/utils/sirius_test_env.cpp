@@ -28,8 +28,13 @@
 
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <duckdb/main/config.hpp>
+#include <unistd.h>
 
 #include <cstdlib>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <utility>
 
 namespace sirius::test {
 
@@ -102,6 +107,37 @@ shared_test_env* g_shared_env           = nullptr;
 shared_test_env* g_integration_env      = nullptr;
 shared_test_env* g_integration_env_2gpu = nullptr;
 
+namespace {
+
+struct kept_database {
+  std::string source_file;
+  std::function<void()> drop;
+};
+
+std::optional<kept_database> kept;
+
+}  // namespace
+
+void keep_for_file(std::string source_file, std::function<void()> drop)
+{
+  if (kept && kept->source_file != source_file) {
+    throw std::logic_error("keep_for_file: " + source_file + " cannot keep a database while " +
+                           kept->source_file + " keeps one");
+  }
+  kept = kept_database{std::move(source_file), std::move(drop)};
+}
+
+void drop_kept_unless(std::string_view source_file)
+{
+  if (!kept || (!source_file.empty() && kept->source_file == source_file)) { return; }
+  if (isatty(STDOUT_FILENO) == 0) {
+    std::cout << "Dropping the database kept for: " << kept->source_file << std::endl;
+  }
+  auto drop = std::move(kept->drop);
+  kept.reset();
+  drop();
+}
+
 std::unique_ptr<duckdb::DuckDB> open_sirius_db(char const* path,
                                                std::filesystem::path const& config_path)
 {
@@ -149,6 +185,12 @@ void shared_test_env::pause()
 
 void shared_test_env::resume()
 {
+  // A context restores cuDF's pinned memory resource to the one it found. Two live contexts
+  // destroyed out of order leave it pointing at a freed allocator.
+  if (kept) {
+    throw std::logic_error("shared_test_env::resume: " + kept->source_file +
+                           " still keeps a database");
+  }
   // Recreate DuckDB with the shared config — reinitializes SiriusContext.
   create_db();
 }
