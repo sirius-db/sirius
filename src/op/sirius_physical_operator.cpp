@@ -154,7 +154,8 @@ void pipelineable_operator_data::prepare_for_processing(
     }
     try {
       if (std::optional<pipeline::lock_and_prepare_batch_result> maybe_result =
-            pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream)) {
+            pipeline::lock_and_prepare_batch(
+              batch, requested_memory_space, stream, preparation_stop())) {
         pipeline::lock_and_prepare_batch_result result = *maybe_result;
 
         std::visit(

@@ -251,7 +251,7 @@ std::unique_ptr<op::operator_data> materialize_deferred_input(
   } catch (...) {
     if (auto failure = failure_after_gpu_work(std::current_exception(), stream)) {
       retain_unjoined_owner(output);
-      throw *failure;
+      throw_unjoined(std::current_exception(), *failure);
     }
     throw;
   }
@@ -291,13 +291,39 @@ std::unique_ptr<op::operator_data> run_one_operator(
     if (sticky != cudaSuccess)
       throw std::runtime_error(std::string("CUDA operator failed: ") + cudaGetErrorName(sticky));
   } catch (...) {
-    auto error = std::current_exception();
-    if (auto failure = failure_after_gpu_work(error, stream)) {
+    auto error   = std::current_exception();
+    auto failure = failure_after_gpu_work(error, stream);
+    if (failure) {
       retain_unjoined_owner(operator_output_data);
       retain_unjoined_owner(materialized);
-      throw *failure;
     }
-    check_cuda_health(cudaGetLastError());
+    // Owners are retained before any formatting, and the diagnostic cannot replace the error.
+    auto const sticky = failure ? cudaSuccess : cudaGetLastError();
+    log::log_noexcept([&] {
+      std::string what = "non-standard exception";
+      try {
+        std::rethrow_exception(error);
+      } catch (std::exception const& e) {
+        what = e.what();
+      } catch (...) {
+      }
+      std::string detail;
+      if (failure) detail += "; GPU completion unconfirmed";
+      if (sticky != cudaSuccess) {
+        detail += std::format("; cleared sticky CUDA error [{}] {}",
+                              static_cast<int>(sticky),
+                              cudaGetErrorString(sticky));
+      }
+      SIRIUS_LOG_WARN(
+        "Pipeline {}: {} (id={}) failed during input materialization or execute: {}{}",
+        pipeline->get_pipeline_id(),
+        op.get_name(),
+        op.get_operator_id(),
+        what,
+        detail);
+    });
+    if (failure) throw_unjoined(error, *failure);
+    check_cuda_health(sticky);
     throw;
   }
   auto end      = std::chrono::high_resolution_clock::now();
@@ -638,7 +664,7 @@ void gpu_pipeline_task::publish_output(op::operator_data& output_data, ::cuda::s
   } catch (...) {
     if (auto failure = failure_after_gpu_work(std::current_exception(), stream)) {
       retain_unjoined_owner(materialized);
-      throw *failure;
+      throw_unjoined(std::current_exception(), *failure);
     }
     throw;
   }
@@ -742,6 +768,11 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
            .target = quent::memory_space::MemorySpaceId{_reservation_memory_resource_id},
            .data   = {.bytes = _reservation_bytes},
      }});
+  // A batch upgrade may wait behind a reader that never releases after unconfirmed completion.
+  // Let it observe this query's stop so the task still returns its work lease.
+  if (auto completion = get_completion_handler()) {
+    local_state._input_data->set_preparation_stop(completion->execution_stop_token());
+  }
   try {
     try {
       local_state._input_data->prepare_for_processing(requested_memory_space, stream);
@@ -750,7 +781,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       if (auto failure = failure_after_gpu_work(std::current_exception(), stream)) {
         _unsafe_completion = true;
         retain_unjoined_owner(local_state._input_data);
-        throw *failure;
+        throw_unjoined(std::current_exception(), *failure);
       }
       throw;
     }
@@ -837,7 +868,9 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       try {
         materialized = materialize_sink_input(*output_data, stream);
       } catch (const rmm::out_of_memory& oom) {
-        if (auto failure = failure_after_gpu_work(std::current_exception(), stream)) throw *failure;
+        if (auto failure = failure_after_gpu_work(std::current_exception(), stream)) {
+          throw_unjoined(std::current_exception(), *failure);
+        }
         auto peak_bytes = _allocator ? _allocator->get_peak_allocated_bytes(stream) : 0;
         auto const bytes_to_materialize_input =
           local_state.get_reservation_size_info()->bytes_to_materialize_input;
@@ -924,7 +957,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       _unsafe_completion = true;
       retain_unjoined_owner(output_data);
       retain_unjoined_owner(materialized);
-      throw *failure;
+      throw_unjoined(std::current_exception(), *failure);
     }
     throw;
   }

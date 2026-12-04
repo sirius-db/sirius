@@ -103,6 +103,15 @@ inline std::optional<unjoined_gpu_work> failure_after_gpu_work(std::exception_pt
   return result.error;
 }
 
+// Throw the safety error failure_after_gpu_work() returned for @p original. An original that
+// already is one is rethrown as it is, keeping its dynamic type and any nested cause.
+[[noreturn]] inline void throw_unjoined(std::exception_ptr original,
+                                        unjoined_gpu_work const& failure)
+{
+  if (is_unjoined_gpu_work(original)) std::rethrow_exception(original);
+  throw failure;
+}
+
 // No allocation on the production failure path. The caller must keep the allocator backing
 // and stream alive while the runtime remains active.
 template <class T>

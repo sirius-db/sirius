@@ -177,10 +177,7 @@ void gpu_pipeline_executor::process_task(
     auto const* pipe    = gpu_task->get_pipeline();
     auto const query_id = pipe ? pipe->get_query_id() : make_query_id(0);
     iteration_query     = query_id;
-    if (!_query_lifecycle.accepts_work(query_id)) {
-      _query_lifecycle.require_gpu_completion();
-      return;
-    }
+    if (!_query_lifecycle.accepts_work(query_id)) { return; }
     // Pass this executor's memory space so cross-space inputs (host/disk tiers and GPU data on
     // another device, which prepare clones into this space) are counted in the reservation.
     auto reservation_info = gpu_task->get_estimated_reservation_size_info(_memory_space);
@@ -227,6 +224,8 @@ void gpu_pipeline_executor::process_task(
       _memory_space->get_max_memory());
     // Retained unsafe work may never return its reservation. Do not enter the allocator's
     // uncancellable wait: retirement must still drain the manager's host work lease.
+    // TODO: wait on the space's notification channel with a timeout once cuCascade exposes
+    // one. Until then this retries every millisecond; cancellation wakes it at once.
     auto reserve_while_running = [&]() -> std::unique_ptr<cucascade::memory::reservation> {
       while (_running && _query_lifecycle.accepts_work(query_id)) {
         auto result = _memory_space->make_reservation_or_null(bytes_needs);
@@ -258,8 +257,16 @@ void gpu_pipeline_executor::process_task(
       }
       reservation = reserve_while_running();
     }
+    // Cancellation, a runtime failure or executor stop ended the wait. The query already has its
+    // outcome, so its remaining tasks are dropped without an ERROR line each.
+    auto cancelled_before_dispatch = [&] {
+      if (_running && _query_lifecycle.accepts_work(query_id)) return false;
+      if (iteration_completion)
+        iteration_completion->report_error("GPU task cancelled before dispatch");
+      return true;
+    };
     if (!reservation) {
-      _query_lifecycle.require_gpu_completion();
+      if (cancelled_before_dispatch()) return;
       SIRIUS_LOG_ERROR("GPU Pipeline Executor: Failed to acquire memory reservation for task {}",
                        gpu_task->get_task_id());
       if (auto handler = gpu_task->get_completion_handler()) {
@@ -363,7 +370,7 @@ void gpu_pipeline_executor::process_task(
         reservation ? (reservation->size() >= bytes_needs ? "satisfied" : "partial") : "failed");
 
       if (!reservation) {
-        _query_lifecycle.require_gpu_completion();
+        if (cancelled_before_dispatch()) return;
         SIRIUS_LOG_ERROR(
           "GPU Pipeline Executor: Failed to acquire memory reservation after "
           "downgrade for task {} (freed {} bytes)",
@@ -399,12 +406,7 @@ void gpu_pipeline_executor::process_task(
         gpu_task->get_task_id(),
         reservation->size());
     }
-    if (!_running || !_query_lifecycle.accepts_work(query_id)) {
-      _query_lifecycle.require_gpu_completion();
-      if (iteration_completion)
-        iteration_completion->report_error("GPU task cancelled before dispatch");
-      return;
-    }
+    if (cancelled_before_dispatch()) return;
     memory_wait_activity.reset();
     if (auto* local_state = dynamic_cast<sirius::pipeline::sirius_pipeline_task_local_state*>(
           gpu_task->local_state())) {

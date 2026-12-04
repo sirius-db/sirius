@@ -665,7 +665,12 @@ std::size_t SiriusContext::run_mandatory_cleanup(sirius::query_id_t query_id,
   // after the query future already delivered an unrelated error.
   auto completion = window_completion(query_id);
   retire_query_work(query_id, query_retirement_mode::cancelled);
-  query_lifecycle_.require_gpu_completion();
+  // A query whose own GPU completion is unconfirmed keeps its resources and checkpoint keys.
+  // Every other query confirmed its work, so it still releases them and may replay on the CPU.
+  if (auto failure = query_lifecycle_.unconfirmed_completion(query_id)) {
+    throw std::runtime_error("Sirius retains this query's GPU resources: " +
+                             sirius::exec::query_lifecycle_registry::describe(*failure));
+  }
   // Finish physical retirement, then retain checkpoint keys if a reader failed to close.
   if (completion) completion->throw_if_preparation_cleanup_failed();
   auto const keys_released = release_query_state(query_id, inject_failure);
@@ -1335,58 +1340,72 @@ void SiriusContext::release_resources() noexcept
   // and the components above: stop it while they all still exist. Plans can hold the service past
   // terminate() (a prepared statement), so dropping this reference alone would not stop it.
   shutdown_exchange();
-  if (is_initialized_ && event_publisher_) event_publisher_->stop();
   if (query_lifecycle_.unsafe_completion()) {
     sirius::log::log_noexcept([&] {
       SIRIUS_LOG_ERROR("GPU shutdown waits after earlier completion failure: {}",
                        query_lifecycle_.runtime_failure_message());
     });
   }
-  // An earlier failure on one GPU does not finish work already submitted to the others, so
-  // every wait still runs. The registry keeps the first recorded cause.
-  if (memory_manager_) {
-    auto record_shutdown_failure =
-      [&](sirius::unjoined_gpu_work const& error, int device, char const* step) {
-        query_lifecycle_.report_failure(std::make_exception_ptr(error));
-        sirius::log::log_noexcept([&] {
-          SIRIUS_LOG_ERROR("GPU shutdown completion unconfirmed: {} on device {} failed: {}",
-                           step,
-                           device,
-                           cudaGetErrorName(error.error_code()));
-        });
-      };
+  // Synchronize every managed GPU, then the caller's device. A checked pass is a completion
+  // check: it records and logs each failed step and continues with the remaining devices.
+  // rmm::cuda_set_device_raii discards CUDA statuses in Release builds, so selection and
+  // restoration are explicit and a wait on the previous device is never credited to the
+  // requested one.
+  auto synchronize_gpus = [&](bool checked) {
+    if (!memory_manager_) return;
+    int current = -1;
+    auto failed = [&](sirius::unjoined_gpu_work const& error, int device, char const* step) {
+      if (!checked) return;
+      query_lifecycle_.report_failure(std::make_exception_ptr(error));
+      sirius::log::log_noexcept([&] {
+        SIRIUS_LOG_ERROR(
+          "GPU shutdown completion unconfirmed: {} on device {} failed: {}; the calling "
+          "thread's current device is {}",
+          step,
+          device,
+          cudaGetErrorName(error.error_code()),
+          current);
+      });
+    };
     auto shutdown_error = [](cudaError_t status) {
       return sirius::unjoined_gpu_work{status, sirius::gpu_completion_point::shutdown};
     };
     auto wait_for_current_device = [&](int device) {
-      auto completion = sirius::observe_gpu_completion(cudaDeviceSynchronize(),
-                                                       sirius::gpu_completion_point::shutdown);
-      if (!completion) record_shutdown_failure(completion.error, device, "wait");
+      auto const status = cudaDeviceSynchronize();
+      if (!checked) return;
+      auto completion =
+        sirius::observe_gpu_completion(status, sirius::gpu_completion_point::shutdown);
+      if (!completion) failed(completion.error, device, "wait");
     };
-    // rmm::cuda_set_device_raii discards CUDA statuses in Release builds. Check selection and
-    // restoration so a wait on the previous device is never credited to the requested one.
     int caller               = -1;
     auto const caller_status = cudaGetDevice(&caller);
+    current                  = caller;
     if (caller_status != cudaSuccess) {
-      record_shutdown_failure(shutdown_error(caller_status), caller, "query current device");
+      failed(shutdown_error(caller_status), caller, "query current device");
     }
     for (auto const* space :
          memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU)) {
       int const device = space->get_device_id();
       if (auto const status = cudaSetDevice(device); status != cudaSuccess) {
-        record_shutdown_failure(shutdown_error(status), device, "select");
+        failed(shutdown_error(status), device, "select");
         continue;
       }
+      current = device;
       wait_for_current_device(device);
     }
     if (caller_status == cudaSuccess) {
       if (auto const status = cudaSetDevice(caller); status != cudaSuccess) {
-        record_shutdown_failure(shutdown_error(status), caller, "restore");
+        // The thread leaves teardown on the last GPU it selected.
+        failed(shutdown_error(status), caller, "restore");
       } else {
+        current = caller;
         wait_for_current_device(caller);
       }
     }
-  }
+  };
+  // An earlier failure on one GPU does not finish work already submitted to the others, so
+  // every wait still runs. The registry keeps the first recorded cause.
+  synchronize_gpus(true);
   if (scan_manager_) { scan_manager_->reset_all(); }
   // Drop any per-query state a window failed to clean up (e.g. a latched-unavailable path whose
   // best-effort reset threw). Doing it here, rather than letting ~task_creator do it, keeps the
@@ -1396,6 +1415,10 @@ void SiriusContext::release_resources() noexcept
   }
   // Outstanding leases make resource destruction unsafe; failure here must be fatal.
   query_lifecycle_.clear();
+  // HOST downgrade executors borrow the scan manager's default ioctx cache, and both they and
+  // the creator borrow the scheduler: destroy the borrowers first.
+  task_creator_.reset();
+  downgrade_executors_.clear();
   scan_manager_.reset();
 
   // Release indexes and reservations while the memory manager is still alive.
@@ -1403,14 +1426,18 @@ void SiriusContext::release_resources() noexcept
   cuvs_index_cache_.reset();
 
   // Drop any remaining per-query repositories while the memory manager is still alive. The
-  // downgrade executors (the only other holders of a manager reference) were stopped above, so
-  // no borrower can outlive this.
+  // downgrade executors (the only other holders of a manager reference) were destroyed above,
+  // so no borrower can outlive this.
   data_repository_registry_.clear();
 
-  task_creator_.reset();
-  downgrade_executors_.clear();
+  // The GPU executors own the task streams. Outputs and batches released above enqueue their
+  // frees on those streams, so the scheduler goes after them.
   task_scheduler_.reset();
   telemetry_context_.reset();
+
+  // As before this change, wait for the asynchronous frees the destructors above submitted
+  // before the allocators go. This pass is not a completion check: its status is not recorded.
+  synchronize_gpus(false);
 
   // Restore the previous cuDF pinned memory resource and threshold before destroying the
   // slab allocator — cuDF holds a non-owning reference and would dangle after reset().
@@ -2691,7 +2718,7 @@ void SiriusContextExtensionCallback::initialize_context()
 {
   if (disabled_ || context_) { return; }
 
-  auto context = make_shared_ptr<SiriusContext>();
+  auto context = duckdb::make_shared_ptr<SiriusContext>();
   // Every pool Sirius owns is started in here, on whatever thread runs the LOAD.
   sirius::util::scoped_process_affinity const affinity;
   if (affinity.changed()) {
