@@ -46,7 +46,8 @@ std::unique_ptr<duckdb::DuckDB> open_sirius_db(char const* path,
  * @brief Shared test environment that holds a single DuckDB instance and SiriusContext.
  *
  * The constructor creates a DuckDB instance with @p config_path, which triggers the extension
- * callback to create a SiriusContext.
+ * callback to create a SiriusContext. With start::PAUSED it only stores @p config_path, and the
+ * first resume() creates the instance.
  * All tests in the "shared" phase get connections to this DuckDB instance, avoiding
  * the overhead of repeated SiriusContext creation/destruction.
  *
@@ -56,7 +57,9 @@ std::unique_ptr<duckdb::DuckDB> open_sirius_db(char const* path,
  */
 class shared_test_env {
  public:
-  explicit shared_test_env(const std::filesystem::path& config_path);
+  enum class start { ACTIVE, PAUSED };
+
+  explicit shared_test_env(const std::filesystem::path& config_path, start state = start::ACTIVE);
   ~shared_test_env();
 
   shared_test_env(const shared_test_env&)            = delete;
