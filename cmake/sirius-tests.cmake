@@ -21,6 +21,22 @@ add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 # Export DuckDB's host API for third-party extensions such as Iceberg.
 set_target_properties(sirius_unittest PROPERTIES ENABLE_EXPORTS ON)
+
+# The tests start these programs at run time, so a build of sirius_unittest must
+# build them too. A target-level dependency would make every test object wait
+# for them, and they link the whole Sirius library; with Ninja a dependency of
+# the link lets the test objects compile beside the library. Other generators do
+# not build a program from its path, so they keep the target.
+function(sirius_unittest_runs_program program)
+  if(CMAKE_GENERATOR MATCHES "Ninja")
+    set_property(
+      TARGET sirius_unittest
+      APPEND
+      PROPERTY LINK_DEPENDS $<TARGET_FILE:${program}>)
+  else()
+    add_dependencies(sirius_unittest ${program})
+  endif()
+endfunction()
 # Load Sirius in a DuckDB-only host to avoid a second embedded engine copy.
 add_executable(sirius_extension_host test/cpp/utils/duckdb_extension_host.cpp)
 target_link_libraries(sirius_extension_host PRIVATE Catch2::Catch2WithMain
@@ -38,7 +54,7 @@ set_target_properties(
              CXX_STANDARD 20
              CXX_STANDARD_REQUIRED ON
              RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
-add_dependencies(sirius_unittest sirius_extension_host)
+sirius_unittest_runs_program(sirius_extension_host)
 
 # Compile the public API test separately so engine tests remain C++20.
 add_library(
@@ -190,7 +206,7 @@ set_target_properties(
              CXX_STANDARD 20
              CXX_STANDARD_REQUIRED ON
              RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
-add_dependencies(sirius_unittest sirius_nvtx_startup)
+sirius_unittest_runs_program(sirius_nvtx_startup)
 
 # DuckDB unity builds emit strong symbols for static constexpr members that
 # conflict with inline definitions from headers included in test files.
@@ -256,7 +272,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(sirius_cuda_fault_test BEFORE
                                PRIVATE ${_VCPKG_INC})
   endif()
-  add_dependencies(sirius_unittest sirius_cuda_fault_test)
+  sirius_unittest_runs_program(sirius_cuda_fault_test)
 endif()
 
 # Isolated opt-in host allocation fault tests; the runner supplies exact
