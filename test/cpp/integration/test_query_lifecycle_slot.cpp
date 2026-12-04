@@ -968,7 +968,7 @@ void run_ac3_cpu_bypasses_gpu(duckdb::Connection& a,
                               fs::path const& output_path,
                               slot_watchdog_result& out)
 {
-  constexpr std::uint64_t kGpuCount = 20000000;
+  constexpr std::uint64_t kGpuCount = 200000;
   if (!set_gpu_execution(a, false, out.error) || !set_gpu_execution(b, false, out.error) ||
       !create_range_table(a, "cpu_small", kAc3CpuCount, out.error) ||
       !create_range_table(a, "gpu_large", kGpuCount, out.error) ||
@@ -2471,8 +2471,8 @@ TEST_CASE(kChildRunnerCase, "[.][query_lifecycle][watchdog_child]")
   if (config_raw == nullptr) {
     out.error = "watchdog child missing config path";
   } else {
-    // Shared test-environment startup resets these values after exec, so restore the
-    // watchdog's isolated-context environment before running the scenario.
+    // main() disables Sirius in a test child and builds no shared environment. The scenario's
+    // own database is the only Sirius load of this process: enable it with the watchdog's config.
     ::setenv("SIRIUS_CONFIG_FILE", config_raw, 1);
     ::unsetenv("SIRIUS_DISABLE");
     auto const output_path = fs::path(output_raw);
@@ -2548,7 +2548,8 @@ class QueryLifecycleSlotFixture {
     std::vector<sirius::test::child_process_environment::override> environment_overrides{
       {kEnvVariant, variant},
       {kEnvOutput, output_path.string()},
-      {kEnvConfig, child_config.string()}};
+      {kEnvConfig, child_config.string()},
+      {"SIRIUS_TEST_CHILD_PROCESS", "1"}};
     if (variant_requires_file_log(variant)) {
       environment_overrides.emplace_back("SIRIUS_LOG_BACKEND", "spdlog");
       environment_overrides.emplace_back("SIRIUS_LOG_DIR", log_dir.string());
@@ -2581,7 +2582,7 @@ class QueryLifecycleSlotFixture {
         result.error = "waitpid failed while waiting for watchdog child";
         return result;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds{50});
+      std::this_thread::sleep_for(std::chrono::milliseconds{2});
     }
 
     // Deadline elapsed: the child is still waiting on the follow-up query. End it
