@@ -41,6 +41,7 @@
 #include "expression/ast/utils.hpp"
 #include "expression/function_id.hpp"
 #include "helper/type_conversions.hpp"
+#include "io/path_utils.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
 #include "log/logging.hpp"
 #include "memory/runtime_stream_pool.hpp"
@@ -203,27 +204,16 @@ op::scan::bound_row_lineage bound_file_row_lineage(duckdb::FunctionData const* b
 namespace {
 std::atomic<uint64_t> next_standalone_plan_generation{1};
 
-std::string_view bare_path(std::string_view path)
-{
-  return path.starts_with("file://") ? path.substr(7) : path;
-}
-
+// @p selected_paths without a `file:` scheme: stripped by the caller once, which
+// names_data_file() would otherwise do for every descriptor and path.
 bool descriptor_targets_selected_file(sirius::op::scan::IcebergDeleteFileEntry const& descriptor,
                                       std::vector<std::string> const& selected_paths,
                                       std::unordered_set<std::string> const& exact_data_files)
 {
-  auto const target = bare_path(descriptor.referenced_data_file);
-  for (auto const& selected : selected_paths) {
-    auto const path = bare_path(selected);
-    if (target == path) return true;
-    auto const longer  = target.size() >= path.size() ? target : path;
-    auto const shorter = target.size() >= path.size() ? path : target;
-    if (!shorter.empty() && longer.ends_with(shorter) && longer.size() > shorter.size() &&
-        longer[longer.size() - shorter.size() - 1] == '/' &&
-        !sirius::op::scan::different_data_files(target, path, exact_data_files))
-      return true;
-  }
-  return false;
+  auto const target = sirius::io::strip_file_scheme(descriptor.referenced_data_file);
+  return std::ranges::any_of(selected_paths, [&](auto const& selected) {
+    return sirius::op::scan::names_data_file(target, selected, exact_data_files);
+  });
 }
 
 uint64_t reserve_standalone_plan_generation()
@@ -837,10 +827,15 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
     // descriptors that belong to the final file list so unsupported sidecars cannot reject or
     // later get opened by an otherwise valid plan.
     auto& descriptors = c.discovery->deletion_vector_entries;
-    std::erase_if(descriptors, [&](auto const& dv) {
-      return !descriptor_targets_selected_file(
-        dv, c.info->resolved_file_paths, c.discovery->exact_data_files);
-    });
+    if (!descriptors.empty()) {
+      std::vector<std::string> selected;
+      selected.reserve(c.info->resolved_file_paths.size());
+      for (auto const& path : c.info->resolved_file_paths)
+        selected.push_back(sirius::io::strip_file_scheme(path));
+      std::erase_if(descriptors, [&](auto const& dv) {
+        return !descriptor_targets_selected_file(dv, selected, c.discovery->exact_data_files);
+      });
+    }
     uint64_t total = 0;
     for (auto const& dv : descriptors) {
       // Only the vectors that survived the pruning are opened, so only they get a credential.

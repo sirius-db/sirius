@@ -233,16 +233,13 @@ struct position_order_error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-/// Whether two spellings name one data file: equal, or one a suffix of the other on a path
-/// component boundary. The path a manifest wrote and the one a scan resolved differ this way.
-[[nodiscard]] bool same_data_file(std::string_view a, std::string_view b);
-
-/// Whether @p name and @p path, which @ref same_data_file takes for one file, are two of
-/// @p exact_data_files: different data files whose paths end in one another. A `file:` scheme
-/// is ignored.
-[[nodiscard]] bool different_data_files(std::string_view name,
-                                        std::string_view path,
-                                        std::unordered_set<std::string> const& exact_data_files);
+/// Whether @p name, as a delete or a manifest spells a data file, and @p path, which a scan
+/// reads, are one data file. Each is compared without a `file:` scheme, as the inventory lists
+/// its files: equal, or one ending in "/" plus the other, which is how the path a manifest wrote
+/// and the one a scan resolved differ. Two of @p exact_data_files are two files.
+[[nodiscard]] bool names_data_file(std::string_view name,
+                                   std::string_view path,
+                                   std::unordered_set<std::string> const& exact_data_files);
 
 /// The delete files of @p inventory, without the deletion vectors that do not apply to the data
 /// file they name. Throws @ref position_order_error when a position delete cannot be ordered
