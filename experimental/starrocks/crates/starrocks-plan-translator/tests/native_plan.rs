@@ -237,3 +237,53 @@ fn refuses_a_slot_from_the_wrong_tuple_even_when_the_slot_id_exists() {
             .contains("row layout")
     );
 }
+
+#[test]
+fn traversal_rejects_disconnected_scans_and_missing_select_input() {
+    let mut params = decode(IDS);
+    let scan = nodes(&mut params)[0].clone();
+    nodes(&mut params).push(scan);
+    assert!(
+        build_sirius_plan(&params)
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected input")
+    );
+
+    nodes(&mut params).truncate(1);
+    let select = &mut nodes(&mut params)[0];
+    select.node_type = TPlanNodeType::SELECT_NODE;
+    select.num_children = 1;
+    select.file_scan_node = None;
+    assert!(
+        build_sirius_plan(&params)
+            .unwrap_err()
+            .to_string()
+            .contains("exactly one input")
+    );
+}
+
+#[test]
+fn operators_reject_incorrect_declared_child_counts() {
+    let mut params = decode(IDS);
+    nodes(&mut params)[0].num_children = 1;
+    assert!(
+        build_sirius_plan(&params)
+            .unwrap_err()
+            .to_string()
+            .contains("child count")
+    );
+
+    let mut select = nodes(&mut params)[0].clone();
+    nodes(&mut params)[0].num_children = 0;
+    select.node_type = TPlanNodeType::SELECT_NODE;
+    select.num_children = 2;
+    select.file_scan_node = None;
+    nodes(&mut params).insert(0, select);
+    assert!(
+        build_sirius_plan(&params)
+            .unwrap_err()
+            .to_string()
+            .contains("child count")
+    );
+}
