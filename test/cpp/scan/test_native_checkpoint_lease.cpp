@@ -34,7 +34,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 
 struct NativeLeaseFixture : sirius::test::GpuExecutionFixture {
   ~NativeLeaseFixture()
@@ -110,28 +109,6 @@ void prepare_native_table(NativeLeaseFixture& fixture, bool sync_observer = true
   query_ok(*fixture.con, "SELECT count(*) FROM native_lease_t");
 }
 
-bool wait_for_key(duckdb::SiriusContext& context, std::chrono::milliseconds timeout)
-{
-  auto const deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (context.get_scan_manager().holds_any_checkpoint_key()) { return true; }
-    std::this_thread::sleep_for(5ms);
-  }
-  return false;
-}
-
-bool wait_for_key_count(duckdb::SiriusContext& context,
-                        std::size_t expected,
-                        std::chrono::milliseconds timeout)
-{
-  auto const deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (context.get_scan_manager().checkpoint_key_count() == expected) { return true; }
-    std::this_thread::sleep_for(5ms);
-  }
-  return false;
-}
-
 struct phase_gate {
   std::mutex mutex;
   std::condition_variable cv;
@@ -159,6 +136,13 @@ struct phase_gate {
     cv.notify_all();
   }
   ~phase_gate() { release(); }
+};
+
+// Declare after each future whose worker cannot finish until the gate is released: a failed
+// REQUIRE then releases the gate before that future joins its worker.
+struct gate_release_guard {
+  phase_gate& gate;
+  ~gate_release_guard() { gate.release(); }
 };
 
 struct scoped_native_observer {
@@ -404,14 +388,19 @@ TEST_CASE("native checkpoint lease starts at execution preparation and releases 
   auto sibling = sibling_connection(fixture);
   auto context = sirius::test::get_registered_sirius_context(*con);
 
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1200");
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
   auto query = std::async(std::launch::async, [&] {
     auto result       = con->Query("SELECT sum(i) FROM native_lease_t");
     auto const failed = result->HasError();
     return std::make_pair(failed, scalar_or_error(std::move(result)));
   });
+  gate_release_guard release{prepared};
 
-  REQUIRE(wait_for_key(*context, 5s));
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto checkpoint = sibling->Query("CHECKPOINT");
   REQUIRE(checkpoint);
   REQUIRE(checkpoint->HasError());
@@ -421,6 +410,7 @@ TEST_CASE("native checkpoint lease starts at execution preparation and releases 
     return result->HasError() ? result->GetError() : std::string{};
   });
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
+  prepared.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
   auto [failed, value] = query.get();
   INFO(value);
@@ -470,14 +460,19 @@ TEST_CASE("planning and retained prepared native plans hold no checkpoint lease"
   CHECK_FALSE(context->get_scan_manager().holds_any_checkpoint_key());
   query_ok(*sibling, "CHECKPOINT");
 
-  query_ok(*con, "SET sirius_test_pause_native_after_prepare_ms = 1000");
+  phase_gate before_window;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "before_window") { before_window.stop(); }
+  });
   auto query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT count(*) FROM native_lease_t");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(query.wait_for(150ms) == std::future_status::timeout);
+  gate_release_guard release{before_window};
+  REQUIRE(before_window.wait());
   CHECK_FALSE(context->get_scan_manager().holds_any_checkpoint_key());
   query_ok(*sibling, "CHECKPOINT");
+  before_window.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
   CHECK(query.get() == "300000");
 }
@@ -543,19 +538,25 @@ TEST_CASE("explicit native walk refusal releases before checkpoint and CPU repla
   auto context      = sirius::test::get_registered_sirius_context(*con);
   auto const before = context->get_transparent_execution_stats();
   query_ok(*con, "SET sirius_test_inject_native_walk_failure = 'native_lease_t'");
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1200");
   auto const inner = "SELECT count(*) FROM " + attach_alias + ".main.native_lease_t";
 
+  phase_gate walk_failed;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_walk_failed") { walk_failed.stop(); }
+  });
   auto explicit_query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT * FROM gpu_execution('" + inner + "')");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release{walk_failed};
+  REQUIRE(walk_failed.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
+  walk_failed.release();
   REQUIRE(explicit_query.wait_for(10s) == std::future_status::ready);
   CHECK(explicit_query.get() == "300000");
   REQUIRE(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -563,7 +564,6 @@ TEST_CASE("explicit native walk refusal releases before checkpoint and CPU repla
   auto const after = context->get_transparent_execution_stats();
   CHECK(after.lease_held_at_replay == before.lease_held_at_replay);
   CHECK_FALSE(context->get_scan_manager().holds_any_checkpoint_key());
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 0");
   query_ok(*con, "SET gpu_execution = false");
   query_ok(*con, "SET enable_duckdb_fallback = false");
   auto failed = con->Query("SELECT * FROM gpu_execution('" + inner + "')");
@@ -585,19 +585,25 @@ TEST_CASE("native checkpoint lease releases on cancellation with a forced checkp
   prepare_native_table(fixture);
   auto sibling = sibling_connection(fixture);
   auto context = sirius::test::get_registered_sirius_context(*con);
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1500");
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
 
   auto cancelled = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT sum(i) FROM native_lease_t");
     return result->HasError();
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release{prepared};
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
   con->Interrupt();
+  prepared.release();
   CHECK(cancelled.wait_for(5s) == std::future_status::ready);
   CHECK(cancelled.get());
   CHECK(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -640,18 +646,24 @@ TEST_CASE("framework internal connections remain read-only while a native lease 
   auto sibling        = sibling_connection(fixture);
   auto internal_outer = sibling_connection(fixture);
   auto context        = sirius::test::get_registered_sirius_context(*con);
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1500");
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
 
   auto query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT sum(i) FROM native_lease_t");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release_query{prepared};
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
 
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_checkpoint{prepared};
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
 
   auto internal        = duckdb::SiriusContext::open_internal_connection(*internal_outer->context);
@@ -664,6 +676,7 @@ TEST_CASE("framework internal connections remain read-only while a native lease 
   CHECK_THROWS_AS(internal.Query("UPDATE " + qualified + " SET i = i WHERE false"),
                   duckdb::InvalidInputException);
 
+  prepared.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
   CHECK(query.get() == "44999850000");
   CHECK(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -680,18 +693,26 @@ TEST_CASE("a multi-native plan releases every checkpoint key",
   prepare_native_table(fixture);
   auto sibling = sibling_connection(fixture);
   auto context = sirius::test::get_registered_sirius_context(*con);
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 700");
+  phase_gate both_prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared" && context->get_scan_manager().checkpoint_key_count() == 2) {
+      both_prepared.stop();
+    }
+  });
 
   auto query = std::async(std::launch::async, [&] {
     auto result = con->Query(
       "SELECT count(*) FROM native_lease_t lhs JOIN native_lease_t rhs ON lhs.i = rhs.i");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key_count(*context, 2, 5s));
+  gate_release_guard release{both_prepared};
+  REQUIRE(both_prepared.wait());
+  CHECK(context->get_scan_manager().checkpoint_key_count() == 2);
   auto checkpoint = sibling->Query("CHECKPOINT");
   REQUIRE(checkpoint);
   REQUIRE(checkpoint->HasError());
   CHECK(checkpoint->GetErrorType() == duckdb::ExceptionType::TRANSACTION);
+  both_prepared.release();
   CHECK(query.wait_for(10s) == std::future_status::ready);
   CHECK(query.get() == "300000");
   CHECK(context->get_scan_manager().checkpoint_key_count() == 0);
@@ -709,15 +730,20 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
   auto writer                = sibling_connection(fixture);
   auto reader                = sibling_connection(fixture);
   auto context               = sirius::test::get_registered_sirius_context(*con);
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1800");
   query_ok(*writer, "SET gpu_execution = false");
   query_ok(*reader, "SET gpu_execution = false");
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
 
   auto query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT sum(i) FROM native_lease_t");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release_query{prepared};
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = checkpoint_connection->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
@@ -728,6 +754,7 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
     auto result = writer->Query("INSERT INTO native_lease_t VALUES (300000)");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_write{prepared};
   CHECK(write.wait_for(150ms) == std::future_status::timeout);
   query_ok(*reader, "BEGIN TRANSACTION READ ONLY");
   auto read = reader->Query("SELECT count(*) FROM native_lease_t");
@@ -736,6 +763,7 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
   CHECK(read->Collection().GetValue(0, 0).ToString() == "300000");
   query_ok(*reader, "ROLLBACK");
 
+  prepared.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
   CHECK(query.get() == "44999850000");
   CHECK(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -1120,20 +1148,26 @@ TEST_CASE("explicit error-result releases its lease before CPU replay",
   auto sibling      = sibling_connection(fixture);
   auto context      = sirius::test::get_registered_sirius_context(*con);
   auto const before = context->get_transparent_execution_stats();
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1200");
   query_ok(*con, "SET sirius_test_inject_native_decode_failure = 'native_lease_t'");
   auto const inner = "SELECT count(*) FROM " + attach_alias + ".main.native_lease_t";
 
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
   auto explicit_query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT * FROM gpu_execution('" + inner + "')");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release{prepared};
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
+  prepared.release();
   CHECK(explicit_query.wait_for(10s) == std::future_status::ready);
   CHECK(explicit_query.get() == "300000");
   CHECK(forced_checkpoint.wait_for(5s) == std::future_status::ready);
