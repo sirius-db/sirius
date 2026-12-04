@@ -44,8 +44,8 @@ uuid = "1"
 # (`--no-default-features`) to keep the pure-Rust thrift/translator build and
 # tests buildable without a Sirius build tree or a GPU.
 default = ["sirius-engine"]
-# Bring up an embedded Sirius engine context for the compute node.
-sirius-engine = ["dep:sirius-ffi"]
+# Build the native plan converter alongside the embedded engine.
+sirius-engine = ["dep:sirius-ffi", "starrocks-plan-translator/native-plan"]
 
 [dependencies]
 anyhow.workspace = true
