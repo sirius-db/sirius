@@ -41,7 +41,7 @@ bench/q21-compare/run.sh --sf 1000 --data /datasets/tpch_sf1000 --gpu-limit 32GB
 - Without `--data`, TPC-H parquet is generated into `<work>/data/tpch_sf<N>` with `tpchgen-cli`
   when it is on `PATH` (`cargo install tpchgen-cli`), else with DuckDB's `dbgen`, which is slow
   and memory-hungry above SF100.
-- S3 input uses the AWS credentials in the environment, as `test/tpch_performance/performance_test.py`
+- S3 input uses the AWS credentials in the environment, as `test/performance/performance_test.py`
   does.
 - `--branches "main kept"` limits the set; `--skip-full` runs only q21; `--skip-build` reuses
   builds in `<work>/src/<name>`.

@@ -705,7 +705,6 @@ sirius_physical_ungrouped_aggregate_merge::sirius_physical_ungrouped_aggregate_m
       ungrouped_aggregate->estimated_cardinality,
       duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES)  // default - not stored in source
 {
-  child_op = ungrouped_aggregate;
 }
 
 sirius_physical_ungrouped_aggregate_merge::sirius_physical_ungrouped_aggregate_merge(

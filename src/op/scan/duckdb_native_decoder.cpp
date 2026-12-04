@@ -242,13 +242,6 @@ pinned_segment_bytes make_all_null_validity_bytes(duckdb::idx_t row_count)
 {
   pinned_segment_bytes out;
   out.owned_bytes.assign((static_cast<std::size_t>(row_count) + 7) / 8, 0x00);
-  if (row_count % 8 != 0) {
-    // The GPU overlays validity runs by whole-byte copy onto an all-valid
-    // mask, so the padding bits of a trailing partial byte must stay 1 or
-    // they would null the next segment's leading rows. Every other validity
-    // source (DuckDB buffers, the ROARING decode above) keeps them set.
-    out.owned_bytes.back() = static_cast<uint8_t>(0xFFu << (row_count % 8));
-  }
   out.host_ptr = out.owned_bytes.data();
   out.bytes    = out.owned_bytes.size();
   return out;
