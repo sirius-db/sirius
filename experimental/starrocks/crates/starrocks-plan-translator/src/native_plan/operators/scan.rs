@@ -1,0 +1,169 @@
+//! Local Parquet scan and its FE assignment.
+use sirius::{Field, PlanNode, Schema};
+use starrocks_thrift::exprs::TExprNodeType;
+use starrocks_thrift::internal_service::TScanRangeParams;
+use starrocks_thrift::plan_nodes::TPlanNode;
+
+use super::super::NativeDescriptors;
+use super::{ConvertOperator, ConvertedRelation, FragmentConverter, Result, unsupported};
+use crate::error::{Result as TranslationResult, TranslateError};
+use crate::row_layout::RowLayout;
+use crate::scan_paths::{ScanFile, ScanFilePaths};
+
+pub(super) struct FileScan<'a> {
+    pub(super) fragment: &'a FragmentConverter<'a>,
+}
+
+impl ConvertOperator for FileScan<'_> {
+    const CHILDREN: i32 = 0;
+
+    fn build(self, scan: &TPlanNode) -> Result<ConvertedRelation> {
+        let file = scan
+            .file_scan_node
+            .as_ref()
+            .ok_or_else(|| TranslateError::malformed("missing FILE_SCAN_NODE payload"))?;
+        if file.partition_exprs.as_ref().is_some_and(|v| !v.is_empty())
+            || file.partition_infos.as_ref().is_some_and(|v| !v.is_empty())
+        {
+            return Err(unsupported(scan, "partitioned file scans are unsupported").into());
+        }
+        let tuple_id = file.tuple_id;
+        let desc = &self.fragment.descriptors;
+        let ids = desc.materialized_slot_ids(tuple_id)?;
+        let fields = ids
+            .iter()
+            .map(|id| {
+                let slot = desc.slot(tuple_id, *id)?;
+                let (data_type, nullable) = slot
+                    .slot_type
+                    .ok_or_else(|| TranslateError::descriptor("missing scan column type"))?;
+                Ok(Field {
+                    name: &slot.col_name,
+                    data_type,
+                    nullable,
+                })
+            })
+            .collect::<TranslationResult<Vec<_>>>()?;
+        let schema = Schema::new(&fields)?;
+        let assignment = FileAssignment {
+            desc,
+            tuple: tuple_id,
+            slot_ids: &ids,
+        };
+        let paths =
+            ScanFilePaths::from_fragment_checked(self.fragment.params, desc, |id, ranges| {
+                if id != scan.node_id && !ranges.is_empty() {
+                    return Err(TranslateError::malformed(format!(
+                        "unexpected scan assignment for node {id}"
+                    )));
+                }
+                assignment.check(ranges)
+            })?;
+        let [ScanFile { path, range: None }] = paths.for_node(scan.node_id) else {
+            return Err(unsupported(
+                scan,
+                "expected one complete local Parquet file; partial or multi-file scans are unsupported",
+            )
+            .into());
+        };
+        ConvertedRelation {
+            root: PlanNode::scan_parquet(local_path(path)?, &schema)?,
+            layout: RowLayout::from_tuples(desc, &[tuple_id])?,
+            tuple_id,
+        }
+        .apply_conjuncts(scan)
+    }
+}
+
+// ScanFilePaths already checks direct FILES_QUERY access, format, local authority,
+// passthrough expressions, file size, overlaps and complete coverage. Verify that
+// this particular scan also preserves the file column order and types.
+struct FileAssignment<'a> {
+    desc: &'a NativeDescriptors,
+    tuple: i32,
+    slot_ids: &'a [i32],
+}
+
+impl FileAssignment<'_> {
+    fn check(&self, ranges: &[TScanRangeParams]) -> TranslationResult<()> {
+        for range in ranges.iter().filter(|range| range.empty != Some(true)) {
+            let broker =
+                range.scan_range.broker_scan_range.as_ref().ok_or_else(|| {
+                    TranslateError::malformed("expected a FILES() broker scan range")
+                })?;
+            let mapping = &broker.params;
+            if mapping.dest_tuple_id != self.tuple
+                || mapping.src_slot_ids.len() != self.slot_ids.len()
+                || broker.ranges.iter().any(|file| {
+                    file.num_of_columns_from_file.is_some_and(|count| {
+                        usize::try_from(count).ok() != Some(self.slot_ids.len())
+                    })
+                })
+            {
+                return Err(TranslateError::malformed(
+                    "file assignment does not match the scan tuple and column count",
+                ));
+            }
+            for (dest, src) in self.slot_ids.iter().zip(&mapping.src_slot_ids) {
+                let dest_slot = self.desc.slot(self.tuple, *dest)?;
+                let src_slot = self.desc.slot(mapping.src_tuple_id, *src)?;
+                if let Some(exprs) = &mapping.expr_of_dest_slot {
+                    let bound = exprs
+                        .get(dest)
+                        .and_then(|expr| match expr.nodes.as_slice() {
+                            [node]
+                                if node.node_type == TExprNodeType::SLOT_REF
+                                    && node.num_children == 0 =>
+                            {
+                                node.slot_ref.as_ref()
+                            }
+                            _ => None,
+                        });
+                    if !bound.is_some_and(|slot| {
+                        slot.tuple_id == mapping.src_tuple_id && slot.slot_id == *src
+                    }) {
+                        return Err(TranslateError::malformed(
+                            "scan column must directly reference its assigned file slot",
+                        ));
+                    }
+                }
+                if mapping
+                    .dest_sid_to_src_sid_without_trans
+                    .as_ref()
+                    .and_then(|slots| slots.get(dest))
+                    .is_some_and(|id| id != src)
+                {
+                    return Err(TranslateError::malformed(
+                        "scan passthrough mapping disagrees with the assigned file slot",
+                    ));
+                }
+                if dest_slot.col_name != src_slot.col_name
+                    || dest_slot.slot_type.map(|v| v.0) != src_slot.slot_type.map(|v| v.0)
+                {
+                    return Err(TranslateError::malformed(
+                        "scan column mapping changes the file column order or type",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Strip the validated local file scheme before passing native path bytes to libSirius.
+fn local_path(path: &str) -> TranslationResult<&str> {
+    if let Some((scheme, rest)) = path.split_once(':')
+        && scheme.eq_ignore_ascii_case("file")
+    {
+        let path = match rest.strip_prefix("//") {
+            Some(authority_and_path) => authority_and_path
+                .find('/')
+                .map(|i| &authority_and_path[i..]),
+            None => Some(rest),
+        };
+        return path
+            .filter(|p| p.starts_with('/'))
+            .ok_or_else(|| TranslateError::malformed("file URI must have an absolute path"));
+    }
+    Ok(path)
+}
