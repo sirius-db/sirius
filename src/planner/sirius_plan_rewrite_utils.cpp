@@ -20,7 +20,6 @@
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
-#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
@@ -29,7 +28,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <map>
 #include <string>
 
 namespace sirius::planner::rewrite {
@@ -180,100 +178,6 @@ std::optional<std::vector<bool>> match_predicates(std::span<unique_ptr<Expressio
     if (!found) { return std::nullopt; }
   }
   return paired;
-}
-
-namespace {
-
-/**
- * @brief Collect the optional filters among the terms of a scan's pushed-down filter
- *
- * @param filter Pushed-down filter, a conjunction of terms or a single term
- * @param out    Receives the optional terms of @p filter
- */
-void collect_optional_terms(Expression const& filter, std::vector<Expression const*>& out)
-{
-  if (duckdb::ExpressionFilter::IsRootOptionalExpression(filter)) {
-    out.push_back(&filter);
-    return;
-  }
-  if (filter.GetExpressionType() != ExpressionType::CONJUNCTION_AND) { return; }
-  for (auto const& term : filter.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
-    collect_optional_terms(*term, out);
-  }
-}
-
-/**
- * @brief Split a scan's pushed-down filter into its terms, leaving out the optional ones not in
- * @p allowed
- *
- * @param filter  Pushed-down filter, a conjunction of terms or a single term
- * @param allowed Optional terms to keep
- * @param out     Receives the terms of @p filter to keep
- */
-void keep_terms(unique_ptr<Expression> filter,
-                std::span<Expression const* const> allowed,
-                duckdb::vector<unique_ptr<Expression>>& out)
-{
-  if (duckdb::ExpressionFilter::IsRootOptionalExpression(*filter)) {
-    if (std::ranges::any_of(allowed,
-                            [&](Expression const* other) { return filter->Equals(*other); })) {
-      out.push_back(std::move(filter));
-    }
-    return;
-  }
-  if (filter->GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
-    out.push_back(std::move(filter));
-    return;
-  }
-  for (auto& term : filter->Cast<duckdb::BoundConjunctionExpression>().GetChildrenMutable()) {
-    keep_terms(std::move(term), allowed, out);
-  }
-}
-
-}  // namespace
-
-void keep_shared_optional_filters(duckdb::LogicalGet& kept, duckdb::LogicalGet const& dropped)
-{
-  std::map<duckdb::idx_t, std::vector<Expression const*>> dropped_optional;
-  for (auto const& entry : dropped.table_filters) {
-    auto const& filter = entry.Filter();
-    auto const base    = base_column(dropped, entry.GetIndex().GetIndex());
-    if (base && filter.filter_type == duckdb::TableFilterType::EXPRESSION_FILTER &&
-        filter.Cast<duckdb::ExpressionFilter>().expr) {
-      collect_optional_terms(*filter.Cast<duckdb::ExpressionFilter>().expr,
-                             dropped_optional[*base]);
-    }
-  }
-
-  std::vector<ProjectionIndex> filtered;
-  for (auto const& entry : kept.table_filters) {
-    if (entry.Filter().filter_type == duckdb::TableFilterType::EXPRESSION_FILTER) {
-      filtered.push_back(entry.GetIndex());
-    }
-  }
-  for (auto const slot : filtered) {
-    auto& expression =
-      kept.table_filters.GetFilterByColumnIndexMutable(slot).Cast<duckdb::ExpressionFilter>().expr;
-    if (!expression) { continue; }
-    std::span<Expression const* const> allowed;
-    if (auto const base = base_column(kept, slot.GetIndex())) {
-      if (auto const found = dropped_optional.find(*base); found != dropped_optional.end()) {
-        allowed = found->second;
-      }
-    }
-    duckdb::vector<unique_ptr<Expression>> terms;
-    keep_terms(std::move(expression), allowed, terms);
-    if (terms.empty()) {
-      kept.table_filters.RemoveFilterByColumnIndex(slot);
-    } else if (terms.size() == 1) {
-      expression = std::move(terms[0]);
-    } else {
-      auto conjunction =
-        duckdb::make_uniq<duckdb::BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
-      conjunction->GetChildrenMutable() = std::move(terms);
-      expression                        = std::move(conjunction);
-    }
-  }
 }
 
 unique_ptr<duckdb::LogicalCTERef> cte_scan(duckdb::TableIndex scan_index,

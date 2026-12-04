@@ -76,10 +76,6 @@ struct shareable_subquery {
   std::size_t outer_child = 0;
   /** @brief The subquery's ungrouped aggregate */
   duckdb::LogicalAggregate* aggregate = nullptr;
-  /** @brief The outer scan, whose rows the CTE materializes */
-  duckdb::LogicalGet* outer_scan = nullptr;
-  /** @brief The subquery's scan, which the CTE replaces */
-  duckdb::LogicalGet const* subquery_scan = nullptr;
   /** @brief Per aggregate expression, its arguments over the outer scan's rows */
   std::vector<std::vector<unique_ptr<Expression>>> arguments;
   /** @brief The conditions the subquery adds to the outer scan's, which become `FILTER` clauses */
@@ -245,13 +241,15 @@ std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext
                         *aggregate->children[0]) != 1) {
       continue;
     }
+    // A hint on the outer scan is an outer-side condition like any other, so it must pair with an
+    // equal hint on the subquery's scan or the rewrite declines: the scan of the shared rows
+    // carries only hints the subquery's scan carries too.
+    // The shared rows ignore `LogicalGet::dynamic_filters` from DuckDB's join filter pushdown: safe
+    // while Sirius never reads them and its runtime filters enter only `__duckdb_delim_N` CTEs.
     auto const paired = match_predicates(outer->predicates, sub->predicates);
     if (!paired) { continue; }
 
-    shareable_subquery result{.outer_child   = 1 - side,
-                              .aggregate     = aggregate,
-                              .outer_scan    = &outer->leaves[0].op->Cast<duckdb::LogicalGet>(),
-                              .subquery_scan = &sub->leaves[0].op->Cast<duckdb::LogicalGet>()};
+    shareable_subquery result{.outer_child = 1 - side, .aggregate = aggregate};
     for (std::size_t i = 0; i < sub->predicates.size(); ++i) {
       if (!(*paired)[i]) { result.extra_conditions.push_back(std::move(sub->predicates[i])); }
     }
@@ -375,10 +373,8 @@ void share_rows(duckdb::Binder& binder,
                 unique_ptr<LogicalOperator>& slot,
                 shareable_subquery& match)
 {
-  auto& join      = *slot;
-  auto& aggregate = *match.aggregate;
-  // The outer scan's hints prune only rows the outer side does not need; the aggregate may.
-  keep_shared_optional_filters(*match.outer_scan, *match.subquery_scan);
+  auto& join               = *slot;
+  auto& aggregate          = *match.aggregate;
   auto definition          = std::move(join.children[match.outer_child]);
   auto const outer_columns = definition->GetColumnBindings();
 
