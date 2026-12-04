@@ -50,6 +50,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -282,29 +283,62 @@ std::string scanned_table(sirius_physical_operator& root)
   return {};
 }
 
+// The seven tables behind one Sirius database, kept for the consecutive cases of this file
+// (sirius::test::keep_for_file). Sharing rule: cases only plan inside BEGIN and ROLLBACK. A case
+// that changes the catalog, pins a table or leaves a database-level setting changed needs its own
+// database.
+struct set_operation_tables {
+  set_operation_tables()
+    : db(sirius::test::open_sirius_db(db_dir.path.c_str(),
+                                      std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" /
+                                        "config" / "data" / "minimal.yaml"))
+  {
+    duckdb::Connection con(*db);
+    sirius::test::query(con, "CREATE TABLE ia (k INTEGER, v VARCHAR)");
+    sirius::test::query(con, "CREATE TABLE ib (k INTEGER, v VARCHAR)");
+    sirius::test::query(con, "CREATE TABLE iwide (k BIGINT)");
+    sirius::test::query(con, "CREATE TABLE icollated (s VARCHAR COLLATE NOCASE)");
+    sirius::test::query(con, "CREATE TABLE iduration (i INTERVAL)");
+    sirius::test::query(con, "CREATE TABLE ilist (l INTEGER[])");
+    sirius::test::query(con, "CREATE TABLE iarray (i INTEGER[2], d DOUBLE[1])");
+    sirius::test::query(con, "INSERT INTO ia VALUES (1, 'a'), (2, 'b'), (3, 'c'), (NULL, 'n')");
+    sirius::test::query(con, "INSERT INTO ib VALUES (3, 'c'), (4, 'd'), (NULL, 'n')");
+    sirius::test::query(con, "INSERT INTO iwide VALUES (100), (200)");
+    sirius::test::query(con, "INSERT INTO icollated VALUES ('a'), ('A')");
+    sirius::test::query(con, "INSERT INTO iduration VALUES (INTERVAL 1 MONTH), (INTERVAL 30 DAY)");
+    sirius::test::query(con, "INSERT INTO ilist VALUES ([1, 2]), ([3])");
+    sirius::test::query(con, "INSERT INTO iarray VALUES ([1, 2], [-0.0]), ([3, 4], [0.0])");
+  }
+
+  // Declared before db so the backing directory outlives the database.
+  sirius::test::scoped_temp_directory db_dir;
+  std::unique_ptr<duckdb::DuckDB> db;
+};
+
+std::unique_ptr<set_operation_tables> file_tables;
+
+duckdb::DuckDB& kept_database()
+{
+  if (!file_tables) {
+    sirius::test::keep_for_file(__FILE__, [] { file_tables.reset(); });
+    file_tables = std::make_unique<set_operation_tables>();
+  }
+  return *file_tables->db;
+}
+
 class set_operation_lowering_fixture {
  public:
-  set_operation_lowering_fixture()
+  set_operation_lowering_fixture() : con(std::make_unique<duckdb::Connection>(kept_database()))
   {
-    auto const config = std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test" / "cpp" / "config" /
-                        "data" / "minimal.yaml";
-    db  = sirius::test::open_sirius_db(db_dir.path.c_str(), config);
-    con = std::make_unique<duckdb::Connection>(*db);
-
-    sirius::test::query(*con, "CREATE TABLE ia (k INTEGER, v VARCHAR)");
-    sirius::test::query(*con, "CREATE TABLE ib (k INTEGER, v VARCHAR)");
-    sirius::test::query(*con, "CREATE TABLE iwide (k BIGINT)");
-    sirius::test::query(*con, "CREATE TABLE icollated (s VARCHAR COLLATE NOCASE)");
-    sirius::test::query(*con, "CREATE TABLE iduration (i INTERVAL)");
-    sirius::test::query(*con, "CREATE TABLE ilist (l INTEGER[])");
-    sirius::test::query(*con, "CREATE TABLE iarray (i INTEGER[2], d DOUBLE[1])");
-    sirius::test::query(*con, "INSERT INTO ia VALUES (1, 'a'), (2, 'b'), (3, 'c'), (NULL, 'n')");
-    sirius::test::query(*con, "INSERT INTO ib VALUES (3, 'c'), (4, 'd'), (NULL, 'n')");
-    sirius::test::query(*con, "INSERT INTO iwide VALUES (100), (200)");
-    sirius::test::query(*con, "INSERT INTO icollated VALUES ('a'), ('A')");
-    sirius::test::query(*con, "INSERT INTO iduration VALUES (INTERVAL 1 MONTH), (INTERVAL 30 DAY)");
-    sirius::test::query(*con, "INSERT INTO ilist VALUES ([1, 2]), ([3])");
-    sirius::test::query(*con, "INSERT INTO iarray VALUES ([1, 2], [-0.0]), ([3, 4], [0.0])");
+    // A default collation left behind by an earlier case would make the planner refuse a plain
+    // VARCHAR key, and the "right-only child collation" case would pass without its right-child
+    // check. Read from the connection, so that the check never runs a query through Sirius.
+    duckdb::Value collation;
+    if (!con->context->TryGetCurrentSetting(duckdb::Identifier("default_collation"), collation) ||
+        !collation.ToString().empty()) {
+      throw std::runtime_error("set_operation_lowering_fixture: default_collation is '" +
+                               collation.ToString() + "' on a new connection of the kept database");
+    }
   }
 
   duckdb::unique_ptr<sirius_physical_operator> lower(std::string const& query)
@@ -312,8 +346,6 @@ class set_operation_lowering_fixture {
     return plan_set_operation(*con, query);
   }
 
-  sirius::test::scoped_temp_directory db_dir;
-  std::unique_ptr<duckdb::DuckDB> db;
   std::unique_ptr<duckdb::Connection> con;
 };
 
