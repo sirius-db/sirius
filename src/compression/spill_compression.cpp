@@ -20,10 +20,12 @@
 #include "compressed_representation.hpp"
 #include "sirius_config.hpp"
 #include "spill_io.hpp"
+#include "exec/thread_pool.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/distinct_count.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -33,6 +35,7 @@
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/cuda_device.hpp>
+#include <rmm/cuda_stream.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <absl/cleanup/cleanup.h>
@@ -52,8 +55,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -411,8 +417,6 @@ namespace {
 
 using compression::spill_compression_declined;
 
-/// Streams the column-parallel encode runs on.
-constexpr std::size_t kEncodeStreams = 4;
 
 std::string join_plans(std::vector<std::string> const& plans)
 {
@@ -435,11 +439,90 @@ struct encoded_batch {
   std::int64_t num_rows{0};
 };
 
-/// Frees @p column from a thread with no reservation attached. A free is charged to the
-/// calling thread's reservation, and the encode's must not be credited with the batch.
-void free_untracked(std::unique_ptr<cudf::column> column)
+/// Workers a spilled batch's columns encode on, shared by every downgrade thread
+/// (SIRIUS_SPILL_ENCODE_WORKERS, 8 by default). A column's encode synchronizes its stream
+/// after each operator, so columns overlap only on threads of their own.
+exec::static_thread_pool& column_encode_pool()
 {
-  std::thread([column = std::move(column)]() mutable { column.reset(); }).join();
+  static exec::static_thread_pool pool([] {
+    auto const* env = std::getenv("SIRIUS_SPILL_ENCODE_WORKERS");
+    return env != nullptr && std::atoi(env) > 0 ? std::atoi(env) : 8;
+  }(), "spill_encode");
+  return pool;
+}
+
+/// The calling encode worker's stream.
+::cuda::stream_ref encode_worker_stream()
+{
+  thread_local rmm::cuda_stream stream;
+  return stream.view();
+}
+
+/// Device bytes @p column holds. Synchronizes @p stream for a string column.
+std::size_t column_device_bytes(cudf::column_view const& column, ::cuda::stream_ref stream)
+{
+  auto const rows = static_cast<std::size_t>(column.size());
+  std::size_t bytes =
+    column.nullable() ? cudf::bitmask_allocation_size_bytes(column.size()) : std::size_t{0};
+  if (column.type().id() == cudf::type_id::STRING) {
+    cudf::strings_column_view const strings(column);
+    if (rows == 0) { return bytes; }
+    return bytes + (rows + 1) * cudf::size_of(strings.offsets().type()) +
+           static_cast<std::size_t>(compression::string_bytes(column, stream));
+  }
+  if (cudf::is_fixed_width(column.type())) { return bytes + rows * cudf::size_of(column.type()); }
+  return bytes;
+}
+
+/// Encodes each column of @p view with its plan on the encode workers, in @p order, column
+/// i under @p reservations[i] when it holds one. With @p release, column i is freed as soon
+/// as it encodes, and a column whose encode fails is stored as is; otherwise the first
+/// failure is rethrown once every column has finished.
+std::vector<simpatico::compressed_column> encode_columns_on_workers(
+  cudf::table_view const& view,
+  std::vector<std::string> const& plans,
+  std::vector<std::size_t> const& order,
+  std::vector<std::unique_ptr<cucascade::memory::reservation>>& reservations,
+  cucascade::memory::reservation_aware_resource_adaptor& gpu_mr,
+  std::vector<std::unique_ptr<cudf::column>>* release)
+{
+  auto const n = static_cast<std::size_t>(view.num_columns());
+  std::vector<simpatico::compressed_column> encoded(n);
+  std::vector<std::exception_ptr> errors(n);
+  std::latch done(static_cast<std::ptrdiff_t>(n));
+  auto const mr = rmm::device_async_resource_ref{gpu_mr};
+  for (std::size_t const i : order) {
+    column_encode_pool().schedule([&, i] {
+      auto const stream = encode_worker_stream();
+      bool const attached =
+        reservations[i] != nullptr &&
+        gpu_mr.attach_reservation_to_tracker(stream, std::move(reservations[i]));
+      auto const column = cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}};
+      try {
+        try {
+          encoded[i] =
+            std::move(simpatico::compress_with_plan(column, plans[i], stream, mr, {}).columns.front());
+        } catch (std::exception const& e) {
+          if (release == nullptr) { throw; }
+          SIRIUS_LOG_DEBUG("[spill_compression] storing column {} as is: {}", i, e.what());
+          encoded[i] = std::move(
+            simpatico::compress_with_plan(column, compression::kStoredPlan, stream, mr, {})
+              .columns.front());
+        }
+      } catch (...) {
+        errors[i] = std::current_exception();
+      }
+      if (attached) { gpu_mr.reset_stream_reservation(stream); }
+      // With no reservation attached, the free is not credited to this column's.
+      if (release != nullptr) { (*release)[i].reset(); }
+      done.count_down();
+    });
+  }
+  done.wait();
+  for (auto const& error : errors) {
+    if (error) { std::rethrow_exception(error); }
+  }
+  return encoded;
 }
 
 std::vector<std::string> column_names(std::size_t num_columns)
@@ -481,11 +564,12 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
 
   // The encoder allocates from the same GPU pool the batch is being evicted from, so
   // it runs only under a reservation of its headroom, which keeps it from taking
-  // memory that other tasks are about to reserve.
+  // memory that other tasks are about to reserve. Under per-thread tracking each column
+  // encodes on a worker under its own share of it, taken below once the plans are known.
   bool reserved                   = false;
   std::size_t const reserve_bytes = static_cast<std::size_t>(
     settings.encode_reserve_fraction * static_cast<double>(out.uncompressed_bytes));
-  if (settings.encode_reserve_fraction > 0.0) {
+  if (settings.encode_reserve_fraction > 0.0 && !per_thread) {
     auto const bytes = reserve_bytes;
     auto reservation = space.make_reservation_or_null(bytes);
     if (!reservation) {
@@ -515,15 +599,22 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
 
   auto const mr = rmm::device_async_resource_ref{*gpu_mr};
 
-  auto store_as_is = [&](std::size_t i) {
-    auto stored = simpatico::compress_with_plan(
-      cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}},
-      compression::kStoredPlan,
-      stream,
-      mr,
-      {});
-    return std::move(stored.columns.front());
-  };
+  std::vector<std::unique_ptr<cucascade::memory::reservation>> reservations(num_columns);
+  std::vector<std::size_t> column_bytes(num_columns);
+  for (std::size_t i = 0; i < num_columns; ++i) {
+    column_bytes[i] = column_device_bytes(view.column(static_cast<cudf::size_type>(i)), stream);
+  }
+  if (per_thread && settings.encode_reserve_fraction > 0.0) {
+    for (std::size_t i = 0; i < num_columns; ++i) {
+      auto const bytes = static_cast<std::size_t>(settings.encode_reserve_fraction *
+                                                  static_cast<double>(column_bytes[i]));
+      reservations[i]  = space.make_reservation_or_null(bytes);
+      if (!reservations[i]) {
+        throw spill_compression_declined("no GPU headroom for a " + std::to_string(bytes) +
+                                         " byte column encode");
+      }
+    }
+  }
 
   // Freeing each column as soon as it is encoded keeps the encode's peak to one column's
   // working set instead of the batch's compressed form, but leaves nothing to spill
@@ -531,8 +622,10 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
   // it does not own would be copied by release_table.
   bool const release_early = settings.release_columns_early && per_thread && source.owns_table();
   if (release_early) {
+    // The workers' streams are not ordered after `stream`, which the batch and the plan
+    // sampling ran on.
+    stream.sync();
     auto columns = source.release_table(stream)->release();
-    out.table.columns.resize(num_columns);
     // Smallest first: a column's encode scratch scales with it, so the largest columns
     // encode once the rest of the batch is gone.
     std::vector<std::size_t> order(num_columns);
@@ -541,31 +634,22 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
       return columns[a]->alloc_size() < columns[b]->alloc_size();
     });
     try {
-      for (std::size_t const i : order) {
-        try {
-          auto encoded = simpatico::compress_with_plan(
-            cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}},
-            plans[i],
-            stream,
-            mr,
-            {});
-          out.table.columns[i] = std::move(encoded.columns.front());
-        } catch (std::exception const& e) {
-          SIRIUS_LOG_DEBUG("[spill_compression] storing column {} as is: {}", i, e.what());
-          out.table.columns[i] = store_as_is(i);
-        }
-        free_untracked(std::move(columns[i]));
-      }
+      out.table.columns =
+        encode_columns_on_workers(view, plans, order, reservations, *gpu_mr, &columns);
     } catch (std::exception const& e) {
       throw compression::spill_source_released(
         std::string("spill encode failed after the batch was released: ") + e.what());
     }
   } else if (per_thread) {
-    // The pool streams are not ordered after `stream`, which the batch and the plan
-    // sampling ran on.
     stream.sync();
-    out.table = simpatico::compress_with_plan(
-      view, join_plans(plans), simpatico::thread_device_stream_pool(kEncodeStreams), mr, {});
+    // Largest first, so the longest encodes start before the short ones fill the workers.
+    std::vector<std::size_t> order(num_columns);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      return column_bytes[a] > column_bytes[b];
+    });
+    out.table.columns =
+      encode_columns_on_workers(view, plans, order, reservations, *gpu_mr, nullptr);
   } else {
     out.table = simpatico::compress_with_plan(view, join_plans(plans), stream, mr, {});
   }
