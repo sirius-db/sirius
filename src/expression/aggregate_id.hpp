@@ -60,7 +60,8 @@ std::optional<aggregate_id> from_duckdb_aggregate_name(std::string_view name);
  * @brief Recover the canonical DuckDB aggregate name for an aggregate_id.
  *
  * Returns the DuckDB-side spelling that round-trips back through
- * from_duckdb_aggregate_name.
+ * from_duckdb_aggregate_name. Throws sirius::internal_exception for an id
+ * outside the enum.
  */
 std::string_view to_duckdb_aggregate_name(aggregate_id id);
 
