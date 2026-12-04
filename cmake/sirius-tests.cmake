@@ -1,5 +1,9 @@
 find_package(Catch2 3 REQUIRED CONFIG)
 
+if(CMAKE_GENERATOR STREQUAL "Ninja")
+  add_subdirectory(test/cmake/duckdb_free)
+endif()
+
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 # Export DuckDB's host API for third-party extensions such as Iceberg.
