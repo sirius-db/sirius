@@ -19,6 +19,7 @@
 #include "config/user_config.hpp"
 #include "config/yaml.hpp"
 #include "config/yaml_cpp.hpp"
+#include "distribution_defaults.hpp"
 #include "exec/config.hpp"
 #include "exec/thread_defaults.hpp"
 #include "exec/thread_util.hpp"
@@ -88,13 +89,8 @@ uint64_t derived_default_batch_size()
 
 }  // namespace config
 
-#ifdef SIRIUS_DISTRIBUTION_DEFAULTS
-bool const telemetry_config::default_enable_quent       = false;
-bool const distributed_config::default_register_options = false;
-#else
-bool const telemetry_config::default_enable_quent       = true;
-bool const distributed_config::default_register_options = true;
-#endif
+bool const telemetry_config::default_enable_quent       = !distribution_defaults;
+bool const distributed_config::default_register_options = !distribution_defaults;
 
 namespace {
 
