@@ -1,0 +1,156 @@
+name: Paimon native SDK
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/paimon-sdk.yml"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+      - "cmake/**"
+      - "cucascade"
+      - "duckdb"
+      - "pixi.toml"
+      - "pixi.lock"
+      - "sirius-duckdb/duckdb"
+      - "sirius-duckdb/extension-ci-tools"
+      - "substrait"
+      - "src/op/scan/arrow/**"
+      - "src/op/scan/paimon/**"
+      - "src/scan_manager/**"
+      - "test/cpp/scan/*paimon*"
+      - "test/cpp/scan/test_arrow_import_driver.cpp"
+      - "test/cpp/integration/data/paimon_conformance/warehouse/**"
+      - "test/cpp/utils/sirius_test_env.*"
+      - "test/scripts/*paimon_sdk*"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sdk-on:
+    name: SDK-on (Linux x64, CUDA 13)
+    # Use the same runner pools and approval policy as the regular Test workflow.
+    # Building and running here keeps the configured module and fixture paths valid.
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'pr-gpu-2xt4' || 'gpu-2xt4' }}"]
+    timeout-minutes: 180
+    env:
+      PAIMON_REVISION: 9520864cb8b222a671eda24cf6c56b48231d63e5
+      SIRIUS_TEST_SINGLE_GPU: "1"
+      GIT_LFS_SKIP_SMUDGE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize build submodules
+        run: git submodule update --init --depth=1 --jobs 5 duckdb substrait cucascade sirius-duckdb/duckdb sirius-duckdb/extension-ci-tools
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          cache: false
+          locked: true
+          pixi-version: v0.84.2
+          environments: default
+          activate-environment: default
+
+      - name: Check the result validator and initialize build paths
+        run: |
+          ci_root=$(mktemp -d "$RUNNER_TEMP/paimon-sdk.XXXXXXXX")
+          REPORT_DIR="$ci_root/results"
+          mkdir "$REPORT_DIR"
+          {
+            echo "PAIMON_CI_ROOT=$ci_root"
+            echo "REPORT_DIR=$REPORT_DIR"
+          } >> "$GITHUB_ENV"
+          nvidia-smi | tee "$REPORT_DIR/nvidia-smi.txt"
+          python -m unittest discover -s test/scripts -p test_paimon_sdk_reports.py
+          jobs=$(nproc)
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(( jobs < 8 ? jobs : 8 ))" >> "$GITHUB_ENV"
+          {
+            printf 'Sirius %s\n' "$(git rev-parse HEAD)"
+            printf 'Paimon %s\n' "$PAIMON_REVISION"
+            "$CXX" --version
+          } | tee "$REPORT_DIR/build-revisions.txt"
+
+      - name: Build and install the stock Paimon SDK
+        run: |
+          sdk_source="$PAIMON_CI_ROOT/source"
+          sdk_build="$PAIMON_CI_ROOT/sdk-build"
+          sdk_prefix="$PAIMON_CI_ROOT/install"
+          # Paimon's bundled dependency patch checks run lsdiff during configure.
+          sdk_tools="$PAIMON_CI_ROOT/tools"
+          patchutils="$PAIMON_CI_ROOT/patchutils.deb"
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            https://archive.ubuntu.com/ubuntu/pool/main/p/patchutils/patchutils_0.4.2-1build3_amd64.deb \
+            --output "$patchutils"
+          printf '%s  %s\n' 412c012d534db9c654bca7858f28962c58e9e8210062dfd0e429ea6f66b61339 "$patchutils" \
+            | sha256sum --check -
+          dpkg-deb --extract "$patchutils" "$sdk_tools"
+          export PATH="$sdk_tools/usr/bin:$PATH"
+          lsdiff --version | tee "$REPORT_DIR/lsdiff-version.txt"
+          git init "$sdk_source"
+          git -C "$sdk_source" fetch --depth=1 https://github.com/apache/paimon-cpp.git "$PAIMON_REVISION"
+          git -C "$sdk_source" checkout --detach FETCH_HEAD
+          test "$(git -C "$sdk_source" rev-parse HEAD)" = "$PAIMON_REVISION"
+          # The stock dependency recipes verify the archives against versions.txt.
+          grep -Fx 'PAIMON_ARROW_BUILD_VERSION=17.0.0' "$sdk_source/third_party/versions.txt"
+          cp "$sdk_source/third_party/versions.txt" "$REPORT_DIR/sdk-versions.txt"
+          # Allow the pinned pre-CMake-4 dependency recipes to configure under Pixi's CMake.
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -S "$sdk_source" -B "$sdk_build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$sdk_prefix" \
+            -DCMAKE_INSTALL_LIBDIR=lib -DPAIMON_DEPENDENCY_SOURCE=BUNDLED \
+            -DPAIMON_BUILD_SHARED=ON -DPAIMON_BUILD_STATIC=OFF -DPAIMON_BUILD_TESTS=OFF \
+            -DPAIMON_USE_CXX11_ABI=ON -DPAIMON_ENABLE_AVRO=ON -DPAIMON_ENABLE_ORC=OFF \
+            -DPAIMON_ENABLE_OSS=OFF -DPAIMON_ENABLE_S3=OFF -DPAIMON_ENABLE_REST=OFF \
+            2>&1 | tee "$REPORT_DIR/sdk-configure.log"
+          grep -Fx 'PAIMON_USE_CXX11_ABI:BOOL=ON' "$sdk_build/CMakeCache.txt"
+          cmake --build "$sdk_build" 2>&1 | tee "$REPORT_DIR/sdk-build.log"
+          cmake --install "$sdk_build" 2>&1 | tee "$REPORT_DIR/sdk-install.log"
+          sha256sum "$sdk_prefix/lib/"{libpaimon,libpaimon_local_file_system,libpaimon_avro_file_format,libpaimon_parquet_file_format}.so \
+            "$sdk_build/arrow_ep-install/include/arrow/c/abi.h" | tee "$REPORT_DIR/sdk.sha256"
+          echo "LD_LIBRARY_PATH=$sdk_prefix/lib:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Build and run Paimon-enabled Sirius tests
+        run: |
+          sirius_build="$PAIMON_CI_ROOT/sirius-build"
+          sdk_lib="$PAIMON_CI_ROOT/install/lib"
+          cmake --preset release -B "$sirius_build" \
+            -DSIRIUS_DUCKDB_SOURCE_DIR="$PWD/duckdb" -DSIRIUS_TPCH_HAVOC=OFF \
+            -DCMAKE_CUDA_ARCHITECTURES:STRING=75 \
+            -DSIRIUS_ENABLE_PAIMON_SDK=ON -DPaimon_DIR="$sdk_lib/cmake/Paimon" \
+            -DSIRIUS_PAIMON_ARROW_INCLUDE_DIR="$PAIMON_CI_ROOT/sdk-build/arrow_ep-install/include" \
+            2>&1 | tee "$REPORT_DIR/sirius-configure.log"
+          grep -Fx 'SIRIUS_ENABLE_PAIMON_SDK:BOOL=ON' "$sirius_build/CMakeCache.txt"
+          grep -Fx 'CMAKE_CUDA_ARCHITECTURES:STRING=75' "$sirius_build/CMakeCache.txt" \
+            | tee -a "$REPORT_DIR/build-revisions.txt"
+          cmake --build "$sirius_build" --target sirius_unittest 2>&1 | tee "$REPORT_DIR/sirius-build.log"
+          executable="$sirius_build/test/cpp/sirius_unittest"
+          ldd "$executable" > "$REPORT_DIR/sirius-loader.txt"
+          awk -v expected="$sdk_lib/libpaimon.so" '
+            $1 == "libpaimon.so" && $3 == expected { found = 1 }
+            /not found/ { missing = 1 }
+            END { exit !found || missing }
+          ' "$REPORT_DIR/sirius-loader.txt"
+          sha256sum "$executable" | tee "$REPORT_DIR/sirius.sha256"
+          python test/scripts/run_paimon_sdk_tests.py "$executable" "$REPORT_DIR/cases"
+          sha256sum --check "$REPORT_DIR/sdk.sha256" "$REPORT_DIR/sirius.sha256"
+
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paimon-sdk-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.REPORT_DIR }}
+          if-no-files-found: error

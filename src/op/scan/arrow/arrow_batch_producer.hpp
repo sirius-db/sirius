@@ -19,6 +19,8 @@
 #include "scan_manager/preparation_job.hpp"
 #include "scan_manager/preparation_ledger.hpp"
 
+#include <duckdb/common/exception.hpp>
+
 #include <atomic>
 #include <memory>
 #include <variant>
@@ -41,6 +43,13 @@ struct produced_arrow_input {
 };
 struct arrow_end_of_stream {};
 using arrow_production = std::variant<produced_arrow_input, arrow_end_of_stream>;
+// An explicit producer interruption that was independent of the coordinator
+// token. Preserve DuckDB's INTERRUPT type for the replay boundary.
+class arrow_producer_interrupted final : public duckdb::InterruptException {
+ public:
+  using duckdb::InterruptException::InterruptException;
+};
+
 enum class arrow_readiness { pending, ready };
 struct arrow_producer_limits {
   int64_t max_rows;
@@ -49,6 +58,8 @@ struct arrow_producer_limits {
 // Trusted factories bind the program, original read identity and provider validator.
 // A producer must allocate returned data through the admitted capability, detach
 // thread-affine release callbacks, and retain the capability's lifetime in its root.
+// Wrappers must forward both stop_from_driver() and check_status_after_stop()
+// when delegating to another producer.
 class arrow_batch_producer {
  public:
   virtual ~arrow_batch_producer()                                                      = default;
@@ -59,12 +70,16 @@ class arrow_batch_producer {
   virtual arrow_readiness readiness() const noexcept         = 0;
   virtual void bind_wakeup(scan_manager::preparation_wakeup) = 0;
   // Token-driven stops use system_error(operation_canceled); the coordinator decides
-  // whether the attempt ended normally or failed.
+  // whether the attempt ended normally or failed. Use arrow_producer_interrupted
+  // for a producer interruption already known to be independent of this token.
   virtual arrow_production next(admitted_arrow_input, scan_manager::preparation_stop_token) = 0;
   // Runs on the execution domain (control thread for metadata_worker).
   virtual void close() = 0;
   // Thread-neutral interrupt hook; must wake external offers without closing an affine reader.
   virtual void cancel() noexcept = 0;
+  // The driver retires the producer after the coordinator stops and drains its work.
+  // The default shares the legacy cancellation wakeup.
+  virtual void stop_from_driver() noexcept { cancel(); }
   // Qualified queues bound retained roots themselves; affine legacy readers
   // continue holding the shared serial gate through final input retirement.
   virtual bool releases_gate_after_next() const noexcept { return false; }
@@ -72,6 +87,9 @@ class arrow_batch_producer {
   // Bind before producers acquire roots; staging is charged in provider blocks.
   virtual void bind_allocation_granularity(uint64_t) {}
   virtual void check_status() const {}
+  // After observing a stop, settle any concurrent producer cancellation before
+  // the driver chooses a terminal status.
+  virtual void check_status_after_stop() const { check_status(); }
 };
 
 // Accepted roots retain temporary permits while downstream consumers run.
