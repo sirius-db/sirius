@@ -85,6 +85,13 @@ class ParquetOutputTests(unittest.TestCase):
                 )
                 script = Path(sql_path).read_text()
                 self.assertEqual(script.count("SET enable_duckdb_fallback = false;"), 2)
+                self.assertIn("CALL sirius_set_query_label('tpch_q15_iter1')", script)
+                self.assertIn("CALL sirius_set_query_label('tpch_q15_iter2')", script)
+                # Labels are set before the timed COPY window (iter_start_*).
+                for i in (1, 2):
+                    label = f"CALL sirius_set_query_label('tpch_q15_iter{i}')"
+                    start = f"INSERT INTO _timings VALUES ({2 * i}, 'iter_start_{i}'"
+                    self.assertLess(script.index(label), script.index(start))
                 for iteration in range(2):
                     saved = Path(qdir) / f"parquet_iter{iteration}.sql"
                     self.assertIn("COPY (SELECT * FROM v)", saved.read_text())
@@ -100,6 +107,7 @@ class ParquetOutputTests(unittest.TestCase):
                             "SET gpu_execution",
                             "SET enable_duckdb_fallback",
                             "CALL profiler_",
+                            "CALL sirius_set_query_label",
                         )
                     )
                 )
@@ -160,13 +168,18 @@ class ParquetOutputTests(unittest.TestCase):
                         "SET gpu_execution",
                         "SET enable_duckdb_fallback",
                         "CALL profiler_",
+                        "CALL sirius_set_query_label",
                     )
                 ):
+                    self._has_result = False
                     return self
+                self._has_result = True
                 self.inner.execute(sql)
                 return self
 
             def fetchall(self):
+                if not getattr(self, "_has_result", False):
+                    return []
                 return self.inner.fetchall()
 
             def close(self):
@@ -187,6 +200,21 @@ class ParquetOutputTests(unittest.TestCase):
             )
             self.assertEqual(sum(sql.startswith("COPY (") for sql in events), 2)
             self.assertEqual(events.count("SET enable_duckdb_fallback = false"), 2)
+            self.assertEqual(
+                events.count("CALL sirius_set_query_label('tpch_q1_iter1')"), 1
+            )
+            self.assertEqual(
+                events.count("CALL sirius_set_query_label('tpch_q1_iter2')"), 1
+            )
+            for i, label in enumerate(
+                (
+                    "CALL sirius_set_query_label('tpch_q1_iter1')",
+                    "CALL sirius_set_query_label('tpch_q1_iter2')",
+                ),
+                start=0,
+            ):
+                copies = [sql for sql in events if sql.startswith("COPY (")]
+                self.assertLess(events.index(label), events.index(copies[i]))
             for iteration in range(2):
                 self.assertTrue(
                     list((Path(qdir) / f"parquet_iter{iteration}").glob("*.parquet"))
