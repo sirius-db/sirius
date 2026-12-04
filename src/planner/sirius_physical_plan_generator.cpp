@@ -485,18 +485,9 @@ std::shared_ptr<const sirius::op::scan::IcebergDeleteData> load_scan_delete_payl
   auto const& ioctx      = scan_manager.shared_io_ctx();
   if (discovery.equality_delete_entries.empty())
     return sirius::op::scan::load_delete_payload(context, table_path, ioctx, discovery);
-  auto const spaces =
-    sirius_ctx.get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
-  // Admission takes a prefix of the sorted GPUs no longer than `topology.gpus_per_query`, then
-  // may shorten it by an estimate that needs the finished plan. No task runs past that prefix,
-  // and the tables of the GPUs the estimate leaves out are released when it is made.
-  std::vector<int> admissible;
-  for (auto const* space : spaces)
-    if (space) admissible.push_back(space->get_device_id());
-  std::sort(admissible.begin(), admissible.end());
-  admissible.erase(std::unique(admissible.begin(), admissible.end()), admissible.end());
-  admissible =
-    sirius::planner::apply_gpu_cap(std::move(admissible), sirius_ctx.get_config().gpus_per_query());
+  // Admission chooses the query's GPUs from the finished plan. No task runs outside the GPUs it
+  // can choose, and the tables of those it leaves out are released when it has chosen.
+  auto const admissible = sirius::planner::admissible_gpu_ids(sirius_ctx);
   if (admissible.empty()) {
     throw duckdb::NotImplementedException(
       "iceberg_scan with equality deletes builds its delete tables on a GPU, but none is "

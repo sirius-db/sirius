@@ -338,12 +338,18 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   // Admit the query here, before anything downstream is built, so that the build context,
   // partition->GPU routing and the scan round-robin all derive from this one list. Order
   // matters: task_creator holds it, and create_query later reads it back for scan_manager.
-  auto query_operator_params      = duckdb::query_operator_options(context);
-  auto const full_gpu_count       = planner::runtime_gpu_ids(*sirius_ctx_ptr).size();
-  std::vector<int> active_gpu_ids = planner::admitted_gpu_ids(
-    plan, planner::admission_candidate_gpu_ids(*sirius_ctx_ptr), *query_operator_params);
-  sirius_ctx_ptr->get_task_creator().set_active_gpu_ids(query_id_, active_gpu_ids, full_gpu_count);
-  // A scan may have built state at plan time for GPUs the estimate has now left out.
+  // The cap and the estimate decide how many GPUs; the placement policy decides which, against
+  // the GPUs the other running queries hold.
+  auto query_operator_params = duckdb::query_operator_options(context);
+  auto const fleet           = planner::runtime_gpu_ids(*sirius_ctx_ptr);
+  auto const admitted_count =
+    planner::admitted_gpu_ids(
+      plan, planner::admission_candidate_gpu_ids(*sirius_ctx_ptr), *query_operator_params)
+      .size();
+  auto const placement = sirius_ctx_ptr->get_config().gpu_placement();
+  std::vector<int> active_gpu_ids =
+    sirius_ctx_ptr->get_task_creator().admit_gpus(query_id_, fleet, admitted_count, placement);
+  // A scan may have built state at plan time for GPUs admission has now left out.
   planner::for_each_gpu_scan(plan, [&](op::sirius_physical_operator const& source) {
     if (auto const* scan = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(&source))
       scan->get_ingestible().set_admitted_gpus(active_gpu_ids);
@@ -354,7 +360,10 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
       if (!gpu_list.empty()) { gpu_list += ", "; }
       gpu_list += std::to_string(id);
     }
-    SIRIUS_LOG_INFO("[gpu_alloc] query allocated {} GPU(s): [{}]", active_gpu_ids.size(), gpu_list);
+    SIRIUS_LOG_INFO("[gpu_alloc] query allocated {} GPU(s): [{}], placement={}",
+                    active_gpu_ids.size(),
+                    gpu_list,
+                    planner::to_string(placement));
   } catch (...) {  // best-effort observability
   }
 

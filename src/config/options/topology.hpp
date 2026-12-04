@@ -4,6 +4,7 @@
 #include "config/block.hpp"
 #include "config/option.hpp"
 #include "config/validators.hpp"
+#include "planner/gpu_placement_policy.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -53,7 +54,16 @@ struct topology_options : block_base<topology_options> {
                                         .describe("GPUs allocated to each query at admission")
                                         .build();
 
-  auto fields() { return field_list(gpus, gpus_per_query); }
+  /// Which of the GPUs a query narrowed by admission gets.
+  config_option<planner::gpu_placement_policy> gpu_placement =
+    option<planner::gpu_placement_policy>("gpu_placement")
+      .choices({{"prefix", planner::gpu_placement_policy::prefix},
+                {"least_loaded", planner::gpu_placement_policy::least_loaded}})
+      .fallback(planner::gpu_placement_policy::prefix)
+      .describe("which GPUs a query is admitted to")
+      .build();
+
+  auto fields() { return field_list(gpus, gpus_per_query, gpu_placement); }
 };
 
 }  // namespace sirius::config

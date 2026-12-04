@@ -278,6 +278,13 @@ std::vector<int> admission_candidate_gpu_ids(duckdb::SiriusContext& runtime)
   return apply_gpu_cap(runtime_gpu_ids(runtime), runtime.get_config().gpus_per_query());
 }
 
+std::vector<int> admissible_gpu_ids(duckdb::SiriusContext& runtime)
+{
+  return runtime.get_config().gpu_placement() == gpu_placement_policy::prefix
+           ? admission_candidate_gpu_ids(runtime)
+           : runtime_gpu_ids(runtime);
+}
+
 std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
                                   std::vector<int> gpu_ids,
                                   const operator_params& op_params)

@@ -25,6 +25,7 @@
 #include "memory/size_arithmetic.hpp"
 #include "op/dynamic_filter/config.hpp"
 #include "output/parquet_spec.hpp"
+#include "planner/gpu_placement_policy.hpp"
 #include "scan_manager/config.hpp"
 
 #include <cucascade/memory/config.hpp>
@@ -705,9 +706,15 @@ struct sirius_config {
   }
 
   /// How many GPUs to allocate per query. 0 = use all active GPUs (default).
-  /// Limits each query to the first @c gpus_per_query entries of the sorted
-  /// active-GPU list; the rest are left available for future concurrent queries.
+  /// Limits each query to @c gpus_per_query of the active GPUs; @ref gpu_placement decides
+  /// which, and the rest are left available for concurrent queries.
   [[nodiscard]] int gpus_per_query() const noexcept { return _gpus_per_query; }
+
+  /// Which GPUs a query is admitted to when admission gives it fewer than all of them.
+  [[nodiscard]] planner::gpu_placement_policy gpu_placement() const noexcept
+  {
+    return _gpu_placement;
+  }
 
  private:
   friend class parsed_sirius_config;
@@ -740,7 +747,8 @@ struct sirius_config {
   void reserve_rest_reactor_cpus();
 
   cucascade::memory::system_topology_info _hw_topology{};
-  int _gpus_per_query = 0;
+  int _gpus_per_query                          = 0;
+  planner::gpu_placement_policy _gpu_placement = planner::gpu_placement_policy::prefix;
   std::vector<cucascade::memory::memory_space_config> _memory_space_configs;
   creator::task_creator_config _task_creator_config;
   /// Query admission limit (`sirius.max_concurrent_queries`).
