@@ -1,6 +1,6 @@
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
-# Add engine sources and their package targets here as they shed DuckDB.
+# Add sources and their package targets as they shed DuckDB. Remove this
+# temporary check when CI builds and links all of libsirius without DuckDB
+# (#2545).
 add_library(
   sirius_duckdb_free_objects OBJECT
   EXCLUDE_FROM_ALL logical_type.cpp
@@ -16,14 +16,11 @@ target_link_libraries(sirius_duckdb_free_objects PRIVATE cudf::cudf rmm::rmm)
 add_custom_target(
   check-duckdb-free
   COMMAND
-    Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/check_headers.py --ninja
-    ${CMAKE_MAKE_PROGRAM} --duckdb-root ${SIRIUS_DUCKDB_SOURCE_DIR}
-    --duckdb-root ${PROJECT_SOURCE_DIR}/duckdb --duckdb-root
-    ${PROJECT_SOURCE_DIR}/sirius-duckdb/duckdb --duckdb-root
-    ${PROJECT_BINARY_DIR}/duckdb $<TARGET_OBJECTS:sirius_duckdb_free_objects>
-    --include-dirs
-    "$<TARGET_PROPERTY:sirius_duckdb_free_objects,INCLUDE_DIRECTORIES>"
-    ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES}
+    "${CMAKE_COMMAND}" "-DNINJA=${CMAKE_MAKE_PROGRAM}"
+    "-DROOTS=${SIRIUS_DUCKDB_SOURCE_DIR};${PROJECT_SOURCE_DIR}/duckdb;${PROJECT_SOURCE_DIR}/sirius-duckdb/duckdb;${PROJECT_BINARY_DIR}/duckdb"
+    "-DINCLUDES=$<TARGET_PROPERTY:sirius_duckdb_free_objects,INCLUDE_DIRECTORIES>;${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES}"
+    "-DOBJECTS=$<TARGET_OBJECTS:sirius_duckdb_free_objects>" -P
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_headers.cmake"
   DEPENDS sirius_duckdb_free_objects
-  WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-  COMMAND_EXPAND_LISTS VERBATIM)
+  WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+  VERBATIM)

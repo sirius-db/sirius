@@ -208,7 +208,7 @@ jobs:
 
       - name: Test DuckDB header detection
         if: matrix.build.arch == 'x64' && matrix.build.compiler == 'gcc' && matrix.build.environment == 'default' && matrix.build.cudf-channel == 'stable'
-        run: python3 test/cmake/duckdb_free/test_check_headers.py
+        run: cmake -P test/cmake/duckdb_free/test.cmake
 
       - run: |
           set -o pipefail
