@@ -13,6 +13,7 @@ publish = false
 static = ["sirius-sys/static"]
 
 [dependencies]
+sirius-plan-builder.workspace = true
 sirius-sys.workspace = true
 
 [lints.rust]

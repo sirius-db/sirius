@@ -277,21 +277,25 @@ struct operator_params {
     return memory::saturating_mul(4, scan_task_batch_size);
   }
 
-  /// Distributed execution: "host:port" of every rank's exchange listener, indexed by rank.
-  /// Fewer than two run in one process. Every rank runs the same SQL over every file of each table
-  /// and scans its own share of the files; rank 0 returns the result.
+  /// Distributed execution: "host:port" of every worker's exchange listener, indexed by worker.
+  /// Fewer than two run in one process. Every worker runs the same SQL over every file of each
+  /// table and scans its own share of the files; worker 0 returns the result.
   std::vector<std::string> exchange_peers;
-  /// This process's rank among exchange_peers.
-  uint32_t exchange_rank = 0;
+  /// This process's position among exchange_peers.
+  uint32_t exchange_worker = 0;
   /// Distributed execution: whether the exchange host-stages its writes to peers.
   exchange::host_staging exchange_host_staging = exchange::host_staging::automatic;
 
-  /// More than one rank: plans are split across processes and exchange rows.
+  /// Nonzero: the number of the next distributed query, set by a gateway that numbers every
+  /// worker's queries. Must increase; zero numbers queries per process.
+  uint64_t distributed_query_id = 0;
+
+  /// More than one worker: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
 
-  /// sort_sample_bytes as a sort whose rows are exchanged between ranks takes it. Ranks weight
+  /// sort_sample_bytes as a sort whose rows are exchanged between workers takes it. Workers weight
   /// their samples by this budget, so such a sort left at 0 takes one scan batch. A sort that
-  /// stays on one rank takes sort_sample_bytes as it is.
+  /// stays on one worker takes sort_sample_bytes as it is.
   [[nodiscard]] uint64_t distributed_sort_sample_bytes() const noexcept
   {
     return sort_sample_bytes == 0 ? scan_task_batch_size : sort_sample_bytes;
@@ -437,6 +441,12 @@ struct operator_params {
   /// apart: -1 no limit, 0 cached only. Explicit analysis and pin warming are exempt.
   std::int64_t parquet_footer_statistics_max_remote_reads = 1024;
   std::int64_t parquet_footer_statistics_max_local_reads  = 16384;
+};
+
+/// Distributed execution: whether this build registers its settings and functions.
+struct distributed_config {
+  /// Off in released extensions (SIRIUS_DISTRIBUTION_DEFAULTS), on otherwise.
+  static bool const default_register_options;
 };
 
 struct telemetry_config {
@@ -629,7 +639,7 @@ struct sirius_config {
 
   [[nodiscard]] const exec::thread_pool_config& get_gpu_pipeline_executor_config() const noexcept;
 
-  /// Rank CPU boundary shared by pool startup, metadata placement and lazy I/O/exchange.
+  /// Process CPU boundary shared by pool startup, metadata placement and lazy I/O/exchange.
   [[nodiscard]] const std::vector<int>& get_startup_cpus() const noexcept
   {
     return _scan_manager_config.startup_cpus;
@@ -637,7 +647,7 @@ struct sirius_config {
 
   /// Startup CPUs for unconfigured worker/management and exchange threads, excluding
   /// reserved reactor CPUs when any were reserved. Explicit pool masks remain authoritative
-  /// within the rank boundary.
+  /// within the process boundary.
   [[nodiscard]] std::vector<int> get_worker_startup_cpus() const;
 
   /// CPUs reserved for the pinned REST reactors and kept out of every Sirius

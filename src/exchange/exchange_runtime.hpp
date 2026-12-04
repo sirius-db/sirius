@@ -57,11 +57,11 @@ struct nixl_exchange_options {
  * Blocks until every peer is reached. The service shares ownership of the rings and the fabric,
  * so they outlive every plan that still holds it.
  *
- * @param peers "host:port" of every rank's listener, indexed by rank.
+ * @param peers "host:port" of every worker's listener, indexed by worker.
  * @throws sirius::internal_exception when NIXL fails or a peer is not reached within two minutes.
  */
 [[nodiscard]] std::shared_ptr<exchange_service> make_nixl_exchange(
-  rank_t rank,
+  worker_t worker,
   std::vector<std::string> peers,
   cucascade::memory::memory_space& gpu,
   cucascade::memory::memory_space* host,

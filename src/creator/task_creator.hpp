@@ -18,7 +18,6 @@
 
 #include "config.hpp"
 #include "creator/admission_clamp.hpp"
-#include "duckdb/main/client_context.hpp"
 #include "event/query_event_publisher.hpp"
 #include "exec/bounded_thread_pool.hpp"
 #include "exec/config.hpp"
@@ -68,6 +67,10 @@ using cucascade::memory::topology_index;
 
 namespace sirius::parallel {
 class itask;
+}
+
+namespace sirius::telemetry {
+class telemetry_context;
 }
 
 namespace sirius::creator {
@@ -160,9 +163,9 @@ class task_creator {
   /// \brief The GPU subset @p query_id was admitted onto, or empty if unknown / never narrowed.
   [[nodiscard]] std::vector<int> get_active_gpu_ids(sirius::query_id_t query_id) const;
 
-  /// \brief Bind @p query_id to the connection that is running it.
-  /// Called at execution-window begin, before prepare_for_query.
-  void set_client_context(sirius::query_id_t query_id, ::duckdb::ClientContext& client_context);
+  /// Call once when the execution window opens. Retains the non-null telemetry handle until reset.
+  void register_query(sirius::query_id_t query_id,
+                      std::shared_ptr<const telemetry::telemetry_context> telemetry_context);
 
   /// \brief sets pipeline executor reference
   void set_task_scheduler(sirius::pipeline::task_scheduler& task_scheduler);
@@ -344,7 +347,6 @@ class task_creator {
   task_creator_config _config;
   std::unique_ptr<exec::bounded_thread_pool> _bounded_pool;
   std::thread _manager_thread;
-  ::duckdb::ClientContext* _client_context;
   // Non-owning; SiriusContext stops and joins this creator before destroying the scheduler.
   sirius::pipeline::task_scheduler* _task_scheduler{nullptr};
   /// Observer of query event transitions.  Never null: seeded with an
@@ -372,9 +374,7 @@ class task_creator {
     std::unordered_map<size_t, std::shared_ptr<pipeline::sirius_pipeline_task_global_state>>
       global_states;
 
-    //! Client context of the connection running this query. Per query because two concurrent
-    //! queries on different connections have different contexts.
-    ::duckdb::ClientContext* client_context{nullptr};
+    std::shared_ptr<const telemetry::telemetry_context> telemetry_context;
 
     //! This query's completion signal, for the creation-failure path (which has this state in
     //! scope but no task). Same handler every pipeline's global state carries.

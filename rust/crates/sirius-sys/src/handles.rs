@@ -211,6 +211,8 @@ impl ConfigBuilderHandle {
     }
 }
 
+pub mod plan;
+
 #[cfg(all(test, not(miri)))]
 mod tests {
     #[cfg(debug_assertions)]
