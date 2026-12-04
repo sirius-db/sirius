@@ -179,7 +179,7 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
 
   friend struct host_collection_test_access;
   // Set only while the test context has no active queries.
-  std::function<void(const gpu_pipeline_task_local_state&)> _before_collection_retry_for_testing;
+  std::function<void(gpu_pipeline_task_local_state&)> _before_collection_retry_for_testing;
 
   cucascade::memory::exclusive_stream_pool _stream_pool;
   exec::publisher<std::unique_ptr<task_request>> _task_request_publisher;

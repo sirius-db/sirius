@@ -42,6 +42,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -76,7 +78,7 @@ namespace sirius::pipeline {
 
 struct host_collection_test_access {
   static void before_retry(task_scheduler& scheduler,
-                           std::function<void(const gpu_pipeline_task_local_state&)> hook)
+                           std::function<void(gpu_pipeline_task_local_state&)> hook)
   {
     scheduler._gpu_executors.at(0)->_before_collection_retry_for_testing = std::move(hook);
   }
@@ -252,6 +254,20 @@ bool wait_until(Predicate predicate, std::chrono::milliseconds timeout = 5s)
     std::this_thread::sleep_for(1ms);
   }
   return true;
+}
+
+template <typename T>
+auto cancel_query_on_exit(duckdb::Connection& connection, std::future<T>& future)
+{
+  return absl::Cleanup{[&] {
+    if (!future.valid() || future.wait_for(0s) == std::future_status::ready) { return; }
+    connection.Interrupt();
+    if (future.wait_for(5s) != std::future_status::ready) {
+      // Unwinding would block on the async future. The query still owns fixture references.
+      std::fputs("HOST collection test query did not stop after interruption\n", stderr);
+      std::abort();
+    }
+  }};
 }
 
 struct collection_retry_gate {
@@ -819,6 +835,32 @@ TEST_CASE("SiriusContext reset rebinds HOST reclaim to each rebuilt local cache"
   }
 }
 
+TEST_CASE("HOST result reclaim stalls accumulate only while awaiting reclaim",
+          "[downgrade_executor][fs_cache][host_reclaim_timing]")
+{
+  using retry_state  = sirius::pipeline::gpu_pipeline_task_local_state::result_collection_retry;
+  const auto started = retry_state::clock::time_point{} + 1h;
+  retry_state retry{};
+
+  CHECK(retry.reclaim_deadline == retry_state::clock::time_point::max());
+  retry.begin_reclaim(started);
+  retry.complete_reclaim(1s, false);
+  CHECK_FALSE(retry.reclaim_stalled());
+
+  // Time queued for GPU admission does not count toward the stall budget.
+  retry.begin_reclaim(started + 9s);
+  retry.complete_reclaim(3s, false);
+  CHECK_FALSE(retry.reclaim_stalled());
+  retry.begin_reclaim(started + 13s);
+  retry.complete_reclaim(1s, false);
+  CHECK(retry.reclaim_stalled());
+
+  retry.begin_reclaim(started + 14s);
+  retry.complete_reclaim(500ms, true);
+  CHECK_FALSE(retry.reclaim_stalled());
+  CHECK(retry.reclaim_deadline == started + 15s);
+}
+
 TEST_CASE("Materialized results acquire HOST staging through task admission",
           "[operator][physical_result_collector][result_cache_pressure_repro][isolated_context]")
 {
@@ -1060,6 +1102,27 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
         check_rows();
       }
 
+      SECTION("a granted reservation is released if retry admission misses the deadline")
+      {
+        bool expired_grant = false;
+        sirius::pipeline::host_collection_test_access::before_retry(
+          context->get_task_scheduler(), [&](auto& state) {
+            if (state.host_reservation && !expired_grant) {
+              state.collection_retry->reclaim_deadline =
+                decltype(state.collection_retry->reclaim_deadline)::min();
+              expired_grant = true;
+            }
+          });
+        auto result = connection.Query(query);
+        REQUIRE(result->HasError());
+        INFO(result->GetError());
+        CHECK(result->GetError().find("HOST reclaim deadline expired") != std::string::npos);
+        CHECK(expired_grant);
+        CHECK(context->get_query_lifecycle_registry().size() == 0);
+        CHECK(resource->get_total_allocated_bytes() == non_cache_bytes + fs_cache->claimed_bytes());
+        check_rows();
+      }
+
       SECTION("collection can resume above the GPU reservation limit")
       {
         auto* gpu = context->get_memory_manager().get_memory_space(Tier::GPU, 0);
@@ -1101,6 +1164,7 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
           [gate](cache::cached_chunk const&) { gate->wait(); });
         auto future =
           std::async(std::launch::async, [&] { return connection.Query(positioned_query); });
+        auto cancel_query     = cancel_query_on_exit(connection, future);
         absl::Cleanup unblock = [&] { gate->release.set_value(); };
         // Hold the first reclaim so several partitions have to wait for admission.
         auto& lifecycle = context->get_query_lifecycle_registry();
@@ -1109,6 +1173,7 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
                                      [](auto const& status) { return status.memory_waiters > 1; });
         }));
         std::move(unblock).Invoke();
+        REQUIRE(future.wait_for(5s) == std::future_status::ready);
         auto result = future.get();
         INFO((result->HasError() ? result->GetError() : std::string{}));
         REQUIRE_FALSE(result->HasError());

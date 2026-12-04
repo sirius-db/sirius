@@ -46,10 +46,37 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 namespace sirius {
 namespace pipeline {
+namespace {
+
+using collection_retry = gpu_pipeline_task_local_state::result_collection_retry;
+
+[[noreturn]] void throw_host_reclaim_exhausted(const collection_retry& retry,
+                                               std::string_view reason)
+{
+  throw rmm::out_of_memory(
+    std::format("Result collection could not reserve {} staging bytes in HOST memory after {} "
+                "reclamation attempts ({})",
+                retry.staging_bytes,
+                retry.reclaim_attempts,
+                reason));
+}
+
+void check_host_reclaim_deadline(const collection_retry& retry,
+                                 std::unique_ptr<cucascade::memory::reservation>& reservation,
+                                 collection_retry::clock::time_point now)
+{
+  if (now >= retry.reclaim_deadline) {
+    reservation.reset();
+    throw_host_reclaim_exhausted(retry, "HOST reclaim deadline expired");
+  }
+}
+
+}  // namespace
 
 gpu_pipeline_executor::gpu_pipeline_executor(
   sirius::exec::query_lifecycle_registry& lifecycle,
@@ -158,8 +185,8 @@ void gpu_pipeline_executor::manager_loop()
 
 void gpu_pipeline_executor::reclaim_host_for_task(gpu_pipeline_task& task, query_id_t query_id)
 {
-  auto& state     = task.local_state()->cast<gpu_pipeline_task_local_state>();
-  auto retry_info = *state.collection_retry;
+  auto& state            = task.local_state()->cast<gpu_pipeline_task_local_state>();
+  const auto& retry_info = *state.collection_retry;
   if (!_task_creator) { throw std::logic_error("HOST admission requires a task creator"); }
 
   struct reclaim_target {
@@ -181,19 +208,10 @@ void gpu_pipeline_executor::reclaim_host_for_task(gpu_pipeline_task& task, query
   }
 
   using namespace std::chrono_literals;
-  const auto now = std::chrono::steady_clock::now();
-  if (retry_info.reclaim_attempts == 0) {
-    retry_info.reclaim_started       = now;
-    retry_info.last_reclaim_progress = now;
-  }
-  // Leave time for a sibling collector to return its staging reservation. Progress extends
-  // the stall window, with a separate deadline for requests competing under sustained pressure.
-  if (now - retry_info.last_reclaim_progress >= 5s || now - retry_info.reclaim_started >= 15s) {
-    throw rmm::out_of_memory(
-      std::format("Result collection could not reserve {} staging bytes in HOST memory after {} "
-                  "reclamation attempts",
-                  retry_info.staging_bytes,
-                  retry_info.reclaim_attempts));
+  const auto reclaim_started = collection_retry::clock::now();
+  check_host_reclaim_deadline(retry_info, state.host_reservation, reclaim_started);
+  if (retry_info.reclaim_stalled()) {
+    throw_host_reclaim_exhausted(retry_info, "HOST reclaim made no progress");
   }
   const auto target_index = retry_info.reclaim_attempts % targets.size();
   const auto target       = targets[target_index];
@@ -208,8 +226,9 @@ void gpu_pipeline_executor::reclaim_host_for_task(gpu_pipeline_task& task, query
   next->original_task_id = state.original_task_id;
   next->retry_count      = state.retry_count;
   next->collection_retry = retry_info;
-  ++next->collection_retry->reclaim_attempts;
-  auto* retry_state = next.get();
+  next->collection_retry->begin_reclaim(reclaim_started);
+  const auto deadline = next->collection_retry->reclaim_deadline;
+  auto* retry_state   = next.get();
   auto retry = task.create_rescheduled_task(_task_creator->get_next_task_id(), std::move(next));
   retry->retain_work(std::move(work));
 
@@ -227,8 +246,10 @@ void gpu_pipeline_executor::reclaim_host_for_task(gpu_pipeline_task& task, query
   // the pipeline before process_task records the error.
   target.executor->request_free_memory(
     shortfall,
-    [lifecycle, query_id, target, grant] {
-      if (!lifecycle->accepts_work(query_id)) { return true; }
+    [lifecycle, query_id, target, grant, deadline] {
+      if (!lifecycle->accepts_work(query_id) || collection_retry::clock::now() >= deadline) {
+        return true;
+      }
       std::lock_guard lock(grant->mutex);
       if (!grant->reservation) {
         grant->reservation = target.space->make_reservation_or_null(target.reservation_bytes);
@@ -242,6 +263,7 @@ void gpu_pipeline_executor::reclaim_host_for_task(gpu_pipeline_task& task, query
      target,
      grant,
      retry_state,
+     reclaim_started,
      retry = std::move(retry),
      wait  = std::move(wait)](std::size_t freed, std::exception_ptr error) mutable noexcept {
       try {
@@ -250,15 +272,19 @@ void gpu_pipeline_executor::reclaim_host_for_task(gpu_pipeline_task& task, query
           return;
         }
         if (error) { std::rethrow_exception(error); }
+        auto& retry_info = *retry_state->collection_retry;
+        auto completed   = collection_retry::clock::now();
+        check_host_reclaim_deadline(retry_info, grant->reservation, completed);
         // The downgrade executor has joined its conversion workers before invoking completion.
         // A byte target can finish the request just before the predicate gets a final probe.
         if (!grant->reservation) {
           grant->reservation = target.space->make_reservation_or_null(target.reservation_bytes);
+          completed          = collection_retry::clock::now();
+          check_host_reclaim_deadline(retry_info, grant->reservation, completed);
         }
         retry_state->host_reservation = std::move(grant->reservation);
-        if (freed != 0 || retry_state->host_reservation) {
-          retry_state->collection_retry->last_reclaim_progress = std::chrono::steady_clock::now();
-        }
+        retry_info.complete_reclaim(completed - reclaim_started,
+                                    freed != 0 || retry_state->host_reservation != nullptr);
         wait.reset();
         creator->reschedule(std::move(retry));
       } catch (...) {
@@ -299,10 +325,15 @@ void gpu_pipeline_executor::process_task(
     auto const query_id = pipe ? pipe->get_query_id() : make_query_id(0);
     iteration_query     = query_id;
     if (!_query_lifecycle.accepts_work(query_id)) { return; }
-    auto& task_state = gpu_task->local_state()->cast<gpu_pipeline_task_local_state>();
-    if (task_state.collection_retry && _before_collection_retry_for_testing) {
-      _before_collection_retry_for_testing(task_state);
-      if (!_query_lifecycle.accepts_work(query_id)) { return; }
+    auto& task_state       = gpu_task->local_state()->cast<gpu_pipeline_task_local_state>();
+    const auto& collection = task_state.collection_retry;
+    if (collection) {
+      if (_before_collection_retry_for_testing) {
+        _before_collection_retry_for_testing(task_state);
+        if (!_query_lifecycle.accepts_work(query_id)) { return; }
+      }
+      check_host_reclaim_deadline(
+        *collection, task_state.host_reservation, collection_retry::clock::now());
     }
     // Pass this executor's memory space so cross-space inputs (host/disk tiers and GPU data on
     // another device, which prepare clones into this space) are counted in the reservation.
@@ -528,6 +559,11 @@ void gpu_pipeline_executor::process_task(
         reclaim_host_for_task(*gpu_task, query_id);
         return;
       }
+    }
+    if (collection) {
+      // GPU reservation or restoration admission can block after the first deadline check.
+      check_host_reclaim_deadline(
+        *collection, task_state.host_reservation, collection_retry::clock::now());
     }
     task_state.set_reservation(std::move(reservation), reservation_info);
     auto output_consumers = gpu_task->get_output_consumers();

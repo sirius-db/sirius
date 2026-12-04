@@ -100,10 +100,32 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
 
   /// Fully computed output waiting to resume at the materialized collector.
   struct result_collection_retry {
+    using clock = std::chrono::steady_clock;
+
     std::size_t staging_bytes;
-    std::size_t reclaim_attempts = 0;
-    std::chrono::steady_clock::time_point reclaim_started{};
-    std::chrono::steady_clock::time_point last_reclaim_progress{};
+    std::size_t reclaim_attempts       = 0;
+    clock::time_point reclaim_deadline = clock::time_point::max();
+
+    void begin_reclaim(clock::time_point now) noexcept
+    {
+      if (reclaim_attempts == 0) { reclaim_deadline = now + std::chrono::seconds(15); }
+      ++reclaim_attempts;
+    }
+
+    void complete_reclaim(clock::duration elapsed, bool made_progress) noexcept
+    {
+      // Count only time spent waiting on HOST reclamation. The scheduler may queue the
+      // replacement independently of memory pressure.
+      _stalled_for = made_progress ? clock::duration::zero() : _stalled_for + elapsed;
+    }
+
+    [[nodiscard]] bool reclaim_stalled() const noexcept
+    {
+      return _stalled_for >= std::chrono::seconds(5);
+    }
+
+   private:
+    clock::duration _stalled_for{};
   };
   std::optional<result_collection_retry> collection_retry;
 

@@ -137,8 +137,10 @@ compatible HOST pools and submits a byte-targeted request to a HOST downgrade ex
 capacity is needed. The target covers the block-rounded staging allocation and any existing usage
 above the reservation limit. Reclaim uses the existing cache eviction rules, which protect
 reader-pinned and loading buffers. The request takes the reservation as soon as the pool can grant
-it, then hands it to the task. A timer spaces out sweeps of the eligible pools. Reclaim progress
-extends the stall window within an overall deadline.
+it, then hands it to the task. A timer spaces out sweeps of the eligible pools. Freeing memory or
+acquiring the reservation resets the five-second stall budget. Only time spent awaiting HOST
+reclaim counts toward it. The executor checks a separate 15-second wall-clock deadline at reclaim
+completion and retry admission.
 See [Pipeline execution](pipeline-execution.md#reschedule-handling).
 
 ## Downgrade Executor
