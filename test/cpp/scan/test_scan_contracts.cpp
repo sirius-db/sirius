@@ -1264,9 +1264,15 @@ TEST_CASE("Scan registry rejects registered replacements before or after first l
     // The parent test process may leave integration.yaml in the environment after pausing its
     // shared database.  A child must not reserve that config's 50% GPU pool beside the parent;
     // callback verification needs only a small Sirius context.
-    child.environment = {{"SIRIUS_REGISTRY_TRUST_PHASE", phase},
-                         {"SIRIUS_TEST_SHARED_CONFIG_OVERRIDE", config.string()},
-                         {"SIRIUS_REGISTRY_PRELOAD_CHILD", preload ? "1" : "0"}};
+    // One visible GPU: with two, a child's main() also builds the two-GPU environment, and four
+    // children at a time do not fit its pools on the same devices.
+    auto const* visible     = std::getenv("CUDA_VISIBLE_DEVICES");
+    auto const visible_gpus = std::string_view(visible != nullptr ? visible : "0");
+    child.environment       = {
+      {"SIRIUS_REGISTRY_TRUST_PHASE", phase},
+      {"SIRIUS_TEST_SHARED_CONFIG_OVERRIDE", config.string()},
+      {"SIRIUS_REGISTRY_PRELOAD_CHILD", preload ? "1" : "0"},
+      {"CUDA_VISIBLE_DEVICES", std::string(visible_gpus.substr(0, visible_gpus.find(',')))}};
     children.push_back(std::move(child));
   }
 
