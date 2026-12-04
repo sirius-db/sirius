@@ -1,0 +1,405 @@
+# name: test/sql/gpu/expression_fallback.test
+# description: TRY and the coarse date_trunc units are left to DuckDB at plan time, the fine date_trunc units run on the GPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/expression_fallback.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# expr_t is the table of the first four cases, trunc_t the table of the last one.
+statement ok
+CREATE TABLE expr_t(s VARCHAR, d DATE, ts TIMESTAMP, unit VARCHAR);
+
+statement ok
+INSERT INTO expr_t VALUES
+('42', DATE '2024-06-15', TIMESTAMP '2024-06-15 12:34:56.123456', 'day'),
+('invalid', DATE '2023-01-02', TIMESTAMP '2023-01-02 01:02:03.456789', 'week'),
+(NULL, NULL, NULL, NULL);
+
+statement ok
+CREATE TABLE trunc_t(k INTEGER, d DATE, ts TIMESTAMP, ts_ms TIMESTAMP_MS);
+
+statement ok
+INSERT INTO trunc_t VALUES
+(1, DATE '2024-06-15', TIMESTAMP '2024-06-15 12:34:56.123456',
+TIMESTAMP_MS '2024-06-16 01:02:03.456'),
+(2, DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59.999999',
+TIMESTAMP_MS '1970-01-01 00:00:00.001'),
+(3, DATE 'infinity', TIMESTAMP '2000-01-01 00:00:00', NULL),
+(4, DATE '-infinity', NULL, TIMESTAMP_MS '1991-09-07 09:07:46.337'),
+(5, NULL, TIMESTAMP '2020-01-01 12:30:45', TIMESTAMP_MS '2020-01-01 12:30:45.5');
+
+statement ok
+CHECKPOINT;
+
+# ---- case: TRY falls back at plan time in projections and filters
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT TRY(s) FROM expr_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort try_1
+SELECT TRY(s) FROM expr_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort try_1
+SELECT TRY(s) FROM expr_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT COALESCE(TRY(CAST(s AS INTEGER)), -1) FROM expr_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort try_2
+SELECT COALESCE(TRY(CAST(s AS INTEGER)), -1) FROM expr_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort try_2
+SELECT COALESCE(TRY(CAST(s AS INTEGER)), -1) FROM expr_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT s FROM expr_t WHERE TRY(s IS NOT NULL);
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort try_3
+SELECT s FROM expr_t WHERE TRY(s IS NOT NULL);
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort try_3
+SELECT s FROM expr_t WHERE TRY(s IS NOT NULL);
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT s FROM expr_t WHERE TRY(CAST(s AS INTEGER) > 0);
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort try_4
+SELECT s FROM expr_t WHERE TRY(CAST(s AS INTEGER) > 0);
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort try_4
+SELECT s FROM expr_t WHERE TRY(CAST(s AS INTEGER) > 0);
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: unsupported date_trunc frequencies fall back at plan time
+
+foreach unit year month week quarter
+
+foreach column d ts
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT date_trunc('{unit}', {column}) FROM expr_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort trunc_fb_1
+SELECT date_trunc('{unit}', {column}) FROM expr_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort trunc_fb_1
+SELECT date_trunc('{unit}', {column}) FROM expr_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT s FROM expr_t WHERE date_trunc('{unit}', {column}) IS NOT NULL;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort trunc_fb_2
+SELECT s FROM expr_t WHERE date_trunc('{unit}', {column}) IS NOT NULL;
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort trunc_fb_2
+SELECT s FROM expr_t WHERE date_trunc('{unit}', {column}) IS NOT NULL;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+reset label trunc_fb_1
+
+reset label trunc_fb_2
+
+endloop
+
+endloop
+
+# The unit is a column, not a constant.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT date_trunc(unit, ts) FROM expr_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort trunc_fb_3
+SELECT date_trunc(unit, ts) FROM expr_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort trunc_fb_3
+SELECT date_trunc(unit, ts) FROM expr_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: unsupported expressions fail during planning when fallback is disabled
+
+# The error must have both texts, "GPU plan generation failed" and "Unsupported", and the failed
+# statement must not count as a GPU execution or as a runtime fallback. The counters are read with
+# gpu_execution off, so that the read itself is not a GPU statement.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT TRY(s) FROM expr_t;
+----
+<REGEX>:.*(GPU plan generation failed.*Unsupported|Unsupported.*GPU plan generation failed).*
+
+statement ok
+SET gpu_execution = false;
+
+query II
+SELECT s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT s FROM expr_t WHERE TRY(s IS NOT NULL);
+----
+<REGEX>:.*(GPU plan generation failed.*Unsupported|Unsupported.*GPU plan generation failed).*
+
+statement ok
+SET gpu_execution = false;
+
+query II
+SELECT s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT date_trunc('week', ts) FROM expr_t;
+----
+<REGEX>:.*(GPU plan generation failed.*Unsupported|Unsupported.*GPU plan generation failed).*
+
+statement ok
+SET gpu_execution = false;
+
+query II
+SELECT s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+0	0
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: supported date_trunc frequencies still execute on the GPU
+
+foreach unit day hour minute second millisecond microsecond
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort trunc_gpu_1
+SELECT date_trunc('{unit}', ts) FROM expr_t;
+----
+
+query I rowsort trunc_gpu_2
+SELECT date_trunc('{unit}', d) FROM expr_t;
+----
+
+endloop
+
+reset label trunc_gpu_1
+
+reset label trunc_gpu_2
+
+endloop
+
+# ---- case: date_trunc on DATE gives parent expressions its declared TIMESTAMP type
+
+foreach unit day hour minute second millisecond microsecond
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort parent_1
+SELECT k, CASE WHEN k % 2 = 0 THEN date_trunc('{unit}', d) ELSE ts END FROM trunc_t;
+----
+
+query II rowsort parent_2
+SELECT k, CASE WHEN k > 2 THEN date_trunc('{unit}', d) ELSE ts_ms END FROM trunc_t;
+----
+
+query II rowsort parent_3
+SELECT k, coalesce(date_trunc('{unit}', d), ts) FROM trunc_t;
+----
+
+query I rowsort parent_4
+SELECT k FROM trunc_t WHERE date_trunc('{unit}', d) <= ts;
+----
+
+endloop
+
+reset label parent_1
+
+reset label parent_2
+
+reset label parent_3
+
+reset label parent_4
+
+endloop
+
+# Fuzz finding 022-gpu_internal_error-e13f6ef8: a DATE THEN beside TIMESTAMP_MS branches.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort parent_5
+SELECT k, CASE WHEN ts IS NULL THEN date_trunc('day', d) WHEN k = 1 THEN ts_ms ELSE CAST(TIMESTAMP '1991-09-07 09:07:46.337000' AS TIMESTAMP_MS) END FROM trunc_t;
+----
+
+endloop
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
