@@ -1,0 +1,90 @@
+# name: test/sql/distributed/aggregate.test
+# description: two GPU workers behind the gateway aggregate as plain DuckDB does
+# group: [distributed]
+
+require-env SIRIUS_TEST_GPU
+
+require sirius_gateway
+
+require quack
+
+require parquet
+
+# Where the Sirius build put its extension, seen from gateway/.
+test-env SIRIUS_EXTENSION_PATH ../sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
+
+# Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
+set ignore_error_messages
+
+# Four files, so that each of the two workers scans its own share.
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(0, 50000) t(i)) TO '{TEST_DIR}/distributed_aggregate_fact_0.parquet';
+
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(50000, 100000) t(i)) TO '{TEST_DIR}/distributed_aggregate_fact_1.parquet';
+
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(100000, 150000) t(i)) TO '{TEST_DIR}/distributed_aggregate_fact_2.parquet';
+
+statement ok
+COPY (SELECT i AS k, i % 7 AS g, i % 1000 AS d, i * 3 AS v FROM range(150000, 200000) t(i)) TO '{TEST_DIR}/distributed_aggregate_fact_3.parquet';
+
+# The runner's own DuckDB reads the same files: its answers are the expected ones.
+statement ok
+CREATE VIEW fact AS FROM read_parquet('{TEST_DIR}/distributed_aggregate_fact_*.parquet');
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_sirius_extension = '{SIRIUS_EXTENSION_PATH}';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/distributed_aggregate';
+
+# Two workers on GPU 0. A worker does not fall back to the CPU, so an answer is the GPUs' answer.
+query I
+SELECT count(*) FROM sirius_gateway_start(2, gpus := '0,0', quack_base_port := 19970, exchange_base_port := 27970) WHERE state = 'up';
+----
+2
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW fact AS FROM read_parquet(''{TEST_DIR}/distributed_aggregate_fact_*.parquet'')');
+
+# The workers hash-partition the groups among themselves and each one aggregates its share.
+query IIIII rowsort groups
+FROM sirius_gateway_run('SELECT g, count(*), sum(v), min(k), max(k) FROM fact GROUP BY g');
+----
+
+query IIIII rowsort groups
+SELECT g, count(*), sum(v), min(k), max(k) FROM fact GROUP BY g;
+----
+
+# With no group, each worker aggregates its share and worker 0 combines the partial results.
+query III nosort total
+FROM sirius_gateway_run('SELECT count(*), sum(v), max(d) FROM fact');
+----
+
+query III nosort total
+SELECT count(*), sum(v), max(d) FROM fact;
+----
+
+# A filter runs on each worker before the exchange; 1000 groups.
+query III rowsort filtered
+FROM sirius_gateway_run('SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GROUP BY d');
+----
+
+query III rowsort filtered
+SELECT d, count(*), sum(v) FROM fact WHERE k % 3 = 0 GROUP BY d;
+----
+
+# The queries ran as distributed plans: worker 0 joined the exchange.
+query I
+FROM sirius_gateway_run('SELECT joined FROM sirius_worker_info()');
+----
+true
+
+query I
+SELECT count(*) FROM sirius_gateway_stop() WHERE state = 'up';
+----
+0

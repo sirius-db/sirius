@@ -9,6 +9,7 @@
 #include "cudf/ast_compat.hpp"
 #include "io/parquet_helpers.hpp"
 #include "op/scan/parquet_materialize.hpp"
+#include "transparent/replay_admission.hpp"
 #include "utils/held_bulk_reads.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 #include "utils/test_validation_utility.hpp"
@@ -27,6 +28,7 @@
 #include <rmm/device_buffer.hpp>
 
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/error.hpp>
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/byte_range.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -36,6 +38,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <future>
 #include <memory>
@@ -705,13 +708,26 @@ void check_bulk_answer(bulk_fixture& f, bulk_run& run)
 
 struct short_counts {
   std::size_t got, requested;
+  std::string path;
 
   std::string message() const
   {
     return "Parquet column data: read " + std::to_string(got) + " of " + std::to_string(requested) +
-           " requested bytes";
+           " requested bytes from " + path;
   }
 };
+
+void check_short_error(bulk_run& run, short_counts const& expected)
+{
+  namespace transparent = sirius::transparent;
+  try {
+    std::ignore = run.result.get();
+    FAIL("an inexact read must throw classified_execution_error");
+  } catch (transparent::classified_execution_error const& e) {
+    CHECK(e.cause == transparent::late_failure_cause::reader_io);
+    CHECK(std::string{e.what()} == expected.message());
+  }
+}
 
 // Shorten the logical extent, not the Parquet file the test backend reads from.
 // Only the last chunk is affected: either its last byte or the entire chunk is missing.
@@ -736,7 +752,7 @@ short_counts shorten_last_chunk(bulk_fixture& f, std::size_t file, bool whole_ch
     std::make_shared<bulk_object>(full.object_path(), last->offset() + last->size() - missing);
   f.io->back_short_object_with(full.shared_from_this());
   f.bulk[file].datasource = std::make_shared<cucascade::io::datasource>(f.io, std::move(shorter));
-  return {total - missing, total};
+  return {total - missing, total, full.object_path()};
 }
 
 void check_short_file(bool whole_chunk)
@@ -748,8 +764,7 @@ void check_short_file(bool whole_chunk)
   REQUIRE(f.io->completion_bytes(0) == expected.got);
   f.io->release(0);
   REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
-  CHECK_THROWS_MATCHES(
-    run.result.get(), std::runtime_error, Catch::Matchers::Message(expected.message()));
+  check_short_error(run, expected);
 }
 }  // namespace
 
@@ -825,7 +840,9 @@ TEST_CASE("bulk fetch drains the held sibling before propagating a read error",
   }
   f.io->open();
   REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
-  CHECK_THROWS_AS(run.result.get(), sirius::test::first_file_error);
+  CHECK_THROWS_MATCHES(run.result.get(),
+                       sirius::test::first_file_error,
+                       Catch::Matchers::Message("first file read failed"));
   auto const done = f.io->sample();
   CHECK_FALSE(done.early_release);
   CHECK(done.sibling_releases == done.sibling_targets);
@@ -838,7 +855,9 @@ TEST_CASE("bulk fetch preserves an earlier read error over a later setup error",
   bulk_fixture f(2, setup_fault::after_failed_read);
   bulk_run run(f);
   REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
-  CHECK_THROWS_AS(run.result.get(), sirius::test::first_file_error);
+  CHECK_THROWS_MATCHES(run.result.get(),
+                       sirius::test::first_file_error,
+                       Catch::Matchers::Message("first file read failed"));
   CHECK(f.io->sample().calls == 1);
   CHECK(f.io->sample().setup_fault);
 }
@@ -870,8 +889,7 @@ TEST_CASE("bulk fetch settles the last sibling before reporting a short middle f
   CHECK(held.sibling_releases == 0);
   f.io->release(2);
   REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
-  CHECK_THROWS_MATCHES(
-    run.result.get(), std::runtime_error, Catch::Matchers::Message(expected.message()));
+  check_short_error(run, expected);
   auto const done = f.io->sample(2);
   CHECK_FALSE(done.early_release);
   CHECK(done.sibling_releases == held.sibling_targets);
@@ -887,8 +905,7 @@ TEST_CASE("bulk fetch reports an earlier short completion over a later setup fai
   REQUIRE(f.io->sample().setup_fault);
   REQUIRE(f.io->sample().calls == 1);
   REQUIRE(f.io->completion_bytes(0) == expected.got);
-  CHECK_THROWS_MATCHES(
-    run.result.get(), std::runtime_error, Catch::Matchers::Message(expected.message()));
+  check_short_error(run, expected);
 }
 
 TEST_CASE("bulk fetch preserves the setup failure after an exact completion",
@@ -905,5 +922,38 @@ TEST_CASE("bulk fetch preserves the setup failure after an exact completion",
   REQUIRE(f.io->sample().setup_fault);
   REQUIRE(f.io->sample().calls == 1);
   REQUIRE(f.io->completion_bytes(0) == expected);
-  CHECK_THROWS_AS(run.result.get(), sirius::test::next_file_error);
+  CHECK_THROWS_MATCHES(run.result.get(),
+                       sirius::test::next_file_error,
+                       Catch::Matchers::Message("next file allocation failed"));
+}
+
+TEST_CASE("bulk fetch prefers a terminal sibling error over an earlier short completion",
+          "[scan][bulk_fetch][bulk_exact_length]")
+{
+  bulk_fixture f(2);
+  auto const expected = shorten_last_chunk(f, 0, false);
+  bulk_run run(f);
+  REQUIRE(f.io->wait_issued(2, 10s) == 2);
+  REQUIRE(f.io->completion_bytes(0) == expected.got);
+  f.io->release(0);
+  CHECK(run.result.wait_for(150ms) == std::future_status::timeout);
+  auto const held = f.io->sample();
+  REQUIRE(held.sibling_targets > 0);
+  CHECK(held.sibling_releases == 0);
+  CHECK_FALSE(held.early_release);
+
+  std::string const message = "later bulk read lost its CUDA context";
+  f.io->release(
+    1, std::make_exception_ptr(cucascade::cuda_status_error(cudaErrorIllegalAddress, message)));
+  REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
+  try {
+    std::ignore = run.result.get();
+    FAIL("the terminal sibling error was not propagated");
+  } catch (cucascade::cuda_status_error const& e) {
+    CHECK(e.error_code() == cudaErrorIllegalAddress);
+    CHECK(std::string{e.what()} == message);
+  }
+  auto const done = f.io->sample();
+  CHECK_FALSE(done.early_release);
+  CHECK(done.sibling_releases == held.sibling_targets);
 }

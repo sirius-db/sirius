@@ -357,7 +357,7 @@ TEST_CASE_METHOD(fragment_fixture,
     REQUIRE(sirius_ctx != nullptr);
     query_window window(*sirius_ctx, *con->context, "frag_control");
     // execute() routes through task_creator::prepare_for_query, which requires
-    // set_client_context to have already run for the engine's exact query id — that only
+    // register_query to have already run for the engine's exact query id — that only
     // happens for the window's own id (begin_execution_window calls it), so the engine must be
     // built on window.query_id() rather than with_initialized_engine's default synthesized one.
     sirius::test::with_initialized_engine(

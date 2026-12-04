@@ -10,6 +10,7 @@ members = [
     "crates/sirius-engine",
     "crates/sirius-substrait",
     "crates/sirius-sys",
+    "crates/sirius-plan-builder",
     "crates/sirius",
     "crates/sirius-ffi"
 ]
@@ -24,6 +25,7 @@ edition = "2024"
 cxx = "1"
 cxx-build = "1"
 sirius-sys = { path = "crates/sirius-sys" }
+sirius-plan-builder = { path = "crates/sirius-plan-builder" }
 
 # Every Quent crate resolves from one revision. `quent-open` and the hosted browser
 # viewer select compatible builds from this revision, so bump all crates together.

@@ -5,7 +5,8 @@ Crates for driving [Sirius](https://github.com/sirius-db/sirius) from Rust.
 | Crate | Role |
 |-------|------|
 | [`sirius-sys`](crates/sirius-sys) | Raw C ABI declarations, owning handles, and native library linking. |
-| [`sirius`](crates/sirius) | Safe configuration and physical plan wrappers over `sirius-sys`. |
+| [`sirius`](crates/sirius) | Public Rust API for configuration and physical plan construction. |
+| [`sirius-plan-builder`](crates/sirius-plan-builder) | Safe bindings for constructing and inspecting physical plans. |
 | [`sirius-ffi`](crates/sirius-ffi) | Existing C++ FFI bridge, execution wrappers, and object-store bindings. |
 
 Before [#2436](https://github.com/sirius-db/sirius/pull/2436), `sirius` and
@@ -22,6 +23,9 @@ part of the engine; it exposes the Sirius analyzer to a static Quent viewer.
 The [plan example](crates/sirius/examples/plan.rs) builds a local Parquet scan with
 a caller-supplied schema, filters rows where `id > 10`, and prints the plan.
 Construction checks expression types and scopes without opening the file or initializing a GPU.
+The C++ wrapper and the Rust builder call the same C plan functions, implemented in
+`src/c_api/plan.cpp`. CMake compiles the plan and error implementations into an
+internal object target that both libsirius and the standalone builder tests use.
 
 ## Configuration
 
@@ -64,13 +68,13 @@ adds execution support.
 
 ## Building and testing
 
-All three crates link a Sirius library artifact. Only `sirius-ffi` compiles a C++20
+Standalone consumers link a Sirius library artifact. Only `sirius-ffi` compiles a C++20
 bridge and requires a matching C++ toolchain. Build Sirius first, then use cargo:
 
 ```bash
 pixi run make                       # builds the Sirius extension (+ artifact + headers)
 # build + link the tests (no GPU needed):
-pixi run cargo test --locked --no-run --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi
+pixi run cargo test --locked --no-run --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi -p sirius-plan-builder
 ```
 
 The `sirius-ffi` execution tests need a GPU; the public configuration and plan tests do not
@@ -78,7 +82,7 @@ initialize the engine. Point the runtime loader at the build-tree library:
 
 ```bash
 LD_LIBRARY_PATH="$PWD/build/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  pixi run cargo test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi
+  pixi run cargo test --locked --manifest-path rust/Cargo.toml -p sirius -p sirius-sys -p sirius-ffi -p sirius-plan-builder
 ```
 
 ## Documentation

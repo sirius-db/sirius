@@ -77,7 +77,7 @@ namespace sirius::planner {
  * unreduced (`admitted_key::expected_reduced_scan_rows`, `unreduced_build_gate_fires`).
  *
  * Null-safe equalities are left out because their route depends on the admitted key, and
- * distributed plans because a rank holds only its share of a build.
+ * distributed plans because a worker holds only its share of a build.
  *
  * @pre Types and column bindings are resolved on @p join.
  */

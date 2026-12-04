@@ -1,0 +1,249 @@
+# name: test/sql/sirius_gateway_failstop.test
+# description: fail-stop over CPU workers: what keeps the workers serving, what restarts them, and the cancel ladder
+# group: [sirius_gateway]
+
+require sirius_gateway
+
+require quack
+
+# Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
+set ignore_error_messages
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway_failstop';
+
+query I
+SELECT count(*) FROM sirius_gateway_start(2, quack_base_port := 19800) WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW v AS SELECT 42 AS x');
+
+# A read that fails on some workers only changes nothing: an error, and the workers keep serving.
+statement error
+FROM sirius_gateway_run('SELECT CASE WHEN (SELECT port FROM quack_server_list()) = 19801 THEN error(''only worker 1'') ELSE 1 END');
+----
+the workers disagree
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE cluster = 'ready' AND error IS NULL;
+----
+2
+
+# The error reported is the one at its root: worker 0 blames worker 1, so worker 1's own comes back.
+statement error
+FROM sirius_gateway_run('SELECT CASE WHEN (SELECT port FROM quack_server_list()) = 19800 THEN error(''exchange: query 9 failed on worker 1: peer'') ELSE error(''boom on worker 1'') END');
+----
+worker 1: boom on worker 1
+
+# A state change that only some workers made leaves them out of step: failed, and the next
+# statement restarts the workers and replays the DDL log.
+statement error
+FROM sirius_gateway_run('CREATE TABLE half AS SELECT CASE WHEN (SELECT port FROM quack_server_list()) = 19801 THEN error(''only worker 1'') ELSE 1 END AS x');
+----
+disagree on a statement that changes state
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE cluster = 'failed' AND error LIKE '%restarts the workers%';
+----
+2
+
+query I
+FROM sirius_gateway_run('FROM v');
+----
+42
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE cluster = 'ready';
+----
+2
+
+statement error
+FROM sirius_gateway_run('FROM half');
+----
+half
+
+# A broken exchange on any worker is fatal: its transport is gone for every later query.
+statement error
+FROM sirius_gateway_run('SELECT error(''exchange: the transport to the other workers failed (test); restart every worker'')');
+----
+the exchange between the workers failed
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE cluster = 'failed';
+----
+2
+
+query I
+FROM sirius_gateway_run('FROM v');
+----
+42
+
+# A worker that dies between statements: the next statement restarts every worker first. (One
+# that dies during a statement fails it as a lost worker, like the stopped worker below.)
+query T
+SELECT state FROM sirius_gateway_test_signal(1, 9) WHERE worker = 1;
+----
+exited
+
+query I
+FROM sirius_gateway_run('FROM v');
+----
+42
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+# The status keeps each worker's last failure.
+query IT
+SELECT worker, regexp_replace(last_error, ';.*', '') FROM sirius_gateway_status() WHERE last_error IS NOT NULL;
+----
+1	worker 1 exited
+
+# A worker that stops answering ignores the cancel: after the grace period the gateway kills it.
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement ok
+SET sirius_gateway_cancel_grace = 2;
+
+statement ok
+FROM sirius_gateway_test_signal(1, 19);
+
+statement error
+FROM sirius_gateway_run('SELECT 1');
+----
+did not stop within 2 s of the cancel
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE cluster = 'failed';
+----
+2
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+query I
+FROM sirius_gateway_run('FROM v');
+----
+42
+
+# A worker that does not answer the cancel does not keep it from the other workers: only that worker
+# is killed.
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement ok
+FROM sirius_gateway_test_signal(0, 19);
+
+statement error
+FROM sirius_gateway_run('SELECT sum(i) FROM range(1000000000000) r(i)');
+----
+worker 0 did not stop within 2 s of the cancel
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+query I
+FROM sirius_gateway_run('FROM v');
+----
+42
+
+# A worker that answers the cancel stops, and nothing restarts.
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement error
+FROM sirius_gateway_run('SELECT sum(i) FROM range(1000000000000) r(i)');
+----
+cancelled on every worker
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE cluster = 'ready';
+----
+2
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+query I
+SELECT state FROM sirius_gateway_stop();
+----
+stopped
+
+# A start that fails partway leaves no workers. The next statement starts them again: here it
+# succeeds once the file their session setup reads exists.
+statement ok
+SET GLOBAL sirius_gateway_worker_init = 'FROM read_csv(''{TEST_DIR}/sirius_gateway_failstop/allow.csv'')';
+
+statement error
+FROM sirius_gateway_start(2, quack_base_port := 19810);
+----
+failed its session setup
+
+statement error
+FROM sirius_gateway_run('SELECT 42');
+----
+failed its session setup
+
+statement ok
+COPY (SELECT 1 AS allowed) TO '{TEST_DIR}/sirius_gateway_failstop/allow.csv';
+
+query I
+FROM sirius_gateway_run('SELECT 42');
+----
+42
+
+query I
+SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+statement ok
+SET GLOBAL sirius_gateway_worker_init = '';
+
+query I
+SELECT state FROM sirius_gateway_stop();
+----
+stopped
+
+# One worker is refused at once and the other only reports that it waited for its peers: the
+# gateway reports the refusal, whichever worker it came from. A spawned worker's
+# CUDA_VISIBLE_DEVICES is its index.
+statement ok
+SET GLOBAL sirius_gateway_worker_init = 'SELECT CASE WHEN getenv(''CUDA_VISIBLE_DEVICES'') = ''0'' THEN error(''exchange NIXL: worker 0 reached 0 of 1 peers in 120000 ms'') ELSE error(''a distributed worker runs on one GPU, but this process has 2'') END';
+
+statement error
+FROM sirius_gateway_start(2, quack_base_port := 19820);
+----
+this process has 2
+
+# Nor does a worker that the statement timeout cancelled hide it: worker 0 runs until the cancel.
+statement ok
+SET sirius_gateway_statement_timeout = 1;
+
+statement ok
+SET GLOBAL sirius_gateway_worker_init = 'SELECT sum(CASE WHEN getenv(''CUDA_VISIBLE_DEVICES'') = ''0'' THEN i ELSE error(''a distributed worker runs on one GPU, but this process has 2'') END) FROM range(1000000000000) r(i)';
+
+statement error
+FROM sirius_gateway_start(2, quack_base_port := 19820);
+----
+this process has 2
+
+statement ok
+SET sirius_gateway_statement_timeout = 3600;
+
+statement ok
+SET GLOBAL sirius_gateway_worker_init = '';
+
+statement ok
+FROM sirius_gateway_stop();
