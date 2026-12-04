@@ -594,12 +594,12 @@ __global__ void fill_list_offsets_kernel(int32_t* out, int64_t n, int64_t dim)
 }  // namespace
 
 void scatter_row_ids(
-  int64_t const* dest, int64_t n, int64_t row_base, int64_t* row_ids, rmm::cuda_stream_view stream)
+  int64_t const* dest, int64_t n, int64_t row_base, int64_t* row_ids, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   auto const grid = std::min(grid_for(n), 65535);
-  scatter_row_ids_kernel<<<grid, kBlock, 0, stream.value()>>>(dest, n, row_base, row_ids);
-  CUDF_CHECK_CUDA(stream.value());
+  scatter_row_ids_kernel<<<grid, kBlock, 0, stream.get()>>>(dest, n, row_base, row_ids);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void scatter_rows(std::byte const* src,
@@ -607,7 +607,7 @@ void scatter_rows(std::byte const* src,
                   int64_t const* dest,
                   int64_t n,
                   std::byte* out,
-                  rmm::cuda_stream_view stream)
+                  ::cuda::stream_ref stream)
 {
   if (n == 0 || row_bytes == 0) { return; }
   // Whole words when the rows are made of them, which every encoding but an odd-width UINT8 is.
@@ -616,36 +616,35 @@ void scatter_rows(std::byte const* src,
   if (words) {
     auto const width = row_bytes / 4;
     scatter_rows_kernel<uint32_t>
-      <<<std::min(grid_for(n * width), 65535), kBlock, 0, stream.value()>>>(
+      <<<std::min(grid_for(n * width), 65535), kBlock, 0, stream.get()>>>(
         reinterpret_cast<uint32_t const*>(src), width, dest, n, reinterpret_cast<uint32_t*>(out));
   } else {
     scatter_rows_kernel<uint8_t>
-      <<<std::min(grid_for(n * row_bytes), 65535), kBlock, 0, stream.value()>>>(
+      <<<std::min(grid_for(n * row_bytes), 65535), kBlock, 0, stream.get()>>>(
         reinterpret_cast<uint8_t const*>(src), row_bytes, dest, n, reinterpret_cast<uint8_t*>(out));
   }
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void count_non_uint8(float const* values,
                      int64_t n,
                      unsigned long long* out,
-                     rmm::cuda_stream_view stream)
+                     ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
-  count_non_uint8_kernel<<<std::min(grid_for(n), 4096), kBlock, 0, stream.value()>>>(
-    values, n, out);
-  CUDF_CHECK_CUDA(stream.value());
+  count_non_uint8_kernel<<<std::min(grid_for(n), 4096), kBlock, 0, stream.get()>>>(values, n, out);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
-void narrow_to_shifted_int8(float const* in, int64_t n, int8_t* out, rmm::cuda_stream_view stream)
+void narrow_to_shifted_int8(float const* in, int64_t n, int8_t* out, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
-  narrow_to_shifted_int8_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.value()>>>(
+  narrow_to_shifted_int8_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.get()>>>(
     in, n, out);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
-void widen_shifted_int8(int8_t const* in, int64_t n, float* out, rmm::cuda_stream_view stream)
+void widen_shifted_int8(int8_t const* in, int64_t n, float* out, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
   // char4/float4 access needs 4- and 16-byte alignment; the callers' buffers start at
@@ -653,18 +652,18 @@ void widen_shifted_int8(int8_t const* in, int64_t n, float* out, rmm::cuda_strea
   CUDF_EXPECTS(
     reinterpret_cast<uintptr_t>(in) % 4 == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0,
     "widen_shifted_int8: misaligned buffers");
-  widen_shifted_int8_kernel<<<std::min(grid_for(n / 4 + 1), 65535), kBlock, 0, stream.value()>>>(
+  widen_shifted_int8_kernel<<<std::min(grid_for(n / 4 + 1), 65535), kBlock, 0, stream.get()>>>(
     in, n, out);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void int8_row_sq_norms(
-  int8_t const* x, int64_t rows, int64_t d, int32_t* out, rmm::cuda_stream_view stream)
+  int8_t const* x, int64_t rows, int64_t d, int32_t* out, ::cuda::stream_ref stream)
 {
   if (rows == 0) { return; }
   auto const grid = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-  int8_row_sq_norms_kernel<<<grid, kBlock, 0, stream.value()>>>(x, rows, d, out);
-  CUDF_CHECK_CUDA(stream.value());
+  int8_row_sq_norms_kernel<<<grid, kBlock, 0, stream.get()>>>(x, rows, d, out);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void float_row_sq_norms(float const* x,
@@ -672,12 +671,12 @@ void float_row_sq_norms(float const* x,
                         int64_t d,
                         float* out,
                         unsigned int* max_bits,
-                        rmm::cuda_stream_view stream)
+                        ::cuda::stream_ref stream)
 {
   if (rows == 0) { return; }
   auto const grid = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-  float_row_sq_norms_kernel<<<grid, kBlock, 0, stream.value()>>>(x, rows, d, out, max_bits);
-  CUDF_CHECK_CUDA(stream.value());
+  float_row_sq_norms_kernel<<<grid, kBlock, 0, stream.get()>>>(x, rows, d, out, max_bits);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void gather_bytes(void const* src,
@@ -685,35 +684,34 @@ void gather_bytes(void const* src,
                   int64_t const* rows,
                   int64_t m,
                   void* out,
-                  rmm::cuda_stream_view stream)
+                  ::cuda::stream_ref stream)
 {
   if (m == 0) { return; }
-  gather_bytes_kernel<<<std::min(grid_for(m * row_bytes), 65535), kBlock, 0, stream.value()>>>(
+  gather_bytes_kernel<<<std::min(grid_for(m * row_bytes), 65535), kBlock, 0, stream.get()>>>(
     static_cast<uint8_t const*>(src), row_bytes, rows, m, static_cast<uint8_t*>(out));
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void gather_int32(
-  int32_t const* src, int64_t const* rows, int64_t m, int32_t* out, rmm::cuda_stream_view stream)
+  int32_t const* src, int64_t const* rows, int64_t m, int32_t* out, ::cuda::stream_ref stream)
 {
   if (m == 0) { return; }
-  gather_int32_kernel<<<std::min(grid_for(m), 65535), kBlock, 0, stream.value()>>>(
-    src, rows, m, out);
-  CUDF_CHECK_CUDA(stream.value());
+  gather_int32_kernel<<<std::min(grid_for(m), 65535), kBlock, 0, stream.get()>>>(src, rows, m, out);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
-void narrow_to_float16(float const* in, int64_t n, uint16_t* out, rmm::cuda_stream_view stream)
+void narrow_to_float16(float const* in, int64_t n, uint16_t* out, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
-  narrow_to_float16_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.value()>>>(in, n, out);
-  CUDF_CHECK_CUDA(stream.value());
+  narrow_to_float16_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.get()>>>(in, n, out);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
-void widen_float16(uint16_t const* in, int64_t n, float* out, rmm::cuda_stream_view stream)
+void widen_float16(uint16_t const* in, int64_t n, float* out, ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
-  widen_float16_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.value()>>>(in, n, out);
-  CUDF_CHECK_CUDA(stream.value());
+  widen_float16_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.get()>>>(in, n, out);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void column_min_max(float const* x,
@@ -721,14 +719,14 @@ void column_min_max(float const* x,
                     int64_t d,
                     unsigned int* min_bits,
                     unsigned int* max_bits,
-                    rmm::cuda_stream_view stream)
+                    ::cuda::stream_ref stream)
 {
   if (rows == 0) { return; }
   constexpr int64_t kRowsPerBlock = 4096;
   auto const blocks               = static_cast<int>((rows + kRowsPerBlock - 1) / kRowsPerBlock);
-  column_min_max_kernel<<<blocks, 128, 0, stream.value()>>>(
+  column_min_max_kernel<<<blocks, 128, 0, stream.get()>>>(
     x, rows, d, kRowsPerBlock, min_bits, max_bits);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 float decode_ordered_float(unsigned int bits)
@@ -971,13 +969,13 @@ void launch_wide_rotation(int q,
                           float* out,
                           unsigned* min_b,
                           unsigned* max_b,
-                          rmm::cuda_stream_view stream)
+                          ::cuda::stream_ref stream)
 {
   constexpr int R = kWideRowsPerThread;
   dim3 const grid(static_cast<unsigned>((rows + 16 * R - 1) / (16 * R)),
                   static_cast<unsigned>((d + 16 * q - 1) / (16 * q)));
   auto go = [&](auto kernel) {
-    kernel<<<grid, 256, 0, stream.value()>>>(x, rows, d, rotation, out, min_b, max_b);
+    kernel<<<grid, 256, 0, stream.get()>>>(x, rows, d, rotation, out, min_b, max_b);
   };
   switch (q) {
     case 1: go(rotate_rows_wide_kernel<1, R, kMinMax>); break;
@@ -989,7 +987,7 @@ void launch_wide_rotation(int q,
     case 7: go(rotate_rows_wide_kernel<7, R, kMinMax>); break;
     default: go(rotate_rows_wide_kernel<8, R, kMinMax>); break;
   }
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 }  // namespace
@@ -999,7 +997,7 @@ void rotate_rows(float const* x,
                  int64_t d,
                  float const* rotation,
                  float* out,
-                 rmm::cuda_stream_view stream)
+                 ::cuda::stream_ref stream)
 {
   if (rows == 0) { return; }
   auto const row_blocks = static_cast<unsigned>((rows + kRotTile - 1) / kRotTile);
@@ -1009,8 +1007,8 @@ void rotate_rows(float const* x,
     return;
   }
   dim3 const grid(row_blocks, static_cast<unsigned>((d + kRotTile - 1) / kRotTile));
-  rotate_rows_kernel<<<grid, 256, 0, stream.value()>>>(x, rows, d, rotation, out);
-  CUDF_CHECK_CUDA(stream.value());
+  rotate_rows_kernel<<<grid, 256, 0, stream.get()>>>(x, rows, d, rotation, out);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 bool rotate_rows_min_max(float const* x,
@@ -1019,7 +1017,7 @@ bool rotate_rows_min_max(float const* x,
                          float const* rotation,
                          unsigned int* min_bits,
                          unsigned int* max_bits,
-                         rmm::cuda_stream_view stream)
+                         ::cuda::stream_ref stream)
 {
   auto const q = wide_rotation_q(d, x, rotation);
   if (q == 0) { return false; }
@@ -1037,14 +1035,14 @@ void quantize_rows_int8(float const* x,
                         int8_t* out,
                         float* row_error,
                         unsigned int* max_error_bits,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         float norm_slack)
 {
   if (rows == 0) { return; }
   auto const grid = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-  quantize_rows_int8_kernel<<<grid, 256, 0, stream.value()>>>(
+  quantize_rows_int8_kernel<<<grid, 256, 0, stream.get()>>>(
     x, rows, d, offset, scale, out, row_error, max_error_bits, norm_slack);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void int8_code_limit(float const* bound,
@@ -1053,14 +1051,14 @@ void int8_code_limit(float const* bound,
                      float scale,
                      int64_t n,
                      float* limit,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      bool lower)
 {
   if (n == 0) { return; }
   auto const grid = std::min(grid_for(n), 65535);
-  int8_code_limit_kernel<<<grid, kBlock, 0, stream.value()>>>(
+  int8_code_limit_kernel<<<grid, kBlock, 0, stream.get()>>>(
     bound, probe_error, code_error, scale, n, limit, lower);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void int8_seed_upper_bound(float* bound,
@@ -1068,10 +1066,10 @@ void int8_seed_upper_bound(float* bound,
                            float code_error,
                            float scale,
                            int64_t n,
-                           rmm::cuda_stream_view stream)
+                           ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
-  int8_seed_upper_bound_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.value()>>>(
+  int8_seed_upper_bound_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.get()>>>(
     bound, probe_error, code_error, scale, n);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
@@ -1083,10 +1081,10 @@ void float16_seed_upper_bound(float* bound,
                               float row_norm,
                               int64_t d,
                               int64_t n,
-                              rmm::cuda_stream_view stream)
+                              ::cuda::stream_ref stream)
 {
   if (n == 0) { return; }
-  float16_seed_upper_bound_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.value()>>>(
+  float16_seed_upper_bound_kernel<<<std::min(grid_for(n), 65535), kBlock, 0, stream.get()>>>(
     bound, probe_sq, probe_error, row_error, row_norm, d, n);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
@@ -1099,13 +1097,13 @@ void half_rows_norms(float const* x,
                      float* row_error,
                      unsigned int* max_error_bits,
                      unsigned int* max_norm_bits,
-                     rmm::cuda_stream_view stream)
+                     ::cuda::stream_ref stream)
 {
   if (rows == 0) { return; }
   auto const grid = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-  half_rows_norms_kernel<<<grid, 256, 0, stream.value()>>>(
+  half_rows_norms_kernel<<<grid, 256, 0, stream.get()>>>(
     x, h, rows, d, sq, row_error, max_error_bits, max_norm_bits);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void float16_bound_limit(float const* bound,
@@ -1116,21 +1114,21 @@ void float16_bound_limit(float const* bound,
                          int64_t d,
                          int64_t n,
                          float* limit,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          bool lower)
 {
   if (n == 0) { return; }
   auto const grid = std::min(grid_for(n), 65535);
-  float16_bound_limit_kernel<<<grid, kBlock, 0, stream.value()>>>(
+  float16_bound_limit_kernel<<<grid, kBlock, 0, stream.get()>>>(
     bound, probe_sq, probe_error, row_error, row_norm, d, n, limit, lower);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
-void fill_list_offsets(int32_t* out, int64_t n, int64_t dim, rmm::cuda_stream_view stream)
+void fill_list_offsets(int32_t* out, int64_t n, int64_t dim, ::cuda::stream_ref stream)
 {
   auto const grid = std::min(grid_for(n + 1), 65535);
-  fill_list_offsets_kernel<<<grid, kBlock, 0, stream.value()>>>(out, n, dim);
-  CUDF_CHECK_CUDA(stream.value());
+  fill_list_offsets_kernel<<<grid, kBlock, 0, stream.get()>>>(out, n, dim);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void gather_rows(float const* src,
@@ -1138,12 +1136,12 @@ void gather_rows(float const* src,
                  int64_t const* rows,
                  int64_t m,
                  float* out,
-                 rmm::cuda_stream_view stream)
+                 ::cuda::stream_ref stream)
 {
   if (m == 0) { return; }
   auto const grid = std::min(grid_for(m * dim), 65535);
-  gather_rows_kernel<<<grid, kBlock, 0, stream.value()>>>(src, dim, rows, m, out);
-  CUDF_CHECK_CUDA(stream.value());
+  gather_rows_kernel<<<grid, kBlock, 0, stream.get()>>>(src, dim, rows, m, out);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void fold_topk_rows(float* acc_distances,
@@ -1156,23 +1154,23 @@ void fold_topk_rows(float* acc_distances,
                     int64_t const* rows,
                     int64_t m,
                     int64_t id_base,
-                    rmm::cuda_stream_view stream,
+                    ::cuda::stream_ref stream,
                     int64_t const* id_map)
 {
   if (m == 0 || k_eff == 0) { return; }
   CUDF_EXPECTS(k_eff <= part_width && k_eff <= k, "fold_topk_rows: k_eff exceeds its row");
-  fold_topk_rows_kernel<<<grid_for(m), kBlock, 0, stream.value()>>>(acc_distances,
-                                                                    acc_neighbors,
-                                                                    k,
-                                                                    part_distances,
-                                                                    part_neighbors,
-                                                                    part_width,
-                                                                    k_eff,
-                                                                    rows,
-                                                                    m,
-                                                                    id_base,
-                                                                    id_map);
-  CUDF_CHECK_CUDA(stream.value());
+  fold_topk_rows_kernel<<<grid_for(m), kBlock, 0, stream.get()>>>(acc_distances,
+                                                                  acc_neighbors,
+                                                                  k,
+                                                                  part_distances,
+                                                                  part_neighbors,
+                                                                  part_width,
+                                                                  k_eff,
+                                                                  rows,
+                                                                  m,
+                                                                  id_base,
+                                                                  id_map);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void nearest_cluster_topk(nearest_task const* tasks,
@@ -1187,7 +1185,7 @@ void nearest_cluster_topk(nearest_task const* tasks,
                           int64_t k,
                           float* acc_distances,
                           int64_t* acc_neighbors,
-                          rmm::cuda_stream_view stream)
+                          ::cuda::stream_ref stream)
 {
   if (n_tasks == 0) { return; }
   CUDF_EXPECTS(row_bytes % 4 == 0 && row_bytes / 4 <= 32 * 16,
@@ -1215,32 +1213,32 @@ void nearest_cluster_topk(nearest_task const* tasks,
   }
   if (f16) {
     nearest_cluster_topk_kernel<true>
-      <<<static_cast<unsigned>(n_tasks), threads, smem, stream.value()>>>(tasks,
-                                                                          rows,
-                                                                          row_words,
-                                                                          tile_rows,
-                                                                          row_sq,
-                                                                          routed_rows,
-                                                                          probe_rows,
-                                                                          probe_sq,
-                                                                          k,
-                                                                          acc_distances,
-                                                                          acc_neighbors);
+      <<<static_cast<unsigned>(n_tasks), threads, smem, stream.get()>>>(tasks,
+                                                                        rows,
+                                                                        row_words,
+                                                                        tile_rows,
+                                                                        row_sq,
+                                                                        routed_rows,
+                                                                        probe_rows,
+                                                                        probe_sq,
+                                                                        k,
+                                                                        acc_distances,
+                                                                        acc_neighbors);
   } else {
     nearest_cluster_topk_kernel<false>
-      <<<static_cast<unsigned>(n_tasks), threads, smem, stream.value()>>>(tasks,
-                                                                          rows,
-                                                                          row_words,
-                                                                          tile_rows,
-                                                                          row_sq,
-                                                                          routed_rows,
-                                                                          probe_rows,
-                                                                          probe_sq,
-                                                                          k,
-                                                                          acc_distances,
-                                                                          acc_neighbors);
+      <<<static_cast<unsigned>(n_tasks), threads, smem, stream.get()>>>(tasks,
+                                                                        rows,
+                                                                        row_words,
+                                                                        tile_rows,
+                                                                        row_sq,
+                                                                        routed_rows,
+                                                                        probe_rows,
+                                                                        probe_sq,
+                                                                        k,
+                                                                        acc_distances,
+                                                                        acc_neighbors);
   }
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void remap_radius_edges(int64_t const* query_rows,
@@ -1249,14 +1247,14 @@ void remap_radius_edges(int64_t const* query_rows,
                         int64_t* neighbors,
                         int64_t n_edges,
                         int64_t id_base,
-                        rmm::cuda_stream_view stream,
+                        ::cuda::stream_ref stream,
                         int64_t const* id_map)
 {
   if (n_edges == 0) { return; }
   auto const grid = std::min(grid_for(n_edges), 65535);
-  remap_radius_edges_kernel<<<grid, kBlock, 0, stream.value()>>>(
+  remap_radius_edges_kernel<<<grid, kBlock, 0, stream.get()>>>(
     query_rows, rows, left, neighbors, n_edges, id_base, id_map);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 namespace {
@@ -1428,21 +1426,21 @@ template <typename Keep>
 int64_t select_indices(int64_t n,
                        Keep keep,
                        rmm::device_uvector<int64_t>& picked,
-                       rmm::cuda_stream_view stream,
+                       ::cuda::stream_ref stream,
                        rmm::device_async_resource_ref mr)
 {
   rmm::device_uvector<int64_t> n_picked(1, stream, mr);
   thrust::counting_iterator<int64_t> const all(0);
   std::size_t temp_bytes = 0;
   CUDF_CUDA_TRY(cub::DeviceSelect::If(
-    nullptr, temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.value()));
+    nullptr, temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.get()));
   rmm::device_buffer temp(temp_bytes, stream, mr);
   CUDF_CUDA_TRY(cub::DeviceSelect::If(
-    temp.data(), temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.value()));
+    temp.data(), temp_bytes, all, picked.data(), n_picked.data(), n, keep, stream.get()));
   int64_t count = 0;
-  CUDF_CUDA_TRY(cudaMemcpyAsync(
-    &count, n_picked.data(), sizeof(count), cudaMemcpyDeviceToHost, stream.value()));
-  stream.synchronize();
+  CUDF_CUDA_TRY(
+    cudaMemcpyAsync(&count, n_picked.data(), sizeof(count), cudaMemcpyDeviceToHost, stream.get()));
+  stream.sync();
   return count;
 }
 
@@ -1451,12 +1449,12 @@ int64_t select_indices(int64_t n,
 void best_match_reset(uint32_t* best_order,
                       int64_t* best_ids,
                       int64_t n_rows,
-                      rmm::cuda_stream_view stream)
+                      ::cuda::stream_ref stream)
 {
   if (n_rows == 0) { return; }
-  best_match_reset_kernel<<<grid_for(n_rows), kBlock, 0, stream.value()>>>(
+  best_match_reset_kernel<<<grid_for(n_rows), kBlock, 0, stream.get()>>>(
     best_order, best_ids, n_rows);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void best_match_fold(int32_t const* rows,
@@ -1470,7 +1468,7 @@ void best_match_fold(int32_t const* rows,
                      uint32_t* scratch,
                      int64_t n_rows,
                      float* bound,
-                     rmm::cuda_stream_view stream)
+                     ::cuda::stream_ref stream)
 {
   if (n == 0 || n_rows == 0) { return; }
   auto const grid = std::min(grid_for(n), 65535);
@@ -1478,23 +1476,22 @@ void best_match_fold(int32_t const* rows,
                                 best_order,
                                 static_cast<std::size_t>(n_rows) * sizeof(uint32_t),
                                 cudaMemcpyDeviceToDevice,
-                                stream.value()));
-  best_match_min_kernel<<<grid, kBlock, 0, stream.value()>>>(
+                                stream.get()));
+  best_match_min_kernel<<<grid, kBlock, 0, stream.get()>>>(
     rows, ids, distances, n, max_distance, nullptr, keys, best_order);
-  best_match_settle_kernel<<<grid_for(n_rows), kBlock, 0, stream.value()>>>(
+  best_match_settle_kernel<<<grid_for(n_rows), kBlock, 0, stream.get()>>>(
     best_order, scratch, best_ids, bound, n_rows);
-  best_match_pick_kernel<<<grid, kBlock, 0, stream.value()>>>(
-    rows,
-    ids,
-    distances,
-    n,
-    max_distance,
-    nullptr,
-    keys,
-    best_order,
-    reinterpret_cast<long long*>(best_ids),
-    false);
-  CUDF_CHECK_CUDA(stream.value());
+  best_match_pick_kernel<<<grid, kBlock, 0, stream.get()>>>(rows,
+                                                            ids,
+                                                            distances,
+                                                            n,
+                                                            max_distance,
+                                                            nullptr,
+                                                            keys,
+                                                            best_order,
+                                                            reinterpret_cast<long long*>(best_ids),
+                                                            false);
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 void best_match_winners(int32_t const* rows,
@@ -1506,27 +1503,26 @@ void best_match_winners(int32_t const* rows,
                         uint32_t* scratch,
                         int64_t* winner,
                         int64_t n_rows,
-                        rmm::cuda_stream_view stream)
+                        ::cuda::stream_ref stream)
 {
   if (n_rows == 0) { return; }
-  best_match_reset_kernel<<<grid_for(n_rows), kBlock, 0, stream.value()>>>(scratch, winner, n_rows);
+  best_match_reset_kernel<<<grid_for(n_rows), kBlock, 0, stream.get()>>>(scratch, winner, n_rows);
   if (n > 0) {
     auto const grid = std::min(grid_for(n), 65535);
-    best_match_min_kernel<<<grid, kBlock, 0, stream.value()>>>(
+    best_match_min_kernel<<<grid, kBlock, 0, stream.get()>>>(
       rows, ids, distances, n, INFINITY, limit, keys, scratch);
-    best_match_pick_kernel<<<grid, kBlock, 0, stream.value()>>>(
-      rows,
-      ids,
-      distances,
-      n,
-      INFINITY,
-      limit,
-      keys,
-      scratch,
-      reinterpret_cast<long long*>(winner),
-      true);
+    best_match_pick_kernel<<<grid, kBlock, 0, stream.get()>>>(rows,
+                                                              ids,
+                                                              distances,
+                                                              n,
+                                                              INFINITY,
+                                                              limit,
+                                                              keys,
+                                                              scratch,
+                                                              reinterpret_cast<long long*>(winner),
+                                                              true);
   }
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
 }
 
 kept_pairs best_match_take(int32_t const* rows,
@@ -1537,7 +1533,7 @@ kept_pairs best_match_take(int32_t const* rows,
                            float const* limit,
                            int64_t const* winner,
                            bool winners,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr)
 {
   kept_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
@@ -1553,17 +1549,17 @@ kept_pairs best_match_take(int32_t const* rows,
   out.rows.resize(count, stream);
   out.ids.resize(count, stream);
   out.distances.resize(count, stream);
-  take_pairs_kernel<<<grid_for(count), kBlock, 0, stream.value()>>>(picked.data(),
-                                                                    count,
-                                                                    rows,
-                                                                    ids,
-                                                                    distances,
-                                                                    nullptr,
-                                                                    false,
-                                                                    out.rows.data(),
-                                                                    out.ids.data(),
-                                                                    out.distances.data());
-  CUDF_CHECK_CUDA(stream.value());
+  take_pairs_kernel<<<grid_for(count), kBlock, 0, stream.get()>>>(picked.data(),
+                                                                  count,
+                                                                  rows,
+                                                                  ids,
+                                                                  distances,
+                                                                  nullptr,
+                                                                  false,
+                                                                  out.rows.data(),
+                                                                  out.ids.data(),
+                                                                  out.distances.data());
+  CUDF_CHECK_CUDA(stream.get());
   // `picked` is freed on return; the gather that reads it is ordered before that on this stream.
   return out;
 }
@@ -1576,7 +1572,7 @@ kept_pairs take_pairs(int32_t const* rows,
                       float max_distance,
                       int64_t const* id_map,
                       bool take_sqrt,
-                      rmm::cuda_stream_view stream,
+                      ::cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr)
 {
   kept_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
@@ -1590,17 +1586,17 @@ kept_pairs take_pairs(int32_t const* rows,
   out.rows.resize(count, stream);
   out.ids.resize(count, stream);
   out.distances.resize(count, stream);
-  take_pairs_kernel<<<grid_for(count), kBlock, 0, stream.value()>>>(picked.data(),
-                                                                    count,
-                                                                    rows,
-                                                                    ids,
-                                                                    distances,
-                                                                    id_map,
-                                                                    take_sqrt,
-                                                                    out.rows.data(),
-                                                                    out.ids.data(),
-                                                                    out.distances.data());
-  CUDF_CHECK_CUDA(stream.value());
+  take_pairs_kernel<<<grid_for(count), kBlock, 0, stream.get()>>>(picked.data(),
+                                                                  count,
+                                                                  rows,
+                                                                  ids,
+                                                                  distances,
+                                                                  id_map,
+                                                                  take_sqrt,
+                                                                  out.rows.data(),
+                                                                  out.ids.data(),
+                                                                  out.distances.data());
+  CUDF_CHECK_CUDA(stream.get());
   return out;
 }
 
@@ -1609,7 +1605,7 @@ kept_pairs best_match_emit(uint32_t const* best_order,
                            int64_t n_rows,
                            int64_t const* id_map,
                            bool take_sqrt,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr)
 {
   kept_pairs out{rmm::device_uvector<int32_t>(0, stream, mr),
@@ -1622,16 +1618,16 @@ kept_pairs best_match_emit(uint32_t const* best_order,
   out.rows.resize(count, stream);
   out.ids.resize(count, stream);
   out.distances.resize(count, stream);
-  best_match_emit_kernel<<<grid_for(count), kBlock, 0, stream.value()>>>(picked.data(),
-                                                                         count,
-                                                                         best_order,
-                                                                         best_ids,
-                                                                         id_map,
-                                                                         take_sqrt,
-                                                                         out.rows.data(),
-                                                                         out.ids.data(),
-                                                                         out.distances.data());
-  CUDF_CHECK_CUDA(stream.value());
+  best_match_emit_kernel<<<grid_for(count), kBlock, 0, stream.get()>>>(picked.data(),
+                                                                       count,
+                                                                       best_order,
+                                                                       best_ids,
+                                                                       id_map,
+                                                                       take_sqrt,
+                                                                       out.rows.data(),
+                                                                       out.ids.data(),
+                                                                       out.distances.data());
+  CUDF_CHECK_CUDA(stream.get());
   return out;
 }
 

@@ -18,12 +18,15 @@
 #include <catch.hpp>
 
 // sirius
-#include <cuda/vss/brute_force_search.hpp>
 #include <cuda/vss/cudf_raft_interop.hpp>
+
+#include <../../../src/cuda/vss/brute_force_search.hpp>
+#include <vss/bound_gemm.hpp>
 
 // cudf
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
@@ -31,19 +34,20 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 
-#include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
+#include <cuda_fp16.h>
 #include <cuvs/distance/distance.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <random>
 #include <vector>
 
 namespace {
@@ -77,8 +81,11 @@ std::unique_ptr<cudf::column> make_fixed_size_float_list(std::vector<float> cons
              sizeof(int32_t) * offsets.size(),
              cudaMemcpyHostToDevice);
 
-  return cudf::make_lists_column(
-    n_rows, std::move(offsets_col), std::move(child), 0, rmm::device_buffer{});
+  return cudf::make_lists_column(n_rows,
+                                 std::move(offsets_col),
+                                 std::move(child),
+                                 0,
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 // Copy a device column's raw elements back to the host after the search stream
@@ -90,6 +97,18 @@ std::vector<T> to_host(cudf::column_view const& col)
   cudaMemcpy(out.data(), col.data<T>(), sizeof(T) * out.size(), cudaMemcpyDeviceToHost);
   return out;
 }
+
+template <typename T>
+rmm::device_uvector<T> to_device(std::vector<T> const& host, ::cuda::stream_ref stream)
+{
+  rmm::device_uvector<T> out(host.size(), stream);
+  cudaMemcpyAsync(
+    out.data(), host.data(), sizeof(T) * host.size(), cudaMemcpyHostToDevice, stream.get());
+  return out;
+}
+
+// The IEEE half bit pattern of @p value, rounded to nearest.
+std::uint16_t half_bits(float value) { return __half_as_ushort(__float2half(value)); }
 
 }  // namespace
 
@@ -216,39 +235,41 @@ TEST_CASE("brute_force_knn rejects out-of-range k and mismatched dims", "[vss]")
   }
 }
 
-TEST_CASE("brute_force_int8_topk preserves signed-byte L2 distances", "[vss][int8]")
+TEST_CASE("brute_force_f16_topk returns the exact L2 neighbors of half rows", "[vss][f16]")
 {
-  // Include every signed byte, unpadded corpus tails, k == n, and large code norms.
-  auto const shape        = GENERATE(std::array<int64_t, 4>{1, 1, 4, 1},
-                              std::array<int64_t, 4>{259, 256, 4, 7},
-                              std::array<int64_t, 4>{37, 17, 96, 37},
-                              std::array<int64_t, 4>{33, 3, 4096, 4});
-  auto const [n, m, d, k] = shape;
-  auto const take_sqrt    = GENERATE(false, true);
-  rmm::cuda_stream stream;
-  raft::device_resources res{stream.view()};
-  std::vector<std::int8_t> x(n * d), q(m * d);
+  // Small integers are exact in half, and so are their norms and distances in FP32. Covers k <= 64
+  // (cuVS's fusedL2Knn before NVIDIA/cuvs#3041), k > 64, and k == n.
+  auto const shape          = GENERATE(std::array<int64_t, 4>{1, 1, 4, 1},
+                              std::array<int64_t, 4>{300, 33, 96, 10},
+                              std::array<int64_t, 4>{300, 5, 96, 100},
+                              std::array<int64_t, 4>{70, 3, 8, 70});
+  auto const [n, m, d, k]   = shape;
+  auto const take_sqrt      = GENERATE(false, true);
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  raft::device_resources res{stream};
+
+  std::vector<float> x(n * d), q(m * d), x_sq(n, 0.f);
   for (int64_t i = 0; i < n; ++i) {
     for (int64_t j = 0; j < d; ++j) {
-      x[i * d + j] = static_cast<std::int8_t>((i * 13 + j * 19) % 256 - 128);
+      x[i * d + j] = static_cast<float>((i * 13 + j * 19) % 17 - 8);
+      x_sq[i] += x[i * d + j] * x[i * d + j];
     }
   }
   for (int64_t i = 0; i < m; ++i) {
     for (int64_t j = 0; j < d; ++j) {
-      q[i * d + j] = static_cast<std::int8_t>((i + j * 7) % 256 - 128);
+      q[i * d + j] = static_cast<float>((i + j * 7) % 17 - 8);
     }
   }
-  rmm::device_buffer x_dev(x.data(), x.size(), stream.view());
-  rmm::device_buffer q_dev(q.data(), q.size(), stream.view());
-  auto result = sirius::vss::brute_force_int8_topk(res,
-                                                   static_cast<std::int8_t const*>(x_dev.data()),
-                                                   n,
-                                                   static_cast<std::int8_t const*>(q_dev.data()),
-                                                   m,
-                                                   d,
-                                                   k,
-                                                   take_sqrt);
-  stream.synchronize();
+  std::vector<std::uint16_t> x_bits(x.size()), q_bits(q.size());
+  std::transform(x.begin(), x.end(), x_bits.begin(), half_bits);
+  std::transform(q.begin(), q.end(), q_bits.begin(), half_bits);
+  auto const x_dev    = to_device(x_bits, stream);
+  auto const q_dev    = to_device(q_bits, stream);
+  auto const x_sq_dev = to_device(x_sq, stream);
+
+  auto result = sirius::vss::brute_force_f16_topk(
+    res, x_dev.data(), x_sq_dev.data(), n, q_dev.data(), m, d, k, take_sqrt);
+  stream.sync();
   REQUIRE(result.n_queries == m);
   REQUIRE(result.k == k);
   auto const neighbors = to_host<int64_t>(result.neighbors->view());
@@ -258,13 +279,12 @@ TEST_CASE("brute_force_int8_topk preserves signed-byte L2 distances", "[vss][int
   for (int64_t row = 0; row < m; ++row) {
     std::vector<float> expected(n);
     for (int64_t col = 0; col < n; ++col) {
-      int64_t squared = 0;
+      double squared = 0;
       for (int64_t j = 0; j < d; ++j) {
-        auto const delta = static_cast<int>(q[row * d + j]) - x[col * d + j];
+        auto const delta = static_cast<double>(q[row * d + j]) - x[col * d + j];
         squared += delta * delta;
       }
-      expected[col] = take_sqrt ? static_cast<float>(std::sqrt(static_cast<double>(squared)))
-                                : static_cast<float>(squared);
+      expected[col] = static_cast<float>(take_sqrt ? std::sqrt(squared) : squared);
     }
     auto sorted = expected;
     std::sort(sorted.begin(), sorted.end());
@@ -281,18 +301,64 @@ TEST_CASE("brute_force_int8_topk preserves signed-byte L2 distances", "[vss][int
   }
 }
 
-TEST_CASE("brute_force_int8_topk validates shapes and handles empty queries", "[vss][int8]")
+TEST_CASE("brute_force_f16_topk seeds the same k-th distance as seed_bound_f16", "[vss][f16]")
 {
-  raft::device_resources res;
-  auto empty = sirius::vss::brute_force_int8_topk(res, nullptr, 1, nullptr, 0, 4, 1, false);
-  REQUIRE(empty.n_queries == 0);
-  REQUIRE(empty.k == 1);
-  REQUIRE(empty.neighbors->size() == 0);
-  REQUIRE(empty.distances->size() == 0);
-  for (auto const d : {0, 3, 131072}) {
-    REQUIRE_THROWS(sirius::vss::brute_force_int8_topk(res, nullptr, 1, nullptr, 0, d, 1, false));
+  // The FP16 seed of a probe batch that shares one cluster sample, as the vector join takes it:
+  // cuVS's k-th distance over the sample against seed_bound_f16's, over random half rows.
+  auto const d              = GENERATE(16, 96, 768);
+  auto const k              = GENERATE(1, 10, 64);
+  constexpr int64_t n       = sirius::vss::kSeedSample;
+  constexpr int64_t m       = 300;
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  raft::device_resources res{stream};
+
+  std::mt19937 gen(7);
+  std::uniform_real_distribution<float> unit(-1.f, 1.f);
+  // Half bits, with the FP32 norms of the rounded values.
+  auto const make = [&](int64_t rows, std::vector<std::uint16_t>& bits, std::vector<float>& sq) {
+    bits.resize(rows * d);
+    sq.assign(rows, 0.f);
+    for (int64_t i = 0; i < rows * d; ++i) {
+      bits[i]      = half_bits(unit(gen));
+      auto const v = __half2float(__ushort_as_half(bits[i]));
+      sq[i / d] += v * v;
+    }
+  };
+  std::vector<std::uint16_t> x, q;
+  std::vector<float> x_sq, q_sq;
+  make(n, x, x_sq);
+  make(m, q, q_sq);
+  auto const x_dev    = to_device(x, stream);
+  auto const q_dev    = to_device(q, stream);
+  auto const x_sq_dev = to_device(x_sq, stream);
+  auto const q_sq_dev = to_device(q_sq, stream);
+  auto const first    = to_device(std::vector<int64_t>(m, 0), stream);
+  auto const count    = to_device(std::vector<int32_t>(m, static_cast<int32_t>(n)), stream);
+
+  rmm::device_uvector<float> expected(m, stream);
+  rmm::device_uvector<float> seeded(m, stream);
+  sirius::vss::seed_bound_f16(x_dev.data(),
+                              x_sq_dev.data(),
+                              q_dev.data(),
+                              q_sq_dev.data(),
+                              first.data(),
+                              count.data(),
+                              nullptr,
+                              m,
+                              d,
+                              k,
+                              expected.data(),
+                              cudf::get_default_stream());
+  auto const knn = sirius::vss::brute_force_f16_topk(
+    res, x_dev.data(), x_sq_dev.data(), n, q_dev.data(), m, d, k, /*take_sqrt=*/false);
+  sirius::vss::kth_distance_bound(
+    knn.distances->view().data<float>(), m, k, seeded.data(), cudf::get_default_stream());
+  stream.sync();
+
+  std::vector<float> want(m), got(m);
+  cudaMemcpy(want.data(), expected.data(), sizeof(float) * m, cudaMemcpyDeviceToHost);
+  cudaMemcpy(got.data(), seeded.data(), sizeof(float) * m, cudaMemcpyDeviceToHost);
+  for (int64_t r = 0; r < m; ++r) {
+    REQUIRE(got[r] == Approx(want[r]).epsilon(1e-5));
   }
-  REQUIRE_THROWS(sirius::vss::brute_force_int8_topk(res, nullptr, 1, nullptr, 0, 4, 0, false));
-  REQUIRE_THROWS(sirius::vss::brute_force_int8_topk(res, nullptr, 1, nullptr, 0, 4, 2, false));
-  REQUIRE_THROWS(sirius::vss::brute_force_int8_topk(res, nullptr, 1, nullptr, -1, 4, 1, false));
 }

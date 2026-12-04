@@ -20,6 +20,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -293,11 +294,11 @@ struct gemm_search {
     CUDF_EXPECTS(queries.extent(1) == d, "VSS dataset and query dimensionality must match");
     CUDF_EXPECTS(n <= std::numeric_limits<int>::max(), "GEMM search: corpus chunk too large");
     auto const stream = raft::resource::get_cuda_stream(res);
-    prepare_dataset_kernel<<<grid_for_warps(n), kBlock, 0, stream.value()>>>(
+    prepare_dataset_kernel<<<grid_for_warps(n), kBlock, 0, stream.get()>>>(
       dataset.data_handle(), n, d, dp, static_cast<int>(kind), xa.data(), x_root_norms.data());
-    prepare_queries_kernel<<<grid_for_warps(m), kBlock, 0, stream.value()>>>(
+    prepare_queries_kernel<<<grid_for_warps(m), kBlock, 0, stream.get()>>>(
       queries.data_handle(), m, d, dp, static_cast<int>(kind), qa.data(), qn.data());
-    CUDF_CHECK_CUDA(stream.value());
+    CUDF_CHECK_CUDA(stream.get());
     scores.resize(static_cast<std::size_t>(tile_rows * n), stream);
   }
 
@@ -307,7 +308,7 @@ struct gemm_search {
   {
     auto const stream = raft::resource::get_cuda_stream(res);
     auto handle       = raft::resource::get_cublas_handle(res);
-    CUDF_EXPECTS(cublasSetStream(handle, stream.value()) == CUBLAS_STATUS_SUCCESS,
+    CUDF_EXPECTS(cublasSetStream(handle, stream.get()) == CUBLAS_STATUS_SUCCESS,
                  "GEMM search: cublasSetStream failed");
     float const alpha = 1.f;
     float const beta  = 0.f;
@@ -345,27 +346,34 @@ template <typename T>
 std::unique_ptr<cudf::column> uvector_to_column(rmm::device_uvector<T>&& v, cudf::type_id id)
 {
   auto const size = column_size(static_cast<std::int64_t>(v.size()), "vector join threshold");
-  return std::make_unique<cudf::column>(
-    cudf::data_type{id}, size, v.release(), rmm::device_buffer{}, 0);
+  return std::make_unique<cudf::column>(cudf::data_type{id},
+                                        size,
+                                        v.release(),
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                        0);
 }
 
-// Convert FP16 dot products to L2 scores, masking padded corpus rows.
-__global__ void f16_scores_kernel(float* tile, int64_t n, int64_t ldc, float const* x_sq)
+// int32 dot products -> float scores |x|^2 - 2 q.x, in place (same width). Exact: both terms are
+// integers under 2^24 for byte-valued data of dimension up to 512.
+// Rows are ldc wide (n rounded up to 4, which the int8 GEMM requires of its output); the padding
+// becomes +inf so the selection never picks it. blockIdx.y is the row.
+__global__ void int8_scores_kernel(int32_t* tile, int64_t n, int64_t ldc, int32_t const* x_sq)
 {
-  auto* row = tile + static_cast<int64_t>(blockIdx.y) * ldc;
+  auto* row   = tile + static_cast<int64_t>(blockIdx.y) * ldc;
+  auto* row_f = reinterpret_cast<float*>(row);
   for (int64_t c = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; c < ldc;
        c += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    row[c] = c < n ? x_sq[c] - 2.f * row[c] : INFINITY;
+    row_f[c] = c < n ? static_cast<float>(x_sq[c] - 2 * row[c]) : INFINITY;
   }
 }
 
-__global__ void finish_f16_topk_kernel(
-  float* vals, int64_t rows, int64_t k, float const* q_sq, bool take_sqrt)
+__global__ void finish_int8_topk_kernel(
+  float* vals, int64_t rows, int64_t k, int32_t const* q_sq, bool take_sqrt)
 {
   auto const total = rows * k;
   for (int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; p < total;
        p += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    auto const v = fmaxf(vals[p] + q_sq[p / k], 0.f);
+    auto const v = fmaxf(vals[p] + static_cast<float>(q_sq[p / k]), 0.f);
     vals[p]      = take_sqrt ? sqrtf(v) : v;
   }
 }
@@ -420,9 +428,9 @@ knn_result gemm_topk(raft::device_resources const& res,
       /*select_min=*/true,
       /*sorted=*/true);
   });
-  finish_topk_kernel<<<grid_for(m * k), kBlock, 0, stream.value()>>>(
+  finish_topk_kernel<<<grid_for(m * k), kBlock, 0, stream.get()>>>(
     out_d, m, k, search.qn.data(), static_cast<int>(*kind));
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
   return knn_result{std::move(neighbors), std::move(distances), m, k};
 }
 
@@ -459,7 +467,7 @@ threshold_join_result gemm_threshold(raft::device_resources const& res,
   auto const n = search.n;
 
   rmm::device_uvector<float> bounds(static_cast<std::size_t>(m), stream, mr);
-  threshold_bounds_kernel<<<grid_for(m), kBlock, 0, stream.value()>>>(
+  threshold_bounds_kernel<<<grid_for(m), kBlock, 0, stream.get()>>>(
     search.qn.data(), m, eps, static_cast<int>(*kind), bounds.data());
 
   // Edges accumulate in one buffer that doubles when a tile overflows it. The overflowing tile's
@@ -475,10 +483,10 @@ threshold_join_result gemm_threshold(raft::device_resources const& res,
   auto const per_block = static_cast<int64_t>(kBlock) * kPerThread;
   search.for_each_tile(res, [&](int64_t q0, int64_t t) {
     for (;;) {
-      CUDF_CUDA_TRY(cudaMemsetAsync(counter.data(), 0, sizeof(unsigned long long), stream.value()));
+      CUDF_CUDA_TRY(cudaMemsetAsync(counter.data(), 0, sizeof(unsigned long long), stream.get()));
       dim3 const grid(static_cast<unsigned>((n + per_block - 1) / per_block),
                       static_cast<unsigned>(t));
-      threshold_emit_kernel<<<grid, kBlock, 0, stream.value()>>>(
+      threshold_emit_kernel<<<grid, kBlock, 0, stream.get()>>>(
         search.scores.data(),
         n,
         bounds.data() + q0,
@@ -492,11 +500,11 @@ threshold_join_result gemm_threshold(raft::device_resources const& res,
         count_only ? nullptr : dist.data() + size,
         counter.data(),
         count_only ? 0 : capacity - size);
-      CUDF_CHECK_CUDA(stream.value());
+      CUDF_CHECK_CUDA(stream.get());
       unsigned long long emitted = 0;
       CUDF_CUDA_TRY(cudaMemcpyAsync(
-        &emitted, counter.data(), sizeof(emitted), cudaMemcpyDeviceToHost, stream.value()));
-      stream.synchronize();
+        &emitted, counter.data(), sizeof(emitted), cudaMemcpyDeviceToHost, stream.get()));
+      stream.sync();
       if (count_only || size + emitted <= capacity) {
         size += emitted;
         return;
@@ -524,29 +532,81 @@ threshold_join_result gemm_threshold(raft::device_resources const& res,
                                static_cast<int64_t>(size)};
 }
 
-knn_result gemm_f16_topk(raft::device_resources const& res,
-                         std::uint16_t const* x,
-                         float const* x_sq,
-                         int64_t n,
-                         std::uint16_t const* q,
-                         float const* q_sq,
-                         int64_t m,
-                         int64_t d,
-                         int64_t k,
-                         bool take_sqrt,
-                         rmm::device_async_resource_ref mr)
+// scores[j * ldc + i] = x_i . q_j for i < rows, j < cols (int8 in, exact int32 out), on the tensor
+// cores. cuBLAS finds no int8 kernel for some shapes -- e.g. 110,904 rows x 17..40 columns at
+// d = 96, while 110,904 x 16 and 200,000 x 40 run -- so a NOT_SUPPORTED product is re-issued in
+// column slices of at most 16, and a slice cuBLAS still refuses in two row halves (multiples of 4).
+static cublasStatus_t int8_gemm_tn(cublasHandle_t handle,
+                                   std::int8_t const* x,
+                                   std::int8_t const* q,
+                                   int32_t* scores,
+                                   int64_t rows,
+                                   int64_t cols,
+                                   int64_t d,
+                                   int ldc)
+{
+  int32_t const alpha = 1;
+  int32_t const beta  = 0;
+  auto const status   = cublasGemmEx(handle,
+                                   CUBLAS_OP_T,
+                                   CUBLAS_OP_N,
+                                   static_cast<int>(rows),
+                                   static_cast<int>(cols),
+                                   static_cast<int>(d),
+                                   &alpha,
+                                   x,
+                                   CUDA_R_8I,
+                                   static_cast<int>(d),
+                                   q,
+                                   CUDA_R_8I,
+                                   static_cast<int>(d),
+                                   &beta,
+                                   scores,
+                                   CUDA_R_32I,
+                                   ldc,
+                                   CUBLAS_COMPUTE_32I,
+                                   CUBLAS_GEMM_DEFAULT);
+  if (status != CUBLAS_STATUS_NOT_SUPPORTED) { return status; }
+  if (cols > 16) {
+    for (int64_t c0 = 0; c0 < cols; c0 += 16) {
+      auto const st = int8_gemm_tn(
+        handle, x, q + c0 * d, scores + c0 * ldc, rows, std::min<int64_t>(16, cols - c0), d, ldc);
+      if (st != CUBLAS_STATUS_SUCCESS) { return st; }
+    }
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  if (rows >= 8) {
+    auto const half = rows / 8 * 4;
+    auto const st   = int8_gemm_tn(handle, x, q, scores, half, cols, d, ldc);
+    if (st != CUBLAS_STATUS_SUCCESS) { return st; }
+    return int8_gemm_tn(handle, x + half * d, q, scores + half, rows - half, cols, d, ldc);
+  }
+  return status;
+}
+
+knn_result gemm_int8_topk(raft::device_resources const& res,
+                          std::int8_t const* x,
+                          std::int32_t const* x_sq,
+                          int64_t n,
+                          std::int8_t const* q,
+                          std::int32_t const* q_sq,
+                          int64_t m,
+                          int64_t d,
+                          int64_t k,
+                          bool take_sqrt,
+                          rmm::device_async_resource_ref mr)
 {
   CUDF_EXPECTS(k >= 1 && k <= n, "VSS k must satisfy 1 <= k <= n_rows");
-  CUDF_EXPECTS(n <= std::numeric_limits<int>::max(), "gemm_f16_topk: corpus slice too large");
+  CUDF_EXPECTS(d % 4 == 0, "gemm_int8_topk: dimension must be a multiple of 4");
+  CUDF_EXPECTS(n <= std::numeric_limits<int>::max(), "gemm_int8_topk: corpus slice too large");
   auto const stream = raft::resource::get_cuda_stream(res);
-  // Rows padded to 4 floats so each score row starts 16-byte aligned for the selection.
-  auto const ldc = (n + 3) / 4 * 4;
+  auto const ldc    = (n + 3) / 4 * 4;
   auto const tile_rows =
     std::clamp<int64_t>(static_cast<int64_t>(gemm_search_tile_bytes() /
                                              (static_cast<std::size_t>(ldc) * sizeof(float))),
                         1,
                         std::min<int64_t>(std::max<int64_t>(m, 1), 65535));
-  rmm::device_uvector<float> scores(static_cast<std::size_t>(tile_rows * ldc), stream, mr);
+  rmm::device_uvector<int32_t> scores(static_cast<std::size_t>(tile_rows * ldc), stream, mr);
 
   auto const out_size = column_size(m * k, "vector join top-k");
   auto neighbors      = cudf::make_numeric_column(
@@ -557,51 +617,37 @@ knn_result gemm_f16_topk(raft::device_resources const& res,
   auto* out_d = distances->mutable_view().data<float>();
 
   auto handle = raft::resource::get_cublas_handle(res);
-  CUDF_EXPECTS(cublasSetStream(handle, stream.value()) == CUBLAS_STATUS_SUCCESS,
-               "gemm_f16_topk: cublasSetStream failed");
-  float const alpha = 1.f;
-  float const beta  = 0.f;
+  CUDF_EXPECTS(cublasSetStream(handle, stream.get()) == CUBLAS_STATUS_SUCCESS,
+               "gemm_int8_topk: cublasSetStream failed");
   for (int64_t q0 = 0; q0 < m; q0 += tile_rows) {
     auto const t = std::min(tile_rows, m - q0);
-    // Same TN layout as the FP32 and INT8 searches: scores^T[n x t] = x^T * q_tile^T.
-    auto const status = cublasGemmEx(handle,
-                                     CUBLAS_OP_T,
-                                     CUBLAS_OP_N,
-                                     static_cast<int>(n),
-                                     static_cast<int>(t),
-                                     static_cast<int>(d),
-                                     &alpha,
-                                     x,
-                                     CUDA_R_16F,
-                                     static_cast<int>(d),
-                                     q + q0 * d,
-                                     CUDA_R_16F,
-                                     static_cast<int>(d),
-                                     &beta,
-                                     scores.data(),
-                                     CUDA_R_32F,
-                                     static_cast<int>(ldc),
-                                     CUBLAS_COMPUTE_32F,
-                                     CUBLAS_GEMM_DEFAULT);
+    // Same TN layout as the FP32 search: scores^T[n x t] = x^T * q_tile^T, on the int8 tensor
+    // cores with int32 accumulation -- every dot product exact.
+    // The int8 GEMM wants its row count a multiple of 4 (NOT_SUPPORTED otherwise), so it runs over
+    // ldc corpus rows: the up-to-3 past the slice are the next slice's, or the slack the lists keep
+    // at their end, and their scores are masked to +inf below.
+    auto const status =
+      int8_gemm_tn(handle, x, q + q0 * d, scores.data(), ldc, t, d, static_cast<int>(ldc));
     CUDF_EXPECTS(status == CUBLAS_STATUS_SUCCESS,
-                 "gemm_f16_topk: cublasGemmEx failed with status " + std::to_string(status));
+                 "gemm_int8_topk: cublasGemmEx failed with status " + std::to_string(status));
     dim3 const grid(
       static_cast<unsigned>(std::clamp<int64_t>((ldc + kBlock - 1) / kBlock, 1, 65535)),
       static_cast<unsigned>(t));
-    f16_scores_kernel<<<grid, kBlock, 0, stream.value()>>>(scores.data(), n, ldc, x_sq);
-    CUDF_CHECK_CUDA(stream.value());
+    int8_scores_kernel<<<grid, kBlock, 0, stream.get()>>>(scores.data(), n, ldc, x_sq);
+    CUDF_CHECK_CUDA(stream.get());
     cuvs::selection::select_k(
       res,
-      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(scores.data(), t, ldc),
+      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
+        reinterpret_cast<float const*>(scores.data()), t, ldc),
       std::nullopt,
       raft::make_device_matrix_view<float, int64_t, raft::row_major>(out_d + q0 * k, t, k),
       raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(out_n + q0 * k, t, k),
       /*select_min=*/true,
       /*sorted=*/true);
   }
-  finish_f16_topk_kernel<<<grid_for(m * k), kBlock, 0, stream.value()>>>(
+  finish_int8_topk_kernel<<<grid_for(m * k), kBlock, 0, stream.get()>>>(
     out_d, m, k, q_sq, take_sqrt);
-  CUDF_CHECK_CUDA(stream.value());
+  CUDF_CHECK_CUDA(stream.get());
   return knn_result{std::move(neighbors), std::move(distances), m, k};
 }
 

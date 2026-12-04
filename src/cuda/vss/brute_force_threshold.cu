@@ -18,6 +18,7 @@
 #include "vss/size_limits.hpp"
 
 #include <cudf/column/column.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -96,7 +97,8 @@ template <typename T>
 std::unique_ptr<cudf::column> uvector_to_column(rmm::device_uvector<T>&& v, cudf::data_type dt)
 {
   auto const size = column_size(static_cast<std::int64_t>(v.size()), "vector join threshold");
-  return std::make_unique<cudf::column>(dt, size, v.release(), rmm::device_buffer{}, 0);
+  return std::make_unique<cudf::column>(
+    dt, size, v.release(), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0);
 }
 
 }  // namespace

@@ -190,20 +190,22 @@ knn_result gemm_topk(raft::device_resources const& res,
                      rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /**
- * @brief cuVS INT8 brute-force L2 top-k over row-major signed-byte vectors.
+ * @brief Expanded-L2 top-k over byte-valued vectors held as int8 (value - 128), on the int8 tensor
+ *        cores.
  *
- * A fixed [-128, 127] scalar quantizer preserves every code exactly. Both byte-valued vectors
- * shifted by 128 and already-quantized codes can be searched in their code space. Distances
- * are squared L2 (or L2 when @p take_sqrt is true), rounded to float; callers using approximate
- * codes remain responsible for refinement in the original space.
- * @p x is [n x d] and @p q [m x d]; no padding is required. The positive dimension must be a
- * multiple of four and at most 131068. Requires the SQ brute-force API from NVIDIA/cuvs#2954.
+ * L2 does not change when both sides shift by 128, and the shifted values fit int8, so the dot
+ * products come out of an int8 GEMM exact in int32. |x|^2 and |q|^2 of the shifted rows are
+ * supplied (@p x_sq, @p q_sq; exact int32). The distances are exact up to the final sqrt.
+ * @p x is [n x d] and @p q [m x d], row-major; @p d a multiple of 4. @p x must stay readable for
+ * up to 3 rows past @p n (the GEMM runs over n rounded up to 4; those rows are ignored).
  */
-knn_result brute_force_int8_topk(
+knn_result gemm_int8_topk(
   raft::device_resources const& res,
   std::int8_t const* x,
+  std::int32_t const* x_sq,
   int64_t n,
   std::int8_t const* q,
+  std::int32_t const* q_sq,
   int64_t m,
   int64_t d,
   int64_t k,
@@ -211,20 +213,20 @@ knn_result brute_force_int8_topk(
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
 /**
- * @brief Expanded-L2 top-k over FP16 rows, on the half-precision tensor cores with FP32
- *        accumulation.
+ * @brief cuVS brute-force expanded-L2 top-k over FP16 rows, on the half-precision tensor cores
+ *        with FP32 accumulation.
  *
- * @p x [n x d] and @p q [m x d] are row-major IEEE half bit patterns; @p x_sq and @p q_sq are
- * their squared norms. The products are exact and summed in FP32, so the ranking is that of the
- * rounded vectors: an FP32 re-score is the caller's when the rounding matters.
+ * @p x [n x d] and @p q [m x d] are row-major IEEE half bit patterns. @p x and its FP32 squared
+ * norms @p x_sq are borrowed for the call; cuVS computes the queries' norms. The products are
+ * exact and summed in FP32, so the ranking is that of the rounded vectors: an FP32 re-score is
+ * the caller's when the rounding matters. Returns exactly @p k columns per row, nearest first.
  */
-knn_result gemm_f16_topk(
+knn_result brute_force_f16_topk(
   raft::device_resources const& res,
   std::uint16_t const* x,
   float const* x_sq,
   int64_t n,
   std::uint16_t const* q,
-  float const* q_sq,
   int64_t m,
   int64_t d,
   int64_t k,

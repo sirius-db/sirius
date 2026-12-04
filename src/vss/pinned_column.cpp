@@ -29,6 +29,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/filling.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/error.hpp>
@@ -211,12 +212,12 @@ std::optional<plain_host_rows> find_plain_host_rows(const scan_manager::pinned_e
 
 template <typename T>
 std::unique_ptr<rmm::device_buffer> to_device(std::vector<T> const& host,
-                                              rmm::cuda_stream_view stream,
+                                              ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   auto buf = std::make_unique<rmm::device_buffer>(host.size() * sizeof(T), stream, mr);
   CUDF_CUDA_TRY(cudaMemcpyAsync(
-    buf->data(), host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice, stream.value()));
+    buf->data(), host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice, stream.get()));
   return buf;
 }
 
@@ -240,7 +241,7 @@ std::optional<pinned_rows_map> map_pinned_rows(const scan_manager::pinned_entry&
                                                const std::string& column_name,
                                                std::int64_t dim,
                                                cucascade::memory::memory_space& gpu_space,
-                                               rmm::cuda_stream_view stream,
+                                               ::cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   pinned_rows_map out;
@@ -305,7 +306,7 @@ std::optional<pinned_rows_map> map_pinned_rows(const scan_manager::pinned_entry&
   out.chunk_block  = to_device(chunk_block, stream, mr);
   out.chunk_offset = to_device(chunk_offset, stream, mr);
   out.blocks       = to_device(blocks, stream, mr);
-  stream.synchronize();
+  stream.sync();
   return out;
 }
 
@@ -314,16 +315,17 @@ std::unique_ptr<cudf::column> gather_pinned_rows(exact_rows const& source,
                                                  std::int64_t stride,
                                                  std::int64_t count,
                                                  std::int64_t dim,
-                                                 rmm::cuda_stream_view stream,
+                                                 ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
   rmm::device_buffer data(static_cast<std::size_t>(count * dim) * sizeof(float), stream, mr);
   gather_exact_rows(source, start, stride, count, dim, static_cast<float*>(data.data()), stream);
-  auto child = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::FLOAT32},
-                                              static_cast<cudf::size_type>(count * dim),
-                                              std::move(data),
-                                              rmm::device_buffer{},
-                                              0);
+  auto child =
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::FLOAT32},
+                                   static_cast<cudf::size_type>(count * dim),
+                                   std::move(data),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                   0);
   cudf::numeric_scalar<std::int32_t> const zero(0, true, stream);
   cudf::numeric_scalar<std::int32_t> const width(static_cast<std::int32_t>(dim), true, stream);
   auto offsets = cudf::sequence(static_cast<cudf::size_type>(count + 1), zero, width, stream, mr);
@@ -331,7 +333,7 @@ std::unique_ptr<cudf::column> gather_pinned_rows(exact_rows const& source,
                                  std::move(offsets),
                                  std::move(child),
                                  0,
-                                 rmm::device_buffer{});
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 std::size_t pinned_column_chunk_count(const scan_manager::pinned_entry& pin,
@@ -355,7 +357,7 @@ std::optional<staged_pinned_chunk> stage_chunk(
   const std::string& column_name,
   std::size_t chunk_index,
   cucascade::memory::memory_space& gpu_space,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   const telemetry::batch_telemetry_info& telemetry_info,
   staging_charge charge,
   bool may_decline)
@@ -430,7 +432,7 @@ staged_pinned_chunk stage_pinned_column_chunk(const scan_manager::pinned_entry& 
                                               const std::string& column_name,
                                               std::size_t chunk_index,
                                               cucascade::memory::memory_space& gpu_space,
-                                              rmm::cuda_stream_view stream,
+                                              ::cuda::stream_ref stream,
                                               const telemetry::batch_telemetry_info& telemetry_info,
                                               staging_charge charge)
 {
@@ -441,7 +443,7 @@ staged_pinned_chunk stage_pinned_column_chunk(const scan_manager::pinned_entry& 
 pinned_chunk_walk::pinned_chunk_walk(const scan_manager::pinned_entry& pin,
                                      std::string column_name,
                                      cucascade::memory::memory_space& gpu_space,
-                                     rmm::cuda_stream_view stream,
+                                     ::cuda::stream_ref stream,
                                      const telemetry::batch_telemetry_info& telemetry_info)
   : _pin(pin),
     _column_name(std::move(column_name)),
@@ -476,7 +478,7 @@ void pinned_chunk_walk::prefetch_after(std::size_t chunk_index)
                        _column_name,
                        next,
                        _gpu_space,
-                       _copy_stream.view(),
+                       _copy_stream,
                        _telemetry_info,
                        staging_charge::own_reservation,
                        true);
@@ -486,7 +488,7 @@ void pinned_chunk_walk::prefetch_after(std::size_t chunk_index)
 staged_pinned_column stage_pinned_column(const scan_manager::pinned_entry& pin,
                                          const std::string& column_name,
                                          cucascade::memory::memory_space& gpu_space,
-                                         rmm::cuda_stream_view stream,
+                                         ::cuda::stream_ref stream,
                                          const telemetry::batch_telemetry_info& telemetry_info)
 {
   staged_pinned_column out;

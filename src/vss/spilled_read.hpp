@@ -18,8 +18,7 @@
 
 #include <cudf/utilities/error.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
-
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <unistd.h>
@@ -44,7 +43,7 @@ inline void copy_file_to_device(int fd,
                                 std::size_t offset,
                                 std::size_t size,
                                 void* dst,
-                                rmm::cuda_stream_view stream,
+                                ::cuda::stream_ref stream,
                                 std::string const& what)
 {
   constexpr std::size_t kPiece = std::size_t{8} << 20;
@@ -78,17 +77,17 @@ inline void copy_file_to_device(int fd,
       if (r < 0 && errno == EINTR) { continue; }
       if (r <= 0) {
         // The other piece's copy may still be queued; the next call must not refill it under it.
-        stream.synchronize();
+        stream.sync();
         throw std::runtime_error("reading spilled batch " + what + " failed");
       }
       got += static_cast<std::size_t>(r);
     }
     CUDF_CUDA_TRY(cudaMemcpyAsync(
-      static_cast<std::byte*>(dst) + done, host, n, cudaMemcpyHostToDevice, stream.value()));
-    CUDF_CUDA_TRY(cudaEventRecord(buffers.landed[slot], stream.value()));
+      static_cast<std::byte*>(dst) + done, host, n, cudaMemcpyHostToDevice, stream.get()));
+    CUDF_CUDA_TRY(cudaEventRecord(buffers.landed[slot], stream.get()));
     pending[slot] = true;
   }
-  stream.synchronize();
+  stream.sync();
 }
 
 }  // namespace sirius::vss

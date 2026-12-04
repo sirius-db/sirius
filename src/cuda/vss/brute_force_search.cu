@@ -32,11 +32,8 @@
 #include <raft/core/device_resources.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuvs/neighbors/brute_force.hpp>
 
-#include <algorithm>
 #include <cstdlib>
 #include <string_view>
 
@@ -84,7 +81,7 @@ void trim_to_k(std::unique_ptr<cudf::column>& neighbors_col,
                int64_t n_queries,
                int64_t k,
                int64_t k_search,
-               rmm::cuda_stream_view stream,
+               ::cuda::stream_ref stream,
                rmm::device_async_resource_ref mr)
 {
   auto const kept = column_size(n_queries * k, "vector search top-k");
@@ -249,20 +246,20 @@ knn_result brute_force_knn(raft::device_resources const& res,
   return brute_force_knn(res, index, queries, k, mr);
 }
 
-knn_result brute_force_int8_topk(raft::device_resources const& res,
-                                 std::int8_t const* x,
-                                 int64_t n,
-                                 std::int8_t const* q,
-                                 int64_t m,
-                                 int64_t d,
-                                 int64_t k,
-                                 bool take_sqrt,
-                                 rmm::device_async_resource_ref mr)
+knn_result brute_force_f16_topk(raft::device_resources const& res,
+                                std::uint16_t const* x,
+                                float const* x_sq,
+                                int64_t n,
+                                std::uint16_t const* q,
+                                int64_t m,
+                                int64_t d,
+                                int64_t k,
+                                bool take_sqrt,
+                                rmm::device_async_resource_ref mr)
 {
   CUDF_EXPECTS(k >= 1 && k <= n, "VSS k must satisfy 1 <= k <= n_rows");
-  CUDF_EXPECTS(m >= 0, "INT8 brute-force query count must be nonnegative");
-  CUDF_EXPECTS(d > 0 && d % 4 == 0 && d <= 131068,
-               "INT8 brute-force dimension must be a positive multiple of 4, at most 131068");
+  auto const metric   = take_sqrt ? cuvs::distance::DistanceType::L2SqrtExpanded
+                                  : cuvs::distance::DistanceType::L2Expanded;
   auto const stream   = raft::resource::get_cuda_stream(res);
   auto const out_size = column_size(m * k, "vector join top-k");
   auto neighbors      = cudf::make_numeric_column(
@@ -271,39 +268,22 @@ knn_result brute_force_int8_topk(raft::device_resources const& res,
     cudf::data_type{cudf::type_id::FLOAT32}, out_size, cudf::mask_state::UNALLOCATED, stream, mr);
   if (m == 0) { return knn_result{std::move(neighbors), std::move(distances), m, k}; }
 
-  namespace scalar = cuvs::preprocessing::quantize::scalar;
-  scalar::quantizer<float> const quantizer{-128.f, 127.f};
-  // Borrow the corpus codes for this call. The fixed range makes decoding and re-encoding
-  // identity operations, including -128 and 127; cuVS computes norms and handles tail rows.
-  cuvs::device_sq_dataset<float, int64_t, float>::const_view_type const dataset{
-    raft::make_device_matrix_view<const std::int8_t, int64_t>(x, n, d), quantizer.view()};
-  bf::index_params params;
-  params.metric    = take_sqrt ? cuvs::distance::DistanceType::L2SqrtExpanded
-                               : cuvs::distance::DistanceType::L2Expanded;
-  auto const index = bf::build(res, params, dataset);
-
-  // The SQ search accepts floating-point queries. Widen only a bounded batch, retaining the
-  // existing tile budget; cuVS independently tiles its scores and performs top-k selection.
-  auto const tile_rows = std::min<int64_t>(
-    m, std::max<int64_t>(1, gemm_search_tile_bytes() / (sizeof(float) * std::max(n, d))));
-  rmm::device_uvector<float> queries(static_cast<std::size_t>(tile_rows * d), stream, mr);
-  for (int64_t q0 = 0; q0 < m; q0 += tile_rows) {
-    auto const rows       = std::min(tile_rows, m - q0);
-    auto const query_view = raft::make_device_matrix_view<float, int64_t>(queries.data(), rows, d);
-    scalar::inverse_transform(
-      res,
-      quantizer,
-      raft::make_device_matrix_view<const std::int8_t, int64_t>(q + q0 * d, rows, d),
-      query_view);
-    bf::search(res,
-               bf::search_params{},
-               index,
-               raft::make_const_mdspan(query_view),
-               raft::make_device_matrix_view<int64_t, int64_t>(
-                 neighbors->mutable_view().data<int64_t>() + q0 * k, rows, k),
-               raft::make_device_matrix_view<float, int64_t>(
-                 distances->mutable_view().data<float>() + q0 * k, rows, k));
-  }
+  // Borrow the rows and their norms for this call. Unlike the FP32 search, no over-search to
+  // k = 65: since NVIDIA/cuvs#3041 cuVS sends half with k <= 64 to its tiled GEMM path rather
+  // than fusedL2Knn.
+  bf::index<half, float> const index{
+    res,
+    raft::make_device_matrix_view<const half, int64_t>(reinterpret_cast<half const*>(x), n, d),
+    raft::make_device_vector_view<const float, int64_t>(x_sq, n),
+    metric};
+  bf::search(
+    res,
+    bf::search_params{},
+    index,
+    raft::make_device_matrix_view<const half, int64_t>(reinterpret_cast<half const*>(q), m, d),
+    raft::make_device_matrix_view<int64_t, int64_t>(
+      neighbors->mutable_view().data<int64_t>(), m, k),
+    raft::make_device_matrix_view<float, int64_t>(distances->mutable_view().data<float>(), m, k));
   return knn_result{std::move(neighbors), std::move(distances), m, k};
 }
 

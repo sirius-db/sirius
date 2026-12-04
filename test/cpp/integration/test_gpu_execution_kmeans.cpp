@@ -2240,7 +2240,7 @@ TEST_CASE_METHOD(KMeansFixture,
   rmm::cuda_stream stream;
   sirius::telemetry::batch_telemetry_info const telemetry{};
   auto const values = [&](cudf::column const& vectors) {
-    auto const child = cudf::lists_column_view{vectors.view()}.get_sliced_child(stream.view());
+    auto const child = cudf::lists_column_view{vectors.view()}.get_sliced_child(stream);
     std::vector<float> out(static_cast<std::size_t>(child.size()));
     REQUIRE(cudaMemcpy(out.data(),
                        child.data<float>(),
@@ -2253,7 +2253,7 @@ TEST_CASE_METHOD(KMeansFixture,
   REQUIRE(pin != nullptr);
   auto const n_chunks = sirius::vss::pinned_column_chunk_count(*pin, "vec");
   REQUIRE(n_chunks == 3);
-  auto const map = sirius::vss::map_pinned_rows(*pin, "vec", 32, space, stream.view(), mr);
+  auto const map = sirius::vss::map_pinned_rows(*pin, "vec", 32, space, stream, mr);
   REQUIRE(map.has_value());
   REQUIRE(map->chunk_first_row.size() == n_chunks + 1);
   CHECK(map->n_rows() == 260000);
@@ -2265,11 +2265,10 @@ TEST_CASE_METHOD(KMeansFixture,
     for (auto const take : {rows / 37, rows - 1, rows}) {
       auto const pick     = sirius::vss::strided_row_sample(rows, take, 7);
       auto const in_place = sirius::vss::gather_pinned_rows(
-        map->view(), first + pick.start, pick.stride, pick.count, 32, stream.view(), mr);
+        map->view(), first + pick.start, pick.stride, pick.count, 32, stream, mr);
       auto staged =
-        sirius::vss::stage_pinned_column_chunk(*pin, "vec", i, space, stream.view(), telemetry);
-      auto const expected =
-        sirius::vss::sample_vector_rows(staged.view, take, 7, stream.view(), mr);
+        sirius::vss::stage_pinned_column_chunk(*pin, "vec", i, space, stream, telemetry);
+      auto const expected = sirius::vss::sample_vector_rows(staged.view, take, 7, stream, mr);
       CHECK(in_place->size() == expected->size());
       CHECK(values(*in_place) == values(*expected));
     }
@@ -2278,8 +2277,7 @@ TEST_CASE_METHOD(KMeansFixture,
   // A null row leaves the column to staging.
   auto const* with_null = ctx->get_scan_manager().find_pinned_entry("khs_null");
   REQUIRE(with_null != nullptr);
-  CHECK_FALSE(
-    sirius::vss::map_pinned_rows(*with_null, "vec", 32, space, stream.view(), mr).has_value());
+  CHECK_FALSE(sirius::vss::map_pinned_rows(*with_null, "vec", 32, space, stream, mr).has_value());
 }
 
 TEST_CASE_METHOD(KMeansFixture,

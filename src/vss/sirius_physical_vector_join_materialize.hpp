@@ -99,13 +99,13 @@ class sirius_physical_vector_join_materialize : public sirius_physical_partition
   /// Resolve both pinned tables, snapshot the left output columns per batch, and
   /// concatenate the right output columns once (indexed by global right id).
   /// Idempotent; needs a stream + memory space, so it runs on first execute().
-  void ensure_initialized(rmm::cuda_stream_view stream, ::cucascade::memory::memory_space& space);
+  void ensure_initialized(::cuda::stream_ref stream, ::cucascade::memory::memory_space& space);
 
   /// The corpus output columns concatenated across the build side's snapshot, in the order the
   /// fold numbered against. Build path only.
   std::vector<std::unique_ptr<cudf::column>> build_side_output_columns(
     std::size_t num_output_columns,
-    rmm::cuda_stream_view stream,
+    ::cuda::stream_ref stream,
     ::cucascade::memory::memory_space& space);
 
   /// The corpus output columns at @p neighbors (pin rows), from only the pin chunks those rows fall
@@ -114,24 +114,24 @@ class sirius_physical_vector_join_materialize : public sirius_physical_partition
   std::unique_ptr<cudf::table> materialize_piece(std::size_t partition_idx,
                                                  cudf::table_view pairs,
                                                  cucascade::memory::memory_space& space,
-                                                 rmm::cuda_stream_view stream);
+                                                 ::cuda::stream_ref stream);
 
   std::unique_ptr<cudf::table> gather_right_from_pin(cudf::column_view neighbors,
-                                                     rmm::cuda_stream_view stream,
+                                                     ::cuda::stream_ref stream,
                                                      ::cucascade::memory::memory_space& space);
 
   /// The same from a HOST-tier pin, read in place on the host for a few scattered rows: staging
   /// copies whole chunks, and a small answer over a large corpus touches every chunk. Null when
   /// it does not apply -- too many rows, or a column that is not fixed-width or has nulls.
   std::unique_ptr<cudf::table> gather_right_on_host(cudf::column_view neighbors,
-                                                    rmm::cuda_stream_view stream,
+                                                    ::cuda::stream_ref stream,
                                                     ::cucascade::memory::memory_space& space);
 
   /// The probe output columns as per-batch views in the probe side's snapshot order, which is
   /// the order the join stage numbered its output partitions by. Probe-scan path only.
   std::vector<std::vector<cudf::column_view>> probe_side_output_views(
     std::size_t num_output_columns,
-    rmm::cuda_stream_view stream,
+    ::cuda::stream_ref stream,
     ::cucascade::memory::memory_space& space);
 
   sirius::vss::vector_join_request _request;

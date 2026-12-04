@@ -150,8 +150,8 @@ void attach_validity(cudf::column& col, std::vector<bool> const& valid, ::cuda::
   auto const null_count =
     static_cast<cudf::size_type>(std::count(valid.begin(), valid.end(), false));
   auto const words = upload_prior_mask(valid, stream);
-  rmm::device_buffer mask{cudf::bitmask_allocation_size_bytes(col.size()), stream};
-  REQUIRE(mask.size() >= words.size());
+  auto mask        = cudf::create_null_mask(col.size(), cudf::mask_state::UNINITIALIZED, stream);
+  REQUIRE(cudf::bitmask_allocation_size_bytes(col.size()) >= words.size());
   REQUIRE(cudaMemcpyAsync(
             mask.data(), words.data(), words.size(), cudaMemcpyDeviceToDevice, stream.get()) ==
           cudaSuccess);
@@ -1909,7 +1909,7 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::optional<std::string
   }
   auto offsets_col = make_values(offsets, cudf::data_type{cudf::type_id::INT32}, stream);
   rmm::device_buffer chars_buf{chars.data(), chars.size(), stream, mr};
-  rmm::device_buffer null_mask{};
+  auto null_mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
   if (null_count > 0) {
     null_mask = cudf::create_null_mask(n, cudf::mask_state::ALL_VALID, stream, mr);
     for (std::size_t i = 0; i < values.size(); ++i) {

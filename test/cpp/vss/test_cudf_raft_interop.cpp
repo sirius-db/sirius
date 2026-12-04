@@ -62,8 +62,11 @@ std::unique_ptr<cudf::column> make_fixed_size_float_list(std::vector<float> cons
              sizeof(int32_t) * offsets.size(),
              cudaMemcpyHostToDevice);
 
-  return cudf::make_lists_column(
-    n_rows, std::move(offsets_col), std::move(child), 0, rmm::device_buffer{});
+  return cudf::make_lists_column(n_rows,
+                                 std::move(offsets_col),
+                                 std::move(child),
+                                 0,
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 // Same layout as make_fixed_size_float_list, but with parent row `null_row`
@@ -100,8 +103,11 @@ std::unique_ptr<cudf::column> make_list_with_null_child_element(std::vector<floa
   child->set_null_mask(std::move(child_mask), 1);
 
   // Parent rows all valid (null_count 0); the null lives in the values child.
-  return cudf::make_lists_column(
-    n_rows, std::move(offsets), std::move(child), 0, rmm::device_buffer{});
+  return cudf::make_lists_column(n_rows,
+                                 std::move(offsets),
+                                 std::move(child),
+                                 0,
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 }  // namespace
