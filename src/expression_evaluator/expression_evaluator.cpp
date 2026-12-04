@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-// sirius
 #include "cudf/compute_column_compat.hpp"
 
 #include <cudf/cudf_utils.hpp>

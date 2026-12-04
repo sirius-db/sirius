@@ -236,8 +236,6 @@ std::unique_ptr<cudf::table> copy_columns(normalized_batch const& batch,
         cudaMemcpyAsync(destination, source, bytes, cudaMemcpyHostToDevice, stream.get()));
   };
   for (auto const& input : batch.columns) {
-    // create_null_mask returns the mask buffer type of the linked cuDF, so the same
-    // code builds against the pinned release and the nightly API.
     auto const mask_state =
       input.nulls ? cudf::mask_state::UNINITIALIZED : cudf::mask_state::UNALLOCATED;
     auto mask = cudf::create_null_mask(rows, mask_state, stream, mr);

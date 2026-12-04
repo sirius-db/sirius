@@ -23,8 +23,7 @@
 #include <expression_evaluator/like_multiliteral.hpp>
 
 // cudf
-#include "cudf/ast_compat.hpp"
-
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -70,12 +69,13 @@ class expression_evaluator {
   static constexpr std::size_t default_min_ast_size = 2;
   /// All-constant IN lists longer than this use a `cudf::contains` lookup under every strategy
   /// instead of a chain of equality comparisons. Each list entry is a separate input of the cuDF
-  /// JIT kernel, and NVRTC fails to compile kernels with a few hundred inputs.
+  /// JIT kernel, and cuDF releases before 26.12 failed to compile kernels with a few hundred
+  /// inputs.
   static constexpr std::size_t max_ast_in_list_size = 16;
   /// Under AST_JIT, a subtree that lowers to more cuDF AST operators than this does not become one
   /// AST: its operands are evaluated separately, each as its own AST when it fits, and combined
   /// with unary/binary kernels. Every operand of an AST is a separate input of the cuDF JIT
-  /// kernel, and NVRTC fails to compile kernels with a few hundred inputs.
+  /// kernel, and cuDF releases before 26.12 failed to compile kernels with a few hundred inputs.
   static constexpr std::size_t max_ast_jit_op_count = 128;
 
   /**
