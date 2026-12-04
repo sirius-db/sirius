@@ -4,6 +4,7 @@ use sirius_plan_builder::PlanError;
 use sirius_substrait::{Error, SubstraitConsumer};
 use sirius_sys::c_api as ffi;
 
+/// Native callback that copies diagnostic bytes into an optional error handle.
 type ReportError = unsafe extern "C" fn(
     ffi::sirius_status,
     *const u8,
@@ -11,8 +12,11 @@ type ReportError = unsafe extern "C" fn(
     *mut *mut ffi::sirius_error,
 ) -> ffi::sirius_status;
 
+/// Exposes a translation error through the public C status and diagnostic conventions.
 trait NativeError {
+    /// Classify the failure even when the caller omits the diagnostic output.
     fn status(&self) -> ffi::sirius_status;
+    /// Borrow diagnostic text so reporting an allocation failure requires no Rust allocation.
     fn diagnostic(&self) -> &str;
 }
 
@@ -32,7 +36,7 @@ impl NativeError for Error {
     fn diagnostic(&self) -> &str {
         match self {
             Error::Unsupported(message) => message,
-            Error::Decode(_) => "Malformed Substrait protobuf",
+            Error::Decode(_) => "Could not decode Substrait protobuf",
             Error::Sirius(
                 PlanError::InvalidArgument(message)
                 | PlanError::Internal(message)
@@ -45,8 +49,16 @@ impl NativeError for Error {
     }
 }
 
-// SAFETY: the native declaration gives this private symbol hidden visibility. The native
-// wrapper supplies exclusive output slots, a valid callback, and readable input bytes.
+/// Import a serialized plan and transfer one owning reference to `out` on success.
+///
+/// # Safety
+///
+/// The native wrapper supplies an exclusive, writable `out` slot and either a null
+/// `error` or a separate writable slot. For nonempty input, `data` must point to
+/// `size` initialized bytes in a single allocation that stays readable and immutable
+/// throughout the call. The callback must accept a null diagnostic slot, copy any
+/// message it retains before returning, and return without unwinding.
+// SAFETY: the matching native declaration reserves this hidden symbol for the import bridge.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sirius_substrait_plan_from_bytes(
     data: *const u8,

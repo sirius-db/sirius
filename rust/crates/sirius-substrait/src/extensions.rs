@@ -1,3 +1,5 @@
+//! Lookup of comparison functions declared by a Substrait plan.
+
 use crate::{Error, SubstraitPlan};
 use sirius_plan_builder::Comparison;
 use std::collections::HashMap;
@@ -7,6 +9,7 @@ use substrait::proto as p;
 pub(crate) struct FunctionRegistry(HashMap<u32, Comparison>);
 
 impl FunctionRegistry {
+    /// Look up the comparison operator named by a scalar call's function anchor.
     pub(crate) fn resolve(&self, anchor: u32) -> Result<Comparison, Error> {
         self.0
             .get(&anchor)
@@ -15,6 +18,7 @@ impl FunctionRegistry {
     }
 }
 
+/// Resolve function declarations against the plan's comparison extension URN.
 impl TryFrom<&SubstraitPlan> for FunctionRegistry {
     type Error = Error;
 

@@ -6,7 +6,7 @@
 #include <string_view>
 
 extern "C" {
-// Passing the diagnostic factory avoids a new Rust-to-native archive dependency.
+// The wrapper supplies the native diagnostic factory to the Rust translator.
 using report_error = sirius_status (*)(sirius_status, const uint8_t*, size_t, sirius_error**);
 
 __attribute__((visibility("hidden"))) sirius_status sirius_substrait_plan_from_bytes(

@@ -41,6 +41,17 @@ if(SIRIUS_TARGET STREQUAL "sirius::sirius_static")
                       -static-libstdc++)
 endif()
 
+# An import-only caller leaves native archive extraction to the installed
+# target.
+add_executable(c_substrait_consumer substrait.c)
+target_link_libraries(c_substrait_consumer PRIVATE ${SIRIUS_TARGET})
+if(SIRIUS_TARGET STREQUAL "sirius::sirius_static")
+  set_target_properties(c_substrait_consumer PROPERTIES LINKER_LANGUAGE CXX
+                                                        LINKER_TYPE BFD)
+  target_link_options(c_substrait_consumer PRIVATE -static-libgcc
+                      -static-libstdc++)
+endif()
+
 add_executable(c_object_store_consumer object_store.c)
 set_target_properties(
   c_object_store_consumer

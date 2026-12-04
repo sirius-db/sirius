@@ -1,7 +1,10 @@
+//! Translation of Substrait local Parquet reads.
+
 use super::*;
 use crate::{expression::ComparisonPredicate, local_file::LocalFilePath};
 use sirius_plan_builder::{DataType, Field, Schema};
 
+/// Build a whole-file Parquet scan using the declared schema.
 impl ConsumeRelation for p::ReadRel {
     fn common(&self) -> Option<&p::RelCommon> {
         self.common.as_ref()
@@ -47,30 +50,13 @@ impl ConsumeRelation for p::ReadRel {
         let Some(p::read_rel::ReadType::LocalFiles(files)) = &self.read_type else {
             return Err(Error::Unsupported("Only local_files reads are supported"));
         };
-        Error::require(
-            files.items.len() == 1 && files.advanced_extension.is_none(),
-            "Exactly one local file without extensions is supported",
-        )?;
-        let file = &files.items[0];
-        Error::require(
-            file.start == 0 && file.length == 0 && file.partition_index == 0,
-            "Byte ranges and partitioned reads are unsupported",
-        )?;
-        use p::read_rel::local_files::file_or_files::{FileFormat, PathType};
-        Error::require(
-            matches!(file.file_format, Some(FileFormat::Parquet(_))),
-            "Only Parquet is supported",
-        )?;
-        let Some(PathType::UriFile(uri)) = &file.path_type else {
-            return Err(Error::Unsupported("Expected uri_file"));
-        };
-        let path = LocalFilePath::try_from(uri.as_str())?;
+        let path = LocalFilePath::try_from(files)?;
         let schema = Schema::new(&fields)?;
-        let mut relation = PlanNode::scan_parquet(path.as_ref(), &schema)?;
+        let scan = PlanNode::scan_parquet(path.as_ref(), &schema)?;
+        // Only `filter` affects correctness. Substrait permits the reader to skip `best_effort_filter`.
         if let Some(predicate) = &self.filter {
-            relation = ComparisonPredicate::parse(predicate, consumer)?.apply(relation)?;
+            return ComparisonPredicate::parse(predicate, &consumer.functions)?.apply(scan);
         }
-        // A best-effort filter is optional by definition; correctness depends only on filter.
-        Ok(relation)
+        Ok(scan)
     }
 }

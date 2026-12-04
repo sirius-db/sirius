@@ -31,8 +31,10 @@ TEST_CASE("C++ Substrait plans own their decoded data", "[public_substrait]")
     CHECK(description->find("/does-not-exist/sirius orders.parquet") != std::string::npos);
     return copy.root();
   }();
-  CHECK(root.kind() == sirius::PlanNodeKind::parquet_scan);
-  CHECK_FALSE(root.input().has_value());
+  CHECK(root.kind() == sirius::PlanNodeKind::filter);
+  auto input = root.input();
+  REQUIRE(input.has_value());
+  CHECK(input->kind() == sirius::PlanNodeKind::parquet_scan);
   auto schema = root.schema();
   REQUIRE(schema.size() == 1);
   auto field = schema.field(0);

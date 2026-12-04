@@ -1,3 +1,5 @@
+//! Errors from decoding a plan, interpreting it, or constructing native plan nodes.
+
 use sirius_plan_builder::PlanError;
 
 /// A malformed/unsupported Substrait plan, or failure from the public Sirius API.
@@ -39,6 +41,7 @@ impl From<PlanError> for Error {
 }
 
 impl Error {
+    /// Return [`Error::Unsupported`] with the given reason when a plan requirement fails.
     pub(crate) fn require(ok: bool, message: &'static str) -> Result<(), Self> {
         if ok {
             Ok(())

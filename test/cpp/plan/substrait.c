@@ -42,8 +42,9 @@ int sirius_test_c_substrait(void)
   CHECK(strstr(sirius_plan_describe(plan), "/does-not-exist/sirius orders.parquet") != NULL);
   sirius_plan_release(plan);
   plan = NULL;
-  CHECK(sirius_plan_node_get_kind(root) == SIRIUS_NODE_PARQUET_SCAN);
-  CHECK(sirius_plan_node_input(root) == NULL);
+  CHECK(sirius_plan_node_get_kind(root) == SIRIUS_NODE_FILTER);
+  CHECK(sirius_plan_node_input(root) != NULL);
+  CHECK(sirius_plan_node_get_kind(sirius_plan_node_input(root)) == SIRIUS_NODE_PARQUET_SCAN);
   CHECK(sirius_schema_field_count(sirius_plan_node_schema(root)) == 1);
   CHECK(sirius_schema_field(sirius_plan_node_schema(root), 0, &field, NULL) == SIRIUS_SUCCESS);
   CHECK(field.name_size == 2 && memcmp(field.name, "id", 2) == 0);

@@ -1,8 +1,10 @@
 //! Substrait consumption through Sirius's public plan builder.
 //!
 //! Supports one local Parquet file, nullable i64 columns, and filters comparing
-//! one input column with an i64 literal using standard comparison functions.
+//! an input column on the left with an i64 literal on the right.
 //! Unsupported relations, projections, extensions, and types return errors.
+//! The supported expressions contain no execution-context variables, so translation
+//! ignores the plan's variable evaluation mode, including when it is absent.
 //! Translation constructs an immutable, Send + Sync plan without opening the file
 //! or initializing a GPU.
 
@@ -26,6 +28,7 @@ pub use substrait::proto::Plan as SubstraitPlan;
 ///
 /// Each translation owns its context and returns a context-independent Sirius plan.
 pub struct SubstraitConsumer {
+    /// Function anchors declared by the plan being translated.
     functions: FunctionRegistry,
 }
 

@@ -380,6 +380,8 @@ fn rejects_nonlocal_or_ambiguous_file_uris() {
         "file:relative.parquet",
         "file:///orders%2.parquet",
         "file:///orders%",
+        "file:///orders%2farchive.parquet",
+        "file:///orders%2Farchive.parquet",
         "https://example.com/orders.parquet",
         "s3://bucket/orders.parquet",
         "file://remote/orders.parquet",
@@ -455,8 +457,14 @@ fn rejects_unknown_comparison_names_signatures_and_urn_references() {
 }
 
 #[test]
-fn accepts_a_variable_free_plan_without_execution_behavior() {
+fn ignores_variable_evaluation_mode_for_variable_free_plans() {
     let mut input = plan(scan());
+    input
+        .execution_behavior
+        .as_mut()
+        .unwrap()
+        .variable_eval_mode = i32::MAX;
+    SubstraitConsumer::from_plan(&input).unwrap();
     input.execution_behavior = None;
     SubstraitConsumer::from_plan(&input).unwrap();
 }

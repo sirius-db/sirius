@@ -1,7 +1,10 @@
+//! Translation of the root relation into a finished plan.
+
 use super::*;
 use sirius_plan_builder::Plan;
 
 impl SubstraitConsumer {
+    /// Finish the plan after checking that the root names match the input schema in order.
     pub(crate) fn consume_root(&self, root: &p::RelRoot) -> Result<Plan, Error> {
         let relation = self.consume_relation(
             root.input
