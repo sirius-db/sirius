@@ -1,0 +1,305 @@
+# name: test/sql/gpu/parquet_null_predicate_pushdown.test
+# description: null tests and bare boolean column predicates over Parquet scans (plain and hive-partitioned) run on the GPU and equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/parquet_null_predicate_pushdown.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# Regression: `WHERE <col> IS NULL` over a parquet scan used to SIGSEGV in cuDF's row-group statistics
+# filter, which cannot evaluate a null predicate against min/max stats. Sirius now pushes only the
+# null-free conjuncts and applies the full predicate post-decode. When only part of a conjunction
+# reaches the reader, the scan must not be reported as fully row-filtered, or the dropped null
+# conjuncts are silently never applied.
+
+# The C++ fixtures write the Parquet files with a Sirius-disabled DuckDB, so that the extension
+# callback never runs during COPY.
+statement ok
+SET gpu_execution = false;
+
+# Partially-NULL `v` (and `s`) over several row groups. 6000 rows at ROW_GROUP_SIZE 2048 is deliberate:
+# DuckDB's writer flushes a whole buffered DataChunk (<= 2048 rows) as one row group, so a smaller
+# table would land in a single row group and barely exercise the stats path.
+statement ok
+CREATE TABLE np (id INTEGER, v INTEGER, s VARCHAR, flag BOOLEAN, flag_dense BOOLEAN)
+
+statement ok
+INSERT INTO np SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE i END, CASE WHEN i % 4 = 0 THEN NULL ELSE 'r' || CAST(i AS VARCHAR) END, CASE WHEN i % 2 = 0 THEN (i % 4 = 0) END, (i % 4 = 0) FROM range(1, 6001) AS t(i)
+
+statement ok
+COPY np TO '{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)
+
+# Same data, hive-partitioned. The partitioned scan assembles inline in materialize_table and returns
+# ROW_FILTERED_AND_PROJECTED, bypassing post_filter_and_project, so it has its own copy of the "did
+# the reader apply the whole predicate?" decision.
+statement ok
+CREATE TABLE hp (id INTEGER, v INTEGER, part INTEGER)
+
+statement ok
+INSERT INTO hp SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE i END, i % 4 FROM range(1, 6001) AS t(i)
+
+statement ok
+COPY hp TO '{TEST_DIR}/parquet_null_predicate_pushdown_hive' (FORMAT PARQUET, PARTITION_BY (part))
+
+# ---- case: parquet IS NULL predicate does not crash row-group pruning
+
+# The direct repro: a bare IS NULL predicate is what crashed.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort isnull_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NULL
+----
+
+query I rowsort isnull_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NOT NULL
+----
+
+query I rowsort isnull_3
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE s IS NULL
+----
+
+endloop
+
+# ---- case: parquet partially-pushed conjunction still applies the null predicate
+
+# Only part of the predicate is pushed: the range side goes to the reader for pruning, the null side
+# is dropped and applied post-decode. If the scan were reported as fully row-filtered, the dropped
+# `v IS NULL` would never be applied and every row with id > 3000 would survive regardless of v.
+# Row-level and ordered, not just COUNT: a bookkeeping error shows up as non-NULL v values.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort partial_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NULL AND id > 3000
+----
+
+query I rowsort partial_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE id < 100 AND v IS NULL
+----
+
+query II nosort partial_3
+SELECT id, v FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NULL AND id > 5940 ORDER BY id
+----
+
+query III nosort partial_4
+SELECT id, v, s FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE s IS NULL AND id BETWEEN 40 AND 80 ORDER BY id
+----
+
+# Two null conjuncts plus a range: everything but the range is dropped.
+query I nosort partial_5
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NULL AND s IS NULL AND id < 100 ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet un-splittable OR with a null predicate
+
+# Both sides reference the same column on purpose: TableFilterSet is keyed by column, so this is an
+# indivisible per-column OR rather than separate top-level conjuncts. An OR cannot be split, so
+# nothing is pushed.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort or_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NULL OR v > 5000
+----
+
+query II nosort or_2
+SELECT id, v FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE (v IS NULL OR v > 5990) AND id > 5900 ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet nested IS NOT NULL does not crash
+
+# A nested IS NOT NULL lowers to IS_NULL + NOT in the cuDF AST and must stay out of the min/max
+# stats-filter path. DuckDB's filter combiner may fold the IS NOT NULL away before it reaches Sirius;
+# the queries are correct either way.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort notnull_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NOT NULL AND v > 3000
+----
+
+query II nosort notnull_2
+SELECT id, v FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NOT NULL AND v < 60 ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet null predicates return correct rows without pushdown
+
+# Results, not just survival: the rows must still be correct now that the predicate is applied
+# post-decode instead of by the reader.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II nosort rows_1
+SELECT id, v FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NULL AND id <= 60 ORDER BY id
+----
+
+query III nosort rows_2
+SELECT id, v, s FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IS NOT NULL AND id <= 60 ORDER BY id
+----
+
+query III rowsort rows_3
+SELECT COUNT(*), COUNT(v), COUNT(s) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet')
+----
+
+endloop
+
+# ---- case: parquet hive scan applies the null predicate after a partial push
+
+# A partial push treated as complete would leave `v IS NULL` unapplied here, returning every row with
+# id > 3000 regardless of v.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort hive_partial_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_hive/part=*/*.parquet', hive_partitioning=true) WHERE v IS NULL AND id > 3000
+----
+
+query II nosort hive_partial_2
+SELECT id, v FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_hive/part=*/*.parquet', hive_partitioning=true) WHERE v IS NULL AND id > 5940 ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet hive scan with a bare null predicate
+
+# Nothing survives the split, so nothing is pushed at all and the whole predicate runs inline.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort hive_bare_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_hive/part=*/*.parquet', hive_partitioning=true) WHERE v IS NULL
+----
+
+query I rowsort hive_bare_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_hive/part=*/*.parquet', hive_partitioning=true) WHERE v IS NOT NULL
+----
+
+endloop
+
+# ---- case: parquet hive scan combining partition column and null predicate
+
+# The partition column participates alongside the null predicate: partition values are injected
+# during the same inline assembly that applies the filter.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort hive_part_1
+SELECT part, COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_hive/part=*/*.parquet', hive_partitioning=true) WHERE v IS NULL GROUP BY part
+----
+
+query III nosort hive_part_2
+SELECT id, v, part FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_hive/part=*/*.parquet', hive_partitioning=true) WHERE v IS NULL AND part = 2 AND id > 5900 ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet bare boolean column predicate does not crash
+
+# `WHERE flag` is nothing but a column reference. The stats rewrite replaces the reference with the
+# row group's (min, max) pair, leaving two stats columns and no comparison over them, and faults like
+# a null test does. Nullability is irrelevant: flag_dense has no NULLs and faulted identically.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort boolcol_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE flag
+----
+
+query I rowsort boolcol_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE flag_dense
+----
+
+query II nosort boolcol_3
+SELECT id, flag FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE flag AND id > 5900 ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet predicate shapes that remain pushable
+
+# Shapes that are safe and must keep their pushdown: a bare reference nested in a conjunction, NOT,
+# IN, BETWEEN. Guards against a future widening of is_unsafe_for_stats_filter.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort pushable_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE flag AND v > 5000
+----
+
+query I rowsort pushable_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE NOT flag
+----
+
+query I rowsort pushable_3
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v IN (1, 2, 3)
+----
+
+query I rowsort pushable_4
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_null_predicate_pushdown_null_pred.parquet') WHERE v BETWEEN 10 AND 20
+----
+
+endloop
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0

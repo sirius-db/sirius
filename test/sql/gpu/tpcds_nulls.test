@@ -1,0 +1,563 @@
+# name: test/sql/gpu/tpcds_nulls.test
+# description: NULL handling over the checked-in TPC-DS data (filters, aggregates, joins, strings, sorts) and string case conversion in joins and projections on the GPU equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# test/cpp/integration/data of the checkout
+require-env SIRIUS_TEST_DATA
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/tpcds_nulls.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# TPC-DS at scale factor 0.01, checked in. Its tables carry NULLs in measures, dimension foreign keys,
+# dates and strings. All cases but the last two read it (the C++ fixture attaches it and switches to it).
+statement ok
+ATTACH '{SIRIUS_TEST_DATA}/duckdb/tpcds.duckdb' AS tpcds (READ_ONLY);
+
+statement ok
+USE tpcds;
+
+# ---- case: gpu_execution tpcds dataset precondition: relevant NULLs exist
+
+# Guard against a dataset without NULLs: if a regeneration stops emitting NULLs in these columns (or
+# unmatched join rows), the cases below would still pass while testing nothing about NULLs. On the
+# CPU, so this is a data assertion. The C++ test requires every count to be greater than 0.
+statement ok
+SET gpu_execution = false;
+
+query I
+SELECT count(*) FROM store_sales WHERE ss_addr_sk IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM store_sales WHERE ss_store_sk IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM store_sales WHERE ss_customer_sk IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM store_sales WHERE ss_net_profit IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM store_sales WHERE ss_sales_price IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM customer WHERE c_last_name IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM customer WHERE c_email_address IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM web_sales WHERE ws_ship_date_sk IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM store_returns WHERE sr_customer_sk IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+query I
+SELECT count(*) FROM store_returns WHERE sr_return_amt IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+# The LEFT JOIN cases rely on unmatched (NULL-padded) rows.
+query I
+SELECT count(*) FROM store_sales ss LEFT JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk WHERE c.c_customer_sk IS NULL
+----
+<REGEX>:[1-9][0-9]*
+
+# ---- case: gpu_execution tpcds NULL filters and three-valued logic
+
+# The foreign keys of store_sales (ss_addr_sk, ss_cdemo_sk, ss_hdemo_sk, ...) are nullable by design.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort filters_1
+SELECT count(*) FROM store_sales WHERE ss_addr_sk IS NULL
+----
+
+query I rowsort filters_2
+SELECT count(*) FROM store_sales WHERE ss_addr_sk IS NOT NULL
+----
+
+query I rowsort filters_3
+SELECT count(*) FROM store_sales WHERE ss_cdemo_sk IS NULL OR ss_hdemo_sk IS NULL
+----
+
+# Three-valued OR: a TRUE branch survives a NULL branch (TRUE OR NULL = TRUE).
+query I rowsort filters_4
+SELECT count(*) FROM store_sales WHERE ss_addr_sk = 5 OR ss_promo_sk = 1
+----
+
+query I rowsort filters_5
+SELECT count(*) FROM store_sales WHERE ss_quantity IS NULL AND ss_sales_price IS NULL
+----
+
+query I rowsort filters_6
+SELECT count(*) FROM store_sales WHERE ss_addr_sk IS NOT DISTINCT FROM ss_cdemo_sk
+----
+
+query I rowsort filters_7
+SELECT count(*) FROM store_sales WHERE ss_quantity BETWEEN 1 AND 20
+----
+
+query I rowsort filters_8
+SELECT count(*) FROM store_sales WHERE ss_store_sk IN (1, 2, 4)
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds aggregates over nullable columns
+
+# agg_1: COUNT(*) counts rows; COUNT(col) skips NULLs on nullable foreign keys.
+# agg_2, agg_3: exact comparison of order-independent aggregates only (integer SUM/AVG, MIN/MAX);
+# decimal SUM/AVG are in the approx case below.
+# agg_4: GROUP BY a nullable foreign key: NULL forms its own group. agg_5: two nullable keys.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort agg_1
+SELECT count(*), count(ss_addr_sk), count(ss_customer_sk), count(ss_promo_sk) FROM store_sales
+----
+
+query IIII rowsort agg_2
+SELECT sum(ss_quantity), avg(ss_quantity), min(ss_sales_price), max(ss_sales_price) FROM store_sales
+----
+
+query III rowsort agg_3
+SELECT count(ss_net_profit), min(ss_net_profit), max(ss_net_profit) FROM store_sales
+----
+
+query IIIII rowsort agg_4
+SELECT ss_store_sk, count(*), sum(ss_quantity), min(ss_sales_price), max(ss_sales_price) FROM store_sales GROUP BY ss_store_sk
+----
+
+query III rowsort agg_5
+SELECT ss_store_sk, ss_promo_sk, count(*) FROM store_sales GROUP BY ss_store_sk, ss_promo_sk
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds float aggregates over nullable measures (approx)
+
+# Decimal SUM/AVG over non-negative measures. The C++ test compares the measure columns with a
+# relative tolerance of 1e-6 (reduction order): both columns of approx_1, approx_2 and approx_5, the
+# second column of approx_3 and approx_4. Keys compare exactly. The queries are unchanged here.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort approx_1
+SELECT sum(ss_sales_price), avg(ss_sales_price) FROM store_sales
+----
+
+query II rowsort approx_2
+SELECT sum(ws_sales_price), avg(ws_sales_price) FROM web_sales
+----
+
+query II rowsort approx_3
+SELECT ss_store_sk, avg(ss_sales_price) FROM store_sales GROUP BY ss_store_sk
+----
+
+query II rowsort approx_4
+SELECT i.i_category, avg(ss.ss_sales_price) FROM store_sales ss JOIN item i ON ss.ss_item_sk = i.i_item_sk GROUP BY i.i_category
+----
+
+query II rowsort approx_5
+SELECT sum(sr_return_amt), avg(sr_return_amt) FROM store_returns
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds nullable columns across web_sales / catalog_sales
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort web_cat_1
+SELECT count(*), count(ws_ship_date_sk), count(ws_ship_addr_sk) FROM web_sales
+----
+
+query I rowsort web_cat_2
+SELECT count(*) FROM web_sales WHERE ws_ship_date_sk IS NULL
+----
+
+query III rowsort web_cat_3
+SELECT sum(ws_quantity), min(ws_sales_price), max(ws_sales_price) FROM web_sales
+----
+
+query II rowsort web_cat_4
+SELECT count(*), count(cs_ship_date_sk) FROM catalog_sales
+----
+
+query III rowsort web_cat_5
+SELECT cs_warehouse_sk, count(*), sum(cs_quantity) FROM catalog_sales GROUP BY cs_warehouse_sk
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds LEFT JOIN NULL-pads unmatched rows
+
+# A NULL or unmatched ss_customer_sk leaves the customer side NULL-padded.
+# left_join_4: nullable join key on the probe side (ws_ship_date_sk).
+# left_join_5: the INNER join on the same nullable key drops the rows with a NULL ss_customer_sk.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort left_join_1
+SELECT count(*), count(c.c_customer_sk) FROM store_sales ss LEFT JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk
+----
+
+query I rowsort left_join_2
+SELECT count(*) FROM store_sales ss LEFT JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk WHERE c.c_customer_sk IS NULL
+----
+
+query II rowsort left_join_3
+SELECT c.c_current_addr_sk, count(*) FROM store_sales ss LEFT JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk GROUP BY c.c_current_addr_sk
+----
+
+query II rowsort left_join_4
+SELECT count(*), count(d.d_date_sk) FROM web_sales ws LEFT JOIN date_dim d ON ws.ws_ship_date_sk = d.d_date_sk
+----
+
+query I rowsort left_join_5
+SELECT count(*) FROM store_sales ss JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds star joins with nullable filters/aggregates
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort star_1
+SELECT count(*), sum(ss.ss_quantity) FROM store_sales ss JOIN item i ON ss.ss_item_sk = i.i_item_sk WHERE i.i_current_price IS NOT NULL
+----
+
+query IIII rowsort star_2
+SELECT i.i_category, count(*), min(ss.ss_sales_price), max(ss.ss_sales_price) FROM store_sales ss JOIN item i ON ss.ss_item_sk = i.i_item_sk GROUP BY i.i_category
+----
+
+query III rowsort star_3
+SELECT d.d_year, count(*), sum(ss.ss_quantity) FROM store_sales ss JOIN date_dim d ON ss.ss_sold_date_sk = d.d_date_sk GROUP BY d.d_year
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds string NULL semantics (concat vs ||)
+
+# The name and email columns of customer are nullable. concat() ignores NULLs; || propagates them;
+# length propagates NULL. LIKE / NOT LIKE on a nullable column is three-valued: NULL rows are excluded.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort string_1
+SELECT c_customer_sk, concat(c_first_name, ' ', c_last_name) AS n FROM customer
+----
+
+query II rowsort string_2
+SELECT c_customer_sk, c_first_name || ' ' || c_last_name AS n FROM customer
+----
+
+query II rowsort string_3
+SELECT c_customer_sk, length(c_email_address) AS l FROM customer
+----
+
+query I rowsort string_4
+SELECT count(*) FROM customer WHERE c_email_address IS NULL
+----
+
+query II rowsort string_5
+SELECT i_item_sk, coalesce(i_size, 'unknown') AS sz FROM item
+----
+
+query I rowsort string_6
+SELECT count(*) FROM customer WHERE c_last_name LIKE 'A%'
+----
+
+query I rowsort string_7
+SELECT count(*) FROM customer WHERE c_email_address NOT LIKE '%.com'
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds NULL propagation through expressions
+
+# The expression results are aggregated: COUNT(expr) against COUNT(*) verifies NULL propagation, the
+# integer SUMs verify the produced values.
+# expr_1: arithmetic propagates NULL. expr_2: COALESCE replaces NULL keys with -1.
+# expr_3: NULLIF yields NULL where ss_promo_sk = 1 (and where it is already NULL). expr_4: CAST preserves NULL.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort expr_1
+SELECT count(*), count(ss_ext_sales_price - ss_ext_discount_amt) FROM store_sales
+----
+
+query I rowsort expr_2
+SELECT sum(coalesce(ss_addr_sk, -1)) FROM store_sales
+----
+
+query II rowsort expr_3
+SELECT count(*), count(nullif(ss_promo_sk, 1)) FROM store_sales
+----
+
+query III rowsort expr_4
+SELECT count(*), count(CAST(ss_quantity AS BIGINT)), sum(CAST(ss_quantity AS BIGINT)) FROM store_sales
+----
+
+query I rowsort expr_5
+SELECT sum(CASE WHEN ss_addr_sk IS NULL THEN 1 ELSE 0 END) AS null_addrs FROM store_sales
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds ORDER BY NULLS FIRST/LAST and top-N
+
+# Grouped first, so the ordering key (ss_store_sk, with its NULL group) is unique per row and the
+# order is total. The emitted order is compared. order_4: the NULL group must sort to the correct
+# end before the LIMIT cut.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II nosort order_1
+SELECT ss_store_sk, count(*) FROM store_sales GROUP BY ss_store_sk ORDER BY ss_store_sk NULLS FIRST
+----
+
+query II nosort order_2
+SELECT ss_store_sk, count(*) FROM store_sales GROUP BY ss_store_sk ORDER BY ss_store_sk NULLS LAST
+----
+
+query II nosort order_3
+SELECT ss_store_sk, count(*) FROM store_sales GROUP BY ss_store_sk ORDER BY ss_store_sk DESC NULLS FIRST
+----
+
+query II nosort order_4
+SELECT ss_store_sk, count(*) FROM store_sales GROUP BY ss_store_sk ORDER BY ss_store_sk NULLS LAST LIMIT 5
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds three-valued NOT IN with NULL
+
+# NOT IN over a set that contains NULL: every non-matching row is UNKNOWN, so the result is empty.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort not_in_1
+SELECT count(*) FROM store_sales WHERE ss_store_sk NOT IN (1, 2, NULL)
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds three-valued NOT IN (subquery with NULL)
+
+# The same through anti/MARK-join semantics: the subquery result contains NULL (ss_addr_sk is nullable).
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort not_in_sub_1
+SELECT count(*) FROM store_sales WHERE ss_store_sk NOT IN (SELECT ss_addr_sk FROM store_sales)
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds null-safe join (IS NOT DISTINCT FROM)
+
+# ss_addr_sk and sr_addr_sk are both nullable, so a null-safe join matches their NULL rows to each
+# other; a plain = would drop them (fixed in #1291).
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort null_safe_1
+SELECT count(*) FROM store_sales ss JOIN store_returns sr ON ss.ss_addr_sk IS NOT DISTINCT FROM sr.sr_addr_sk
+----
+
+endloop
+
+# ---- case: gpu_execution tpcds date functions and returns tables with NULLs
+
+# date_ret_1: year() over a NULL date (unmatched LEFT JOIN) must propagate NULL.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort date_ret_1
+SELECT year(d.d_date) AS y, count(*) FROM web_sales ws LEFT JOIN date_dim d ON ws.ws_ship_date_sk = d.d_date_sk GROUP BY year(d.d_date)
+----
+
+query II rowsort date_ret_2
+SELECT count(*), count(sr_return_amt) FROM store_returns
+----
+
+query IIII rowsort date_ret_3
+SELECT sr_store_sk, count(sr_return_amt), min(sr_return_amt), max(sr_return_amt) FROM store_returns GROUP BY sr_store_sk
+----
+
+query I rowsort date_ret_4
+SELECT count(*) FROM store_returns WHERE sr_customer_sk IS NULL
+----
+
+endloop
+
+# The last two cases use their own tables, in the database of this file.
+statement ok
+USE tpcds_nulls;
+
+# ---- case: gpu_execution string case in join predicates and grouped projections
+
+statement ok
+CREATE TABLE customers (id INTEGER, birth_country VARCHAR);
+
+statement ok
+INSERT INTO customers VALUES (1, 'GERMANY'), (2, 'CANADA'), (3, 'USA'), (4, NULL), (5, 'FRANCE');
+
+statement ok
+CREATE TABLE locations (customer_id INTEGER, country VARCHAR);
+
+statement ok
+INSERT INTO locations VALUES (1, 'Germany'), (2, 'France'), (3, NULL), (4, 'Canada'), (5, 'Germany');
+
+statement ok
+CREATE TABLE orders (customer_id INTEGER, center_id INTEGER, delay INTEGER, amount INTEGER);
+
+statement ok
+INSERT INTO orders VALUES (1, 1, 10, 100), (2, 1, 20, 200), (2, 1, 40, 300), (3, 2, 50, 400), (4, 2, NULL, 500), (5, 3, 80, 600), (5, 4, 5, 700);
+
+statement ok
+CREATE TABLE centers (id INTEGER, name VARCHAR);
+
+# Distinct group keys can have the same lowercase projection.
+statement ok
+INSERT INTO centers VALUES (1, 'North'), (2, 'NORTH'), (3, 'South'), (4, NULL);
+
+statement ok
+CHECKPOINT;
+
+# case_join_1 (section "uppercase inequality join followed by aggregation"): the relevant shape of
+# Q24, an equijoin plus an inequality whose operand must be materialized by case conversion, then
+# joins and aggregation. Customer 1 matches after conversion; 2 and 5 differ; NULLs exclude 3 and 4.
+# case_join_2 (section "lowercase projection after grouping by the original string"): the relevant
+# shape of Q99, join, conditional aggregates, group by the original name, then lowercase the group
+# key in the projection and sort by it.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II nosort case_join_1
+SELECT c.id, sum(o.amount) AS total FROM customers c JOIN locations l ON c.id = l.customer_id AND c.birth_country <> upper(l.country) JOIN orders o ON o.customer_id = c.id GROUP BY c.id ORDER BY c.id
+----
+
+query III nosort case_join_2
+SELECT lower(c.name) AS center_name, sum(CASE WHEN o.delay <= 30 THEN 1 ELSE 0 END) AS fast, sum(CASE WHEN o.delay > 30 THEN 1 ELSE 0 END) AS slow FROM orders o JOIN centers c ON o.center_id = c.id GROUP BY c.name ORDER BY center_name NULLS FIRST, fast, slow LIMIT 10
+----
+
+endloop
+
+# ---- case: gpu_execution string case projection and inequality join
+
+statement ok
+CREATE TABLE people (id INTEGER, birth_country VARCHAR);
+
+statement ok
+INSERT INTO people VALUES (1, 'GERMANY'), (2, 'CANADA'), (3, 'USA'), (4, NULL);
+
+statement ok
+CREATE TABLE addresses (id INTEGER, country VARCHAR);
+
+statement ok
+INSERT INTO addresses VALUES (1, 'Germany'), (2, 'France'), (3, NULL), (4, 'Canada');
+
+statement ok
+CHECKPOINT;
+
+# case_proj_2: DuckDB folds scalar calls before they reach the column-only GPU handlers.
+# case_proj_3: a nonempty Q24-style join verifies the materialized operand at runtime.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort case_proj_1
+SELECT id, lower(country), upper(country) FROM addresses
+----
+
+query IIIIIII rowsort case_proj_2
+SELECT id, upper('Hello'), lower('Hello'), upper(NULL::VARCHAR), lower(NULL::VARCHAR), length('Hello'), strlen('é') FROM addresses
+----
+
+query I rowsort case_proj_3
+SELECT p.id FROM people p JOIN addresses a ON p.id = a.id AND p.birth_country <> upper(a.country)
+----
+
+query I rowsort case_proj_4
+SELECT p.id FROM people p JOIN addresses a ON p.id = a.id AND lower(p.birth_country) <> lower(a.country)
+----
+
+endloop
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0

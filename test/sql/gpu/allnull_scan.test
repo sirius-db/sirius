@@ -1,0 +1,215 @@
+# name: test/sql/gpu/allnull_scan.test
+# description: the native GPU scan rebuilds the validity mask of wholly-NULL columns (issue #1218) and equals DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/allnull_scan.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# A wholly-NULL column checkpoints to CONSTANT all-invalid validity with no on-disk bitmap; the scan
+# must synthesize the null mask, otherwise the column reads back as sentinel values with no NULLs.
+
+# `id` is fully valid; the `n_*` columns are entirely NULL (one per data type so each decode path is
+# exercised); `part` is partially NULL (a real per-row validity bitmap).
+statement ok
+CREATE TABLE ans (id INTEGER, n_int INTEGER, n_big BIGINT, n_dbl DOUBLE, n_dec DECIMAL(10,2), n_date DATE, part INTEGER);
+
+statement ok
+INSERT INTO ans SELECT i, NULL, NULL, NULL, NULL, NULL, CASE WHEN i % 2 = 0 THEN i ELSE NULL END FROM range(1, 9) AS t(i);
+
+# Each C++ fixture checkpoints right after it loads its one table; so does each table here.
+statement ok
+CHECKPOINT;
+
+# A constant non-NULL run followed by an all-NULL run: the valid rows must not be masked. Exact
+# on-disk segmentation is storage-internal, so this asserts correctness of the shape.
+statement ok
+CREATE TABLE mix (id INTEGER, c INTEGER);
+
+statement ok
+INSERT INTO mix SELECT i, CASE WHEN i < 500 THEN 7 ELSE NULL END FROM range(1000) AS t(i);
+
+statement ok
+CHECKPOINT;
+
+# A large column mixing a NULL region and a valid region, sized past one fixed-width segment to span
+# multiple data segments.
+statement ok
+CREATE TABLE big AS SELECT i AS id, CASE WHEN i < 70000 THEN NULL ELSE i END AS c FROM range(80000) AS t(i);
+
+statement ok
+CHECKPOINT;
+
+# A wholly-NULL column spanning multiple row groups, with a ragged final row group (the row count is
+# deliberately not a multiple of 8).
+statement ok
+CREATE TABLE big_null AS SELECT i AS id, CAST(NULL AS INTEGER) AS n FROM range(130001) AS t(i);
+
+statement ok
+CHECKPOINT;
+
+# A wholly-NULL VARCHAR column: the scan must produce NULLs, not empty or garbage strings.
+statement ok
+CREATE TABLE ans_str (id INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO ans_str SELECT i, NULL FROM range(1, 9) AS t(i);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution wholly-NULL column projection preserves NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIII rowsort proj_1
+SELECT id, n_int, n_big, n_dbl, n_dec, n_date FROM ans
+----
+
+endloop
+
+# ---- case: gpu_execution wholly-NULL column IS [NOT] NULL filters
+
+# Every row is NULL: IS NULL keeps all rows, IS NOT NULL keeps none.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort isnull_1
+SELECT id FROM ans WHERE n_int IS NULL
+----
+
+query I rowsort isnull_2
+SELECT id FROM ans WHERE n_int IS NOT NULL
+----
+
+query I rowsort isnull_3
+SELECT id FROM ans WHERE n_date IS NULL
+----
+
+endloop
+
+# ---- case: gpu_execution partially-NULL column keeps its valid rows
+
+# `part` has a real per-row validity bitmap; its valid rows must survive.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort part_1
+SELECT id, part FROM ans
+----
+
+query IIII rowsort part_2
+SELECT COUNT(part), SUM(part), MIN(part), MAX(part) FROM ans
+----
+
+query I rowsort part_3
+SELECT id FROM ans WHERE part IS NOT NULL
+----
+
+endloop
+
+# ---- case: gpu_execution constant-valued run then all-NULL run in one row group
+
+# If the valid run were wrongly masked, COUNT(c)/SUM(c) would drop below 500/3500.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIII rowsort mix_1
+SELECT COUNT(*), COUNT(c), SUM(c), MIN(c), MAX(c) FROM mix
+----
+
+query I rowsort mix_2
+SELECT id FROM mix WHERE c IS NOT NULL
+----
+
+query I rowsort mix_3
+SELECT id FROM mix WHERE c IS NULL
+----
+
+endloop
+
+# ---- case: gpu_execution large NULL-run then valid-run column
+
+# COUNT(c)=10000 and SUM over [70000,80000) only hold if the valid trailing rows were not masked.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIII rowsort big_1
+SELECT COUNT(*), COUNT(c), SUM(c), MIN(c), MAX(c) FROM big
+----
+
+endloop
+
+# ---- case: gpu_execution wholly-NULL column spanning multiple row groups
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort bignull_1
+SELECT COUNT(*), COUNT(n), SUM(n) FROM big_null
+----
+
+endloop
+
+# ---- case: gpu_execution wholly-NULL VARCHAR column
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort str_1
+SELECT id, s FROM ans_str
+----
+
+query I rowsort str_2
+SELECT COUNT(s) FROM ans_str
+----
+
+query I rowsort str_3
+SELECT id FROM ans_str WHERE s IS NULL
+----
+
+endloop
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
