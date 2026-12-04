@@ -2,7 +2,8 @@
 //!
 //! Supports one local Parquet file, nullable i64 columns, and filters comparing
 //! an input column on the left with an i64 literal on the right.
-//! Unsupported relations, projections, extensions, and types return errors.
+//! Unsupported relations, projections, and types return errors. Function support is
+//! checked when translating a required expression.
 //! The supported expressions contain no execution-context variables, so translation
 //! ignores the plan's variable evaluation mode, including when it is absent.
 //! Translation constructs an immutable, Send + Sync plan without opening the file

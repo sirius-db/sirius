@@ -30,6 +30,7 @@ impl TryFrom<&str> for LocalFilePath {
                     .any(|byte| byte.is_ascii_control() || byte == b' '),
             "Expected an absolute local file URI without query or fragment",
         )?;
+        Error::require(!rest.contains('|'), "Escape '|' as %7C in a file URI")?;
         let path = if let Some(authority_path) = rest.strip_prefix("//") {
             let slash = authority_path
                 .find('/')
