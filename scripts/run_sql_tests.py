@@ -10,7 +10,10 @@ CPU and then on the GPU, and fails when the two results differ. The runner is
 the unittest binary of the sirius-duckdb build, so a changed or new .test file
 needs no compile step.
 
-Arguments after -- go to the runner, for example one file:
+Without arguments the files run in several runner processes at a time, two on
+each visible GPU, and the output of a process is printed when it ends.
+
+Arguments after -- go to one runner process, for example one file:
 
     scripts/run_sql_tests.py -- test/sql/gpu/cte.test
 """
@@ -21,9 +24,13 @@ import argparse
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from run_unit_tests import visible_gpus
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
+PROCESSES_PER_GPU = 2
 
 
 def main() -> int:
@@ -36,6 +43,11 @@ def main() -> int:
         default=Path("sirius-duckdb/build/release"),
         help="sirius-duckdb build directory (default: sirius-duckdb/build/release)",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        help=f"runner processes (default: {PROCESSES_PER_GPU} per visible GPU)",
+    )
     parser.add_argument("runner_args", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -46,6 +58,7 @@ def main() -> int:
         return 1
 
     env = dict(os.environ)
+    cache = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     defaults = {
         # The files skip themselves without these two.
         "SIRIUS_TEST_GPU": "1",
@@ -55,16 +68,44 @@ def main() -> int:
         "SIRIUS_CONFIG_FILE": REPO_ROOT / "sirius-duckdb/test/config.yaml",
         "SIRIUS_TEST_DATA": REPO_ROOT / "test/cpp/integration/data",
         # The runner gives every run a new HOME, where the JIT kernel caches would
-        # start empty and each kernel would compile again (seconds for each).
-        "LIBCUDF_KERNEL_CACHE_PATH": build_dir / "jit-cache/libcudf",
-        "SIMPATICO_JIT_CACHE_DIR": build_dir / "jit-cache/simpatico",
+        # start empty and each kernel would compile again (seconds for each). These
+        # are the caches of the caller's HOME, which the C++ tests also use.
+        "LIBCUDF_KERNEL_CACHE_PATH": cache / "libcudf",
+        "SIMPATICO_JIT_CACHE_DIR": cache / "simpatico/jit",
     }
     for name, value in defaults.items():
         env.setdefault(name, str(value))
 
     cmd = [str(runner), "--test-dir", str(REPO_ROOT)]
-    cmd += args.runner_args or ["test/sql/gpu/*"]
-    return subprocess.run(cmd, cwd=REPO_ROOT, env=env).returncode
+    if args.runner_args:
+        return subprocess.run(cmd + args.runner_args, cwd=REPO_ROOT, env=env).returncode
+
+    files = sorted(
+        str(path.relative_to(REPO_ROOT))
+        for path in (REPO_ROOT / "test/sql/gpu").glob("*.test")
+    )
+    gpus = visible_gpus() or [""]
+    jobs = min(args.jobs or PROCESSES_PER_GPU * len(gpus), len(files))
+
+    def run(index: int) -> int:
+        # A comma joins test names with "or" in the runner's test specification.
+        spec = ",".join(files[index::jobs])
+        gpu = gpus[index % len(gpus)]
+        result = subprocess.run(
+            cmd + [spec],
+            cwd=REPO_ROOT,
+            env={**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.flush()
+        return result.returncode
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        codes = list(pool.map(run, range(jobs)))
+    print(f"{len(files)} files in {jobs} processes: exit codes {codes}")
+    return 1 if any(codes) else 0
 
 
 if __name__ == "__main__":

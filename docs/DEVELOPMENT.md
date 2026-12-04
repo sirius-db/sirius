@@ -122,7 +122,7 @@ a C++ file. DuckDB's test runner, which the `sirius-duckdb` build produces, runs
 changed or new file needs no compile:
 
 ```bash
-pixi run test-sql                                # every file, about a minute on one GPU
+pixi run test-sql                                # every file, two runner processes on each GPU
 pixi run test-sql -- test/sql/gpu/cte.test       # one file
 ```
 
