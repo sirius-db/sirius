@@ -31,7 +31,9 @@
 #include <chrono>
 #include <exception>
 #include <format>
+#include <functional>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <ranges>
@@ -86,7 +88,7 @@ void downgrade_executor::start()
       std::lock_guard monitor_lock(_monitor_cv_mutex);
       _running.store(false);
     }
-    _request_queue.interrupt();
+    set_request_queue_open(false);
     _monitor_cv.notify_all();
     if (_pool) { _pool->interrupt(); }
     if (_monitor_thread.joinable()) { _monitor_thread.join(); }
@@ -114,7 +116,7 @@ void downgrade_executor::start()
       rmm::cuda_device_id{device_id}, _config.thread_pool.num_threads);
   }
 
-  _request_queue.reactivate();
+  set_request_queue_open(true);
 
   sirius::exec::invocable<void()> per_thread_init = nullptr;
   if (_memory_space && _space_id.tier == cucascade::memory::Tier::GPU) {
@@ -154,7 +156,7 @@ void downgrade_executor::stop()
   }
 
   if (_pool) { _pool->interrupt(); }
-  _request_queue.interrupt();
+  set_request_queue_open(false);
   _monitor_cv.notify_one();
 
   if (_monitor_thread.joinable()) { _monitor_thread.join(); }
@@ -179,7 +181,7 @@ void downgrade_executor::pause()
   }
 
   _pool->interrupt();
-  _request_queue.interrupt();
+  set_request_queue_open(false);
   _monitor_cv.notify_all();
 
   // The monitor also borrows the cache for its viability check. Join it as well as the
@@ -198,7 +200,7 @@ void downgrade_executor::resume()
   if (_resume_fault) { std::rethrow_exception(std::exchange(_resume_fault, nullptr)); }
 
   _pool->resume();
-  _request_queue.reactivate();
+  set_request_queue_open(true);
   _paused.store(false);
   try {
     _processing_thread = std::thread(&downgrade_executor::processing_loop, this);
@@ -213,7 +215,7 @@ void downgrade_executor::resume()
       _paused.store(true);
     }
     _pool->interrupt();
-    _request_queue.interrupt();
+    set_request_queue_open(false);
     _monitor_cv.notify_all();
     if (_monitor_thread.joinable()) { _monitor_thread.join(); }
     if (_processing_thread.joinable()) { _processing_thread.join(); }
@@ -719,8 +721,9 @@ void downgrade_executor::processing_loop()
       });
     }
 
-    // Fulfill the promise
-    if (dispatch_error) {
+    if (req->on_complete) {
+      req->on_complete(req->bytes_freed.load(std::memory_order_relaxed), dispatch_error);
+    } else if (dispatch_error) {
       req->result.set_exception(dispatch_error);
     } else {
       req->result.set_value(req->bytes_freed.load(std::memory_order_relaxed));
@@ -882,8 +885,14 @@ void downgrade_executor::monitor_loop()
             _source_label,
             amount,
             issued);
-          // Fire-and-forget: monitor does not wait for the result
-          _request_queue.push(std::move(req));
+          // The monitor must retry if a request could not be queued.
+          try {
+            if (!enqueue_request(req)) {
+              _monitor_request_enqueued.store(false, std::memory_order_release);
+            }
+          } catch (const std::bad_alloc&) {
+            _monitor_request_enqueued.store(false, std::memory_order_release);
+          }
         }
       } else {
         // The viability gate now holds the monitor off; a later stall starts from monitor_period.
@@ -912,18 +921,149 @@ void downgrade_executor::monitor_loop()
   }
 }
 
-void downgrade_executor::cancel_pending_requests()
+void downgrade_executor::set_request_queue_open(bool open)
 {
-  while (auto req = _request_queue.try_pop()) {
-    try {
-      req->result.set_exception(
-        std::make_exception_ptr(std::runtime_error("downgrade executor shutting down")));
-    } catch (...) {
-      // Promise may already be fulfilled — safe to ignore
+  if (open) {
+    _request_queue.reactivate();
+    {
+      std::lock_guard lock(_request_timer_mutex);
+      _request_timer_open = true;
+    }
+    _request_submissions.store(0, std::memory_order_release);
+    return;
+  }
+
+  // The lifecycle mutex excludes reopen. Producers already past the gate finish enqueuing
+  // before the old queue is interrupted or drained.
+  auto state = _request_submissions.fetch_or(request_submission_closed, std::memory_order_acq_rel) |
+               request_submission_closed;
+  while (state != request_submission_closed) {
+    _request_submissions.wait(state, std::memory_order_acquire);
+    state = _request_submissions.load(std::memory_order_acquire);
+  }
+  _request_queue.interrupt();
+  {
+    std::lock_guard lock(_request_timer_mutex);
+    _request_timer_open = false;
+  }
+  _request_timer_changed.notify_one();
+  if (_request_timer_thread.joinable()) { _request_timer_thread.join(); }
+}
+
+bool downgrade_executor::begin_request_submission()
+{
+  auto state = _request_submissions.load(std::memory_order_relaxed);
+  while ((state & request_submission_closed) == 0) {
+    if (_request_submissions.compare_exchange_weak(
+          state, state + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+      return true;
     }
   }
-  // All producers/consumers are joined by callers. A cancelled queued monitor request must not
-  // leave the monitor permanently believing that a request is still in flight after resume().
+  return false;
+}
+
+void downgrade_executor::end_request_submission()
+{
+  const auto prior = _request_submissions.fetch_sub(1, std::memory_order_acq_rel);
+  if (prior == (request_submission_closed | 1)) { _request_submissions.notify_one(); }
+}
+
+bool downgrade_executor::enqueue_request(std::unique_ptr<downgrade_request>& request,
+                                         std::chrono::milliseconds delay)
+{
+  if (!begin_request_submission()) { return false; }
+  absl::Cleanup submission = [this] { end_request_submission(); };
+
+  if (delay == std::chrono::milliseconds::zero()) {
+    if (!_request_queue.try_push(request)) { throw std::bad_alloc{}; }
+    return true;
+  }
+
+  {
+    std::lock_guard lock(_request_timer_mutex);
+    if (!_request_timer_thread.joinable()) {
+      _request_timer_thread = std::thread(&downgrade_executor::request_timer_loop, this);
+    }
+    // Start the timer and allocate its entry before taking ownership of the request.
+    _delayed_requests.emplace_back(
+      std::chrono::steady_clock::now() + delay, _next_delayed_order++, nullptr);
+    _delayed_requests.back().request = std::move(request);
+    std::push_heap(_delayed_requests.begin(), _delayed_requests.end(), std::greater<>{});
+  }
+  _request_timer_changed.notify_one();
+  return true;
+}
+
+static void fail_pending_request(downgrade_request& request, const std::exception_ptr& error)
+{
+  if (request.on_complete) {
+    request.on_complete(0, error);
+  } else {
+    try {
+      request.result.set_exception(error);
+    } catch (const std::future_error&) {
+      // The promise may already be settled.
+    }
+  }
+}
+
+void downgrade_executor::request_timer_loop()
+{
+  std::unique_lock lock(_request_timer_mutex);
+  while (_request_timer_open) {
+    if (_delayed_requests.empty()) {
+      _request_timer_changed.wait(lock);
+      continue;
+    }
+    const auto ready_at = _delayed_requests.front().ready_at;
+    if (ready_at > std::chrono::steady_clock::now()) {
+      _request_timer_changed.wait_until(lock, ready_at);
+      continue;
+    }
+
+    std::exception_ptr error;
+    try {
+      // A concurrent close owns cancellation of all timers that have not enqueued.
+      if (!enqueue_request(_delayed_requests.front().request)) { return; }
+    } catch (...) {
+      error = std::current_exception();
+    }
+
+    std::pop_heap(_delayed_requests.begin(), _delayed_requests.end(), std::greater<>{});
+    auto failed = std::move(_delayed_requests.back().request);
+    _delayed_requests.pop_back();
+    if (failed) {
+      lock.unlock();
+      fail_pending_request(*failed, error);
+      lock.lock();
+    }
+  }
+}
+
+void downgrade_executor::cancel_pending_requests()
+{
+  // The submission gate is closed and the processing and timer threads are joined.
+  std::exception_ptr cancellation;
+  auto cancel = [&](downgrade_request& request) {
+    if (!cancellation) {
+      try {
+        throw std::runtime_error("downgrade executor shutting down");
+      } catch (...) {
+        // Keep the allocation exception if constructing the diagnostic failed. Each callback
+        // still needs to settle its query before the canceled request releases its task.
+        cancellation = std::current_exception();
+      }
+    }
+    fail_pending_request(request, cancellation);
+  };
+  while (auto request = _request_queue.try_pop()) {
+    cancel(*request);
+  }
+  for (auto& timer : _delayed_requests) {
+    cancel(*timer.request);
+  }
+  _delayed_requests.clear();
+  // A cancelled queued monitor request must not leave the monitor gate closed after resume().
   _monitor_request_enqueued.store(false, std::memory_order_relaxed);
 }
 
@@ -943,11 +1083,25 @@ std::future<size_t> downgrade_executor::request_free_memory(size_t bytes)
     return freed.load(std::memory_order_relaxed) >= bytes;
   };
   auto future = req->result.get_future();
-  if (!_request_queue.push(std::move(req))) {
+  if (!enqueue_request(req)) {
     SIRIUS_LOG_WARN(
       "[downgrade] request_free_memory: queue inactive, dropping request for {} bytes", bytes);
   }
   return future;
+}
+
+void downgrade_executor::request_free_memory(size_t bytes,
+                                             std::function<bool()> stop,
+                                             downgrade_completion on_complete,
+                                             std::chrono::milliseconds delay)
+{
+  auto req          = std::make_unique<downgrade_request>();
+  req->target_bytes = bytes;
+  req->predicate    = std::move(stop);
+  req->on_complete  = std::move(on_complete);
+  if (!enqueue_request(req, delay)) {
+    throw std::runtime_error("downgrade executor stopped accepting memory requests");
+  }
 }
 
 size_t downgrade_executor::request_free_memory_and_wait(size_t bytes)
@@ -960,7 +1114,7 @@ std::future<size_t> downgrade_executor::request_downgrade(std::function<bool()> 
   auto req       = std::make_unique<downgrade_request>();
   req->predicate = std::move(predicate);
   auto future    = req->result.get_future();
-  if (!_request_queue.push(std::move(req))) {
+  if (!enqueue_request(req)) {
     SIRIUS_LOG_WARN("[downgrade] request_downgrade: queue inactive, dropping request");
     return future;
   }

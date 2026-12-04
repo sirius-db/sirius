@@ -31,6 +31,7 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -93,6 +94,46 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
   uint32_t retry_count = 0;
   /// Task ID of the original (non-retried) task; only meaningful when retry_count > 0.
   std::optional<uint64_t> original_task_id = std::nullopt;
+
+  /// Secondary task reservation, independently owned from the GPU reservation.
+  std::unique_ptr<cucascade::memory::reservation> host_reservation;
+
+  /// Fully computed output waiting to resume at the materialized collector.
+  struct result_collection_retry {
+    using clock = std::chrono::steady_clock;
+
+    std::size_t staging_bytes;
+    std::size_t reclaim_attempts       = 0;
+    clock::time_point reclaim_deadline = clock::time_point::max();
+
+    void begin_reclaim(clock::time_point now) noexcept
+    {
+      if (reclaim_attempts == 0) { reclaim_deadline = now + std::chrono::seconds(15); }
+      ++reclaim_attempts;
+    }
+
+    void complete_reclaim(clock::duration elapsed, bool made_progress) noexcept
+    {
+      // Count only time spent waiting on HOST reclamation. The scheduler may queue the
+      // replacement independently of memory pressure.
+      _stalled_for = made_progress ? clock::duration::zero() : _stalled_for + elapsed;
+    }
+
+    [[nodiscard]] bool reclaim_stalled() const noexcept
+    {
+      return _stalled_for >= std::chrono::seconds(5);
+    }
+
+   private:
+    clock::duration _stalled_for{};
+  };
+  std::optional<result_collection_retry> collection_retry;
+
+  /**
+   * @brief Check whether the current result batches need a staging reservation.
+   * @return True if any batch is outside the collector's readable HOST representation
+   */
+  [[nodiscard]] bool collection_needs_host_staging() const;
 
   /// Request-size fallback used when an OOM does not expose the failed allocation size.
   static constexpr std::size_t kDefaultRetryRequestBytes = 1024 * 1024;
@@ -252,18 +293,29 @@ class gpu_pipeline_task : public sirius_pipeline_itask {
    * Pushes the output batches to the configured data repositories.
    *
    * @param output_batches The data batches to publish
+   * @param stream CUDA stream used to restore and publish sink input
    */
   void publish_output(op::operator_data& output_batches, ::cuda::stream_ref stream) override;
 
-  /// Restore the sink's deferred input, if it carries a port directive.
-  ///
-  /// Split out from @ref publish_output so the caller can bound the OOM-reschedule window to the
-  /// restoration alone: a sink publishes incrementally, so an OOM inside sink() has already
-  /// committed batches and replaying its input would duplicate them.
+  /**
+   * @brief Restore deferred sink input before publication.
+   *
+   * GPU OOM recovery can retry this step without replaying any sink publication.
+   *
+   * @param output_data Computed output that may carry a port directive
+   * @param stream CUDA stream used for restoration
+   * @return Restored sink input, or nullptr if no restoration was needed
+   */
   std::unique_ptr<op::operator_data> materialize_sink_input(op::operator_data& output_data,
                                                             ::cuda::stream_ref stream);
 
-  /// Publish @p materialized (or @p output_batches when there was nothing to restore) to the sink.
+  /**
+   * @brief Publish a task's output to its sink.
+   *
+   * @param output_batches The original output batches
+   * @param materialized Restored sink input, or nullptr to publish @p output_batches directly
+   * @param stream CUDA stream used by the sink
+   */
   void publish_output(op::operator_data& output_batches,
                       op::operator_data* materialized,
                       ::cuda::stream_ref stream);

@@ -35,6 +35,7 @@
 
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
+#include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
@@ -85,6 +86,25 @@ task_scheduler::task_scheduler(
   // that is already in _ready_devices.
   _self_publisher.emplace(_task_request_channel.make_publisher());
 
+  auto find_downgrade =
+    [downgrade_executors](cucascade::memory::memory_space_id id) -> parallel::downgrade_executor* {
+    if (downgrade_executors) {
+      for (auto const& executor : *downgrade_executors) {
+        if (executor->get_space_id() == id) { return executor.get(); }
+      }
+    }
+    return nullptr;
+  };
+
+  // TODO: Prefer the producing GPU's NUMA-local HOST pool for both initial result staging and
+  // collection retries. Try other compatible pools when the local pool cannot admit the request.
+  auto host_spaces =
+    cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::HOST}.get_candidates(
+      mem_mgr);
+  for (auto* space : host_spaces) {
+    _host_pools.push_back({space, find_downgrade(space->get_id())});
+  }
+
   auto gpu_spaces = mem_mgr.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
   // Initialize GPU pipeline executors for each available GPU
   for (auto* space : gpu_spaces) {
@@ -104,17 +124,6 @@ task_scheduler::task_scheduler(
           gpu_executor_cpu_affinity(it->cpu_cores, config.cpu_affinity_list);
       }
     }
-    // Find matching downgrade executor for this GPU space
-    sirius::parallel::downgrade_executor* dg_exec = nullptr;
-    if (downgrade_executors) {
-      for (auto& de : *downgrade_executors) {
-        if (de->get_space_id() == space->get_id()) {
-          dg_exec = de.get();
-          break;
-        }
-      }
-    }
-
     // Pass a publisher so gpu_pipeline_executor can submit task requests
     _gpu_executors.emplace(
       device_id,
@@ -122,8 +131,9 @@ task_scheduler::task_scheduler(
                                               config,
                                               const_cast<cucascade::memory::memory_space*>(space),
                                               _task_request_channel.make_publisher(),
-                                              dg_exec,
-                                              _telemetry_context));
+                                              find_downgrade(space->get_id()),
+                                              _telemetry_context,
+                                              _host_pools));
   }
 }
 
