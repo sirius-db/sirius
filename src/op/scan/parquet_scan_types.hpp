@@ -107,6 +107,10 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// once across scan instances. One file keeps one entry even when this scan owns several of
   /// its ranges: the bound read view requires one entry per bound file.
   std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> resolved_file_ranges;
+  /// The size each file had when a distributed split cut its ranges, parallel to
+  /// @ref resolved_file_paths; empty when no split sized the files. Every worker cut from the
+  /// same sizes, so a file of another size at read time is not the file the split was made for.
+  std::vector<std::uint64_t> resolved_file_bytes;
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
   duckdb::vector<std::string> names;

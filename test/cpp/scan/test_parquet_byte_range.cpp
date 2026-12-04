@@ -195,6 +195,19 @@ TEST_CASE("a tiling stays exactly-once when a writer leaves file_offset at 0",
   REQUIRE(row_groups_in_byte_range(meta, 6000, 3000) == std::vector<cudf::size_type>{2});
 }
 
+TEST_CASE("a row group that starts at or past the end of its file is refused",
+          "[parquet_byte_range]")
+{
+  using sirius::op::scan::detail::require_row_groups_in_file;
+  auto const meta = make_metadata({4, 1000, 2000});
+  REQUIRE_NOTHROW(require_row_groups_in_file(meta, 2001));
+  // The ranges of a split of a 2000-byte file end at byte 2000: before, no reader owned the
+  // row group, and its rows were lost with no error.
+  REQUIRE_THROWS_WITH(require_row_groups_in_file(meta, 2000),
+                      Catch::Matchers::ContainsSubstring("row group 2 starts at byte 2000"));
+  REQUIRE_NOTHROW(require_row_groups_in_file(make_metadata({}), 0));
+}
+
 TEST_CASE("byte-range ownership edge cases", "[parquet_byte_range]")
 {
   auto const meta = make_metadata({4, 1000, 5000});
@@ -395,6 +408,28 @@ TEST_CASE("a two-way split scan selects disjoint, complete row groups",
   REQUIRE(none_rgs.empty());
   REQUIRE(none_rows == 0);
 
+  fs::remove_all(dir);
+}
+
+TEST_CASE("a ranged scan refuses a file that is not the size its split was cut from",
+          "[parquet_byte_range][scan]")
+{
+  auto const dir = fs::temp_directory_path() / "sirius_byte_range_size_test";
+  fs::create_directories(dir);
+  auto const path      = write_multi_row_group_parquet(dir, 50000, 5000);
+  auto const file_size = std::uint64_t(fs::file_size(path));
+
+  // The size the split saw: the scan reads as without one.
+  auto same                 = ranged_info(path, 0, file_size / 2);
+  same->resolved_file_bytes = {file_size};
+  REQUIRE(!scan_selection(std::move(same)).first.empty());
+
+  // A split cut from another size was made for another file. Before: the scan read this file
+  // at that file's offsets, and some row groups were read twice or not at all.
+  auto other                 = ranged_info(path, 0, file_size / 2);
+  other->resolved_file_bytes = {file_size + 1};
+  REQUIRE_THROWS_WITH(scan_selection(std::move(other)),
+                      Catch::Matchers::ContainsSubstring("when the query's split was cut"));
   fs::remove_all(dir);
 }
 
