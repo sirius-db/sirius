@@ -111,6 +111,18 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// @ref resolved_file_paths; empty when no split sized the files. Every worker cut from the
   /// same sizes, so a file of another size at read time is not the file the split was made for.
   std::vector<std::uint64_t> resolved_file_bytes;
+
+  /// Sets the splits this scan reads: its files and, parallel to them, each file's byte ranges
+  /// and the size the ranges were cut from. The one writer of the three lists once a plan gives
+  /// a scan its splits: a distributed plan's shard, or the ranges a Substrait plan carries.
+  void set_splits(std::vector<std::string> files,
+                  std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> ranges,
+                  std::vector<std::uint64_t> bytes = {})
+  {
+    resolved_file_paths  = std::move(files);
+    resolved_file_ranges = std::move(ranges);
+    resolved_file_bytes  = std::move(bytes);
+  }
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
   duckdb::vector<std::string> names;

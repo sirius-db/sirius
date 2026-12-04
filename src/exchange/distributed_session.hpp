@@ -126,8 +126,9 @@ class distributed_session {
   void retire(std::uint64_t window);
 
   /// Keeps the bytes of a plan description that another worker made for distributed query
-  /// @p query: this worker's planner then builds what it says, and decides and compares nothing
-  /// (`planner::instantiate_plan`). Descriptions of lower numbers are dropped: a gateway's numbers
+  /// @p query: this worker's planner then builds what it says and decides nothing
+  /// (`planner::instantiate_plan`), once its scans have the description's files and sizes.
+  /// Descriptions of lower numbers are dropped: a gateway's numbers
   /// only rise.
   void keep_plan(std::uint64_t query, std::string description);
 

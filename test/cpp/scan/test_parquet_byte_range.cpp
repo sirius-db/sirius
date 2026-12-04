@@ -41,12 +41,15 @@
 #include <rmm/device_buffer.hpp>
 
 // standard library
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <numeric>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -418,7 +421,9 @@ TEST_CASE("a two-way split scan selects disjoint, complete row groups",
 TEST_CASE("a ranged scan refuses a file that is not the size its split was cut from",
           "[parquet_byte_range][scan]")
 {
-  auto const dir = fs::temp_directory_path() / "sirius_byte_range_size_test";
+  // A folder of this process: another run of the tests on this host must not rewrite the file.
+  auto const dir =
+    fs::temp_directory_path() / ("sirius_byte_range_size_test_" + std::to_string(::getpid()));
   fs::create_directories(dir);
   auto const path      = write_multi_row_group_parquet(dir, 50000, 5000);
   auto const file_size = std::uint64_t(fs::file_size(path));

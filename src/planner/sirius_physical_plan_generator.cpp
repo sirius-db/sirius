@@ -293,17 +293,19 @@ void attach_byte_ranges(sirius::op::scan::parquet_ingestible_table_info& info,
   // whole-file read.
   static constexpr std::pair<std::uint64_t, std::uint64_t> kOwnsNothing{
     std::numeric_limits<std::uint64_t>::max(), 0};
-  info.resolved_file_ranges.assign(info.resolved_file_paths.size(), {});
+  std::vector<std::vector<sirius::planner::scan_byte_range>> splits(
+    info.resolved_file_paths.size());
   std::set<std::string> claimed;
   for (std::size_t i = 0; i < info.resolved_file_paths.size(); ++i) {
     auto const& path = info.resolved_file_paths[i];
     if (!ranges.has(path)) { continue; }
     if (claimed.insert(path).second) {
-      info.resolved_file_ranges[i] = ranges.claim(path);
+      splits[i] = ranges.claim(path);
     } else {
-      info.resolved_file_ranges[i] = {kOwnsNothing};
+      splits[i] = {kOwnsNothing};
     }
   }
+  info.set_splits(std::move(info.resolved_file_paths), std::move(splits));
 }
 
 //! Fill the parquet bind data from a TABLE_SCAN. Split out from
@@ -434,44 +436,12 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
     auto listed_bytes = op_params.distributed()
                           ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
                           : std::vector<std::optional<std::uint64_t>>{};
-    auto const lists =
-      op_params.distributed()
-        ? context.registered_state->Get<scan_lists_state>(scan_lists_state::kStateKey)
-        : nullptr;
+    auto const scans  = op_params.distributed()
+                          ? context.registered_state->Get<plan_scans>(plan_scans::kStateKey)
+                          : nullptr;
     try {
-      if (lists && lists->given) {
-        // Another worker described this plan: the scan takes that worker's list, which must have
-        // the files this worker bound, with the sizes that worker saw.
-        auto const described =
-          std::find_if(lists->given->begin(), lists->given->end(), [&](auto const& scan) {
-            return scan.files == resolved_file_paths;
-          });
-        if (described == lists->given->end()) {
-          throw sirius::invalid_input_exception(
-            "distributed execution: this worker lists other files for a scan than the plan's "
-            "description: {} files from {}. Every worker must see the same files",
-            resolved_file_paths.size(),
-            resolved_file_paths.front());
-        }
-        listed_bytes.assign(described->bytes.begin(), described->bytes.end());
-        // A remote list is described without sizes.
-        SIRIUS_LOG_INFO("distributed scan: {} files, their {} from the plan's description",
-                        resolved_file_paths.size(),
-                        described->bytes.empty() ? "list" : "sizes");
-      } else if (lists) {
-        // The sizes are asked for once, here: the list goes into this worker's description, and
-        // the split below takes the same sizes.
-        auto const listed =
-          std::ranges::count_if(listed_bytes, [](auto const& size) { return size.has_value(); });
-        auto bytes = local_file_bytes(resolved_file_paths, listed_bytes);
-        if (!bytes.empty()) {
-          SIRIUS_LOG_INFO(
-            "distributed scan: {} files, the size of {} from their listing", bytes.size(), listed);
-        }
-        listed_bytes.assign(bytes.begin(), bytes.end());
-        lists->lowered.push_back({resolved_file_paths, std::move(bytes)});
-      }
-      assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+      assign_files_to_worker(
+        *info, std::move(resolved_file_paths), op_params, listed_bytes, scans.get());
     } catch (sirius::invalid_input_exception const& e) {
       // This worker's file list is not the one of the plan's description, or a file cannot be
       // sized. The other workers may already wait for this worker, in the all-gather of
@@ -2654,20 +2624,20 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       }
     }
   }
-  // The scans' file lists, while the scans are lowered.
+  // The scans' records, while the scans are lowered.
   struct scan_lists {
     duckdb::ClientContext& context;
-    duckdb::shared_ptr<scan_lists_state> state;
+    duckdb::shared_ptr<plan_scans> state;
     scan_lists(duckdb::ClientContext& c, bool distributed) : context(c)
     {
       if (!distributed) { return; }
-      state = duckdb::make_shared_ptr<scan_lists_state>();
-      context.registered_state->Remove(scan_lists_state::kStateKey);
-      context.registered_state->Insert(scan_lists_state::kStateKey, state);
+      state = duckdb::make_shared_ptr<plan_scans>();
+      context.registered_state->Remove(plan_scans::kStateKey);
+      context.registered_state->Insert(plan_scans::kStateKey, state);
     }
     ~scan_lists()
     {
-      if (state) { context.registered_state->Remove(scan_lists_state::kStateKey); }
+      if (state) { context.registered_state->Remove(plan_scans::kStateKey); }
     }
   } lists{context, op_params.distributed()};
   if (lists.state && given) { lists.state->given = &given->scans; }
@@ -2689,7 +2659,7 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       // without its exchanges, for the caller to drop.
       *describe_into = describe_plan(
         plan, op_params.exchange_peers.size(), op_params.distributed_sort_sample_bytes());
-      describe_into->scans = std::move(lists.state->lowered);
+      describe_into->scans = std::move(lists.state->made);
       return;
     }
     auto* gpu = sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
@@ -2700,7 +2670,7 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       sirius_ctx->next_distributed_query(context, op_params.distributed_query_id),
       sirius_ctx->get_query_lifecycle_registry(),
       op_params.distributed_sort_sample_bytes(),
-      std::move(lists.state->lowered),
+      lists.state.get(),
       given ? &*given : nullptr);
   }
 }
