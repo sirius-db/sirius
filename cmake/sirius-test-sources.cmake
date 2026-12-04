@@ -163,6 +163,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_dense_count_join.cpp
     test/cpp/integration/test_gpu_execution_delim_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_delim_cte_rewrites.cpp
+    test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
@@ -358,6 +359,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_dense_count_join_detection.cpp
     test/cpp/planner/test_delim_aggregate_reuse.cpp
     test/cpp/planner/test_delim_cte_rewrites.cpp
+    test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
     test/cpp/planner/test_one_worker_parity.cpp

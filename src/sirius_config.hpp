@@ -137,6 +137,10 @@ constexpr bool DEFAULT_ENABLE_DENSE_COUNT_JOIN = true;
 
 constexpr bool DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE = true;
 
+/// Compute two equal inner-join regions under one operator once, as a materialized CTE read in
+/// both places (TPC-H q11).
+constexpr bool DEFAULT_ENABLE_EQUAL_JOIN_SHARING = true;
+
 /// Merge sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same
 /// table into one scan and a per-key MIN/MAX aggregate.
 constexpr bool DEFAULT_ENABLE_EXISTS_MINMAX_REWRITE = true;
@@ -414,6 +418,10 @@ struct operator_params {
   /// materializes rather than by rescanning the subquery's tables, when those rows are provably the
   /// same. See `reuse_delim_rows_for_subquery_aggregates`.
   bool enable_delim_aggregate_reuse = config::DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE;
+
+  /// Compute two inner-join regions that hold the same rows under one operator once, as a
+  /// materialized CTE read in both places. See `share_equal_joins`.
+  bool enable_equal_join_sharing = config::DEFAULT_ENABLE_EQUAL_JOIN_SHARING;
 
   /// Rewrite sibling correlated `[NOT] EXISTS (... t.k = outer.k AND t.x <> outer.x)` over the
   /// same table into one scan and `MIN(t.x), MAX(t.x) GROUP BY k`. See
