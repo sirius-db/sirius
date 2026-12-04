@@ -403,6 +403,22 @@ def set_query_label(con, label):
     con.execute(f"CALL sirius_set_query_label({_sql_literal(label)})").fetchall()
 
 
+class LabelTimer:
+    """Sets query labels and totals the time those CALLs take.
+
+    Graph algorithms label every step from inside the timed window, so the
+    time spent in the label CALLs is subtracted from the recorded runtime.
+    """
+
+    def __init__(self):
+        self.seconds = 0.0
+
+    def set(self, con, label):
+        start = time.perf_counter()
+        set_query_label(con, label)
+        self.seconds += time.perf_counter() - start
+
+
 class S3Input:
     """Resolve an S3 TPC-H dataset and refresh its temporary DuckDB secrets.
 
@@ -986,17 +1002,21 @@ def time_query(
     # large result into Python objects (Q11 at SF1000 returns ~937K rows) costs far more than
     # executing the query and is not engine time. Both the DuckDB 1.5 and the v2 Python clients
     # support execute() + fetchall(); the v2 client has no Arrow export on execute() results.
+    label_timer = LabelTimer()
     start = time.perf_counter()
     if graph_query:
         label = query_telemetry_label(qnum, iteration, benchmark) if use_gpu else None
-        source_sql = workload.run_graph(con, qnum, use_gpu, query_label=label)
+        source_sql = workload.run_graph(
+            con, qnum, use_gpu, query_label=label, label_timer=label_timer
+        )
         query_sql = workload.result_sql(qnum, result_format, source_sql)
         # The result SELECT is still inside the graph timing window; a pending
         # label just before it avoids leaving that statement unnamed.
         if label:
-            set_query_label(con, f"{label}_result")
+            label_timer.set(con, f"{label}_result")
     result = con.execute(query_sql)
-    elapsed = time.perf_counter() - start
+    # The label CALLs are telemetry, not engine work: leave them out of runtime_s.
+    elapsed = max(0.0, time.perf_counter() - start - label_timer.seconds)
     rows = result.fetchall()
     if workload is not None and profile_path is not None and not use_gpu:
         # Untimed graph checks must not overwrite the final timed statement's

@@ -441,19 +441,25 @@ class ScaleBench:
             return source_sql
         return self.query_metadata[name]["fingerprint_sql"]
 
-    def run_graph(self, con, name, use_gpu, query_label=None):
-        """Run one fresh graph algorithm inside the caller's timed window."""
+    def run_graph(self, con, name, use_gpu, query_label=None, label_timer=None):
+        """Run one fresh graph algorithm inside the caller's timed window.
+
+        `label_timer`, when given, sets each step's label and totals the time
+        those CALLs take, so the caller can leave it out of the runtime.
+        """
 
         def apply_label(suffix):
             # Per-step labels so later gpu_execution calls are not unnamed.
-            # The CALL sits inside the algorithm's timed window; there is no
-            # untimed gap between graph steps.
+            # There is no untimed gap between graph steps, so the CALLs sit
+            # inside the timed window and are timed for the caller to subtract.
             if use_gpu and query_label:
-                con.execute(
-                    "CALL sirius_set_query_label("
-                    + literal(f"{query_label}_{suffix}")
-                    + ")"
-                ).fetchall()
+                label = f"{query_label}_{suffix}"
+                if label_timer is not None:
+                    label_timer.set(con, label)
+                else:
+                    con.execute(
+                        "CALL sirius_set_query_label(" + literal(label) + ")"
+                    ).fetchall()
 
         def ctas(table, select):
             apply_label(table)

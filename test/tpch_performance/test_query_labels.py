@@ -92,11 +92,11 @@ class TestQueryTelemetryLabels(unittest.TestCase):
             def __init__(self):
                 self.received = None
 
-            def run_graph(self, con, name, use_gpu, query_label=None):
+            def run_graph(self, con, name, use_gpu, query_label=None, label_timer=None):
                 self.received = (name, use_gpu, query_label)
-                performance_test.set_query_label(con, query_label + "_pr_sample")
+                label_timer.set(con, query_label + "_pr_sample")
                 con.execute("SELECT 1")
-                performance_test.set_query_label(con, query_label + "_pr_rank")
+                label_timer.set(con, query_label + "_pr_rank")
                 con.execute("SELECT 2")
                 return "SELECT * FROM pr_rank"
 
@@ -137,6 +137,30 @@ class TestQueryTelemetryLabels(unittest.TestCase):
             con.statements,
         )
 
+    def test_graph_runtime_leaves_out_the_label_calls(self):
+        class Workload:
+            query_metadata = {}
+
+            def run_graph(self, con, name, use_gpu, query_label=None, label_timer=None):
+                label_timer.set(con, query_label + "_step")
+                return "SELECT * FROM t"
+
+            def result_sql(self, name, result_format, source_sql):
+                return source_sql
+
+        con = RecordingConnection()
+        # Clock samples, in order: timer start, label CALL start and end,
+        # result label CALL start and end, timer stop. Each CALL takes 2s of
+        # the 10s the whole window lasts.
+        clock = iter([0.0, 1.0, 3.0, 4.0, 6.0, 10.0])
+        with patch(
+            "performance_test.time.perf_counter", side_effect=lambda: next(clock)
+        ):
+            elapsed, _ = performance_test.time_query(
+                con, "bfs", "unused", True, workload=Workload(), benchmark="scale_bench"
+            )
+        self.assertEqual(elapsed, 6.0)
+
     def test_precmd_regular_script_labels_outside_timed_interval(self):
         with tempfile.TemporaryDirectory() as qdir:
             path = performance_test._build_precmd_temp_sql(
@@ -164,8 +188,7 @@ class TestQueryTelemetryLabels(unittest.TestCase):
             )
             # views: 1s from start; label CALL: 0.25s; query 1: 2s (plus setup 3s
             # between views and the label); query 2: 4s after a 0.5s label CALL.
-            con.execute(
-                """
+            con.execute("""
                 INSERT INTO _timings VALUES
                     (0, 'start',        TIMESTAMP '2026-01-01 00:00:00.000'),
                     (1, 'views',        TIMESTAMP '2026-01-01 00:00:01.000'),
@@ -175,8 +198,7 @@ class TestQueryTelemetryLabels(unittest.TestCase):
                     (5, 'label_start_2',TIMESTAMP '2026-01-01 00:00:06.250'),
                     (6, 'label_end_2',  TIMESTAMP '2026-01-01 00:00:06.750'),
                     (7, 'iter_2',       TIMESTAMP '2026-01-01 00:00:10.750')
-                """
-            )
+                """)
             con.execute(performance_test._timings_copy_sql(timing_path))
             rows = con.execute(
                 "SELECT step, runtime_s FROM read_csv_auto(?)", [timing_path]
@@ -195,8 +217,7 @@ class TestQueryTelemetryLabels(unittest.TestCase):
                 "CREATE TEMP TABLE _timings (seq INTEGER, step VARCHAR, ts TIMESTAMP)"
             )
             # Setup between views and iter_start must not land in iter_1.
-            con.execute(
-                """
+            con.execute("""
                 INSERT INTO _timings VALUES
                     (0, 'start',        TIMESTAMP '2026-01-01 00:00:00.000'),
                     (1, 'views',        TIMESTAMP '2026-01-01 00:00:01.000'),
@@ -204,8 +225,7 @@ class TestQueryTelemetryLabels(unittest.TestCase):
                     (3, 'iter_1',       TIMESTAMP '2026-01-01 00:00:06.000'),
                     (4, 'iter_start_2', TIMESTAMP '2026-01-01 00:00:06.000'),
                     (5, 'iter_2',       TIMESTAMP '2026-01-01 00:00:10.000')
-                """
-            )
+                """)
             con.execute(performance_test._timings_copy_sql(timing_path))
             rows = con.execute(
                 "SELECT step, runtime_s FROM read_csv_auto(?)", [timing_path]
