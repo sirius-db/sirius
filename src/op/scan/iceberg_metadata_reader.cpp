@@ -1338,8 +1338,8 @@ std::optional<position_delete_order> order_position_deletes(
   // Only a data file newer than the oldest delete can be newer than a delete that names it.
   for (auto const& entry : inventory.entries) {
     if (!is_data(entry) || sequence_of(entry) <= oldest) continue;
-    auto const [listed, fresh] = order->newer_data_files.emplace(
-      sirius::io::strip_file_scheme(entry.file_path), entry.data_sequence_number);
+    auto const [listed, fresh] =
+      order->newer_data_files.emplace(entry.file_path, entry.data_sequence_number);
     if (!fresh && listed->second != entry.data_sequence_number) throw twice(entry.file_path);
   }
   if (order->newer_data_files.empty()) return order;
@@ -1349,8 +1349,7 @@ std::optional<position_delete_order> order_position_deletes(
   std::map<std::pair<std::string_view, std::string>, int64_t> vectors;
   for (auto const& entry : inventory.entries) {
     if (is_data(entry)) {
-      if (entry.data_sequence_number <= oldest &&
-          order->newer_data_files.contains(sirius::io::strip_file_scheme(entry.file_path)))
+      if (entry.data_sequence_number <= oldest && order->newer_data_files.contains(entry.file_path))
         throw twice(entry.file_path);
     } else if (entry.content == "POSITION_DELETES" &&
                duckdb::StringUtil::CIEquals(entry.file_format, "PUFFIN")) {
@@ -1375,15 +1374,15 @@ class delete_reach {
 
   /// False when a delete at data sequence number @p sequence, stored under @p partition, does
   /// not apply to @p data_file: the name is no live data file, or the file is in another
-  /// partition or newer than the delete.
+  /// partition or newer than the delete. A name is a data file's when it equals the path the
+  /// manifest writes, as the specification compares the two.
   [[nodiscard]] bool applies(std::string const& data_file,
                              int64_t sequence,
                              uint32_t partition) const
   {
-    auto const name = sirius::io::strip_file_scheme(data_file);
-    auto const file = _order.data_files.find(name);
+    auto const file = _order.data_files.find(data_file);
     if (file == _order.data_files.end() || file->second != partition) return false;
-    auto const newer = _order.newer_data_files.find(name);
+    auto const newer = _order.newer_data_files.find(data_file);
     return newer == _order.newer_data_files.end() || newer->second <= sequence;
   }
 
@@ -1730,11 +1729,7 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
     std::size_t file = 0;
     for (auto& row : inventory.entries) {
       if (row.content != kContentDataFile) continue;
-      std::string without;
-      auto const path          = without_file_scheme(row.file_path, without);
-      auto const [kept, fresh] = order.data_files.emplace(
-        path.data() == row.file_path.data() ? std::move(row.file_path) : std::move(without),
-        numbers[file]);
+      auto const [kept, fresh] = order.data_files.emplace(std::move(row.file_path), numbers[file]);
       if (!fresh && kept->second != numbers[file])
         throw fail("data file '" + kept->first +
                    "' is listed in two partitions, so which position deletes apply to it is "

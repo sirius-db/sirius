@@ -93,15 +93,15 @@ struct IcebergDeleteFileEntry {
 struct position_delete_order {
   /// One per Parquet position-delete entry of the inventory, in that order.
   std::vector<int64_t> delete_files;
-  /// The live data files newer than the oldest live position delete, by manifest path without a
-  /// `file:` scheme. By sequence number a delete applies to every other data file it names.
+  /// The live data files newer than the oldest live position delete, by the path their manifest
+  /// writes. By sequence number a delete applies to every other data file it names.
   std::unordered_map<std::string, int64_t> newer_data_files;
   /// The partition each of `delete_files` is stored under: a number from 1 per spec and
   /// partition tuple.
   std::vector<uint32_t> delete_partitions;
-  /// Every live data file by manifest path without a `file:` scheme, with its partition
-  /// numbered as above, 0 when no position delete is stored there. A name that is none of
-  /// them names no data file.
+  /// Every live data file by the path its manifest writes, with its partition numbered as
+  /// above, 0 when no position delete is stored there. A name that equals none of them names
+  /// no data file.
   std::unordered_map<std::string, uint32_t> data_files;
 };
 

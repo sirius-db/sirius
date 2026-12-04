@@ -3138,22 +3138,32 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   auto const table = sequence_lineage_fixture("position_order");
   require_delete_files(table, 1);
   auto before = stats();
+  std::vector<std::vector<std::string>> const thirteen{{"apple", "1"},
+                                                       {"banana", "2"},
+                                                       {"cherry", "3"},
+                                                       {"date", "4"},
+                                                       {"elderberry", "5"},
+                                                       {"grape", "7"},
+                                                       {"honeydew", "8"},
+                                                       {"kiwi", "9"},
+                                                       {"lemon", "10"},
+                                                       {"mango", "11"},
+                                                       {"nectarine", "12"},
+                                                       {"orange", "13"},
+                                                       {"papaya", "14"}};
   expect_iceberg_rows("SELECT fruit, count FROM " + pinned_scan(table) + " ORDER BY count;",
                       gpu_route::gpu,
-                      {{"apple", "1"},
-                       {"banana", "2"},
-                       {"cherry", "3"},
-                       {"date", "4"},
-                       {"elderberry", "5"},
-                       {"grape", "7"},
-                       {"honeydew", "8"},
-                       {"kiwi", "9"},
-                       {"lemon", "10"},
-                       {"mango", "11"},
-                       {"nectarine", "12"},
-                       {"orange", "13"},
-                       {"papaya", "14"}});
+                      thirteen);
   CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 1);
+
+  // The same files, each named as a `file:` URI by its manifest and by the delete. The names
+  // equal the paths as they are written, and a.parquet stays out of the delete's reach; paths
+  // kept without the scheme and names looked up with it lose it, and its rows 2 and 4.
+  expect_iceberg_rows("SELECT fruit, count FROM " +
+                        pinned_scan(sequence_lineage_fixture("position_order_uri")) +
+                        " ORDER BY count;",
+                      gpu_route::gpu,
+                      thirteen);
 
   // A deletion vector is ordered the same way. This one is older than the data file it names:
   // it is not loaded, and matching by `referenced_data_file` alone returns 3 rows.
@@ -3591,6 +3601,13 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   before = stats();
   expect_iceberg_rows(counts(sequence_lineage_fixture("vector_dangling")), gpu_route::gpu, second);
   CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads);
+
+  // A name is a data file's when it equals the path the manifest writes, as the specification
+  // says and as DuckDB compares the two. Each of these deletes names its data file with
+  // "file://" before that path, so it names no data file; a match that leaves the scheme out
+  // removes rows 2 and 4.
+  for (auto const* spelled : {"position_spelled", "vector_spelled"})
+    expect_iceberg_rows(counts(sequence_lineage_fixture(spelled)), gpu_route::gpu, all);
 
   // A table with equality deletes alone has its data files told apart the same way: by suffix
   // the plan entry of one file fits the other too, which leaves the GPU.
