@@ -16,6 +16,10 @@
 #include <string_view>
 #include <utility>
 
+#if !defined(__cpp_lib_expected) || __cpp_lib_expected < 202211L
+#error "sirius::ObjectStoreConfigBuilder requires the monadic operations of std::expected"
+#endif
+
 namespace sirius {
 
 /// @brief The wire transport of an object store.
@@ -49,9 +53,11 @@ enum class ObjectStoreSigningMode : ::sirius_object_store_signing_mode {
 /// The settings themselves are validated by build(), not when they are supplied. Diagnostics do
 /// not echo caller-supplied settings.
 ///
-/// Distinct builders, also when they share settings, may be copied, derived from, built and
-/// destroyed from any thread; do not assign to or destroy a builder while another thread uses
-/// it.
+/// @par Thread safety
+/// Objects may be transferred between threads, including for destruction. Const operations and
+/// copying may run concurrently while the source stays alive. Assignment and destruction require
+/// exclusive access to that object; separate copies may be used independently on different
+/// threads.
 ///
 /// @code{.cpp}
 /// #include <sirius/object_store/config_builder.hpp>
@@ -60,13 +66,13 @@ enum class ObjectStoreSigningMode : ::sirius_object_store_signing_mode {
 /// {
 ///   sirius::ObjectStoreConfigBuilder builder;
 ///   auto endpoint = builder.with_endpoint("https://s3.example.com");
-///   if (!endpoint) { return std::unexpected(endpoint.error()); }
+///   if (!endpoint) { return std::unexpected(std::move(endpoint).error()); }
 ///   auto region = endpoint->with_region("us-east-1");
-///   if (!region) { return std::unexpected(region.error()); }
+///   if (!region) { return std::unexpected(std::move(region).error()); }
 ///   auto access = region->with_access_key("example-access-key");
-///   if (!access) { return std::unexpected(access.error()); }
+///   if (!access) { return std::unexpected(std::move(access).error()); }
 ///   auto secret = access->with_secret_key("example-secret-key");
-///   if (!secret) { return std::unexpected(secret.error()); }
+///   if (!secret) { return std::unexpected(std::move(secret).error()); }
 ///   return secret->build();
 /// }
 /// @endcode
@@ -80,7 +86,7 @@ class ObjectStoreConfigBuilder {
     ::sirius_error* diagnostic = nullptr;
     auto status                = sirius_object_store_config_builder_create(&handle_, &diagnostic);
     if (status != SIRIUS_SUCCESS) {
-      auto error = ObjectStoreConfig::error_from(status, diagnostic);
+      auto error = Error::from_c(status, diagnostic);
       if (error.code == ErrorCode::allocation_failure) { throw std::bad_alloc{}; }
       throw std::runtime_error(error.message);
     }
@@ -184,9 +190,7 @@ class ObjectStoreConfigBuilder {
     ::sirius_object_store_config* config = nullptr;
     ::sirius_error* diagnostic           = nullptr;
     auto status = sirius_object_store_config_builder_build(handle_, &config, &diagnostic);
-    if (status != SIRIUS_SUCCESS) {
-      return std::unexpected(ObjectStoreConfig::error_from(status, diagnostic));
-    }
+    if (status != SIRIUS_SUCCESS) { return std::unexpected(Error::from_c(status, diagnostic)); }
     // Created inside the result, the configuration adopts the handle without a retain.
     return std::expected<::sirius_object_store_config*, Error>(config).transform(
       [](::sirius_object_store_config* owned) noexcept { return ObjectStoreConfig(owned); });
@@ -205,9 +209,7 @@ class ObjectStoreConfigBuilder {
     ::sirius_object_store_config_builder* next = nullptr;
     ::sirius_error* diagnostic                 = nullptr;
     auto status                                = derivation(handle_, args..., &next, &diagnostic);
-    if (status != SIRIUS_SUCCESS) {
-      return std::unexpected(ObjectStoreConfig::error_from(status, diagnostic));
-    }
+    if (status != SIRIUS_SUCCESS) { return std::unexpected(Error::from_c(status, diagnostic)); }
     return std::expected<::sirius_object_store_config_builder*, Error>(next).transform(
       [](::sirius_object_store_config_builder* owned) noexcept {
         return ObjectStoreConfigBuilder(owned);

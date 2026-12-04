@@ -15,6 +15,10 @@
 #include <stdexcept>
 #include <string_view>
 
+#if !defined(__cpp_lib_expected) || __cpp_lib_expected < 202211L
+#error "sirius::ObjectStoreRegistry requires the monadic operations of std::expected"
+#endif
+
 namespace sirius {
 
 /// @brief An immutable list of object stores. A store is a URI prefix and the configuration that
@@ -24,12 +28,16 @@ namespace sirius {
 /// with_store() returns a new registry with one store added or replaced and leaves this one
 /// unchanged. No member returns a store, a prefix or a count. A registry reads no file and
 /// consults no I/O backend: whether a CA bundle can be read and whether a transport is available
-/// is checked where the registry is used.
+/// is checked where the registry is used. No engine API consumes a registry yet; see
+/// [#2461](https://github.com/sirius-db/sirius/issues/2461).
 ///
 /// The default constructor may throw; with_store() reports failures as sirius::Error.
 ///
-/// Distinct registries, also when they share stores, may be copied, derived from and destroyed
-/// from any thread; do not assign to or destroy a registry while another thread uses it.
+/// @par Thread safety
+/// Objects may be transferred between threads, including for destruction. Const operations and
+/// copying may run concurrently while the source stays alive. Assignment and destruction require
+/// exclusive access to that object; separate copies may be used independently on different
+/// threads.
 ///
 /// @code{.cpp}
 /// #include <sirius/object_store/registry.hpp>
@@ -50,7 +58,7 @@ class ObjectStoreRegistry {
     ::sirius_error* diagnostic = nullptr;
     auto status                = sirius_object_store_registry_create(&handle_, &diagnostic);
     if (status != SIRIUS_SUCCESS) {
-      auto error = ObjectStoreConfig::error_from(status, diagnostic);
+      auto error = Error::from_c(status, diagnostic);
       if (error.code == ErrorCode::allocation_failure) { throw std::bad_alloc{}; }
       throw std::runtime_error(error.message);
     }
@@ -76,25 +84,15 @@ class ObjectStoreRegistry {
 
   /// Derive a registry in which @p config is the store for @p uri_prefix.
   ///
-  /// A nonempty prefix must have the form `s3://bucket/` or `s3://bucket/prefix/`, with the
-  /// `s3://` scheme in lowercase. The bucket must consist of one or more ASCII letters, digits,
-  /// `.`, `_` or `-` and must not be `.` or `..`. The prefix must not contain `?` or `#`. Each
-  /// segment after the bucket must be nonempty and followed by `/`; it must not be `.` or `..`
-  /// or contain a `%` byte. The empty prefix is valid.
+  /// See [sirius_object_store_registry_with_store in the C reference](../c/registry_8h.html) for
+  /// the prefix grammar and the rules by which a registry matches a URI.
   ///
   /// A store the registry already holds for the same prefix bytes is replaced; the other stores
   /// are kept. The registry keeps its own copy of the configuration's settings, so one
   /// configuration can serve several prefixes.
   ///
-  /// With at least one store registered, the matcher refuses an empty key after the bucket/key
-  /// separator, a trailing slash, an empty, `.` or `..` key segment, or any literal `%` byte in
-  /// the key. This applies even when the empty prefix is the only entry. No key bytes are
-  /// decoded or rewritten. Otherwise the longest matching prefix wins; only the lookup URI's
-  /// scheme is compared without regard to ASCII case. The empty prefix, if registered, is a
-  /// fallback only for URIs beginning with `s3://` in either ASCII case.
-  ///
   /// @return A new registry, otherwise an Error with code ErrorCode::invalid_configuration for a
-  ///         prefix that violates the rules above, ErrorCode::invalid_argument for a prefix that
+  ///         prefix that violates that grammar, ErrorCode::invalid_argument for a prefix that
   ///         holds a NUL byte, ErrorCode::allocation_failure or ErrorCode::internal_error. For
   ///         ErrorCode::invalid_configuration, a nonempty diagnostic names `uri_prefix` and the
   ///         reason. Diagnostics do not echo the supplied value.
@@ -105,9 +103,7 @@ class ObjectStoreRegistry {
     ::sirius_error* diagnostic           = nullptr;
     auto status                          = sirius_object_store_registry_with_store(
       handle_, uri_prefix.data(), uri_prefix.size(), config.handle_, &next, &diagnostic);
-    if (status != SIRIUS_SUCCESS) {
-      return std::unexpected(ObjectStoreConfig::error_from(status, diagnostic));
-    }
+    if (status != SIRIUS_SUCCESS) { return std::unexpected(Error::from_c(status, diagnostic)); }
     // Created inside the result, the new registry adopts the handle without a retain.
     return std::expected<::sirius_object_store_registry*, Error>(next).transform(
       [](::sirius_object_store_registry* owned) noexcept { return ObjectStoreRegistry(owned); });

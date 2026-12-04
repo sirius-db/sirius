@@ -6,9 +6,7 @@
  */
 #pragma once
 
-#include <sirius-c/error.h>
 #include <sirius-c/object_store/config.h>
-#include <sirius/error.hpp>
 
 namespace sirius {
 
@@ -22,8 +20,11 @@ class ObjectStoreRegistry;
 /// it and ObjectStoreRegistry::with_store() registers it for a URI prefix. Copies share the same
 /// settings. It is a different type from `sirius::ffi::ObjectStoreConfig` in `<sirius/ffi.hpp>`.
 ///
-/// Distinct configurations, also when they share settings, may be copied and destroyed from any
-/// thread; do not assign to or destroy a configuration while another thread uses it.
+/// @par Thread safety
+/// Objects may be transferred between threads, including for destruction. Const operations and
+/// copying may run concurrently while the source stays alive. Assignment and destruction require
+/// exclusive access to that object; separate copies may be used independently on different
+/// threads.
 class ObjectStoreConfig {
  public:
   /// Share the settings with another configuration.
@@ -46,33 +47,6 @@ class ObjectStoreConfig {
 
  private:
   explicit ObjectStoreConfig(::sirius_object_store_config* owned) noexcept : handle_(owned) {}
-
-  // The category comes from the status alone: if the diagnostic's text cannot be copied, the
-  // message stays empty and the category stands.
-  static Error error_from(::sirius_status status, ::sirius_error* diagnostic) noexcept
-  {
-    auto code = ErrorCode::internal_error;
-    switch (status) {
-      case SIRIUS_CONFIGURATION_IO: code = ErrorCode::configuration_io; break;
-      case SIRIUS_MALFORMED_YAML: code = ErrorCode::malformed_yaml; break;
-      case SIRIUS_INVALID_CONFIGURATION: code = ErrorCode::invalid_configuration; break;
-      case SIRIUS_ALLOCATION_FAILURE: code = ErrorCode::allocation_failure; break;
-      case SIRIUS_INVALID_ARGUMENT: code = ErrorCode::invalid_argument; break;
-      case SIRIUS_CONTEXT_INITIALIZATION: code = ErrorCode::context_initialization; break;
-      default: break;
-    }
-    Error error{code, {}};
-    if (diagnostic != nullptr) {
-      try {
-        error.message.assign(sirius_error_message(diagnostic),
-                             sirius_error_message_size(diagnostic));
-      } catch (...) {
-        error.message.clear();
-      }
-      sirius_error_destroy(diagnostic);
-    }
-    return error;
-  }
 
   ::sirius_object_store_config* handle_;
   friend class ObjectStoreConfigBuilder;
