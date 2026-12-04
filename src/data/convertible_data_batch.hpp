@@ -275,6 +275,8 @@ class convertible_data_batch : public convertible_data {
       SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
       spill::io_stats::get().record_uncompressed_fallback(
         e.outcome(), bytes, spill::micros_since(started));
+    } catch (compression::spill_source_released const&) {
+      throw;
     } catch (std::exception const& e) {
       // The converter counted the failure where it happened: in the encoder or in the store.
       SIRIUS_LOG_DEBUG("[spill_compression] compressed spill failed, spilling uncompressed: {}",
