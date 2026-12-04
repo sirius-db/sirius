@@ -21,7 +21,7 @@ The script runs three steps:
 
 | Step | What runs |
 |---|---|
-| `shards` | Two Catch2 shards per visible GPU in parallel. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]` and hidden tests are excluded. |
+| `shards` | Six Catch2 shards per visible GPU, two at a time on each GPU; a free slot takes the next shard. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]` and hidden tests are excluded. |
 | `multi_gpu` | The `[multi_gpu]` tests with all GPUs visible. Skipped with fewer than two GPUs. |
 | `late_mat` | The `[late_mat]`, `[deferred_query]` and `[native_filter]` tests; late materialization is enabled by default. |
 
