@@ -17,7 +17,7 @@
 // End-to-end MVCC INSERT tests for duckdb-pinned tables: post-pin rows serve
 // through the insert delta with snapshot-correct results, and shapes the delta
 // cannot represent decline into the transparent CPU fallback. The basic
-// served/declined flips live in test_pin_table_mvcc_delete.cpp.
+// served/declined flips live in test/sql/gpu/pin_table_mvcc_delete.test.
 
 #include <catch.hpp>
 #include <utils/gpu_execution_fixture.hpp>

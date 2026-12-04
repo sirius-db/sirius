@@ -1,0 +1,103 @@
+# name: test/sql/gpu/reset_sirius_cache.test
+# description: CALL reset_sirius_cache() is registered, takes no arguments, returns one true row on every call, and leaves the connection able to query
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/reset_sirius_cache.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# The reset_sirius_cache() table function, reached through the catalog the way a user reaches it: it is
+# registered, binds with no arguments, runs under the execution slot, and reports success. What the
+# reset does to the caches themselves is covered by test/cpp/scan_manager/test_reset_caches.cpp.
+# The runner's config (sirius-duckdb/test/config.yaml) has no cache section, as the integration config of
+# the C++ file has none, so caching is off and this runs the no-op branch: the reset must still succeed
+# rather than fault on a context that has no cache to drop.
+# Every Sirius control table function returns one BOOLEAN row: true.
+
+# The C++ cases run with the defaults of a new connection: GPU execution on.
+statement ok
+SET gpu_execution = true;
+
+# ---- case: reset_sirius_cache is registered and reports success
+
+query I
+CALL reset_sirius_cache();
+----
+true
+
+# ---- case: reset_sirius_cache can be called repeatedly
+# Nothing about a reset is one-shot: a benchmark loop calls it once per iteration, so back-to-back
+# calls must behave the same as the first.
+
+query I
+CALL reset_sirius_cache();
+----
+true
+
+query I
+CALL reset_sirius_cache();
+----
+true
+
+query I
+CALL reset_sirius_cache();
+----
+true
+
+# ---- case: reset_sirius_cache leaves the connection able to query
+# The C++ case runs with the defaults: GPU execution on, fallback on. It has no CHECKPOINT.
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE TABLE reset_probe AS SELECT range AS i FROM range(1000);
+
+query I
+CALL reset_sirius_cache();
+----
+true
+
+# The reset drops IO-layer state, not catalog or query state: a query after it must still work. This
+# is the check that would catch a reset that tore down something a live connection depends on.
+query I
+SELECT count(*) FROM reset_probe;
+----
+1000
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+# ---- case: reset_sirius_cache takes no arguments
+# The C++ case requires an error and checks no text. The text here is DuckDB's binder message for a
+# call that matches no overload.
+
+statement error
+CALL reset_sirius_cache('some-argument');
+----
+No function matches the given name and argument types
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0

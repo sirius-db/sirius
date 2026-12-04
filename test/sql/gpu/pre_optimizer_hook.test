@@ -1,0 +1,88 @@
+# name: test/sql/gpu/pre_optimizer_hook.test
+# description: the pre-optimizer hook leaves DuckDB's optimized plan unchanged on the shape of TPC-H q19
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/pre_optimizer_hook.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# DuckDB v2 derives the single-table restrictions implied by an OR-ed join condition itself. The hook used to
+# derive them as well, so every pushed restriction appeared twice. On TPC-H q19's shape the optimized plan with
+# GPU execution on must therefore be the plan DuckDB builds on its own.
+
+# ---- case: pre-optimizer hook - an OR-ed join condition is not derived twice
+
+statement ok
+CREATE TABLE part AS SELECT range AS p_partkey, 'Brand#' || CAST(range % 60 AS VARCHAR) AS p_brand, CASE range % 4 WHEN 0 THEN 'SM CASE' WHEN 1 THEN 'SM BOX' WHEN 2 THEN 'MED BAG' ELSE 'MED BOX' END AS p_container, (range % 50 + 1)::INTEGER AS p_size FROM range(20000);
+
+statement ok
+CREATE TABLE lineitem AS SELECT range % 20000 AS l_partkey, ((range % 50) + 1)::DECIMAL(15,2) AS l_quantity, ((range * 7919) % 100000)::DECIMAL(15,2) AS l_extendedprice, ((range % 11) / 100)::DECIMAL(15,2) AS l_discount FROM range(200000);
+
+statement ok
+CHECKPOINT;
+
+# The optimized logical plan with GPU execution on is the plan with GPU execution off: one label for the two
+# EXPLAIN texts. Equal texts also hold the same number of copies of the part-only restriction, which the C++ file
+# counts in both plans and requires to be equal.
+statement ok
+SET explain_output = 'optimized_only';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II nosort q19_1
+EXPLAIN SELECT sum(l_extendedprice * (1 - l_discount)) AS revenue FROM lineitem, part WHERE (p_partkey = l_partkey AND p_brand = 'Brand#41' AND p_container IN ('SM CASE', 'SM BOX') AND l_quantity >= 2 AND l_quantity <= 12 AND p_size BETWEEN 1 AND 5) OR (p_partkey = l_partkey AND p_brand = 'Brand#13' AND p_container IN ('MED BAG', 'MED BOX') AND l_quantity >= 14 AND l_quantity <= 24 AND p_size BETWEEN 1 AND 10)
+----
+
+endloop
+
+# DuckDB derives the part-only restriction by itself; the hook adds no second copy. The plan with GPU execution
+# on has the restriction at least once.
+statement ok
+SET gpu_execution = true;
+
+query II
+EXPLAIN SELECT sum(l_extendedprice * (1 - l_discount)) AS revenue FROM lineitem, part WHERE (p_partkey = l_partkey AND p_brand = 'Brand#41' AND p_container IN ('SM CASE', 'SM BOX') AND l_quantity >= 2 AND l_quantity <= 12 AND p_size BETWEEN 1 AND 5) OR (p_partkey = l_partkey AND p_brand = 'Brand#13' AND p_container IN ('MED BAG', 'MED BOX') AND l_quantity >= 14 AND l_quantity <= 24 AND p_size BETWEEN 1 AND 10)
+----
+logical_opt	<REGEX>:.*\(p_brand = 'Brand#41'\) OR \(p_brand = 'Brand#13'\).*
+
+statement ok
+RESET explain_output;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort q19_2
+SELECT sum(l_extendedprice * (1 - l_discount)) AS revenue FROM lineitem, part WHERE (p_partkey = l_partkey AND p_brand = 'Brand#41' AND p_container IN ('SM CASE', 'SM BOX') AND l_quantity >= 2 AND l_quantity <= 12 AND p_size BETWEEN 1 AND 5) OR (p_partkey = l_partkey AND p_brand = 'Brand#13' AND p_container IN ('MED BAG', 'MED BOX') AND l_quantity >= 14 AND l_quantity <= 24 AND p_size BETWEEN 1 AND 10)
+----
+
+endloop
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
