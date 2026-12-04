@@ -36,16 +36,16 @@ namespace {
 
 using namespace sirius::test::exchange_utils;
 
-/// Two ranks in one process, each with an exchange service over the loopback fabric.
-struct two_ranks {
+/// Two workers in one process, each with an exchange service over the loopback fabric.
+struct two_workers {
   loopback_hub hub{2};
   std::vector<std::unique_ptr<frame_ring>> rings;
   std::vector<std::unique_ptr<fabric>> fabrics;
   std::vector<std::shared_ptr<sirius::exchange::exchange_service>> services;
 
-  two_ranks()
+  two_workers()
   {
-    for (rank_t r = 0; r < 2; ++r) {
+    for (worker_t r = 0; r < 2; ++r) {
       rings.push_back(std::make_unique<frame_ring>(4, 64 * KiB));
       rings.push_back(std::make_unique<frame_ring>(8, 64 * KiB));
       fabrics.push_back(hub.attach(r, *rings[2 * r], *rings[2 * r + 1]));
@@ -53,14 +53,14 @@ struct two_ranks {
         *fabrics.back(), *rings[2 * r], *rings[2 * r + 1], *env().gpu, env().host));
     }
   }
-  ~two_ranks() { services.clear(); }
+  ~two_workers() { services.clear(); }
 };
 
 /// Records whether its stream was failed.
 struct recording : sirius::exchange::inbound {
   bool failed = false;
-  void on_batch(rank_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
-  void on_end(rank_t) override {}
+  void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
+  void on_end(worker_t) override {}
   void on_error(std::exception_ptr) override { failed = true; }
 };
 
@@ -116,7 +116,7 @@ TEST_CASE("a distributed session connects until a connect yields an exchange",
     ++connects;
     return std::shared_ptr<sirius::exchange::exchange_service>{};
   };
-  distributed_session::settings const wanted{.peers = {"a:1", "b:2"}, .rank = 1};
+  distributed_session::settings const wanted{.peers = {"a:1", "b:2"}, .worker = 1};
   CHECK(session.service(wanted, connect) == nullptr);
   CHECK(session.service(wanted, connect) == nullptr);
   CHECK(connects == 2);
@@ -140,10 +140,10 @@ TEST_CASE("a window that fails to begin without an exchange is only untied",
   session.fail_window_begin(7, std::make_exception_ptr(std::runtime_error("begin failed")));
 }
 
-TEST_CASE("a window that fails to begin aborts its query on every rank and retires it here",
+TEST_CASE("a window that fails to begin aborts its query on every worker and retires it here",
           "[exchange][distributed_session]")
 {
-  two_ranks c;
+  two_workers c;
   distributed_session session;
   session.set_service_for_testing(c.services[0]);
   auto const error = std::make_exception_ptr(std::runtime_error("begin failed"));
@@ -151,7 +151,7 @@ TEST_CASE("a window that fails to begin aborts its query on every rank and retir
   session.tie(5, 11);
   session.fail_window_begin(5, error);
   CHECK(session.query_of(5) == 0);
-  // Rank 1 waits on rank 0 in that query's all-gather; the abort ends the wait at once.
+  // Worker 1 waits on worker 0 in that query's all-gather; the abort ends the wait at once.
   auto const started = std::chrono::steady_clock::now();
   CHECK_THROWS_WITH(sirius::exchange::all_gather(*c.services[1],
                                                  sirius::exchange::make_stream_id(11, 1),
@@ -182,14 +182,14 @@ TEST_CASE(
 {
   sirius::operator_params params;
   params.exchange_peers        = {"a:1", "b:2"};
-  params.exchange_rank         = 1;
+  params.exchange_worker       = 1;
   params.exchange_host_staging = sirius::exchange::host_staging::always;
   auto const wanted            = distributed_session::settings::from(params);
   CHECK(wanted.peers == params.exchange_peers);
-  CHECK(wanted.rank == 1);
+  CHECK(wanted.worker == 1);
   CHECK(wanted.host_staging == sirius::exchange::host_staging::always);
 
-  two_ranks c;
+  two_workers c;
   distributed_session session;
   int connects       = 0;
   auto const connect = [&] {
@@ -206,7 +206,7 @@ TEST_CASE(
     return distributed_session::settings::from(other);
   };
   for (auto const& other : {changed([](auto& p) { p.exchange_peers.push_back("c:3"); }),
-                            changed([](auto& p) { p.exchange_rank = 0; }),
+                            changed([](auto& p) { p.exchange_worker = 0; }),
                             changed([](auto& p) {
                               p.exchange_host_staging = sirius::exchange::host_staging::never;
                             })}) {

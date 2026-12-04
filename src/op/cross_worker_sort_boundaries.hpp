@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <vector>
 
 namespace sirius::op {
 
@@ -33,6 +34,8 @@ struct sort_boundaries {
   std::size_t num_partitions = 1;
   //! num_partitions - 1 rows of the sort key columns; null for one partition.
   std::unique_ptr<cudf::table> table;
+  //! Fraction of rows equal to each boundary that precede it; empty means all zero.
+  std::vector<double> equal_key_fractions;
 };
 
 /**
@@ -42,9 +45,9 @@ struct sort_boundaries {
  * With one set, the operator's boundary task runs even with no input, since the other processes
  * wait for this one's part.
  */
-class cross_rank_sort_boundaries {
+class cross_worker_sort_boundaries {
  public:
-  virtual ~cross_rank_sort_boundaries() = default;
+  virtual ~cross_worker_sort_boundaries() = default;
 
   struct request {
     //! Evenly spaced key rows of this process's sorted sample; no columns with no input.

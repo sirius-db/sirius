@@ -9,10 +9,8 @@ target_sources(
   PRIVATE ../sirius-duckdb/src/profiler/profiler_functions.cpp
           c_api/config.cpp
           c_api/context.cpp
-          c_api/error.cpp
           c_api/object_store_config.cpp
           c_api/object_store_registry.cpp
-          c_api/plan.cpp
           c_api/version.cpp
           config.cpp
           config_loading.cpp

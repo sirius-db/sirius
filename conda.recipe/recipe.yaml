@@ -1,0 +1,317 @@
+schema_version: 1
+
+context:
+  version: "0.0.0"
+  # The source copy has no git history; give the DuckDB checkout the commit it
+  # was copied from, so the revision is recorded in the package, and DuckDB's
+  # build can read it.
+  record_duckdb_revision: |
+    record_duckdb_revision() {
+      local dir="$1"
+      if ! git -C "${RECIPE_DIR}/../${dir}" diff --quiet HEAD; then
+        echo "${dir} has local changes; its revision cannot be recorded" >&2
+        return 1
+      fi
+      duckdb_revision="$(git -C "${RECIPE_DIR}/../${dir}" rev-parse HEAD)"
+      git -C "${SRC_DIR}/${dir}" init -q
+      echo "${duckdb_revision}" > "$(git -C "${SRC_DIR}/${dir}" rev-parse --absolute-git-dir)/HEAD"
+      export DUCKDB_COMMIT="${duckdb_revision}"
+    }
+
+recipe:
+  name: sirius-packages
+  version: ${{ version }}
+
+source:
+  path: ..
+  # The checkout's git metadata is tens of GB; the vcpkg checkout is cloned by the static build.
+  filter:
+    exclude:
+      - .git
+      - .git/**
+      - "**/.git"
+      - bench/**
+      - docs/**
+      - experimental/**
+      - sirius-duckdb/vcpkg/**
+      - test/**
+      - test_datasets/**
+      - tools/**
+
+outputs:
+  - package:
+      name: libsirius
+    build:
+      number: 0
+      string: cuda${{ cuda_version }}_h${{ hash }}_${{ build_number }}
+      script:
+        - set -euo pipefail
+        - ${{ record_duckdb_revision }}
+        - record_duckdb_revision duckdb
+        - |
+          cmake -S "${SRC_DIR}" -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ cuda_archs }}" \
+            -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+            -DCMAKE_PREFIX_PATH="${PREFIX}" \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DSIRIUS_BUILD_SHARED=ON \
+            -DSIRIUS_BUILD_STATIC=OFF \
+            -DSIRIUS_BUILD_TESTS=OFF \
+            -DSIRIUS_DISTRIBUTION_DEFAULTS=ON
+        - cmake --build build --target sirius_library -j"${CPU_COUNT}"
+        - cmake --install build --component sirius_library
+      skip:
+        - not linux
+    requirements:
+      build:
+        - ${{ compiler('c') }}
+        - ${{ stdlib('c') }}
+        - ${{ compiler('cxx') }}
+        - clang 22.*
+        - cmake >=3.30.4
+        - cuda-nvcc
+        - git
+        - libclang 22.*
+        - meson
+        - ninja
+        - pkg-config
+        - rust
+        - unzip
+        - wget
+        - xxhash
+      host:
+        - cuda-version =${{ cuda_version }}
+        - cuda-cudart-dev
+        - cuda-nvml-dev
+        - cuda-nvrtc-dev
+        - libcurand-dev
+        - libcudf ${{ rapids_version }}.*
+        - libcuvs ${{ rapids_version }}.*
+        - libraft-headers ${{ rapids_version }}.*
+        - librmm ${{ rapids_version }}.*
+        - spdlog 1.*
+        - yaml-cpp
+        - libabseil
+        - libutf8proc
+        - croaring
+        - liburing
+        - openssl
+        - zlib
+        - asio
+        - tomlplusplus
+        - ucx =1.21.0
+      run:
+        - libcudf ${{ rapids_version }}.*
+        - libcuvs ${{ rapids_version }}.*
+        - librmm ${{ rapids_version }}.*
+      run_constraints:
+        - __cuda >=${{ cuda_version }}
+      run_exports:
+        - ${{ pin_subpackage('libsirius', upper_bound='x.x') }}
+    tests:
+      - package_contents:
+          lib:
+            - sirius
+          include:
+            - sirius-c/version.h
+      - script:
+          - set -euo pipefail
+          - test -f "${PREFIX}/include/sirius-c/version.h"
+          - test -f "${PREFIX}/lib/libsirius.so"
+          - grep -q 'sirius_DUCKDB_REVISION "[0-9a-f]\{40\}"' "${PREFIX}/lib/cmake/sirius/sirius-config.cmake"
+          - test "$(patchelf --print-rpath "${PREFIX}/lib/libsirius.so")" = '$ORIGIN'
+          - if ldd "${PREFIX}/lib/libsirius.so" | grep 'not found'; then exit 1; fi
+          - cmake -S tests/library-consumer -B tests/library-consumer/build -G Ninja -DCMAKE_PREFIX_PATH="${PREFIX}"
+          - cmake --build tests/library-consumer/build
+          - tests/library-consumer/build/sirius_consumer
+        files:
+          recipe:
+            - tests/library-consumer/
+        requirements:
+          run:
+            - ${{ compiler('cxx') }}
+            - cmake
+            - ninja
+            - patchelf
+
+  - package:
+      name: libsirius-static
+    build:
+      number: 0
+      string: cuda${{ cuda_version }}_h${{ hash }}_${{ build_number }}
+      script:
+        content:
+          - set -euo pipefail
+          - ${{ record_duckdb_revision }}
+          - |
+            case "$(uname -m)" in
+              x86_64) triplet=x64-linux-release ;;
+              aarch64) triplet=arm64-linux-release ;;
+              *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+            esac
+            wrapper="${SRC_DIR}/sirius-duckdb"
+            installed="${SRC_DIR}/vcpkg_installed/${triplet}"
+            dest="${PREFIX}/lib/sirius-static"
+          # The overlay port enumerates its source inputs with git.
+          - for repository in . cucascade substrait; do git -C "${SRC_DIR}/${repository}" init -q; done
+          - record_duckdb_revision sirius-duckdb/duckdb
+          # vcpkg's builtin baseline needs the history the source copy lacks.
+          - |
+            vcpkg_commit="$(sed -n 's/.*"builtin-baseline": *"\([0-9a-f]*\)".*/\1/p' "${wrapper}/vcpkg.json")"
+            vcpkg="${SRC_DIR}/../vcpkg-checkout"
+            rm -rf "${vcpkg}"
+            git clone --filter=blob:none https://github.com/microsoft/vcpkg.git "${vcpkg}"
+            git -C "${vcpkg}" checkout "${vcpkg_commit}"
+          # Conda's CUDA activation puts the toolkit's older CCCL ahead of the vcpkg one.
+          - |
+            for flags in CFLAGS CXXFLAGS CPPFLAGS; do
+              export "${flags}=$(printf '%s' "${!flags}" | sed -E 's# ?-I[^ ]*/targets/[^ ]*/include##g')"
+            done
+          - export VCPKG_CUDA_VERSION=${{ cuda_version }} VCPKG_CUDA_ARCHITECTURES="${{ cuda_archs }}" VCPKG_DISABLE_METRICS=1
+          - '"${vcpkg}/bootstrap-vcpkg.sh" -disableMetrics'
+          # The overlay `sirius` port builds this checkout with SIRIUS_BUILD_STATIC=ON.
+          - |
+            "${vcpkg}/vcpkg" install \
+              --x-manifest-root="${wrapper}" \
+              --x-install-root="${SRC_DIR}/vcpkg_installed" \
+              --overlay-ports="${wrapper}/vcpkg_ports" \
+              --overlay-triplets="${wrapper}/vcpkg_triplets" \
+              --triplet="${triplet}" \
+              --host-triplet="${triplet}" \
+              --clean-buildtrees-after-build
+          # Merge every static archive into one libsirius.a, except the CUDA toolkit
+          # libraries, which the consumer links from its own toolkit.
+          - mkdir -p "${dest}/lib/ucx" "${dest}/include" "${dest}/share/sirius"
+          - |
+            {
+              echo "CREATE ${dest}/lib/libsirius.a"
+              for archive in "${installed}"/lib/*.a; do
+                case "$(basename "${archive}")" in
+                  libcublas_static.a | libcublasLt_static.a | libcusolver_static.a | \
+                    libcusolver_lapack_static.a | libcusolver_metis_static.a | libcusparse_static.a | \
+                    libcurand_static.a | libculibos.a | libnvJitLink_static.a | libnvrtc_static.a | \
+                    libnvrtc-builtins_static.a) ;;
+                  *) echo "ADDLIB ${archive}" ;;
+                esac
+              done
+              printf 'SAVE\nEND\n'
+            } | "${AR}" -M
+            "${RANLIB}" "${dest}/lib/libsirius.a"
+          # Conda's CUDA packages lack culibos, which the cuBLAS and cuSOLVER static libraries need.
+          - cp "${installed}/lib/libculibos.a" "${dest}/lib/"
+          # UCX transports register from constructors, so the consumer links them whole.
+          - cp "${installed}"/lib/ucx/*.a "${dest}/lib/ucx/"
+          - cp -a "${installed}/include/sirius" "${installed}/include/sirius-c" "${dest}/include/"
+          - |
+            cp "${installed}"/share/sirius/{sirius-cuda-fatbin.ld,sirius-duckdb-revision.cmake,sirius-config-version.cmake} \
+              "${dest}/share/sirius/"
+            sed -e "s/@DUCKDB_REVISION@/${duckdb_revision}/" -e "s/@CUDA_VERSION@/${{ cuda_version }}/" \
+              "${RECIPE_DIR}/sirius-static-config.cmake.in" > "${dest}/share/sirius/sirius-config.cmake"
+          # Notices of the bundled dependencies, as installed by their vcpkg ports.
+          - |
+            for copyright in "${installed}"/share/*/copyright; do
+              port="$(dirname "${copyright}")"
+              licenses="${PREFIX}/share/licenses/libsirius-static/$(basename "${port}")"
+              mkdir -p "${licenses}"
+              cp "${copyright}" "${licenses}/"
+              if [ -d "${port}/third_party" ]; then cp -r "${port}/third_party/." "${licenses}/"; fi
+            done
+        env:
+          # Set it to reuse dependency builds, e.g. clear;files,/path/to/cache,readwrite
+          VCPKG_BINARY_SOURCES: ${{ env.get('VCPKG_BINARY_SOURCES', default='') }}
+      skip:
+        - not linux
+    requirements:
+      build:
+        - ${{ compiler('c') }}
+        - ${{ stdlib('c') }}
+        - ${{ compiler('cxx') }}
+        - autoconf
+        - automake
+        - bison
+        - clang 22.*
+        - cmake >=3.30.4
+        - cuda-cudart-dev
+        - cuda-nvcc
+        - cuda-nvml-dev
+        - cuda-nvrtc-dev
+        - flex
+        - git
+        - libclang 22.*
+        - libcurand-dev
+        - libnvjitlink-dev
+        - libtool
+        - make
+        - ninja
+        - patchelf
+        - pkg-config
+        - rust
+        - unzip
+        - wget
+        - zip
+      host:
+        - cuda-version =${{ cuda_version }}
+        - cuda-cudart-dev
+        - cuda-nvml-dev
+        - cuda-nvrtc-dev
+        - libcurand-dev
+        - libnvjitlink-dev
+      run_constraints:
+        - __cuda >=${{ cuda_version }}
+      # Everything is statically embedded or shipped inside the package.
+      ignore_run_exports:
+        from_package:
+          - ${{ compiler('c') }}
+          - ${{ compiler('cxx') }}
+        by_name:
+          - cuda-cudart
+          - cuda-nvrtc
+          - libcurand
+          - libnvjitlink
+    about:
+      # The archive also contains the nvCOMP and culibos NVIDIA libraries; the
+      # licenses of all bundled dependencies are in share/licenses.
+      license: Apache-2.0 AND MIT AND LicenseRef-NVIDIA-Proprietary
+    tests:
+      - script:
+          - set -euo pipefail
+          - root="${PREFIX}/lib/sirius-static"
+          - test -s "${root}/lib/libsirius.a"
+          - test -f "${root}/include/sirius-c/version.h"
+          - test -f "${root}/share/sirius/sirius-cuda-fatbin.ld"
+          - grep -q 'sirius_DUCKDB_REVISION "[0-9a-f]\{40\}"' "${root}/share/sirius/sirius-config.cmake"
+          # Everything but the CUDA toolkit and the UCX transports is merged into the one archive.
+          - test "$(ls "${root}/lib" | tr '\n' ' ')" = "libculibos.a libsirius.a ucx "
+          - test "$(ls "${root}/lib/ucx" | tr '\n' ' ')" = "libucm_cuda.a libuct_cma.a libuct_cuda.a "
+          - |
+            cmake -S tests/static-consumer -B tests/static-consumer/build -G Ninja \
+              -DCMAKE_PREFIX_PATH="${root}" -DCMAKE_CUDA_ARCHITECTURES=80
+          - cmake --build tests/static-consumer/build
+          - tests/static-consumer/build/sirius_static_consumer
+        files:
+          recipe:
+            - tests/static-consumer/
+        requirements:
+          run:
+            - ${{ compiler('cxx') }}
+            - ${{ stdlib('c') }}
+            - cmake >=3.30.4
+            - ninja
+            - cuda-version =${{ cuda_version }}
+            - cuda-nvcc
+            - cuda-cudart-static
+            - cuda-nvrtc-static
+            - cuda-nvml-dev
+            - libcublas-static
+            - libcurand-static
+            - libcusolver-static
+            - libcusparse-static
+            - libnvjitlink-static
+
+about:
+  homepage: https://github.com/sirius-db/sirius
+  repository: https://github.com/sirius-db/sirius
+  license: Apache-2.0
+  license_file: LICENSE
+  summary: GPU-native SQL engine library

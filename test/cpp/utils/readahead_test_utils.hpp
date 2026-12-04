@@ -93,12 +93,11 @@ struct test_scan : sirius::op::test_physical_operator {
 /// own, and a worker that is already gone hides everything a second start does.
 class single_scan_query {
  public:
-  single_scan_query()
+  explicit single_scan_query(sirius::query_id_t id = sirius::make_query_id(1))
   {
     auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(_ctx);
     _build.set_pipeline_source(*pipeline, *_scan);
-    auto const id = sirius::make_query_id(1);
-    _query        = std::make_unique<sirius::planner::query>(
+    _query = std::make_unique<sirius::planner::query>(
       std::vector<std::shared_ptr<sirius::pipeline::sirius_pipeline>>{pipeline},
       _telemetry->context(),
       id,
