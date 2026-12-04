@@ -196,9 +196,13 @@ nvlink_domain nvlink_domain_of(std::string const& bus_id)
     return out;
   }
   nvmlGpuFabricInfoV_t info{};
-  // Version 2 has every field read here, and CUDA 12's NVML has no version 3. Version 3 only
-  // appends a field, so a version 2 query fits the structure of either header.
+  // CUDA 12's NVML has no version 3, and later ones deprecate version 2. Either has every field
+  // read here: version 3 only appends one.
+#ifdef nvmlGpuFabricInfo_v3
+  info.version = nvmlGpuFabricInfo_v3;
+#else
   info.version = nvmlGpuFabricInfo_v2;
+#endif
   if (nvmlDeviceGetGpuFabricInfoV(device, &info) != NVML_SUCCESS ||
       info.state != NVML_GPU_FABRIC_STATE_COMPLETED || info.status != NVML_SUCCESS) {
     return out;
