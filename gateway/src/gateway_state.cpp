@@ -427,12 +427,15 @@ bool holds_credentials(std::string const& sql)
 
 gateway_state::gateway_state(duckdb::DatabaseInstance& db)
   : db_(db),
-    statements_(std::make_unique<statement_dispatcher>(
-      db, state_mutex_, [this](uint32_t index, std::string const& sql) {
-        std::string why;
-        auto const answer = control_call(index, sql, 2s, why);
-        return answer && answer->HasError() ? answer->GetError() : why;
-      }))
+    calls_(std::make_unique<worker_calls>(db,
+                                          state_mutex_,
+                                          [this](uint32_t index, std::string const& sql) {
+                                            std::string why;
+                                            auto const answer = control_call(index, sql, 2s, why);
+                                            return answer && answer->HasError() ? answer->GetError()
+                                                                                : why;
+                                          })),
+    dispatcher_(std::make_unique<statement_dispatcher>(*calls_))
 {
 }
 
@@ -777,7 +780,7 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     client_sink client{context};
     auto limits = run_settings_of(context);
     limits.cancel_sql.clear();  // the setup has no query number
-    auto const setup_done = statements_->send(workers_, setup, limits, &client);
+    auto const setup_done = calls_->send(workers_, setup, limits, &client);
     // A worker refused at connect (several GPUs, no fabric memory under 'require') answers at once
     // and never listens, so every other worker waits out its connect timeout: report the refusal.
     // A worker whose call the gateway cancelled (timeout, interrupt) is not the cause either.
@@ -1216,7 +1219,7 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
   if (q.attempts == 1) {
     run_outcome described;
     try {
-      described = statements_->describe(q, workers_, watch, !options_.sirius_extension.empty());
+      described = dispatcher_->describe(q, workers_, watch, !options_.sirius_extension.empty());
     } catch (...) {
       // Worker 0 may have GPU execution off still.
       std::lock_guard lock{state_mutex_};
@@ -1285,7 +1288,7 @@ verdict gateway_state::share_plan(query& q, chunk_sink& watch)
 run_outcome gateway_state::dispatch(query& q, chunk_sink& out)
 {
   try {
-    auto ran = statements_->run(q, workers_, out);
+    auto ran = dispatcher_->run(q, workers_, out);
     if (!ran.broken.empty()) {
       std::lock_guard lock{state_mutex_};
       fail_locked(ran.broken);
@@ -1613,7 +1616,7 @@ void gateway_state::check_workers(std::string const& sql,
     // As after a cancel that a worker ignores: a spawned worker's process is the gateway's own,
     // and one that does not answer would hold up the restart as well.
     if (workers_[index].pid > 0) { kill(workers_[index].pid, SIGKILL); }
-    if (running_) { statements_->cancel(*running_, workers_); }
+    if (running_) { dispatcher_->cancel(*running_, workers_); }
     return;
   }
 }

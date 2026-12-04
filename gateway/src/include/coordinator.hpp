@@ -84,20 +84,10 @@ class client_sink final : public chunk_sink {
   duckdb::ClientContext& context_;
 };
 
-/// How a query runs on the workers. This branch has one way; a dispatcher of stages is the
-/// follow-up, and changes nothing in a query's life.
-class dispatcher {
- public:
-  virtual ~dispatcher() = default;
-  /// Runs @p q on @p workers and waits for every worker's answer. @p out takes worker 0's result
-  /// once every worker has answered without an error. A closed @p out cancels the run.
-  virtual run_outcome run(query& q, std::vector<worker>& workers, chunk_sink& out) = 0;
-  /// Asks every worker that still runs @p q to stop; run() then returns as cancelled.
-  virtual void cancel(query const& q, std::vector<worker>& workers) = 0;
-};
-
-/// Sends the same statement to each worker, which plans it.
-class statement_dispatcher final : public dispatcher {
+/// The statements that go to the workers' first sessions, each worker's on a thread of its own,
+/// and the cancel of those still running. Every dispatcher sends through it, and so does the
+/// setup of the workers' sessions.
+class worker_calls {
  public:
   /// Runs a statement on a worker's second session, and does not wait long for it.
   /// @return Why it did not run or failed; empty if it ran.
@@ -105,22 +95,8 @@ class statement_dispatcher final : public dispatcher {
 
   /// @param workers_mutex Guards the workers' processes against the readers of their state.
   /// @param control Carries the cancel of a query by its number.
-  statement_dispatcher(duckdb::DatabaseInstance& db,
-                       std::mutex& workers_mutex,
-                       second_session control);
-  ~statement_dispatcher() override;
-
-  run_outcome run(query& q, std::vector<worker>& workers, chunk_sink& out) override;
-  void cancel(query const& q, std::vector<worker>& workers) override;
-
-  /// Asks worker 0 how it plans @p q, with @p q's describe statement on the session that
-  /// statements run on, and keeps the answer as @p q's description. Nothing runs. A describe that
-  /// fails, or returns no row, leaves no description. It is cancelled as a run is, with
-  /// quack_cancel: the call is no query that a number names.
-  /// @param watch The client's sink.
-  /// @param on_cpu The workers have Sirius, which would take the call for a query to run: GPU
-  ///        execution is off around it.
-  run_outcome describe(query& q, std::vector<worker>& workers, chunk_sink& watch, bool on_cpu);
+  worker_calls(duckdb::DatabaseInstance& db, std::mutex& workers_mutex, second_session control);
+  ~worker_calls();
 
   /// Runs @p statements on every worker, each worker's in order, workers in parallel. If @p watch
   /// is closed or the timeout passes, no worker starts another statement, and the cancel is sent
@@ -137,16 +113,12 @@ class statement_dispatcher final : public dispatcher {
     chunk_sink* watch,
     bool lazy                                     = false,
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now());
+  /// Starts the cancel of the send in progress, if there is one; it then returns as cancelled.
+  void cancel(std::vector<worker>& workers);
 
  private:
   struct calls;
   struct canceller;
-  /// Turns GPU execution on again on the first @p count workers, after a send that had it off.
-  /// A worker that cannot leaves @p ran broken.
-  void restore_gpu(std::vector<worker>& workers,
-                   std::size_t count,
-                   run_settings limits,
-                   run_outcome& ran);
   /// Under running_mutex_: starts the cancel of the calls that still run, once.
   void cancel_running(std::vector<worker>& workers);
 
@@ -158,6 +130,55 @@ class statement_dispatcher final : public dispatcher {
   /// The calls of the send in progress, or null.
   std::shared_ptr<calls> running_;
   std::vector<std::shared_ptr<canceller>> cancelling_;
+};
+
+/// How a query runs on the workers. This branch has one way; a dispatcher of stages is the
+/// follow-up, and changes nothing in a query's life. The gateway knows a dispatcher by this
+/// interface only.
+class dispatcher {
+ public:
+  virtual ~dispatcher() = default;
+  /// Before the run of a read whose plan the workers are to share: gets the description of that
+  /// plan and keeps it as @p q's. Nothing runs. No description is left if the call fails, or by
+  /// a dispatcher whose workers decide nothing that a description could carry.
+  /// @param watch The client's sink: closed, it cancels the call.
+  /// @param on_cpu The workers have Sirius, which would take the call for a query to run: GPU
+  ///        execution is off around it.
+  virtual run_outcome describe(query& q,
+                               std::vector<worker>& workers,
+                               chunk_sink& watch,
+                               bool on_cpu) = 0;
+  /// Runs @p q on @p workers and waits for every worker's answer. @p out takes worker 0's result
+  /// once every worker has answered without an error. A closed @p out cancels the run.
+  virtual run_outcome run(query& q, std::vector<worker>& workers, chunk_sink& out) = 0;
+  /// Asks every worker that still runs @p q to stop; run() then returns as cancelled.
+  virtual void cancel(query const& q, std::vector<worker>& workers) = 0;
+};
+
+/// Sends the same statement to each worker, which plans it.
+class statement_dispatcher final : public dispatcher {
+ public:
+  explicit statement_dispatcher(worker_calls& calls) : calls_(calls) {}
+
+  /// Asks worker 0 how it plans @p q, with @p q's describe statement on the session that
+  /// statements run on. It is cancelled as a run is, with quack_cancel: the call is no query
+  /// that a number names.
+  run_outcome describe(query& q,
+                       std::vector<worker>& workers,
+                       chunk_sink& watch,
+                       bool on_cpu) override;
+  run_outcome run(query& q, std::vector<worker>& workers, chunk_sink& out) override;
+  void cancel(query const& q, std::vector<worker>& workers) override;
+
+ private:
+  /// Turns GPU execution on again on the first @p count workers, after a send that had it off.
+  /// A worker that cannot leaves @p ran broken.
+  void restore_gpu(std::vector<worker>& workers,
+                   std::size_t count,
+                   run_settings limits,
+                   run_outcome& ran);
+
+  worker_calls& calls_;
 };
 
 /// One row of sirius_gateway_queries().

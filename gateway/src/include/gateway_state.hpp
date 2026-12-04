@@ -21,7 +21,8 @@ namespace sirius_gateway {
 
 struct query;
 class chunk_sink;
-class statement_dispatcher;
+class dispatcher;
+class worker_calls;
 
 /// Where the workers stand as a whole. Fail-stop: anything that may leave the workers out of step
 /// (a lost or killed worker, a broken exchange, a state change some workers missed) is `failed`,
@@ -404,8 +405,10 @@ class gateway_state {
   void auto_start_locked(duckdb::ClientContext& context);
 
   duckdb::DatabaseInstance& db_;
-  /// How a statement reaches the workers.
-  std::unique_ptr<statement_dispatcher> statements_;
+  /// The calls on the workers' first sessions: the dispatcher's, and the session setup's.
+  std::unique_ptr<worker_calls> calls_;
+  /// How a query runs on the workers.
+  std::unique_ptr<dispatcher> dispatcher_;
 
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;

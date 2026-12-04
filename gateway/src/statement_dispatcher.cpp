@@ -22,7 +22,7 @@ using namespace std::chrono_literals;
 
 /// One send's calls, shared with the threads that run them so a call the gateway gives up on can
 /// finish on its own.
-struct statement_dispatcher::calls {
+struct worker_calls::calls {
   struct call {
     std::shared_ptr<Connection> channel;
     std::vector<std::string> statements;
@@ -50,7 +50,7 @@ struct statement_dispatcher::calls {
 /// stop: the query's own cancel statement on the worker's second session, or quack_cancel on the
 /// first, which has no number. A cancel to a worker that does not answer blocks, so each worker
 /// has its own, apart from the send, which never waits on them for long.
-struct statement_dispatcher::canceller {
+struct worker_calls::canceller {
   std::shared_ptr<calls> shared;
   std::size_t index = 0;  // of the worker's call in shared->each
   std::string catalog;
@@ -65,7 +65,7 @@ struct statement_dispatcher::canceller {
                   std::shared_ptr<canceller> self);
 };
 
-void statement_dispatcher::calls::run(std::size_t index)
+void worker_calls::calls::run(std::size_t index)
 {
   auto& call = each[index];
   std::unique_ptr<duckdb::QueryResult> result;
@@ -95,9 +95,9 @@ void statement_dispatcher::calls::run(std::size_t index)
   changed.notify_all();
 }
 
-void statement_dispatcher::canceller::run(duckdb::DatabaseInstance& db,
-                                          second_session const& control,
-                                          std::shared_ptr<canceller> self)
+void worker_calls::canceller::run(duckdb::DatabaseInstance& db,
+                                  second_session const& control,
+                                  std::shared_ptr<canceller> self)
 {
   try {
     Connection admin{db};
@@ -129,14 +129,14 @@ void statement_dispatcher::canceller::run(duckdb::DatabaseInstance& db,
   self->finished_cv.notify_all();
 }
 
-statement_dispatcher::statement_dispatcher(duckdb::DatabaseInstance& db,
-                                           std::mutex& workers_mutex,
-                                           second_session control)
+worker_calls::worker_calls(duckdb::DatabaseInstance& db,
+                           std::mutex& workers_mutex,
+                           second_session control)
   : db_(db), workers_mutex_(workers_mutex), control_(std::move(control))
 {
 }
 
-statement_dispatcher::~statement_dispatcher() = default;
+worker_calls::~worker_calls() = default;
 
 run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, chunk_sink& out)
 {
@@ -153,12 +153,12 @@ run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, ch
   auto limits = q.settings;
   limits.cancel_sql =
     duckdb::StringUtil::Replace(limits.cancel_sql, "{query}", std::to_string(q.number));
-  auto ran = send(workers,
-                  std::vector<std::vector<std::string>>(workers.size(), statements),
-                  limits,
-                  &out,
-                  out.lazy(),
-                  q.started);
+  auto ran = calls_.send(workers,
+                         std::vector<std::vector<std::string>>(workers.size(), statements),
+                         limits,
+                         &out,
+                         out.lazy(),
+                         q.started);
   if (q.settings.on_cpu) { restore_gpu(workers, workers.size(), limits, ran); }
   bool const answered = std::none_of(
     ran.workers.begin(), ran.workers.end(), [](auto const& one) { return one.error.has_value(); });
@@ -185,7 +185,7 @@ void statement_dispatcher::restore_gpu(std::vector<worker>& workers,
   limits.timeout_s = std::max<uint64_t>(limits.grace_s, 1);
   std::vector<std::vector<std::string>> statements(workers.size());
   std::fill_n(statements.begin(), count, std::vector<std::string>{"SET gpu_execution = true"});
-  auto const restored = send(workers, statements, limits, nullptr);
+  auto const restored = calls_.send(workers, statements, limits, nullptr);
   for (uint32_t i = 0; i < restored.workers.size() && ran.broken.empty(); ++i) {
     if (!restored.workers[i].error) { continue; }
     ran.broken = "worker " + std::to_string(i) + " could not turn gpu_execution back on: " +
@@ -207,7 +207,7 @@ run_outcome statement_dispatcher::describe(query& q,
   // The cancel is quack_cancel: the call runs no query that a number could name.
   auto limits = q.settings;
   limits.cancel_sql.clear();
-  auto ran = send(workers, statements, limits, &watch, false, q.started);
+  auto ran = calls_.send(workers, statements, limits, &watch, false, q.started);
   if (on_cpu) { restore_gpu(workers, 1, limits, ran); }
   auto const& answer = ran.workers[0];
   if (answer.error || !answer.result) { return ran; }
@@ -222,11 +222,16 @@ run_outcome statement_dispatcher::describe(query& q,
 
 void statement_dispatcher::cancel(query const&, std::vector<worker>& workers)
 {
+  calls_.cancel(workers);
+}
+
+void worker_calls::cancel(std::vector<worker>& workers)
+{
   std::lock_guard lock{running_mutex_};
   cancel_running(workers);
 }
 
-void statement_dispatcher::cancel_running(std::vector<worker>& workers)
+void worker_calls::cancel_running(std::vector<worker>& workers)
 {
   if (!running_ || running_->cancel.exchange(true)) { return; }
   for (auto const& r : workers) {
@@ -240,12 +245,12 @@ void statement_dispatcher::cancel_running(std::vector<worker>& workers)
   }
 }
 
-run_outcome statement_dispatcher::send(std::vector<worker>& workers,
-                                       std::vector<std::vector<std::string>> const& statements,
-                                       run_settings const& settings,
-                                       chunk_sink* watch,
-                                       bool lazy,
-                                       steady_clock::time_point started)
+run_outcome worker_calls::send(std::vector<worker>& workers,
+                               std::vector<std::vector<std::string>> const& statements,
+                               run_settings const& settings,
+                               chunk_sink* watch,
+                               bool lazy,
+                               steady_clock::time_point started)
 {
   auto shared          = std::make_shared<calls>(workers.size());
   shared->each[0].lazy = lazy;
