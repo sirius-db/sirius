@@ -1,0 +1,188 @@
+# name: test/sql/gpu/single_join.test
+# description: correlated scalar subqueries (SINGLE joins) run on the GPU and equal DuckDB on the CPU, a correlated LIMIT falls back at plan time, several matches are an error
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/single_join.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# DuckDB flattens a correlated non-aggregate scalar subquery into a SINGLE join: a LEFT join that
+# keeps at most one build row per probe row. (A correlated aggregate such as max() lowers to a
+# plain LEFT join instead, so it does not exercise SINGLE.)
+
+# sj_a, sj_b (cases 1 and 3): k in {0, 1, 2}; the build only has keys 0 and 1, so a third of the
+# probe rows have no match.
+statement ok
+CREATE TABLE sj_a AS SELECT i::INTEGER id, (i % 3)::INTEGER k FROM range(12) r(i);
+
+statement ok
+CREATE TABLE sj_b AS SELECT i::INTEGER k, (i * 10 + 5)::INTEGER v FROM range(2) r(i);
+
+# sj_an, sj_bn (case 2): NULL keys on both sides.
+statement ok
+CREATE TABLE sj_an AS SELECT i::INTEGER id, CASE WHEN i % 4 = 3 THEN NULL ELSE (i % 3)::INTEGER END k FROM range(12) r(i);
+
+statement ok
+CREATE TABLE sj_bn (k INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO sj_bn VALUES (0, 10), (1, 20), (NULL, 99);
+
+# sj_dup (case 3): k = 0 matches two build rows (v = 5 and 25); k = 1 matches one.
+statement ok
+CREATE TABLE sj_dup AS SELECT (i % 2)::INTEGER k, (i * 10 + 5)::INTEGER v FROM range(3) r(i);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: single join - correlated scalar subquery runs on the GPU
+
+# As a column, some rows unmatched.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort corr_1
+SELECT a.id, (SELECT b.v FROM sj_b b WHERE b.k = a.k) v FROM sj_a a;
+----
+
+endloop
+
+# With LIMIT 1 falls back: the correlated LIMIT decorrelates through a window.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT a.id, (SELECT b.v FROM sj_b b WHERE b.k = a.k LIMIT 1) v FROM sj_a a;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort corr_fb_1
+SELECT a.id, (SELECT b.v FROM sj_b b WHERE b.k = a.k LIMIT 1) v FROM sj_a a;
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort corr_fb_1
+SELECT a.id, (SELECT b.v FROM sj_b b WHERE b.k = a.k LIMIT 1) v FROM sj_a a;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# corr_2: in a predicate. corr_3: in an expression with the NULL default.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort corr_2
+SELECT a.id FROM sj_a a WHERE (SELECT b.v FROM sj_b b WHERE b.k = a.k) > 10;
+----
+
+query II rowsort corr_3
+SELECT a.id, coalesce((SELECT b.v FROM sj_b b WHERE b.k = a.k), -1) v FROM sj_a a;
+----
+
+endloop
+
+# ---- case: single join - NULL keys
+
+# nullkey_1: = never matches a NULL key. nullkey_2: IS NOT DISTINCT FROM matches NULL to NULL.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort nullkey_1
+SELECT a.id, (SELECT b.v FROM sj_bn b WHERE b.k = a.k) v FROM sj_an a;
+----
+
+query II rowsort nullkey_2
+SELECT a.id, (SELECT b.v FROM sj_bn b WHERE b.k IS NOT DISTINCT FROM a.k) v FROM sj_an a;
+----
+
+endloop
+
+# ---- case: single join - a probe row with several matches
+
+# Is an error on the GPU as on the CPU. With fallback off the text is the GPU's own.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+statement error
+SELECT a.id, (SELECT b.v FROM sj_dup b WHERE b.k = a.k) v FROM sj_a a;
+----
+More than one row returned by a subquery
+
+endloop
+
+# The C++ fixture leaves enable_duckdb_fallback on: the GPU fails, DuckDB runs the statement again,
+# and the statement still fails with this text.
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT a.id, (SELECT b.v FROM sj_dup b WHERE b.k = a.k) v FROM sj_a a;
+----
+More than one row returned by a subquery
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+# Keeps one match when scalar_subquery_error_on_multiple_rows is off.
+# Which match is kept is unspecified on either engine; compare only what is determined.
+statement ok
+SET scalar_subquery_error_on_multiple_rows = false;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort dup_1
+SELECT a.id, (SELECT b.v FROM sj_dup b WHERE b.k = a.k) IS NOT NULL m FROM sj_a a;
+----
+
+endloop
+
+statement ok
+SET scalar_subquery_error_on_multiple_rows = true;
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0

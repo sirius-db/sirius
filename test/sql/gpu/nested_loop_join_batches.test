@@ -1,0 +1,102 @@
+# name: test/sql/gpu/nested_loop_join_batches.test
+# description: nested loop joins whose inputs reach the join in several batches run on the GPU and equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/nested_loop_join_batches.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# ---- case: nested loop join - inputs split into several batches match the CPU
+
+# l holds 0..17999 and r the even numbers below 18000, in small row groups. r is the smaller side, so
+# DuckDB keeps SEMI and ANTI instead of flipping them to RIGHT_SEMI and RIGHT_ANTI.
+statement ok
+COPY (SELECT i::INTEGER x FROM range(18000) t(i)) TO '{TEST_DIR}/nested_loop_join_batches_l.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 4096);
+
+statement ok
+COPY (SELECT (2 * i)::INTEGER y FROM range(9000) t(i)) TO '{TEST_DIR}/nested_loop_join_batches_r.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+
+statement ok
+CREATE VIEW l AS SELECT * FROM read_parquet('{TEST_DIR}/nested_loop_join_batches_l.parquet');
+
+statement ok
+CREATE VIEW r AS SELECT * FROM read_parquet('{TEST_DIR}/nested_loop_join_batches_r.parquet');
+
+# With 16 KiB scan and CONCAT targets, each side spans several batches unless CONCAT folds it.
+statement ok
+SET scan_task_batch_size = 16384;
+
+statement ok
+SET concat_batch_bytes = 16384;
+
+# In the band condition each x matches the one even y among x and x + 1, except x = 17999.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# INNER
+query III rowsort nlj_1
+SELECT count(*), sum(x), sum(y) FROM l JOIN r ON l.x <= r.y AND r.y <= l.x + 1;
+----
+
+# LEFT
+query III rowsort nlj_2
+SELECT count(*), count(y), sum(x) FROM l LEFT JOIN r ON l.x <= r.y AND r.y <= l.x + 1;
+----
+
+# RIGHT
+query III rowsort nlj_3
+SELECT count(*), count(x), sum(y) FROM l RIGHT JOIN r ON l.x <= r.y AND r.y <= l.x + 1;
+----
+
+# FULL OUTER
+query III rowsort nlj_4
+SELECT count(*), count(x), count(y) FROM l FULL OUTER JOIN r ON l.x <= r.y AND r.y <= l.x + 1;
+----
+
+# SEMI
+query II rowsort nlj_5
+SELECT count(*), sum(x) FROM l SEMI JOIN r ON l.x < r.y;
+----
+
+# ANTI
+query II rowsort nlj_6
+SELECT count(*), sum(x) FROM l ANTI JOIN r ON l.x < r.y;
+----
+
+endloop
+
+statement ok
+RESET concat_batch_bytes;
+
+statement ok
+RESET scan_task_batch_size;
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
