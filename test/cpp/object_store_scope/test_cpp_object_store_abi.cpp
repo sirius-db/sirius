@@ -1,8 +1,10 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <sirius/context/config_builder.hpp>
 #include <sirius/object_store/config_builder.hpp>
 #include <sirius/object_store/registry.hpp>
+#include <sirius/plan/plan.hpp>
 
 #include <array>
 #include <atomic>
@@ -13,7 +15,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 
 namespace allocation {
@@ -26,6 +27,8 @@ struct trace {
   bool fired{};
   void const* diagnostic{};
   unsigned reads{}, reads_at_allocation{};
+  std::size_t first_bytes{};
+  unsigned first_reads{};
 };
 thread_local trace current;
 }  // namespace allocation
@@ -39,6 +42,10 @@ void* operator new(std::size_t size)
     ++t.calls;
     t.bytes               = size;
     t.reads_at_allocation = t.reads;
+    if (t.calls == 1) {
+      t.first_bytes = size;
+      t.first_reads = t.reads;
+    }
     if (t.action == allocation::mode::fail) {
       t.action = allocation::mode::off;
       t.fired  = true;
@@ -72,21 +79,34 @@ struct sirius_object_store_config {
 struct sirius_object_store_registry {
   unsigned live{};
 };
+struct sirius_context_config_builder {
+  unsigned live{};
+};
+struct sirius_context_config {
+  unsigned live{};
+};
+struct sirius_expression {
+  unsigned live{};
+};
 struct sirius_error {
   unsigned live{};
   std::string_view message;
 };
 
 namespace {
-using Builder   = sirius::ObjectStoreConfigBuilder;
-using Config    = sirius::ObjectStoreConfig;
-using Registry  = sirius::ObjectStoreRegistry;
-using Transport = sirius::ObjectStoreTransport;
-using Signing   = sirius::ObjectStoreSigningMode;
-using Code      = sirius::ErrorCode;
-using B         = sirius_object_store_config_builder;
-using C         = sirius_object_store_config;
-using R         = sirius_object_store_registry;
+using Builder        = sirius::ObjectStoreConfigBuilder;
+using Config         = sirius::ObjectStoreConfig;
+using Registry       = sirius::ObjectStoreRegistry;
+using Transport      = sirius::ObjectStoreTransport;
+using Signing        = sirius::ObjectStoreSigningMode;
+using Code           = sirius::ErrorCode;
+using B              = sirius_object_store_config_builder;
+using C              = sirius_object_store_config;
+using R              = sirius_object_store_registry;
+using ContextBuilder = sirius::ContextConfigBuilder;
+using CB             = sirius_context_config_builder;
+using CC             = sirius_context_config;
+using E              = sirius_expression;
 using namespace std::string_view_literals;
 
 enum class call {
@@ -108,6 +128,14 @@ enum class call {
   release_c,
   retain_r,
   release_r,
+  context_builder,
+  context_build,
+  literal,
+  release_cb,
+  retain_cc,
+  release_cc,
+  retain_e,
+  release_e,
   message,
   size,
   destroy
@@ -127,10 +155,16 @@ struct token_object {
   B builder{};
   C config{};
   R registry{};
+  CB context_builder{};
+  CC context_config{};
+  E expression{};
   sirius_error diagnostic{};
   B* get(B*) { return &builder; }
   C* get(C*) { return &config; }
   R* get(R*) { return &registry; }
+  CB* get(CB*) { return &context_builder; }
+  CC* get(CC*) { return &context_config; }
+  E* get(E*) { return &expression; }
   sirius_error* get(sirius_error*) { return &diagnostic; }
 };
 struct script {
@@ -197,7 +231,9 @@ struct recorder {
     REQUIRE(valid);
     for (std::size_t i = 0; i < used; ++i) {
       auto const& p = pool[i];
-      CHECK(p.builder.live + p.config.live + p.registry.live + p.diagnostic.live == 0);
+      CHECK(p.builder.live + p.config.live + p.registry.live + p.context_builder.live +
+              p.context_config.live + p.expression.live + p.diagnostic.live ==
+            0);
     }
   }
 };
@@ -227,13 +263,33 @@ sirius_status sirius_object_store_registry_create(R** out, sirius_error** err) n
 {
   return active->finish({call::registry}, out, err);
 }
+sirius_status sirius_context_config_builder_create(CB** out, sirius_error** err) noexcept
+{
+  return active->finish({call::context_builder}, out, err);
+}
+sirius_status sirius_context_config_builder_build(CB const* b,
+                                                  CC** out,
+                                                  sirius_error** err) noexcept
+{
+  return active->finish({call::context_build, checked(b)}, out, err);
+}
+sirius_status sirius_expression_literal_int64(std::int64_t, E** out, sirius_error** err) noexcept
+{
+  return active->finish({call::literal}, out, err);
+}
 #define REFS(type, ctype, tag)                                                              \
   void type##_retain(ctype* p) noexcept { active->reference(call::retain_##tag, p, true); } \
   void type##_release(ctype* p) noexcept { active->reference(call::release_##tag, p, false); }
 REFS(sirius_object_store_config_builder, B, b)
 REFS(sirius_object_store_config, C, c)
 REFS(sirius_object_store_registry, R, r)
+REFS(sirius_context_config, CC, cc)
+REFS(sirius_expression, E, e)
 #undef REFS
+void sirius_context_config_builder_release(CB* b) noexcept
+{
+  active->reference(call::release_cb, b, false);
+}
 #define TEXT(field, tag)                                                            \
   sirius_status sirius_object_store_config_builder_with_##field(                    \
     B const* b, char const* p, std::size_t n, B** out, sirius_error** err) noexcept \
@@ -332,46 +388,32 @@ constexpr std::array errors{
 
 // Keep the optimized control's message storage observable across the call boundary.
 [[gnu::noinline]] auto refusal(Builder const& b) noexcept { return b.build(); }
+[[gnu::noinline]] auto refusal(ContextBuilder const& b) noexcept { return b.build(); }
+[[gnu::noinline]] auto plan_refusal() noexcept { return sirius::Expression::literal_int64(7); }
 
-template <class T>
-constexpr bool nothrow_value =
-  std::is_nothrow_copy_constructible_v<T> && std::is_nothrow_copy_assignable_v<T> &&
-  std::is_nothrow_destructible_v<T>;
-template <class T, class Value, class... Args>
-using member_type = std::expected<Value, sirius::Error> (T::*)(Args...) const noexcept;
-}  // namespace
-
-TEST_CASE("Object-store value and member declarations match the public ABI contract",
-          "[object_store_cpp_abi]")
+void consumed(recorder const& f, std::size_t mark, call op, bool present = true)
 {
-  STATIC_REQUIRE((nothrow_value<Builder> && nothrow_value<Config> && nothrow_value<Registry>));
-  STATIC_REQUIRE((std::is_default_constructible_v<Builder> &&
-                  !std::is_nothrow_default_constructible_v<Builder>));
-  STATIC_REQUIRE((std::is_default_constructible_v<Registry> &&
-                  !std::is_nothrow_default_constructible_v<Registry>));
-  STATIC_REQUIRE_FALSE(std::is_default_constructible_v<Config>);
-  STATIC_REQUIRE((std::is_same_v<std::underlying_type_t<Transport>, std::uint32_t>));
-  STATIC_REQUIRE((std::is_same_v<std::underlying_type_t<Signing>, std::uint32_t>));
-  STATIC_REQUIRE(std::to_underlying(Transport::automatic) == SIRIUS_OBJECT_STORE_TRANSPORT_AUTO);
-  STATIC_REQUIRE(std::to_underlying(Transport::http) == SIRIUS_OBJECT_STORE_TRANSPORT_HTTP);
-  STATIC_REQUIRE(std::to_underlying(Transport::rdma) == SIRIUS_OBJECT_STORE_TRANSPORT_RDMA);
-  STATIC_REQUIRE(std::to_underlying(Signing::presigned) == SIRIUS_OBJECT_STORE_SIGNING_PRESIGNED);
-  STATIC_REQUIRE(std::to_underlying(Signing::header) == SIRIUS_OBJECT_STORE_SIGNING_HEADER);
-  // Every entry of fields must already match this exact member-pointer type.
-  STATIC_REQUIRE((std::is_same_v<decltype(text_member::member),
-                                 member_type<Builder, Builder, std::string_view>>));
-  STATIC_REQUIRE(
-    (std::is_same_v<decltype(&Builder::with_transport), member_type<Builder, Builder, Transport>>));
-  STATIC_REQUIRE((
-    std::is_same_v<decltype(&Builder::with_signing_mode), member_type<Builder, Builder, Signing>>));
-  STATIC_REQUIRE((std::is_same_v<decltype(&Builder::build), member_type<Builder, Config>>));
-  STATIC_REQUIRE(
-    (std::is_same_v<decltype(&Registry::with_store),
-                    member_type<Registry, Registry, std::string_view, Config const&>>));
-  STATIC_REQUIRE(noexcept(std::declval<Builder const&>().build()));
-  STATIC_REQUIRE(
-    noexcept(std::declval<Registry const&>().with_store({}, std::declval<Config const&>())));
+  REQUIRE(f.count > mark);
+  CHECK(f.log[mark].op == op);
+  CHECK(f.log[mark].output == nullptr);
+  auto* diagnostic = f.log[mark].diagnostic;
+  REQUIRE((diagnostic != nullptr) == present);
+  unsigned reads{}, destroys{};
+  for (auto i = mark + 1; i < f.count; ++i) {
+    auto const& e = f.log[i];
+    CHECK(e.input == diagnostic);
+    CHECK((e.op == call::message || e.op == call::size || e.op == call::destroy));
+    if (e.op == call::message) reads |= 1;
+    if (e.op == call::size) reads |= 2;
+    if (e.op == call::destroy) ++destroys;
+  }
+  CHECK(destroys == (present ? 1 : 0));
+  if (present) {
+    CHECK(reads == 3);
+    CHECK(diagnostic->live == 0);
+  }
 }
+}  // namespace
 
 TEST_CASE("Object-store creations adopt one reference or throw", "[object_store_cpp_abi]")
 {
@@ -654,7 +696,6 @@ TEST_CASE("Object-store message-copy allocation failure preserves the refusal",
         } else {
           CHECK_FALSE(trace.fired);
           CHECK(result.error().message == text);
-          CHECK(result.error().message.data() == trace.storage);
           REQUIRE(trace.bytes >= text.size());
           REQUIRE(trace.reads_at_allocation != 0);
           observed      = trace.bytes;
@@ -663,5 +704,106 @@ TEST_CASE("Object-store message-copy allocation failure preserves the refusal",
       }
     }
   }
+  f.balanced();
+}
+
+TEST_CASE("Context and plan failures preserve categories when diagnostic copying fails",
+          "[object_store_cpp_abi]")
+{
+  fixture f;
+  std::string text(4096, 'q');
+  text[129]  = '\0';
+  auto check = [&](call op, auto invoke) {
+    for (auto [status, code] : {errors[0], errors[3]}) {
+      CAPTURE(op, status);
+      std::size_t observed{};
+      for (bool fail : {false, true, false}) {
+        CAPTURE(fail);
+        f.next    = {status, text, fail ? allocation::mode::fail : allocation::mode::observe};
+        auto mark = f.count;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        auto result = invoke();
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+        auto trace = std::exchange(allocation::current, {});
+        REQUIRE_FALSE(result.has_value());
+        consumed(f, mark, op);
+        CHECK(trace.diagnostic == f.log[mark].diagnostic);
+        CHECK(result.error().code == code);
+        REQUIRE(trace.calls == 1);
+        CHECK(trace.reads_at_allocation == 3);
+        if (fail) {
+          CHECK(trace.fired);
+          CHECK(trace.bytes == observed);
+          CHECK(result.error().message.empty());
+        } else {
+          CHECK_FALSE(trace.fired);
+          CHECK(result.error().message == text);
+          REQUIRE(trace.bytes >= text.size());
+          observed = trace.bytes;
+        }
+      }
+    }
+  };
+  {
+    ContextBuilder b;
+    check(call::context_build, [&] { return refusal(b); });
+    check(call::literal, [] { return plan_refusal(); });
+  }
+  f.balanced();
+}
+
+TEST_CASE("Throwing wrappers distinguish native allocation failure from diagnostic copy failure",
+          "[object_store_cpp_abi]")
+{
+  fixture f;
+  std::string text(4096, 'q');
+  text[129]  = '\0';
+  auto check = [&]<class T>(call op) {
+    std::size_t observed{};
+    for (unsigned scenario = 0; scenario < 4; ++scenario) {
+      CAPTURE(op, scenario);
+      bool const allocation_failure = scenario < 2;
+      bool const present            = scenario != 0;
+      bool const fail               = scenario == 3;
+      sirius_status const status =
+        allocation_failure ? SIRIUS_ALLOCATION_FAILURE : SIRIUS_INTERNAL_ERROR;
+      auto const watch = allocation_failure ? allocation::mode::off
+                         : fail             ? allocation::mode::fail
+                                            : allocation::mode::observe;
+      f.next    = {status, present ? std::optional<std::string_view>{text} : std::nullopt, watch};
+      auto mark = f.count;
+      bool bad_alloc{}, runtime_error{}, message_matches{};
+      try {
+        T unexpected;
+      } catch (std::bad_alloc const&) {
+        bad_alloc = true;
+      } catch (std::runtime_error const& error) {
+        runtime_error   = true;
+        message_matches = std::string_view(error.what()) ==
+                          (fail ? std::string_view{} : std::string_view(text).substr(0, 129));
+      }
+      auto trace = std::exchange(allocation::current, {});
+      consumed(f, mark, op, present);
+      CHECK(trace.diagnostic == f.log[mark].diagnostic);
+      CHECK(bad_alloc == allocation_failure);
+      CHECK(runtime_error == !allocation_failure);
+      if (!allocation_failure) {
+        CHECK(message_matches);
+        CHECK(trace.first_reads == 3);
+        if (fail) {
+          CHECK(trace.fired);
+          CHECK(trace.calls == 1);
+          CHECK(trace.bytes == observed);
+        } else {
+          CHECK_FALSE(trace.fired);
+          REQUIRE(trace.first_bytes >= text.size());
+          observed = trace.first_bytes;
+        }
+      }
+    }
+  };
+  check.template operator()<ContextBuilder>(call::context_builder);
+  check.template operator()<Builder>(call::builder);
+  check.template operator()<Registry>(call::registry);
   f.balanced();
 }

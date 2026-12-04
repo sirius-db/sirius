@@ -7,6 +7,7 @@
 #include <sirius/object_store/registry.hpp>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <latch>
@@ -271,6 +272,51 @@ TEST_CASE("Workers use shared object-store values after the main owners are gone
   start.count_down();
   for (auto& t : workers)
     t.join();
+  for (bool result : ok)
+    CHECK(result);
+}
+
+TEST_CASE("Workers concurrently use the same const object-store wrappers", "[object_store_cpp]")
+{
+  auto const b     = ready();
+  auto const built = b.build();
+  REQUIRE(built.has_value());
+  Config const& c = *built;
+  Registry const r;
+  std::array<bool, 4> ok{};
+  std::latch start(static_cast<std::ptrdiff_t>(ok.size() + 1));
+  std::array<std::jthread, 4> workers;
+  std::size_t launched{};
+  try {
+    for (; launched < workers.size(); ++launched) {
+      auto const i = launched;
+      workers[i]   = std::jthread([&, i] {
+        start.arrive_and_wait();
+        try {
+          bool valid = true;
+          for (unsigned iteration = 0; iteration < 16; ++iteration) {
+            auto builder_copy  = b;
+            auto config_copy   = c;
+            auto registry_copy = r;
+            auto next          = b.with_region("shared-worker");
+            auto config        = b.build();
+            auto child         = r.with_store("s3://bucket/shared/", c);
+            valid = valid && next && next->build() && config && child && builder_copy.build() &&
+                    registry_copy.with_store({}, config_copy);
+          }
+          ok[i] = valid;
+        } catch (...) {
+          ok[i] = false;
+        }
+      });
+    }
+  } catch (...) {
+    start.count_down(static_cast<std::ptrdiff_t>(workers.size() - launched + 1));
+    throw;
+  }
+  start.arrive_and_wait();
+  for (auto& worker : workers)
+    worker.join();
   for (bool result : ok)
     CHECK(result);
 }
