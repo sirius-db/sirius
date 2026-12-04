@@ -18,8 +18,11 @@
 #include "compression/spill_compression.hpp"
 #include "log/level.hpp"
 #include "log/sink.hpp"
+#include "op/sirius_physical_streaming_sink.hpp"
+#include "op/sirius_physical_streaming_source.hpp"
 #include "sirius/ffi.hpp"
 #include "sirius_context.hpp"
+#include "sirius_engine.hpp"
 #include "util/env_guard.hpp"
 #include "utils/log_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
@@ -2920,6 +2923,74 @@ TEST_CASE("failed initialization releases a newly installed converter registry",
   root["sirius"]["executor"]["scan_manager"]["uring_n_reactors"] = 1;
   root["sirius"]["executor"]["downgrade"]["copy_chunk_bytes"]    = "1Gi";
   REQUIRE_NOTHROW(engine.initialize(sirius::parsed_sirius_config::from_node(root)));
+}
+
+TEST_CASE("Native execution windows retire and recover on one runtime without a connection",
+          "[sirius][query_lifecycle][native_window][isolated_context]")
+{
+  using window = duckdb::SiriusContext::ExecutionWindow;
+  duckdb::SiriusContext runtime;
+  runtime.initialize(sirius::parsed_sirius_config::from_file(config_fixture("minimal.yaml")));
+  auto& registry = runtime.get_query_lifecycle_registry();
+
+  // Fail after the gate and repository exist, before task-creator registration.
+  std::optional<sirius::query_id_t> failed_id;
+  runtime.window_repository_hook_for_testing = [&](sirius::query_id_t id) {
+    failed_id = id;
+    throw std::runtime_error("partial native begin");
+  };
+  REQUIRE_THROWS_WITH(window(runtime, "partial"),
+                      Catch::Matchers::ContainsSubstring("partial native begin"));
+  REQUIRE(failed_id.has_value());
+  CHECK_FALSE(registry.accepts_work(*failed_id));
+  CHECK_FALSE(runtime.get_data_repository_manager(*failed_id));
+  CHECK_FALSE(runtime.window_completion(*failed_id));
+  CHECK(runtime.admission_counts().active_queries == 0);
+  runtime.window_repository_hook_for_testing = {};
+
+  REQUIRE_THROWS_AS(window(runtime, "cancelled", [] { return true; }), duckdb::InterruptException);
+  std::optional<sirius::query_id_t> first_id;
+  {
+    window first(runtime, "first");
+    first_id = first.query_id();
+    CHECK(registry.accepts_work(*first_id));
+    REQUIRE(runtime.get_data_repository_manager(*first_id));
+    auto completion = runtime.window_completion(*first_id);
+    REQUIRE(completion);
+    first.finish();
+    CHECK(first.lease_release().state == window::lease_release_state::released);
+    CHECK_FALSE(runtime.get_data_repository_manager(*first_id));
+    CHECK_FALSE(registry.accepts_work(*first_id));
+    CHECK(runtime.window_completion(*first_id) == completion);
+    REQUIRE(runtime.admission_counts().active_queries == 0);
+    {
+      window second(runtime, "second");
+      REQUIRE(second.query_id() != first.query_id());
+      CHECK(runtime.window_completion(second.query_id()) != completion);
+      // Drive an already-closed input to EOS with no connection or DuckDB result collector.
+      duckdb::vector<sirius::logical_type> schema{
+        sirius::logical_type::make(sirius::type_id::INTEGER)};
+      auto source = duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(
+        schema,
+        0,
+        std::make_shared<cucascade::shared_data_repository>(),
+        std::set<sirius::exec::sender_id_t>{0});
+      source->close_input(0);
+      auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
+        schema, 0, std::make_shared<cucascade::shared_data_repository>());
+      sink->children.push_back(std::move(source));
+      auto options =
+        std::make_shared<const sirius::operator_params>(runtime.get_config().get_operator_params());
+      sirius::sirius_engine engine(second.query_id(), {runtime, options, {}});
+      engine.initialize_internal(*sink);
+      engine.execute();
+      CHECK(sink->drained());
+      // Destructor-only retirement must also release the sole slot.
+    }
+    CHECK(runtime.admission_counts().active_queries == 0);
+    first.finish();
+  }
+  CHECK_FALSE(runtime.window_completion(*first_id));
 }
 
 TEST_CASE("Sirius query options stay local and snapshots remain immutable",
