@@ -24,6 +24,12 @@ fixture or on a path that ends in another keep local paths, and are not for that
       The same files, with a.parquet listed a second time at data sequence 1. The delete applies
       to that entry and not to the one at sequence 3, which deletes kept by path cannot serve.
 
+  position_order_uri (V2)
+      The files of position_order, each named as a `file:` URI by its manifest and by the
+      delete. The names equal the paths, so the answer is the same 13 rows. A reader that keeps
+      the paths without the scheme and looks the names up with it loses a.parquet, which is
+      newer than the delete, and returns 11.
+
   vector_order (V3)
       The data file and deletion vector of iceberg_v3_deletion_vector, with the data file at
       data sequence 2 and the vector at 1. The vector does not apply: 5 rows, not 3.
@@ -98,6 +104,12 @@ fixture or on a path that ends in another keep local paths, and are not for that
       second name then holds "//", which the path a `file:` URI names does not: neither path
       ends in the other. The vector's entry holds the size of its Puffin file, so the vector is
       read when the scan runs and not while it is planned. 8 rows, and 5 for `count > 100`.
+
+  position_spelled, vector_spelled (V2, V3)
+      One data file of five rows and a delete of its rows 1 and 3 that names it with "file://"
+      before the path the manifest writes. A name is a data file's when the two are equal, as
+      the specification says and as DuckDB compares them, so the delete names no data file: 5
+      rows. A reader that compares the two without the scheme returns 3.
 
   vector_partition, vector_partition_same (V3)
       The data file and deletion vector of iceberg_v3_deletion_vector under a spec that
@@ -361,6 +373,43 @@ def position_order_tables(out):
         "8d2b6a4c-1e3f-4b7a-9c5d-2f4e6a8b0c13",
         data + [earlier],
     )
+    # position_order_uri
+    uris = copy.deepcopy(data)
+    for listed, (name, *_) in zip(uris, files):
+        listed["data_file"]["file_path"] = f"file://{root / 'data' / name}.parquet"
+    named = root / "data" / "pos-delete-uri.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "file_path": [
+                    f"file://{root / 'data' / name}.parquet"
+                    for name, _, _, positions in files
+                    for _ in positions
+                ],
+                "pos": deleted_positions,
+            },
+            schema=delete_schema,
+        ),
+        named,
+    )
+    write_table(
+        out / "position_order_uri",
+        V2,
+        "7a3c9e1b-5f2d-4b68-9e0a-4c6e8a2d0f51",
+        3,
+        [
+            ("data.avro", 0, 3, schema, data_meta, uris, None),
+            (
+                "deletes.avro",
+                1,
+                2,
+                schema,
+                delete_meta,
+                [entry(delete_entry, named, 2, EXISTING)],
+                None,
+            ),
+        ],
+    )
 
 
 def vector_order_table(out):
@@ -378,6 +427,25 @@ def vector_order_table(out):
         2,
         [
             ("data.avro", 0, 2, data_schema, data_meta, [data_entry], None),
+            ("deletes.avro", 1, 1, delete_schema, delete_meta, [delete_entry], None),
+        ],
+    )
+
+
+def vector_spelled_table(out):
+    data_schema, data_meta, (data_entry,) = template(V3, "-m0")
+    delete_schema, delete_meta, (delete_entry,) = template(V3, "-m1")
+    # The fixture's vector, naming the fixture's data file with a scheme its manifest omits.
+    delete_entry["data_file"]["referenced_data_file"] = (
+        "file://" + data_entry["data_file"]["file_path"]
+    )
+    write_table(
+        out / "vector_spelled",
+        V3,
+        "5d1f7b3c-9e4a-4f62-8c0d-6a2e4c8b0f47",
+        1,
+        [
+            ("data.avro", 0, 1, data_schema, data_meta, [data_entry], None),
             ("deletes.avro", 1, 1, delete_schema, delete_meta, [delete_entry], None),
         ],
     )
@@ -580,6 +648,43 @@ def position_scope_tables(out):
                 schema,
                 delete_meta,
                 [entry(delete_entry, left_behind, 2)],
+                None,
+            ),
+        ],
+    )
+
+    # position_spelled
+    spelled = out / "position_spelled"
+    e = data_file(spelled / "data" / "e.parquet", "e", [1, 2, 3, 4, 5])
+    named = spelled / "data" / "pos-delete.parquet"
+    pq.write_table(
+        pa.table(
+            {"file_path": [f"file://{e}"] * 2, "pos": [1, 3]}, schema=delete_schema
+        ),
+        named,
+    )
+    write_table(
+        spelled,
+        V2,
+        "3b9d1f5a-7c2e-4d84-a6f0-2e4c8a0b6d39",
+        2,
+        [
+            (
+                "data.avro",
+                0,
+                1,
+                schema,
+                data_meta,
+                [entry(data_entry, e, 1, EXISTING)],
+                None,
+            ),
+            (
+                "deletes.avro",
+                1,
+                2,
+                schema,
+                delete_meta,
+                [entry(delete_entry, named, 2)],
                 None,
             ),
         ],
@@ -969,6 +1074,7 @@ def main():
         LOCATION = (out, arguments.location.rstrip("/"))
     position_order_tables(out)
     vector_order_table(out)
+    vector_spelled_table(out)
     row_lineage_tables(out)
     position_scope_tables(out)
     vector_partition_tables(out)
