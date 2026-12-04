@@ -277,6 +277,26 @@ TEST_CASE_METHOD(ScanSharingFixture,
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing never evaluates a condition that can throw on rows "
+                 "the subquery excluded",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  // The cast to TINYINT throws on the row whose `keep` is 0, which `keep = 1` excludes first in the
+  // original plan. `compare_gpu_vs_cpu` also fails on a runtime fallback to the CPU.
+  run_ok("CREATE TABLE p (k INTEGER, keep INTEGER, d DECIMAL(9, 2));");
+  run_ok("INSERT INTO p VALUES (1, 1, 2.00), (2, 0, 200.00);");
+  run_ok("CHECKPOINT;");
+  std::string const subquery = "(SELECT sum(k) FROM p WHERE keep = 1 AND CAST(d AS TINYINT) > k)";
+  // Two added conditions: the rewrite declines.
+  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p", false);
+  // One added condition, since the outer rows meet `keep = 1` too: the rewrite shares.
+  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p WHERE keep = 1");
+  // Two added conditions, neither of which can throw: the rewrite shares.
+  std::string const safe_subquery = "(SELECT sum(k) FROM p WHERE keep = 1 AND d < 100)";
+  compare_shared_and_not("SELECT k, " + safe_subquery + " AS s FROM p");
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
                  "gpu_execution scan sharing falls back to the unshared plan when it fails",
                  "[integration][gpu_execution][scan_sharing]")
 {

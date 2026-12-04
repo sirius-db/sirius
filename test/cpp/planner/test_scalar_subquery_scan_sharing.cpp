@@ -437,6 +437,38 @@ TEST_CASE_METHOD(scan_sharing_fixture,
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing declines a throwing added condition beside another added condition",
+                 "[scan_sharing][plan]")
+{
+  // The narrowing cast throws on rows `c_nationkey = 3` may exclude first in the original plan.
+  auto const query = shared(
+    country,
+    "avg(c_acctbal)",
+    std::string{country} + " AND c_nationkey = 3 AND CAST(c_acctbal AS TINYINT) > c_nationkey");
+  CHECK(rewrites(query) == 0);
+  CHECK(printed(query, true) == printed(query, false));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing shares with added conditions beside each other when none can throw",
+                 "[scan_sharing][plan]")
+{
+  auto const query = shared(
+    country, "avg(c_acctbal)", std::string{country} + " AND c_nationkey = 3 AND c_acctbal > 0");
+  CHECK(rewrites(query) == 1);
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing shares with a lone added condition that can throw",
+                 "[scan_sharing][plan]")
+{
+  auto const query = shared(country,
+                            "avg(c_acctbal)",
+                            std::string{country} + " AND CAST(c_acctbal AS TINYINT) > c_nationkey");
+  CHECK(rewrites(query) == 1);
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
                  "scan sharing never prunes the subquery's rows by the outer query's hints",
                  "[scan_sharing][plan]")
 {

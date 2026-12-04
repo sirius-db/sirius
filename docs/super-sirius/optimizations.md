@@ -226,6 +226,7 @@ When every condition of `P` is also one of `Q`, the subquery's rows are `R` narr
 - Both scans read the same view of the same source (`same_rows`). Pushed-down scan filters count as conditions, so every condition of the outer side, pushed down or not, must be one of the subquery's (`match_predicates`). A pushed-down runtime filter (dynamic, optional or Bloom) among the subquery's added conditions declines: it is a hint for a scan, not a condition an aggregate can evaluate.
 - The aggregate is ungrouped, and each of its aggregates is a non-DISTINCT `AVG`, `SUM`, `MIN`, `MAX`, `COUNT` or `COUNT(*)` over a non-nested value, without its own `FILTER` or `ORDER BY`. DuckDB plans `AVG` of a DECIMAL as `sum_no_overflow` and `count_star`, which qualify as well.
 - When the subquery has an added condition, no aggregate argument can throw: the shared rows include rows the subquery never computed it on.
+- When the subquery has two or more added conditions, none can throw: the `FILTER` evaluates them all on every shared row, so one the subquery checked first, such as a pushed-down scan filter, no longer guards the others. A lone added condition may throw: the subquery evaluated it on at least every row meeting its paired conditions, which every shared row meets.
 
 **Measured** (TPC-H SF100 Parquet, one GB10): q22 runs in 0.117 s instead of 0.156 s warm (median of runs 2 to 4 over three processes), and in 0.28 s instead of 0.33 s as a process's first query.
 
