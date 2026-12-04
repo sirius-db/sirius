@@ -472,9 +472,9 @@ backoff (50 ms by default). For a HOST retry, admission probes compatible HOST p
 dispatch. If they cannot grant a reservation, the executor releases the GPU reservation and worker
 slot and submits a byte-targeted HOST reclamation request. A separate timer handles backoff between
 sweeps of eligible pools and submits each delayed request to the downgrade queue when it is ready.
-The completion callback requeues the replacement through normal query admission. The replacement
-resumes at collection with the computed batches on their original device. The collector publishes
-the task's rows and position together after staging succeeds.
+The reclaim predicate acquires the HOST reservation and the completion callback transfers it to the
+replacement task before requeuing it. The replacement resumes at collection with its computed
+batches. The collector publishes the task's rows and position together after staging succeeds.
 
 Queue rejection or retry exhaustion fails the affected query. Cancellation closes the query's
 submission gate, and the pending task's work lease keeps its resources alive until the callback

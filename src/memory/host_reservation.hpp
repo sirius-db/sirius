@@ -16,9 +16,12 @@
 
 #pragma once
 
+#include "memory/size_arithmetic.hpp"
+
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -46,18 +49,20 @@ namespace sirius::memory {
 }
 
 /**
- * @brief Estimate how much capacity is available below the HOST reservation limit.
+ * @brief Estimate how many bytes must be freed to admit a block-rounded HOST reservation.
  *
  * @param space HOST memory space backed by a fixed-size HOST resource
- * @return The reservation limit minus currently allocated bytes, clamped to zero
+ * @param reservation_bytes Block-rounded staging reservation size
+ * @return Bytes needed to bring current usage and the reservation within the limit
  */
-[[nodiscard]] inline std::size_t host_reservation_headroom(
-  const cucascade::memory::memory_space& space)
+[[nodiscard]] inline std::size_t host_reservation_shortfall(
+  const cucascade::memory::memory_space& space, std::size_t reservation_bytes)
 {
   const auto* resource = space.get_memory_resource_of<cucascade::memory::Tier::HOST>();
   const auto used      = resource->get_total_allocated_bytes();
   const auto limit     = space.get_max_memory();
-  return used < limit ? limit - used : 0;
+  if (used > limit) { return saturating_add(used - limit, reservation_bytes); }
+  return reservation_bytes - std::min(reservation_bytes, limit - used);
 }
 
 /**

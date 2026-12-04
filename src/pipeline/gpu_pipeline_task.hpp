@@ -31,6 +31,7 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -101,6 +102,8 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
   struct result_collection_retry {
     std::size_t staging_bytes;
     std::size_t reclaim_attempts = 0;
+    std::chrono::steady_clock::time_point reclaim_started{};
+    std::chrono::steady_clock::time_point last_reclaim_progress{};
   };
   std::optional<result_collection_retry> collection_retry;
 

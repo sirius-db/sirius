@@ -134,9 +134,11 @@ task-local DuckDB collection and publishes it with its logical position after st
 
 On a reservation miss, the task retains the computed batches and yields. The executor tries all
 compatible HOST pools and submits a byte-targeted request to a HOST downgrade executor when more
-capacity is needed. Reclaim uses the existing cache eviction rules, which protect reader-pinned
-and loading buffers. The executor retries the reservation through task admission and bounds
-reclamation attempts while rotating eligible pools.
+capacity is needed. The target covers the block-rounded staging allocation and any existing usage
+above the reservation limit. Reclaim uses the existing cache eviction rules, which protect
+reader-pinned and loading buffers. The request takes the reservation as soon as the pool can grant
+it, then hands it to the task. A timer spaces out sweeps of the eligible pools. Reclaim progress
+extends the stall window within an overall deadline.
 See [Pipeline execution](pipeline-execution.md#reschedule-handling).
 
 ## Downgrade Executor

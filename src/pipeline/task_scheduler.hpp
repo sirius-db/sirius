@@ -209,6 +209,7 @@ class task_scheduler {
   void validate_query_complete(sirius::query_id_t query_id);
 
  private:
+  friend struct host_collection_test_access;
   void management_eventloop();
 
   /// Pipeline-level task queue, ordered by task priority (highest dispatched first).
