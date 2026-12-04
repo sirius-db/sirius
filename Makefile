@@ -28,11 +28,17 @@ BUILD_TARGETS := $(MAIN_BUILD_TARGETS) $(TEST_BUILD_TARGET)
 	clang-release clang-debug clang-relwithdebinfo clang-asan clang-tsan \
 	test test_release test_debug test_relwithdebinfo clean list-presets \
 	s3-test s3-test-large s3-test-aws \
-	slot-gate-test
+	slot-gate-test check-duckdb-free
 
 CMAKE_INPUTS := CMakePresets.json cmake/CMakePresets.json CMakeLists.txt $(wildcard cmake/*.cmake)
 
 all: sirius-duckdb
+
+# Grow this list as engine sources lose their DuckDB dependencies. CI runs
+# the check before fetching submodules or installing build dependencies.
+check-duckdb-free: src/output/parquet_session.cpp
+	$(CXX) -std=c++20 -Isrc -fsyntax-only -x c++ -include helper/logical_type.hpp /dev/null
+	$(CXX) -std=c++20 -Isrc -fsyntax-only $^
 
 sirius-duckdb: release
 	$(CMAKE) --install "$(BUILD_DIR)/release" --prefix "$(abspath $(BUILD_DIR))/release/install" --component sirius_library
