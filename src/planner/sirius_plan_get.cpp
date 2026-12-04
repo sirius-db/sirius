@@ -1305,10 +1305,13 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       } else {
         combined = std::move(select_list[0]);
       }
-      filter =
+      auto unpushed =
         duckdb::make_uniq<sirius::op::sirius_physical_filter>(sirius::from_duckdb_vec(filter_types),
                                                               sirius::ast::from_duckdb(*combined),
                                                               op.estimated_cardinality);
+      // These are table filters of the scan, which DuckDB runs in an order of its own.
+      unpushed->is_filter_set = true;
+      filter                  = std::move(unpushed);
     }
   }
   op.ResolveOperatorTypes();

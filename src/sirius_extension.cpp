@@ -2772,7 +2772,7 @@ static void ApplyExpressionEvaluatorStrategy(ClientContext& context,
   if (!sirius::string_to_strategy(value, parsed)) {
     throw InvalidInputException(
       "Invalid expression_evaluator_strategy '%s'. Valid values: materialize, ast_interpret, "
-      "ast_jit",
+      "ast_jit, nvrtc_jit",
       value);
   }
   if (scope == SetScope::GLOBAL)
@@ -2805,6 +2805,16 @@ static void SetEnableRegexJitImpl(ClientContext& context, SetScope scope, Value&
     throw InvalidInputException("enable_regex_jit_impl is a session setting");
   duckdb::session_operator_params(context).enable_regex_jit = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated session enable_regex_jit_impl to {}", BooleanValue::Get(parameter));
+}
+
+static void SetNvrtcJitFuseMultiplyAdd(ClientContext& context, SetScope scope, Value& parameter)
+{
+  if (scope == SetScope::GLOBAL)
+    throw InvalidInputException("nvrtc_jit_fuse_multiply_add is a session setting");
+  duckdb::session_operator_params(context).nvrtc_jit_fuse_multiply_add =
+    BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated session nvrtc_jit_fuse_multiply_add to {}",
+                   BooleanValue::Get(parameter));
 }
 
 static void SetEnableLikeSwarFastpath(ClientContext& /*context*/,
@@ -3656,8 +3666,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     });
   config.AddExtensionOption(
     "expression_evaluator_strategy",
-    "Strategy for the expression_evaluator: 'materialize', 'ast_interpret', or "
-    "'ast_jit'",
+    "Strategy for the expression_evaluator: 'materialize', 'ast_interpret', 'ast_jit', or "
+    "'nvrtc_jit'",
     LogicalType::VARCHAR,
     Value(std::string(sirius::strategy_to_string(operator_defaults.expression_strategy))),
     SetExpressionEvaluatorStrategy);
@@ -4057,6 +4067,19 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::BOOLEAN,
                     Value::BOOLEAN(operator_defaults.enable_regex_jit),
                     SetEnableRegexJitImpl);
+
+  add_sirius_option(
+    config,
+    option_visibility::user,
+    "nvrtc_jit_fuse_multiply_add",
+    "Whether nvrtc_jit kernels may fuse a floating-point multiplication with an addition or "
+    "subtraction of its product. Multiply-add chains run faster. The product is no longer rounded "
+    "before the addition, so the sum can differ from DuckDB and from the other expression "
+    "evaluator strategies, and where its terms cancel so can its sign, whether it is zero, and "
+    "every comparison, cast or key computed from it",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.nvrtc_jit_fuse_multiply_add),
+    SetNvrtcJitFuseMultiplyAdd);
 
   // Add in config option for the multi-literal LIKE SWAR fast path
   config.AddExtensionOption(

@@ -114,12 +114,27 @@ set(TEST_SOURCES
     test/cpp/expression/test_comparison_type_mapping.cpp
     test/cpp/expression/test_function_id.cpp
     test/cpp/expression/test_value.cpp
+    test/cpp/expression_evaluator/bench_expression_evaluator.cpp
     test/cpp/expression_evaluator/test_checked_division.cpp
     test/cpp/expression_evaluator/test_conditional_unselected_errors.cpp
     test/cpp/expression_evaluator/test_expression_evaluator.cpp
     test/cpp/expression_evaluator/test_expression_evaluator_ast_equivalence.cpp
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
     test/cpp/expression_evaluator/test_like_multiliteral.cpp
+    test/cpp/expression_evaluator/test_nvrtc_arithmetic.cpp
+    test/cpp/expression_evaluator/test_nvrtc_casts.cpp
+    test/cpp/expression_evaluator/test_nvrtc_compile_failure.cpp
+    test/cpp/expression_evaluator/test_nvrtc_constant_list.cpp
+    test/cpp/expression_evaluator/test_nvrtc_evaluator.cpp
+    test/cpp/expression_evaluator/test_nvrtc_in_list.cpp
+    test/cpp/expression_evaluator/test_nvrtc_kernel_launches.cpp
+    test/cpp/expression_evaluator/test_nvrtc_constant_pool_cache.cpp
+    test/cpp/expression_evaluator/test_nvrtc_overflow_poison.cpp
+    test/cpp/expression_evaluator/test_nvrtc_poison_mask.cpp
+    test/cpp/expression_evaluator/test_nvrtc_predicates.cpp
+    test/cpp/expression_evaluator/test_nvrtc_strings.cpp
+    test/cpp/expression_evaluator/test_nvrtc_temporal.cpp
+    test/cpp/expression_evaluator/test_nvrtc_translation.cpp
     test/cpp/expression_evaluator/test_round_floating_point.cpp
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
@@ -140,6 +155,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_constant_or_null.cpp
     test/cpp/integration/test_gpu_execution_cross_product.cpp
     test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
+    test/cpp/integration/test_gpu_execution_string_constants.cpp
     test/cpp/integration/test_gpu_execution_cte.cpp
     test/cpp/integration/test_gpu_execution_decimal_avg.cpp
     test/cpp/integration/test_gpu_execution_decimal_sum_overflow.cpp
@@ -180,7 +196,12 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_integer_varchar_cast.cpp
     test/cpp/integration/test_gpu_execution_setting_scope.cpp
     test/cpp/integration/test_gpu_execution_abs.cpp
+    test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
     test/cpp/integration/test_gpu_execution_negate.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_in_list.cpp
+    test/cpp/integration/test_gpu_execution_sql_errors.cpp
     test/cpp/integration/test_gpu_execution_round.cpp
     test/cpp/integration/test_gpu_execution_substring.cpp
     test/cpp/integration/test_gpu_execution_table_function.cpp
