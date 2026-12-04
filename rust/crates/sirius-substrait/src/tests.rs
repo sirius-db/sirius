@@ -3,23 +3,27 @@ use prost::Message;
 use sirius_plan_builder::{DataType, PlanNodeKind};
 use substrait::proto as p;
 
+fn scan_schema() -> p::NamedStruct {
+    p::NamedStruct {
+        names: vec!["id".into()],
+        r#struct: Some(p::r#type::Struct {
+            types: vec![p::Type {
+                kind: Some(p::r#type::Kind::I64(p::r#type::I64 {
+                    nullability: p::r#type::Nullability::Nullable as i32,
+                    ..Default::default()
+                })),
+            }],
+            nullability: p::r#type::Nullability::Required as i32,
+            ..Default::default()
+        }),
+    }
+}
+
 fn scan() -> p::Rel {
     use p::read_rel::local_files::file_or_files::{FileFormat, PathType};
     p::Rel {
         rel_type: Some(p::rel::RelType::Read(Box::new(p::ReadRel {
-            base_schema: Some(p::NamedStruct {
-                names: vec!["id".into()],
-                r#struct: Some(p::r#type::Struct {
-                    types: vec![p::Type {
-                        kind: Some(p::r#type::Kind::I64(p::r#type::I64 {
-                            nullability: p::r#type::Nullability::Nullable as i32,
-                            ..Default::default()
-                        })),
-                    }],
-                    nullability: p::r#type::Nullability::Required as i32,
-                    ..Default::default()
-                }),
-            }),
+            base_schema: Some(scan_schema()),
             read_type: Some(p::read_rel::ReadType::LocalFiles(p::read_rel::LocalFiles {
                 items: vec![p::read_rel::local_files::FileOrFiles {
                     path_type: Some(PathType::UriFile(
@@ -155,18 +159,12 @@ fn files(plan: &mut p::Plan) -> &mut p::read_rel::LocalFiles {
     files
 }
 
-fn structure(plan: &mut p::Plan) -> &mut p::r#type::Struct {
-    read(plan)
-        .base_schema
-        .as_mut()
-        .unwrap()
-        .r#struct
-        .as_mut()
-        .unwrap()
+fn structure(schema: &mut p::NamedStruct) -> &mut p::r#type::Struct {
+    schema.r#struct.as_mut().unwrap()
 }
 
-fn i64_type(plan: &mut p::Plan) -> &mut p::r#type::I64 {
-    let Some(p::r#type::Kind::I64(ty)) = &mut structure(plan).types[0].kind else {
+fn i64_type(schema: &mut p::NamedStruct) -> &mut p::r#type::I64 {
+    let Some(p::r#type::Kind::I64(ty)) = &mut structure(schema).types[0].kind else {
         unreachable!()
     };
     ty
@@ -325,16 +323,58 @@ fn rejects_invalid_plan_roots_versions_and_extensions() {
 }
 
 #[test]
-fn rejects_unsupported_scan_semantics() {
-    let mutations: &[fn(&mut p::Plan)] = &[
-        |p| read(p).base_schema = None,
-        |p| read(p).base_schema.as_mut().unwrap().r#struct = None,
-        |p| read(p).base_schema.as_mut().unwrap().names.clear(),
+fn rejects_unsupported_scan_schemas() {
+    let mutations: &[fn(&mut p::NamedStruct)] = &[
+        |p| p.r#struct = None,
+        |p| p.names.clear(),
         |p| structure(p).types[0].kind = None,
         |p| structure(p).type_variation_reference = 1,
         |p| structure(p).nullability = p::r#type::Nullability::Nullable as i32,
         |p| i64_type(p).type_variation_reference = 1,
         |p| i64_type(p).nullability = p::r#type::Nullability::Required as i32,
+    ];
+    for mutate in mutations {
+        let mut schema = scan_schema();
+        mutate(&mut schema);
+        assert!(matches!(
+            super::schema::ScanSchema::try_from(&schema),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn checks_schema_shape_before_the_file_and_native_field_names_after_it() {
+    let mut input = plan(scan());
+    files(&mut input).items[0].start = 1;
+    let schema = read(&mut input).base_schema.as_mut().unwrap();
+    schema.names.push(schema.names[0].clone());
+    assert!(matches!(
+        SubstraitConsumer::from_plan(&input),
+        Err(Error::Unsupported("Unsupported schema variation or names"))
+    ));
+
+    let types = &mut structure(read(&mut input).base_schema.as_mut().unwrap()).types;
+    types.push(types[0].clone());
+    assert!(matches!(
+        SubstraitConsumer::from_plan(&input),
+        Err(Error::Unsupported(
+            "Byte ranges and partitioned reads are unsupported"
+        ))
+    ));
+
+    files(&mut input).items[0].start = 0;
+    assert!(matches!(
+        SubstraitConsumer::from_plan(&input),
+        Err(Error::Sirius(sirius_plan_builder::PlanError::InvalidArgument(message)))
+            if message == "Duplicate field name"
+    ));
+}
+
+#[test]
+fn rejects_unsupported_scan_semantics() {
+    let mutations: &[fn(&mut p::Plan)] = &[
+        |p| read(p).base_schema = None,
         |p| {
             read(p).common = Some(p::RelCommon {
                 emit_kind: Some(p::rel_common::EmitKind::Emit(Default::default())),
