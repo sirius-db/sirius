@@ -185,6 +185,10 @@ std::vector<std::string> cpu_answer(std::string const& customer_glob,
   return rows_of(*r);
 }
 
+/// The GPU limit is in bytes, not a fraction of the device: every case builds a context of its
+/// own, and building one allocates and frees the whole limit to prime the pool. The pin's
+/// exact-uniqueness cap and the dense-count-join budget are each 10% of the limit, about 215 MB
+/// here against a 6.6 MB pin.
 void write_config(fs::path const& yaml_path, int num_gpus, std::uint64_t scan_task_batch_size)
 {
   std::ofstream f(yaml_path);
@@ -195,7 +199,7 @@ void write_config(fs::path const& yaml_path, int num_gpus, std::uint64_t scan_ta
     << "\n"
        "  memory:\n"
        "    gpu:\n"
-       "      usage_limit_fraction: 0.4\n"
+       "      usage_limit_bytes: 2147483648\n"
        "      reservation_limit_fraction: 1.0\n"
        "    host:\n"
        "      capacity_bytes: 32000000000\n"
