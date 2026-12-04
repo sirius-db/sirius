@@ -112,10 +112,10 @@ std::unique_ptr<duckdb::DuckDB> open_sirius_db(char const* path,
   return std::make_unique<duckdb::DuckDB>(path, &db_config);
 }
 
-shared_test_env::shared_test_env(const std::filesystem::path& config_path)
+shared_test_env::shared_test_env(const std::filesystem::path& config_path, start state)
   : config_path_(config_path)
 {
-  create_db();
+  if (state == start::ACTIVE) { create_db(); }
 }
 
 shared_test_env::~shared_test_env()
