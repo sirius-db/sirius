@@ -71,13 +71,15 @@ void run_generator(duckdb::Connection& gen, std::string const& sql)
   REQUIRE_FALSE(result->HasError());
 }
 
+/// The connection of the test case's DuckDB without Sirius, which writes the Parquet files and
+/// gives the CPU answers. Defined below, with the databases of a case.
+duckdb::Connection& cpu_connection();
+
 /// `unique_dim.k` is distinct and `dup_dim.k` repeats every value twice. Both are written in key
 /// order, so each pinned chunk is sorted, which is what the automatic probe requires.
 void generate_parquet(fs::path const& unique_dim, fs::path const& dup_dim, fs::path const& fact)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
+  auto& gen = cpu_connection();
   run_generator(gen,
                 "COPY (SELECT range AS k, range * 3 AS payload FROM range(" +
                   std::to_string(dim_rows) + ")) TO " +
@@ -96,9 +98,7 @@ void generate_parquet(fs::path const& unique_dim, fs::path const& dup_dim, fs::p
 /// was made from.
 void write_dim(fs::path const& file, std::string const& columns)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
+  auto& gen = cpu_connection();
   run_generator(gen,
                 "COPY (SELECT " + columns + " FROM range(" + std::to_string(dim_rows) + ")) TO " +
                   sirius::test::sql_literal(file.string()) + " (FORMAT PARQUET);");
@@ -128,10 +128,7 @@ std::vector<std::string> rows_of(duckdb::QueryResult& result)
 /// The ground truth: the same query on DuckDB with Sirius disabled.
 std::vector<std::string> cpu_answer(std::string const& sql)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB db(nullptr);
-  duckdb::Connection con(db);
-  auto result = con.Query(sql);
+  auto result = cpu_connection().Query(sql);
   REQUIRE(result);
   REQUIRE_FALSE(result->HasError());
   return rows_of(*result);
@@ -206,9 +203,7 @@ bool join_proven_unique(duckdb::Connection& con, std::string const& sql)
 /// pin's chunks overlap in range and only the exact stage can prove the key distinct.
 void generate_overlapping_dim(fs::path const& dir)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
+  auto& gen = cpu_connection();
   for (int parity = 0; parity < 2; ++parity) {
     run_generator(gen,
                   "COPY (SELECT range * 2 + " + std::to_string(parity) +
@@ -224,9 +219,7 @@ void generate_overlapping_dim(fs::path const& dir)
 /// in range too, so both columns need the exact stage.
 void generate_overlapping_two_key_dim(fs::path const& dir)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
+  auto& gen = cpu_connection();
   for (int parity = 0; parity < 2; ++parity) {
     run_generator(gen,
                   "COPY (SELECT range * 2 + " + std::to_string(parity) + " AS k, range * 2 + " +
@@ -242,9 +235,7 @@ void generate_overlapping_two_key_dim(fs::path const& dir)
 /// `payload` that repeats within each file, so the probe refuses it at its first chunk.
 void generate_overlapping_named_dim(fs::path const& dir)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
+  auto& gen = cpu_connection();
   for (int parity = 0; parity < 2; ++parity) {
     auto const key = "range * 2 + " + std::to_string(parity);
     run_generator(gen,
@@ -272,9 +263,7 @@ enum class big_dim_id {
 constexpr std::int64_t big_dim_rows = 1'200'000;
 void generate_big_named_dim(fs::path const& dim_dir, fs::path const& fact, big_dim_id id)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
+  auto& gen       = cpu_connection();
   auto const rows = std::to_string(big_dim_rows);
   // 7919 is prime and does not divide the row count, so the ids are a permutation of the rows.
   std::string id_of_row = "'id_' || lpad(((range * 7919) % " + rows + ")::VARCHAR, 7, '0')";
@@ -349,9 +338,7 @@ std::string join_query_on(fs::path const& fact, fs::path const& dim, std::string
 /// lie within the fact's keys, so the footers' statistics cannot prove the join empty.
 void generate_hive_dim(fs::path const& dir)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
+  auto& gen = cpu_connection();
   for (auto const year : {2020, 2021}) {
     auto const part_dir = dir / ("year=" + std::to_string(year));
     fs::create_directories(part_dir);
@@ -390,11 +377,28 @@ void write_config(fs::path const& yaml_path, std::string const& extra_sections =
   f << extra_sections;
 }
 
-/// The Sirius database that the runs of one test case share, built from write_config. Catch2 runs
-/// the body of a case once per leaf section, and starting and stopping a SiriusContext takes far
-/// longer than what a run does with it.
-struct case_database {
-  explicit case_database(std::string extra) : extra_sections(std::move(extra))
+/// DuckDB without Sirius.
+struct cpu_database {
+  cpu_database() : db(open()), con(*db)
+  {
+    // An answer has to come from the file as it is on disk: two cases write a file anew between
+    // two reads of it.
+    run_generator(con, "SET enable_external_file_cache = false;");
+  }
+
+  static std::unique_ptr<duckdb::DuckDB> open()
+  {
+    sirius::test::scoped_sirius_disable disable_sirius;
+    return std::make_unique<duckdb::DuckDB>(nullptr);
+  }
+
+  std::unique_ptr<duckdb::DuckDB> db;
+  duckdb::Connection con;
+};
+
+/// A Sirius database built from write_config.
+struct sirius_database {
+  explicit sirius_database(std::string extra) : extra_sections(std::move(extra))
   {
     auto const yaml_path = config_dir.path() / "pin_unique_join.yaml";
     write_config(yaml_path, extra_sections);
@@ -406,28 +410,42 @@ struct case_database {
   std::optional<sirius::test::shared_test_env> env;
 };
 
-std::unique_ptr<case_database> g_case_database;
+/// The databases that the runs of one test case share, each opened by the first run that asks.
+/// Catch2 runs the body of a case once per leaf section, and starting and stopping a database,
+/// above all a SiriusContext, takes far longer than what a run does with it.
+struct case_databases {
+  std::unique_ptr<cpu_database> cpu;
+  std::unique_ptr<sirius_database> sirius;
+};
 
-/// Drops the case's database when the case ends, and after a run in which an assertion failed:
-/// the next run then builds a new one.
+case_databases g_case;
+
+/// Drops the case's databases when the case ends, and after a run in which an assertion failed:
+/// the next run then opens new ones.
 struct pin_unique_join_database_listener : Catch::EventListenerBase {
   using EventListenerBase::EventListenerBase;
 
   void testCasePartialEnded(Catch::TestCaseStats const& stats, std::uint64_t) override
   {
-    if (stats.totals.assertions.failed > 0) { g_case_database.reset(); }
+    if (stats.totals.assertions.failed > 0) { g_case = {}; }
   }
 
-  void testCaseEnded(Catch::TestCaseStats const&) override { g_case_database.reset(); }
+  void testCaseEnded(Catch::TestCaseStats const&) override { g_case = {}; }
 };
 
 CATCH_REGISTER_LISTENER(pin_unique_join_database_listener)
 
-/// A new connection to the case's database. The first run of a case builds the database, with
-/// @p extra_sections in its configuration.
+duckdb::Connection& cpu_connection()
+{
+  if (!g_case.cpu) { g_case.cpu = std::make_unique<cpu_database>(); }
+  return g_case.cpu->con;
+}
+
+/// A new connection to the case's Sirius database. The first run of a case builds the database,
+/// with @p extra_sections in its configuration.
 duckdb::Connection sirius_connection(std::string const& extra_sections = "")
 {
-  if (!g_case_database) {
+  if (!g_case.sirius) {
     // The cases carry no harness tag, so the harness has paused its own environments. One left
     // active would hold a second SiriusContext on the GPU.
     auto const active = [](sirius::test::shared_test_env const* env) {
@@ -436,10 +454,10 @@ duckdb::Connection sirius_connection(std::string const& extra_sections = "")
     REQUIRE_FALSE(active(sirius::test::g_shared_env));
     REQUIRE_FALSE(active(sirius::test::g_integration_env));
     REQUIRE_FALSE(active(sirius::test::g_integration_env_2gpu));
-    g_case_database = std::make_unique<case_database>(extra_sections);
+    g_case.sirius = std::make_unique<sirius_database>(extra_sections);
   }
-  REQUIRE(g_case_database->extra_sections == extra_sections);
-  return g_case_database->env->make_connection();
+  REQUIRE(g_case.sirius->extra_sections == extra_sections);
+  return g_case.sirius->env->make_connection();
 }
 
 /// The pins of one run. The run starts on a database that holds no pin, and leaves it without
