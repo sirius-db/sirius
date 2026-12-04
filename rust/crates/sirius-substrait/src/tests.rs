@@ -286,6 +286,23 @@ fn translates_read_filter_and_chained_filters_in_each_input_scope() {
 }
 
 #[test]
+fn resolves_function_declarations_only_for_required_predicates() {
+    let mut input = plan(scan());
+    input.extension_urns[0].urn = "extension:example:custom".into();
+    read(&mut input).best_effort_filter = Some(Box::new(comparison(0, 10)));
+
+    let translated = SubstraitConsumer::from_bytes(&input.encode_to_vec()).unwrap();
+    assert_eq!(translated.root().kind(), PlanNodeKind::ParquetScan);
+
+    let read = read(&mut input);
+    read.filter = read.best_effort_filter.take();
+    assert!(matches!(
+        SubstraitConsumer::from_bytes(&input.encode_to_vec()),
+        Err(Error::Unsupported("Unsupported function namespace"))
+    ));
+}
+
+#[test]
 fn rejects_malformed_and_oversized_binary() {
     assert!(matches!(
         SubstraitConsumer::from_bytes(&[0xff]),
@@ -311,7 +328,6 @@ fn rejects_invalid_plan_roots_versions_and_extensions() {
         |p| p.advanced_extensions = Some(Default::default()),
         |p| p.expected_type_urls.push("unsupported".into()),
         |p| p.extension_urns.push(p.extension_urns[0].clone()),
-        |p| p.extension_urns[0].urn = "extension:unsupported".into(),
         |p| p.extensions.push(p.extensions[0].clone()),
         |p| p.extensions[0].mapping_type = None,
     ];
@@ -420,6 +436,7 @@ fn rejects_nonlocal_or_ambiguous_file_uris() {
         "file:relative.parquet",
         "file:///orders%2.parquet",
         "file:///orders%",
+        "file:///tmp/a|b.parquet",
         "file:///orders%2farchive.parquet",
         "file:///orders%2Farchive.parquet",
         "https://example.com/orders.parquet",

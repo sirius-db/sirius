@@ -5,20 +5,48 @@ use sirius_plan_builder::Comparison;
 use std::collections::HashMap;
 use substrait::proto as p;
 
-/// Comparison functions resolved from this plan's extension declarations.
-pub(crate) struct FunctionRegistry(HashMap<u32, Comparison>);
+use p::extensions::simple_extension_declaration::{ExtensionFunction, MappingType};
+
+/// Function and namespace declarations indexed by their plan-local anchors.
+pub(crate) struct FunctionRegistry {
+    /// Namespace URNs keyed by extension URN anchor.
+    urns: HashMap<u32, String>,
+    /// Function declarations keyed by function anchor.
+    functions: HashMap<u32, ExtensionFunction>,
+}
 
 impl FunctionRegistry {
-    /// Look up the comparison operator named by a scalar call's function anchor.
+    /// Resolve a scalar call when its predicate is translated.
     pub(crate) fn resolve(&self, anchor: u32) -> Result<Comparison, Error> {
-        self.0
+        let function = self
+            .functions
             .get(&anchor)
-            .copied()
-            .ok_or(Error::Unsupported("Unknown comparison anchor"))
+            .ok_or(Error::Unsupported("Unknown comparison anchor"))?;
+        Error::require(
+            self.urns
+                .get(&function.extension_urn_reference)
+                .map(String::as_str)
+                == Some("extension:io.substrait:functions_comparison"),
+            "Unsupported function namespace",
+        )?;
+        let name = match function.name.split_once(':') {
+            None => function.name.as_str(),
+            Some((name, "i64_i64" | "any_any")) => name,
+            Some(_) => return Err(Error::Unsupported("Unsupported comparison signature")),
+        };
+        match name {
+            "equal" => Ok(Comparison::Equal),
+            "not_equal" => Ok(Comparison::NotEqual),
+            "lt" => Ok(Comparison::Less),
+            "lte" => Ok(Comparison::LessEqual),
+            "gt" => Ok(Comparison::Greater),
+            "gte" => Ok(Comparison::GreaterEqual),
+            _ => Err(Error::Unsupported("Unsupported comparison function")),
+        }
     }
 }
 
-/// Resolve function declarations against the plan's comparison extension URN.
+/// Index declarations up front so duplicate anchors are rejected even if unused.
 impl TryFrom<&SubstraitPlan> for FunctionRegistry {
     type Error = Error;
 
@@ -26,45 +54,25 @@ impl TryFrom<&SubstraitPlan> for FunctionRegistry {
         let mut urns = HashMap::new();
         for urn in &plan.extension_urns {
             Error::require(
-                urns.insert(urn.extension_urn_anchor, urn.urn.as_str())
+                urns.insert(urn.extension_urn_anchor, urn.urn.clone())
                     .is_none(),
                 "Duplicate extension URN anchor",
             )?;
         }
         let mut functions = HashMap::new();
         for extension in &plan.extensions {
-            let Some(p::extensions::simple_extension_declaration::MappingType::ExtensionFunction(
-                function,
-            )) = &extension.mapping_type
-            else {
+            let Some(MappingType::ExtensionFunction(function)) = &extension.mapping_type else {
                 return Err(Error::Unsupported(
                     "Only comparison function extensions are supported",
                 ));
             };
             Error::require(
-                urns.get(&function.extension_urn_reference)
-                    == Some(&"extension:io.substrait:functions_comparison"),
-                "Unsupported function namespace",
-            )?;
-            let name = match function.name.split_once(':') {
-                None => function.name.as_str(),
-                Some((name, "i64_i64" | "any_any")) => name,
-                Some(_) => return Err(Error::Unsupported("Unsupported comparison signature")),
-            };
-            let op = match name {
-                "equal" => Comparison::Equal,
-                "not_equal" => Comparison::NotEqual,
-                "lt" => Comparison::Less,
-                "lte" => Comparison::LessEqual,
-                "gt" => Comparison::Greater,
-                "gte" => Comparison::GreaterEqual,
-                _ => return Err(Error::Unsupported("Unsupported comparison function")),
-            };
-            Error::require(
-                functions.insert(function.function_anchor, op).is_none(),
+                functions
+                    .insert(function.function_anchor, function.clone())
+                    .is_none(),
                 "Duplicate function anchor",
             )?;
         }
-        Ok(Self(functions))
+        Ok(Self { urns, functions })
     }
 }
