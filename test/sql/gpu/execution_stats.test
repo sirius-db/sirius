@@ -1,0 +1,117 @@
+# name: test/sql/gpu/execution_stats.test
+# description: sirius_execution_stats() returns the execution counters that the GPU SQL tests assert
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/execution_stats.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+CREATE TABLE t AS SELECT range AS k, range % 7 AS g FROM range(1000);
+
+statement ok
+CHECKPOINT;
+
+# A plain SELECT from the function with GPU execution on is a GPU candidate that Sirius declines, which
+# counts a fallback. So a test reads the counters into a table (CREATE TABLE AS is not a GPU statement)
+# or with gpu_execution = false.
+
+# ---- one row, one UBIGINT column for each scalar counter
+statement ok
+SET gpu_execution = false;
+
+query I
+SELECT count(*) FROM sirius_execution_stats();
+----
+1
+
+query I
+SELECT count(*) FROM (DESCRIBE SELECT * FROM sirius_execution_stats()) WHERE column_type = 'UBIGINT';
+----
+16
+
+statement ok
+SET gpu_execution = true;
+
+# ---- a query that runs on the GPU counts one rebind and one execution, and no fallback
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort
+SELECT g, count(*) FROM t WHERE k < 14 GROUP BY g
+----
+0	2
+1	2
+2	2
+3	2
+4	2
+5	2
+6	2
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_after AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = false;
+
+query IIII
+SELECT a.successful_rebinds - b.successful_rebinds, a.executions - b.executions, a.fallbacks - b.fallbacks, a.runtime_fallbacks - b.runtime_fallbacks FROM stats_after a, stats_before b;
+----
+1	1	0	0
+
+# ---- a statement that Sirius leaves to DuckDB at plan time counts one fallback and no execution
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort
+SELECT g, list(k ORDER BY k DESC)[1] FROM t GROUP BY g
+----
+0	994
+1	995
+2	996
+3	997
+4	998
+5	999
+6	993
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_after AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = false;
+
+query III
+SELECT a.fallbacks - b.fallbacks, a.executions - b.executions, a.runtime_fallbacks - b.runtime_fallbacks FROM stats_after a, stats_before b;
+----
+1	0	0
+
+# The counters that a GPU query must not move did not move in this file.
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
