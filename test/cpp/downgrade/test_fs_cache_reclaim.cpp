@@ -32,6 +32,7 @@
 
 #include <absl/cleanup/cleanup.h>
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/rest/rest_reactor.hpp>
@@ -1150,6 +1151,70 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
       }
     }
     if (excess_cache) {
+      SECTION("projection output owns its GPU buffers before a HOST collection retry")
+      {
+        bool const mixed_projection = GENERATE(false, true);
+        bool const interrupt        = GENERATE(false, true);
+        CAPTURE(mixed_projection, interrupt);
+        // A repeated reference is a non-identity passthrough projection. The other form has
+        // both a passthrough column and an evaluated expression.
+        auto const projection_query =
+          mixed_projection ? "SELECT i, i + 1 FROM (VALUES (20), (10), (40), (30)) t(i)"
+                           : "SELECT i, i FROM (VALUES (20), (10), (40), (30)) t(i)";
+        auto gate       = std::make_shared<collection_retry_gate>();
+        auto entered    = gate->entered.get_future();
+        bool owns_table = false;
+        sirius::pipeline::host_collection_test_access::before_retry(
+          context->get_task_scheduler(), [&](const auto& state) {
+            if (!state.host_reservation) { return; }
+            auto const& input =
+              dynamic_cast<const sirius::op::pipelineable_operator_data&>(*state._input_data);
+            auto readers = input.get_read_only_batches();
+            if (readers.size() == 1) {
+              auto const* table = dynamic_cast<const cucascade::gpu_table_representation*>(
+                readers.front().get_data());
+              owns_table = table && table->owns_table();
+            }
+            gate->wait();
+          });
+
+        auto future =
+          std::async(std::launch::async, [&] { return connection.Query(projection_query); });
+        auto cancel_query     = cancel_query_on_exit(connection, future);
+        absl::Cleanup unblock = [&] { gate->release.set_value(); };
+        REQUIRE(entered.wait_for(5s) == std::future_status::ready);
+        CHECK(owns_table);
+        auto& lifecycle = context->get_query_lifecycle_registry();
+        if (interrupt) {
+          connection.Interrupt();
+          REQUIRE(wait_until([&] {
+            return std::ranges::any_of(lifecycle.diagnostics(),
+                                       [](auto const& status) { return !status.error.empty(); });
+          }));
+        }
+        std::move(unblock).Invoke();
+        REQUIRE(future.wait_for(5s) == std::future_status::ready);
+        auto result = future.get();
+        if (interrupt) {
+          CHECK(result->HasError());
+          CHECK(lifecycle.size() == 0);
+          check_rows();
+        } else {
+          INFO((result->HasError() ? result->GetError() : std::string{}));
+          REQUIRE_FALSE(result->HasError());
+          std::vector<int> rows;
+          while (auto chunk = result->FetchRaw()) {
+            for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
+              auto value = chunk->GetValue(0, i).GetValue<int>();
+              CHECK(chunk->GetValue(1, i).GetValue<int>() == value + (mixed_projection ? 1 : 0));
+              rows.push_back(value);
+            }
+          }
+          std::ranges::sort(rows);
+          CHECK(rows == std::vector{10, 20, 30, 40});
+        }
+      }
+
       SECTION("positioned output retains its ORDER BY order through HOST retry")
       {
         std::vector<std::size_t> retried_positions;

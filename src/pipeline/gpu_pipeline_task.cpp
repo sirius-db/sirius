@@ -35,6 +35,7 @@
 #include <thrust/system/system_error.h>
 
 #include <absl/cleanup/cleanup.h>
+#include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/error.hpp>
@@ -881,6 +882,8 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   _allocator       = allocator;
   auto input_basis = local_state.get_reservation_size_info()->input_basis;
   std::unique_ptr<op::operator_data> output_data = compute_task(stream);
+  std::vector<cucascade::read_only_data_batch> retry_readers;
+  std::vector<std::shared_ptr<cucascade::data_batch>> retry_batches;
   try {
     // Restoring a deferral at the sink (materialize_deferred_input inside publish_output) can
     // allocate as much as any mid-pipeline operator -- the restored payload, carrier casts, a copy
@@ -931,9 +934,24 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       } catch (const memory::host_reservation_required& miss) {
         auto const& input = dynamic_cast<const op::pipelineable_operator_data&>(
           materialized ? *materialized : *output_data);
-        // This worker owns the read guards. Carry only the batches and their logical position.
+        // A view can own read locks on other batches. Copy its data before handing the retry to
+        // another thread. The collector checked every batch before reporting the reservation miss.
+        retry_batches = input.get_data_batches();
+        retry_readers = input.get_read_only_batches();
+        for (std::size_t i = 0; i < retry_batches.size(); ++i) {
+          auto const& reader = retry_readers[i];
+          auto const* gpu =
+            dynamic_cast<const cucascade::gpu_table_representation*>(reader.get_data());
+          if (gpu && !gpu->owns_table()) {
+            auto id          = sirius::get_next_batch_id();
+            retry_batches[i] = reader.clone(
+              id,
+              stream,
+              telemetry::quent_data_batch_probe::create(sink_op->batch_telemetry(), id));
+          }
+        }
         throw host_reschedule_exception(std::make_unique<op::pipelineable_operator_data>(
-                                          input.get_data_batches(), input.get_position()),
+                                          std::move(retry_batches), input.get_position()),
                                         operators.size(),
                                         miss);
       }
@@ -983,8 +1001,8 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
 
     stream.sync();
   } catch (...) {
-    // output_data and materialized were declared outside this try, so they remain alive until
-    // every sink/finalization enqueue on the task stream has quiesced.
+    // Keep the original output, retry readers, and any partially prepared retry alive through
+    // stream quiescence, including when a copy fails with a GPU OOM.
     synchronize_after_exception(stream, pipeline);
     throw;
   }
