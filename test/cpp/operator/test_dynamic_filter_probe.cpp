@@ -303,7 +303,7 @@ TEST_CASE("Bloom filter has no false negatives across probe carriers", "[dynamic
 TEST_CASE("Bloom filters of the same capacity merge into one holding both key sets",
           "[dynamic_filter][probe]")
 {
-  // Distributed execution: each rank builds from its share of the keys, and every rank ORs all.
+  // Distributed execution: each worker builds from its share of the keys, and every worker ORs all.
   ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto const mr                   = cudf::get_current_device_resource_ref();
   std::vector<std::int64_t> mine(1000);
@@ -344,7 +344,7 @@ TEST_CASE("Bloom filters of the same capacity merge into one holding both key se
 TEST_CASE("Bloom filters of one requested capacity line up whatever their local key counts",
           "[dynamic_filter][probe]")
 {
-  // One rank's share of the build can be far smaller than another's.
+  // One worker's share of the build can be far smaller than another's.
   ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto const mr                   = cudf::get_current_device_resource_ref();
   constexpr std::size_t capacity  = 4096;

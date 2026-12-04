@@ -1,6 +1,7 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "utils/loadable_extension.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/result_drain_test_utils.hpp"
 #include "utils/scan_callback_replacements.hpp"
 
 #include <catch.hpp>
@@ -227,4 +228,21 @@ TEST_CASE("Dynamic COUNT join child", "[.][extension_host]")
       CHECK(result->Collection().GetValue(1, row).GetValue<int64_t>() == expected[row]);
     }
   }
+}
+
+TEST_CASE("Materialized source scans keep returned chunks independent",
+          "[.][extension_host][result_drain]")
+{
+  auto const mode   = std::string(GENERATE("drain", "close", "abandon", "interrupt", "retain"));
+  bool const replay = GENERATE(false, true);
+  CAPTURE(mode, replay);
+  duckdb::DBConfig config;
+  config.options.load_extensions = false;
+  config.SetOptionByName("allow_unsigned_extensions", duckdb::Value::BOOLEAN(true));
+  duckdb::DuckDB database(nullptr, &config);
+  duckdb::ExtensionHelper::LoadExtension(database, "parquet");
+  duckdb::ExtensionHelper::LoadExtension(database, "core_functions");
+  duckdb::Connection connection(database);
+  load_sirius(connection);
+  sirius::test::check_result_drain_ownership(connection, mode, replay);
 }

@@ -40,9 +40,9 @@ namespace sirius::op {
 
 struct sirius_physical_exchange_source::state {
   std::mutex mutex;
-  std::set<exchange::rank_t> const senders;
+  std::set<exchange::worker_t> const senders;
   bool const ordered;
-  /// Unordered: the repository of the port from this rank's sink, once wired. Batches queued
+  /// Unordered: the repository of the port from this worker's sink, once wired. Batches queued
   /// there can be spilled under memory pressure; a deque outside any repository cannot.
   cucascade::shared_data_repository* repo = nullptr;
   /// The query's repositories are cleared at its end, while a peer may still be sending: an
@@ -53,8 +53,9 @@ struct sirius_physical_exchange_source::state {
   std::deque<std::shared_ptr<cucascade::data_batch>> queue;
   /// Ordered: batches by (sender, batch number), released together.
   /// TODO(#2376): `queue` and `held` live outside any repository, so they cannot spill.
-  std::map<std::pair<exchange::rank_t, std::uint64_t>, std::shared_ptr<cucascade::data_batch>> held;
-  std::set<exchange::rank_t> ended;
+  std::map<std::pair<exchange::worker_t, std::uint64_t>, std::shared_ptr<cucascade::data_batch>>
+    held;
+  std::set<exchange::worker_t> ended;
   std::exception_ptr error;
   std::weak_ptr<pipeline::sirius_pipeline> pipeline;
   /// Where the empty batch of a stream that brought nothing is made; none: no empty batch.
@@ -62,8 +63,8 @@ struct sirius_physical_exchange_source::state {
   /// Whether a task has taken any batch from this source.
   bool delivered = false;
 
-  state(std::set<exchange::rank_t> sender_ranks, bool is_ordered)
-    : senders(std::move(sender_ranks)), ordered(is_ordered)
+  state(std::set<exchange::worker_t> sender_workers, bool is_ordered)
+    : senders(std::move(sender_workers)), ordered(is_ordered)
   {
   }
 
@@ -78,8 +79,8 @@ struct sirius_physical_exchange_source::state {
 
   /// Under mutex. The stream ended having brought nothing: one empty batch is still owed, as a
   /// local producer would hand on, since operators such as a hash join wait for a batch per side.
-  /// Not on a rank a gather does not target (no senders): what it holds is not part of the result,
-  /// and an aggregate there would make a row of nothing.
+  /// Not on a worker a gather does not target (no senders): what it holds is not part of the
+  /// result, and an aggregate there would make a row of nothing.
   [[nodiscard]] bool owes_empty_batch() const
   {
     return gpu != nullptr && !senders.empty() && !delivered && !error && all_ended() &&
@@ -115,7 +116,7 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
 
   explicit receiver(std::shared_ptr<state> st) : s(std::move(st)) {}
 
-  void on_batch(exchange::rank_t from,
+  void on_batch(exchange::worker_t from,
                 std::uint64_t batch,
                 std::shared_ptr<cucascade::data_batch> data) override
   {
@@ -123,7 +124,7 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
       std::lock_guard lock{s->mutex};
       if (!s->senders.contains(from) || s->ended.contains(from)) {
         s->error = std::make_exception_ptr(
-          sirius::internal_exception("exchange source: an unexpected batch from rank {}", from));
+          sirius::internal_exception("exchange source: an unexpected batch from worker {}", from));
       } else if (s->ordered) {
         s->held.emplace(std::make_pair(from, batch), std::move(data));
         return;  // released once every sender has ended
@@ -138,7 +139,7 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
     s->schedule();
   }
 
-  void on_end(exchange::rank_t from) override
+  void on_end(exchange::worker_t from) override
   {
     bool done = false;
     {
@@ -168,7 +169,7 @@ sirius_physical_exchange_source::sirius_physical_exchange_source(
   std::size_t estimated_cardinality,
   std::shared_ptr<exchange::exchange_service> service,
   exchange::stream_id stream,
-  std::set<exchange::rank_t> senders,
+  std::set<exchange::worker_t> senders,
   bool ordered)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::EXCHANGE_SOURCE, std::move(types), estimated_cardinality),
@@ -180,7 +181,7 @@ sirius_physical_exchange_source::sirius_physical_exchange_source(
   for (auto const r : _state->senders) {
     if (r >= _service->world_size()) {
       throw sirius::invalid_input_exception(
-        "exchange source: sender rank {} of {}", r, _service->world_size());
+        "exchange source: sender worker {} of {}", r, _service->world_size());
     }
   }
   _service->attach(_stream, std::make_shared<receiver>(_state));
@@ -262,7 +263,7 @@ std::optional<task_creation_hint> sirius_physical_exchange_source::get_next_task
     if (ready) { return task_creation_hint{TaskCreationHint::READY, this}; }
     finished = _state->all_ended();
   }
-  // Walk on to this rank's producer, so its scans are scheduled while this source waits.
+  // Walk on to this worker's producer, so its scans are scheduled while this source waits.
   for (auto const& p : get_ports()) {
     if (p->src_pipeline && !p->src_pipeline->is_pipeline_finished()) {
       return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA,
@@ -306,7 +307,7 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_in
   }
   if (empty_on != nullptr) {
     rmm::cuda_set_device_raii const device{rmm::cuda_device_id{empty_on->get_device_id()}};
-    // Shaped like what this rank's own sink on the stream was given, which can differ from the
+    // Shaped like what this worker's own sink on the stream was given, which can differ from the
     // declared types; the types only when that sink saw nothing.
     auto const* sink =
       children.empty() ? nullptr : dynamic_cast<sirius_physical_exchange_sink*>(children[0].get());

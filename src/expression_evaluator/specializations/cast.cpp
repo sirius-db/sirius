@@ -129,7 +129,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
   // physical representation tunnel. Semantic casts may use the cuDF AST path.
   if (ast_supported && alt.kind == sirius::ast::cast_kind::semantic &&
       _policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
-      (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)) {
+      joins_ast(ast_op_count, mode)) {
     auto child            = evaluate(*alt.child, evaluation_mode::AST);
     auto const& cast_expr = _ast_tree.emplace<cudf::ast::operation>(
       cast_op_to_ast(alt.target_type.id()), child.get_expr());
