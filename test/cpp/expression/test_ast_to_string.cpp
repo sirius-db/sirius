@@ -337,6 +337,26 @@ TEST_CASE("ast to_string - cast", "[ast][to_string]")
   CHECK(node{std::move(any_size)}.to_string() == "CAST(#1 AS INTEGER[ANY])");
 }
 
+TEST_CASE("ast to_string - casts containing STRUCT use Sirius type spelling", "[ast][to_string]")
+{
+  auto const struct_type  = logical_type::make(type_id::STRUCT);
+  auto const struct_array = logical_type::make_array(struct_type, 2);
+  for (auto const& [target, spelling] :
+       {std::pair{struct_type, "STRUCT"},
+        std::pair{struct_array, "STRUCT[2]"},
+        std::pair{logical_type::make_array(struct_type, 0), "STRUCT[ANY]"},
+        std::pair{logical_type::make_array(struct_array, 4), "STRUCT[2][4]"}}) {
+    for (bool const try_cast : {false, true}) {
+      cast c;
+      c.child                  = make_ref(0);
+      c.target_type            = target;
+      c.try_cast               = try_cast;
+      std::string const prefix = try_cast ? "TRY_CAST(#0 AS " : "CAST(#0 AS ";
+      CHECK(node{std::move(c)}.to_string() == prefix + spelling + ")");
+    }
+  }
+}
+
 TEST_CASE("ast to_string - unary operators", "[ast][to_string]")
 {
   CHECK(node{unary_op{unary_op::kind::op_not, make_ref(0)}}.to_string() == "(NOT #0)");

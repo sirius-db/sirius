@@ -116,6 +116,7 @@ struct text {
 
   static std::string type(sirius::logical_type const& t)
   {
+    if (contains_struct(t)) { return t.to_string(); }
     auto const converted = duckdb_type(t);
     return converted ? converted->ToString() : t.to_string();
   }
