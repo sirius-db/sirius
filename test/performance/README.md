@@ -193,6 +193,63 @@ results (`REF=<dir>` overrides it). Such a run has no DuckDB timings, so
 saved by the retired scripts (`duckdb/result_q<N>.txt`) are not read; capture
 them again once with `--engine cpu`.
 
+### TPC-DS benchmark tests
+
+`tpcds_power_throughput.py` runs the spec's power test (stream 0) and two
+throughput tests of `--streams` (Sq, default 4) concurrent streams: streams 1..Sq,
+then Sq+1..2Sq. It writes `timings.csv`, `summary.txt` and `metrics.json` under
+`output/tpcds_power_<ts>_sf<SF>_s<streams>/` and validates every stream against
+DuckDB. A failing query stops the run with no score and a nonzero exit. Every
+score has `"official": false`: the runs are not audited.
+
+With `--input`, every stream runs DuckDB's 99 query texts (fixed substitution
+parameters) in its own seeded order, validated against `--duckdb-results` or a
+DuckDB CPU pass after the timed tests. There is no load test or data maintenance, so
+`metrics.json` reports `qphds_power_throughput = floor(SF * Q / sqrt(T_PT * T_TT))`,
+the two measured terms of the official formula.
+
+With `--flat-data`, it runs the whole TPC-DS v4.0.0 test sequence with the TPC-DS
+kit, and also reports `qphds`, the spec's QphDS@SF formula:
+
+- **Load test:** creates a native DuckDB database in the run directory from dsdgen's
+  flat files (T_Load: create tables, `COPY`, checkpoint). On the GPU it then pins
+  every table (`--pin host` by default, or `gpu`): Sirius's unpinned scan of a
+  DuckDB table reads the checkpointed image, so it would still return the rows
+  data maintenance deletes, while a pinned table's scans apply them.
+- **Query streams:** dsqgen writes streams 0..2Sq, seeded with the Load End Time
+  (`--rngseed` fixes it), in the `netezza` dialect. Two rewrites make them parse in
+  DuckDB: `+ 30 days` becomes `+ INTERVAL (30) DAY`, and query90's alias `at` is
+  quoted.
+- **Data maintenance tests 1 and 2:** Sq/2 refresh runs each. A refresh run loads
+  its refresh set into staging tables, runs the 4 deletes, then inserts through the
+  spec's 7 views (`tpcds_data_maintenance.sql`).
+- **Validation:** after the timed tests, a DuckDB CPU replay loads a second database
+  from the same files and runs the same streams and refresh runs in order. It also
+  checks that every refresh run changed the same row counts. Both databases are
+  deleted at the end.
+
+The load and data maintenance run on DuckDB's CPU engine, because Sirius executes
+queries only. The pinned kit is dsdgen/dsqgen 2.10.0, not the 4.0.0 the spec
+requires.
+
+`generate_tpcds_flat.sh <SF> <Sq>` writes the flat files: the base data and refresh
+sets 1..Sq, for SF 1 and up. Without `--kit-dir`, it clones
+[gregrahn/tpcds-kit](https://github.com/gregrahn/tpcds-kit) at a pinned commit into
+`test_datasets/tpcds-kit` and builds it. The kit is under the TPC EULA, so it is
+fetched rather than committed. Point `--kit-dir` (and the runner's `--kit`) at an
+official DSGen download to use that version instead. SF1 takes about a minute and
+1.3 GB.
+
+`run_tpcds_power.sh` adds `run_tpcds.sh`'s engine settings and its saved-results
+lookup, and picks `--flat-data` when `DATA` has `base/` and `refresh/`:
+
+```bash
+DATA=test_datasets/tpcds_parquet_sf1 SF=1 pixi run bash test/performance/run_tpcds_power.sh
+
+bash test/performance/generate_tpcds_flat.sh 1 4
+DATA=test_datasets/tpcds_flat_sf1 SF=1 pixi run bash test/performance/run_tpcds_power.sh
+```
+
 ## Prerequisites
 
 - Sirius must be built: `pixi run make -j12` (from project root)
