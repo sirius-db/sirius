@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/parquet_metadata_compat.hpp"
 
 #ifdef CUCASCADE_HAS_CUFILE
 
@@ -443,8 +444,7 @@ TEST_CASE("cuFile scan reads and decodes selected Parquet chunks like native", "
   CHECK(std::equal(footer->data(), footer->data() + footer->size(), cufile_footer->data()));
   cudf::io::parquet::experimental::hybrid_scan_reader reader(
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
-  auto metadata =
-    std::make_shared<cudf::io::parquet::FileMetaData const>(reader.parquet_metadata());
+  auto metadata = sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata());
   REQUIRE(metadata->row_groups.size() >= 4);
   std::vector<cudf::size_type> const groups{
     1, static_cast<cudf::size_type>(metadata->row_groups.size() - 1)};
@@ -544,7 +544,8 @@ TEST_CASE("cuFile lanes read every column chunk of one vectored request", "[cufi
   auto footer  = cudf::io::parquet::fetch_footer_to_host(*baseline);
   cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
-  auto const metadata = footer_reader.parquet_metadata();
+  auto const metadata =
+    *sirius::cudf_compat::share_parquet_metadata(footer_reader.parquet_metadata());
   std::vector<cudf::size_type> groups(metadata.row_groups.size());
   std::iota(groups.begin(), groups.end(), 0);
   auto const ranges = sirius::op::scan::column_chunk_ranges(metadata, options, groups);
@@ -776,7 +777,7 @@ TEST_CASE("cufile_bulk_read picks the Parquet read route of cuFile scans",
     cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
       cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
     auto const metadata =
-      std::make_shared<cudf::io::parquet::FileMetaData const>(footer_reader.parquet_metadata());
+      sirius::cudf_compat::share_parquet_metadata(footer_reader.parquet_metadata());
     std::vector<cudf::size_type> groups(metadata->row_groups.size());
     std::iota(groups.begin(), groups.end(), 0);
     std::array<parquet_source, 1> const sources{{{source, metadata, groups}}};
@@ -830,7 +831,7 @@ TEST_CASE("a multi-file split on the cuFile bulk route reads every file at once"
     cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
       cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
     auto const metadata =
-      std::make_shared<cudf::io::parquet::FileMetaData const>(footer_reader.parquet_metadata());
+      sirius::cudf_compat::share_parquet_metadata(footer_reader.parquet_metadata());
     // A different row group of each file.
     std::vector<cudf::size_type> const groups{static_cast<cudf::size_type>(i)};
     auto const expected = expected_rows(*metadata, groups);
@@ -880,7 +881,7 @@ TEST_CASE("a multi-file split reports a fatal device failure over an ordinary on
     cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
       cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
     auto const metadata =
-      std::make_shared<cudf::io::parquet::FileMetaData const>(footer_reader.parquet_metadata());
+      sirius::cudf_compat::share_parquet_metadata(footer_reader.parquet_metadata());
     sources.push_back(parquet_source{std::move(source), metadata, {0}});
   }
   // The first file's cuFileRead fails (an ordinary I/O error); the second file's copies end in a
