@@ -24,17 +24,31 @@
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
+#include <memory>
 #include <optional>
 #include <vector>
 
 namespace sirius {
 namespace memory {
 
+class host_or_workers;
+
 class sirius_memory_reservation_manager : public cucascade::memory::memory_reservation_manager {
  public:
   using allocation_tracking_scope =
     cucascade::memory::reservation_aware_resource_adaptor::AllocationTrackingScope;
 
+  /**
+   * @brief Builds the memory spaces of @p configs and installs their allocators.
+   *
+   * Starts `host_or_workers` when the GPU spaces form two or more islands (`peer_islands`), where
+   * accumulated-filter publications that span islands OR on the host, and the CPUs the calling
+   * thread may run on allow more than one thread per OR (`host_or_workers::thread_budget`). The
+   * helper threads inherit those CPUs, so the engine constructs its manager while it holds its
+   * startup affinity.
+   *
+   * @param configs The spaces to build; at least one GPU space
+   */
   explicit sirius_memory_reservation_manager(
     const std::vector<cucascade::memory::memory_space_config>& configs);
 
@@ -67,8 +81,20 @@ class sirius_memory_reservation_manager : public cucascade::memory::memory_reser
   [[nodiscard]] static cucascade::memory::memory_space const* host_staging_space(
     cucascade::memory::memory_space const& space);
 
+  /**
+   * @brief Look up the host OR helper threads of the live manager that owns a GPU space.
+   *
+   * Lookups are synchronized; the returned workers live as long as the manager that owns @p space.
+   *
+   * @param space GPU memory space to look up
+   * @return The workers, or nullptr if @p space is unregistered or its manager created none
+   */
+  [[nodiscard]] static host_or_workers* host_or_workers_of(
+    cucascade::memory::memory_space const& space);
+
  private:
   std::vector<runtime_stream_pool::registration> runtime_stream_pools_;
+  std::unique_ptr<host_or_workers> host_or_workers_;
   void restore_device_resources() noexcept;
 
   struct device_resource_registration {
