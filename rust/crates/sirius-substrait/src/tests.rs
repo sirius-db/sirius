@@ -472,7 +472,10 @@ fn relation_depth_is_bounded_for_decoded_plans() {
         input = filtered(input);
     }
     assert!(SubstraitConsumer::from_plan(&plan(input.clone())).is_ok());
-    rejects(&plan(filtered(input)));
+    assert!(matches!(
+        SubstraitConsumer::from_plan(&plan(filtered(input))),
+        Err(Error::Unsupported("Relation nesting exceeds 64"))
+    ));
 }
 
 #[test]
