@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cuda/gpu_completion.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "helper/type_conversions.hpp"
@@ -26,6 +27,7 @@
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
 #include "op/sirius_physical_operator.hpp"
+#include "pipeline/completion_handler.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/pipeline_memory_history.hpp"
@@ -56,14 +58,19 @@
 #include <scan_manager/sirius_scan_manager.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1440,6 +1447,11 @@ TEST_CASE("gpu_pipeline_task does not reschedule dynamic filter cleanup with unj
   REQUIRE(local != nullptr);
   local->set_reservation(std::move(reservation), info);
   advance_to_reserving(*task);
+  sirius::gpu_completion_test_hooks completion_hooks;
+  std::vector<std::unique_ptr<void, void (*)(void*)>> retained_inputs;
+  completion_hooks.retain = [&](void* owner, void (*destroy)(void*)) {
+    retained_inputs.emplace_back(owner, destroy);
+  };
   REQUIRE_THROWS_AS(task->execute(stream), sirius::unjoined_gpu_work);
   REQUIRE(execute_calls == 1);
   REQUIRE(sink_calls == 0);
@@ -1453,6 +1465,7 @@ TEST_CASE("gpu_pipeline_task does not reschedule dynamic filter cleanup with unj
                   .has_value());
   task.reset();
   REQUIRE_FALSE(batch->try_to_mutable().has_value());
+  retained_inputs.clear();
   retained.reset();
   REQUIRE(batch->try_to_mutable().has_value());
 }
@@ -2285,4 +2298,155 @@ TEST_CASE(
   }
   retry.reset();
   REQUIRE(source_lifetime.expired());
+}
+
+TEST_CASE("GPU task retains live data when completion cannot be confirmed",
+          "[gpu_pipeline_task][unsafe_completion]")
+{
+  // Prepare, operator completion, operator OOM cleanup, sink completion and sink OOM cleanup.
+  auto mode = GENERATE(0, 1, 2, 3, 4);
+  CAPTURE(mode);
+  pipeline_task_history_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream;
+  auto ctx    = create_pipeline_context();
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto batch                                 = f.create_gpu_data_batch(8, stream);
+  std::weak_ptr<cucascade::data_batch> input = batch;
+  std::weak_ptr<cucascade::data_batch> output;
+  int calls = 0;
+  int sinks = 0;
+  ctx.stub_op->on_execute =
+    [&](auto const&, ::cuda::stream_ref task_stream) -> std::unique_ptr<sirius::op::operator_data> {
+    ++calls;
+    if (mode == 2) throw rmm::out_of_memory("operator failed after submitting work");
+    auto result = f.create_gpu_data_batch(8, task_stream);
+    output      = result;
+    return std::make_unique<sirius::op::pipelineable_operator_data>(
+      std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(result)});
+  };
+  ctx.stub_op->on_sink = [&](auto const&, ::cuda::stream_ref) {
+    ++sinks;
+    if (mode == 4) throw rmm::out_of_memory("sink failed after submitting work");
+  };
+  auto task = create_pipeline_task(f, global, std::move(batch), 1ULL << 20, 1);
+  sirius::gpu_completion_test_hooks hooks;
+  std::vector<std::unique_ptr<void, void (*)(void*)>> owners;
+  using enum sirius::gpu_completion_point;
+  auto const expected_point = mode == 0   ? prepare
+                              : mode == 1 ? execute
+                              : mode == 3 ? sink
+                                          : failure;
+  hooks.status              = [expected_point](auto point) {
+    return point == expected_point ? cudaErrorIllegalAddress : cudaSuccess;
+  };
+  hooks.retain = [&](void* owner, void (*destroy)(void*)) { owners.emplace_back(owner, destroy); };
+  try {
+    task->execute(stream);
+    FAIL("expected unconfirmed completion");
+  } catch (sirius::unjoined_gpu_work const& error) {
+    CHECK(error.error_code() == cudaErrorIllegalAddress);
+    CHECK(error.point() == expected_point);
+    if (mode == 2)
+      CHECK(std::string(error.prior_error()).find("operator failed") != std::string::npos);
+    if (mode == 4) CHECK(std::string(error.prior_error()).find("sink failed") != std::string::npos);
+  }
+  REQUIRE(hooks.joined);
+  REQUIRE_FALSE(owners.empty());
+  CHECK(calls == (mode == 0 ? 0 : 1));
+  CHECK(sinks == (mode >= 3 ? 1 : 0));
+  if (mode <= 2) CHECK_FALSE(input.expired());
+  if (mode == 1 || mode >= 3) CHECK_FALSE(output.expired());
+  CHECK(global->get_memory_history().size() == 0);
+  // The injected failure follows a successful real wait, so tests may explicitly reclaim it.
+  owners.clear();
+  f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>()
+    ->reset_stream_reservation(stream);
+  task.reset();
+  CHECK(input.expired());
+  CHECK(output.expired());
+}
+
+TEST_CASE("GPU task keeps the cause nested in an operator's unjoined error",
+          "[gpu_pipeline_task][unsafe_completion]")
+{
+  pipeline_task_history_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream;
+  auto ctx    = create_pipeline_context();
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto batch = f.create_gpu_data_batch(8, stream);
+  // Accumulation cleanup reports unjoined work this way, with the original failure nested.
+  ctx.stub_op->on_execute = [](auto const&,
+                               ::cuda::stream_ref) -> std::unique_ptr<sirius::op::operator_data> {
+    try {
+      throw std::runtime_error("accumulation failed");
+    } catch (...) {
+      std::throw_with_nested(sirius::unjoined_gpu_work{});
+    }
+  };
+  auto task = create_pipeline_task(f, global, std::move(batch), 1ULL << 20, 1);
+  sirius::gpu_completion_test_hooks hooks;
+  std::vector<std::unique_ptr<void, void (*)(void*)>> owners;
+  hooks.retain = [&](void* owner, void (*destroy)(void*)) { owners.emplace_back(owner, destroy); };
+  try {
+    task->execute(stream);
+    FAIL("expected unconfirmed completion");
+  } catch (sirius::unjoined_gpu_work const& error) {
+    try {
+      std::rethrow_if_nested(error);
+      FAIL("the nested cause was dropped");
+    } catch (std::runtime_error const& cause) {
+      CHECK(std::string(cause.what()) == "accumulation failed");
+    }
+  }
+  REQUIRE_FALSE(owners.empty());
+  owners.clear();
+  f.gpu_space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>()
+    ->reset_stream_reservation(stream);
+  task.reset();
+}
+
+TEST_CASE("GPU task parked behind a retained reader stops with its query",
+          "[gpu_pipeline_task][unsafe_completion]")
+{
+  using namespace std::chrono_literals;
+  pipeline_task_history_fixture f;
+  REQUIRE(f.setup());
+  rmm::cuda_stream stream, stream_data_init;
+  auto batch = f.create_host_data_batch(8, stream_data_init);
+  // A sibling input whose GPU completion was never confirmed keeps its shared lock, so this
+  // task's in-place upgrade to the GPU cannot take the exclusive one.
+  std::optional<cucascade::read_only_data_batch> retained = batch->to_read_only();
+
+  auto ctx    = create_pipeline_context();
+  auto global = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  auto completion = std::make_shared<sirius::pipeline::completion_handler>();
+  global->set_completion_handler(completion);
+  int calls               = 0;
+  ctx.stub_op->on_execute = [&](auto const&,
+                                ::cuda::stream_ref) -> std::unique_ptr<sirius::op::operator_data> {
+    ++calls;
+    return nullptr;
+  };
+  auto task = create_pipeline_task(f, global, batch, 1ULL << 20, 1);
+
+  auto run = std::async(std::launch::async, [&] { task->execute(stream); });
+  CHECK(run.wait_for(100ms) == std::future_status::timeout);
+  // The query fails elsewhere, as it does when the sibling reports unconfirmed completion.
+  completion->report_error("query failed in another task");
+  auto const status = run.wait_for(5s);
+  // Unblock a regressed implementation before its thread leaves the fixture.
+  if (status != std::future_status::ready) { retained.reset(); }
+  REQUIRE(status == std::future_status::ready);
+  CHECK_THROWS_AS(run.get(), std::runtime_error);
+  CHECK(calls == 0);
+  // The stopped task released nothing that the reader still depends on.
+  REQUIRE(retained.has_value());
+  CHECK(retained->get_current_tier() == cucascade::memory::Tier::HOST);
+  retained.reset();
+  task.reset();
 }

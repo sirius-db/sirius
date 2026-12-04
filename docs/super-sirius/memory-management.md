@@ -321,7 +321,9 @@ Three mechanisms carry it:
    operator `execute()` and again after `publish_output`. Its exception handlers synchronize while
    the corresponding inputs and outputs are still alive, before rethrowing lets them unwind. This
    also ensures cross-task state freed by `finalize_operator` is not freed under a straggling sink
-   enqueue.
+   enqueue. If one of these waits fails, completion is unconfirmed: the task retains those owners
+   instead of destroying them (see
+   [GPU completion and shutdown](query-lifecycle.md#gpu-completion-and-shutdown)).
 
 Suspected violations show up as torn GPU→HOST conversions, scribbled string or selection
 geometry, or wild-pointer MMU faults, almost always under concurrency plus memory pressure.

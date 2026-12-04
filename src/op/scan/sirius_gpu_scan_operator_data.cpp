@@ -300,7 +300,8 @@ void scan_operator_input::prepare_for_processing(
       // clone path: keep shared pin storage on its original GPU, and bind only
       // this input to the copy on the executor's device. The helper rechecks
       // residency under its lock and waits for the source writer before copying.
-      auto prepared = pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream);
+      auto prepared =
+        pipeline::lock_and_prepare_batch(batch, requested_memory_space, stream, preparation_stop());
       if (!prepared) throw std::runtime_error("Cannot prepare cached scan on its assigned GPU");
       std::visit(
         [&](auto& locked) {

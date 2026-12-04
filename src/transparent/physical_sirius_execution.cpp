@@ -489,7 +489,11 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       runtime_unavailable_error = true;
     } catch (std::exception& e) {
       if (window) window->report_failure(std::current_exception());
-      state.sirius_context->get_query_lifecycle_registry().report_failure(std::current_exception());
+      // Attribute the failure to this window: an unconfirmed GPU completion without a query
+      // retains every other query's resources as well.
+      state.sirius_context->get_query_lifecycle_registry().report_failure(
+        std::current_exception(),
+        window ? std::optional{window->query_id()} : std::optional<sirius::query_id_t>{});
       gpu_error  = duckdb::ErrorData(e);
       gpu_failed = true;
     }

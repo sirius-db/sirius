@@ -246,6 +246,7 @@ bool scoped_pool_access_fault::consumed() const
 
 extern "C" cudaError_t __real_cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned int);
 extern "C" cudaError_t __real_cudaDeviceSynchronize();
+extern "C" cudaError_t __real_cudaSetDevice(int);
 extern "C" cudaError_t __real_cudaEventSynchronize(cudaEvent_t);
 extern "C" cudaError_t __real_cudaMemPoolGetAccess(cudaMemAccessFlags*,
                                                    cudaMemPool_t,
@@ -267,6 +268,14 @@ extern "C" cudaError_t __wrap_cudaDeviceSynchronize()
       status != cudaSuccess)
     return status;
   return __real_cudaDeviceSynchronize();
+}
+
+extern "C" cudaError_t __wrap_cudaSetDevice(int device)
+{
+  if (auto status = take_status(sirius::test::scoped_cuda_status_fault::select_device);
+      status != cudaSuccess)
+    return status;
+  return __real_cudaSetDevice(device);
 }
 
 extern "C" cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t event)
