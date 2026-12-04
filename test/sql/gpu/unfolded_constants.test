@@ -1,0 +1,394 @@
+# name: test/sql/gpu/unfolded_constants.test
+# description: calls whose operands are all constants, left by DuckDB's coalesce simplification, run on the GPU under every evaluator strategy and equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/unfolded_constants.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# DuckDB's statistics propagation reduces coalesce(<non-null constant>, x) to the constant after
+# constant folding has run, so the GPU receives calls such as month(DATE '2020-02-01') whose
+# operands are all constants. These cases check that such calls run on the GPU and match the CPU.
+
+statement ok
+CREATE TABLE t AS SELECT i::INTEGER AS i, CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 100)::INTEGER END AS x, CASE WHEN i % 5 = 0 THEN NULL ELSE 'v' || (i % 13)::VARCHAR || 'a' END AS s, CASE WHEN i % 11 = 0 THEN NULL ELSE TIMESTAMP '2001-02-03 04:05:06' + to_seconds(i * 3607) END AS ts, CASE WHEN i % 3 = 0 THEN NULL ELSE (i * 0.5)::DOUBLE END AS f, CASE WHEN i % 4 = 0 THEN NULL ELSE i % 2 = 0 END AS b, CASE WHEN i % 9 = 0 THEN NULL ELSE (i * 0.25)::DECIMAL(10, 2) END AS dd, NULL::DATE AS null_date FROM range(2000) r(i);
+
+statement ok
+CHECKPOINT;
+
+# compare_all_strategies(q) of the C++ file is two parts in each case. First, with gpu_execution off,
+# DuckDB's physical plan of q has no coalesce in any letter case (the C++ helper lowers the plan
+# text), so q reaches the GPU with an all-constant call. Then q runs under each evaluator strategy on
+# the CPU and on the GPU. The labels are not reset: every strategy gives the same rows.
+
+# ---- case: date part of a constant left by coalesce simplification
+
+# The unoptimized plan still contains COALESCE when EXPLAIN shows all plans.
+statement ok
+SET explain_output = 'all';
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET explain_output = 'physical_only';
+
+query II
+EXPLAIN SELECT month(coalesce(DATE '2020-02-01', CASE WHEN s LIKE '%a%' THEN DATE '2000-12-05' ELSE DATE '2019-01-01' END)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, month(coalesce(DATE '2020-02-01', CASE WHEN s LIKE '%a%' THEN DATE '2000-12-05' ELSE DATE '2019-01-01' END)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, year(coalesce(DATE '2020-02-01', ts::DATE)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, hour(coalesce(TIMESTAMP '2020-02-01 13:14:15', ts)), day(coalesce(TIMESTAMP '2020-02-01 13:14:15', ts)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, month(coalesce(null_date, NULL::DATE)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, date_trunc('hour', coalesce(TIMESTAMP '2020-02-01 13:14:15', ts)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+statement ok
+SET explain_output = 'all';
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Fuzz finding 010-gpu_error-5f584789. Without `i` the scan projects no columns.
+query I rowsort date_1
+SELECT month(coalesce(DATE '2020-02-01', CASE WHEN s LIKE '%a%' THEN DATE '2000-12-05' ELSE DATE '2019-01-01' END)) FROM t
+----
+
+query II rowsort date_2
+SELECT i, month(coalesce(DATE '2020-02-01', CASE WHEN s LIKE '%a%' THEN DATE '2000-12-05' ELSE DATE '2019-01-01' END)) FROM t
+----
+
+query II rowsort date_3
+SELECT i, year(coalesce(DATE '2020-02-01', ts::DATE)) FROM t
+----
+
+query III rowsort date_4
+SELECT i, hour(coalesce(TIMESTAMP '2020-02-01 13:14:15', ts)), day(coalesce(TIMESTAMP '2020-02-01 13:14:15', ts)) FROM t
+----
+
+query II rowsort date_5
+SELECT i, month(coalesce(null_date, NULL::DATE)) FROM t
+----
+
+query II rowsort date_6
+SELECT i, date_trunc('hour', coalesce(TIMESTAMP '2020-02-01 13:14:15', ts)) FROM t
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+statement ok
+RESET explain_output;
+
+# ---- case: string functions of a constant left by coalesce simplification
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET explain_output = 'physical_only';
+
+query II
+EXPLAIN SELECT i, strlen(coalesce('apple', s)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, length(coalesce('apple', s)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, upper(coalesce('apple', s)), lower(coalesce('APPLE', s)) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, substring(coalesce('apple', s), 2, 3) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce('apple', s) LIKE '%pp%le%', coalesce('apple', s) NOT LIKE '%pp%x%', coalesce('apple', s) LIKE 'a_ple' FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, contains(coalesce('apple', s), 'pl'), prefix(coalesce('apple', s), 'ap'), suffix(coalesce('apple', s), 'le') FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, regexp_replace(coalesce('apple', s), 'p', 'x') FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+statement ok
+RESET explain_output;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort str_1
+SELECT i, strlen(coalesce('apple', s)) FROM t
+----
+
+query II rowsort str_2
+SELECT i, length(coalesce('apple', s)) FROM t
+----
+
+query III rowsort str_3
+SELECT i, upper(coalesce('apple', s)), lower(coalesce('APPLE', s)) FROM t
+----
+
+query II rowsort str_4
+SELECT i, substring(coalesce('apple', s), 2, 3) FROM t
+----
+
+# DuckDB rewrites `LIKE '%lit%'` to contains(), so these patterns keep the LIKE handler.
+query IIII rowsort str_5
+SELECT i, coalesce('apple', s) LIKE '%pp%le%', coalesce('apple', s) NOT LIKE '%pp%x%', coalesce('apple', s) LIKE 'a_ple' FROM t
+----
+
+query IIII rowsort str_6
+SELECT i, contains(coalesce('apple', s), 'pl'), prefix(coalesce('apple', s), 'ap'), suffix(coalesce('apple', s), 'le') FROM t
+----
+
+query II rowsort str_7
+SELECT i, regexp_replace(coalesce('apple', s), 'p', 'x') FROM t
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: arithmetic and IN over constants left by coalesce simplification
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET explain_output = 'physical_only';
+
+query II
+EXPLAIN SELECT i, coalesce(2, x) + 1 FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, (coalesce(2, x) + 1) * coalesce(3, x) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce(2.5::DOUBLE, f) / 2 FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce(2, x) IN (1, 2), coalesce(2, x) NOT IN (2, 3) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce('apple', s) IN ('apple', 'pear') FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce(2, x) IN (x, i) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce(2.5, dd) + 1 FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+statement ok
+RESET explain_output;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort arith_1
+SELECT i, coalesce(2, x) + 1 FROM t
+----
+
+query II rowsort arith_2
+SELECT i, (coalesce(2, x) + 1) * coalesce(3, x) FROM t
+----
+
+query II rowsort arith_3
+SELECT i, coalesce(2.5::DOUBLE, f) / 2 FROM t
+----
+
+query III rowsort arith_4
+SELECT i, coalesce(2, x) IN (1, 2), coalesce(2, x) NOT IN (2, 3) FROM t
+----
+
+query II rowsort arith_5
+SELECT i, coalesce('apple', s) IN ('apple', 'pear') FROM t
+----
+
+query II rowsort arith_6
+SELECT i, coalesce(2, x) IN (x, i) FROM t
+----
+
+# DECIMAL arithmetic has no AST form, so every strategy takes the materialize path.
+query II rowsort arith_7
+SELECT i, coalesce(2.5, dd) + 1 FROM t
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: predicates over constants left by coalesce simplification
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET explain_output = 'physical_only';
+
+query II
+EXPLAIN SELECT i, coalesce('apple', s) = 'apple', coalesce('apple', s) < 'pear' FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce('apple', s) IS DISTINCT FROM 'pear', coalesce(2, x) IS NOT DISTINCT FROM 2 FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce(2, x) BETWEEN 1 AND 3 FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, NOT coalesce(true, b) FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+query II
+EXPLAIN SELECT i, coalesce(2, x) IS NULL, coalesce(2, x) IS NOT NULL FROM t
+----
+physical_plan	<!REGEX>:(?i).*coalesce.*
+
+statement ok
+RESET explain_output;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort pred_1
+SELECT i, coalesce('apple', s) = 'apple', coalesce('apple', s) < 'pear' FROM t
+----
+
+query III rowsort pred_2
+SELECT i, coalesce('apple', s) IS DISTINCT FROM 'pear', coalesce(2, x) IS NOT DISTINCT FROM 2 FROM t
+----
+
+query II rowsort pred_3
+SELECT i, coalesce(2, x) BETWEEN 1 AND 3 FROM t
+----
+
+query II rowsort pred_4
+SELECT i, NOT coalesce(true, b) FROM t
+----
+
+query III rowsort pred_5
+SELECT i, coalesce(2, x) IS NULL, coalesce(2, x) IS NOT NULL FROM t
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0

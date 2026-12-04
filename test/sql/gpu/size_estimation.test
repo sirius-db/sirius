@@ -1,0 +1,158 @@
+# name: test/sql/gpu/size_estimation.test
+# description: grouped aggregations give the CPU rows with runtime size estimation on, and the same GPU rows with it off and on
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/size_estimation.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# Estimator wiring and the partition sizing of grouped aggregations. A changed partition count can split
+# a group across buckets, so the cases compare rows, not only that the query runs.
+
+# Enough distinct, wide rows to exercise partition sizing.
+statement ok
+CREATE TABLE facts AS
+SELECT (i % 512)::INTEGER AS g,
+       (i % 97)::INTEGER  AS k,
+       (i * 3)::BIGINT    AS v,
+       repeat('x', 48)    AS payload
+FROM range(200000) t(i);
+
+statement ok
+CREATE TABLE dims AS SELECT i::INTEGER AS k, ('d' || i) AS label FROM range(97) t(i);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution grouped aggregation is correct with size estimation on
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_runtime_size_estimation = true;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# A wrong partition count duplicates groups rather than raising an error.
+query III rowsort agg_1
+SELECT g, COUNT(*) AS n, SUM(v) AS total FROM facts GROUP BY g
+----
+
+query III rowsort agg_2
+SELECT g, MIN(v) AS lo, MAX(v) AS hi FROM facts GROUP BY g
+----
+
+# A filter exercises the learned-ratio path.
+query II rowsort agg_3
+SELECT g, COUNT(*) AS n FROM facts WHERE v % 7 = 0 GROUP BY g
+----
+
+endloop
+
+statement ok
+RESET enable_runtime_size_estimation;
+
+# ---- case: gpu_execution grouped aggregation above a join is correct with estimation on
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_runtime_size_estimation = true;
+
+# Whether the estimate engages depends on timing (a fan-in estimate needs a completed build and enough
+# ratio samples). The rows must be right either way.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort join_1
+SELECT d.label, COUNT(*) AS n, SUM(f.v) AS total FROM facts f JOIN dims d ON f.k = d.k GROUP BY d.label
+----
+
+query II rowsort join_2
+SELECT d.label, COUNT(DISTINCT f.g) AS groups FROM facts f JOIN dims d ON f.k = d.k WHERE f.v > 100000 GROUP BY d.label
+----
+
+endloop
+
+statement ok
+RESET enable_runtime_size_estimation;
+
+# ---- case: gpu_execution size estimation produces the same rows either way
+
+# Both passes run on the GPU: the pass with estimation off stores the rows, the pass with estimation on
+# must give the same multiset, so a group duplicated across partitions is not hidden. One block for each
+# query of the C++ loop, in its order (off, then on).
+
+statement ok
+SET gpu_execution = true;
+
+foreach estimation false true
+
+statement ok
+SET enable_runtime_size_estimation = {estimation};
+
+query III rowsort either_1
+SELECT g, COUNT(*) AS n, SUM(v) AS total FROM facts GROUP BY g
+----
+
+endloop
+
+foreach estimation false true
+
+statement ok
+SET enable_runtime_size_estimation = {estimation};
+
+query III rowsort either_2
+SELECT d.label, COUNT(*) AS n, SUM(f.v) AS total FROM facts f JOIN dims d ON f.k = d.k GROUP BY d.label
+----
+
+endloop
+
+# A grouped aggregate with a COUNT(DISTINCT).
+
+foreach estimation false true
+
+statement ok
+SET enable_runtime_size_estimation = {estimation};
+
+query III rowsort either_3
+SELECT g, COUNT(DISTINCT k) AS ks, SUM(v) AS total FROM facts GROUP BY g
+----
+
+endloop
+
+statement ok
+RESET enable_runtime_size_estimation;
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
