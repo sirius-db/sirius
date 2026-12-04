@@ -169,6 +169,9 @@ class PerformanceTestS3Tests(unittest.TestCase):
                 "s3://bench-bucket/tpch", gpu_execution=True, s3_input=s3_input
             )
 
+        unpin = list(benchmark.UNPIN_DUCKDB_THREADS_SQL)
+        self.assertEqual(events[: len(unpin)], unpin)
+        events = events[len(unpin) :]
         self.assertTrue(events[0].startswith("LOAD "))
         self.assertEqual(events[1], ("secret", con, True))
         self.assertTrue(events[2].startswith("CREATE OR REPLACE VIEW customer"))

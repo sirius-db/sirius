@@ -192,6 +192,16 @@ EXTENSION_PATH = os.path.join(
 
 DUCKDB_BIN = os.path.join(REPO_ROOT, BUILD_PATH, "duckdb")
 
+# DuckDB pins each of its CPU worker threads to one core on hosts with more than 64 cores
+# (pin_threads 'auto'), including the cores the NIC IRQs and Sirius's REST reactors use.
+# Turn that off. The setting only applies when the pool is (re)launched, so SET
+# threads/RESET threads relaunches the already-running workers unpinned at the default count.
+UNPIN_DUCKDB_THREADS_SQL = (
+    "SET pin_threads = 'off'",
+    "SET threads = 1",
+    "RESET threads",
+)
+
 S3_URI_PREFIX = "s3://"
 
 
@@ -879,6 +889,9 @@ def open_connection(
 def _configure_connection(con, source, gpu_execution, data_source, s3_input, workload):
     """Configure a connection; the caller closes it if any setup fails."""
 
+    for stmt in UNPIN_DUCKDB_THREADS_SQL:
+        con.execute(stmt)
+
     if data_source == "iceberg":
         # The setup file holds credentials and Sirius logs statement text, so
         # run it before Sirius is loaded.
@@ -1477,7 +1490,8 @@ def _build_precmd_temp_sql(
 
     # Load before timing; scaffolding stays on DuckDB's CPU execution path.
     extension = EXTENSION_PATH.replace("'", "''")
-    parts = [
+    parts = [f"{stmt};" for stmt in UNPIN_DUCKDB_THREADS_SQL]
+    parts += [
         f"LOAD '{extension}';",
         "SET gpu_execution = false;",
         "CREATE TEMP TABLE _timings (seq INTEGER, step VARCHAR, ts TIMESTAMP);",

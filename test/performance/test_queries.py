@@ -243,7 +243,10 @@ class TestOpenConnection(unittest.TestCase):
                 "unused.duckdb", gpu_execution=False, data_source="duckdb"
             )
 
-        self.assertEqual(con.statements, [])
+        # Only DuckDB's own thread unpinning; no Sirius setup.
+        self.assertEqual(
+            con.statements, list(performance_test.UNPIN_DUCKDB_THREADS_SQL)
+        )
 
 
 if __name__ == "__main__":
