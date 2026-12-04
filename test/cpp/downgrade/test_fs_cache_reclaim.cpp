@@ -902,21 +902,24 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
   }
 
   REQUIRE_FALSE(connection.Query("SET enable_duckdb_fallback = false")->HasError());
-  auto const query = "SELECT i FROM (VALUES (20), (10), (40), (30)) t(i) ORDER BY i";
-  auto check_rows  = [&] {
-    const auto before = context->get_transparent_execution_stats();
-    auto result       = connection.Query(query);
-    INFO((result->HasError() ? result->GetError() : std::string{}));
-    REQUIRE_FALSE(result->HasError());
-    REQUIRE(result->RowCount() == 4);
-    int expected = 10;
-    while (auto chunk = result->FetchRaw()) {
+  // Avoid allocating sort scratch from the same HOST pool the test fills.
+  auto const query       = "SELECT i FROM (VALUES (20), (10), (40), (30)) t(i)";
+  auto check_result_rows = [](duckdb::QueryResult& result) {
+    INFO((result.HasError() ? result.GetError() : std::string{}));
+    REQUIRE_FALSE(result.HasError());
+    std::vector<int> rows;
+    while (auto chunk = result.FetchRaw()) {
       for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
-        CHECK(chunk->GetValue(0, i).GetValue<int>() == expected);
-        expected += 10;
+        rows.push_back(chunk->GetValue(0, i).GetValue<int>());
       }
     }
-    CHECK(expected == 50);
+    std::ranges::sort(rows);
+    CHECK(rows == std::vector{10, 20, 30, 40});
+  };
+  auto check_rows = [&] {
+    const auto before = context->get_transparent_execution_stats();
+    auto result       = connection.Query(query);
+    check_result_rows(*result);
     CHECK(context->get_transparent_execution_stats().executions == before.executions + 1);
   };
   check_rows();
@@ -1080,9 +1083,7 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
         std::move(unblock).Invoke();
         REQUIRE(future.wait_for(5s) == std::future_status::ready);
         auto result = future.get();
-        INFO((result->HasError() ? result->GetError() : std::string{}));
-        REQUIRE_FALSE(result->HasError());
-        CHECK(result->RowCount() == 4);
+        check_result_rows(*result);
       }
     }
     if (excess_cache) {
@@ -1156,15 +1157,7 @@ TEST_CASE("Materialized results acquire HOST staging through task admission",
       for (auto* pending : {&first_result, &second_result}) {
         REQUIRE(pending->wait_for(5s) == std::future_status::ready);
         auto result = pending->get();
-        INFO((result->HasError() ? result->GetError() : std::string{}));
-        REQUIRE_FALSE(result->HasError());
-        REQUIRE(result->RowCount() == 4);
-        auto rows = result->FetchRaw();
-        REQUIRE(rows != nullptr);
-        REQUIRE(rows->size() == 4);
-        for (std::size_t i = 0; i < 4; ++i) {
-          CHECK(rows->GetValue(0, i).GetValue<int>() == static_cast<int>((i + 1) * 10));
-        }
+        check_result_rows(*result);
       }
       CHECK(resource->get_total_allocated_bytes() == host->get_max_memory() - block);
       pressure.reset();
