@@ -156,9 +156,6 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
     test/cpp/integration/test_gpu_execution_string_constants.cpp
     test/cpp/integration/test_gpu_execution_cte.cpp
-    test/cpp/integration/test_gpu_execution_decimal_avg.cpp
-    test/cpp/integration/test_gpu_execution_decimal_sum_overflow.cpp
-    test/cpp/integration/test_gpu_execution_decimal_integer_cast.cpp
     test/cpp/integration/test_gpu_execution_dense_count_join.cpp
     test/cpp/integration/test_gpu_execution_delim_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_delim_cte_rewrites.cpp
@@ -176,30 +173,20 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_date_arithmetic.cpp
     test/cpp/integration/test_gpu_execution_expression_fallback.cpp
     test/cpp/integration/test_gpu_execution_grouping_sets.cpp
-    test/cpp/integration/test_gpu_execution_division.cpp
-    test/cpp/integration/test_gpu_execution_hugeint.cpp
-    test/cpp/integration/test_gpu_execution_integer_sum_overflow.cpp
     test/cpp/integration/test_gpu_execution_semi_build_left.cpp
     test/cpp/integration/test_gpu_execution_single_join.cpp
-    test/cpp/integration/test_gpu_execution_unsigned_narrowing.cpp
     test/cpp/integration/test_gpu_execution_locality.cpp
     test/cpp/integration/test_gpu_execution_multi_format.cpp
     test/cpp/integration/test_gpu_execution_nested_loop_join_batches.cpp
-    test/cpp/integration/test_gpu_execution_regexp_replace.cpp
     test/cpp/integration/test_gpu_execution_size_estimation.cpp
     test/cpp/integration/test_gpu_execution_parquet_nan.cpp
     test/cpp/integration/test_gpu_execution_semantic_cast_fallback.cpp
-    test/cpp/integration/test_gpu_execution_integer_varchar_cast.cpp
     test/cpp/integration/test_gpu_execution_setting_scope.cpp
-    test/cpp/integration/test_gpu_execution_abs.cpp
     test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
-    test/cpp/integration/test_gpu_execution_negate.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp
     test/cpp/integration/test_gpu_execution_nvrtc_in_list.cpp
     test/cpp/integration/test_gpu_execution_sql_errors.cpp
-    test/cpp/integration/test_gpu_execution_round.cpp
-    test/cpp/integration/test_gpu_execution_substring.cpp
     test/cpp/integration/test_gpu_execution_table_function.cpp
     test/cpp/integration/test_parquet_bloom_filter_pushdown.cpp
     test/cpp/integration/test_required_null_scan.cpp
@@ -229,7 +216,6 @@ set(TEST_SOURCES
     test/cpp/integration/test_transparent_plan_estimates.cpp
     test/cpp/integration/test_transparent_provider_isolation.cpp
     test/cpp/integration/test_transparent_result_drain.cpp
-    test/cpp/integration/test_timestamp_extraction.cpp
     test/cpp/integration/test_transparent_runtime_fallback.cpp
     test/cpp/late_mat/test_column_origin.cpp
     test/cpp/late_mat/test_prepared_selection.cpp

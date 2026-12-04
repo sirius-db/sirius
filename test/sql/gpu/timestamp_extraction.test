@@ -1,0 +1,699 @@
+# name: test/sql/gpu/timestamp_extraction.test
+# description: millisecond(), microsecond() and extract() of dates and timestamps, and casts between timestamp precisions, on the GPU equal DuckDB on the CPU with every expression evaluator strategy
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/timestamp_extraction.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# The three C++ cases create a table timestamps, anew for each GENERATE value (column type and
+# strategy). Here a case creates it once for each column type, the three strategies read it, and it
+# is dropped before the next type. The CPU answer does not depend on the strategy, so one label
+# serves the three strategies.
+# check_extraction of the C++ file also requires that every result column is BIGINT, with the CPU and
+# with the GPU. A label compares the printed values only, so the column types are not checked here.
+
+# ---- case: timestamp millisecond and microsecond extraction matches DuckDB
+
+foreach type TIMESTAMP_S TIMESTAMP_MS TIMESTAMP TIMESTAMP_NS
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE TABLE timestamps (id BIGINT, t {type});
+
+# Table columns prevent constant folding of the extraction. The values keep sub-microsecond digits
+# for NS, also just before the epoch and before a minute boundary, where rounding and truncating
+# them differ.
+statement ok
+INSERT INTO timestamps VALUES (0, '1970-01-01 00:00:23.040000');
+
+statement ok
+INSERT INTO timestamps VALUES (1, '1970-01-01 00:00:07.739523');
+
+statement ok
+INSERT INTO timestamps VALUES (2, '1970-01-01 00:00:59.999999999');
+
+statement ok
+INSERT INTO timestamps VALUES (3, '1970-01-01 00:01:00');
+
+statement ok
+INSERT INTO timestamps VALUES (4, '1970-01-01 00:01:00.000001001');
+
+statement ok
+INSERT INTO timestamps VALUES (5, '1970-01-01 00:00:00.000000001');
+
+statement ok
+INSERT INTO timestamps VALUES (6, '1970-01-01 00:00:00');
+
+statement ok
+INSERT INTO timestamps VALUES (7, '1969-12-31 23:59:59.999999999');
+
+statement ok
+INSERT INTO timestamps VALUES (8, '1969-12-31 23:59:59.999999000');
+
+statement ok
+INSERT INTO timestamps VALUES (9, '1969-12-31 23:59:59.999998999');
+
+statement ok
+INSERT INTO timestamps VALUES (10, '1969-12-31 23:59:59.999000001');
+
+statement ok
+INSERT INTO timestamps VALUES (11, '1969-12-31 23:58:59.999999999');
+
+statement ok
+INSERT INTO timestamps VALUES (12, '1969-12-31 23:59:00');
+
+statement ok
+INSERT INTO timestamps VALUES (13, '1969-12-31 23:59:00.000000001');
+
+statement ok
+INSERT INTO timestamps VALUES (14, '1969-12-31 23:59:07.739523');
+
+statement ok
+INSERT INTO timestamps VALUES (15, '1900-01-01 12:34:23.040523');
+
+statement ok
+INSERT INTO timestamps VALUES (16, '2000-02-29 12:34:59.999999');
+
+statement ok
+INSERT INTO timestamps VALUES (17, 'infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (18, '-infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (19, NULL), (20, NULL);
+
+statement ok
+CHECKPOINT;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort ext_1
+SELECT id, millisecond(t), microsecond(t) FROM timestamps
+----
+
+query III rowsort ext_2
+SELECT id, millisecond(CASE WHEN id % 2 = 0 THEN t ELSE NULL END), microsecond(CASE WHEN id % 2 = 1 THEN t ELSE NULL END) FROM timestamps
+----
+
+# Extraction as an AST breaker beneath arithmetic and a filter.
+query III rowsort ext_3
+SELECT id, millisecond(t) * 1000 + microsecond(t), microsecond(t) + 1 FROM timestamps
+----
+
+query III rowsort ext_4
+SELECT id, millisecond(t), microsecond(t) FROM timestamps WHERE millisecond(t) >= 23000 AND microsecond(t) < 59999999
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+# The next type gives other answers.
+reset label ext_1
+
+reset label ext_2
+
+reset label ext_3
+
+reset label ext_4
+
+statement ok
+DROP TABLE timestamps;
+
+endloop
+
+# ---- case: datetime extraction composes with BETWEEN and CASE
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE TABLE timestamps (id BIGINT, d DATE, t TIMESTAMP);
+
+statement ok
+INSERT INTO timestamps VALUES (0, '1994-12-31', '1994-01-01 00:00:00'), (1, '1995-01-01', '1995-02-02 01:01:01'), (2, '1996-12-31', '1996-03-03 02:02:02'), (3, '1997-01-01', '1997-04-04 03:03:03'), (4, NULL, NULL);
+
+statement ok
+CHECKPOINT;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Issue #2292: the extracted column must be BIGINT before it reaches the BETWEEN comparisons or the
+# CASE branch, not just at the result boundary. BETWEEN has three AST operations, more than the
+# default min_ast_size of two.
+query II rowsort bc_1
+SELECT id, CASE WHEN extract(year FROM d) BETWEEN 1995 AND 1996 THEN extract(year FROM d) ELSE NULL END FROM timestamps
+----
+
+# Extraction in only the condition or only the result, so that common-subexpression elimination
+# cannot hoist it into a separate projection that restores its type.
+query II rowsort bc_2
+SELECT id, CASE WHEN extract(year FROM d) BETWEEN 1995 AND 1996 THEN id ELSE NULL END FROM timestamps
+----
+
+query II rowsort bc_3
+SELECT id, CASE WHEN id BETWEEN 1 AND 2 THEN extract(year FROM d) ELSE NULL END FROM timestamps
+----
+
+endloop
+
+# The loop variable is a triple, as in the C++ loop: the part, and the bounds of the BETWEEN.
+foreach part,lower,upper year,1995,1996 month,2,3 day,2,3 hour,1,2 minute,1,2 second,1,2
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort bc_4
+SELECT id, CASE WHEN extract({part} FROM t) BETWEEN {lower} AND {upper} THEN extract({part} FROM t) ELSE NULL END FROM timestamps
+----
+
+query II rowsort bc_5
+SELECT id, extract({part} FROM t) FROM timestamps WHERE extract({part} FROM t) BETWEEN {lower} AND {upper}
+----
+
+endloop
+
+reset label bc_4
+
+reset label bc_5
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+statement ok
+DROP TABLE timestamps;
+
+# ---- case: timestamp precision casts match DuckDB
+
+# The C++ case runs for each source precision and each strategy. The targets are every finer
+# precision, and for TIMESTAMP_NS the rounding cast to microseconds. The targets and the unit in the
+# GPU message depend on the source, so the four sources are written out.
+# Every finite value of timestamps fits TIMESTAMP_NS, which spans 1677-09-21 to 2262-04-11. The
+# sub-microsecond digits include ties for the rounding cast from nanoseconds.
+# A source that widens to nanoseconds also has the table far: its ids 1 and 2 are finite but lie
+# outside the range of TIMESTAMP_NS.
+
+# Source TIMESTAMP_S, unit S. Targets: TIMESTAMP_MS, TIMESTAMP, TIMESTAMP_NS.
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE TABLE timestamps (id BIGINT, t TIMESTAMP_S);
+
+statement ok
+INSERT INTO timestamps VALUES (0, '1970-01-01 00:00:00');
+
+statement ok
+INSERT INTO timestamps VALUES (1, '1970-01-01 00:00:00.000000001');
+
+statement ok
+INSERT INTO timestamps VALUES (2, '1970-01-01 00:00:00.000001500');
+
+statement ok
+INSERT INTO timestamps VALUES (3, '1969-12-31 23:59:59.999999999');
+
+statement ok
+INSERT INTO timestamps VALUES (4, '1969-12-31 23:59:59.999999500');
+
+statement ok
+INSERT INTO timestamps VALUES (5, '2024-03-10 01:02:03.123456789');
+
+statement ok
+INSERT INTO timestamps VALUES (6, '1700-01-01 12:34:56.789');
+
+statement ok
+INSERT INTO timestamps VALUES (7, '2200-12-31 23:59:59.999999');
+
+statement ok
+INSERT INTO timestamps VALUES (8, 'infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (9, '-infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (10, NULL);
+
+statement ok
+CREATE TABLE far (id BIGINT, t TIMESTAMP_S);
+
+statement ok
+INSERT INTO far VALUES (0, '2024-03-10 01:02:03'), (1, '2300-01-01 00:00:00'), (2, '1600-01-01 00:00:00'), (3, 'infinity');
+
+statement ok
+CHECKPOINT;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach target TIMESTAMP_MS TIMESTAMP TIMESTAMP_NS
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort cast_s_1
+SELECT id, CAST(t AS {target}) FROM timestamps
+----
+
+query II rowsort cast_s_2
+SELECT id, TRY_CAST(t AS {target}) FROM timestamps
+----
+
+endloop
+
+reset label cast_s_1
+
+reset label cast_s_2
+
+endloop
+
+# The cast of far fails: with the CPU as a conversion error ...
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
+----
+Conversion Error
+
+# ... and with the GPU and no fallback with the message of the GPU cast.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
+----
+Could not convert Timestamp(S) to Timestamp(NS)
+
+# TRY_CAST returns NULL for those rows: the GPU raises and DuckDB answers.
+statement error
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort far_s
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort far_s
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+statement ok
+DROP TABLE timestamps;
+
+statement ok
+DROP TABLE far;
+
+# Source TIMESTAMP_MS, unit MS. Targets: TIMESTAMP, TIMESTAMP_NS.
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE TABLE timestamps (id BIGINT, t TIMESTAMP_MS);
+
+statement ok
+INSERT INTO timestamps VALUES (0, '1970-01-01 00:00:00');
+
+statement ok
+INSERT INTO timestamps VALUES (1, '1970-01-01 00:00:00.000000001');
+
+statement ok
+INSERT INTO timestamps VALUES (2, '1970-01-01 00:00:00.000001500');
+
+statement ok
+INSERT INTO timestamps VALUES (3, '1969-12-31 23:59:59.999999999');
+
+statement ok
+INSERT INTO timestamps VALUES (4, '1969-12-31 23:59:59.999999500');
+
+statement ok
+INSERT INTO timestamps VALUES (5, '2024-03-10 01:02:03.123456789');
+
+statement ok
+INSERT INTO timestamps VALUES (6, '1700-01-01 12:34:56.789');
+
+statement ok
+INSERT INTO timestamps VALUES (7, '2200-12-31 23:59:59.999999');
+
+statement ok
+INSERT INTO timestamps VALUES (8, 'infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (9, '-infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (10, NULL);
+
+statement ok
+CREATE TABLE far (id BIGINT, t TIMESTAMP_MS);
+
+statement ok
+INSERT INTO far VALUES (0, '2024-03-10 01:02:03'), (1, '2300-01-01 00:00:00'), (2, '1600-01-01 00:00:00'), (3, 'infinity');
+
+statement ok
+CHECKPOINT;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach target TIMESTAMP TIMESTAMP_NS
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort cast_ms_1
+SELECT id, CAST(t AS {target}) FROM timestamps
+----
+
+query II rowsort cast_ms_2
+SELECT id, TRY_CAST(t AS {target}) FROM timestamps
+----
+
+endloop
+
+reset label cast_ms_1
+
+reset label cast_ms_2
+
+endloop
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
+----
+Conversion Error
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
+----
+Could not convert Timestamp(MS) to Timestamp(NS)
+
+# TRY_CAST returns NULL for those rows: the GPU raises and DuckDB answers.
+statement error
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort far_ms
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort far_ms
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+statement ok
+DROP TABLE timestamps;
+
+statement ok
+DROP TABLE far;
+
+# Source TIMESTAMP, unit US. The one target: TIMESTAMP_NS.
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE TABLE timestamps (id BIGINT, t TIMESTAMP);
+
+statement ok
+INSERT INTO timestamps VALUES (0, '1970-01-01 00:00:00');
+
+statement ok
+INSERT INTO timestamps VALUES (1, '1970-01-01 00:00:00.000000001');
+
+statement ok
+INSERT INTO timestamps VALUES (2, '1970-01-01 00:00:00.000001500');
+
+statement ok
+INSERT INTO timestamps VALUES (3, '1969-12-31 23:59:59.999999999');
+
+statement ok
+INSERT INTO timestamps VALUES (4, '1969-12-31 23:59:59.999999500');
+
+statement ok
+INSERT INTO timestamps VALUES (5, '2024-03-10 01:02:03.123456789');
+
+statement ok
+INSERT INTO timestamps VALUES (6, '1700-01-01 12:34:56.789');
+
+statement ok
+INSERT INTO timestamps VALUES (7, '2200-12-31 23:59:59.999999');
+
+statement ok
+INSERT INTO timestamps VALUES (8, 'infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (9, '-infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (10, NULL);
+
+statement ok
+CREATE TABLE far (id BIGINT, t TIMESTAMP);
+
+statement ok
+INSERT INTO far VALUES (0, '2024-03-10 01:02:03'), (1, '2300-01-01 00:00:00'), (2, '1600-01-01 00:00:00'), (3, 'infinity');
+
+statement ok
+CHECKPOINT;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort cast_us_1
+SELECT id, CAST(t AS TIMESTAMP_NS) FROM timestamps
+----
+
+query II rowsort cast_us_2
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM timestamps
+----
+
+endloop
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
+----
+Conversion Error
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, CAST(t AS TIMESTAMP_NS) FROM far
+----
+Could not convert Timestamp(US) to Timestamp(NS)
+
+# TRY_CAST returns NULL for those rows: the GPU raises and DuckDB answers.
+statement error
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+Sirius GPU execution failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort far_us
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort far_us
+SELECT id, TRY_CAST(t AS TIMESTAMP_NS) FROM far
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+statement ok
+DROP TABLE timestamps;
+
+statement ok
+DROP TABLE far;
+
+# Source TIMESTAMP_NS. The one target: TIMESTAMP, the rounding cast from nanoseconds to
+# microseconds. Nothing widens to nanoseconds, so there is no table far and no failing cast.
+
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE TABLE timestamps (id BIGINT, t TIMESTAMP_NS);
+
+statement ok
+INSERT INTO timestamps VALUES (0, '1970-01-01 00:00:00');
+
+statement ok
+INSERT INTO timestamps VALUES (1, '1970-01-01 00:00:00.000000001');
+
+statement ok
+INSERT INTO timestamps VALUES (2, '1970-01-01 00:00:00.000001500');
+
+statement ok
+INSERT INTO timestamps VALUES (3, '1969-12-31 23:59:59.999999999');
+
+statement ok
+INSERT INTO timestamps VALUES (4, '1969-12-31 23:59:59.999999500');
+
+statement ok
+INSERT INTO timestamps VALUES (5, '2024-03-10 01:02:03.123456789');
+
+statement ok
+INSERT INTO timestamps VALUES (6, '1700-01-01 12:34:56.789');
+
+statement ok
+INSERT INTO timestamps VALUES (7, '2200-12-31 23:59:59.999999');
+
+statement ok
+INSERT INTO timestamps VALUES (8, 'infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (9, '-infinity');
+
+statement ok
+INSERT INTO timestamps VALUES (10, NULL);
+
+statement ok
+CHECKPOINT;
+
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort cast_ns_1
+SELECT id, CAST(t AS TIMESTAMP) FROM timestamps
+----
+
+query II rowsort cast_ns_2
+SELECT id, TRY_CAST(t AS TIMESTAMP) FROM timestamps
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+statement ok
+DROP TABLE timestamps;
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
