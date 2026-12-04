@@ -569,8 +569,8 @@ is the same after its bytes in `test_distributed_scan_refusals.cpp`.
 |---|---|
 | `gateway/src/statement_router.cpp` | Routing |
 | `gateway/src/coordinator.cpp` | The coordinator: a query's record and life, the bind before the queue, the result passed on, the retry, the monitor |
-| `gateway/src/shadow_catalog.cpp` | The gateway's copy of the workers' catalog, made from the DDL log; the bind, the plan and the file lists |
-| `gateway/src/statement_dispatcher.cpp` | How a query runs on the workers today: the same statement to each, the fan-out and the cancel ladder. A dispatcher of stages is to stand beside it |
+| `gateway/src/shadow_catalog.cpp` | The gateway's copy of the workers' catalog, made from the DDL log; and the bind |
+| `gateway/src/statement_dispatcher.cpp` | How a query runs on the workers today: the same statement to each (`statement_dispatcher`), over the fan-out and the cancel ladder (`worker_calls`). The gateway holds a `dispatcher`, so a dispatcher of stages is to stand beside it |
 | `gateway/src/gateway_state.cpp` | FIFO turn, query numbers, one run of a statement in phases, outcomes and their kinds, DDL log and its file, registry, joins, the wait for workers, the second sessions |
 | `gateway/src/worker_supervisor.cpp` | Starting and ending spawned workers; the port probe |
 | `gateway/src/sirius_gateway_extension.cpp` | SQL functions and settings |
