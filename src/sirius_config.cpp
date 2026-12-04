@@ -736,6 +736,7 @@ try {
   compression.spill_min_batch_bytes         = c.spill_min_batch_bytes.get().count();
   compression.spill_max_compressed_fraction = c.spill_max_compressed_fraction.get();
   compression.spill_encode_reserve_fraction = c.spill_encode_reserve_fraction.get();
+  compression.spill_release_columns_early   = c.spill_release_columns_early.get();
 
   settings._parquet_output_compression = user.output.parquet.compression.get();
 

@@ -57,6 +57,13 @@ struct spill_compression_settings {
   /// means the batch spills uncompressed. 0 skips the check
   /// (compression.spill_encode_reserve_fraction).
   double encode_reserve_fraction{1.5};
+  /// Free each column of a spilled batch as soon as it is encoded, so the encode adds one
+  /// column's working set to the device rather than the batch's compressed form. The batch
+  /// then has no uncompressed form to fall back to: it is kept compressed whatever its
+  /// ratio, and a column whose encode fails is stored as is. Applies under per-thread
+  /// allocation tracking to batches that own their table
+  /// (compression.spill_release_columns_early).
+  bool release_columns_early{false};
 };
 
 /// Install the process-wide settings. The converters run on downgrade threads with no
@@ -103,6 +110,13 @@ void apply_spill_compression_config(compression_config const& config);
 /// Thrown by a spill converter that chose not to compress (too small a saving, no
 /// encode headroom). The caller spills the batch uncompressed instead.
 class spill_compression_declined : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+/// Thrown by a spill converter that failed after it took the batch's columns
+/// (release_columns_early): the batch cannot be spilled uncompressed instead.
+class spill_source_released : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };

@@ -246,6 +246,8 @@ class convertible_data_batch : public convertible_data {
       return true;
     } catch (compression::spill_compression_declined const& e) {
       SIRIUS_LOG_DEBUG("[spill_compression] spilling uncompressed: {}", e.what());
+    } catch (compression::spill_source_released const&) {
+      throw;
     } catch (std::exception const& e) {
       SIRIUS_LOG_DEBUG("[spill_compression] encode failed, spilling uncompressed: {}", e.what());
     }

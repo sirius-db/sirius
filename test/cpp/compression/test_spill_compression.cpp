@@ -570,3 +570,26 @@ TEST_CASE("spill compression: batches spill uncompressed when it does not apply"
     CHECK(digest(*batch) == expected);
   }
 }
+
+TEST_CASE("spill compression: columns released as they encode", "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  auto s                  = enabled_settings();
+  s.release_columns_early = true;
+  scoped_settings settings(s);
+  auto* gpu_mr                = env().gpu->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  auto const allocated_before = gpu_mr->get_total_allocated_bytes();
+  auto const reserved_before  = gpu_mr->get_total_reserved_bytes();
+
+  auto batch          = gpu_batch(compressible_table());
+  auto const expected = digest(*batch);
+  move_to(batch, env().host);
+  REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+  // Each column is freed off the encode's reservation, so the pool's count goes back down.
+  CHECK(gpu_mr->get_total_allocated_bytes() == allocated_before);
+  CHECK(gpu_mr->get_total_reserved_bytes() == reserved_before);
+
+  move_to(batch, env().gpu);
+  REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
+  CHECK(digest(*batch) == expected);
+}
