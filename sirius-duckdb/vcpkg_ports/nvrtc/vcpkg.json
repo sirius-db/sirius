@@ -1,8 +1,12 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "dependencies": [
+    "nvptxcompiler"
+  ],
   "description": "NVIDIA Runtime Compilation library (NVRTC), static redistributable. Lets Sirius statically link the runtime CUDA-C++ JIT compiler so the distributed extension does not depend on libnvrtc.so at load time.",
   "license": "LicenseRef-Proprietary",
   "name": "nvrtc",
+  "port-version": 1,
   "supports": "linux",
   "version": "13.5.37"
 }
