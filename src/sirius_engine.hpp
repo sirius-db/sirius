@@ -37,6 +37,7 @@
 
 #include <cucascade/data/data_repository_manager.hpp>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,6 +46,7 @@
 
 namespace duckdb {
 class ClientContext;
+class SiriusContext;
 }  // namespace duckdb
 
 namespace sirius::op {
@@ -66,12 +68,23 @@ class sirius_engine {
                 sirius::query_id_t query_id,
                 const std::optional<std::string>& query_label   = std::nullopt,
                 const std::optional<std::string>& session_label = std::nullopt);
+  struct execution_inputs {
+    duckdb::SiriusContext& runtime;
+    std::shared_ptr<const operator_params> operator_options;
+    std::function<bool()> interrupted;
+    bool fuse_merges = true;
+    bool meld_units  = false;
+  };
+  /// runtime and captured host state must outlive the engine and its scan callbacks.
+  sirius_engine(query_id_t query_id,
+                execution_inputs inputs,
+                const std::optional<std::string>& query_label   = std::nullopt,
+                const std::optional<std::string>& session_label = std::nullopt);
   ~sirius_engine();
 
   /// \brief The query_id this engine belongs to.
   [[nodiscard]] sirius::query_id_t query_id() const noexcept { return query_id_; }
 
-  duckdb::ClientContext& context;
   std::shared_ptr<op::sirius_physical_operator> sirius_owned_plan;
   duckdb::optional_ptr<op::sirius_physical_operator> sirius_physical_plan;
 
@@ -117,6 +130,7 @@ class sirius_engine {
  private:
   void cancel_dynamic_filter_publications() noexcept;
   void quiesce_plan_users();
+  execution_inputs inputs_;
   bool plan_users_quiescent_ = true;
   sirius::query_id_t query_id_;
   /// The planner query for this execution: the pipeline set plus the operator->pipeline and

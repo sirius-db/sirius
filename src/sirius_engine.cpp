@@ -67,8 +67,7 @@ void finish_scan_preparation(op::sirius_physical_operator const* plan) noexcept
   });
 }
 
-std::shared_ptr<const telemetry::telemetry_context> get_telemetry_context_from_client_context(
-  duckdb::ClientContext& context)
+duckdb::SiriusContext& runtime_for(duckdb::ClientContext& context)
 {
   if (not context.registered_state) {
     throw invalid_input_exception("Sirius context is not registered.");
@@ -79,7 +78,22 @@ std::shared_ptr<const telemetry::telemetry_context> get_telemetry_context_from_c
     throw invalid_input_exception("Sirius context is not initialized.");
   }
 
-  return sirius_ctx->get_telemetry_context();
+  return *sirius_ctx;
+}
+
+sirius_engine::execution_inputs inputs_for(duckdb::ClientContext& context)
+{
+  sirius_engine::execution_inputs inputs{
+    runtime_for(context),
+    duckdb::query_operator_options(context),
+    [&context] { return context.IsInterrupted(); },
+    planner::sirius_physical_plan_generator::merge_fusion_enabled(context)};
+#ifdef SIRIUS_WITH_MELD_UNITS
+  duckdb::Value meld;
+  inputs.meld_units =
+    context.TryGetCurrentSetting("meld_units", meld) && !meld.IsNull() && meld.GetValue<bool>();
+#endif
+  return inputs;
 }
 
 }  // namespace
@@ -88,9 +102,17 @@ sirius_engine::sirius_engine(duckdb::ClientContext& context,
                              sirius::query_id_t query_id,
                              const std::optional<std::string>& query_label,
                              const std::optional<std::string>& session_label)
-  : context(context),
+  : sirius_engine(query_id, inputs_for(context), query_label, session_label)
+{
+}
+
+sirius_engine::sirius_engine(query_id_t query_id,
+                             execution_inputs inputs,
+                             const std::optional<std::string>& query_label,
+                             const std::optional<std::string>& session_label)
+  : inputs_(std::move(inputs)),
     query_id_(query_id),
-    telemetry_context_(get_telemetry_context_from_client_context(this->context)),
+    telemetry_context_(inputs_.runtime.get_telemetry_context()),
     query_handle_(telemetry_context_->context()
                     .query_observer()
                     ->handle()
@@ -101,6 +123,8 @@ sirius_engine::sirius_engine(duckdb::ClientContext& context,
                     })
                     .into_dynamic())
 {
+  if (!inputs_.operator_options)
+    throw invalid_input_exception("execution requires operator options");
 }
 
 sirius_engine::~sirius_engine()
@@ -108,16 +132,15 @@ sirius_engine::~sirius_engine()
   // The engine is the execution owner of the physical plan. Retire asynchronous users here,
   // including partially initialized executions, before member destruction can release operators.
   cancel_dynamic_filter_publications();
-  if (auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-      runtime && runtime->is_initialized()) {
+  if (inputs_.runtime.is_initialized()) {
     try {
-      runtime->retire_query_work(query_id_,
-                                 duckdb::SiriusContext::query_retirement_mode::cancelled);
+      inputs_.runtime.retire_query_work(query_id_,
+                                        duckdb::SiriusContext::query_retirement_mode::cancelled);
       finish_scan_preparation(sirius_physical_plan.get());
     } catch (...) {
       // The registry retains the plan if retirement fails. Do not free resources whose
       // borrowers cannot be proved idle; the shutdown path retires them after worker joins.
-      runtime->mark_runtime_unavailable();
+      inputs_.runtime.mark_runtime_unavailable();
     }
   }
   try {
@@ -130,14 +153,12 @@ sirius_engine::~sirius_engine()
 void sirius_engine::quiesce_plan_users()
 {
   if (plan_users_quiescent_) return;
-  if (auto ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
-    ctx->retire_query_work(query_id_, duckdb::SiriusContext::query_retirement_mode::cancelled);
-    // The handler's error callback sees only the query's first error. A finalize that failed
-    // after it may still be a fatal device error, which must mark the runtime unavailable.
-    if (query_) {
-      pipeline::report_finalize_failures(
-        query_->get_pipelines(), ctx->get_query_lifecycle_registry(), query_id_);
-    }
+  inputs_.runtime.retire_query_work(query_id_,
+                                    duckdb::SiriusContext::query_retirement_mode::cancelled);
+  // A late fatal finalize still affects runtime health after another query failure won.
+  if (query_) {
+    pipeline::report_finalize_failures(
+      query_->get_pipelines(), inputs_.runtime.get_query_lifecycle_registry(), query_id_);
   }
   finish_scan_preparation(sirius_physical_plan.get());
   plan_users_quiescent_ = true;
@@ -203,9 +224,7 @@ void sirius_engine::initialize(duckdb::unique_ptr<op::sirius_physical_operator> 
   SIRIUS_LOG_DEBUG("Initializing sirius_engine");
   reset();
   sirius_owned_plan = std::shared_ptr<op::sirius_physical_operator>(plan.release());
-  if (auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
-    runtime->get_query_lifecycle_registry().retain_resources(query_id_, sirius_owned_plan);
-  }
+  inputs_.runtime.get_query_lifecycle_registry().retain_resources(query_id_, sirius_owned_plan);
   initialize_internal(*sirius_owned_plan);
 }
 
@@ -213,11 +232,6 @@ void sirius_engine::execute()
 {
   nvtx_scoped_range nvtx_range{"sirius::query"};
   query_handle_.executing();
-
-  auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  if (sirius_ctx == nullptr) {
-    throw invalid_input_exception("Sirius context is not initialized.");
-  }
 
   // Quent mints its own UUID for the query and its Init struct takes no caller-supplied id, so
   // telemetry stays UUID-native while the engine uses the numeric window id. Emit the mapping
@@ -230,11 +244,11 @@ void sirius_engine::execute()
 
   // This query's completion signal. Owned here, shared down to every task via its pipeline's
   // global state, so no cross-query subsystem holds a "current query" handler.
-  completion_handler_ = sirius_ctx->window_completion(query_id_);
+  completion_handler_ = inputs_.runtime.window_completion(query_id_);
   if (!completion_handler_) {
     throw std::logic_error("execution requires a live window completion handler");
   }
-  auto* registry                       = &sirius_ctx->get_query_lifecycle_registry();
+  auto* registry                       = &inputs_.runtime.get_query_lifecycle_registry();
   completion_handler_->execution_owner = std::this_thread::get_id();
   auto future                          = completion_handler_->get_awaitable();
 
@@ -242,43 +256,43 @@ void sirius_engine::execute()
   // Create the query with the pipelines. It is owned here, alongside the plan it indexes.
   try {
     completion_handler_->run_startup([&] {
-      query_ = sirius_ctx->create_query(std::move(new_scheduled),
-                                        query_id_,
-                                        completion_handler_,
-                                        telemetry::query_telemetry_info{
-                                          .telemetry_query_id = telemetry_uuid,
-                                          .worker_id = telemetry_context_->worker_id().raw(),
-                                          .query_id  = query_id_,
-                                        },
-                                        [&client = context] { return client.IsInterrupted(); });
+      query_ = inputs_.runtime.create_query(std::move(new_scheduled),
+                                            query_id_,
+                                            completion_handler_,
+                                            telemetry::query_telemetry_info{
+                                              .telemetry_query_id = telemetry_uuid,
+                                              .worker_id = telemetry_context_->worker_id().raw(),
+                                              .query_id  = query_id_,
+                                            },
+                                            inputs_.interrupted);
       // create_query stamped the scheduler priorities the spill order reads, and no task has
       // been dispatched yet.
-      if (auto repo_manager = sirius_ctx->get_data_repository_manager(query_id_)) {
-        sirius_ctx->get_data_repository_registry().set_spill_order(
+      if (auto repo_manager = inputs_.runtime.get_data_repository_manager(query_id_)) {
+        inputs_.runtime.get_data_repository_registry().set_spill_order(
           query_id_,
           std::make_shared<const sirius::data::data_repository_manager_registry::spill_order_fn>(
             pipeline::make_spill_order(repository_wirings, *repo_manager)));
       }
       repository_wirings.clear();
-      sirius_ctx->get_task_scheduler().start_query(*query_);
-      sirius_ctx->get_scan_manager().start_preparation(query_id_);
+      inputs_.runtime.get_task_scheduler().start_query(*query_);
+      inputs_.runtime.get_scan_manager().start_preparation(query_id_);
     });
   } catch (...) {
     // Prepare/start failures and asynchronous failures compete for the same terminal winner.
     completion_handler_->report_error(std::current_exception());
   }
   try {
-    sirius_ctx->get_scan_manager().await_query_completion(
-      query_id_, future, [&client = context, sirius_ctx] {
-        if (client.IsInterrupted()) return true;
-        if (sirius_ctx->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
-          sirius_ctx->throw_runtime_unavailable();
-        return false;
-      });
-    if (sirius_ctx->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
-      sirius_ctx->throw_runtime_unavailable();
-    sirius_ctx->retire_query_work(query_id_,
-                                  duckdb::SiriusContext::query_retirement_mode::completed);
+    inputs_.runtime.get_scan_manager().await_query_completion(query_id_, future, [this] {
+      if (inputs_.interrupted && inputs_.interrupted()) return true;
+      if (inputs_.runtime.get_runtime_health() ==
+          duckdb::SiriusContext::runtime_health::UNAVAILABLE)
+        inputs_.runtime.throw_runtime_unavailable();
+      return false;
+    });
+    if (inputs_.runtime.get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE)
+      inputs_.runtime.throw_runtime_unavailable();
+    inputs_.runtime.retire_query_work(query_id_,
+                                      duckdb::SiriusContext::query_retirement_mode::completed);
     // No finish transition is running past the work barrier. One that failed after success was
     // signalled had its report dropped, so it fails the query here.
     if (query_) { pipeline::rethrow_finalize_failure(query_->get_pipelines()); }
@@ -317,13 +331,6 @@ void sirius_engine::execute()
 
 void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
 {
-  auto sirius_ctx_ptr = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  if (!sirius_ctx_ptr) {
-    throw invalid_input_exception(
-      "Sirius context is not initialized. Check that SIRIUS_DISABLE is not set "
-      "and review extension loading logs for errors.");
-  }
-
   query_handle_.planning();
 
   sirius_physical_plan = &plan;
@@ -331,11 +338,10 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   // Admit the query here, before anything downstream is built, so that the build context,
   // partition->GPU routing and the scan round-robin all derive from this one list. Order
   // matters: task_creator holds it, and create_query later reads it back for scan_manager.
-  auto query_operator_params      = duckdb::query_operator_options(context);
-  auto const full_gpu_count       = planner::runtime_gpu_ids(*sirius_ctx_ptr).size();
+  auto const full_gpu_count       = planner::runtime_gpu_ids(inputs_.runtime).size();
   std::vector<int> active_gpu_ids = planner::admitted_gpu_ids(
-    plan, planner::admission_candidate_gpu_ids(*sirius_ctx_ptr), *query_operator_params);
-  sirius_ctx_ptr->get_task_creator().set_active_gpu_ids(query_id_, active_gpu_ids, full_gpu_count);
+    plan, planner::admission_candidate_gpu_ids(inputs_.runtime), *inputs_.operator_options);
+  inputs_.runtime.get_task_creator().set_active_gpu_ids(query_id_, active_gpu_ids, full_gpu_count);
   // A scan may have built state at plan time for GPUs the estimate has now left out.
   planner::for_each_gpu_scan(plan, [&](op::sirius_physical_operator const& source) {
     if (auto const* scan = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(&source))
@@ -352,20 +358,16 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   }
 
   // Create the plan-time context with one immutable snapshot of query policy.
-  const pipeline::pipeline_build_context build_ctx{sirius_ctx_ptr->get_telemetry_context(),
-                                                   std::move(active_gpu_ids),
-                                                   std::move(query_operator_params)};
+  const pipeline::pipeline_build_context build_ctx{
+    telemetry_context_, std::move(active_gpu_ids), inputs_.operator_options};
 
 #ifdef SIRIUS_WITH_MELD_UNITS
-  if (duckdb::Value meld_units; context.TryGetCurrentSetting("meld_units", meld_units) &&
-                                !meld_units.IsNull() && meld_units.GetValue<bool>()) {
-    sirius::meld::place_meld_units(*sirius_physical_plan);
-  }
+  if (inputs_.meld_units) { sirius::meld::place_meld_units(*sirius_physical_plan); }
 #endif
   sirius::planner::sirius_physical_plan_generator::set_parent_ops(*sirius_physical_plan,
                                                                   /*parent=*/nullptr);
   sirius::planner::sirius_physical_plan_generator::mark_fusable_merge_pipelines(
-    context, *sirius_physical_plan);
+    *sirius_physical_plan, inputs_.fuse_merges);
 
   // Build meta-pipeline tree from operator plan
   pipeline::sirius_pipeline_build_state state;
@@ -379,7 +381,7 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   pipeline::sirius_pipeline_converter converter(build_ctx);
   auto result = converter.convert(*root_pipeline);
 
-  auto repo_manager = sirius_ctx_ptr->get_data_repository_manager(query_id_);
+  auto repo_manager = inputs_.runtime.get_data_repository_manager(query_id_);
   if (!repo_manager) {
     throw sirius::internal_exception(
       "sirius_engine::initialize_internal: no data repository manager registered for query {}; "
