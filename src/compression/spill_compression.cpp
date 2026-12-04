@@ -334,6 +334,28 @@ std::string integer_plan(cudf::column_view const& column, ::cuda::stream_ref str
   return bitpack_line("input", bitpack.use_gcd());
 }
 
+/// Bytes of characters strings @p column spans. Synchronizes @p stream.
+std::int64_t string_bytes(cudf::column_view const& column, ::cuda::stream_ref stream)
+{
+  cudf::strings_column_view const strings(column);
+  if (strings.size() == 0) { return 0; }
+  auto const offsets = strings.offsets();
+  auto const first   = static_cast<std::size_t>(strings.offset());
+  auto const last    = first + static_cast<std::size_t>(strings.size());
+  auto span          = [&](auto const* data) {
+    using offset_type = std::remove_cv_t<std::remove_pointer_t<decltype(data)>>;
+    offset_type ends[2];
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      &ends[0], data + first, sizeof(offset_type), cudaMemcpyDeviceToHost, stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      &ends[1], data + last, sizeof(offset_type), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    return static_cast<std::int64_t>(ends[1] - ends[0]);
+  };
+  return offsets.type().id() == cudf::type_id::INT64 ? span(offsets.head<std::int64_t>())
+                                                     : span(offsets.head<std::int32_t>());
+}
+
 std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref stream, plan_use use)
 {
   if (column.type().id() == cudf::type_id::STRING) {
@@ -344,13 +366,8 @@ std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref str
     auto const sample      = cudf::slice(column, {0, sample_rows}, stream).front();
     auto const valid_rows  = sample_rows - sample.null_count();
     if (valid_rows > 0) {
-      auto const lengths = cudf::strings::count_bytes(cudf::strings_column_view(sample), stream);
-      auto const total   = cudf::reduce(lengths->view(),
-                                      *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
-                                      cudf::data_type{cudf::type_id::INT64},
-                                      stream);
-      auto const bytes =
-        static_cast<cudf::numeric_scalar<std::int64_t> const&>(*total).value(stream);
+      // A null row spans no characters, so the sample's bytes are its offsets' span.
+      auto const bytes = string_bytes(sample, stream);
       if (static_cast<double>(bytes) <= kMaxAnsOnlyAverageBytes * valid_rows) {
         return kStringSplitPlan;
       }
