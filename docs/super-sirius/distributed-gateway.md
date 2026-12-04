@@ -81,7 +81,12 @@ kept in `~/.sirius/gateways/<cluster>/tls`. A registered worker listens on its n
 address in its `priority_networks`, by default the gateway's subnet from `gateway.conf`, and
 `UCX_NET_DEVICES` defaults to that address's interface. `scripts/launcher_env.sh` defaults
 `UCX_TLS` to `cuda_copy,cuda_ipc,tcp,self`: left to itself, UCX picks InfiniBand ports that GB200
-hosts cannot connect through.
+hosts cannot connect through. `SIRIUS_UCX_RAILS=1` takes the host's GPU rail NICs with
+`UCX_TLS=all` instead, which the exchange over the NVLink fabric needs for its notifications at
+full speed. `scripts/sirius_gateway.sh` then starts the gateway with
+`sirius_gateway_exchange_host_staging = 'never'`, unless `SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING`
+is set: workers on other hosts then get GPU memory written directly over RDMA, about twice as fast
+as lanes when every worker sends to every other.
 
 ## How a statement runs
 
@@ -176,6 +181,19 @@ runs alone.
 `sirius_worker_exit` replies, shuts the exchange down (freeing its port and shared-memory mirrors)
 and exits with code 0; a watchdog ends it with code 1 if that hangs.
 
+**CPUs.** `sirius_worker.sh` runs each worker on CPUs of its own (`node.cpus`, default `auto`):
+the worker's GPU's share of the cores next to that GPU, divided among the GPUs there. A worker
+started with fewer CPUs than the host has keeps those instead, and workers started together inside
+one such set share it. The worker's DuckDB gets that many threads and does not bind them to single
+CPUs (`pin_threads`). Workers that share CPUs while DuckDB binds its threads stall: with 143 bound
+threads per worker on the 144 CPUs of a GB200 node, a thread of one worker waited behind a busy
+thread of another on the same CPU, and 8 of 13 TPC-H runs at scale factor 3000 on 8 workers had a
+query take 1 to 13 minutes instead of seconds. With `auto`, 0 of 14 runs did. `all` leaves the
+host's CPUs shared and only stops the binding: 0 of 14 runs stalled, and the warm run took
+85.5 s against 68.6 s. Spawned workers, and those of `scripts/distributed_run_sql.sh`, get neither
+their own CPUs nor unbound threads: on a host with 64 CPUs or more, start several workers with the
+node script.
+
 Joins run in parallel. The first join that fails ends the others' retries, and its error is the
 one reported.
 
@@ -228,18 +246,33 @@ abandoned.
 | `sirius_gateway_status()` | One row per worker: process, name, state, cluster state and its `error` (why it is stopped or failed, what it waits for, or a note while it is `ready`: a skipped saved entry, or a log it could not save), `last_error` (the worker's last failure to join, to answer, or to keep running), query numbers, queue |
 | `sirius_gateway_log()` | The DDL log. A statement that carries credentials shows as `-- not shown: this statement carries credentials` |
 | `sirius_gateway_route(user, sql)` | Quack's authorization callback that routes each client statement: `SET GLOBAL quack_authorization_function = 'sirius_gateway_route'` |
-| `sirius_gateway_test_signal(worker, signal)`, `sirius_gateway_test_serve(port, token, init)` | Test hooks |
+| `sirius_gateway_test_signal(worker, signal)`, `sirius_gateway_test_serve(port, token, init)`, `sirius_gateway_test_worker_setup(peers, worker)` | Test hooks |
 
 On the workers, Sirius adds `sirius_worker_info()`, which returns the process's `pid`, its
 `boot_id`, and whether it has `joined` a set of workers (its exchange connected to its peers, or
 the gateway set it up as its only worker), and `sirius_worker_exit()`
 (`src/exchange/worker_control.cpp`).
 
+The gateway reads the settings that shape a start (`sirius_gateway_duckdb_binary`,
+`sirius_gateway_sirius_extension`, `sirius_gateway_worker_init`, the six
+`sirius_gateway_exchange_*`, `sirius_gateway_log_dir` and the three
+`sirius_gateway_worker_*_sql`) when `sirius_gateway_start` runs, or when a statement starts the
+registered workers: the first statement, and a later one that finds no worker running after a
+start that failed. `sirius_gateway_restart` and the gateway's own restarts of running workers
+reuse what it read then; a restart before any start reads them. The other settings are read
+when they are used, so a change applies from the next statement.
+
 | Setting | Default | What |
 |---|---|---|
 | `sirius_gateway_duckdb_binary` | | DuckDB that runs each spawned worker |
 | `sirius_gateway_sirius_extension` | | Sirius extension the workers load; empty runs CPU workers, for tests |
-| `sirius_gateway_worker_init` | | SQL each worker's session runs after the exchange settings |
+| `sirius_gateway_worker_init` | | SQL each worker's session runs after the exchange settings. It must not change them: a worker whose exchange settings differ from the ones it connected with fails every distributed query |
+| `sirius_gateway_exchange_host_staging` | `auto` | `sirius_exchange_host_staging` for every worker: `auto` (the NVLink fabric where it reaches, else TCP lanes to workers on other hosts), `always`, `never` (the fabric, else NIXL to every peer) or `remote` |
+| `sirius_gateway_exchange_tcp_lanes` | 0 | `sirius_exchange_tcp_lanes` for every worker, at most 64; 0 shares 16 lanes among the workers of a host |
+| `sirius_gateway_exchange_mnnvl` | `auto` | `sirius_exchange_mnnvl` for every worker: `auto`, `require` or `off` put the rings in fabric memory, for NVLink between nodes |
+| `sirius_gateway_exchange_frame_bytes` | 8388608 | `sirius_exchange_frame_bytes` for every worker |
+| `sirius_gateway_exchange_send_frames` | 16 | `sirius_exchange_send_frames` for every worker |
+| `sirius_gateway_exchange_recv_frames_per_peer` | 8 | `sirius_exchange_recv_frames_per_peer` for every worker; over TCP lanes, one frame in flight per lane |
 | `sirius_gateway_log_dir` | temporary | Worker init files and logs. One gateway per directory: the default is per process, so a program that opens two gateway databases must set it for each. The gateway creates it with mode 700; a directory that is already there must belong to the gateway's user |
 | `sirius_gateway_allow_join` | false | Lets clients call `sirius_gateway_add_worker` and `sirius_gateway_drop_worker`, for nodes to register their workers |
 | `sirius_gateway_min_workers` | 1 | Registered workers the first statement waits for before it starts them |
@@ -364,6 +397,7 @@ The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are uni
 | `scripts/sirius_client.sh` | A DuckDB shell attached to the gateway (`pixi run sirius-client`), through `~/.sirius/gateways/<cluster>/client.init.sql` (mode 600, with the token) |
 | `scripts/sirius_slurm.sbatch` | A gateway and one worker per task in a Slurm job |
 | `scripts/sirius_distributed_config.py` | Reads `sirius.distributed` from `sirius.yaml` for the scripts |
+| `scripts/sirius_worker_cpus.py` | Picks the CPUs a worker runs on, for `sirius_worker.sh` |
 | `scripts/sirius_worker.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
 | `scripts/sirius_net.sh` | Picks this host's address and interface in `priority_networks` |
 | `src/exchange/worker_control.cpp` | `sirius_worker_info` (pid, boot id, joined), `sirius_worker_exit` |

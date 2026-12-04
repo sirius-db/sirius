@@ -38,6 +38,13 @@ struct start_options {
   std::string sirius_extension;
   /// SQL every worker's session runs after the exchange settings.
   std::string worker_init;
+  /// The exchange settings every worker takes before it connects (`sirius_gateway_exchange_*`).
+  std::string host_staging = "auto";
+  uint32_t tcp_lanes       = 0;
+  std::string mnnvl        = "auto";
+  uint64_t frame_bytes     = 8ull << 20;
+  uint32_t send_frames     = 16;
+  uint32_t recv_frames     = 8;
   std::string log_dir;
   /// How a registered worker names its process, whether that process already joined a set of
   /// workers, and how it is asked to exit for its launcher to restart it
@@ -165,6 +172,9 @@ class gateway_state {
     std::optional<duckdb::ErrorData> error;
     /// The gateway gave up on the call, so the worker is lost.
     bool abandoned = false;
+    /// The call was still running when the fan-out cancelled its calls, so its error can be the
+    /// cancel's own.
+    bool cancelled = false;
   };
   /// When a fan-out cancels its calls: the client interrupting, and the statement timeout.
   struct fan_out_policy {
@@ -273,6 +283,13 @@ class gateway_state {
 
 /// Fills @p options from the `sirius_gateway_*` settings of @p context.
 void read_settings(duckdb::ClientContext& context, start_options& options);
+
+/// The SQL worker @p index's session runs to join the exchange of @p peers ("host:port" of every
+/// worker, by worker): with Sirius, the exchange settings, then the peers, then the worker, which
+/// connects; last, options.worker_init.
+std::vector<std::string> worker_setup_sql(start_options const& options,
+                                          std::string const& peers,
+                                          uint32_t index);
 
 /// Worker process lifecycle; `worker_supervisor.cpp`.
 /// Runs the DuckDB binary on this host; @p init_sql runs before the worker serves Quack.

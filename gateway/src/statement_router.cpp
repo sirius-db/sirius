@@ -16,12 +16,17 @@ using namespace duckdb;
 namespace {
 
 /// Set on each worker by the gateway; a client changing one would desynchronize the workers.
-constexpr std::array<char const*, 6> worker_settings{"sirius_distributed_query_id",
-                                                     "sirius_exchange_peers",
-                                                     "sirius_exchange_worker",
-                                                     "sirius_exchange_host_staging",
-                                                     "enable_duckdb_fallback",
-                                                     "gpu_execution"};
+constexpr std::array<char const*, 11> worker_settings{"sirius_distributed_query_id",
+                                                      "sirius_exchange_peers",
+                                                      "sirius_exchange_worker",
+                                                      "sirius_exchange_host_staging",
+                                                      "sirius_exchange_mnnvl",
+                                                      "sirius_exchange_frame_bytes",
+                                                      "sirius_exchange_send_frames",
+                                                      "sirius_exchange_recv_frames_per_peer",
+                                                      "sirius_exchange_tcp_lanes",
+                                                      "enable_duckdb_fallback",
+                                                      "gpu_execution"};
 
 bool is_gateway_name(std::string const& name)
 {
