@@ -114,6 +114,38 @@ pixi run build/release/test/cpp/sirius_unittest "[path_utils]"
 pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, dot-dot and empty segments"
 ```
 
+### GPU SQL tests
+
+A test that only sends SQL and compares the GPU with DuckDB on the CPU is a
+[sqllogictest](https://duckdb.org/docs/stable/dev/sqllogictest/overview) file in `test/sql/gpu`, not
+a C++ file. DuckDB's test runner, which the `sirius-duckdb` build produces, runs these files, so a
+changed or new file needs no compile:
+
+```bash
+pixi run test-sql                                # every file, about a minute on one GPU
+pixi run test-sql -- test/sql/gpu/cte.test       # one file
+```
+
+Every file follows one pattern (`test/sql/gpu/cte.test` is a short example):
+
+- `load {TEST_DIR}/<name>.duckdb`, because the native GPU scan reads the blocks of a database file,
+  and `CHECKPOINT` after the data is loaded.
+- `SET enable_duckdb_fallback = false`, so a statement that Sirius cannot run on the GPU fails
+  instead of running on the CPU. A result is then a GPU result.
+- Each query runs inside `foreach gpu false true` with `SET gpu_execution = {gpu}` under one result
+  label (`query II rowsort my_label`). The runner fails the file when the CPU and the GPU results
+  differ. A label does not take a loop variable: use `reset label` when the query text changes in a
+  loop.
+- An expected fallback is a `statement error` with `GPU plan generation failed` (plan time) or
+  `Sirius GPU execution failed` (run time), followed by the same query with fallback on.
+- `sirius_execution_stats()` returns the execution counters (rebinds, executions, fallbacks,
+  mismatches) as one row. It exists only with `SIRIUS_ENABLE_TEST_OPTIONS=1`, which the runner
+  script sets. Read it into a table (`CREATE TEMP TABLE s AS SELECT * FROM sirius_execution_stats()`)
+  or with `gpu_execution = false`: a plain `SELECT` from it is itself a GPU candidate.
+
+Keep a test in C++ when it asserts on state that no SQL statement can show: operators, plans,
+scans, memory, logs, injected faults, threads.
+
 ## Using CLion for development
 
 CLion does not natively support pixi environments. One way to circumvent that is to create a custom
