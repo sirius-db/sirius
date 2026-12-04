@@ -34,10 +34,10 @@ namespace sirius::planner {
  *
  * When an inner join or cross product joins the one-row result of an ungrouped aggregate (scalar
  * subquery) to the rows of a scan, and the rows the aggregate reads are those same rows narrowed by
- * further conditions, the rewrite materializes the scan's rows once in a CTE. One scan of the CTE
- * replaces the outer scan; the other feeds the aggregate, whose further conditions become `FILTER`
- * clauses on its aggregates. The CTE wraps the join, so the aggregate reads every row of the scan
- * before any operator above the join, such as an anti-join, removes some.
+ * the subquery's added conditions, the rewrite materializes the scan's rows once in a CTE. One scan
+ * of the CTE replaces the outer scan; the other feeds the aggregate, whose added conditions become
+ * `FILTER` clauses on its aggregates. The CTE wraps the join, so the aggregate reads every row of
+ * the scan before any operator above the join, such as an anti-join, removes some.
  *
  * Works on DuckDB's optimized, unresolved plan, like the other subquery rewrites of the transparent
  * path. The aggregate keeps its table indexes and result types, so nothing above it changes.

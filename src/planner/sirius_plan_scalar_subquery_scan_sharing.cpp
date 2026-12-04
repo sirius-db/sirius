@@ -72,14 +72,12 @@ constexpr std::string_view shared_rows_prefix = "__sirius_shared_scan_";
  * base-table columns as `canonical(0, column)`.
  */
 struct shareable_subquery {
-  /** @brief The join child that holds the outer scan's rows */
-  std::size_t outer_child = 0;
-  /** @brief The subquery's ungrouped aggregate */
-  duckdb::LogicalAggregate* aggregate = nullptr;
-  /** @brief Per aggregate expression, its arguments over the outer scan's rows */
-  std::vector<std::vector<unique_ptr<Expression>>> arguments;
-  /** @brief The conditions the subquery adds to the outer scan's, which become `FILTER` clauses */
-  std::vector<unique_ptr<Expression>> extra_conditions;
+  std::size_t outer_child             = 0;  ///< The join child that holds the outer scan's rows
+  duckdb::LogicalAggregate* aggregate = nullptr;  ///< The subquery's ungrouped aggregate
+  std::vector<std::vector<unique_ptr<Expression>>>
+    arguments;  ///< Per aggregate expression, its arguments over the outer scan's rows
+  std::vector<unique_ptr<Expression>>
+    added_conditions;  ///< The subquery's added conditions, which become `FILTER` clauses
 };
 
 /**
@@ -208,11 +206,11 @@ std::size_t scans_of_source(duckdb::ClientContext& context,
  * Let T be the scan on the outer side of the join, with conditions P, and let the subquery's
  * ungrouped aggregate read a scan of the same view of the same table with conditions Q. When every
  * condition of P is also one of Q, the subquery's rows are T's rows that satisfy P (the outer
- * side's rows, R), narrowed by the rest of Q. Aggregating R with that rest as a `FILTER` then gives
- * the subquery's result. Both sides must be a scan under filters and projections only: an outer
- * side that joins further tables, or reads T twice, does not hold R. The rest of the plan must not
- * read T's view either, so that the rewrite applies only to a query that reads T once outside the
- * subquery.
+ * side's rows, R), narrowed by the conditions of Q that are not in P (the added conditions).
+ * Aggregating R with the added conditions as `FILTER` clauses then gives the subquery's result.
+ * Both sides must be a scan under filters and projections only: an outer side that joins further
+ * tables, or reads T twice, does not hold R. The rest of the plan must not read T's view either, so
+ * that the rewrite applies only to a query that reads T once outside the subquery.
  *
  * @param context Client context of the query
  * @param root    Root of the plan that holds @p join
@@ -251,10 +249,10 @@ std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext
 
     shareable_subquery result{.outer_child = 1 - side, .aggregate = aggregate};
     for (std::size_t i = 0; i < sub->predicates.size(); ++i) {
-      if (!(*paired)[i]) { result.extra_conditions.push_back(std::move(sub->predicates[i])); }
+      if (!(*paired)[i]) { result.added_conditions.push_back(std::move(sub->predicates[i])); }
     }
-    if (std::ranges::any_of(result.extra_conditions, [](auto const& extra_condition) {
-          return reads_runtime_filter(*extra_condition);
+    if (std::ranges::any_of(result.added_conditions, [](auto const& added_condition) {
+          return reads_runtime_filter(*added_condition);
         })) {
       continue;
     }
@@ -266,7 +264,7 @@ std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext
         // The subquery computed its arguments only on its own rows; the shared rows hold more,
         // where an argument that can throw might.
         readable =
-          readable && argument && (result.extra_conditions.empty() || !argument->CanThrow());
+          readable && argument && (result.added_conditions.empty() || !argument->CanThrow());
         arguments.push_back(std::move(argument));
       }
     }
@@ -358,7 +356,7 @@ unique_ptr<Expression> onto_shared_rows(unique_ptr<Expression> expression,
 }
 
 /**
- * @brief Rewrite a join into a CTE of the outer scan's rows R that the outer side and the
+ * @brief Rewrite a join into a CTE of the shared rows that the outer side and the
  * subquery's aggregate both scan
  *
  * Everything in @p root that read the outer side's columns reads them from the CTE instead.
@@ -378,7 +376,8 @@ void share_rows(duckdb::Binder& binder,
   auto definition          = std::move(join.children[match.outer_child]);
   auto const outer_columns = definition->GetColumnBindings();
 
-  // R outputs the outer side's columns and every base-table column the aggregate reads.
+  // The shared rows output the outer side's columns and every base-table column the aggregate
+  // reads.
   std::map<duckdb::idx_t, ColumnBinding> exposed;
   auto const expose_reads = [&](Expression const& expression) {
     duckdb::ExpressionIterator::VisitExpressionClass(
@@ -394,8 +393,8 @@ void share_rows(duckdb::Binder& binder,
       expose_reads(*argument);
     }
   }
-  for (auto const& extra_condition : match.extra_conditions) {
-    expose_reads(*extra_condition);
+  for (auto const& added_condition : match.added_conditions) {
+    expose_reads(*added_condition);
   }
   definition->ResolveOperatorTypes();
   auto const rows_columns = definition->GetColumnBindings();
@@ -436,13 +435,13 @@ void share_rows(duckdb::Binder& binder,
   }
   join.children[match.outer_child] = std::move(outer_rows);
 
-  // The aggregate reads all of R, with the subquery's further conditions as its FILTER.
+  // The aggregate reads all of the shared rows, with the subquery's added conditions as its FILTER.
   unique_ptr<Expression> condition;
-  for (auto& extra_condition : match.extra_conditions) {
+  for (auto& added_condition : match.added_conditions) {
     condition =
       combine_conditions(ExpressionType::CONJUNCTION_AND,
                          std::move(condition),
-                         onto_shared_rows(std::move(extra_condition), position, aggregate_scan));
+                         onto_shared_rows(std::move(added_condition), position, aggregate_scan));
   }
   for (std::size_t i = 0; i < aggregate.expressions.size(); ++i) {
     auto& expression = aggregate.expressions[i]->Cast<duckdb::BoundAggregateExpression>();

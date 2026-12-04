@@ -135,7 +135,7 @@ class ScanSharingFixture : public sirius::test::GpuExecutionFixture {
  *
  * @param customers Table or view of customers
  * @param orders    Table or view of orders
- * @param subquery  Further conditions of the subquery
+ * @param subquery  Added conditions of the subquery
  * @return The SQL text of the query
  */
 std::string q22_shape(std::string const& customers,
@@ -205,12 +205,12 @@ TEST_CASE_METHOD(ScanSharingFixture,
                            {"max(d)", false},
                            {"max(bal) - min(bal) + count(*)", false}}));
   CAPTURE(aggregate);
-  // The value itself, so that its type and scale are compared, under further conditions, none,
-  // ones no row meets, and ones only NULL values meet.
-  for (char const* extra : {"qty > 100", "", nobody, "bal IS NULL"}) {
-    CAPTURE(extra);
+  // The value itself, so that its type and scale are compared, under an added condition, none,
+  // one no row meets, and one only NULL values meet.
+  for (char const* added : {"qty > 100", "", nobody, "bal IS NULL"}) {
+    CAPTURE(added);
     std::string subquery = "SELECT " + aggregate + " FROM cust WHERE " + country;
-    if (*extra != '\0') { subquery += std::string{" AND "} + extra; }
+    if (*added != '\0') { subquery += std::string{" AND "} + added; }
     compare_shared_and_not("SELECT k, (" + subquery + ") AS a FROM cust WHERE " + country,
                            true,
                            inexact ? std::set<std::size_t>{1} : std::set<std::size_t>{});
@@ -229,9 +229,9 @@ TEST_CASE_METHOD(ScanSharingFixture,
                                                                              {"qty", "avg(qty)"},
                                                                              {"x", "avg(x)"},
                                                                              {"d", "min(d)"}}));
-  for (char const* extra : {"bal > 0", nobody, "bal IS NULL"}) {
+  for (char const* added : {"bal > 0", nobody, "bal IS NULL"}) {
     auto const query = "SELECT k, " + column + " FROM cust WHERE " + country + " AND " + column +
-                       " > (SELECT " + aggregate + " FROM cust WHERE " + extra + " AND " + country +
+                       " > (SELECT " + aggregate + " FROM cust WHERE " + added + " AND " + country +
                        ")";
     compare_shared_and_not(query);
   }
@@ -252,7 +252,7 @@ TEST_CASE_METHOD(ScanSharingFixture,
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,
-                 "gpu_execution scan sharing without further conditions in the subquery",
+                 "gpu_execution scan sharing without added conditions in the subquery",
                  "[integration][gpu_execution][scan_sharing]")
 {
   compare_shared_and_not("SELECT k, bal FROM cust WHERE bal > (SELECT avg(bal) FROM cust)");

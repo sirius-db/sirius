@@ -265,12 +265,12 @@ struct scan_sharing_fixture {
   }
 
   /**
-   * @brief Count the scans of a table that carry an optional filter, with or without the rewrite
+   * @brief Count the scans of a table that carry a hint, with or without the rewrite
    *
    * @param query   SQL query to plan
    * @param column  Name of a column of the table whose scans to count
    * @param rewrite Whether to apply the rewrite
-   * @return The number of scans of the table with @p column that carry an optional filter
+   * @return The number of scans of the table with @p column that carry a hint
    */
   std::size_t hinted_scans(std::string const& query, std::string const& column, bool rewrite)
   {
@@ -380,7 +380,7 @@ TEST_CASE_METHOD(scan_sharing_fixture,
                  "scan sharing reads the shared rows' union of both sides' columns",
                  "[scan_sharing][plan]")
 {
-  // The outer rows need neither the aggregated column nor the column of the extra condition.
+  // The outer rows need neither the aggregated column nor the column of the added condition.
   auto const query =
     "SELECT c_custkey FROM customer WHERE c_nationkey < 10 AND c_custkey > "
     "(SELECT avg(c_acctbal) FROM customer WHERE c_nationkey < 10 AND c_name LIKE 'C1%')";
@@ -389,7 +389,7 @@ TEST_CASE_METHOD(scan_sharing_fixture,
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing without an extra condition leaves the aggregate unfiltered",
+                 "scan sharing without an added condition leaves the aggregate unfiltered",
                  "[scan_sharing][plan]")
 {
   auto const query = GENERATE(shared(country, "avg(c_acctbal)", country),
