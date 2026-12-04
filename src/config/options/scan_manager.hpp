@@ -539,11 +539,17 @@ struct rest_options : block_base<rest_options> {
                                          .fallback(defaults().fan_out)
                                          .describe("REST reactors one read is split across")
                                          .build();
-  /// Empty: the default route's interface.
+  /// Placement only. Empty: the default route's interface in legacy mode.
   config_option<std::string> interface = option<std::string>("interface")
                                            .fallback(defaults().interface)
-                                           .describe("egress network interface for REST reactors")
+                                           .describe("network interface for REST reactor placement")
                                            .build();
+  config_option<bool> topology_nic_binding =
+    option<bool>("topology_nic_binding")
+      .fallback(defaults().topology_nic_binding)
+      .mark_production()
+      .describe("bind REST sockets to a GPU-local NIC source address when interface is empty")
+      .build();
   config_option<bool> pin_to_irq_cpus = option<bool>("pin_to_irq_cpus")
                                           .fallback(defaults().pin_to_irq_cpus)
                                           .mark_production()
@@ -597,6 +603,7 @@ struct rest_options : block_base<rest_options> {
                       iowq_max_unbound,
                       fan_out,
                       interface,
+                      topology_nic_binding,
                       pin_to_irq_cpus,
                       raise_reactor_priority,
                       sub("tls", tls));

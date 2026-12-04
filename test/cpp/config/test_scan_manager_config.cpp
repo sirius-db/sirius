@@ -741,14 +741,38 @@ TEST_CASE("reserve_rest_reactor_cpus keeps the thread pools off the planned reac
       cfg.get_downgrade_executor_config().thread_pool.cpu_affinity_list};
   };
 
-  // Unpinned reactors reserve nothing and leave every pool alone.
+  // cuCascade's reactor pins plus the steered IRQ CPUs of the NICs the pool uses.
+  auto const reserved_plan = [](cucascade::io::rest::config const& rest) {
+    auto cpus           = cucascade::io::rest::planned_reactor_cpus(0, rest);
+    auto const irq_cpus = cucascade::io::rest::planned_nic_irq_cpus(0, rest);
+    cpus.insert(cpus.end(), irq_cpus.begin(), irq_cpus.end());
+    std::sort(cpus.begin(), cpus.end());
+    cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+    return cpus;
+  };
+  auto const allowed  = cucascade::exec::thread_util::get_current_thread_affinity();
+  auto const has_room = [&](std::vector<int> const& reserved) {
+    return std::any_of(allowed.begin(), allowed.end(), [&](int cpu) {
+      return std::find(reserved.begin(), reserved.end(), cpu) == reserved.end();
+    });
+  };
+
+  // Unpinned reactors still keep the pools off the NIC's steered IRQ CPUs (none unless steered).
   auto const unpinned = load("sirius_reserve_unpinned.yaml",
                              "      rest_n_reactors: 0\n"
                              "      rest:\n"
                              "        pin_to_irq_cpus: false\n");
-  CHECK(unpinned.get_rest_reactor_cpus().empty());
-  for (auto const& affinity : pool_affinities(unpinned)) {
-    CHECK(affinity == unpinned.get_startup_cpus());
+  CHECK(
+    cucascade::io::rest::planned_reactor_cpus(0, unpinned.get_scan_manager_config().rest).empty());
+  auto const unpinned_irqs =
+    cucascade::io::rest::planned_nic_irq_cpus(0, unpinned.get_scan_manager_config().rest);
+  if (unpinned_irqs.empty() || !has_room(unpinned_irqs)) {
+    CHECK(unpinned.get_rest_reactor_cpus().empty());
+    for (auto const& affinity : pool_affinities(unpinned)) {
+      CHECK(affinity == unpinned.get_startup_cpus());
+    }
+  } else {
+    CHECK(unpinned.get_rest_reactor_cpus() == unpinned_irqs);
   }
 
   // The switch off: nothing reserved even where the reactors would pin.
@@ -759,16 +783,11 @@ TEST_CASE("reserve_rest_reactor_cpus keeps the thread pools off the planned reac
   CHECK(off.get_rest_reactor_cpus().empty());
 
   // The default: exactly cuCascade's plan for this host (empty unless its NIC IRQs are steered),
-  // and no pool keeps any of those CPUs.
+  // and no pool -- the GPU pipeline executors included -- keeps any of those CPUs.
   auto const on = load("sirius_reserve_on.yaml", "      rest_n_reactors: 0\n");
   CHECK(on.get_scan_manager_config().reserve_rest_reactor_cpus);
-  auto const planned =
-    cucascade::io::rest::planned_reactor_cpus(0, on.get_scan_manager_config().rest);
-  auto const allowed = cucascade::exec::thread_util::get_current_thread_affinity();
-  bool const room    = std::any_of(allowed.begin(), allowed.end(), [&](int cpu) {
-    return std::find(planned.begin(), planned.end(), cpu) == planned.end();
-  });
-  if (planned.empty() || !room) {
+  auto const planned = reserved_plan(on.get_scan_manager_config().rest);
+  if (planned.empty() || !has_room(planned)) {
     CHECK(on.get_rest_reactor_cpus().empty());
     CHECK(on.get_scan_manager_config().startup_cpus == on.get_startup_cpus());
   } else {

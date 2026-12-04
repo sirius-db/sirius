@@ -634,8 +634,9 @@ using egress_nic_probe = std::function<std::optional<cucascade::memory::nic_topo
 [[nodiscard]] std::size_t default_rest_min_mtu(
   std::optional<cucascade::memory::nic_topology> const& egress_nic) noexcept;
 
-/// The CPUs a REST pool built from (@c rest_n_reactors, @c rest) would pin to, sorted:
-/// cuCascade's @c planned_reactor_cpus in production.  May throw.
+/// The CPUs a REST pool built from (@c rest_n_reactors, @c rest) would pin to, together with the
+/// steered IRQ CPUs of the NICs it uses, sorted: cuCascade's @c planned_reactor_cpus and
+/// @c planned_nic_irq_cpus in production.  May throw.
 using rest_reactor_cpu_planner =
   std::function<std::vector<int>(std::size_t n_reactors, cucascade::io::rest::config const& rest)>;
 
@@ -714,8 +715,8 @@ struct sirius_config {
   /// within the process boundary.
   [[nodiscard]] std::vector<int> get_worker_startup_cpus() const;
 
-  /// CPUs reserved for the pinned REST reactors and kept out of every Sirius
-  /// thread pool's affinity; empty when nothing is reserved.
+  /// CPUs reserved for the pinned REST reactors and the NICs' steered IRQs, kept out of every
+  /// Sirius thread pool's affinity; empty when nothing is reserved.
   [[nodiscard]] const std::vector<int>& get_rest_reactor_cpus() const noexcept
   {
     return _rest_reactor_cpus;

@@ -281,9 +281,11 @@ struct scan_manager_config {
 
   /// Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator,
   /// downgrade) off the CPUs the REST reactors pin to (cuCascade's
-  /// @c planned_reactor_cpus: the NIC's steered IRQ CPUs when
-  /// @c rest.pin_to_irq_cpus is on), so those CPUs carry only the NIC's
-  /// interrupts and the reactors.  No effect when the reactors run unpinned.
+  /// @c planned_reactor_cpus) and off every steered queue-IRQ CPU of the NICs the
+  /// REST pool uses (@c planned_nic_irq_cpus), so those CPUs carry only the NIC's
+  /// interrupts and the reactors.  The GPU pipeline executors then run on the
+  /// remaining CPUs of their GPU's NUMA node.  No effect when the NIC IRQs are not
+  /// steered to a strict subset of their node's CPUs.
   bool reserve_rest_reactor_cpus{true};
 
   /// Allow DuckDB byte caching through sirius_httpfs; a startup policy captured per handle.
