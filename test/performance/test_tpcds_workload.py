@@ -7,7 +7,7 @@ from pathlib import Path
 import duckdb
 
 import performance_test as benchmark
-from tpcds_workload import parse_queries, table_files
+from tpcds_workload import parse_queries, referenced_columns, table_files
 
 
 class ParseQueriesTests(unittest.TestCase):
@@ -23,6 +23,26 @@ class ParseQueriesTests(unittest.TestCase):
     def test_rejects_out_of_range(self):
         with self.assertRaises(ValueError):
             parse_queries("0,100")
+
+
+class ReferencedColumnsTests(unittest.TestCase):
+    SCHEMA = {
+        "store": ["s_store_sk", "s_store_name"],
+        "store_sales": ["ss_store_sk", "ss_item_sk"],
+        "item": ["i_item_sk"],
+    }
+
+    def test_string_literals_name_no_tables(self):
+        sql = "SELECT 'store' AS channel, 'it''s' AS x, ss_item_sk FROM store_sales"
+        self.assertEqual(
+            referenced_columns(sql, self.SCHEMA), {"store_sales": ["ss_item_sk"]}
+        )
+
+    def test_table_without_columns_pins_all(self):
+        self.assertEqual(
+            referenced_columns("SELECT count(*) FROM item", self.SCHEMA),
+            {"item": ["i_item_sk"]},
+        )
 
 
 class TableFilesTests(unittest.TestCase):

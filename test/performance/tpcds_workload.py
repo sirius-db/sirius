@@ -10,7 +10,8 @@ exist.
 Pins are column-level: a query pins the columns of each table it references.
 Every TPC-DS column name carries its table's prefix (`ss_`, `d_`, ...), so the
 identifiers in a query text, intersected with the schema, are a superset of the
-columns the planner reads.
+columns the planner reads. String literals are skipped: q14 and q76 label rows
+`'store'` without reading the `store` table.
 """
 
 import glob
@@ -24,6 +25,7 @@ from tpch_pin_columns import _pin_call
 
 QUERY_COUNT = 99
 _IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
+_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
 
 
 def parse_queries(spec):
@@ -105,7 +107,7 @@ def referenced_columns(sql, schema):
     A table named without any of its columns (e.g. `count(*)`) pins all of them:
     pin_table needs at least one column, and the planner may read any.
     """
-    tokens = set(_IDENTIFIER.findall(sql.lower()))
+    tokens = set(_IDENTIFIER.findall(_STRING_LITERAL.sub(" ", sql.lower())))
     result = {}
     for table, columns in schema.items():
         used = [c for c in columns if c in tokens]
