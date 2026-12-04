@@ -633,6 +633,8 @@ class SiriusContext : public ClientContextState {
   void observe_native_checkpoint_for_testing(ClientContext& context,
                                              std::string_view phase,
                                              uint64_t iteration = 0);
+  // May throw to exercise rollback after repository registration, before creator registration.
+  std::function<void(sirius::query_id_t)> window_repository_hook_for_testing;
   std::function<void()> cpu_replay_hook_for_testing;
   std::function<void()> cpu_replay_query_hook_for_testing;
   void before_cpu_replay_for_testing(ClientContext& context);
@@ -707,6 +709,8 @@ class SiriusContext : public ClientContextState {
     sirius::exec::query_admission::permit permit_;
   };
 
+  class StandaloneQueryScope;
+
   /**
    * @brief Full execution-window RAII: begin mutations + slot acquire in the
    * constructor; an explicit finish() runs the mandatory per-query cleanup
@@ -718,7 +722,7 @@ class SiriusContext : public ClientContextState {
    * DuckDB's QueryEnd delivery
    * (unreliable for abandoned results) plays no part in slot ownership.
    */
-  class StandaloneQueryScope {
+  class ExecutionWindow {
    public:
     enum class lease_release_state : uint8_t {
       not_entered,
@@ -731,14 +735,13 @@ class SiriusContext : public ClientContextState {
       std::size_t keys_released = 0;
     };
 
-    StandaloneQueryScope(
-      SiriusContext& ctx,
-      ClientContext& context,
-      std::string_view window_label,
-      sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query);
-    ~StandaloneQueryScope() noexcept;
-    StandaloneQueryScope(const StandaloneQueryScope&)            = delete;
-    StandaloneQueryScope& operator=(const StandaloneQueryScope&) = delete;
+    /// Opens one synchronous query on an initialized runtime. The owner must outlive the window.
+    ExecutionWindow(SiriusContext& runtime,
+                    std::string_view label,
+                    const std::function<bool()>& interrupted = {});
+    ~ExecutionWindow() noexcept;
+    ExecutionWindow(const ExecutionWindow&)            = delete;
+    ExecutionWindow& operator=(const ExecutionWindow&) = delete;
 
     /// \brief Run the mandatory per-query cleanup and release the slot. May
     /// throw (the query then errors); the destructor will not run the cleanup
@@ -769,28 +772,48 @@ class SiriusContext : public ClientContextState {
     [[nodiscard]] lease_release_result lease_release() const noexcept { return lease_release_; }
 
    private:
-    enum class scope_state : uint8_t { ACTIVE, FINISHED, FAILED };
+    friend class StandaloneQueryScope;
+    ExecutionWindow(SiriusContext& ctx, sirius::exec::query_admission::permit permit);
+    template <class BindHost>
+    void open(std::string_view label, BindHost bind_host);
+    enum class scope_state : uint8_t { OPENING, ACTIVE, FINISHED, FAILED };
     /// Best-effort window begin/end log line — never throws.
     void log_window_event(char const* event, char const* outcome) const noexcept;
     SiriusContext& ctx_;
     sirius::exec::query_admission::permit permit_;
-    shared_ptr<SiriusConnectionState> connection_state_;
+    // Only the DuckDB adapter installs a connection association. Detach it before readmission.
+    std::function<void()> detach_connection_;
     void release() noexcept;
     /// This window's query id; see sirius::query_id_t.
     sirius::query_id_t window_id_;
-    uint64_t connection_id_;
-    uint64_t query_ordinal_;
-    /// Pool-stat tags carrying the full window key, rendered into fixed
-    /// buffers before the slot is acquired so the logging paths between
-    /// acquire and release do not depend on allocation. Release itself is
-    /// guaranteed by the try/catch structure and the noexcept backstops, not
-    /// by an absence of allocation in the window body.
+    uint64_t connection_id_ = 0;
+    uint64_t query_ordinal_ = 0;
+    /// Fixed-size pool-stat tags correlate the begin/end events without allocating.
     char begin_tag_[192] = {};
     char end_tag_[192]   = {};
-    scope_state state_   = scope_state::ACTIVE;
+    scope_state state_   = scope_state::OPENING;
     lease_release_result lease_release_;
     bool inject_cleanup_failure_ = false;
     std::shared_ptr<sirius::pipeline::completion_handler> completion_;
+  };
+
+  /// DuckDB adapter for a single execution window. Existing callers keep their lease verdicts.
+  class StandaloneQueryScope : private ExecutionWindow {
+   public:
+    StandaloneQueryScope(
+      SiriusContext& ctx,
+      ClientContext& context,
+      std::string_view window_label,
+      sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query);
+    using ExecutionWindow::failure;
+    using ExecutionWindow::finish;
+    using ExecutionWindow::injections;
+    using ExecutionWindow::lease_release;
+    using ExecutionWindow::lease_release_result;
+    using ExecutionWindow::lease_release_state;
+    using ExecutionWindow::non_rollbackable_state;
+    using ExecutionWindow::query_id;
+    using ExecutionWindow::report_failure;
   };
 
   /// \brief Restore the cuDF global pinned memory resource and threshold that
@@ -1040,16 +1063,10 @@ class SiriusContext : public ClientContextState {
   /// window (it releases and throws instead of running any shared mutation).
   sirius::exec::query_admission::permit acquire_query_lifecycle_slot(
     ClientContext* context, sirius::exec::query_admission::access kind);
-  /// The begin-of-window shared mutations (repository-manager registration and
-  /// the query's task_creator state) — runs INSIDE the held slot, right after
-  /// acquire and the health check. Plans are normally generated before this
-  /// under a SlotGuard (a streaming fragment in build(), the transparent path at
-  /// finalize), so planning must not depend on state set here.
-  /// GPU admission happens later, in sirius_engine::initialize_internal().
-  void begin_execution_window(ClientContext& context,
-                              sirius::query_id_t query_id,
-                              std::string_view window_label,
-                              std::string_view pool_tag);
+  sirius::exec::query_admission::permit acquire_window_permit(
+    sirius::exec::query_admission::access kind,
+    const std::function<bool()>& interrupted,
+    const sirius::exec::query_admission::permit* writer = nullptr);
   /// Retire work and release query state inside the held admission permit; may throw. Only the
   /// mandatory steps (query/drain/repositories/scan/task resets) can throw out of it — telemetry
   /// and logging inside are best-effort and never abort the remaining steps. @p query_id selects
