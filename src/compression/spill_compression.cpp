@@ -56,8 +56,10 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -86,6 +88,7 @@ void apply_spill_compression_config(compression_config const& config)
     .min_batch_bytes         = config.spill_min_batch_bytes,
     .max_compressed_fraction = config.spill_max_compressed_fraction,
     .encode_reserve_fraction = config.spill_encode_reserve_fraction,
+    .release_columns_early   = config.spill_release_columns_early,
   });
 }
 
@@ -394,6 +397,16 @@ using compression::spill_compression_declined;
 /// Streams the column-parallel encode runs on.
 constexpr std::size_t kEncodeStreams = 4;
 
+std::string join_plans(std::vector<std::string> const& plans)
+{
+  std::string joined;
+  for (std::size_t i = 0; i < plans.size(); ++i) {
+    if (i > 0) { joined += "---\n"; }
+    joined += plans[i];
+  }
+  return joined;
+}
+
 /// A batch encoded on the device, ready to be staged to host memory or a file. The
 /// payload buffers belong to @c table and stay valid while it lives.
 struct encoded_batch {
@@ -404,6 +417,13 @@ struct encoded_batch {
   std::size_t uncompressed_bytes{0};
   std::int64_t num_rows{0};
 };
+
+/// Frees @p column from a thread with no reservation attached. A free is charged to the
+/// calling thread's reservation, and the encode's must not be credited with the batch.
+void free_untracked(std::unique_ptr<cudf::column> column)
+{
+  std::thread([column = std::move(column)]() mutable { column.reset(); }).join();
+}
 
 std::vector<std::string> column_names(std::size_t num_columns)
 {
@@ -417,8 +437,9 @@ std::vector<std::string> column_names(std::size_t num_columns)
 
 /// Encode @p source with its default plans. Throws spill_compression_declined when the
 /// encode cannot get its headroom or does not save enough; any other exception is a
-/// failure the caller treats the same way.
-encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source,
+/// failure the caller treats the same way, except spill_source_released: with
+/// release_columns_early, @p source no longer holds the batch once its columns encode.
+encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
                                ::cuda::stream_ref stream)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::spill_encode"};
@@ -463,26 +484,73 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
     if (reserved) { gpu_mr->reset_stream_reservation(stream); }
   };
 
-  std::string plan;
+  auto const num_columns = static_cast<std::size_t>(view.num_columns());
+  std::vector<std::string> plans;
+  plans.reserve(num_columns);
   bool all_stored = true;
   for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
-    if (i > 0) { plan += "---\n"; }
     auto column_plan = compression::default_spill_plan(view.column(i), stream);
     all_stored       = all_stored && column_plan == compression::kStoredPlan;
-    plan += column_plan;
+    plans.push_back(std::move(column_plan));
   }
   // Storing every column as is saves nothing, and the encode would still copy the batch.
   if (all_stored) { throw spill_compression_declined("no column of the batch compresses"); }
 
   auto const mr = rmm::device_async_resource_ref{*gpu_mr};
-  if (per_thread) {
+
+  auto store_as_is = [&](std::size_t i) {
+    auto stored = simpatico::compress_with_plan(
+      cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}},
+      compression::kStoredPlan,
+      stream,
+      mr,
+      {});
+    return std::move(stored.columns.front());
+  };
+
+  // Freeing each column as soon as it is encoded keeps the encode's peak to one column's
+  // working set instead of the batch's compressed form, but leaves nothing to spill
+  // uncompressed, so it runs only once nothing is left to decline. A batch viewing memory
+  // it does not own would be copied by release_table.
+  bool const release_early = settings.release_columns_early && per_thread && source.owns_table();
+  if (release_early) {
+    auto columns = source.release_table(stream)->release();
+    out.table.columns.resize(num_columns);
+    // Smallest first: a column's encode scratch scales with it, so the largest columns
+    // encode once the rest of the batch is gone.
+    std::vector<std::size_t> order(num_columns);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      return columns[a]->alloc_size() < columns[b]->alloc_size();
+    });
+    try {
+      for (std::size_t const i : order) {
+        try {
+          auto encoded = simpatico::compress_with_plan(
+            cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}},
+            plans[i],
+            stream,
+            mr,
+            {});
+          out.table.columns[i] = std::move(encoded.columns.front());
+        } catch (std::exception const& e) {
+          SIRIUS_LOG_DEBUG("[spill_compression] storing column {} as is: {}", i, e.what());
+          out.table.columns[i] = store_as_is(i);
+        }
+        free_untracked(std::move(columns[i]));
+      }
+    } catch (std::exception const& e) {
+      throw compression::spill_source_released(
+        std::string("spill encode failed after the batch was released: ") + e.what());
+    }
+  } else if (per_thread) {
     // The pool streams are not ordered after `stream`, which the batch and the plan
     // sampling ran on.
     stream.sync();
     out.table = simpatico::compress_with_plan(
-      view, plan, simpatico::thread_device_stream_pool(kEncodeStreams), mr, {});
+      view, join_plans(plans), simpatico::thread_device_stream_pool(kEncodeStreams), mr, {});
   } else {
-    out.table = simpatico::compress_with_plan(view, plan, stream, mr, {});
+    out.table = simpatico::compress_with_plan(view, join_plans(plans), stream, mr, {});
   }
   // The tracker counts from the attach, so this is the encode's own peak.
   std::size_t const encode_peak = reserved ? gpu_mr->get_peak_allocated_bytes(stream) : 0;
@@ -492,8 +560,9 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   if (!error.empty()) { throw std::runtime_error("build_compressed_table_header: " + error); }
 
   auto const compressed_bytes = out.header.size() + out.payload_bytes;
-  if (static_cast<double>(compressed_bytes) >
-      settings.max_compressed_fraction * static_cast<double>(out.uncompressed_bytes)) {
+  if (!release_early &&
+      static_cast<double>(compressed_bytes) >
+        settings.max_compressed_fraction * static_cast<double>(out.uncompressed_bytes)) {
     throw spill_compression_declined("compressed " + std::to_string(compressed_bytes) +
                                      " bytes of " + std::to_string(out.uncompressed_bytes));
   }
@@ -542,7 +611,9 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
   cucascade::memory::reservation* reservation)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::gpu_to_compressed_host"};
-  auto const& gpu  = source.cast<cucascade::gpu_table_representation>();
+  // The batch is held exclusively and its representation replaced when this returns.
+  auto& gpu = const_cast<cucascade::gpu_table_representation&>(
+    source.cast<cucascade::gpu_table_representation>());
   auto encoded     = encode_for_spill(gpu, stream);
   auto* host_space = const_cast<cucascade::memory::memory_space*>(target_memory_space);
   auto* host_mr    = host_space->get_memory_resource_of<cucascade::memory::Tier::HOST>();
@@ -585,7 +656,9 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
   [[maybe_unused]] cucascade::memory::reservation* reservation)
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::gpu_to_compressed_disk"};
-  auto const& gpu          = source.cast<cucascade::gpu_table_representation>();
+  // The batch is held exclusively and its representation replaced when this returns.
+  auto& gpu = const_cast<cucascade::gpu_table_representation&>(
+    source.cast<cucascade::gpu_table_representation>());
   auto const source_device = gpu.get_memory_space().get_device_id();
   rmm::cuda_set_device_raii const device_guard{rmm::cuda_device_id{source_device}};
   int stream_device = -1;
