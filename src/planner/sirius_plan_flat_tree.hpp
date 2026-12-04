@@ -100,7 +100,20 @@ bool same_rows(duckdb::ClientContext& context, leaf const& a, leaf const& b);
 
 std::vector<duckdb::ColumnBinding> columns_read(duckdb::Expression const& expression);
 
-/// Equal, or the same comparison with its operands swapped.
+/// Equal, or the same comparison with its operands swapped, and holding no ambiguous constant: a
+/// float `-0.0` or NaN, or an interval inside a nested constant; conservatively also any non-NULL
+/// VARIANT constant or nested constant whose type holds floats or intervals.
+///
+/// DuckDB's expression equality treats `0.0` and `-0.0` as equal, and any two NaNs, though dividing
+/// by `0.0` and by `-0.0` gives infinities of opposite sign, so the two conditions select different
+/// rows. Inside a nested constant it also treats an interval of 1 month as equal to one of 30 days;
+/// a top-level interval compares exactly. Declining is the only sound choice short of
+/// reimplementing that equality: it matches the terms of an AND or OR in any order, so comparing
+/// constants bit for bit afterwards could not tell which constant was matched with which.
+///
+/// Constants are found among the expression's children and inside lambda bodies. A constant a
+/// function keeps only in other bind data, which DuckDB's equality compares by the function's own
+/// rules, goes unchecked.
 bool same_predicate(duckdb::Expression const& a, duckdb::Expression const& b);
 
 /// `x = y` between two plain columns.

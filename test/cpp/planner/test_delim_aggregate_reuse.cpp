@@ -208,6 +208,25 @@ TEST_CASE_METHOD(delim_reuse_fixture,
   CHECK(rewrites(q2_shape("partsupp, supplier", "s_suppkey = ps_suppkey")) == 0);
 }
 
+TEST_CASE_METHOD(
+  delim_reuse_fixture,
+  "delim reuse leaves subqueries whose conditions differ in an ambiguous constant alone",
+  "[delim_reuse][plan]")
+{
+  auto const by_zero = [](std::string const& zero) {
+    return "l_discount / '" + zero + "'::DOUBLE > 0";
+  };
+  // Control: the same condition on both sides.
+  CHECK(rewrites(q17_shape("AND " + by_zero("0.0"),
+                           "0.2 * avg(l_quantity)",
+                           "l_partkey = p_partkey AND " + by_zero("0.0"))) == 1);
+  // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
+  // infinities of opposite sign.
+  CHECK(rewrites(q17_shape("AND " + by_zero("0.0"),
+                           "0.2 * avg(l_quantity)",
+                           "l_partkey = p_partkey AND " + by_zero("-0.0"))) == 0);
+}
+
 TEST_CASE_METHOD(delim_reuse_fixture,
                  "delim reuse limits AVG to inputs whose repeated sum cannot overflow",
                  "[delim_reuse][plan]")

@@ -469,6 +469,61 @@ TEST_CASE_METHOD(scan_sharing_fixture,
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing never pairs conditions that hold an ambiguous constant",
+                 "[scan_sharing][plan]")
+{
+  // DuckDB's expression equality treats 0.0 and -0.0 as equal, alone, inside a list or inside a
+  // lambda body, and any two NaNs, yet dividing by 0.0 and by -0.0 gives infinities of opposite
+  // sign, and two NaNs may differ in their bits. Inside a list it also treats an interval of 1
+  // month as equal to one of 30 days, though adding them to a date gives different dates. DuckDB
+  // drops a comparison with NaN it can prove true, so the NaN sits in arithmetic.
+  auto const [outer_filter, subquery_filter] = GENERATE(table<std::string, std::string>({
+    {"c_acctbal::DOUBLE / '0.0'::DOUBLE > 0", "c_acctbal::DOUBLE / '-0.0'::DOUBLE > 0"},
+    {"c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey",
+     "c_acctbal::DOUBLE + 'NaN'::DOUBLE > c_nationkey"},
+    {"1.0 / list_extract([0.0, 1.0]::DOUBLE[], c_nationkey % 2 + 1) > 0",
+     "1.0 / list_extract(['-0.0'::DOUBLE, 1.0], c_nationkey % 2 + 1) > 0"},
+    {"DATE '2008-05-17' + list_extract([INTERVAL 1 MONTH], c_nationkey % 1 + 1) > DATE "
+     "'2008-06-16'",
+     "DATE '2008-05-17' + list_extract([INTERVAL 30 DAY], c_nationkey % 1 + 1) > DATE "
+     "'2008-06-16'"},
+    {"len(list_filter([c_acctbal::DOUBLE], lambda x: x / 0e0 > 0)) > 0",
+     "len(list_filter([c_acctbal::DOUBLE], lambda x: x / -0e0 > 0)) > 0"},
+  }));
+  auto const query = shared(outer_filter, "avg(c_acctbal)", subquery_filter);
+  CAPTURE(query);
+  CHECK(rewrites(query) == 0);
+  CHECK(printed(query, true) == printed(query, false));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing pairs conditions on the same unambiguous constant",
+                 "[scan_sharing][plan]")
+{
+  // A top-level interval compares exactly, so it is not ambiguous.
+  auto const condition =
+    GENERATE(as<std::string>{},
+             "c_acctbal::DOUBLE / '0.0'::DOUBLE > 0",
+             "make_date(1992, 1, c_custkey % 28 + 1) + INTERVAL 1 MONTH > DATE '1992-02-10'");
+  auto const query = shared(condition, "avg(c_acctbal)", condition + " AND c_nationkey = 3");
+  CAPTURE(query);
+  CHECK(rewrites(query) == 1);
+  CHECK(filtered(query));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing keeps an ambiguous constant in a condition the subquery adds",
+                 "[scan_sharing][plan]")
+{
+  // The added condition pairs with nothing, so its constant is evaluated, never compared.
+  auto const query = shared("c_nationkey = 3",
+                            "avg(c_acctbal)",
+                            "c_nationkey = 3 AND c_acctbal::DOUBLE / '-0.0'::DOUBLE > 0");
+  CHECK(rewrites(query) == 1);
+  CHECK(filtered(query));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
                  "scan sharing never prunes the subquery's rows by the outer query's hints",
                  "[scan_sharing][plan]")
 {

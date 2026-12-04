@@ -283,6 +283,39 @@ TEST_CASE_METHOD(delim_rewrites_fixture,
   CHECK(after.sales_scans == before.sales_scans);
 }
 
+TEST_CASE_METHOD(
+  delim_rewrites_fixture,
+  "delim rewrites - an EXISTS whose condition differs in an ambiguous constant is kept",
+  "[delim_cte_rewrites][plan]")
+{
+  // The rule runs before DuckDB's optimizer folds `'-0.0'::DOUBLE` into a constant, so the zeros
+  // are written as literals that bind to DOUBLE constants directly.
+  auto const by_zero = [](std::string const& zero) {
+    return rows("sales sa, customers c, suppliers s",
+                "c.c_nk = s.s_nk",
+                "s.s_nk = n.nk",
+                " AND sa.amount / " + zero + " > 0");
+  };
+  auto const twin = [&](std::string const& subquery_zero, std::string const& exists_zero) {
+    return twin_query("(SELECT sum(sa.amount)" + by_zero(subquery_zero) + ")",
+                      "EXISTS (SELECT 1" + by_zero(exists_zero) + ")");
+  };
+
+  // Control: the same condition on both sides.
+  auto const same = bound(*con, twin("0e0", "0e0"), {.exists = true});
+  INFO(same.text);
+  CHECK(same.exists_answered == 1);
+
+  // DuckDB's expression equality treats 0.0 and -0.0 as equal, yet dividing by them gives
+  // infinities of opposite sign.
+  auto const before = bound(*con, twin("0e0", "-0e0"), {});
+  auto const after  = bound(*con, twin("0e0", "-0e0"), {.exists = true});
+  INFO(after.text);
+  CHECK(after.exists_answered == 0);
+  CHECK(after.mark_joins == before.mark_joins);
+  CHECK(after.sales_scans == before.sales_scans);
+}
+
 TEST_CASE_METHOD(delim_rewrites_fixture,
                  "delim rewrites - an outer side without a row estimate keeps its EXISTS",
                  "[delim_cte_rewrites][plan]")

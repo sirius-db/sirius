@@ -192,12 +192,13 @@ duckdb::BoundAggregateExpression const* plain_aggregate(duckdb::Expression const
  * @brief Pair each condition of one set with a distinct, same condition of another
  *
  * Conditions are the same when `flat::same_predicate` says so, so both sets must read the same
- * columns, such as the leaf columns of two flattened trees whose leaves read the same rows.
+ * columns, such as the leaf columns of two flattened trees whose leaves read the same rows. A
+ * condition holding an ambiguous constant pairs with none (see `flat::same_predicate`).
  *
  * @param subset   Conditions to pair
  * @param superset Conditions to pair them with
- * @return Per condition of @p superset, whether it was paired, so that the unpaired ones are the
- * conditions @p superset adds; or nothing when a condition of @p subset has no pair
+ * @return Per condition of `superset`, whether it was paired, so that the unpaired ones are the
+ * conditions `superset` adds; or nothing when a condition of `subset` has no pair
  */
 std::optional<std::vector<bool>> match_predicates(
   std::span<duckdb::unique_ptr<duckdb::Expression> const> subset,

@@ -260,6 +260,23 @@ TEST_CASE_METHOD(ScanSharingFixture,
 }
 
 TEST_CASE_METHOD(ScanSharingFixture,
+                 "gpu_execution scan sharing keeps conditions on 0.0 and -0.0 apart",
+                 "[integration][gpu_execution][scan_sharing]")
+{
+  run_ok("CREATE TABLE t (k INTEGER, x DOUBLE);");
+  run_ok("INSERT INTO t SELECT range, (range % 7) - 3 FROM range(200000);");
+  run_ok("CHECKPOINT;");
+  auto const by_zero = [](std::string const& zero) { return "x / '" + zero + "'::DOUBLE > 0"; };
+  // The two conditions select different rows, though DuckDB's expression equality calls them equal.
+  REQUIRE(cpu_rows("SELECT count(*) FROM t WHERE " + by_zero("0.0")) !=
+          cpu_rows("SELECT count(*) FROM t WHERE " + by_zero("-0.0")));
+  auto const query = "SELECT count(*) FROM t WHERE " + by_zero("0.0") +
+                     " AND k < (SELECT count(*) FROM t WHERE " + by_zero("-0.0") + ")";
+  CHECK(cpu_rows(query) == std::vector<std::vector<std::string>>{{"65306"}});
+  compare_shared_and_not(query, false);
+}
+
+TEST_CASE_METHOD(ScanSharingFixture,
                  "gpu_execution scan sharing leaves subqueries it cannot share alone",
                  "[integration][gpu_execution][scan_sharing]")
 {

@@ -16,10 +16,15 @@
 
 #include "planner/sirius_plan_flat_tree.hpp"
 
+#include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
@@ -28,6 +33,8 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <exception>
 #include <optional>
 #include <utility>
@@ -350,10 +357,79 @@ std::vector<ColumnBinding> columns_read(Expression const& expression)
   return read;
 }
 
-/// Equal, or the same comparison with its operands swapped.
+namespace {
+
+/// Whether DuckDB's expression equality treats `value` as equal to a constant that behaves
+/// differently.
+bool is_ambiguous_constant(duckdb::Value const& value)
+{
+  using duckdb::LogicalTypeId;
+  // Only floats and intervals can be ambiguous, and a VARIANT may hold either.
+  auto const may_be_ambiguous = [](LogicalType const& type) {
+    auto const id = type.id();
+    return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE ||
+           id == LogicalTypeId::INTERVAL || id == LogicalTypeId::VARIANT;
+  };
+  auto const& type = value.type();
+  if (value.IsNull() || !duckdb::TypeVisitor::Contains(type, may_be_ambiguous)) { return false; }
+  auto const ambiguous_float = [](auto const x) {
+    return std::isnan(x) || (x == 0 && std::signbit(x));
+  };
+  switch (type.id()) {
+    case LogicalTypeId::FLOAT: return ambiguous_float(value.GetValue<float>());
+    case LogicalTypeId::DOUBLE: return ambiguous_float(value.GetValue<double>());
+    // A top-level interval compares exactly.
+    case LogicalTypeId::INTERVAL: return false;
+    // A nested value compares its floats and intervals by value, so `-0.0` equals `0.0` there and
+    // an interval of 1 month equals one of 30 days. A VARIANT is counted as ambiguous whatever it
+    // holds.
+    default: return true;
+  }
+}
+
+/// Whether `expression` holds an ambiguous constant anywhere, lambda bodies included.
+bool holds_ambiguous_constant(Expression const& expression)
+{
+  switch (expression.GetExpressionClass()) {
+    case ExpressionClass::BOUND_CONSTANT:
+      return is_ambiguous_constant(expression.Cast<duckdb::BoundConstantExpression>().GetValue());
+    case ExpressionClass::BOUND_LAMBDA: {
+      // DuckDB's expression iterator does not enter a lambda, but its equality compares the body
+      // and captures.
+      auto const& lambda = expression.Cast<duckdb::BoundLambdaExpression>();
+      return holds_ambiguous_constant(*lambda.LambdaExpr()) ||
+             std::ranges::any_of(lambda.Captures(), [](auto const& capture) {
+               return holds_ambiguous_constant(*capture);
+             });
+    }
+    case ExpressionClass::BOUND_FUNCTION: {
+      // A lambda function also keeps its body in its bind data, whose equality compares it. In this
+      // DuckDB the function's `BoundLambdaExpression` child holds the same body, so this check is a
+      // defensive fallback for a plan whose lambda lives only in bind data.
+      auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
+      auto const* lambda =
+        dynamic_cast<duckdb::LambdaFunctionData const*>(function.BindInfo().get());
+      if (lambda != nullptr) {
+        auto const body = lambda->GetLambdaExpression();
+        if (body && holds_ambiguous_constant(*body)) { return true; }
+      }
+      break;
+    }
+    default: break;
+  }
+  bool found = false;
+  duckdb::ExpressionIterator::EnumerateChildren(
+    expression, [&](Expression const& child) { found = found || holds_ambiguous_constant(child); });
+  return found;
+}
+
+}  // namespace
+
+/// Equal, or the same comparison with its operands swapped, and holding no ambiguous constant.
 bool same_predicate(Expression const& a, Expression const& b)
 {
   using duckdb::BoundComparisonExpression;
+  if (holds_ambiguous_constant(a) || holds_ambiguous_constant(b)) { return false; }
   if (a.Equals(b)) { return true; }
   if (!BoundComparisonExpression::IsComparison(a) || !BoundComparisonExpression::IsComparison(b) ||
       b.GetExpressionType() != duckdb::FlipComparisonExpression(a.GetExpressionType())) {
