@@ -1,0 +1,1305 @@
+# name: test/sql/gpu/regexp_replace.test
+# description: regexp_replace with a constant pattern and replacement runs on the GPU and equals DuckDB on the CPU; the patterns, replacements and options that cuDF cannot match are left to DuckDB at plan time
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/regexp_replace.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# regex_t is the table of create_regexp_replace_table, used unchanged by eight cases. Five C++ cases
+# create a regex_t with other rows: here those tables are anchors_t, dollars_t, empty_pattern_t,
+# classes_t and class_names_t.
+# Global replacement collapses aAB/aAC/aA/a into one key; first-match replacement preserves aB, aC
+# and a. Duplicates, NULLs and multi-byte input are included as well.
+statement ok
+CREATE TABLE regex_t(id INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO regex_t VALUES
+(1, 'aAB'), (2, 'aAC'), (3, 'aA'), (4, 'a'), (5, 'aAB'),
+(6, ''), (7, NULL), (8, 'AB'), (9, 'AC'), (10, 'éAB日C'), (11, 'no match'),
+(12, 'aba aba aba'), (13, 'aa'), (14, 'baaa'), (15, '123-456-789'),
+(16, 'éabaéaba'), (17, 'first' || chr(10) || 'aba aba'),
+(18, 'https://www.example.com/a/b'), (19, 'http://other.example/x'),
+(20, 'APPLE Orange APPLE'), (21, 'a' || chr(10) || 'a'),
+(22, 'ab' || chr(10)), (23, 'a' || chr(10)),
+(24, 'https://www.example.com/a/b' || chr(10)), (25, 'https://www.example.com'),
+(26, 'https://www./x'), (27, 'HTTPS://Example.com/x'),
+(28, 'https://a.example/p' || chr(10) || 'q');
+
+# anchors_t: the same rows, and three more after the first checkpoint (below), as in the C++ case.
+statement ok
+CREATE TABLE anchors_t(id INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO anchors_t VALUES
+(1, 'aAB'), (2, 'aAC'), (3, 'aA'), (4, 'a'), (5, 'aAB'),
+(6, ''), (7, NULL), (8, 'AB'), (9, 'AC'), (10, 'éAB日C'), (11, 'no match'),
+(12, 'aba aba aba'), (13, 'aa'), (14, 'baaa'), (15, '123-456-789'),
+(16, 'éabaéaba'), (17, 'first' || chr(10) || 'aba aba'),
+(18, 'https://www.example.com/a/b'), (19, 'http://other.example/x'),
+(20, 'APPLE Orange APPLE'), (21, 'a' || chr(10) || 'a'),
+(22, 'ab' || chr(10)), (23, 'a' || chr(10)),
+(24, 'https://www.example.com/a/b' || chr(10)), (25, 'https://www.example.com'),
+(26, 'https://www./x'), (27, 'HTTPS://Example.com/x'),
+(28, 'https://a.example/p' || chr(10) || 'q');
+
+statement ok
+CREATE TABLE dollars_t(s VARCHAR);
+
+statement ok
+INSERT INTO dollars_t VALUES ('$'), ('a$b$'), ('\$'), ('$' || chr(10)), (''), (NULL);
+
+statement ok
+CREATE TABLE empty_pattern_t(s VARCHAR);
+
+statement ok
+INSERT INTO empty_pattern_t VALUES ('abc'), (''), (NULL), ('a'), ('aba'), ('éa'), ('|abc');
+
+statement ok
+CREATE TABLE classes_t(s VARCHAR);
+
+statement ok
+INSERT INTO classes_t VALUES ('éa'), ('x٣y'), ('a' || chr(160) || 'b'),
+('Ωmega'), ('abc'), ('a b'), (''), (NULL);
+
+statement ok
+CREATE TABLE class_names_t(s VARCHAR);
+
+statement ok
+INSERT INTO class_names_t VALUES ('\w\W\d\D\s\S\b\B'), ('éa'), (NULL);
+
+statement ok
+CHECKPOINT;
+
+# cuDF's $ also matches before a trailing newline; the evaluator rewrites it to \Z. Rows that end in
+# a newline must therefore stay unchanged, exactly as in DuckDB.
+statement ok
+INSERT INTO anchors_t VALUES (29, 'ab\' || chr(10)), (30, 'ab\'), (31, 'a$b$');
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution regexp_replace replaces only the first match
+
+# One label for the three strategies: every strategy must give the CPU answer.
+foreach strategy materialize ast_interpret ast_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# The C++ loop over the replacements '', '-' and 'XYZ': an empty value cannot be a loop value.
+query II rowsort first_1
+SELECT id, regexp_replace(s, '[A-Z]', '') FROM regex_t
+----
+
+query II rowsort first_2
+SELECT id, regexp_replace(s, '[A-Z]', '-') FROM regex_t
+----
+
+query II rowsort first_3
+SELECT id, regexp_replace(s, '[A-Z]', 'XYZ') FROM regex_t
+----
+
+query II rowsort first_4
+SELECT id, regexp_replace(s, '[A-Z]+', '-') FROM regex_t
+----
+
+query I rowsort first_5
+SELECT id FROM regex_t WHERE regexp_replace(s, '[A-Z]', '') = 'aB'
+----
+
+endloop
+
+endloop
+
+# The C++ case ends with SET expression_evaluator_strategy = 'ast_interpret', the default.
+statement ok
+RESET expression_evaluator_strategy;
+
+# ---- case: gpu_execution regexp_replace preserves distinct grouping keys
+
+# Regression for fuzz finding 002-mismatch-5de34b19: compare both keys and group counts.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort keys_1
+SELECT regexp_replace(s, '[A-Z]', '') AS k, count(*) FROM regex_t GROUP BY k
+----
+
+query I rowsort keys_2
+SELECT regexp_replace(s, '[A-Z]', '') AS k FROM regex_t GROUP BY k
+----
+
+query II rowsort keys_3
+SELECT s, count(*) FROM regex_t GROUP BY s
+----
+
+endloop
+
+# ---- case: regexp_replace replaces only the first match on GPU
+
+# The C++ loop is over whole expressions. They have spaces, so each one is written out.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort match_1
+SELECT id, regexp_replace(s, 'a', 'X') FROM regex_t
+----
+
+query II rowsort match_2
+SELECT id, regexp_replace(s, 'aba', 'X') FROM regex_t
+----
+
+query II rowsort match_3
+SELECT id, regexp_replace(s, 'a', '') FROM regex_t
+----
+
+query II rowsort match_4
+SELECT id, regexp_replace(s, '^a', 'X') FROM regex_t
+----
+
+query II rowsort match_5
+SELECT id, regexp_replace(s, 'a$', 'X') FROM regex_t
+----
+
+query II rowsort match_6
+SELECT id, regexp_replace(s, '[0-9]+', '#') FROM regex_t
+----
+
+query II rowsort match_7
+SELECT id, regexp_replace(s, 'a*', 'X') FROM regex_t
+----
+
+query II rowsort match_8
+SELECT id, regexp_replace(s, 'a?', 'X') FROM regex_t
+----
+
+query II rowsort match_9
+SELECT id, regexp_replace(s, 'a{0,1}', 'X') FROM regex_t
+----
+
+query II rowsort match_10
+SELECT id, regexp_replace(s, '\|', 'X') FROM regex_t
+----
+
+endloop
+
+# ---- case: regexp_replace backreferences replace only the first match on GPU
+
+# The C++ case adds expression_rewriter to disabled_optimizers, to exercise regexp_replace before the
+# unsupported v2 rewrite to regexp_extract (#2146). RESET would also drop the optimizers that Sirius
+# disables at load, so the old value is kept in a variable and put back at the end of the case.
+# SET VARIABLE runs a SELECT: it is read with the GPU off.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET VARIABLE disabled_optimizers_before = current_setting('disabled_optimizers');
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before') || ',expression_rewriter';
+
+# The C++ loop is over whole expressions. They have spaces, so each one is written out.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort backref_1
+SELECT id, regexp_replace(s, '(a)', '<\1>') FROM regex_t
+----
+
+query II rowsort backref_2
+SELECT id, regexp_replace(s, '(a)(b)', '\2-\1-\2') FROM regex_t
+----
+
+query II rowsort backref_3
+SELECT id, regexp_replace(s, '(aba)', '\12') FROM regex_t
+----
+
+query II rowsort backref_4
+SELECT id, regexp_replace(s, '(?:a)(b)', '<\1>') FROM regex_t
+----
+
+query II rowsort backref_5
+SELECT id, regexp_replace(s, '(a)(b)(a)( )(a)(b)(a)( )(aba)', '<\9>') FROM regex_t
+----
+
+query II rowsort backref_6
+SELECT id, regexp_replace(s, 'aba', '<\0>') FROM regex_t
+----
+
+query II rowsort backref_7
+SELECT id, regexp_replace(s, '[A-Z]', '\0\0') FROM regex_t
+----
+
+query II rowsort backref_8
+SELECT id, regexp_replace(s, '[ \t\r\n\f]', '\0\0') FROM regex_t
+----
+
+query II rowsort backref_9
+SELECT id, regexp_replace(s, '^(a)', '<\1>') FROM regex_t
+----
+
+query II rowsort backref_10
+SELECT id, regexp_replace(s, '(a)$', '<\1>') FROM regex_t
+----
+
+query II rowsort backref_11
+SELECT id, regexp_replace(s, '([0-9]+)', '<\1>') FROM regex_t
+----
+
+query II rowsort backref_12
+SELECT id, regexp_replace(s, '(a*)', '<\1>') FROM regex_t
+----
+
+query II rowsort backref_13
+SELECT id, regexp_replace(s, '(a?)', '<\1>') FROM regex_t
+----
+
+query II rowsort backref_14
+SELECT id, regexp_replace(s, '(a)|(b)', '<\1><\2>') FROM regex_t
+----
+
+query II rowsort backref_15
+SELECT id, regexp_replace(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') FROM regex_t
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before');
+
+# ---- case: regexp_replace dollar anchors match only the end of text on GPU
+
+# expression_rewriter is disabled as in the case above. The table is anchors_t: the rows of regex_t
+# and the rows 29 to 31.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET VARIABLE disabled_optimizers_before = current_setting('disabled_optimizers');
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before') || ',expression_rewriter';
+
+# The C++ loop is over whole expressions. They have spaces, so each one is written out.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort anchors_1
+SELECT id, regexp_replace(s, 'b$', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_2
+SELECT id, regexp_replace(s, 'a$', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_3
+SELECT id, regexp_replace(s, '.$', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_4
+SELECT id, regexp_replace(s, '[^$]$', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_5
+SELECT id, regexp_replace(s, 'a|b$', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_6
+SELECT id, regexp_replace(s, '(?:b$)', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_7
+SELECT id, regexp_replace(s, '[$]', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_8
+SELECT id, regexp_replace(s, '[]$]', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_9
+SELECT id, regexp_replace(s, '[^]$]+$', 'X') FROM anchors_t
+----
+
+query II rowsort anchors_10
+SELECT id, regexp_replace(s, '(b)$', '<\1>') FROM anchors_t
+----
+
+query II rowsort anchors_11
+SELECT id, regexp_replace(s, '(a)$', '<\1>') FROM anchors_t
+----
+
+query II rowsort anchors_12
+SELECT id, regexp_replace(s, '(a)(b)?$', '<\1\2>') FROM anchors_t
+----
+
+query II rowsort anchors_13
+SELECT id, regexp_replace(s, '([$])', '<\1>') FROM anchors_t
+----
+
+query II rowsort anchors_14
+SELECT id, regexp_replace(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') FROM anchors_t
+----
+
+query II rowsort anchors_15
+SELECT id, regexp_replace(s, '\\$', 'X') FROM anchors_t
+----
+
+endloop
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before');
+
+# ---- case: regexp_replace Q28 implementation stays on GPU before rewrites
+
+# expression_rewriter is disabled as in the two cases above.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET VARIABLE disabled_optimizers_before = current_setting('disabled_optimizers');
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before') || ',expression_rewriter';
+
+# Q28's shape, with and without the dedicated JIT transform for its pattern. One label for the two
+# values: the switch must not change the answer.
+# The C++ case compares the column l (avg) with a relative tolerance of 1e-6; the label compares the
+# text exactly.
+foreach jit true false
+
+statement ok
+SET enable_regex_jit_impl = {jit};
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort q28_1
+SELECT regexp_replace(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, avg(length(s)) AS l, count(*) AS c, min(s) FROM regex_t WHERE s <> '' GROUP BY k
+----
+
+endloop
+
+endloop
+
+# The C++ case ends with SET enable_regex_jit_impl = true, the default.
+statement ok
+RESET enable_regex_jit_impl;
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before');
+
+# ---- case: regexp_replace inline flag groups fall back during planning
+
+# cuDF rejects every (?...) form except (?:...). Multiline and dot-all flags would also change what
+# the rewritten $ anchor and . match.
+foreach pattern (?m)a$ (?i)a$ (?s)a.$ (?i:a) (?P<x>a)$
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '{pattern}', 'X') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort flags_1
+SELECT id, regexp_replace(s, '{pattern}', 'X') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort flags_1
+SELECT id, regexp_replace(s, '{pattern}', 'X') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+reset label flags_1
+
+endloop
+
+# ---- case: regexp_replace escaped dollars remain literal on GPU
+
+foreach pattern \$ \\\$
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort dollars_1
+SELECT regexp_replace(s, '{pattern}', 'X') FROM dollars_t
+----
+
+query I rowsort dollars_2
+SELECT regexp_replace(s, '({pattern})', '<\1>') FROM dollars_t
+----
+
+endloop
+
+reset label dollars_1
+
+reset label dollars_2
+
+endloop
+
+# ---- case: regexp_replace empty-only patterns fall back during planning
+
+# The C++ loop has twelve patterns. The third one is the empty pattern: an empty value cannot be a
+# loop value, so its two checks are written out after the loop.
+foreach pattern (?:) a{0} () | (?:){2} (a){0} (?:a{0}|()) (?:a{0})* ^ $ ^$
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(s, '{pattern}', 'X') FROM empty_pattern_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort emptypat_fb_1
+SELECT regexp_replace(s, '{pattern}', 'X') FROM empty_pattern_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort emptypat_fb_1
+SELECT regexp_replace(s, '{pattern}', 'X') FROM empty_pattern_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(s, '({pattern})', '<\1>') FROM empty_pattern_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort emptypat_fb_2
+SELECT regexp_replace(s, '({pattern})', '<\1>') FROM empty_pattern_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort emptypat_fb_2
+SELECT regexp_replace(s, '({pattern})', '<\1>') FROM empty_pattern_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+reset label emptypat_fb_1
+
+reset label emptypat_fb_2
+
+endloop
+
+# The empty pattern.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(s, '', 'X') FROM empty_pattern_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort emptypat_fb_3
+SELECT regexp_replace(s, '', 'X') FROM empty_pattern_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort emptypat_fb_3
+SELECT regexp_replace(s, '', 'X') FROM empty_pattern_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(s, '()', '<\1>') FROM empty_pattern_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort emptypat_fb_4
+SELECT regexp_replace(s, '()', '<\1>') FROM empty_pattern_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort emptypat_fb_4
+SELECT regexp_replace(s, '()', '<\1>') FROM empty_pattern_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# These can consume text even though they also match empty input. The escaped pipe is a literal
+# character, unlike the empty alternation above, and should stay on the GPU.
+foreach pattern a* a? a{0,1} \|
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort emptypat_gpu_1
+SELECT regexp_replace(s, '{pattern}', 'X') FROM empty_pattern_t
+----
+
+endloop
+
+reset label emptypat_gpu_1
+
+endloop
+
+# ---- case: regexp_replace incompatible character classes fall back during planning
+
+# The C++ loop has fifteen patterns. The eighth one, \B, has another subject (it has spaces): its two
+# checks are written out after the loop.
+foreach pattern \w \W \d \D \s \S \b [\w] \\\w [[:alpha:]] [[:digit:]] [[:space:]] [^[:alpha:]] [a[:digit:]]
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(s, '{pattern}', 'X') FROM classes_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort classes_fb_1
+SELECT regexp_replace(s, '{pattern}', 'X') FROM classes_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort classes_fb_1
+SELECT regexp_replace(s, '{pattern}', 'X') FROM classes_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(s, '({pattern})', '<\1>') FROM classes_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort classes_fb_2
+SELECT regexp_replace(s, '({pattern})', '<\1>') FROM classes_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort classes_fb_2
+SELECT regexp_replace(s, '({pattern})', '<\1>') FROM classes_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+reset label classes_fb_1
+
+reset label classes_fb_2
+
+endloop
+
+# The pattern \B. RE2 can match \B inside a UTF-8 sequence. A leading space keeps its first match at
+# a character boundary, so that the CPU result is valid text.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(' ' || s, '\B', 'X') FROM classes_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort classes_fb_3
+SELECT regexp_replace(' ' || s, '\B', 'X') FROM classes_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort classes_fb_3
+SELECT regexp_replace(' ' || s, '\B', 'X') FROM classes_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(' ' || s, '(\B)', '<\1>') FROM classes_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query I rowsort classes_fb_4
+SELECT regexp_replace(' ' || s, '(\B)', '<\1>') FROM classes_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query I rowsort classes_fb_4
+SELECT regexp_replace(' ' || s, '(\B)', '<\1>') FROM classes_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: regexp_replace escaped class names remain literal on GPU
+
+foreach pattern \\w \\W \\d \\D \\s \\S \\b \\B
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort names_1
+SELECT regexp_replace(s, '{pattern}', 'X') FROM class_names_t
+----
+
+endloop
+
+reset label names_1
+
+endloop
+
+# ---- case: regexp_replace out-of-range backreferences preserve CPU errors
+
+# Sirius declines GPU planning; DuckDB v2 reports the invalid rewrite on CPU.
+# The C++ helper requires for each statement: with the GPU on, Sirius declines it at plan time (one
+# fallback, no GPU execution) and DuckDB then fails with "Invalid replacement string"; with the GPU
+# off, DuckDB fails with an error of the same type and the same text. Here: with fallback disabled
+# the statement fails at plan time; with fallback enabled, and with the GPU off, it fails with
+# DuckDB's whole message, the same line under both statements: the error type, the text of DuckDB's
+# regexp.cpp and RE2's count of the groups that the replacement asks for and the pattern has.
+# The C++ loop is over whole expressions. They have spaces, so each one is written out.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\9') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\9') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 9 matches, but the regexp only has 1 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\9') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 9 matches, but the regexp only has 1 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\2') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\2') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\2') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, 'a', '\1') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, 'a', '\1') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, 'a', '\1') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '(?:a)', '\1') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, '(?:a)', '\1') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, '(?:a)', '\1') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '\(a\)', '\1') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, '\(a\)', '\1') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, '\(a\)', '\1') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '[(]a[)]', '\1') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, '[(]a[)]', '\1') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, '[(]a[)]', '\1') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\0\1\2') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\0\1\2') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\0\1\2') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 2 matches, but the regexp only has 1 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, 'a', '\12') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, 'a', '\12') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, 'a', '\12') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: regexp_replace options and unsupported rewrites fall back during planning
+
+# Four-argument calls were never supported by the evaluator. All explicit options must retain DuckDB
+# semantics, including global replacement and combinations of flags.
+# The C++ loop has eleven option strings: '', g, c, i, l, m, n, p, s, gi, gs. The empty one cannot be
+# a loop value, and l has another second check: both are written out after the loop.
+foreach options g c i m n p s gi gs
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, 'a.', 'X', '{options}') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort options_1
+SELECT id, regexp_replace(s, 'a.', 'X', '{options}') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort options_1
+SELECT id, regexp_replace(s, 'a.', 'X', '{options}') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '<\1>', '{options}') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort options_2
+SELECT id, regexp_replace(s, '(a)', '<\1>', '{options}') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort options_2
+SELECT id, regexp_replace(s, '(a)', '<\1>', '{options}') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+reset label options_1
+
+reset label options_2
+
+endloop
+
+# The empty option string.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, 'a.', 'X', '') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort options_3
+SELECT id, regexp_replace(s, 'a.', 'X', '') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort options_3
+SELECT id, regexp_replace(s, 'a.', 'X', '') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '<\1>', '') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort options_4
+SELECT id, regexp_replace(s, '(a)', '<\1>', '') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort options_4
+SELECT id, regexp_replace(s, '(a)', '<\1>', '') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# The option l.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, 'a.', 'X', 'l') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort options_5
+SELECT id, regexp_replace(s, 'a.', 'X', 'l') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort options_5
+SELECT id, regexp_replace(s, 'a.', 'X', 'l') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# Literal mode removes the capture group, making this rewrite invalid in v2: the statement fails as
+# in the case above (the same three steps, with DuckDB's whole message).
+statement error
+SELECT id, regexp_replace(s, '(a)', '<\1>', 'l') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '<\1>', 'l') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '<\1>', 'l') FROM regex_t
+----
+Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests 1 matches, but the regexp only has 0 parenthesized subexpressions.
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# The C++ loop is over four whole expressions. They have spaces, so each one is written out.
+statement error
+SELECT id, regexp_replace(s, '(a)', '\\1') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort rewrites_1
+SELECT id, regexp_replace(s, '(a)', '\\1') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort rewrites_1
+SELECT id, regexp_replace(s, '(a)', '\\1') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, '(a)', '\1${1}') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort rewrites_2
+SELECT id, regexp_replace(s, '(a)', '\1${1}') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort rewrites_2
+SELECT id, regexp_replace(s, '(a)', '\1${1}') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, s, 'X') FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort rewrites_3
+SELECT id, regexp_replace(s, s, 'X') FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort rewrites_3
+SELECT id, regexp_replace(s, s, 'X') FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id, regexp_replace(s, 'a', s) FROM regex_t
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort rewrites_4
+SELECT id, regexp_replace(s, 'a', s) FROM regex_t
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort rewrites_4
+SELECT id, regexp_replace(s, 'a', s) FROM regex_t
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT regexp_replace(s, '[A-Z]', '', 'g') AS k, count(*) FROM regex_t GROUP BY k
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+query II rowsort global_1
+SELECT regexp_replace(s, '[A-Z]', '', 'g') AS k, count(*) FROM regex_t GROUP BY k
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort global_1
+SELECT regexp_replace(s, '[A-Z]', '', 'g') AS k, count(*) FROM regex_t GROUP BY k
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0

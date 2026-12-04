@@ -1,0 +1,90 @@
+# name: test/sql/gpu/integer_varchar_cast.test
+# description: casts of every integer type to VARCHAR, in a filter and in a projection, run on the GPU over the native scan and over a Parquet scan and equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/integer_varchar_cast.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# ---- case: integer to VARCHAR runs on native and Parquet scans without fallback
+
+statement ok
+CREATE TABLE integer_strings(id INTEGER, category INTEGER, s8 TINYINT, s16 SMALLINT, s64 BIGINT, u8 UTINYINT, u16 USMALLINT, u32 UINTEGER, u64 UBIGINT)
+
+statement ok
+INSERT INTO integer_strings VALUES (50,1,-128,-32768,-9223372036854775808,0,0,0,0),(51,9,127,32767,9223372036854775807,255,65535,4294967295,18446744073709551615),(52,-19,-1,-1,-1,1,1,1,1),(53,2,0,0,0,0,0,0,0),(54,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),(50,NULL,1,1,1,9,9,9,9),(-2147483648,2147483647,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
+
+statement ok
+CHECKPOINT
+
+# A single-file COPY is a DuckDB-only statement: Sirius leaves it to DuckDB whatever the fallback
+# setting is.
+statement ok
+COPY integer_strings TO '{TEST_DIR}/integer_varchar_cast_integer_strings.parquet' (FORMAT PARQUET)
+
+# The C++ test turns the fallback off here. The header already did.
+statement ok
+SET enable_duckdb_fallback=false
+
+# The same four queries over the table (native scan) and over the Parquet file.
+foreach source integer_strings read_parquet('{TEST_DIR}/integer_varchar_cast_integer_strings.parquet')
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort ivc_1
+SELECT count(*) FROM {source} WHERE id=50 OR category::VARCHAR LIKE '%9%'
+----
+
+query II rowsort ivc_2
+SELECT id, category::VARCHAR FROM {source} WHERE id=50 OR category::VARCHAR LIKE '%9%'
+----
+
+query IIIIIIIII rowsort ivc_3
+SELECT id::VARCHAR, category::VARCHAR, s8::VARCHAR, s16::VARCHAR, s64::VARCHAR, u8::VARCHAR, u16::VARCHAR, u32::VARCHAR, u64::VARCHAR FROM {source}
+----
+
+query III rowsort ivc_4
+SELECT TRY_CAST(category AS VARCHAR), TRY_CAST(s64 AS VARCHAR), TRY_CAST(u64 AS VARCHAR) FROM {source}
+----
+
+endloop
+
+reset label ivc_1
+
+reset label ivc_2
+
+reset label ivc_3
+
+reset label ivc_4
+
+endloop
+
+# The counters that a GPU query must not move did not move in this file.
+statement ok
+SET gpu_execution = false;
+
+query IIIII
+SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+0	0	0	0	0
