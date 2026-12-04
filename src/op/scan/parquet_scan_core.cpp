@@ -1893,6 +1893,21 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // take the union. An empty selection is a valid empty split and flows through the
   // all-pruned fallback below — never a whole-file read.
   if (!_info->reads_whole_file(file_index)) {
+    if (sirius_ds) {
+      // A distributed split cut this file's ranges from the size the file had when the query
+      // was planned, the same on every worker. With another size now it is another file, and
+      // its row groups are not where the workers' ranges expect them.
+      if (file_index < _info->resolved_file_bytes.size() &&
+          sirius_ds->size() != _info->resolved_file_bytes[file_index]) {
+        throw sirius::invalid_input_exception(
+          "'{}' has {} bytes, and had {} when the query's split was cut. Every worker must read "
+          "the same files, and they must not change while a query runs",
+          file_path,
+          sirius_ds->size(),
+          _info->resolved_file_bytes[file_index]);
+      }
+      detail::require_row_groups_in_file(metadata, sirius_ds->size());
+    }
     std::vector<cudf::size_type> owned;
     for (auto const& [start, length] : _info->resolved_file_ranges[file_index]) {
       auto const in_range = detail::row_groups_in_byte_range(metadata, start, length);

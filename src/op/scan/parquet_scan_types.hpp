@@ -107,6 +107,10 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// Parallel to @ref resolved_file_paths when the scan reads a row-lineage column, else empty.
   /// A file without an entry has no first row id: its rows read NULL, whatever it stores.
   std::vector<std::optional<file_row_lineage>> resolved_file_lineage;
+  /// The size each file had when a distributed split cut its ranges, parallel to
+  /// @ref resolved_file_paths; empty when no split sized the files. Every worker cut from the
+  /// same sizes, so a file of another size at read time is not the file the split was made for.
+  std::vector<std::uint64_t> resolved_file_bytes;
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
   duckdb::vector<std::string> names;
