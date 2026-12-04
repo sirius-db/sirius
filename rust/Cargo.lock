@@ -3057,6 +3057,9 @@ dependencies = [
 name = "sirius-engine"
 version = "0.1.0"
 dependencies = [
+ "sirius-plan-builder",
+ "sirius-substrait",
+ "sirius-sys",
  "telemetry-bridge",
 ]
 

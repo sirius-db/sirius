@@ -192,6 +192,22 @@ SIRIUS_EXPORT sirius_schema* sirius_plan_node_schema(const sirius_plan_node* nod
 SIRIUS_EXPORT sirius_status sirius_plan_from_root(const sirius_plan_node* root,
                                                   sirius_plan** out_plan,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Translate a serialized Substrait protobuf into an owned immutable plan using the public
+ * builder. No source is opened and no GPU or engine context is required. The bytes are
+ * borrowed only for this call. Supported relations and types are limited by the consumer;
+ * malformed or unsupported plans return SIRIUS_INVALID_ARGUMENT.
+ *
+ * out must not be NULL and is cleared before work. data may be NULL only when size is zero.
+ * Input is limited to 16 MiB. On success, release *out with sirius_plan_release. On failure,
+ * *out is NULL; optional error diagnostics follow the common ownership contract.
+ * Native allocation failures preserve SIRIUS_ALLOCATION_FAILURE; unexpected failures,
+ * including caught Rust panics, return SIRIUS_INTERNAL_ERROR. No exceptions or panics cross
+ * the ABI. Thread safety and output-slot rules are those of sirius_plan_node.
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_from_substrait(const uint8_t* data,
+                                                       size_t size,
+                                                       sirius_plan** out,
+                                                       sirius_error** error) SIRIUS_C_NOEXCEPT;
 /** Borrow the immutable root; NULL for a NULL plan. Retain it before releasing plan
  * if it is needed independently.
  * @code{.c}

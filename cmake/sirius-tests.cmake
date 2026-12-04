@@ -25,13 +25,19 @@ add_dependencies(sirius_unittest sirius_extension_host)
 
 # Compile the public API test separately so engine tests remain C++20.
 add_library(
-  sirius_public_api_test OBJECT test/cpp/config/test_context_config.cpp
-                                test/cpp/config/test_public_context.cpp)
+  sirius_public_api_test OBJECT
+  test/cpp/config/test_context_config.cpp
+  test/cpp/config/test_public_context.cpp test/cpp/plan/test_cpp_substrait.cpp
+  test/cpp/plan/substrait.c)
 target_compile_features(sirius_public_api_test PRIVATE cxx_std_23)
 target_compile_definitions(sirius_public_api_test
                            PRIVATE CCCL_IGNORE_DEPRECATED_STREAM_REF_HEADER)
-set_target_properties(sirius_public_api_test PROPERTIES CXX_SCAN_FOR_MODULES
-                                                        OFF)
+set_target_properties(
+  sirius_public_api_test
+  PROPERTIES CXX_SCAN_FOR_MODULES OFF
+             C_STANDARD 99
+             C_STANDARD_REQUIRED ON
+             C_EXTENSIONS OFF)
 target_include_directories(
   sirius_public_api_test BEFORE
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp

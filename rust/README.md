@@ -15,7 +15,7 @@ Before [#2436](https://github.com/sirius-db/sirius/pull/2436), `sirius` and
 crates; the existing C++ bridge lives in `sirius-ffi`.
 
 CMake uses Corrosion to build `sirius-engine` as a single Rust static library
-for libsirius. It includes the Quent telemetry bridge.
+for libsirius. It includes the Quent telemetry bridge and `sirius-substrait`.
 
 ## Plan construction
 
@@ -28,11 +28,19 @@ internal object target that both libsirius and the standalone builder tests use.
 
 ## Substrait consumer
 
-Use `sirius_substrait::SubstraitConsumer::from_bytes` to translate a serialized
-Substrait plan into an owned `sirius_plan_builder::Plan`. Use `from_plan` for
-a decoded protobuf plan. Both methods build the plan without opening the data
-file or creating an engine context. The consumer tests use the same host-side
-native plan builder as the Rust builder tests.
+Call `sirius::Plan::try_from_substrait(&bytes)` to import a serialized Substrait
+protobuf. It returns an owned plan or a `sirius::PlanError`. Translation works
+before a context exists or the source file is opened. Inspect the result with
+`Plan::describe()`. The engine-side `SubstraitConsumer::from_plan` also accepts
+a decoded protobuf plan. To obtain the public plan type from a successful import,
+use `let plan: sirius::Plan = SubstraitConsumer::from_plan(&decoded)?.into();`.
+
+The consumer tests link against a host library containing only the native plan
+and error implementations. The public Rust and C++ import methods call the C
+importer in libsirius. The Rust facade enables the `sirius-sys/substrait-import`
+feature for that call. Direct users of `sirius-sys` who set `default-features = false`
+must enable `substrait-import` to call `handles::plan::Plan::try_from_substrait`.
+The embedded Rust engine builds with the builder bindings alone.
 
 The consumer accepts one root over a single local Parquet file with an explicit
 schema of nullable i64 columns. Both byte-range fields must be zero, the Sirius
