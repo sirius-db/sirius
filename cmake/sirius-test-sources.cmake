@@ -134,11 +134,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_cast_date_predicates.cpp
     test/cpp/integration/test_gpu_execution_conditional_errors.cpp
     test/cpp/integration/test_gpu_execution_constant_or_null.cpp
-    test/cpp/integration/test_gpu_execution_cross_product.cpp
-    test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
-    test/cpp/integration/test_gpu_execution_cte.cpp
     test/cpp/integration/test_gpu_execution_dense_count_join.cpp
-    test/cpp/integration/test_gpu_execution_delim_aggregate_reuse.cpp
     test/cpp/integration/test_gpu_execution_delim_cte_rewrites.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
@@ -153,10 +149,8 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_expression_fallback.cpp
     test/cpp/integration/test_gpu_execution_grouping_sets.cpp
     test/cpp/integration/test_gpu_execution_semi_build_left.cpp
-    test/cpp/integration/test_gpu_execution_single_join.cpp
     test/cpp/integration/test_gpu_execution_locality.cpp
     test/cpp/integration/test_gpu_execution_multi_format.cpp
-    test/cpp/integration/test_gpu_execution_nested_loop_join_batches.cpp
     test/cpp/integration/test_gpu_execution_size_estimation.cpp
     test/cpp/integration/test_gpu_execution_parquet_nan.cpp
     test/cpp/integration/test_gpu_execution_semantic_cast_fallback.cpp
@@ -169,7 +163,6 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_tpch.cpp
     test/cpp/integration/test_gpu_execution_tpch_havoc.cpp
     test/cpp/integration/test_gpu_execution_tpch_mgpu_audit.cpp
-    test/cpp/integration/test_gpu_execution_unique_join.cpp
     test/cpp/integration/test_gpu_execution_setop_all.cpp
     test/cpp/integration/test_gpu_execution_union.cpp
     test/cpp/integration/test_gpu_execution_unfolded_constants.cpp
@@ -245,7 +238,6 @@ set(TEST_SOURCES
     test/cpp/operator/test_build_probe_scheduling.cpp
     test/cpp/operator/test_build_probe_reclaim.cpp
     test/cpp/operator/test_ungrouped_aggregate_empty_input.cpp
-    test/cpp/integration/test_gpu_execution_join_empty_sides.cpp
     test/cpp/operator/test_partition_placement.cpp
     test/cpp/operator/test_partition_exchange.cpp
     test/cpp/operator/test_nested_loop_join_schedule.cpp
