@@ -2,10 +2,15 @@
 find_package(cudf REQUIRED CONFIG)
 if(NOT VCPKG_BUILD)
   # TODO: Remove with ast_compat.hpp and the cudf port patch after cudf#24173
-  # ships. Cover transitive AST includes regardless of source header order.
+  # ships. Cover transitive AST includes regardless of source header order. A
+  # target whose precompiled header starts with <variant> sets
+  # SIRIUS_PCH_INCLUDES_VARIANT: GCC ignores a precompiled header that is not
+  # the first include.
   target_compile_options(
     cudf::cudf
-    INTERFACE "$<$<COMPILE_LANGUAGE:CXX,CUDA>:SHELL:-include variant>")
+    INTERFACE
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX,CUDA>,$<NOT:$<BOOL:$<TARGET_PROPERTY:SIRIUS_PCH_INCLUDES_VARIANT>>>>:SHELL:-include variant>"
+  )
 endif()
 find_package(raft REQUIRED CONFIG) # raft must be found before cuvs
 find_package(cuvs REQUIRED CONFIG)
