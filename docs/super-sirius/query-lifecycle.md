@@ -3,6 +3,24 @@
 The shared lifecycle registry has one control block per query. Its gate decides whether new
 work can be published or resources borrowed. Unknown IDs refuse both operations.
 
+## Opening a member window
+
+An internal synchronous caller can open a member on an initialized runtime directly:
+
+```cpp
+duckdb::SiriusContext::ExecutionWindow window(runtime, "fragment", interrupted);
+// Submit work using window.query_id().
+window.finish();
+```
+
+The runtime outlives the window and its workers. Admission checks the supplied interruption
+predicate while waiting for a slot. Opening creates the member's completion handler, enqueue
+gate, repositories and task-creator entry. A failed open rolls back the registrations for that
+ID. Explicit finish retires work, checks mandatory cleanup and releases the permit. Completion
+remains discoverable until window destruction. An unfinished window performs backstop cleanup
+during unwinding. DuckDB's `StandaloneQueryScope` supplies the connection association, options,
+checkpoint guard and interruption check to this same lifecycle.
+
 ## Ownership and handles
 
 | Object | Responsibility |
