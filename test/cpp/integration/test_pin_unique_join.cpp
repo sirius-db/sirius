@@ -48,9 +48,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -387,20 +390,110 @@ void write_config(fs::path const& yaml_path, std::string const& extra_sections =
   f << extra_sections;
 }
 
-/// Pins @p file on the GPU as @p name: every column, or only those of @p cols, a list of quoted
-/// names.
-void pin(duckdb::Connection& con,
-         fs::path const& file,
-         std::string const& name,
-         std::string const& cols = "")
+/// The Sirius database that the runs of one test case share, built from write_config. Catch2 runs
+/// the body of a case once per leaf section, and starting and stopping a SiriusContext takes far
+/// longer than what a run does with it.
+struct case_database {
+  explicit case_database(std::string extra) : extra_sections(std::move(extra))
+  {
+    auto const yaml_path = config_dir.path() / "pin_unique_join.yaml";
+    write_config(yaml_path, extra_sections);
+    env.emplace(yaml_path);
+  }
+
+  sirius::test::scratch_dir config_dir{"pin_unique_join_config"};
+  std::string extra_sections;
+  std::optional<sirius::test::shared_test_env> env;
+};
+
+std::unique_ptr<case_database> g_case_database;
+
+/// Drops the case's database when the case ends, and after a run in which an assertion failed:
+/// the next run then builds a new one.
+struct pin_unique_join_database_listener : Catch::EventListenerBase {
+  using EventListenerBase::EventListenerBase;
+
+  void testCasePartialEnded(Catch::TestCaseStats const& stats, std::uint64_t) override
+  {
+    if (stats.totals.assertions.failed > 0) { g_case_database.reset(); }
+  }
+
+  void testCaseEnded(Catch::TestCaseStats const&) override { g_case_database.reset(); }
+};
+
+CATCH_REGISTER_LISTENER(pin_unique_join_database_listener)
+
+/// A new connection to the case's database. The first run of a case builds the database, with
+/// @p extra_sections in its configuration.
+duckdb::Connection sirius_connection(std::string const& extra_sections = "")
 {
-  auto result = con.Query("CALL pin_table(" + sirius::test::sql_literal(file.string()) +
-                          ", tier='gpu', name='" + name + "'" +
-                          (cols.empty() ? "" : ", cols=[" + cols + "]") + ");");
-  REQUIRE(result);
-  if (result->HasError()) { UNSCOPED_INFO("pin_table error: " << result->GetError()); }
-  REQUIRE_FALSE(result->HasError());
+  if (!g_case_database) {
+    // The cases carry no harness tag, so the harness has paused its own environments. One left
+    // active would hold a second SiriusContext on the GPU.
+    auto const active = [](sirius::test::shared_test_env const* env) {
+      return env != nullptr && env->is_active();
+    };
+    REQUIRE_FALSE(active(sirius::test::g_shared_env));
+    REQUIRE_FALSE(active(sirius::test::g_integration_env));
+    REQUIRE_FALSE(active(sirius::test::g_integration_env_2gpu));
+    g_case_database = std::make_unique<case_database>(extra_sections);
+  }
+  REQUIRE(g_case_database->extra_sections == extra_sections);
+  return g_case_database->env->make_connection();
 }
+
+/// The pins of one run. The run starts on a database that holds no pin, and leaves it without
+/// its own pins and without a serve probe, also when an assertion ends the run early.
+class run_pins {
+ public:
+  explicit run_pins(duckdb::Connection& con) : _con(con)
+  {
+    std::vector<std::string> left_by_an_earlier_run;
+    sirius::test::get_registered_sirius_context(_con)->get_scan_manager().visit_pinned_entries(
+      [&](std::string_view name, sirius::scan_manager::pinned_entry const&) {
+        left_by_an_earlier_run.emplace_back(name);
+        return true;
+      });
+    REQUIRE(left_by_an_earlier_run == std::vector<std::string>{});
+  }
+
+  ~run_pins() noexcept
+  {
+    try {
+      if (auto ctx = _con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
+        ctx->get_scan_manager().probe_pin_serving_for_testing({});
+      }
+      for (auto const& name : _names) {
+        auto unpinned = _con.Query("CALL unpin_table('" + name + "');");
+        if (unpinned && unpinned->HasError()) {
+          WARN("run_pins: failed to unpin " << name << ": " << unpinned->GetError());
+        }
+      }
+    } catch (...) {
+      // Destructors must not mask the failure that caused scope unwinding.
+    }
+  }
+
+  run_pins(run_pins const&)            = delete;
+  run_pins& operator=(run_pins const&) = delete;
+
+  /// Pins @p file on the GPU as @p name: every column, or only those of @p cols, a list of quoted
+  /// names.
+  void pin(fs::path const& file, std::string const& name, std::string const& cols = "")
+  {
+    auto result = _con.Query("CALL pin_table(" + sirius::test::sql_literal(file.string()) +
+                             ", tier='gpu', name='" + name + "'" +
+                             (cols.empty() ? "" : ", cols=[" + cols + "]") + ");");
+    REQUIRE(result);
+    if (result->HasError()) { UNSCOPED_INFO("pin_table error: " << result->GetError()); }
+    REQUIRE_FALSE(result->HasError());
+    _names.push_back(name);
+  }
+
+ private:
+  duckdb::Connection& _con;
+  std::vector<std::string> _names;
+};
 
 void set_option(duckdb::Connection& con, std::string const& sql)
 {
@@ -412,19 +505,8 @@ void set_option(duckdb::Connection& con, std::string const& sql)
 
 }  // namespace
 
-TEST_CASE("a pinned distinct parquet column proves a join's build keys unique",
-          "[integration][pin_unique_join]")
+TEST_CASE("a pinned distinct parquet column proves a join's build keys unique", "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join"};
   auto const& tmp       = scratch.path();
   auto const unique_dim = tmp / "unique_dim.parquet";
@@ -432,16 +514,14 @@ TEST_CASE("a pinned distinct parquet column proves a join's build keys unique",
   auto const fact       = tmp / "fact.parquet";
   generate_parquet(unique_dim, dup_dim, fact);
 
-  auto const yaml_path = tmp / "pin_unique_join.yaml";
-  write_config(yaml_path);
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con      = local_env.make_connection();
+  auto con = sirius_connection();
+  run_pins pins{con};
   auto fallback = con.Query("SET enable_duckdb_fallback = false;");
   REQUIRE(fallback);
   REQUIRE_FALSE(fallback->HasError());
 
-  pin(con, unique_dim, "pin_unique_join_unique_dim");
-  pin(con, dup_dim, "pin_unique_join_dup_dim");
+  pins.pin(unique_dim, "pin_unique_join_unique_dim");
+  pins.pin(dup_dim, "pin_unique_join_dup_dim");
 
   SECTION("a distinct key takes the distinct hash join and answers right")
   {
@@ -482,25 +562,10 @@ TEST_CASE("a pinned distinct parquet column proves a join's build keys unique",
     CHECK(join_proven_unique(con, distinct));
     CHECK(gpu_answer(con, distinct) == cpu_answer(distinct));
   }
-
-  for (auto const* name : {"pin_unique_join_unique_dim", "pin_unique_join_dup_dim"}) {
-    con.Query("CALL unpin_table('" + std::string{name} + "');");
-  }
 }
 
-TEST_CASE("the exact-stage byte cap declines a column over the cap",
-          "[integration][pin_unique_join]")
+TEST_CASE("the exact-stage byte cap declines a column over the cap", "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_byte_cap"};
   auto const& tmp       = scratch.path();
   auto const dim_dir    = tmp / "overlap_dim";
@@ -513,18 +578,16 @@ TEST_CASE("the exact-stage byte cap declines a column over the cap",
   auto const dim_glob = dim_dir / "*.parquet";
 
   // A small scan batch makes each file its own pinned chunk, so the chunks overlap in range.
-  auto const yaml_path = tmp / "pin_unique_join_byte_cap.yaml";
-  write_config(yaml_path,
-               "  operator_params:\n"
-               "    scan_task_batch_size: 64KiB\n");
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection(
+    "  operator_params:\n"
+    "    scan_task_batch_size: 64KiB\n");
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
   auto const sql = join_query(fact, dim_glob);
 
   SECTION("under the default cap the exact stage proves the key")
   {
-    pin(con, dim_glob, "pin_unique_join_overlap_dim");
+    pins.pin(dim_glob, "pin_unique_join_overlap_dim");
     CHECK(join_proven_unique(con, sql));
     CHECK(gpu_answer(con, sql) == cpu_answer(sql));
   }
@@ -533,28 +596,15 @@ TEST_CASE("the exact-stage byte cap declines a column over the cap",
   {
     // One chunk of k alone is 80 KB, so a 1 KiB cap declines the column at its first chunk.
     set_option(con, "SET pin_table_unique_exact_max_bytes = 1024;");
-    pin(con, dim_glob, "pin_unique_join_overlap_dim");
+    pins.pin(dim_glob, "pin_unique_join_overlap_dim");
     CHECK_FALSE(join_proven_unique(con, sql));
     CHECK(gpu_answer(con, sql) == cpu_answer(sql));
     set_option(con, "RESET pin_table_unique_exact_max_bytes;");
   }
-
-  con.Query("CALL unpin_table('pin_unique_join_overlap_dim');");
 }
 
-TEST_CASE("the exact-stage byte cap is shared by every column the pin retains",
-          "[integration][pin_unique_join]")
+TEST_CASE("the exact-stage byte cap is shared by every column the pin retains", "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_shared_cap"};
   auto const& tmp       = scratch.path();
   auto const dim_dir    = tmp / "two_key_dim";
@@ -568,12 +618,10 @@ TEST_CASE("the exact-stage byte cap is shared by every column the pin retains",
 
   // A small scan batch makes each file its own pinned chunk, so the chunks overlap in range. One
   // column of one chunk is 80 KB, so both chunks of one column are 160 KB.
-  auto const yaml_path = tmp / "pin_unique_join_shared_cap.yaml";
-  write_config(yaml_path,
-               "  operator_params:\n"
-               "    scan_task_batch_size: 64KiB\n");
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection(
+    "  operator_params:\n"
+    "    scan_task_batch_size: 64KiB\n");
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
   auto const on_k  = join_query_on(fact, dim_glob, "k");
   auto const on_k2 = join_query_on(fact, dim_glob, "k2");
@@ -583,7 +631,7 @@ TEST_CASE("the exact-stage byte cap is shared by every column the pin retains",
   SECTION("a cap that holds k and k2 proves both")
   {
     set_option(con, "SET pin_table_unique_exact_max_bytes = 450000;");
-    pin(con, dim_glob, "pin_unique_join_two_key_dim");
+    pins.pin(dim_glob, "pin_unique_join_two_key_dim");
     CHECK(join_proven_unique(con, on_k));
     CHECK(join_proven_unique(con, on_k2));
     CHECK(gpu_answer(con, on_k) == cpu_answer(on_k));
@@ -594,7 +642,7 @@ TEST_CASE("the exact-stage byte cap is shared by every column the pin retains",
   {
     // Each column alone fits the cap; k and k2 together do not, and the earlier column wins.
     set_option(con, "SET pin_table_unique_exact_max_bytes = 200000;");
-    pin(con, dim_glob, "pin_unique_join_two_key_dim");
+    pins.pin(dim_glob, "pin_unique_join_two_key_dim");
     CHECK(join_proven_unique(con, on_k));
     CHECK_FALSE(join_proven_unique(con, on_k2));
     CHECK(gpu_answer(con, on_k) == cpu_answer(on_k));
@@ -602,22 +650,11 @@ TEST_CASE("the exact-stage byte cap is shared by every column the pin retains",
   }
 
   set_option(con, "RESET pin_table_unique_exact_max_bytes;");
-  con.Query("CALL unpin_table('pin_unique_join_two_key_dim');");
 }
 
 TEST_CASE("a proven string column ahead of an integer key neither hides nor crowds out its proof",
-          "[integration][pin_unique_join]")
+          "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_named_dim"};
   auto const& tmp       = scratch.path();
   auto const dim_dir    = tmp / "named_dim";
@@ -631,12 +668,10 @@ TEST_CASE("a proven string column ahead of an integer key neither hides nor crow
 
   // Each file is its own pinned chunk, and the chunks overlap in range, so both name and k need
   // the exact stage. One chunk of k is 80 KB; one chunk of name is about 150 KB.
-  auto const yaml_path = tmp / "pin_unique_join_named_dim.yaml";
-  write_config(yaml_path,
-               "  operator_params:\n"
-               "    scan_task_batch_size: 64KiB\n");
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection(
+    "  operator_params:\n"
+    "    scan_task_batch_size: 64KiB\n");
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
   // The subquery puts name ahead of k in the dimension scan's output.
   auto const sql = "SELECT count(*), sum(f.v + d.payload), max(d.name) FROM read_parquet(" +
@@ -646,7 +681,7 @@ TEST_CASE("a proven string column ahead of an integer key neither hides nor crow
 
   SECTION("both are proven, and the join on k uses k's proof")
   {
-    pin(con, dim_glob, "pin_unique_join_named_dim");
+    pins.pin(dim_glob, "pin_unique_join_named_dim");
     CHECK(proven_columns_of(con, "pin_unique_join_named_dim") ==
           std::vector<bool>{true, true, false});
     CHECK(join_proven_unique(con, sql));
@@ -657,30 +692,18 @@ TEST_CASE("a proven string column ahead of an integer key neither hides nor crow
   {
     // name's first chunk alone fits, but not beside k's; both of name's chunks do not fit at all.
     set_option(con, "SET pin_table_unique_exact_max_bytes = 200000;");
-    pin(con, dim_glob, "pin_unique_join_named_dim");
+    pins.pin(dim_glob, "pin_unique_join_named_dim");
     CHECK(proven_columns_of(con, "pin_unique_join_named_dim") ==
           std::vector<bool>{false, true, false});
     CHECK(join_proven_unique(con, sql));
     CHECK(gpu_answer(con, sql) == cpu_answer(sql));
     set_option(con, "RESET pin_table_unique_exact_max_bytes;");
   }
-
-  con.Query("CALL unpin_table('pin_unique_join_named_dim');");
 }
 
 TEST_CASE("a big dimension's string id is proven at pin time and fixes the key of its join",
-          "[integration][pin_unique_join]")
+          "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_big_named_dim"};
   auto const& tmp    = scratch.path();
   auto const dim_dir = tmp / "big_named_dim";
@@ -689,15 +712,13 @@ TEST_CASE("a big dimension's string id is proven at pin time and fixes the key o
   generate_big_named_dim(dim_dir, fact, big_dim_id::distinct);
   auto const dim_glob = dim_dir / "*.parquet";
 
-  auto const yaml_path = tmp / "pin_unique_join_big_named_dim.yaml";
-  write_config(yaml_path,
-               "  operator_params:\n"
-               "    scan_task_batch_size: 8MiB\n");
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection(
+    "  operator_params:\n"
+    "    scan_task_batch_size: 8MiB\n");
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
 
-  pin(con, dim_glob, "pin_unique_join_big_named_dim");
+  pins.pin(dim_glob, "pin_unique_join_big_named_dim");
   // With one chunk the id would be proven by that chunk's own check, not by the exact stage.
   REQUIRE(sirius::test::census_entry(con, "pin_unique_join_big_named_dim").chunks > 1);
   // The key and the id are proven. The label and the tier repeat.
@@ -735,23 +756,11 @@ TEST_CASE("a big dimension's string id is proven at pin time and fixes the key o
     CHECK(pushdowns() == before);
     set_option(con, "RESET pin_table_prove_unique_keys;");
   }
-
-  con.Query("CALL unpin_table('pin_unique_join_big_named_dim');");
 }
 
 TEST_CASE("a big dimension's string id that repeats or holds a NULL proves nothing",
-          "[integration][pin_unique_join]")
+          "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   // An id that repeats only across the pin's chunks passes every chunk's own check, so nothing
   // but the exact stage's sort of the whole column finds it. An id with a NULL is refused at
   // the chunk that holds it.
@@ -767,15 +776,13 @@ TEST_CASE("a big dimension's string id that repeats or holds a NULL proves nothi
   generate_big_named_dim(dim_dir, fact, id);
   auto const dim_glob = dim_dir / "*.parquet";
 
-  auto const yaml_path = tmp / "pin_unique_join_big_unproven_dim.yaml";
-  write_config(yaml_path,
-               "  operator_params:\n"
-               "    scan_task_batch_size: 8MiB\n");
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection(
+    "  operator_params:\n"
+    "    scan_task_batch_size: 8MiB\n");
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
 
-  pin(con, dim_glob, "pin_unique_join_big_unproven_dim");
+  pins.pin(dim_glob, "pin_unique_join_big_unproven_dim");
   // With one chunk the repeat would be within a chunk, and the exact stage would not be tested.
   REQUIRE(sirius::test::census_entry(con, "pin_unique_join_big_unproven_dim").chunks > 1);
   // Only the key is proven.
@@ -790,23 +797,11 @@ TEST_CASE("a big dimension's string id that repeats or holds a NULL proves nothi
     sirius::test::get_transparent_execution_stats(con).partial_aggregate_pushdowns;
   CHECK(gpu_answer(con, sql) == cpu_answer(sql));
   CHECK(sirius::test::get_transparent_execution_stats(con).partial_aggregate_pushdowns == before);
-
-  con.Query("CALL unpin_table('pin_unique_join_big_unproven_dim');");
 }
 
 TEST_CASE("a pin that lacks a column the scan reads proves nothing for that scan",
-          "[integration][pin_unique_join]")
+          "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_key_only"};
   auto const& tmp       = scratch.path();
   auto const unique_dim = tmp / "unique_dim.parquet";
@@ -814,15 +809,13 @@ TEST_CASE("a pin that lacks a column the scan reads proves nothing for that scan
   auto const fact       = tmp / "fact.parquet";
   generate_parquet(unique_dim, dup_dim, fact);
 
-  auto const yaml_path = tmp / "pin_unique_join_key_only.yaml";
-  write_config(yaml_path);
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection();
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
 
   // The pin holds the key alone. A scan that also reads the payload cannot be served from it and
   // reads the file, which need not be what was pinned, so the pin's proof does not speak for it.
-  pin(con, unique_dim, "pin_unique_join_key_only", "'k'");
+  pins.pin(unique_dim, "pin_unique_join_key_only", "'k'");
   auto const reads_payload = join_query(fact, unique_dim);
   auto const reads_key     = "SELECT count(*), sum(f.v) FROM read_parquet(" +
                          sirius::test::sql_literal(fact.string()) + ") f JOIN read_parquet(" +
@@ -842,28 +835,15 @@ TEST_CASE("a pin that lacks a column the scan reads proves nothing for that scan
 
   SECTION("a second pin of the file that holds the scan's columns proves it")
   {
-    pin(con, unique_dim, "pin_unique_join_whole");
+    pins.pin(unique_dim, "pin_unique_join_whole");
     CHECK(join_proven_unique(con, reads_payload));
     CHECK(gpu_answer(con, reads_payload) == cpu_answer(reads_payload));
-    con.Query("CALL unpin_table('pin_unique_join_whole');");
   }
-
-  con.Query("CALL unpin_table('pin_unique_join_key_only');");
 }
 
 TEST_CASE("a scan one pin cannot serve is served from another pin of the same file",
-          "[integration][pin_unique_join]")
+          "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_two_pins"};
   auto const& tmp       = scratch.path();
   auto const unique_dim = tmp / "unique_dim.parquet";
@@ -871,17 +851,15 @@ TEST_CASE("a scan one pin cannot serve is served from another pin of the same fi
   auto const fact       = tmp / "fact.parquet";
   generate_parquet(unique_dim, dup_dim, fact);
 
-  auto const yaml_path = tmp / "pin_unique_join_two_pins.yaml";
-  write_config(yaml_path);
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection();
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
 
   // Two pins of the dimension, each able to serve its scan, so the planner uses their proof.
   std::string const first  = "pin_unique_join_two_pins_a";
   std::string const second = "pin_unique_join_two_pins_b";
-  pin(con, unique_dim, first);
-  pin(con, unique_dim, second);
+  pins.pin(unique_dim, first);
+  pins.pin(unique_dim, second);
   auto const sql = join_query(fact, unique_dim);
   REQUIRE(join_proven_unique(con, sql));
 
@@ -914,24 +892,11 @@ TEST_CASE("a scan one pin cannot serve is served from another pin of the same fi
   REQUIRE(tried.size() == std::min<std::size_t>(failures + 1, 2));
   if (tried.size() == 2) { CHECK(tried[0] != tried[1]); }
   CHECK(answer == (failures == 2 ? file_answer : pinned_answer));
-
-  con.Query("CALL unpin_table('" + first + "');");
-  con.Query("CALL unpin_table('" + second + "');");
 }
 
 TEST_CASE("a pin does not serve a scan of a file whose columns have since changed places",
-          "[integration][pin_unique_join]")
+          "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_reordered"};
   auto const& tmp       = scratch.path();
   auto const unique_dim = tmp / "unique_dim.parquet";
@@ -939,17 +904,15 @@ TEST_CASE("a pin does not serve a scan of a file whose columns have since change
   auto const fact       = tmp / "fact.parquet";
   generate_parquet(unique_dim, dup_dim, fact);
 
-  auto const yaml_path = tmp / "pin_unique_join_reordered.yaml";
-  write_config(yaml_path);
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection();
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
 
   // The older pin holds (k, payload). The file then holds (payload, k), with other payloads: a
   // scan of it asks for positions at which the older pin holds the other column.
   std::string const older = "pin_unique_join_reordered_older";
   std::string const newer = "pin_unique_join_reordered_newer";
-  pin(con, unique_dim, older);
+  pins.pin(unique_dim, older);
   write_dim(unique_dim, "range * 5 AS payload, range AS k");
   auto const sql         = join_query(fact, unique_dim);
   auto const file_answer = cpu_answer(sql);
@@ -970,7 +933,7 @@ TEST_CASE("a pin does not serve a scan of a file whose columns have since change
 
   SECTION("when a newer pin fails, the scan does not turn to the older one")
   {
-    pin(con, unique_dim, newer);
+    pins.pin(unique_dim, newer);
     scans.probe_pin_serving_for_testing([&](std::string_view name) {
       tried.emplace_back(name);
       throw std::runtime_error("made to fail by the test");
@@ -979,25 +942,12 @@ TEST_CASE("a pin does not serve a scan of a file whose columns have since change
     scans.probe_pin_serving_for_testing({});
     CHECK(tried == std::vector<std::string>{newer});
     CHECK(answer == file_answer);
-    con.Query("CALL unpin_table('" + newer + "');");
   }
-
-  con.Query("CALL unpin_table('" + older + "');");
 }
 
 TEST_CASE("a Hive partition column is not proven unique by a same-named file column",
-          "[integration][pin_unique_join]")
+          "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_hive"};
   auto const& tmp       = scratch.path();
   auto const hive_dir   = tmp / "hive_dim";
@@ -1009,12 +959,10 @@ TEST_CASE("a Hive partition column is not proven unique by a same-named file col
   generate_hive_dim(hive_dir);
   auto const hive_glob = hive_dir / "*" / "*.parquet";
 
-  auto const yaml_path = tmp / "pin_unique_join_hive.yaml";
-  write_config(yaml_path);
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection();
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
-  pin(con, hive_glob, "pin_unique_join_hive_dim");
+  pins.pin(hive_glob, "pin_unique_join_hive_dim");
 
   auto const query = [&](std::string const& hive_option) {
     return "SELECT count(*), sum(f.v + d.payload) FROM read_parquet(" +
@@ -1037,23 +985,11 @@ TEST_CASE("a Hive partition column is not proven unique by a same-named file col
     CHECK(join_proven_unique(con, sql));
     CHECK(gpu_answer(con, sql) == cpu_answer(sql));
   }
-
-  con.Query("CALL unpin_table('pin_unique_join_hive_dim');");
 }
 
 TEST_CASE("a scan that does not return the files' own columns is not proven from the pin",
-          "[integration][pin_unique_join]")
+          "[pin_unique_join]")
 {
-  if (sirius::test::g_shared_env && sirius::test::g_shared_env->is_active()) {
-    sirius::test::g_shared_env->pause();
-  }
-  if (sirius::test::g_integration_env && sirius::test::g_integration_env->is_active()) {
-    sirius::test::g_integration_env->pause();
-  }
-  if (sirius::test::g_integration_env_2gpu && sirius::test::g_integration_env_2gpu->is_active()) {
-    sirius::test::g_integration_env_2gpu->pause();
-  }
-
   sirius::test::scratch_dir scratch{"pin_unique_join_raw_columns"};
   auto const& tmp       = scratch.path();
   auto const unique_dim = tmp / "unique_dim.parquet";
@@ -1061,12 +997,10 @@ TEST_CASE("a scan that does not return the files' own columns is not proven from
   auto const fact       = tmp / "fact.parquet";
   generate_parquet(unique_dim, dup_dim, fact);
 
-  auto const yaml_path = tmp / "pin_unique_join_raw_columns.yaml";
-  write_config(yaml_path);
-  sirius::test::shared_test_env local_env(yaml_path);
-  auto con = local_env.make_connection();
+  auto con = sirius_connection();
+  run_pins pins{con};
   set_option(con, "SET enable_duckdb_fallback = false;");
-  pin(con, unique_dim, "pin_unique_join_raw_columns_dim");
+  pins.pin(unique_dim, "pin_unique_join_raw_columns_dim");
 
   auto const query = [&](std::string const& options) {
     return "SELECT count(*), sum(f.v + d.payload) FROM read_parquet(" +
@@ -1083,6 +1017,4 @@ TEST_CASE("a scan that does not return the files' own columns is not proven from
   {
     CHECK_FALSE(join_proven_unique(con, query(", union_by_name = true")));
   }
-
-  con.Query("CALL unpin_table('pin_unique_join_raw_columns_dim');");
 }
