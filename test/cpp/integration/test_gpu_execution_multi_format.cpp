@@ -3564,6 +3564,23 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     CHECK(observed.admissions.front().route_reason == "no_deferred_dv_work");
   }
 
+  // The same files named as `file:` URIs, with a vector that is read when the scan runs. The
+  // second name holds "//", which the path a `file:` URI names does not, so neither path ends
+  // in the other and the scan is told of no files to keep apart. A match that only cuts
+  // "file://" off fits the vector's name to the second file all the same: a scan of that file
+  // alone keeps the vector and loses rows 102 and 104, and a scan of both files finds two for
+  // the one name and leaves the GPU.
+  auto const uris = sequence_lineage_fixture("vector_suffix_uri");
+  for (auto const& [where, rows, reason] :
+       {std::tuple{" WHERE count > 100", second, "no_deferred_dv_work"},
+        std::tuple{"", both, "deferred"}}) {
+    preparation_test_state observed(
+      sirius::test::get_registered_sirius_context(*con)->physical_counters(), true);
+    expect_iceberg_rows(counts(uris, where), gpu_route::gpu, rows);
+    REQUIRE(observed.admissions.size() == 1);
+    CHECK(observed.admissions.front().route_reason == reason);
+  }
+
   // The same deletes once a.parquet is no data file of the table, as after a rewrite that left
   // them behind. A name that is no data file of the snapshot names nothing, whatever path it
   // fits by suffix: the vector is dropped, and of the delete file only the row it names in

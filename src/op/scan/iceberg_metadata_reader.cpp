@@ -83,11 +83,12 @@ std::string escape_sql_string(std::string const& s)
 
 /// @p path without a `file:` scheme: a view of @p path itself unless it has one, and then of
 /// @p stripped, which receives it.
-std::string_view without_file_scheme(std::string const& path, std::string& stripped)
+std::string_view without_file_scheme(std::string_view path, std::string& stripped)
 {
   constexpr std::string_view scheme = "file:";
   if (path.size() <= scheme.size() || (path[0] != 'f' && path[0] != 'F') ||
-      !duckdb::StringUtil::CIEquals(path.substr(0, scheme.size()), std::string(scheme)))
+      !duckdb::StringUtil::CIEquals(std::string(path.substr(0, scheme.size())),
+                                    std::string(scheme)))
     return path;
   stripped = sirius::io::strip_file_scheme(path);
   return stripped;
@@ -1209,23 +1210,23 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
   return plan;
 }
 
-bool same_data_file(std::string_view a, std::string_view b)
+bool names_data_file(std::string_view name,
+                     std::string_view path,
+                     std::unordered_set<std::string> const& exact_data_files)
 {
-  if (a == b) { return true; }
-  std::string_view longer  = a.size() >= b.size() ? a : b;
-  std::string_view shorter = a.size() >= b.size() ? b : a;
-  if (shorter.empty() || !longer.ends_with(shorter)) { return false; }
-  return longer[longer.size() - shorter.size() - 1] == '/';
-}
-
-bool different_data_files(std::string_view name,
-                          std::string_view path,
-                          std::unordered_set<std::string> const& exact_data_files)
-{
-  if (exact_data_files.empty()) return false;
-  auto const first  = sirius::io::strip_file_scheme(name);
-  auto const second = sirius::io::strip_file_scheme(path);
-  return first != second && exact_data_files.contains(first) && exact_data_files.contains(second);
+  if (name == path) return true;
+  std::string stripped_name, stripped_path;
+  auto const first  = without_file_scheme(name, stripped_name);
+  auto const second = without_file_scheme(path, stripped_path);
+  if (first == second) return true;
+  auto const longer  = first.size() >= second.size() ? first : second;
+  auto const shorter = first.size() >= second.size() ? second : first;
+  if (shorter.empty() || !longer.ends_with(shorter) ||
+      longer[longer.size() - shorter.size() - 1] != '/')
+    return false;
+  // Two data files whose paths end in one another are not one file spelled two ways.
+  return !exact_data_files.contains(std::string(first)) ||
+         !exact_data_files.contains(std::string(second));
 }
 
 namespace {

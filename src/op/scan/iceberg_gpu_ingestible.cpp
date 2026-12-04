@@ -502,7 +502,7 @@ void iceberg_gpu_ingestible::build_delete_key_map(
   // binder resolved. A key that fails to match finds no deletes and returns deleted rows while
   // looking healthy, so the correspondence is established once here and ambiguity declines the
   // scan. Two paths name one file when one is a suffix of the other on a component boundary
-  // (same_data_file).
+  // (names_data_file).
   auto basename = [](std::string_view path) {
     auto const slash = path.find_last_of('/');
     return slash == std::string_view::npos ? path : path.substr(slash + 1);
@@ -549,6 +549,8 @@ void iceberg_gpu_ingestible::build_delete_key_map(
   // only claimant (a bare v2 path vs a `file://` v3 one), so the guard below would not fire and
   // the other entry's deleted rows would come back.
   std::unordered_map<std::string, std::vector<std::string const*>> keys_by_scan_path;
+  std::unordered_set<std::string> const none;
+  auto const& exact_data_files = legacy ? legacy->exact_data_files : none;
 
   for (auto const* delete_key_ptr : manifest_keys) {
     auto const& delete_key = *delete_key_ptr;
@@ -558,12 +560,7 @@ void iceberg_gpu_ingestible::build_delete_key_map(
     if (auto const bucket = scanned_by_basename.find(basename(key_stripped));
         bucket != scanned_by_basename.end()) {
       for (auto const index : bucket->second) {
-        if (!same_data_file(key_stripped, stripped[index])) { continue; }
-        // Two data files whose paths end in one another are not one file spelled two ways.
-        if (legacy &&
-            different_data_files(key_stripped, stripped[index], legacy->exact_data_files)) {
-          continue;
-        }
+        if (!names_data_file(key_stripped, stripped[index], exact_data_files)) { continue; }
         if (match != nullptr) {
           throw duckdb::NotImplementedException(
             "iceberg table '{}': delete file entry '{}' matches more than one scanned data file, "

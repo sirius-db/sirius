@@ -171,7 +171,8 @@ tuple. Floating-point partition values compare by their bits, so `-0.0` and `0.0
 partitions. An unpartitioned spec is one partition, so its deletes apply to its own data files only.
 A name that is no data file of the snapshot is ignored, whatever scanned path it fits by suffix,
 and a name that is one means that file, also after file pruning and when another data file has
-a matching path suffix.
+a matching path suffix. A name and a scanned path are compared as the inventory lists data
+files, without a `file:` scheme.
 
 Without virtual columns, scans carrying deletes suppress reader filtering and use interval deletion before query predicates. They add no internal position columns, alternative position budget or position-filter snapshot. Scans without deletes retain their existing reader filtering. Bulk/hybrid, mapped, Hive and unsafe-type routes retain their existing restrictions. Virtual scans preserve unsafe-expression evaluation even with empty delete sets. Without reader selection, deletion uses the existing interval mapping and rejects filtered rows without positions. See [working-set accounting](memory-management.md#parquet-scan-working-sets).
 

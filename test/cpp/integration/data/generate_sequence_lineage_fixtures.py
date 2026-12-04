@@ -93,6 +93,12 @@ fixture or on a path that ends in another keep local paths, and are not for that
       The second data file of vector_suffix and its deletion vector, which names a file that
       is no data file of this table: 5 rows, not 3.
 
+  vector_suffix_uri (V3)
+      The files of vector_suffix named as `file:` URIs, the first by its absolute path. The
+      second name then holds "//", which the path a `file:` URI names does not: neither path
+      ends in the other. The vector's entry holds the size of its Puffin file, so the vector is
+      read when the scan runs and not while it is planned. 8 rows, and 5 for `count > 100`.
+
   vector_partition, vector_partition_same (V3)
       The data file and deletion vector of iceberg_v3_deletion_vector under a spec that
       partitions by bucket[4](count). In the first the vector is stored under another partition
@@ -782,6 +788,45 @@ def vector_suffix_table(out):
         1,
         [
             ("data.avro", 0, 1, data_schema, data_meta, [second], None),
+            ("deletes.avro", 1, 1, delete_schema, delete_meta, [delete_entry], None),
+        ],
+    )
+
+    # vector_suffix_uri
+    root = out / "vector_suffix_uri"
+    first = root / "data" / "a.parquet"
+    # `first` is absolute, so the name of this file holds "//".
+    nested = pathlib.Path(f"{root}/nested/{first}")
+    for copied, path in ((source, first), (longer, nested)):
+        path.parent.mkdir(parents=True)
+        shutil.copyfile(copied, path)
+    data_entry, second, delete_entry = (
+        copy.deepcopy(listed) for listed in (data_entry, second, delete_entry)
+    )
+    data_entry["data_file"]["file_path"] = f"file://{first}"
+    second["data_file"]["file_path"] = f"file://{root}/nested/{first}"
+    # The fixture's blob under a footer that names the first file as this table does.
+    puffin = next((V3 / "data").glob("*.puffin")).read_bytes()
+    size = struct.unpack("<i", puffin[-12:-8])[0]
+    footer = json.loads(puffin[-12 - size : -12])
+    footer["blobs"][0]["properties"]["referenced-data-file"] = f"file://{first}"
+    footer = json.dumps(footer).encode()
+    vector = root / "data" / "dv.puffin"
+    vector.write_bytes(
+        puffin[: -12 - size] + footer + struct.pack("<i", len(footer)) + puffin[-8:]
+    )
+    delete_entry["data_file"].update(
+        file_path=str(vector),
+        file_size_in_bytes=vector.stat().st_size,
+        referenced_data_file=f"file://{first}",
+    )
+    write_table(
+        root,
+        V3,
+        "1f7c3a9e-5d2b-4c86-b0e4-9a3c5e7d1f28",
+        1,
+        [
+            ("data.avro", 0, 1, data_schema, data_meta, [data_entry, second], None),
             ("deletes.avro", 1, 1, delete_schema, delete_meta, [delete_entry], None),
         ],
     )
