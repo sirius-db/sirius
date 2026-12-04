@@ -110,14 +110,19 @@ std::string query_for(std::string const& customer_glob,
   return sql;
 }
 
+/// The DuckDB with Sirius disabled that writes a case's files and then answers its query from
+/// them. One per case, closed before the case builds its Sirius context.
+struct cpu_database {
+  sirius::test::scoped_sirius_disable disable_sirius;
+  duckdb::DuckDB db{nullptr};
+  duckdb::Connection con{db};
+};
+
 /// The customer table as kCustomerFiles files of consecutive key ranges, so
 /// c_custkey is distinct over the whole pin and each file can become its own
 /// chunk.
-void generate_parquet(fs::path const& customer_dir, fs::path const& orders, fs::path const& lines)
+void generate_customer_parquet(duckdb::Connection& gen, fs::path const& customer_dir)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
   fs::create_directories(customer_dir);
   for (std::int64_t file = 0; file < kCustomerFiles; ++file) {
     auto const path  = customer_dir / ("customer_" + std::to_string(file) + ".parquet");
@@ -133,7 +138,12 @@ void generate_parquet(fs::path const& customer_dir, fs::path const& orders, fs::
     REQUIRE(r);
     REQUIRE_FALSE(r->HasError());
   }
+}
 
+void generate_orders_and_lineitem_parquet(duckdb::Connection& gen,
+                                          fs::path const& orders,
+                                          fs::path const& lines)
+{
   auto r = gen.Query(
     "COPY (SELECT range AS o_orderkey, "
     "             range % " +
@@ -171,15 +181,13 @@ std::vector<std::string> rows_of(duckdb::QueryResult& r)
 }
 
 /// The ground truth: the same query on DuckDB with Sirius disabled.
-std::vector<std::string> cpu_answer(std::string const& customer_glob,
+std::vector<std::string> cpu_answer(duckdb::Connection& cpu,
+                                    std::string const& customer_glob,
                                     fs::path const& orders,
                                     fs::path const& lines,
                                     char const* query)
 {
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB db(nullptr);
-  duckdb::Connection con(db);
-  auto r = con.Query(query_for(customer_glob, orders, lines, query));
+  auto r = cpu.Query(query_for(customer_glob, orders, lines, query));
   REQUIRE(r);
   REQUIRE_FALSE(r->HasError());
   return rows_of(*r);
@@ -349,8 +357,13 @@ void run_deferred_query(deferred_query_case const& c)
   auto const customer_glob = (customer_dir / "*.parquet").string();
   auto const orders        = tmp / "orders.parquet";
   auto const lines         = tmp / "lineitem.parquet";
-  generate_parquet(customer_dir, orders, lines);
-  auto const expected = cpu_answer(customer_glob, orders, lines, c.query);
+  std::vector<std::string> expected;
+  {
+    cpu_database cpu;
+    generate_customer_parquet(cpu.con, customer_dir);
+    generate_orders_and_lineitem_parquet(cpu.con, orders, lines);
+    expected = cpu_answer(cpu.con, customer_glob, orders, lines, c.query);
+  }
   REQUIRE_FALSE(expected.empty());
 
   auto yaml_path = tmp / "late_mat_query.yaml";
@@ -528,15 +541,10 @@ std::string rider_query_for(rider_files const& files)
   return sql;
 }
 
-void generate_rider_parquet(rider_files const& files)
+void generate_rider_parquet(duckdb::Connection& gen, rider_files const& files)
 {
-  // generate_parquet writes customer as a directory of files; this case writes its own single
-  // customer file below, so point the generator's customer output somewhere unused.
-  generate_parquet(files.customer.parent_path() / "unused_customer", files.orders, files.lines);
-  sirius::test::scoped_sirius_disable disable_sirius;
-  duckdb::DuckDB gen_db(nullptr);
-  duckdb::Connection gen(gen_db);
-  // Re-write customer with a nation key, and a nation table whose names are wide.
+  generate_orders_and_lineitem_parquet(gen, files.orders, files.lines);
+  // Customer as one file with a nation key, and a nation table whose names are wide.
   auto r = gen.Query(
     "COPY (SELECT range AS c_custkey, range % 25 AS c_nationkey, "
     "             'Customer#' || lpad(CAST(range AS VARCHAR), 12, '0') AS c_name, "
@@ -577,14 +585,12 @@ TEST_CASE("the bigger bundle owns the port and the smaller one rides along",
                           tmp / "nation.parquet",
                           tmp / "orders.parquet",
                           tmp / "lineitem.parquet"};
-  generate_rider_parquet(files);
 
   std::vector<std::string> expected;
   {
-    sirius::test::scoped_sirius_disable disable_sirius;
-    duckdb::DuckDB db(nullptr);
-    duckdb::Connection con(db);
-    auto r = con.Query(rider_query_for(files));
+    cpu_database cpu;
+    generate_rider_parquet(cpu.con, files);
+    auto r = cpu.con.Query(rider_query_for(files));
     REQUIRE(r);
     REQUIRE_FALSE(r->HasError());
     expected = rows_of(*r);
@@ -667,29 +673,22 @@ TEST_CASE("a compressed pin under filtered decode and late materialization answe
   }
 
   sirius::test::scratch_dir scratch{"late_mat_compressed_query"};
-  auto const& tmp   = scratch.path();
-  auto const orders = tmp / "orders.parquet";
-  auto const lines  = tmp / "lineitem.parquet";
-  generate_parquet(tmp / "customer", orders, lines);
+  auto const& tmp     = scratch.path();
+  auto const orders   = tmp / "orders.parquet";
+  auto const lines    = tmp / "lineitem.parquet";
   auto const customer = tmp / "integer_customer.parquet";
+  std::vector<std::string> expected;
   {
-    sirius::test::scoped_sirius_disable disable_sirius;
-    duckdb::DuckDB gen_db(nullptr);
-    duckdb::Connection gen(gen_db);
-    auto r = gen.Query(
+    cpu_database cpu;
+    generate_orders_and_lineitem_parquet(cpu.con, orders, lines);
+    auto r = cpu.con.Query(
       "COPY (SELECT range AS c_custkey, range * 7 AS c_a, range * 11 AS c_b, "
       "range * 13 AS c_c FROM range(" +
       std::to_string(kCustomers) + ")) TO " + sirius::test::sql_literal(customer.string()) +
       " (FORMAT PARQUET);");
     REQUIRE(r);
     REQUIRE_FALSE(r->HasError());
-  }
-  std::vector<std::string> expected;
-  {
-    sirius::test::scoped_sirius_disable disable_sirius;
-    duckdb::DuckDB db(nullptr);
-    duckdb::Connection con(db);
-    auto r = con.Query(compressed_query_for(customer, orders, lines));
+    r = cpu.con.Query(compressed_query_for(customer, orders, lines));
     REQUIRE(r);
     REQUIRE_FALSE(r->HasError());
     expected = rows_of(*r);
