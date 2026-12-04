@@ -18,6 +18,7 @@
 
 #include "cuda/device_health.hpp"
 #include "io/bulk_read.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
@@ -144,6 +145,8 @@ struct pending_fetch {
   std::vector<cucascade::io::slice> reads;
   /// Bytes the ranges ask for; a backend clips a range that passes the end of its object.
   std::size_t requested = 0;
+  /// The file the read is issued on, named when the read turns out inexact.
+  std::shared_ptr<cucascade::io::datasource> source;
   /// Declared last: destroying it waits for the read, before the slices and
   /// the buffers it writes to are freed.  Assignment would free them first.
   std::future<std::size_t> read;
@@ -167,6 +170,7 @@ pending_fetch begin_fetch(parquet_source const& src,
   }
 
   pending_fetch out;
+  out.source = src.datasource;
   for (auto const& range : ranges) {
     auto const size = static_cast<std::size_t>(range.size());
     if (size > std::numeric_limits<std::size_t>::max() - out.requested) {
@@ -196,8 +200,11 @@ void join_exact(pending_fetch& fetch)
 {
   auto const read = fetch.read.get();
   if (read != fetch.requested) {
-    throw std::runtime_error("Parquet column data: read " + std::to_string(read) + " of " +
-                             std::to_string(fetch.requested) + " requested bytes");
+    throw transparent::classified_execution_error(
+      transparent::late_failure_cause::reader_io,
+      "Parquet column data: read " + std::to_string(read) + " of " +
+        std::to_string(fetch.requested) + " requested bytes from " +
+        fetch.source->get_io_object().object_path());
   }
 }
 

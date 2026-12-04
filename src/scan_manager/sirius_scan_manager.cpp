@@ -1435,13 +1435,14 @@ sirius_scan_manager::sirius_scan_manager(
                           ? resolved.startup_cpus
                           : cucascade::memory::intersect_cpu_affinity(pool_cpus, resolved.startup_cpus);
       if (pool_cpus.empty())
-        throw std::invalid_argument("scan workers have no CPUs within the rank boundary");
+        throw std::invalid_argument("scan workers have no CPUs within the process boundary");
       resolved.worker_startup_cpus = resolved.worker_startup_cpus.empty()
                                        ? resolved.startup_cpus
                                        : cucascade::memory::intersect_cpu_affinity(
                                            resolved.worker_startup_cpus, resolved.startup_cpus);
       if (resolved.worker_startup_cpus.empty())
-        throw std::invalid_argument("scan control workers have no CPUs within the rank boundary");
+        throw std::invalid_argument(
+          "scan control workers have no CPUs within the process boundary");
       return resolved;
     }()),
     _reservation_manager(reservation_manager),

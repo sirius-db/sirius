@@ -586,6 +586,13 @@ class sirius_physical_operator {
 
   virtual std::string params_to_string() const { return ""; }
 
+  //! What the operator adds to its pipeline's Quent declaration, under its name and id there;
+  //! nullopt for nothing.
+  [[nodiscard]] virtual std::optional<quent::DynamicAttributes> telemetry_attributes() const
+  {
+    return std::nullopt;
+  }
+
   virtual std::string to_string() const;
 
   void print() const;
@@ -960,7 +967,7 @@ class sirius_physical_operator {
   [[nodiscard]] virtual bool all_ports_empty();
 
   //! Whether the task creator may hand this operator a task with no input batches. A distributed
-  //! collective needs one on a rank whose input is empty, since the other ranks wait for it.
+  //! collective needs one on a worker whose input is empty, since the other workers wait for it.
   [[nodiscard]] virtual bool runs_without_input() const { return false; }
   //! Check if the pipeline is finished
   bool check_pipeline_finished();
