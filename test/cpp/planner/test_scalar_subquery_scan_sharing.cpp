@@ -440,18 +440,15 @@ TEST_CASE_METHOD(scan_sharing_fixture,
                  "scan sharing never prunes the subquery's rows by the outer query's hints",
                  "[scan_sharing][plan]")
 {
-  // The Top-N pushes a dynamic filter into the outer scan alone: the average must still read every
-  // row of customer.
+  // The Top-N pushes a dynamic filter into the outer scan alone. The rewrite shares a scan only
+  // when every condition of the outer scan, its pushed-down filters included, is also one of the
+  // subquery's, so it declines here and the average still reads every row of customer.
   std::string const query =
     "SELECT c_custkey, c_acctbal FROM customer WHERE c_acctbal > "
     "(SELECT avg(c_acctbal) FROM customer) ORDER BY c_acctbal DESC LIMIT 5";
   REQUIRE(hinted_scans(query, "c_acctbal", false) == 1);
-  if (rewrites(query) == 0) {
-    CHECK(printed(query, true) == printed(query, false));
-  } else {
-    CHECK(scans(query, "c_acctbal") == std::pair<std::size_t, std::size_t>{1, 1});
-    CHECK(hinted_scans(query, "c_acctbal", true) == 0);
-  }
+  CHECK(rewrites(query) == 0);
+  CHECK(printed(query, true) == printed(query, false));
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
