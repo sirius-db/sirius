@@ -758,6 +758,9 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   if (partition_slots.empty()) {
     throw std::invalid_argument("Sorted window exchange requires a PARTITION BY");
   }
+  if (options.split_equal_keys != op::split_equal_keys::no) {
+    throw std::invalid_argument("Sorted window exchange cannot split equal keys across ranges");
+  }
   if (order.directions.size() != order.columns.size() ||
       order.nulls.size() != order.columns.size()) {
     throw std::invalid_argument("Window order has mismatched lengths");

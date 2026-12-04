@@ -183,7 +183,9 @@ sort_boundaries sirius_physical_sort_sample::local_boundaries(
   if (num_parts <= 1) { return {}; }
   auto boundaries =
     evenly_spaced(sample_keys, 0, rows, num_parts, stream, space->get_default_allocator());
-  if (!_split_equal_keys) { return {num_parts, std::move(boundaries), {}}; }
+  if (_split_equal_keys == op::split_equal_keys::no) {
+    return {num_parts, std::move(boundaries), {}};
+  }
 
   std::vector<cudf::order> column_order;
   std::vector<cudf::null_order> null_precedence;
@@ -229,12 +231,14 @@ sort_boundaries sirius_physical_sort_sample::local_boundaries(
 }
 
 sirius_physical_sort_sample::sirius_physical_sort_sample(sirius_physical_order* order_by,
+                                                         op::split_equal_keys split,
                                                          uint64_t sort_sample_bytes,
                                                          uint64_t max_partition_bytes,
                                                          double max_partition_memory_fraction)
   : sirius_physical_sort_sample(order_by->types,
                                 copy_orders(order_by->orders),
                                 order_by->estimated_cardinality,
+                                split,
                                 sort_sample_bytes,
                                 max_partition_bytes,
                                 max_partition_memory_fraction)
@@ -245,12 +249,14 @@ sirius_physical_sort_sample::sirius_physical_sort_sample(
   duckdb::vector<sirius::logical_type> types,
   duckdb::vector<duckdb::BoundOrderByNode> orders,
   std::size_t estimated_cardinality,
+  op::split_equal_keys split,
   uint64_t sort_sample_bytes,
   uint64_t max_partition_bytes,
   double max_partition_memory_fraction)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::SORT_SAMPLE, std::move(types), estimated_cardinality),
     orders(std::move(orders)),
+    _split_equal_keys(split),
     _sort_sample_bytes(sort_sample_bytes),
     _max_partition_bytes_override(max_partition_bytes),
     _max_partition_memory_fraction(max_partition_memory_fraction)
@@ -268,6 +274,11 @@ void sirius_physical_sort_sample::set_boundary_key_count(std::size_t count)
   if (count == 0 || count > orders.size()) {
     throw std::invalid_argument("Sort sample boundary key count must be in [1, " +
                                 std::to_string(orders.size()) + "], got " + std::to_string(count));
+  }
+  if (_split_equal_keys == op::split_equal_keys::yes && count != orders.size()) {
+    throw std::invalid_argument(
+      "Sort sample cannot split equal keys with boundaries on a key prefix: " +
+      std::to_string(count) + " of " + std::to_string(orders.size()) + " sort keys");
   }
   _boundary_key_count = count;
 }
@@ -503,13 +514,13 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
   drop_repeated_boundaries(made, stream, space.get_default_allocator());
   // partition boundaries may be read on another stream as soon as the state is DONE.
   stream.sync();
-  _num_partitions           = made.num_partitions;
-  _partition_boundaries     = std::move(made.table);
-  _equal_key_fractions      = std::move(made.equal_key_fractions);
-  stats.sample_key_rows     = sample_key_rows;
-  stats.num_ranges          = _num_partitions;
-  stats.split_equal_keys    = equal_key_fractions_enabled();
-  stats.split_boundaries    = static_cast<std::size_t>(
+  _num_partitions        = made.num_partitions;
+  _partition_boundaries  = std::move(made.table);
+  _equal_key_fractions   = std::move(made.equal_key_fractions);
+  stats.sample_key_rows  = sample_key_rows;
+  stats.num_ranges       = _num_partitions;
+  stats.split_equal_keys = equal_key_fractions_enabled();
+  stats.split_boundaries = static_cast<std::size_t>(
     std::count_if(_equal_key_fractions.begin(), _equal_key_fractions.end(), [](double fraction) {
       return fraction > 0;
     }));

@@ -99,8 +99,10 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
     std::any_of(fractions.begin(), fractions.end(), [](double fraction) { return fraction > 0; });
 
   // Compare on the leading sort keys the boundaries hold, which a batch sorted on the full key is
-  // also sorted on. lower_bound cuts before the first row not less than each boundary, so rows
-  // equal on these keys all fall on the same side of every boundary.
+  // also sorted on. lower_bound cuts before the first row not less than each boundary, so
+  // without equal-key fractions rows equal on these keys all fall on the same side of every
+  // boundary. Fractions, which need boundaries on every sort key, move a cut into the run of rows
+  // equal to its boundary.
   auto const key_count = static_cast<std::size_t>(boundaries_view.num_columns());
   if (key_count == 0 || key_count > orders.size()) {
     throw internal_exception("Sort partition boundaries have " + std::to_string(key_count) +

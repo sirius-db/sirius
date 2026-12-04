@@ -1695,8 +1695,8 @@ void wrap_top_n(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot)
 }
 
 //! Replace an ORDER_BY slot with `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE →
-//! ORDER_BY → original_input`, built by `build_sort_exchange` with every sort key used for the range
-//! boundaries.
+//! ORDER_BY → original_input`, built by `build_sort_exchange` with every sort key used for the
+//! range boundaries.
 void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot,
                    const sirius::operator_params& op_params)
 {
@@ -1705,12 +1705,11 @@ void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slo
       throw std::runtime_error(
         "[sirius_physical_plan_generator::wrap_order_by] ORDER_BY has no child input");
     }
-    auto options             = sirius::planner::sort_exchange_options::from(op_params);
-    options.split_equal_keys = true;
+    // Rows equal on the full sort key are interchangeable, so they may be split across ranges.
     return sirius::planner::build_sort_exchange(
       duckdb::unique_ptr_cast<sirius::op::sirius_physical_operator,
                               sirius::op::sirius_physical_order>(std::move(order_op)),
-      options);
+      sirius::planner::sort_exchange_options::from(op_params, sirius::op::split_equal_keys::yes));
   });
 }
 
@@ -1983,7 +1982,9 @@ void insert_gpu_pipeline_operators_recursive(
           keys,
           window.order(),
           slot->estimated_cardinality,
-          sirius::planner::sort_exchange_options::from(op_params));
+          // A window partition must stay whole in one range.
+          sirius::planner::sort_exchange_options::from(op_params,
+                                                       sirius::op::split_equal_keys::no));
       } else {
         slot->children[0] = build_window_exchange(std::move(slot->children[0]),
                                                   keys,

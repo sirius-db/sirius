@@ -26,12 +26,14 @@
 
 namespace sirius::planner {
 
-sort_exchange_options sort_exchange_options::from(operator_params const& params)
+sort_exchange_options sort_exchange_options::from(operator_params const& params,
+                                                  op::split_equal_keys split)
 {
-  return sort_exchange_options{params.sort_sample_bytes,
-                               params.max_sort_partition_bytes,
-                               params.max_sort_partition_memory_fraction,
-                               std::nullopt};
+  sort_exchange_options options{split};
+  options.sort_sample_bytes             = params.sort_sample_bytes;
+  options.max_partition_bytes           = params.max_sort_partition_bytes;
+  options.max_partition_memory_fraction = params.max_sort_partition_memory_fraction;
+  return options;
 }
 
 duckdb::unique_ptr<op::sirius_physical_operator> build_sort_exchange(
@@ -55,14 +57,14 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_sort_exchange(
 
   auto sample =
     duckdb::make_uniq<op::sirius_physical_sort_sample>(order_ptr,
+                                                       options.split_equal_keys,
                                                        options.sort_sample_bytes,
                                                        options.max_partition_bytes,
                                                        options.max_partition_memory_fraction);
   if (options.boundary_key_count) { sample->set_boundary_key_count(*options.boundary_key_count); }
-  sample->set_split_equal_keys(options.split_equal_keys);
   auto* sample_ptr = sample.get();
-  auto key_sample  = duckdb::make_uniq<op::sirius_physical_sort_key_sample>(
-    order_ptr, sample_ptr->key_sample());
+  auto key_sample =
+    duckdb::make_uniq<op::sirius_physical_sort_key_sample>(order_ptr, sample_ptr->key_sample());
   key_sample->children.push_back(std::move(order));
   sample->children.push_back(std::move(key_sample));
 

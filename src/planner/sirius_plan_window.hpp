@@ -169,11 +169,12 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
 /**
  * @brief Build the sorted input of a framed window: a distributed sort cut on the partition keys.
  *
- * Puts `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY` on the prepared @p child, built by
- * `build_sort_exchange`. ORDER_BY sorts on the partition keys followed by @p order. Range
- * boundaries are sampled and compared on the partition keys only, and rows equal on the compared
- * keys are never split between ranges, so every partition lands whole in one range. MERGE_SORT
- * publishes each range sorted on the full key.
+ * Puts `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` on the prepared
+ * @p child, built by `build_sort_exchange`. ORDER_BY sorts on the partition keys followed by
+ * @p order. Range boundaries are sampled and compared on the partition keys only, and with
+ * equal-key splitting disabled rows equal on the compared keys are never split between ranges,
+ * so every partition lands whole in one range. MERGE_SORT publishes each range sorted on the
+ * full key.
  *
  * Only adjacency of equal partition keys matters to the window, so the partition keys are sorted
  * `ASC NULLS FIRST`. This is the only place that chooses that order.
@@ -185,9 +186,10 @@ duckdb::unique_ptr<op::sirius_physical_operator> build_window_exchange(
  * @param order The window ORDER BY over slots of the prepared input.
  * @param estimated_cardinality Estimated number of input rows.
  * @param options Sort sizing. Its boundary key count is replaced by the number of partition keys.
+ * Its split policy must be `op::split_equal_keys::no`.
  * @return The MERGE_SORT at the root of the input.
- * @throws std::invalid_argument if @p child is null, @p partition_slots is empty, or a slot is
- * outside the child's schema.
+ * @throws std::invalid_argument if @p child is null, @p partition_slots is empty, a slot is
+ * outside the child's schema, or @p options enables equal-key splitting.
  */
 duckdb::unique_ptr<op::sirius_physical_operator> build_window_sort_exchange(
   duckdb::unique_ptr<op::sirius_physical_operator> child,

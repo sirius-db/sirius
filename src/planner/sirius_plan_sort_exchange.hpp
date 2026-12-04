@@ -19,6 +19,7 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
+#include "op/sirius_physical_sort_sample.hpp"
 #include "sirius_config.hpp"
 
 #include <cstddef>
@@ -28,7 +29,13 @@
 namespace sirius::planner {
 
 /// Sizing and cut options of the distributed sort built by `build_sort_exchange`.
+///
+/// Not an aggregate and not default constructible: whether equal keys may be split has no
+/// default, so every construction states it.
 struct sort_exchange_options {
+  /// Default sizing with every sort key used for boundaries, and the given split policy.
+  explicit sort_exchange_options(op::split_equal_keys split) : split_equal_keys(split) {}
+
   /// Bytes SORT_SAMPLE accumulates before it computes the range boundaries.
   uint64_t sort_sample_bytes = config::DEFAULT_SORT_SAMPLE_BYTES;
   /// Target bytes per range. 0 sizes ranges from `max_partition_memory_fraction`.
@@ -36,13 +43,19 @@ struct sort_exchange_options {
   /// Fraction of available GPU memory per range when `max_partition_bytes` is 0.
   double max_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION;
   /// Number of leading sort keys the range boundaries are sampled and compared on. Unset means
-  /// all keys. Whatever the count, rows equal on these keys always land in the same range.
+  /// all keys. A count below the number of sort keys requires `split_equal_keys::no`.
   std::optional<std::size_t> boundary_key_count;
-  /// Whether rows equal to a range boundary on every sort key may be split across ranges.
-  bool split_equal_keys = false;
+  /// Whether rows equal to a range boundary may be split across ranges, independent of
+  /// `boundary_key_count`.
+  ///
+  /// - yes, for a plain ORDER BY: rows equal to a boundary on every sort key may land in
+  ///   either adjacent range, which balances a run of equal keys larger than one range.
+  /// - no, for a sort that assembles window partitions: rows equal on the boundary keys
+  ///   always land in the same range, also when every sort key is a boundary key.
+  op::split_equal_keys split_equal_keys;
 
-  /// The options configured in @p params, with every sort key used for boundaries.
-  static sort_exchange_options from(operator_params const& params);
+  /// The sizing configured in @p params, with every sort key used for boundaries.
+  static sort_exchange_options from(operator_params const& params, op::split_equal_keys split);
 };
 
 /**
@@ -62,8 +75,9 @@ struct sort_exchange_options {
  * @param order The local sort. It must already hold its input as its only child.
  * @param options Range sizing and the boundary key prefix.
  * @return The MERGE_SORT at the root of the chain.
- * @throws std::invalid_argument if @p order has no child, or if `options.boundary_key_count` is 0
- * or larger than the number of sort keys.
+ * @throws std::invalid_argument if @p order has no child, if `options.boundary_key_count` is 0
+ * or larger than the number of sort keys, or if it is smaller than that while
+ * `options.split_equal_keys` is `yes`.
  */
 duckdb::unique_ptr<op::sirius_physical_operator> build_sort_exchange(
   duckdb::unique_ptr<op::sirius_physical_order> order, sort_exchange_options const& options);

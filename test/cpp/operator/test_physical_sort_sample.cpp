@@ -48,6 +48,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace duckdb;
@@ -94,6 +95,7 @@ sirius_physical_sort_sample make_sort_sample(uint64_t sort_sample_bytes,
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     std::move(orders),
     1000,
+    sirius::op::split_equal_keys::no,
     sort_sample_bytes,
     max_partition_bytes);
 }
@@ -400,7 +402,8 @@ TEST_CASE("sirius_physical_sort_sample with no input ends with one partition, wh
   sirius_physical_sort_sample sample_op(
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     std::move(orders),
-    1000);
+    1000,
+    sirius::op::split_equal_keys::no);
   pipelineable_operator_data empty{std::vector<std::shared_ptr<cucascade::data_batch>>{}};
   REQUIRE_NOTHROW(sample_op.execute(empty, cudf::get_default_stream()));
   CHECK(sample_op.boundaries_computed());
@@ -603,6 +606,7 @@ TEST_CASE("sirius_physical_sort_sample merges pre-sorted batches for partition b
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     std::move(orders),
     1000,
+    sirius::op::split_equal_keys::no,
     1'000'000,
     2500,
     sirius::config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION);
@@ -725,6 +729,7 @@ TEST_CASE("sirius_physical_sort_sample scales planner bytes by sampled rows",
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     std::move(orders),
     /*estimated_cardinality=*/75,
+    sirius::op::split_equal_keys::no,
     /*sort_sample_bytes=*/rows_per_batch * sizeof(int32_t),
     /*max_partition_bytes=*/100);
   auto repo = std::make_unique<cucascade::shared_data_repository>();
@@ -1009,17 +1014,71 @@ void compute_boundaries(sirius_physical_sort_sample& sample_op,
 }
 
 /// A sample operator over two INT32 keys that cuts the input into as many ranges as it can.
+/// Without @p split it keeps equal keys together, as the sort under a framed window does.
 sirius_physical_sort_sample make_fine_two_key_sample(
-  duckdb::vector<duckdb::BoundOrderByNode> orders, std::size_t estimated_cardinality)
+  duckdb::vector<duckdb::BoundOrderByNode> orders,
+  std::size_t estimated_cardinality,
+  sirius::op::split_equal_keys split = sirius::op::split_equal_keys::no)
 {
   return sirius_physical_sort_sample(two_int_types(),
                                      std::move(orders),
                                      estimated_cardinality,
+                                     split,
                                      /*sort_sample_bytes=*/1'000'000,
                                      /*max_partition_bytes=*/1);
 }
 
+// The split policy has no default: the constructors that predate it no longer exist.
+static_assert(!std::is_constructible_v<sirius_physical_sort_sample,
+                                       duckdb::vector<sirius::logical_type>,
+                                       duckdb::vector<duckdb::BoundOrderByNode>,
+                                       std::size_t>);
+static_assert(!std::is_constructible_v<sirius_physical_sort_sample,
+                                       duckdb::vector<sirius::logical_type>,
+                                       duckdb::vector<duckdb::BoundOrderByNode>,
+                                       std::size_t,
+                                       uint64_t,
+                                       uint64_t>);
+static_assert(!std::is_constructible_v<sirius_physical_sort_sample,
+                                       duckdb::vector<sirius::logical_type>,
+                                       duckdb::vector<duckdb::BoundOrderByNode>,
+                                       std::size_t,
+                                       bool>);
+static_assert(std::is_constructible_v<sirius_physical_sort_sample,
+                                      duckdb::vector<sirius::logical_type>,
+                                      duckdb::vector<duckdb::BoundOrderByNode>,
+                                      std::size_t,
+                                      sirius::op::split_equal_keys>);
+static_assert(
+  !std::is_constructible_v<sirius_physical_sort_sample, sirius::op::sirius_physical_order*>);
+static_assert(!std::is_constructible_v<sirius_physical_sort_sample,
+                                       sirius::op::sirius_physical_order*,
+                                       uint64_t,
+                                       uint64_t>);
+static_assert(std::is_constructible_v<sirius_physical_sort_sample,
+                                      sirius::op::sirius_physical_order*,
+                                      sirius::op::split_equal_keys>);
+
 }  // namespace
+
+TEST_CASE("sirius_physical_sort_sample splits equal keys only on the full sort key",
+          "[physical_sort_sample]")
+{
+  auto orders = two_key_orders(duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_LAST);
+  auto split = make_fine_two_key_sample(copy_orders(orders), 10, sirius::op::split_equal_keys::yes);
+  CHECK(split.split_equal_keys() == sirius::op::split_equal_keys::yes);
+  CHECK_THROWS_AS(split.set_boundary_key_count(1), std::invalid_argument);
+  CHECK(split.boundary_key_count() == 2);
+  split.set_boundary_key_count(2);
+  CHECK(split.boundary_key_count() == 2);
+
+  // A boundary on every sort key does not imply splitting: the policy is independent.
+  auto whole = make_fine_two_key_sample(copy_orders(orders), 10, sirius::op::split_equal_keys::no);
+  CHECK(whole.split_equal_keys() == sirius::op::split_equal_keys::no);
+  whole.set_boundary_key_count(2);
+  whole.set_boundary_key_count(1);
+  CHECK(whole.boundary_key_count() == 1);
+}
 
 TEST_CASE("sirius_physical_sort_sample rejects invalid boundary key counts",
           "[physical_sort_sample]")
@@ -1099,6 +1158,28 @@ TEST_CASE("sirius_physical_sort_sample computes distinct boundaries on its bound
     CHECK(copy_column_to_host<int32_t>(boundaries.view().column(0)) ==
           std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
     CHECK(sample_op.get_num_partitions() == 11);
+    CHECK(sample_op.get_equal_key_fractions().empty());
+    CHECK(sample_op.get_range_sample_stats().repeated_boundaries == 89);
+  }
+
+  SECTION("repeated boundaries that carry fractions all stay")
+  {
+    // The same input with splitting on: the repeats are different cuts inside a run of equal
+    // keys, so every boundary stays, aligned with its fraction.
+    std::vector<int32_t> repeated(rows, 0);
+    auto repeated_batch = make_prefix_batch(*space, key, std::vector<bool>(rows, true), repeated);
+    auto sample_op =
+      make_fine_two_key_sample(copy_orders(orders), rows, sirius::op::split_equal_keys::yes);
+    compute_boundaries(sample_op, {repeated_batch});
+    auto const& boundaries = sample_op.get_partition_boundaries();
+    REQUIRE(boundaries.num_columns() == 2);
+    CHECK(boundaries.num_rows() == rows - 1);
+    CHECK(sample_op.get_equal_key_fractions().size() == rows - 1);
+    CHECK(sample_op.get_num_partitions() == rows);
+    auto const& stats = sample_op.get_range_sample_stats();
+    CHECK(stats.split_equal_keys);
+    CHECK(stats.repeated_boundaries == 89);
+    CHECK(stats.split_boundaries > 0);
   }
 }
 
@@ -1122,7 +1203,8 @@ TEST_CASE("sirius_physical_sort_partition never splits tied rows on the full key
     std::sort(values.begin(), values.end());
     batches.push_back(make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32));
   }
-  sirius_physical_sort_sample sample_op(types, copy_orders(orders), 300, 1'000'000, 1);
+  sirius_physical_sort_sample sample_op(
+    types, copy_orders(orders), 300, sirius::op::split_equal_keys::no, 1'000'000, 1);
   compute_boundaries(sample_op, batches);
   CHECK(sample_op.boundary_key_count() == 1);
   // Boundaries 0..4: range 0 is empty, since the first boundary is the smallest value.

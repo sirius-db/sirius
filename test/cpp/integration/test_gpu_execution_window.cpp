@@ -494,9 +494,11 @@ TEST_CASE_METHOD(WindowFixture,
     "sum(v) OVER (PARTITION BY p ORDER BY id ROWS 3 PRECEDING),sum(v) OVER (PARTITION BY p),"
     "max(v) OVER (PARTITION BY q ORDER BY id ROWS UNBOUNDED PRECEDING) FROM w");
   // A frame over a framed result, the shape of TPC-DS Q51 with framed instead of running windows.
+  // The argument is a DOUBLE: a framed SUM over the DECIMAL(38) a DECIMAL sum gives is declined.
+  // Its values are multiples of 0.5, so the sums are exact in any order.
   compare_window(
     "SELECT p,q,c,max(c) OVER (PARTITION BY p ORDER BY q ROWS 2 PRECEDING) FROM "
-    "(SELECT p,q,sum(sum(d)) OVER (PARTITION BY p ORDER BY q " +
+    "(SELECT p,q,sum(sum(f)) OVER (PARTITION BY p ORDER BY q " +
     std::string("ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING") +
     ") c "
     "FROM w GROUP BY p,q) t");
@@ -525,6 +527,11 @@ TEST_CASE_METHOD(WindowFixture,
   compare_window(
     "SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 "
     "FOLLOWING) FROM w");
+  // An outer ORDER BY on a heavy key splits its equal rows between ranges. The sort under the
+  // window does not, though both are built by the same code.
+  compare_window(
+    "SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 "
+    "FOLLOWING) FROM w ORDER BY id<10,id");
   run_ok("RESET max_sort_partition_bytes");
   run_ok("RESET sort_sample_bytes");
 }

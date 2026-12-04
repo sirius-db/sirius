@@ -27,6 +27,7 @@
 #include "utils/test_physical_operator.hpp"
 
 #include <stdexcept>
+#include <type_traits>
 
 using sirius::op::SiriusPhysicalOperatorType;
 
@@ -57,6 +58,24 @@ duckdb::unique_ptr<sirius::op::sirius_physical_order> make_two_key_order(
   return order;
 }
 
+using sirius::op::split_equal_keys;
+using sirius::planner::sort_exchange_options;
+
+// Whether equal keys may be split has no default, in the options or in their factory.
+static_assert(!std::is_default_constructible_v<sort_exchange_options>);
+static_assert(!std::is_aggregate_v<sort_exchange_options>);
+static_assert(!std::is_convertible_v<split_equal_keys, sort_exchange_options>);
+static_assert(!std::is_constructible_v<sort_exchange_options, bool>);
+static_assert(std::is_constructible_v<sort_exchange_options, split_equal_keys>);
+static_assert(
+  !std::is_invocable_v<decltype(&sort_exchange_options::from), sirius::operator_params const&>);
+static_assert(!std::is_invocable_v<decltype(&sort_exchange_options::from),
+                                   sirius::operator_params const&,
+                                   bool>);
+static_assert(std::is_invocable_v<decltype(&sort_exchange_options::from),
+                                  sirius::operator_params const&,
+                                  split_equal_keys>);
+
 }  // namespace
 
 TEST_CASE("to_duckdb_order inverts the cuDF order mapping", "[planner][sort_exchange]")
@@ -73,7 +92,8 @@ TEST_CASE("to_duckdb_order inverts the cuDF order mapping", "[planner][sort_exch
 
 TEST_CASE("build_sort_exchange builds the distributed sort chain", "[planner][sort_exchange]")
 {
-  auto options = sirius::planner::sort_exchange_options{};
+  // As the input of a framed window: equal keys stay together.
+  auto options = sort_exchange_options{split_equal_keys::no};
   SECTION("default options use every key and keep an identity projection")
   {
     auto root = sirius::planner::build_sort_exchange(make_two_key_order({0, 1, 2}), options);
@@ -83,6 +103,7 @@ TEST_CASE("build_sort_exchange builds the distributed sort chain", "[planner][so
     auto& sample    = partition.children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
     CHECK(partition.get_sample_op() == &sample);
     CHECK(sample.boundary_key_count() == 2);
+    CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::no);
     auto& key_sample = *sample.children[0];
     REQUIRE(key_sample.type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
     REQUIRE(key_sample.children[0]->type == SiriusPhysicalOperatorType::ORDER_BY);
@@ -97,9 +118,45 @@ TEST_CASE("build_sort_exchange builds the distributed sort chain", "[planner][so
     CHECK(root->types[0] == sirius::from_duckdb(duckdb::LogicalType::DOUBLE));
     auto& sample = root->children[0]->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
     CHECK(sample.boundary_key_count() == 1);
+    CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::no);
     auto& order = sample.children[0]->children[0]->Cast<sirius::op::sirius_physical_order>();
     CHECK(order.projections == duckdb::vector<std::size_t>{0, 1, 2});
     CHECK(order.types.size() == 3);
+  }
+  SECTION("each split policy reaches the sample")
+  {
+    for (auto split : {split_equal_keys::no, split_equal_keys::yes}) {
+      auto root = sirius::planner::build_sort_exchange(make_two_key_order({0, 1, 2}),
+                                                       sort_exchange_options{split});
+      auto& sample =
+        root->children[0]->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
+      CHECK(sample.split_equal_keys() == split);
+      CHECK(sample.boundary_key_count() == 2);
+    }
+    sirius::operator_params params;
+    params.sort_sample_bytes        = 12345;
+    params.max_sort_partition_bytes = 678;
+    for (auto split : {split_equal_keys::no, split_equal_keys::yes}) {
+      auto const from = sort_exchange_options::from(params, split);
+      CHECK(from.split_equal_keys == split);
+      CHECK(from.sort_sample_bytes == 12345);
+      CHECK(from.max_partition_bytes == 678);
+      CHECK_FALSE(from.boundary_key_count.has_value());
+    }
+  }
+  SECTION("splitting equal keys is rejected on a boundary prefix")
+  {
+    auto split               = sort_exchange_options{split_equal_keys::yes};
+    split.boundary_key_count = 1;
+    CHECK_THROWS_AS(sirius::planner::build_sort_exchange(make_two_key_order({0, 1, 2}), split),
+                    std::invalid_argument);
+    // Naming every key is not a prefix.
+    split.boundary_key_count = 2;
+    auto root = sirius::planner::build_sort_exchange(make_two_key_order({0, 1, 2}), split);
+    CHECK(root->children[0]
+            ->children[0]
+            ->Cast<sirius::op::sirius_physical_sort_sample>()
+            .split_equal_keys() == split_equal_keys::yes);
   }
   SECTION("invalid input throws")
   {
@@ -108,8 +165,8 @@ TEST_CASE("build_sort_exchange builds the distributed sort chain", "[planner][so
                     std::invalid_argument);
     auto childless = make_two_key_order({0, 1, 2});
     childless->children.clear();
-    CHECK_THROWS_AS(sirius::planner::build_sort_exchange(std::move(childless),
-                                                         sirius::planner::sort_exchange_options{}),
+    CHECK_THROWS_AS(sirius::planner::build_sort_exchange(
+                      std::move(childless), sort_exchange_options{split_equal_keys::no}),
                     std::invalid_argument);
   }
 }

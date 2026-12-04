@@ -3501,7 +3501,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     REQUIRE(sort_partition->children.size() == 1);
     auto* sort_sample = sort_partition->children[0].get();
     REQUIRE(sort_sample->type == SiriusPhysicalOperatorType::SORT_SAMPLE);
-    CHECK(sort_sample->Cast<sirius::op::sirius_physical_sort_sample>().split_equal_keys());
+    CHECK(sort_sample->Cast<sirius::op::sirius_physical_sort_sample>().split_equal_keys() ==
+          sirius::op::split_equal_keys::yes);
     REQUIRE(sort_sample->children.size() == 1);
     auto* key_sample = sort_sample->children[0].get();
     REQUIRE(key_sample->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
@@ -4238,6 +4239,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
   auto& sample = partition->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
   CHECK(sample.boundary_key_count() == 1);
+  // A partition must stay whole in one range.
+  CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::no);
   REQUIRE(sample.children[0]->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
   auto& local_sort = sample.children[0]->children[0]->Cast<sirius::op::sirius_physical_order>();
   REQUIRE(local_sort.orders.size() == 2);
@@ -4251,4 +4254,41 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   CHECK(local_sort.orders[1].type == duckdb::OrderType::DESCENDING);
   CHECK(local_sort.orders[1].null_order == duckdb::OrderByNullType::NULLS_LAST);
   CHECK(local_sort.children[0]->type == SiriusPhysicalOperatorType::PROJECTION);
+}
+
+TEST_CASE_METHOD(plan_tree_shape_fixture,
+                 "plan tree shape - a framed window and an outer order-by each choose their split",
+                 "[plan_tree_shape][isolated_context]")
+{
+  auto plan =
+    generate_sirius_plan(*con,
+                         "SELECT id, sum(val) OVER (PARTITION BY id % 3 ORDER BY val "
+                         "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS s FROM big_left "
+                         "ORDER BY id % 3, val",
+                         {OptimizerType::WINDOW_SELF_JOIN});
+  INFO(tree_to_string(plan.get()));
+
+  auto sample_of =
+    [](sirius::op::sirius_physical_operator* merge) -> sirius::op::sirius_physical_sort_sample& {
+    REQUIRE(merge != nullptr);
+    REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
+    auto* partition = merge->children[0].get();
+    REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
+    return partition->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
+  };
+
+  // The outer ORDER BY may split rows equal on its full key and cuts on every key.
+  auto* outer_merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_SORT);
+  auto& outer       = sample_of(outer_merge);
+  CHECK(outer.split_equal_keys() == sirius::op::split_equal_keys::yes);
+  CHECK(outer.boundary_key_count() == outer.orders.size());
+
+  // The sort under the window keeps each partition whole and cuts on the partition key.
+  auto* window_op = find_first(plan.get(), SiriusPhysicalOperatorType::WINDOW);
+  REQUIRE(window_op != nullptr);
+  REQUIRE(window_op->children.size() == 1);
+  auto& inner = sample_of(window_op->children[0].get());
+  CHECK(&inner != &outer);
+  CHECK(inner.split_equal_keys() == sirius::op::split_equal_keys::no);
+  CHECK(inner.boundary_key_count() == 1);
 }
