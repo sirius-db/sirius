@@ -542,7 +542,7 @@ void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
                             operator_params const& op_params,
                             std::vector<std::optional<std::uint64_t>> const& listed_bytes)
 {
-  if (!op_params.plans_exchanges()) {
+  if (!op_params.distributed()) {
     info.resolved_file_paths = std::move(files);
     return;
   }

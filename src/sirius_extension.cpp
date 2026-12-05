@@ -2955,11 +2955,6 @@ static void SetExchangeRecvFramesPerPeer(ClientContext& context, SetScope scope,
     ring_frames("sirius_exchange_recv_frames_per_peer", parameter);
 }
 
-static void SetExchangeHostPlanned(ClientContext& context, SetScope scope, Value& parameter)
-{
-  get_operator_params(context, scope)->exchange_host_planned = BooleanValue::Get(parameter);
-}
-
 static void SetExchangeWorker(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto const worker = UBigIntValue::Get(parameter);
@@ -4171,15 +4166,6 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::UBIGINT,
                     Value::UBIGINT(0),
                     SetExchangeWorker);
-  add_sirius_option(
-    config,
-    option_visibility::distributed,
-    "sirius_exchange_host_planned",
-    "Distributed execution: the host plans this worker's part of each query and declares its "
-    "exchanges, so scans read every file they are given and the planner inserts no exchange",
-    LogicalType::BOOLEAN,
-    Value::BOOLEAN(false),
-    SetExchangeHostPlanned);
   add_sirius_option(
     config,
     option_visibility::distributed,

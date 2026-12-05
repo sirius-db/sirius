@@ -587,13 +587,14 @@ TEST_CASE("a host-planned worker of a world plans no exchange of its own", "[exc
   ctx->set_exchange_service_for_testing(c.all[0].service);
   auto const sql        = std::string{"SELECT v, count(*) FROM big GROUP BY v"};
   auto const one_worker = f.lowered(sql);
-  for (auto const* set : {"SET sirius_exchange_host_planned = true",
-                          "SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'",
+  // Not a setting: an embedder's context assigns it, as make_context_with_exchange does.
+  duckdb::session_operator_params(*f.con->context).exchange_host_planned = true;
+  for (auto const* set : {"SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'",
                           "SET sirius_exchange_worker = 0"}) {
     REQUIRE_FALSE(f.con->Query(set)->HasError());
   }
 
-  // Without the setting this would wait for worker 1 to plan the same statement.
+  // Without the flag this would wait for worker 1 to plan the same statement.
   auto const planned = f.lowered(sql);
   CHECK(find(*planned, T::EXCHANGE_SINK) == nullptr);
   CHECK(find(*planned, T::EXCHANGE_SOURCE) == nullptr);

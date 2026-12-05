@@ -273,15 +273,14 @@ before the stream's source is planned, and replays it when the source attaches.
 
 ### Host-planned workers
 
-`SET sirius_exchange_host_planned = true` (before the peers and the worker) is for a host that
-plans each worker's part of a query itself, such as a StarRocks compute node running the
-frontend's fragments. The process still joins the world of `sirius_exchange_peers`, but the
-planner leaves its plans alone: a scan reads every file it is given instead of this worker's
-share, and `distribute_plan()`, with its plan-shape check, does not run. The host declares the
-exchanges. Through the FFI, `sirius::ffi::make_context_with_exchange(config, peers, worker)`
-creates such a context. That context also keeps the join order of each fragment's plan: the
-host chose it, and an exchange input has no row estimate for DuckDB's join-order pass to work
-with.
+A host-planned worker belongs to a host that plans each worker's part of a query itself, such
+as a StarRocks compute node running the frontend's fragments. Only the FFI creates one, with
+`sirius::ffi::make_context_with_exchange(config, peers, worker)`; there is no setting for it.
+The process still joins the world of its peers, but the planner leaves its plans alone: a scan
+reads every file it is given instead of this worker's share, and `distribute_plan()`, with its
+plan-shape check, does not run. The host declares the exchanges. That context also keeps the
+join order of each fragment's plan: the host chose it, and an exchange input has no row
+estimate for DuckDB's join-order pass to work with.
 
 Each of the host's fragments names the exchange an input arrives through and the exchange its
 output goes to, and every fragment of a query carries the host's number for it, which numbers

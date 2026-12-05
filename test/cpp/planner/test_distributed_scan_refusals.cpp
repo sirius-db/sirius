@@ -246,16 +246,6 @@ TEST_CASE("assign_files_to_worker takes this worker's share of a table's files",
     CHECK(info.resolved_file_ranges.empty());
   }
 
-  SECTION("a host-planned worker reads every file it is given")
-  {
-    as_worker(1, 2);
-    params.exchange_host_planned = true;
-    sirius::op::scan::parquet_ingestible_table_info info;
-    assign_files_to_worker(info, {"s3://b/0", "s3://b/1", "s3://b/2"}, params);
-    CHECK(info.resolved_file_paths == std::vector<std::string>{"s3://b/0", "s3://b/1", "s3://b/2"});
-    CHECK(info.resolved_file_ranges.empty());
-  }
-
   SECTION("a remote table needs a file per worker")
   {
     as_worker(0, 3);

@@ -384,10 +384,12 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       throw std::runtime_error(
         "[sirius_physical_plan_generator::build_parquet_table_info] No input files to scan");
     }
-    auto const listed_bytes = op_params.distributed()
-                                ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
-                                : std::vector<std::optional<std::uint64_t>>{};
-    assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    if (op_params.plans_exchanges()) {
+      auto const listed_bytes = listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths);
+      assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    } else {
+      info->resolved_file_paths = std::move(resolved_file_paths);
+    }
   }
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
