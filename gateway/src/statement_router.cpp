@@ -34,10 +34,26 @@ bool is_gateway_name(std::string const& name)
          StringUtil::StartsWith(name, "quack_") || StringUtil::StartsWith(name, "sirius_worker_");
 }
 
-/// The gateway function that @p sql calls by name, or empty: an identifier with such a name,
-/// quoted or not, that an opening parenthesis follows. A check on the tokens, so it also finds
-/// the name of a table or a column there; for the statements that facts_of() does not walk.
-std::string gateway_call_in(std::string const& sql)
+/// Whether @p name is a function that runs SQL it is given as a string or a serialized statement:
+/// SQL that the router does not read, so it could call a console-only function on a worker.
+bool runs_unseen_sql(std::string const& name)
+{
+  return name == "query" || name == "query_table" || name == "json_execute_serialized_sql";
+}
+
+void refuse_unseen_sql(std::string const& name)
+{
+  if (runs_unseen_sql(name)) {
+    throw InvalidInputException(
+      "%s runs SQL that the gateway cannot read, so it cannot run through the gateway", name);
+  }
+}
+
+/// The function that @p sql calls by name and a client may not call there, or empty: an
+/// identifier with such a name, quoted or not, that an opening parenthesis follows. A check on
+/// the tokens, so it also finds the name of a table or a column there; for the statements that
+/// facts_of() does not walk.
+std::string refused_call_in(std::string const& sql)
 {
   auto const tokens = Parser::Tokenize(sql);
   for (idx_t i = 0; i < tokens.size(); ++i) {
@@ -48,13 +64,23 @@ std::string gateway_call_in(std::string const& sql)
       ++next;
     }
     if (next == tokens.size() || sql[tokens[next].start] != '(') { continue; }
+    // The name of a table or a view before its columns is no call.
+    if (i > 0) {
+      auto before =
+        StringUtil::Lower(sql.substr(tokens[i - 1].start, tokens[i].start - tokens[i - 1].start));
+      StringUtil::Trim(before);
+      if (before == "table" || before == "into" || before == "view" || before == "on" ||
+          before == "exists" || before == "copy" || before == ".") {
+        continue;
+      }
+    }
     auto name = sql.substr(tokens[i].start, tokens[i + 1].start - tokens[i].start);
     StringUtil::Trim(name);
     if (name.size() >= 2 && name.front() == '"' && name.back() == '"') {
       name = name.substr(1, name.size() - 2);
     }
     name = StringUtil::Lower(name);
-    if (is_gateway_name(name)) { return name; }
+    if (is_gateway_name(name) || runs_unseen_sql(name)) { return name; }
   }
   return {};
 }
@@ -106,7 +132,8 @@ bool runs_on_gateway(SQLStatement& stmt, bool allow_join)
     walked = false;
   }
   if (!walked) {
-    if (auto const name = gateway_call_in(stmt.query); !name.empty()) {
+    if (auto const name = refused_call_in(stmt.query); !name.empty()) {
+      refuse_unseen_sql(name);
       throw InvalidInputException(client_may_call(name, allow_join)
                                     ? "%s can only be called in a SELECT or a CALL"
                                     : "%s can only be called on the gateway's console",
@@ -136,6 +163,12 @@ bool runs_on_gateway(SQLStatement& stmt, bool allow_join)
     throw InvalidInputException(
       "a statement that calls a gateway function cannot read tables, files or other table "
       "functions");
+  }
+  for (auto const& name : facts.functions) {
+    refuse_unseen_sql(name);
+  }
+  for (auto const& name : facts.table_functions) {
+    refuse_unseen_sql(name);
   }
   return local;
 }
