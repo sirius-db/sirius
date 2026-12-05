@@ -803,6 +803,10 @@ sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet&
                                                                     read_views,
                                                                     contract_id);
 
+  // GPU admission sizes the stream from the declared count; the cardinality above is one row
+  // for a stream that declared none.
+  source->set_declared_rows(binding.estimated_rows);
+
   // Plan owns op; catalog.built back-pointer for session registration.
   catalog->set_built(bind->stream_id, source.get());
   return source;
