@@ -101,6 +101,7 @@ test: test_release
 test_release: export SIRIUS_EXTENSION_PATH ?= $(abspath $(WRAPPER_BUILD_DIR))/release/extension/sirius/sirius.duckdb_extension
 test_release: sirius-duckdb
 	$(RUN_UNIT_TESTS) --build-dir "$(BUILD_DIR)/release" $(UNITTEST_ARGS)
+	python3 scripts/run_sql_tests.py --build-dir "$(WRAPPER_BUILD_DIR)/release"
 
 test_debug: debug
 	$(RUN_UNIT_TESTS) --build-dir "$(BUILD_DIR)/debug" $(UNITTEST_ARGS)

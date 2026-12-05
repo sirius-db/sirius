@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +32,28 @@ from run_unit_tests import visible_gpus
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROCESSES_PER_GPU = 2
+TIMEOUT_MIN = 20
+
+
+def run_files(cmd: list[str], env: dict[str, str], expected: int | None) -> int:
+    """Run one runner process and fail unless every selected file ran.
+
+    The runner exits with 0 when a file skips itself and when no file matches.
+    """
+    result = subprocess.run(
+        cmd, cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    text = result.stdout.decode(errors="replace")
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    if result.returncode:
+        return result.returncode
+    ran = re.search(r"All tests passed \(\d+ assertions? in (\d+) test cases?\)", text)
+    skipped = "Skipped tests for the following reasons" in text
+    if skipped or not ran or (expected is not None and int(ran.group(1)) != expected):
+        print("error: not every selected test file ran", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main() -> int:
@@ -59,14 +82,15 @@ def main() -> int:
 
     env = dict(os.environ)
     cache = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    # The files skip themselves without these two, so an inherited value must not win.
+    env.update(SIRIUS_TEST_GPU="1", SIRIUS_ENABLE_TEST_OPTIONS="1")
     defaults = {
-        # The files skip themselves without these two.
-        "SIRIUS_TEST_GPU": "1",
-        "SIRIUS_ENABLE_TEST_OPTIONS": "1",
         "SIRIUS_EXTENSION_PATH": build_dir / "extension/sirius/sirius.duckdb_extension",
         # One GPU and a tenth of its memory, so several runs fit on one device.
         "SIRIUS_CONFIG_FILE": REPO_ROOT / "sirius-duckdb/test/config.yaml",
         "SIRIUS_TEST_DATA": REPO_ROOT / "test/cpp/integration/data",
+        "SIRIUS_TPCDS_TEST_DB_PATH": REPO_ROOT
+        / "test/cpp/integration/data/duckdb/tpcds.duckdb",
         # The runner gives every run a new HOME, where the JIT kernel caches would
         # start empty and each kernel would compile again (seconds for each). These
         # are the caches of the caller's HOME, which the C++ tests also use.
@@ -76,9 +100,12 @@ def main() -> int:
     for name, value in defaults.items():
         env.setdefault(name, str(value))
 
-    cmd = [str(runner), "--test-dir", str(REPO_ROOT)]
+    cmd = ["timeout", f"{TIMEOUT_MIN}m", str(runner), "--test-dir", str(REPO_ROOT)]
+    # By default the runner skips the rest of a file after an error with "HTTP" or
+    # "Unable to connect" in its text.
+    cmd += ["--skip-error-messages", ""]
     if args.runner_args:
-        return subprocess.run(cmd + args.runner_args, cwd=REPO_ROOT, env=env).returncode
+        return run_files(cmd + args.runner_args, env, None)
 
     files = sorted(
         str(path.relative_to(REPO_ROOT))
@@ -89,18 +116,13 @@ def main() -> int:
 
     def run(index: int) -> int:
         # A comma joins test names with "or" in the runner's test specification.
-        spec = ",".join(files[index::jobs])
+        selected = files[index::jobs]
         gpu = gpus[index % len(gpus)]
-        result = subprocess.run(
-            cmd + [spec],
-            cwd=REPO_ROOT,
-            env={**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+        return run_files(
+            cmd + [",".join(selected)],
+            {**env, "CUDA_VISIBLE_DEVICES": gpu} if gpu else env,
+            len(selected),
         )
-        sys.stdout.buffer.write(result.stdout)
-        sys.stdout.flush()
-        return result.returncode
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         codes = list(pool.map(run, range(jobs)))

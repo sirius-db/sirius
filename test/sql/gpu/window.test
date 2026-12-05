@@ -9,8 +9,9 @@ require-env SIRIUS_EXTENSION_PATH
 # The counters function and the internal settings exist only with this variable set.
 require-env SIRIUS_ENABLE_TEST_OPTIONS 1
 
-# test/cpp/integration/data of the checkout
-require-env SIRIUS_TEST_DATA
+# The TPC-DS database; scripts/run_sql_tests.py sets it to the checked-in one
+# (test/cpp/integration/data/duckdb/tpcds.duckdb) unless the caller sets it.
+require-env SIRIUS_TPCDS_TEST_DB_PATH
 
 require parquet
 
@@ -1326,7 +1327,7 @@ SET gpu_execution = true;
 # as DOUBLE (an AVG, or a division of DECIMAL sums).
 
 statement ok
-ATTACH '{SIRIUS_TEST_DATA}/duckdb/tpcds.duckdb' AS tpcds (READ_ONLY);
+ATTACH '{SIRIUS_TPCDS_TEST_DB_PATH}' AS tpcds (READ_ONLY);
 
 statement ok
 USE tpcds;
