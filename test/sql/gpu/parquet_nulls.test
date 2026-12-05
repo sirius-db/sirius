@@ -706,8 +706,8 @@ endloop
 # ---- case: parquet nulls — floating-point aggregates over partially-NULL columns
 
 # The order of a floating-point sum differs between the GPU reduction and the serial CPU sum, so the
-# C++ test compares the two sums of the first query with a relative tolerance of 1e-6. The query is
-# unchanged here and the label compares the text exactly.
+# C++ test compares the two sums of the first query with a relative tolerance of 1e-6. Here that query
+# rounds them: SUM(p_dbl) (108) to 5 decimals, SUM(p_flt) (18) to 6.
 
 foreach gpu false true
 
@@ -715,7 +715,7 @@ statement ok
 SET gpu_execution = {gpu};
 
 query II rowsort pn_float_1
-SELECT SUM(p_dbl), SUM(p_flt) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+SELECT round(SUM(p_dbl), 5), round(SUM(p_flt), 6) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
 ----
 
 query IIII rowsort pn_float_2

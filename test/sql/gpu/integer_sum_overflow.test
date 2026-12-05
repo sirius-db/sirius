@@ -26,9 +26,10 @@ CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
 # statistics prove that the total fits in INT64 (sum_no_overflow). The GPU sums in INT64 while that is provably
 # exact and over DECIMAL128 otherwise, and returns the exact HUGEINT, even past BIGINT.
 #
-# AVG over a 128-bit sum can differ from DuckDB in the last bit or two. The C++ file compares the AVG columns with
-# a relative tolerance of 1e-12 (all but the AVGs over allnull and empty_t, which are NULL or have no rows) and
-# every SUM exactly. The labels here compare text exactly; the queries are unchanged.
+# The C++ file compares the AVG columns with a relative tolerance of 1e-12 (all but the AVGs over allnull and
+# empty_t, which are NULL or have no rows) and every SUM exactly. Every AVG here is over integers (a column, or
+# SUMs of one): one exact sum and one division, so the two engines give the same bits and the labels compare the
+# text exactly.
 #
 # The C++ file also compares result column types (require_same_result_types, and HUGEINT in the last case). A
 # .test file cannot compare types: those queries only have to run with both engines here.

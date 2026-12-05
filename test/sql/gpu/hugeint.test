@@ -75,7 +75,8 @@ query II rowsort arith_2
 SELECT k, s * 2 FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 
-# The C++ test compares column d with a relative tolerance of 1e-15.
+# The C++ test compares column d with a relative tolerance of 1e-15. d is an exact integer sum (HUGEINT) and
+# one conversion to DOUBLE, so the two engines give the same bits and the label compares exactly.
 query II rowsort arith_3
 SELECT k, s::DOUBLE d FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
@@ -364,7 +365,8 @@ query IIII rowsort agg_2
 SELECT s > 0 p, MIN(s), MAX(s), SUM(s) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k) GROUP BY p;
 ----
 
-# The C++ test compares this column with a relative tolerance of 1e-12.
+# The C++ test compares this column with a relative tolerance of 1e-12. It is an AVG over integer sums: one
+# exact sum and one division, so the two engines give the same bits and the label compares exactly.
 query I rowsort agg_3
 SELECT AVG(s) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----

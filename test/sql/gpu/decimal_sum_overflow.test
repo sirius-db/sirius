@@ -25,7 +25,8 @@ CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
 # DECIMAL(7,2) is stored as a 32-bit decimal and DECIMAL(18,2) as a 64-bit decimal. The sums below exceed those
 # widths, so they are only correct when computed in a wider type.
 # Where the C++ file allows a relative difference of 1e-12 in a column, a comment above the query names the
-# column. The label compares every column as text.
+# column. Each such column is a SUM of a DECIMAL (an exact DECIMAL) or an AVG over a DECIMAL (one exact sum and
+# one division), so the two engines give the same bits and the label compares every column exactly.
 
 # d32: 20000 rows per group x about 99999.99 is about 2 x 10^11 cents, beyond the 2^31 - 1 cents a DECIMAL(7,2)
 # sum can hold. d64: 20 x about 9 x 10^15 is about 1.8 x 10^19 cents, beyond 2^63 - 1.
@@ -57,7 +58,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query IIII rowsort g32_1
 SELECT g, sum(v) s, avg(v) a, count(v) c FROM d32 GROUP BY g;
 ----
@@ -84,7 +85,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query II rowsort u32_1
 SELECT avg(v) a, sum(v) s FROM d32;
 ----
@@ -98,7 +99,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query III rowsort g64_1
 SELECT g, sum(v) s, avg(v) a FROM d64 GROUP BY g;
 ----
@@ -112,7 +113,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query I rowsort u64_1
 SELECT avg(v) a FROM d64;
 ----
@@ -263,7 +264,7 @@ query IIIII rowsort tpch_1
 SELECT g, sum(v) s, count(v) c, min(v) mn, max(v) mx FROM narrow GROUP BY g ORDER BY g;
 ----
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query III rowsort tpch_2
 SELECT g, sum(v) s, avg(v) a FROM narrow GROUP BY g ORDER BY g;
 ----
@@ -330,7 +331,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query III rowsort ubound32_1
 SELECT sum(v) s, avg(v) a, count(v) c FROM {table};
 ----
@@ -362,7 +363,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query II rowsort ubound64_1
 SELECT sum(v) s, avg(v) a FROM {table};
 ----
@@ -386,7 +387,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: an, aw, asm
+# C++ tolerance 1e-12: an, aw, asm, each an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query IIIIII rowsort umixed_1
 SELECT sum(narrow) sn, avg(narrow) an, sum(wide) sw, avg(wide) aw, sum(small) ss, avg(small) asm FROM mixed;
 ----
@@ -406,7 +407,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query IIII rowsort utpch_1
 SELECT sum(v) s, avg(v) a, min(v) mn, max(v) mx FROM narrow;
 ----
@@ -426,17 +427,17 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query III rowsort unulls_1
 SELECT sum(v) s, avg(v) a, count(v) c FROM nulls;
 ----
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query II rowsort unulls_2
 SELECT sum(v) s, avg(v) a FROM allnull;
 ----
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query II rowsort unulls_3
 SELECT sum(v) s, avg(v) a FROM nulls WHERE g > 100;
 ----
@@ -450,7 +451,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: s, a, t
+# C++ tolerance 1e-12: s, a, t. s and t are exact DECIMAL SUMs, a is an AVG over a DECIMAL; compared exactly
 query IIIII rowsort stats_1
 SELECT g, sum(q) s, avg(q) a, sum(p) t, count(*) c FROM small GROUP BY g;
 ----
@@ -466,7 +467,7 @@ SET gpu_execution = {gpu};
 
 # The FIRST shifts every bound's expression index but owns no cuDF request. It carries a copy of the key, so
 # both engines return the same row.
-# C++ tolerance 1e-12: s, a, t
+# C++ tolerance 1e-12: s, a, t. s and t are exact DECIMAL SUMs, a is an AVG over a DECIMAL; compared exactly
 query IIIII rowsort first_1
 SELECT g, first(g) fg, sum(q) s, avg(q) a, sum(p) t FROM small GROUP BY g;
 ----
@@ -480,7 +481,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: s, a, t
+# C++ tolerance 1e-12: s, a, t. s and t are exact DECIMAL SUMs, a is an AVG over a DECIMAL; compared exactly
 query IIII rowsort ustats_1
 SELECT sum(q) s, avg(p) a, sum(p) t, count(q) c FROM small;
 ----
@@ -494,7 +495,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++ tolerance 1e-12: sq, sf
+# C++ tolerance 1e-12: sq, sf, both exact DECIMAL SUMs; compared exactly
 query III rowsort join_1
 SELECT s.g, sum(s.q) sq, sum(r.f) sf FROM small s JOIN groups r ON s.g = r.g WHERE s.p >= 0 GROUP BY s.g;
 ----
@@ -510,12 +511,12 @@ SET gpu_execution = {gpu};
 
 # q + q is DECIMAL(16,2), a widening candidate without a statistics bound, so the batch is measured for it
 # while q itself is decided from its bound.
-# C++ tolerance 1e-12: s2, s
+# C++ tolerance 1e-12: s2, s, both exact DECIMAL SUMs; compared exactly
 query III rowsort computed_1
 SELECT g, sum(q + q) s2, sum(q) s FROM small GROUP BY g;
 ----
 
-# C++ tolerance 1e-12: s2, a
+# C++ tolerance 1e-12: s2, a. s2 is an exact DECIMAL SUM, a is an AVG over a DECIMAL; compared exactly
 query II rowsort computed_2
 SELECT sum(q + q) s2, avg(q) a FROM small;
 ----
@@ -619,7 +620,7 @@ query I rowsort ud128_1
 SELECT sum(price * (1 - disc) - cost * qty) s FROM profit;
 ----
 
-# C++ tolerance 1e-12: a
+# C++ tolerance 1e-12: a, an AVG over a DECIMAL (one exact sum, one division); compared exactly
 query II rowsort ud128_2
 SELECT avg(price * (1 - disc) - cost * qty) a, sum(price * (1 - disc) - cost * qty) s FROM profit;
 ----

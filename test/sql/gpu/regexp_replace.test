@@ -394,8 +394,7 @@ SET disabled_optimizers = getvariable('disabled_optimizers_before') || ',express
 
 # Q28's shape, with and without the dedicated JIT transform for its pattern. One label for the two
 # values: the switch must not change the answer.
-# The C++ case compares the column l (avg) with a relative tolerance of 1e-6; the label compares the
-# text exactly.
+# The C++ case compares the column l (avg) with a relative tolerance of 1e-6; l is rounded to 6 decimals.
 foreach jit true false
 
 statement ok
@@ -407,7 +406,7 @@ statement ok
 SET gpu_execution = {gpu};
 
 query IIII rowsort q28_1
-SELECT regexp_replace(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, avg(length(s)) AS l, count(*) AS c, min(s) FROM regex_t WHERE s <> '' GROUP BY k
+SELECT regexp_replace(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, round(avg(length(s)), 6) AS l, count(*) AS c, min(s) FROM regex_t WHERE s <> '' GROUP BY k
 ----
 
 endloop

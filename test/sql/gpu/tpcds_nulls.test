@@ -178,30 +178,31 @@ endloop
 
 # Decimal SUM/AVG over non-negative measures. The C++ test compares the measure columns with a
 # relative tolerance of 1e-6 (reduction order): both columns of approx_1, approx_2 and approx_5, the
-# second column of approx_3 and approx_4. Keys compare exactly. The queries are unchanged here.
+# second column of approx_3 and approx_4. Keys compare exactly. The AVG columns (DOUBLE) are rounded to 6
+# decimals, and to 5 in approx_5 (about 944). The SUM columns are DECIMAL: exact, no round.
 foreach gpu false true
 
 statement ok
 SET gpu_execution = {gpu};
 
 query II rowsort approx_1
-SELECT sum(ss_sales_price), avg(ss_sales_price) FROM store_sales
+SELECT sum(ss_sales_price), round(avg(ss_sales_price), 6) FROM store_sales
 ----
 
 query II rowsort approx_2
-SELECT sum(ws_sales_price), avg(ws_sales_price) FROM web_sales
+SELECT sum(ws_sales_price), round(avg(ws_sales_price), 6) FROM web_sales
 ----
 
 query II rowsort approx_3
-SELECT ss_store_sk, avg(ss_sales_price) FROM store_sales GROUP BY ss_store_sk
+SELECT ss_store_sk, round(avg(ss_sales_price), 6) FROM store_sales GROUP BY ss_store_sk
 ----
 
 query II rowsort approx_4
-SELECT i.i_category, avg(ss.ss_sales_price) FROM store_sales ss JOIN item i ON ss.ss_item_sk = i.i_item_sk GROUP BY i.i_category
+SELECT i.i_category, round(avg(ss.ss_sales_price), 6) FROM store_sales ss JOIN item i ON ss.ss_item_sk = i.i_item_sk GROUP BY i.i_category
 ----
 
 query II rowsort approx_5
-SELECT sum(sr_return_amt), avg(sr_return_amt) FROM store_returns
+SELECT sum(sr_return_amt), round(avg(sr_return_amt), 5) FROM store_returns
 ----
 
 endloop
