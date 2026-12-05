@@ -19,8 +19,11 @@
 #include "duckdb/planner/bound_query_node.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
+#include "op/sort_range_layout.hpp"
 
+#include <memory>
 #include <mutex>
+#include <utility>
 
 namespace sirius {
 namespace op {
@@ -42,8 +45,6 @@ class sort_partition_output : public pipelineable_operator_data {
   }
   std::vector<std::size_t> partitions;
 };
-
-class sirius_physical_sort_sample;
 
 class sirius_physical_sort_partition : public sirius_physical_operator {
  public:
@@ -91,17 +92,22 @@ class sirius_physical_sort_partition : public sirius_physical_operator {
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
-  //! Set the sample operator to read partition boundaries from
-  void set_sample_op(sirius_physical_sort_sample* sample) { _sample_op = sample; }
+  //! The layout to cut batches by. With none, and until it is ready, every batch stays whole in
+  //! partition 0, except that a batch which arrives before a cross-worker layout is ready is an
+  //! error. Set while planning. This operator frees the layout's boundary rows when its pipeline
+  //! ends.
+  void set_range_layout(std::shared_ptr<sort_range_layout> layout) { _layout = std::move(layout); }
 
-  //! Get the sample operator
-  sirius_physical_sort_sample* get_sample_op() const { return _sample_op; }
+  [[nodiscard]] std::shared_ptr<sort_range_layout> const& range_layout() const noexcept
+  {
+    return _layout;
+  }
 
   void sink(const operator_data& output, ::cuda::stream_ref stream) override;
   void on_finalize_operator() override;
 
  private:
-  sirius_physical_sort_sample* _sample_op = nullptr;
+  std::shared_ptr<sort_range_layout> _layout;
   std::once_flag _initialize_partitions;
   mutable std::mutex _range_sizes_mutex;
   std::vector<range_size> _range_sizes;
