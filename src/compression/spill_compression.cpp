@@ -362,10 +362,19 @@ std::int64_t string_bytes(cudf::column_view const& column, ::cuda::stream_ref st
                                                      : span(offsets.head<std::int32_t>());
 }
 
+/// Whether default_plan stores @p column as is, which its type and size alone decide.
+bool always_stored(cudf::column_view const& column)
+{
+  if (column.type().id() == cudf::type_id::STRING) { return column.size() < kMinDictionaryRows; }
+  return !cudf::is_fixed_width(column.type()) ||
+         static_cast<std::size_t>(column.size()) * cudf::size_of(column.type()) >
+           kMaxBitpackColumnBytes;
+}
+
 std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref stream, plan_use use)
 {
+  if (always_stored(column)) { return kStoredPlan; }
   if (column.type().id() == cudf::type_id::STRING) {
-    if (column.size() < kMinDictionaryRows) { return kStoredPlan; }
     // A prefix is a cheap and, for batches built from scans and joins, representative
     // sample; a wrong guess costs ratio, never correctness.
     auto const sample_rows = std::min(column.size(), kDictionarySampleRows);
@@ -385,10 +394,7 @@ std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref str
            : use == plan_use::pin ? kStringSplitRawCharsPlan
                                   : kStringSplitPlan;
   }
-  if (!cudf::is_fixed_width(column.type())) { return kStoredPlan; }
-  auto const type  = column.type();
-  auto const bytes = static_cast<std::size_t>(column.size()) * cudf::size_of(type);
-  if (bytes > kMaxBitpackColumnBytes) { return kStoredPlan; }
+  auto const type = column.type();
   bool const integer_valued =
     cudf::is_integral_not_bool(type) || cudf::is_chrono(type) || cudf::is_fixed_point(type);
   if (integer_valued && cudf::size_of(type) <= sizeof(std::int64_t) && column.size() > 0) {
@@ -475,12 +481,13 @@ std::size_t column_device_bytes(cudf::column_view const& column, ::cuda::stream_
 }
 
 /// Encodes each column of @p view with its plan on the encode workers, in @p order, column
-/// i under @p reservations[i] when it holds one. With @p release, column i is freed as soon
+/// i under @p reservations[i] when it holds one. A worker chooses the default spill plan of
+/// a column whose entry in @p plans is empty. With @p release, column i is freed as soon
 /// as it encodes, and a column whose encode fails is stored as is; otherwise the first
 /// failure is rethrown once every column has finished.
 std::vector<simpatico::compressed_column> encode_columns_on_workers(
   cudf::table_view const& view,
-  std::vector<std::string> const& plans,
+  std::vector<std::string>& plans,
   std::vector<std::size_t> const& order,
   std::vector<std::unique_ptr<cucascade::memory::reservation>>& reservations,
   cucascade::memory::reservation_aware_resource_adaptor& gpu_mr,
@@ -500,6 +507,10 @@ std::vector<simpatico::compressed_column> encode_columns_on_workers(
       auto const column = cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}};
       try {
         try {
+          if (plans[i].empty()) {
+            nvtx_scoped_range plan_range{"spill_encode::plan"};
+            plans[i] = compression::default_spill_plan(column.column(0), stream);
+          }
           encoded[i] =
             std::move(simpatico::compress_with_plan(column, plans[i], stream, mr, {}).columns.front());
         } catch (std::exception const& e) {
@@ -565,7 +576,7 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
   // The encoder allocates from the same GPU pool the batch is being evicted from, so
   // it runs only under a reservation of its headroom, which keeps it from taking
   // memory that other tasks are about to reserve. Under per-thread tracking each column
-  // encodes on a worker under its own share of it, taken below once the plans are known.
+  // encodes on a worker under its own share of it, taken below.
   bool reserved                   = false;
   std::size_t const reserve_bytes = static_cast<std::size_t>(
     settings.encode_reserve_fraction * static_cast<double>(out.uncompressed_bytes));
@@ -586,13 +597,12 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
   };
 
   auto const num_columns = static_cast<std::size_t>(view.num_columns());
-  std::vector<std::string> plans;
-  plans.reserve(num_columns);
+  // Under per-thread tracking each column's plan is chosen on its encode worker, so the
+  // columns' sampling overlaps.
+  std::vector<std::string> plans(num_columns);
   bool all_stored = true;
   for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
-    auto column_plan = compression::default_spill_plan(view.column(i), stream);
-    all_stored       = all_stored && column_plan == compression::kStoredPlan;
-    plans.push_back(std::move(column_plan));
+    all_stored = all_stored && compression::always_stored(view.column(i));
   }
   // Storing every column as is saves nothing, and the encode would still copy the batch.
   if (all_stored) { throw spill_compression_declined("no column of the batch compresses"); }
@@ -601,10 +611,14 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
 
   std::vector<std::unique_ptr<cucascade::memory::reservation>> reservations(num_columns);
   std::vector<std::size_t> column_bytes(num_columns);
-  for (std::size_t i = 0; i < num_columns; ++i) {
-    column_bytes[i] = column_device_bytes(view.column(static_cast<cudf::size_type>(i)), stream);
+  {
+    nvtx_scoped_range bytes_range{"spill_encode::column_bytes"};
+    for (std::size_t i = 0; i < num_columns; ++i) {
+      column_bytes[i] = column_device_bytes(view.column(static_cast<cudf::size_type>(i)), stream);
+    }
   }
   if (per_thread && settings.encode_reserve_fraction > 0.0) {
+    nvtx_scoped_range reserve_range{"spill_encode::reserve"};
     for (std::size_t i = 0; i < num_columns; ++i) {
       auto const bytes = static_cast<std::size_t>(settings.encode_reserve_fraction *
                                                   static_cast<double>(column_bytes[i]));
@@ -624,7 +638,10 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
   if (release_early) {
     // The workers' streams are not ordered after `stream`, which the batch and the plan
     // sampling ran on.
-    stream.sync();
+    {
+      nvtx_scoped_range sync_range{"spill_encode::sync"};
+      stream.sync();
+    }
     auto columns = source.release_table(stream)->release();
     // Smallest first: a column's encode scratch scales with it, so the largest columns
     // encode once the rest of the batch is gone.
@@ -651,6 +668,9 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
     out.table.columns =
       encode_columns_on_workers(view, plans, order, reservations, *gpu_mr, nullptr);
   } else {
+    for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
+      plans[i] = compression::default_spill_plan(view.column(i), stream);
+    }
     out.table = simpatico::compress_with_plan(view, join_plans(plans), stream, mr, {});
   }
   // The tracker counts from the attach, so this is the encode's own peak.
