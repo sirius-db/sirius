@@ -59,6 +59,26 @@ void copy_device_to_pinned_blocks(
   }
 }
 
+void add_device_to_pinned_blocks(
+  cuda::device_copy_batch& batch,
+  const void* src_device,
+  cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& dst,
+  std::uint64_t dst_offset,
+  std::size_t size)
+{
+  const std::size_t bs = dst.block_size();
+  std::size_t d_idx    = dst_offset / bs;
+  std::size_t d_off    = dst_offset % bs;
+  const auto* src      = static_cast<const std::byte*>(src_device);
+  for (std::size_t copied = 0; copied < size;) {
+    const std::size_t chunk = std::min(size - copied, bs - d_off);
+    batch.add(dst.at(d_idx).data() + d_off, src + copied, chunk);
+    copied += chunk;
+    d_off  = 0;
+    ++d_idx;
+  }
+}
+
 void copy_pinned_blocks_to_device(
   const cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& src,
   std::uint64_t src_offset,
