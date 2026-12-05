@@ -311,6 +311,11 @@ struct operator_params {
   /// worker's queries. Must increase; zero numbers queries per process.
   uint64_t distributed_query_id = 0;
 
+  /// Distributed execution: the host plans each worker's part of a query and names its exchanges
+  /// (a StarRocks compute node running the frontend's fragments), instead of every worker planning
+  /// the same SQL.
+  bool exchange_host_planned = false;
+
   /// More than one worker: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
 
@@ -320,6 +325,13 @@ struct operator_params {
   [[nodiscard]] uint64_t distributed_sort_sample_bytes() const noexcept
   {
     return sort_sample_bytes == 0 ? scan_task_batch_size : sort_sample_bytes;
+  }
+
+  /// Whether the planner splits each scan across the workers and inserts the exchanges. Not for a
+  /// host-planned worker, whose scans are already its share and whose exchanges the host declares.
+  [[nodiscard]] bool plans_exchanges() const noexcept
+  {
+    return distributed() && !exchange_host_planned;
   }
 
   /// Emit build-key min/max filters in addition to membership filters.

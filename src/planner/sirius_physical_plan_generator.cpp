@@ -1551,7 +1551,7 @@ void lower_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& 
                  ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
                  : nullptr;
   if (state) state->record_scan_lowering(scan.contract_id);
-  if (params.distributed()) { check_distributed_scan(scan, *entry, context); }
+  if (params.plans_exchanges()) { check_distributed_scan(scan, *entry, context); }
   slot = entry->lower(scan, params, context, entry->filter_mode);
 }
 
@@ -2432,7 +2432,7 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
   if (sirius_ctx && sirius_ctx->physical_counters()->track_units &&
       sirius_ctx->physical_counters()->after_lowering_for_testing)
     sirius_ctx->physical_counters()->after_lowering_for_testing();
-  if (op_params.distributed()) {
+  if (op_params.plans_exchanges()) {
     // The scans above took this worker's share; without the exchanges each worker's answer is
     // partial.
     if (!sirius_ctx) {
