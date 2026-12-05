@@ -637,7 +637,10 @@ TEST_CASE("spill compression: a compressed host batch moves to disk without a de
     payload_bytes   = rep.get_size_in_bytes();
     CHECK(header_bytes % 4096 != 0);
     // The non-repeating string payload must span pinned-block write slices.
-    CHECK(rep.payload().size() > 1);
+    std::size_t spans = 0;
+    sirius::for_each_pinned_payload_span(rep.blob(),
+                                         [&](std::byte const*, std::size_t) { ++spans; });
+    CHECK(spans > 1);
   }
   move_to(batch, env().disk);
   REQUIRE(holds<sirius::compressed_disk_representation>(*batch));

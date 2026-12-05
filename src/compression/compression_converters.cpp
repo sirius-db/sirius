@@ -189,9 +189,7 @@ class leaf_slab_resource {
   }
 
   [[nodiscard]] bool operator==(leaf_slab_resource const& other) const noexcept
-  {
-    return slab_ == other.slab_;
-  }
+  { return slab_ == other.slab_; }
 
   friend void get_property(leaf_slab_resource const&, ::cuda::mr::device_accessible) noexcept {}
 
@@ -236,8 +234,8 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   std::optional<leaf_slab_resource> leaf_mr;
   if (payload_bytes > 0 && !selected_indices.has_value()) {
     auto const upstream = rmm::mr::get_current_device_resource_ref();
-    slab.emplace(leaf_slab{
-      rmm::device_buffer(payload_bytes + payload_bytes / 32 + (std::size_t{1} << 16), stream, upstream)});
+    slab.emplace(leaf_slab{rmm::device_buffer(
+      payload_bytes + payload_bytes / 32 + (std::size_t{1} << 16), stream, upstream)});
     leaf_mr.emplace(*slab, upstream);
   }
   // Reconstruct only the requested columns. read_compressed_table_subset_from_memory
@@ -256,14 +254,14 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
           rmm::mr::get_current_device_resource_ref(),
           &read_error,
           flush)
-      : simpatico::read_compressed_table_from_memory(header,
-                                                     fetch,
-                                                     stream,
-                                                     rmm::mr::get_current_device_resource_ref(),
-                                                     &read_error,
-                                                     leaf_mr ? std::optional{rmm::device_async_resource_ref{*leaf_mr}}
-                                                             : std::nullopt,
-                                                     flush);
+      : simpatico::read_compressed_table_from_memory(
+          header,
+          fetch,
+          stream,
+          rmm::mr::get_current_device_resource_ref(),
+          &read_error,
+          leaf_mr ? std::optional{rmm::device_async_resource_ref{*leaf_mr}} : std::nullopt,
+          flush);
   if (!read_error.empty()) {
     throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
   }
@@ -306,11 +304,11 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   // Pull each compressed leaf buffer straight from the pinned host payload into
   // device memory (block-aware, since the payload is a multi-block allocation), as
   // one batch of copies per flush.
-  auto const& payload = rep.payload();
+  auto const& blob = rep.blob();
   cuda::device_copy_batch copies;
   simpatico::payload_fetch_fn fetch =
     [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
-      add_pinned_blocks_to_device(copies, payload, off, dst, sz);
+      add_pinned_payload_to_device(copies, blob, off, dst, sz);
     };
   simpatico::payload_flush_fn flush = [&](::cuda::stream_ref s) {
     CUDF_CUDA_TRY(copies.enqueue(s));
@@ -565,9 +563,7 @@ std::unique_ptr<cucascade::idata_representation> decompress_device_to_gpu(
 }  // namespace
 
 std::uint64_t compressed_chunks_decoded_on_another_gpu() noexcept
-{
-  return g_chunks_decoded_on_another_gpu.load(std::memory_order_relaxed);
-}
+{ return g_chunks_decoded_on_another_gpu.load(std::memory_order_relaxed); }
 
 void register_compression_converters(cucascade::representation_converter_registry& registry)
 {
