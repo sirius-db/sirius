@@ -598,7 +598,8 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   worker: the worker tells its peers (`exchange_service::abort`), and each fails that query's sources
   and all-gathers at once instead of waiting; the next query runs normally. If opening fails after the window is tied to its distributed query, the opening guard
   aborts that query on its peers and retires it on the local worker (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
-  throws after the query was numbered. A failure before the query is numbered tells no peer.
+  throws after the query was numbered, or whose statement is found interrupted once its plan is
+  made. A failure before the query is numbered tells no peer.
   A statement that fails after it was planned and before its window is tied to its query is
   not aborted either, and its peers wait out their timeouts: one cancelled
   or refused while it waits for admission, or a prepared statement whose window fails to begin.
@@ -662,7 +663,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `src/exchange/transport.*`, `messages.*` | Credits, landing, end of stream, failure |
 | `src/exchange/fabric.*`, `nixl_fabric.*` | Rings; the NIXL fabric and its start-up |
 | `src/exchange/exchange_service.*`, `exchange_runtime.*`, `all_gather.*` | A process's exchange; collectives |
-| `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, abort and retire. `SiriusContext` creates it at the first distributed use; a process that runs none has none |
+| `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, the statement that holds a gateway's number, abort and retire. `SiriusContext` creates it at the first distributed use, or at the first statement under a gateway's number; a process with neither has none |
 | `src/op/sirius_physical_exchange_{sink,source}.*` | The operators |
 | `src/op/cross_worker_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every worker's sample |
 | `src/planner/distributed_plan.*` | The plan rewrite and description check; each worker's share of a table's files, and the scans no worker can split |
