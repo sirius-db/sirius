@@ -1,0 +1,335 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file test_gpu_result_types.cpp
+ * @brief A GPU result has the column types, and with them the column count, of DuckDB's CPU result.
+ *
+ * The SQL tests in test/sql/gpu compare printed values, so a SUM that came back BIGINT in place of
+ * HUGEINT, or a DECIMAL of another width, would pass there. These cases keep the type comparison
+ * for the type-sensitive queries of those files: sums, averages, casts, decimals, HUGEINT and
+ * temporal extraction. Values are not compared here.
+ */
+
+#include <catch.hpp>
+#include <duckdb.hpp>
+#include <utils/expression_evaluator_strategies.hpp>
+#include <utils/gpu_execution_fixture.hpp>
+
+#include <string>
+#include <vector>
+
+using ResultTypesFixture = sirius::test::GpuExecutionFixture;
+
+namespace {
+
+std::vector<std::string> type_names(duckdb::QueryResult& result)
+{
+  std::vector<std::string> names;
+  for (auto const& type : result.GetTypes()) {
+    names.push_back(type.ToString());
+  }
+  return names;
+}
+
+/// Requires that @p query runs on the GPU and returns the column types of DuckDB's CPU result.
+/// Returns the names of those types.
+std::vector<std::string> require_cpu_result_types(ResultTypesFixture& fx, std::string const& query)
+{
+  INFO(query);
+  auto gpu = fx.run_on_path(query, sirius::test::execution_path::gpu);
+  REQUIRE_FALSE(gpu->HasError());
+  fx.run_ok("SET gpu_execution = false;");
+  auto cpu = fx.con->Query(query);
+  fx.run_ok("SET gpu_execution = true;");
+  REQUIRE(cpu);
+  REQUIRE_FALSE(cpu->HasError());
+  auto gpu_types = type_names(*gpu);
+  REQUIRE(gpu_types == type_names(*cpu));
+  return gpu_types;
+}
+
+}  // namespace
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - SUM and AVG over integer columns",
+                 "[integration][gpu_execution][result_types]")
+{
+  run_ok(
+    "CREATE TABLE big AS SELECT 4000000000000000000::BIGINT AS x, (i % 2)::INTEGER AS g "
+    "FROM range(10) t(i);");
+  run_ok(
+    "CREATE TABLE narrow AS SELECT (i % 4)::INTEGER g, (2147483647 - i)::INTEGER i32, "
+    "(-2147483648 + i)::INTEGER n32, (32767 - (i % 7))::SMALLINT i16, "
+    "(-128 + (i % 5))::TINYINT i8, (4294967295 - i)::UINTEGER u32, "
+    "(65535 - i % 3)::USMALLINT u16 FROM range(5000) t(i);");
+  // DuckDB proves these sums fit INT64 and plans sum_no_overflow; the type is HUGEINT all the same.
+  run_ok(
+    "CREATE TABLE small AS SELECT (i % 7)::INTEGER g, (i % 1000)::BIGINT x, "
+    "(i % 1000)::INTEGER y FROM range(100000) t(i);");
+  run_ok(
+    "CREATE TABLE wide_sum AS SELECT * FROM (VALUES (0, 9223372036854775807::BIGINT), "
+    "(0, 1::BIGINT), (1, -9223372036854775807::BIGINT), (1, -2::BIGINT)) t(g, x);");
+  run_ok("CHECKPOINT;");
+
+  for (auto const* query : {
+         "SELECT g, SUM(x), AVG(x) FROM big GROUP BY g;",
+         "SELECT g, SUM(i32), SUM(i16), SUM(u32) FROM narrow GROUP BY g;",
+         "SELECT SUM(i32) a, SUM(n32) b, SUM(i16) c, SUM(i8) d, SUM(u32) e, SUM(u16) f FROM "
+         "narrow;",
+         "SELECT g, AVG(i32) a, AVG(n32) b, AVG(i16) c, AVG(i8) d, AVG(u32) e FROM narrow "
+         "GROUP BY g;",
+         "SELECT g, SUM(x), AVG(x) FROM small GROUP BY g;",
+       }) {
+    require_cpu_result_types(*this, query);
+  }
+  // A total one past INT64_MAX and one past INT64_MIN.
+  auto const types =
+    require_cpu_result_types(*this, "SELECT g, SUM(x) s FROM wide_sum GROUP BY g ORDER BY g;");
+  REQUIRE(types == std::vector<std::string>{"INTEGER", "HUGEINT"});
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - expressions and aggregates over HUGEINT sums",
+                 "[integration][gpu_execution][result_types]")
+{
+  // Groups 0-2 sum to 4e19 and group 3 to -4e19, all past BIGINT; y and u stay small.
+  run_ok(
+    "CREATE TABLE h AS SELECT (i % 4)::INTEGER k, "
+    "CASE WHEN i % 4 = 3 THEN -4000000000000000000 ELSE 4000000000000000000 END::BIGINT x, "
+    "(i % 7)::BIGINT y, (i % 5)::UBIGINT * 4000000000000000000::UBIGINT u "
+    "FROM range(40) t(i);");
+  run_ok("CHECKPOINT;");
+  std::string const sums = "(SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k)";
+
+  for (auto const& query : {
+         std::string{"SELECT k, SUM(x) + SUM(y) a, SUM(x) - SUM(y) b FROM h GROUP BY k;"},
+         "SELECT k, COALESCE(s, 0) c, CASE WHEN s > 0 THEN s ELSE t END e FROM " + sums + ";",
+         // DuckDB casts the sum to DECIMAL(38, s) to meet a decimal.
+         "SELECT k, s * 1.5 m FROM " + sums + ";",
+         "SELECT s FROM " + sums + " UNION ALL SELECT 1.5;",
+         "SELECT k, t::BIGINT a, t::INTEGER b, t::DECIMAL(10, 2) c FROM " + sums + ";",
+         "SELECT MIN(s), MAX(s), COUNT(DISTINCT s), SUM(s) FROM " + sums + ";",
+         std::string{"SELECT k, SUM(u) s FROM h GROUP BY k;"},
+       }) {
+    require_cpu_result_types(*this, query);
+  }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - UBIGINT alone and widened to HUGEINT beside signed operands",
+                 "[integration][gpu_execution][result_types]")
+{
+  run_ok("CREATE TABLE u (id INTEGER, k UBIGINT);");
+  run_ok(
+    "INSERT INTO u VALUES (1,0),(2,9223372036854775807),"
+    "(3,9223372036854775808),(4,9223372036854775809),"
+    "(5,18446744073709551615),(6,NULL),(7,0),"
+    "(8,4294967295),(9,4294967296);");
+  run_ok("CHECKPOINT;");
+
+  for (auto const* query : {
+         "SELECT k % 3::INTEGER,COUNT(*) FROM u GROUP BY k % 3::INTEGER",
+         "SELECT id,CASE WHEN id=1 THEN -1::BIGINT ELSE k END FROM u",
+         "SELECT id,TRY_CAST(k AS HUGEINT) FROM u",
+         "SELECT id,k,k % 3::UBIGINT,k > 9223372036854775807::UBIGINT FROM u",
+       }) {
+    require_cpu_result_types(*this, query);
+  }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - SUM and AVG over DECIMAL columns",
+                 "[integration][gpu_execution][result_types]")
+{
+  // The sums over d32 and d64 exceed the 32-bit and 64-bit storage of their inputs.
+  run_ok(
+    "CREATE TABLE d32 AS SELECT (i % 3)::INTEGER g, (99999.99 - (i % 7))::DECIMAL(7,2) v "
+    "FROM range(60000) r(i);");
+  run_ok(
+    "CREATE TABLE d64 AS SELECT (i % 2)::INTEGER g, "
+    "(9000000000000000.00 - i)::DECIMAL(18,2) v FROM range(40) r(i);");
+  run_ok(
+    "CREATE TABLE mixed AS SELECT (i % 3)::INTEGER g, (i % 100)::DECIMAL(15,2) narrow, "
+    "9999999999999999.99::DECIMAL(18,2) wide FROM range(30) r(i);");
+  // v - w is DECIMAL(19,4) and v::DECIMAL(38,0) * scale is DECIMAL(38,0): computed 128-bit inputs.
+  run_ok(
+    "CREATE TABLE near8 AS SELECT 0::INTEGER g, 99999999999999.9999::DECIMAL(18,4) v, "
+    "-99999999999999.9999::DECIMAL(18,4) w FROM range(8) r(i);");
+  run_ok(
+    "CREATE TABLE beyond AS SELECT (i % 2)::INTEGER g, (100000000000000000 + i)::DECIMAL(18,0) v, "
+    "1000000000000::DECIMAL(18,0) scale FROM range(8) r(i);");
+  run_ok(
+    "CREATE TABLE eqn AS SELECT (i % 4)::INTEGER g, "
+    "CASE WHEN i % 4 = 3 OR i % 5 = 0 THEN NULL ELSE 626554.3479 END::DECIMAL(18,4) v "
+    "FROM range(40) r(i);");
+  run_ok("CHECKPOINT;");
+
+  for (auto const* query : {
+         "SELECT g, sum(v) s, avg(v) a, count(v) c FROM d32 GROUP BY g;",
+         "SELECT avg(v) a, sum(v) s FROM d32;",
+         "SELECT g, sum(v) s, avg(v) a FROM d64 GROUP BY g;",
+         "SELECT g, sum(narrow) sn, min(narrow) mn, sum(wide) sw, max(wide) mw, "
+         "sum(narrow * 2) se FROM mixed GROUP BY g ORDER BY g;",
+         "SELECT g, sum(v - w) s, min(v - w) mn FROM near8 GROUP BY g ORDER BY g;",
+         "SELECT g, sum(v::DECIMAL(38,0) * scale) s, max(v::DECIMAL(38,0) * scale) mx FROM beyond "
+         "GROUP BY g ORDER BY g;",
+         "SELECT a FROM (SELECT g, avg(v) a FROM eqn GROUP BY g) GROUP BY a;",
+       }) {
+    require_cpu_result_types(*this, query);
+  }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - DECIMAL to integer casts",
+                 "[integration][gpu_execution][result_types]")
+{
+  run_ok(
+    "CREATE TABLE dec_cast AS SELECT id, v::DECIMAL(9,2) AS d9, v::DECIMAL(18,2) AS d18 "
+    "FROM (VALUES (1,1.49), (2,1.50), (3,1.51), (4,-1.49), (5,-1.50), (6,-1.51), "
+    "(7,0.49), (8,0.50), (9,-0.49), (10,-0.50), (11,NULL), (12,0.00)) t(id,v);");
+  run_ok("CHECKPOINT;");
+
+  for (auto const* target : {"TINYINT", "BIGINT", "HUGEINT"}) {
+    require_cpu_result_types(*this,
+                             "SELECT id, CAST(d9 AS " + std::string(target) + ") FROM dec_cast;");
+  }
+  for (auto const* target : {"UTINYINT", "UBIGINT", "UHUGEINT"}) {
+    require_cpu_result_types(
+      *this, "SELECT id, TRY_CAST(d18 AS " + std::string(target) + ") FROM dec_cast;");
+  }
+  require_cpu_result_types(*this,
+                           "SELECT d18::INTEGER k, SUM(d9::BIGINT) FROM dec_cast GROUP BY k;");
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - integer to VARCHAR casts and checked division",
+                 "[integration][gpu_execution][result_types]")
+{
+  run_ok(
+    "CREATE TABLE integer_strings(id INTEGER, category INTEGER, s8 TINYINT, s16 SMALLINT, "
+    "s64 BIGINT, u8 UTINYINT, u16 USMALLINT, u32 UINTEGER, u64 UBIGINT)");
+  run_ok(
+    "INSERT INTO integer_strings VALUES "
+    "(50,1,-128,-32768,-9223372036854775808,0,0,0,0),"
+    "(51,9,127,32767,9223372036854775807,255,65535,4294967295,18446744073709551615),"
+    "(54,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)");
+  run_ok(
+    "CREATE TABLE div_t AS SELECT id::INTEGER id, a::BIGINT a, b::BIGINT b FROM (VALUES "
+    "(0, 12, 3), (1, -12, 5), (2, 7, -3), (3, NULL, 0), (4, 9, NULL), (5, 0, -1)) t(id, a, b);");
+  run_ok("CHECKPOINT;");
+
+  require_cpu_result_types(
+    *this,
+    "SELECT id::VARCHAR, category::VARCHAR, s8::VARCHAR, s16::VARCHAR, "
+    "s64::VARCHAR, u8::VARCHAR, u16::VARCHAR, u32::VARCHAR, u64::VARCHAR FROM integer_strings");
+  for (auto const* type : {"TINYINT", "HUGEINT", "FLOAT"}) {
+    auto const a = "a::" + std::string(type);
+    auto const b = "b::" + std::string(type);
+    require_cpu_result_types(
+      *this, "SELECT id, " + a + " // " + b + " q, " + a + " % " + b + " r FROM div_t");
+  }
+  for (auto const* type : {"DECIMAL(9,2)", "DECIMAL(38,2)"}) {
+    require_cpu_result_types(
+      *this, "SELECT id, a::" + std::string(type) + " % b::" + type + " r FROM div_t");
+  }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - round, abs and unary minus keep the input type",
+                 "[integration][gpu_execution][result_types]")
+{
+  run_ok(
+    "CREATE TABLE round_t AS SELECT id, d, TRY_CAST(d AS FLOAT) AS f FROM ("
+    " SELECT row_number() OVER () AS id, d FROM (VALUES"
+    " (2.675::DOUBLE), (-2.675), (0.5), (123456.789), (NULL)) v(d));");
+  run_ok(
+    "CREATE TABLE abs_t AS SELECT id, CAST((id % 200) - 100 AS TINYINT) AS i8,"
+    " CAST(((id * 7919) % 200000 - 100000) / 100.0 AS DECIMAL(9, 2)) AS dec9,"
+    " CAST(((id * 7919) % 200000 - 100000) / 100.0 AS DECIMAL(18, 4)) AS dec18"
+    " FROM range(1, 201) t(id);");
+  run_ok(
+    "CREATE TABLE abs_max AS SELECT * FROM (VALUES (CAST(255 AS UTINYINT), CAST(65535 AS "
+    "USMALLINT),"
+    " CAST(4294967295 AS UINTEGER), CAST(18446744073709551615 AS UBIGINT)),"
+    " (NULL, NULL, NULL, NULL)) v(u8, u16, u32, u64);");
+  run_ok(
+    "CREATE TABLE neg_t AS SELECT id, t::TINYINT AS t, s::SMALLINT AS s, i::INTEGER AS i,"
+    " b::BIGINT AS b, f::FLOAT AS f, d::DOUBLE AS d,"
+    " d9::DECIMAL(9, 2) AS d9, d18::DECIMAL(18, 4) AS d18, k::INTEGER AS k FROM ("
+    " SELECT * FROM (VALUES"
+    " (1, 5, 300, 7, -5, 2.5, 2.5, 1234.56, 12345678901234.5678, 3),"
+    " (2, -7, -300, -3, 9, '-0.0', '-0.0', -0.01, -0.0001, -4),"
+    " (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
+    ") v(id, t, s, i, b, f, d, d9, d18, k)"
+    " UNION ALL SELECT 100 + n, n % 100 - 50, n % 20000 - 10000, n * 7919 % 100003 - 50000,"
+    " n * 104729 - 2000000, n / 7.0 - 300, n / 3.0 - 1000,"
+    " (n * 13 % 200001 - 100000) * 0.01, (n * 104729 - 2000000) * 0.0001, n % 7 - 3"
+    " FROM range(50) r(n));");
+  run_ok("CHECKPOINT;");
+
+  for (auto const* column : {"d", "f"}) {
+    require_cpu_result_types(*this,
+                             std::string("SELECT id, round(") + column + ", 2) AS r FROM round_t");
+  }
+  // DECIMAL128 columns of a native table do not scan on the GPU, so that width comes from a cast.
+  for (auto const* column : {"i8", "dec9", "CAST(dec18 AS DECIMAL(38, 4))"}) {
+    require_cpu_result_types(*this, std::string("SELECT id, abs(") + column + ") AS a FROM abs_t");
+  }
+  require_cpu_result_types(*this, "SELECT abs(u8), abs(u16), abs(u32), abs(u64) FROM abs_max");
+  for (auto const* column : {"t", "f", "d9"}) {
+    require_cpu_result_types(*this, std::string("SELECT id, -") + column + " AS n FROM neg_t");
+  }
+  require_cpu_result_types(
+    *this, "SELECT id, -(i * k) AS a, - -i AS b, -(-d18) AS c, -d9 + d9 AS z FROM neg_t");
+  require_cpu_result_types(
+    *this,
+    "SELECT sum(-i), sum(-b), sum(-d18), min(-d), max(-s), count(-t) FROM neg_t WHERE id >= 100");
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - date and timestamp extraction is BIGINT",
+                 "[integration][gpu_execution][result_types]")
+{
+  auto const strategy = GENERATE(sirius::test::each_expression_evaluator_strategy());
+  CAPTURE(strategy);
+  run_ok("CREATE TABLE timestamps (id BIGINT, d DATE, t TIMESTAMP)");
+  run_ok(
+    "INSERT INTO timestamps VALUES "
+    "(0, '1994-12-31', '1994-01-01 00:00:00'), "
+    "(1, '1995-01-01', '1995-02-02 01:01:01'), "
+    "(2, '1996-12-31', '1996-03-03 02:02:02'), "
+    "(3, '1997-01-01', '1997-04-04 03:03:03'), "
+    "(4, NULL, NULL)");
+  run_ok("CHECKPOINT");
+  sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
+
+  // Issue #2292: the extracted column must be BIGINT before it reaches the BETWEEN comparisons or
+  // the CASE branch, not just at the result boundary.
+  for (auto const* query : {
+         "SELECT id, millisecond(t), microsecond(t) FROM timestamps",
+         "SELECT id, millisecond(t) * 1000 + microsecond(t), microsecond(t) + 1 FROM timestamps",
+         "SELECT id, CASE WHEN extract(year FROM d) BETWEEN 1995 AND 1996 "
+         "THEN extract(year FROM d) ELSE NULL END FROM timestamps",
+         "SELECT id, CASE WHEN id BETWEEN 1 AND 2 THEN extract(year FROM d) ELSE NULL END "
+         "FROM timestamps",
+         "SELECT id, extract(hour FROM t) FROM timestamps WHERE extract(hour FROM t) BETWEEN 1 AND "
+         "2",
+       }) {
+    auto const types = require_cpu_result_types(*this, query);
+    REQUIRE(types == std::vector<std::string>(types.size(), "BIGINT"));
+  }
+}
