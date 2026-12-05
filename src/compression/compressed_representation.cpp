@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace sirius {
@@ -74,7 +75,7 @@ void add_device_to_pinned_blocks(
     const std::size_t chunk = std::min(size - copied, bs - d_off);
     batch.add(dst.at(d_idx).data() + d_off, src + copied, chunk);
     copied += chunk;
-    d_off  = 0;
+    d_off = 0;
     ++d_idx;
   }
 }
@@ -94,7 +95,7 @@ void add_pinned_blocks_to_device(
     const std::size_t chunk = std::min(size - copied, bs - s_off);
     batch.add(dst + copied, src.at(s_idx).data() + s_off, chunk);
     copied += chunk;
-    s_off  = 0;
+    s_off = 0;
     ++s_idx;
   }
 }
@@ -122,6 +123,58 @@ void copy_pinned_blocks_to_device(
       ++s_idx;
       s_off = 0;
     }
+  }
+}
+
+void add_pinned_payload_to_device(cuda::device_copy_batch& batch,
+                                  pinned_compressed_blob const& blob,
+                                  std::uint64_t offset,
+                                  void* dst_device,
+                                  std::size_t size)
+{
+  auto* dst = static_cast<std::byte*>(dst_device);
+  while (size > 0) {
+    // The part holding `offset`: the last one starting at or before it.
+    auto const* part    = &blob.payload;
+    std::uint64_t start = 0;
+    std::uint64_t end =
+      blob.more_payload.empty() ? blob.payload_bytes : blob.more_payload.front().first;
+    for (std::size_t k = 0; k < blob.more_payload.size(); ++k) {
+      if (blob.more_payload[k].first > offset) { break; }
+      part  = &blob.more_payload[k].second;
+      start = blob.more_payload[k].first;
+      end = k + 1 < blob.more_payload.size() ? blob.more_payload[k + 1].first : blob.payload_bytes;
+    }
+    if (*part == nullptr || offset >= end) {
+      throw std::out_of_range("pinned payload has no bytes at offset " + std::to_string(offset));
+    }
+    auto const chunk = std::min<std::uint64_t>(size, end - offset);
+    add_pinned_blocks_to_device(batch, **part, offset - start, dst, chunk);
+    offset += chunk;
+    dst += chunk;
+    size -= chunk;
+  }
+}
+
+void for_each_pinned_payload_span(
+  pinned_compressed_blob const& blob,
+  std::function<void(std::byte const* data, std::size_t size)> const& fn)
+{
+  auto const emit = [&](auto const& part, std::uint64_t bytes) {
+    if (part == nullptr) { return; }
+    std::size_t const block_size = part->block_size();
+    for (std::size_t block = 0; bytes > 0; ++block) {
+      auto const n = std::min<std::uint64_t>(block_size, bytes);
+      fn(part->at(block).data(), n);
+      bytes -= n;
+    }
+  };
+  emit(blob.payload,
+       blob.more_payload.empty() ? blob.payload_bytes : blob.more_payload.front().first);
+  for (std::size_t k = 0; k < blob.more_payload.size(); ++k) {
+    auto const end =
+      k + 1 < blob.more_payload.size() ? blob.more_payload[k + 1].first : blob.payload_bytes;
+    emit(blob.more_payload[k].second, end - blob.more_payload[k].first);
   }
 }
 

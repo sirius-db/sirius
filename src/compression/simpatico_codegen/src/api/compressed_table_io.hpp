@@ -112,6 +112,31 @@ std::string build_compressed_table_header(compressed_table const& table,
                                           std::uint64_t& out_payload_bytes,
                                           ::cuda::stream_ref stream = cudf::get_default_stream());
 
+/// One column's record of an .hpln header, built while the column's buffers are alive so that
+/// they can be staged out and released before the header is assembled.
+struct compressed_column_record {
+  std::vector<std::uint8_t> bytes;
+  /// Positions in @c bytes of the payload offsets, which count from the column's first buffer.
+  std::vector<std::size_t> offset_fields;
+  /// The column's payload buffers, at offsets counted from its first; column_index is unset.
+  std::vector<payload_buffer_ref> buffers;
+  std::uint64_t payload_bytes = 0;
+};
+
+/// Build @p column's header record into @p out. Returns an empty string on success.
+std::string build_compressed_column_record(compressed_column const& column,
+                                           compressed_column_record& out,
+                                           ::cuda::stream_ref stream = cudf::get_default_stream());
+
+/// The .hpln header of a table whose columns, in order, have @p records, with the columns'
+/// payloads laid out one after another: what build_compressed_table_header builds for the
+/// table. @p out_buffers receives every buffer at its offset in that layout, and
+/// @p out_payload_bytes the payload's size. Reads no device memory.
+std::vector<std::uint8_t> assemble_compressed_table_header(
+  std::span<compressed_column_record const> records,
+  std::vector<payload_buffer_ref>& out_buffers,
+  std::uint64_t& out_payload_bytes);
+
 /// Copies @p size bytes of the external payload at logical @p offset into the
 /// pre-allocated device buffer @p dst_device, enqueued on @p stream.
 using payload_fetch_fn = std::function<void(
