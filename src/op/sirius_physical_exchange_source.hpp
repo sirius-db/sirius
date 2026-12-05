@@ -60,6 +60,17 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
                                   exchange::stream_id stream,
                                   std::set<exchange::worker_t> senders,
                                   bool ordered);
+
+  /// For a plan whose host says how many workers send on @p stream but not which: a batch from any
+  /// worker is taken, and the stream ends once @p sender_count workers have ended it.
+  [[nodiscard]] static std::unique_ptr<sirius_physical_exchange_source> with_sender_count(
+    duckdb::vector<sirius::logical_type> types,
+    std::size_t estimated_cardinality,
+    std::shared_ptr<exchange::exchange_service> service,
+    exchange::stream_id stream,
+    std::size_t sender_count,
+    bool ordered);
+
   ~sirius_physical_exchange_source() override;
 
   [[nodiscard]] exchange::stream_id stream() const noexcept { return _stream; }
@@ -110,6 +121,12 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
  private:
   struct state;
   struct receiver;
+
+  sirius_physical_exchange_source(duckdb::vector<sirius::logical_type> types,
+                                  std::size_t estimated_cardinality,
+                                  std::shared_ptr<exchange::exchange_service> service,
+                                  exchange::stream_id stream,
+                                  std::shared_ptr<state> state);
 
   /// Unordered: queues arrivals in the port's repository from now on. Under the state mutex.
   void bind_repository();
