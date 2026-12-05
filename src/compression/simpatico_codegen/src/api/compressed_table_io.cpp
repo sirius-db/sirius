@@ -268,6 +268,7 @@ static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_r
 static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
   leaf_desc const& ld,
   leaf_buffer_fill const& fill,
+  std::function<void()> const& flush,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   rmm::device_async_resource_ref leaf_mr,
@@ -339,6 +340,8 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
     names.push_back(bufs[i].name);
     cols.push_back(make_col(i));
   }
+  // A codec's rep may read its buffers while it is built.
+  flush();
   return reconstruct_representation(
     std::string(cname), names, std::move(cols), stream, mr, err, ld.meta);
 }
@@ -693,6 +696,7 @@ static std::string derive_dictionary_key_width_hints(PlanTree& tree, ::cuda::str
 // `recs` is consumed (plan trees are moved into the result).
 static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
                                                  payload_fetch_fn const& fetch,
+                                                 payload_flush_fn const& flush_fetches,
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr,
                                                  rmm::device_async_resource_ref leaf_mr,
@@ -704,6 +708,9 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
     return {};
   };
 
+  std::function<void()> const flush = [&] {
+    if (flush_fetches) flush_fetches(stream);
+  };
   compressed_table result;
   result.columns.resize(recs.size());
 
@@ -751,7 +758,7 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
       };
 
       std::string rep_err;
-      auto rep = rep_from_leaf_desc(ld, fill, stream, mr, leaf_mr, &rep_err);
+      auto rep = rep_from_leaf_desc(ld, fill, flush, stream, mr, leaf_mr, &rep_err);
       if (!rep) return fail("rep_from_leaf_desc (col " + std::to_string(ci) + "): " + rep_err);
 
       PlanNode& node = nodes[ld.node_index];
@@ -770,12 +777,14 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
     } catch (std::invalid_argument const& error) {
       return fail(std::string{error.what()} + " in col " + std::to_string(ci));
     }
+    flush();
     if (auto message = derive_dictionary_key_width_hints(*plan_tree, stream); !message.empty()) {
       return fail(message + " in col " + std::to_string(ci));
     }
     out_col.plan_tree = std::move(plan_tree);
   }
 
+  flush();
   return result;
 }
 
@@ -872,7 +881,7 @@ compressed_table read_compressed_table(std::string const& path,
     cudaMemcpyAsync(dst, payload_base + off, sz, cudaMemcpyHostToDevice, s.get());
   };
 
-  return reconstruct_from_records(col_records, fetch, stream, mr, /*leaf_mr=*/mr, error_out);
+  return reconstruct_from_records(col_records, fetch, {}, stream, mr, /*leaf_mr=*/mr, error_out);
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,7 +1052,8 @@ compressed_table read_compressed_table_from_memory(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   std::string* error_out,
-  std::optional<rmm::device_async_resource_ref> leaf_mr)
+  std::optional<rmm::device_async_resource_ref> leaf_mr,
+  payload_flush_fn const& flush)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory]"};
   Reader r{header.data(), header.size()};
@@ -1051,7 +1061,8 @@ compressed_table read_compressed_table_from_memory(
   if (!parse_hpln_header(r, col_records, error_out)) return {};
   // Leaf (enumerated) buffers come from leaf_mr when supplied, so a caller can place
   // them in a dedicated slab/arena; codec decode scratch always comes from mr.
-  return reconstruct_from_records(col_records, fetch, stream, mr, leaf_mr.value_or(mr), error_out);
+  return reconstruct_from_records(
+    col_records, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out);
 }
 
 compressed_table read_compressed_table_subset_from_memory(
@@ -1060,7 +1071,8 @@ compressed_table read_compressed_table_subset_from_memory(
   std::span<const std::size_t> selected_columns,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
-  std::string* error_out)
+  std::string* error_out,
+  payload_flush_fn const& flush)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory,subset]"};
   Reader r{header.data(), header.size()};
@@ -1094,7 +1106,7 @@ compressed_table read_compressed_table_subset_from_memory(
     if (!parse_hpln_header(duplicate_reader, duplicate_records, error_out)) return {};
     selected.push_back(std::move(duplicate_records[idx]));
   }
-  return reconstruct_from_records(selected, fetch, stream, mr, /*leaf_mr=*/mr, error_out);
+  return reconstruct_from_records(selected, fetch, flush, stream, mr, /*leaf_mr=*/mr, error_out);
 }
 
 }  // namespace simpatico

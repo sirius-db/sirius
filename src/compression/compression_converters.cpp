@@ -28,6 +28,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
@@ -151,7 +152,8 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
   decompression_pushdown_scan const* scan,
   decode_visibility_mask const& keep_mask,
   const cucascade::memory::memory_space& space,
-  ::cuda::stream_ref stream)
+  ::cuda::stream_ref stream,
+  simpatico::payload_flush_fn const& flush = {})
 {
   // Reconstruct only the requested columns. read_compressed_table_subset_from_memory
   // fetches just those columns' payload buffers, so serving a projection of a wide
@@ -167,9 +169,15 @@ std::unique_ptr<cucascade::idata_representation> reconstruct_and_decompress_to_g
           *selected_indices,
           stream,
           rmm::mr::get_current_device_resource_ref(),
-          &read_error)
-      : simpatico::read_compressed_table_from_memory(
-          header, fetch, stream, rmm::mr::get_current_device_resource_ref(), &read_error);
+          &read_error,
+          flush)
+      : simpatico::read_compressed_table_from_memory(header,
+                                                     fetch,
+                                                     stream,
+                                                     rmm::mr::get_current_device_resource_ref(),
+                                                     &read_error,
+                                                     std::nullopt,
+                                                     flush);
   if (!read_error.empty()) {
     throw std::runtime_error("[compression_converters] reconstruct failed: " + read_error);
   }
@@ -210,12 +218,18 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
   auto const& space = gpu_decode_space(target_memory_space, "host-to-GPU decompression", stream);
 
   // Pull each compressed leaf buffer straight from the pinned host payload into
-  // device memory (block-aware, since the payload is a multi-block allocation).
+  // device memory (block-aware, since the payload is a multi-block allocation), as
+  // one batch of copies per flush.
   auto const& payload = rep.payload();
+  cuda::device_copy_batch copies;
   simpatico::payload_fetch_fn fetch =
-    [&payload](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref s) {
-      copy_pinned_blocks_to_device(payload, off, dst, sz, s);
+    [&](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref) {
+      add_pinned_blocks_to_device(copies, payload, off, dst, sz);
     };
+  simpatico::payload_flush_fn flush = [&](::cuda::stream_ref s) {
+    CUDF_CUDA_TRY(copies.enqueue(s));
+    copies.clear();
+  };
 
   return reconstruct_and_decompress_to_gpu(rep.header(),
                                            fetch,
@@ -223,7 +237,8 @@ std::unique_ptr<cucascade::idata_representation> decompress_host_to_gpu(
                                            rep.pushdown_scan().get(),
                                            rep.visibility_mask(),
                                            space,
-                                           stream);
+                                           stream,
+                                           flush);
 }
 
 // compressed_device_representation held by another GPU → GPU.
