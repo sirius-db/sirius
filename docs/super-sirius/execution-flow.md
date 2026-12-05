@@ -23,10 +23,10 @@ DuckDB's optimizer calls one Sirius hook registered via `OptimizerExtension`:
 2. **Post-optimization** (`sirius_optimizer_hook`): Copies the optimized logical plan via `LogicalOperator::Copy()` and stores it on the connection's per-connection state, stamped with the connection's current planning generation.
 
 3. **OnFinalizePrepare** (`SiriusContext::OnFinalizePrepare`): After DuckDB generates its CPU physical plan, this hook:
-   - Retrieves the stored logical plan copy
-   - Calls `sirius_physical_plan_generator::create_plan()` — the single source of truth for GPU support
+   - Retrieves the stored logical plan copy, or plans the SQL again, as a `planning_candidate` (`src/transparent/gpu_plan_validation.hpp`)
+   - Runs `gpu_plan_validation`, which takes the planning permit, calls `sirius_physical_plan_generator::create_plan()` — the single source of truth for GPU support — and checks that the Sirius plan reads what DuckDB's plan reads
    - If successful, stashes DuckDB's CPU physical plan (kept for eligible SELECT runtime fallback) and replaces `prepared.physical_plan` with a `PhysicalSiriusExecution` operator (a DuckDB `PhysicalOperator` subclass)
-   - If `create_plan()` throws (unsupported operator/type), the CPU plan is left in place — plan-time fallback. When `enable_duckdb_fallback` is false the error is surfaced instead of silently running on CPU.
+   - If planning declines (unsupported operator/type, read-view mismatch), `plan_decline_policy` (`src/transparent/plan_decline_policy.hpp`) leaves the CPU plan in place — plan-time fallback. The error is surfaced instead of silently running on CPU when `enable_duckdb_fallback` is false or when the source policy refuses CPU replay (Sirius-owned S3 sources or S3 SQL text, connectors that forbid replay, incomplete source discovery). A runtime-unavailable error falls back only for a local query with fallback enabled whose sources allow CPU replay. From an S3 source or with fallback disabled it surfaces with its own type and message; a connector that forbids replay raises the connector's refusal instead.
 
 4. DuckDB's executor runs `PhysicalSiriusExecution::GetData()`, which delegates to the Sirius GPU engine (Step 3 below).
 
