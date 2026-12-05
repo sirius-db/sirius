@@ -31,6 +31,9 @@ struct worker_calls::calls {
     /// The last statement is submitted, not run to its end: its result is read as a stream.
     bool lazy = false;
     bool done = false;  // under mutex
+    /// Under mutex: whether the worker may still run its statements. A lazy call that returned
+    /// left a result that worker 0 still computes, until the send hands it on.
+    bool running() const { return !done || (lazy && result && !error); }
   };
   explicit calls(std::size_t workers) : each(workers), remaining(workers) {}
   /// Runs the statements of worker @p index, on a thread of its own.
@@ -102,10 +105,11 @@ void worker_calls::canceller::run(duckdb::DatabaseInstance& db,
   try {
     Connection admin{db};
     bool reported = false;
-    while (!self->stop) {
+    // Once at least: worker 0 gets the cancel of a lazy call even if the send ends at once.
+    do {
       {
         std::lock_guard lock{self->shared->mutex};
-        if (self->shared->each[self->index].done) { break; }
+        if (!self->shared->each[self->index].running()) { break; }
       }
       if (self->shared->cancel_sql.empty()) {
         admin.Query("FROM quack_cancel(" + KeywordHelper::WriteQuoted(self->catalog) + ", " +
@@ -119,7 +123,7 @@ void worker_calls::canceller::run(duckdb::DatabaseInstance& db,
                      why.c_str());
       }
       std::this_thread::sleep_for(100ms);
-    }
+    } while (!self->stop);
   } catch (std::exception& e) {  // the send's grace period still bounds the statement
     std::fprintf(
       stderr, "sirius_gateway: the cancel of %s stopped: %s\n", self->catalog.c_str(), e.what());
@@ -137,6 +141,15 @@ worker_calls::worker_calls(duckdb::DatabaseInstance& db,
 }
 
 worker_calls::~worker_calls() = default;
+
+void close_apart(std::shared_ptr<void> result)
+{
+  if (!result) { return; }
+  try {
+    std::thread([result = std::move(result)]() mutable { result.reset(); }).detach();
+  } catch (std::exception&) {  // no thread: closed here, with the thread's function
+  }
+}
 
 run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, chunk_sink& out)
 {
@@ -168,6 +181,9 @@ run_outcome statement_dispatcher::run(query& q, std::vector<worker>& workers, ch
       ran.workers[i].result.reset();
     }
     out.take(std::move(ran.workers[0].result));
+  } else if (out.lazy()) {
+    // Worker 0's result is one that nobody reads.
+    close_apart(std::shared_ptr<duckdb::QueryResult>(std::move(ran.workers[0].result)));
   }
   return ran;
 }
@@ -201,12 +217,16 @@ run_outcome statement_dispatcher::describe(query& q,
   // Worker 0 alone, on its first session: it plans with the settings of the session that the
   // statement then runs on.
   std::vector<std::vector<std::string>> statements(workers.size());
+  // The session holds the query's number meanwhile, so the cancel of that number finds the call.
+  if (!q.settings.number_setting.empty()) {
+    statements[0].push_back("SET " + q.settings.number_setting + " = " + std::to_string(q.number));
+  }
   if (on_cpu) { statements[0].push_back("SET gpu_execution = false"); }
   statements[0].push_back(duckdb::StringUtil::Replace(
     q.settings.describe_sql, "{sql}", KeywordHelper::WriteQuoted(q.sql)));
-  // The cancel is quack_cancel: the call runs no query that a number could name.
   auto limits = q.settings;
-  limits.cancel_sql.clear();
+  limits.cancel_sql =
+    duckdb::StringUtil::Replace(limits.cancel_sql, "{query}", std::to_string(q.number));
   auto ran = calls_.send(workers, statements, limits, &watch, false, q.started);
   if (on_cpu) { restore_gpu(workers, 1, limits, ran); }
   auto const& answer = ran.workers[0];
@@ -228,7 +248,14 @@ void statement_dispatcher::cancel(query const&, std::vector<worker>& workers)
 void worker_calls::cancel(std::vector<worker>& workers)
 {
   std::lock_guard lock{running_mutex_};
+  cancelled_ = true;
   cancel_running(workers);
+}
+
+void worker_calls::forget_cancel()
+{
+  std::lock_guard lock{running_mutex_};
+  cancelled_ = false;
 }
 
 void worker_calls::cancel_running(std::vector<worker>& workers)
@@ -277,6 +304,8 @@ run_outcome worker_calls::send(std::vector<worker>& workers,
   {
     std::lock_guard lock{running_mutex_};
     running_ = shared;
+    // The cancel came when the statement had no calls to stop.
+    if (cancelled_) { cancel_running(workers); }
   }
 
   run_outcome out;
@@ -305,7 +334,7 @@ run_outcome worker_calls::send(std::vector<worker>& workers,
       {
         std::lock_guard lock{shared->mutex};
         for (std::size_t i = 0; i < workers.size(); ++i) {
-          running_at_cancel[i] = !shared->each[i].done;
+          running_at_cancel[i] = shared->each[i].running();
         }
       }
       std::lock_guard lock{running_mutex_};
@@ -317,7 +346,7 @@ run_outcome worker_calls::send(std::vector<worker>& workers,
       std::lock_guard workers_lock{workers_mutex_};
       std::lock_guard lock{shared->mutex};
       for (uint32_t i = 0; i < workers.size(); ++i) {
-        if (shared->each[i].done) { continue; }
+        if (!shared->each[i].running()) { continue; }
         out.killed.push_back(i);
         if (workers[i].pid > 0) { kill(workers[i].pid, SIGKILL); }
       }

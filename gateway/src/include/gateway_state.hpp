@@ -79,11 +79,18 @@ struct worker_spec {
 
 /// A second session on a worker, for the calls that must neither wait for the statement running
 /// on the worker's first session nor end it: a statement that starts on a Quack session ends the
-/// one before it. GPU execution is off on it. Opened by its first call.
+/// one before it. GPU execution is off on it. Opened by its first call. One call runs on it at a
+/// time, on a thread of its own, and the next one waits for it. After a call that got no answer
+/// in its caller's time, the next ones get none at once, until that call returns: a worker that
+/// stays silent keeps one thread.
 struct control_session {
   std::string catalog;
-  /// One call at a time.
-  std::mutex busy;
+  /// Guards the two flags below.
+  std::mutex mutex;
+  std::condition_variable returned;
+  bool calling = false;
+  bool silent  = false;
+  /// The running call's alone.
   std::shared_ptr<duckdb::Connection> connection;
 };
 
@@ -111,8 +118,10 @@ struct worker {
   std::shared_ptr<duckdb::Connection> channel;
   /// That session's Quack connection id, which `quack_cancel` takes.
   std::string session;
-  /// Null until a call needs it, and again after a call that got no answer.
+  /// For health calls, cancels and plan descriptions. Null until a call needs it.
   std::shared_ptr<control_session> control;
+  /// For catalog reads, which must not wait for those, nor those for them.
+  std::shared_ptr<control_session> reads;
 };
 
 /// Worker 0's result of one statement.
@@ -259,32 +268,37 @@ class gateway_state {
   /// @param replay Whether @p q comes from the DDL log, so is neither logged nor recovered.
   /// @throws duckdb::IOException if no workers can run it.
   verdict run_locked(duckdb::ClientContext& context, query& q, bool replay, chunk_sink& out);
-  /// Runs @p sql on worker @p index's second session and waits @p patience for the answer. A call
-  /// that gets none is left to end on its own, and the next call opens a new session.
+  /// Runs @p sql on a second session of worker @p index and waits @p patience for the answer,
+  /// the wait for the session's call before it included. A call that gets none is left to end on
+  /// its own, and keeps the session until it does.
   /// @param why Receives why there is no answer: no such worker, no connection, or no answer in
   ///        time.
+  /// @param session Which of the worker's second sessions.
   /// @return The result, which may hold the worker's error; null if there is no answer.
-  std::unique_ptr<duckdb::QueryResult> control_call(uint32_t index,
-                                                    std::string const& sql,
-                                                    std::chrono::milliseconds patience,
-                                                    std::string& why);
+  std::unique_ptr<duckdb::QueryResult> control_call(
+    uint32_t index,
+    std::string const& sql,
+    std::chrono::milliseconds patience,
+    std::string& why,
+    std::shared_ptr<control_session> worker::* session = &worker::control);
   /// One round of health calls: runs @p sql on every worker's second session, and keeps each
   /// answer for status(): whether the worker answered, and the `query` column if the answer has
   /// one.
   /// @param patience How long one call waits.
   /// @param lost_after A worker that cannot be reached, or has given no answer for this long, is
   ///        lost: the cluster fails, and the statement that runs is cancelled as one that lost a
-  ///        worker. 0 only reports.
+  ///        worker. So is a registered worker whose answer has a `boot_id` column with another
+  ///        value than the process that joined: its launcher restarted it. 0 only reports.
   void check_workers(std::string const& sql,
                      std::chrono::milliseconds patience,
                      std::chrono::seconds lost_after);
   /// Whether a round of health calls found worker @p index lost since the workers started.
   bool lost(uint32_t index);
-  /// Answers a catalog read from worker 0's second session, without the turn. The workers'
+  /// Answers a catalog read from a second session of worker 0, without the turn. The workers'
   /// catalogs are the same, but that session is not the one statements run on: it has neither
   /// their temporary objects nor the settings and variables they set.
-  /// @return Null if the workers are not ready or worker 0 does not answer: the read then takes
-  ///         the turn like any statement.
+  /// @return Null if the workers are not ready, still replay the DDL log after a start, or worker
+  ///         0 does not answer: the read then takes the turn like any statement.
   std::shared_ptr<worker_result> read_catalog(duckdb::ClientContext& context,
                                               std::string const& sql);
   /// What an error means that came while worker 0's result was read, after every worker had
@@ -429,6 +443,8 @@ class gateway_state {
   std::vector<worker> test_servers_;
   start_options options_;
   cluster_state state_ = cluster_state::stopped;
+  /// The workers replay the DDL log after a start: their catalog is not whole yet.
+  bool replaying_ = false;
   /// Whether a statement with no workers running starts the registered ones itself; an explicit
   /// sirius_gateway_start or sirius_gateway_stop clears it.
   bool auto_start_ = true;
@@ -465,6 +481,8 @@ void refuse_several_statements(std::string const& sql);
 /// Whether a fresh worker must see the effect of @p sql again: everything but a read. Parse only;
 /// a text that does not parse changes nothing.
 bool changes_state(std::string const& sql);
+/// Whether @p sql is one EXPLAIN that runs nothing: any but an EXPLAIN ANALYZE.
+bool explains_only(std::string const& sql);
 /// Whether @p sql only reads the catalog: SELECTs that write nothing and whose every source, at
 /// any depth, is a `duckdb_*()`, `pragma_*()` or `sirius_worker_info()` table function or one of
 /// the statement's CTEs. Quack sends such reads on every client's ATTACH. @p touches is set when

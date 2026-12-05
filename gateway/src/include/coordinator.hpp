@@ -70,6 +70,10 @@ class chunk_sink {
   virtual bool closed() = 0;
 };
 
+/// Closes a result that was not read to its end, which asks its worker to cancel it, on a thread
+/// of its own: a worker that does not answer must hold neither the caller nor the turn.
+void close_apart(std::shared_ptr<void> result);
+
 /// Reads the whole result as it takes it, for a statement that runs at bind time; closed once
 /// the client interrupts.
 class client_sink final : public chunk_sink {
@@ -102,7 +106,8 @@ class worker_calls {
   /// is closed or the timeout passes, no worker starts another statement, and the cancel is sent
   /// every 100 ms to each worker still running: @p settings' cancel statement on the worker's
   /// second session, or quack_cancel if it has none. A worker still running after the grace
-  /// period is killed, and a call still stuck after that is abandoned.
+  /// period is killed, and a call still stuck after that is abandoned. Worker 0 counts as running
+  /// while it computes a lazy result.
   /// @param watch The client's sink, or null for calls that no client can cancel.
   /// @param lazy Worker 0's last statement is submitted, and its result left to read as a stream.
   /// @param started When the timeout started to count, for calls that share one with earlier ones.
@@ -113,8 +118,11 @@ class worker_calls {
     chunk_sink* watch,
     bool lazy                                     = false,
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now());
-  /// Starts the cancel of the send in progress, if there is one; it then returns as cancelled.
+  /// Starts the cancel of the send in progress, which then returns as cancelled, and of each
+  /// send that follows, until forget_cancel(): a statement is cancelled between its sends too.
   void cancel(std::vector<worker>& workers);
+  /// At the start and the end of a statement's span on the workers: a cancel is of that span.
+  void forget_cancel();
 
  private:
   struct calls;
@@ -125,10 +133,12 @@ class worker_calls {
   duckdb::DatabaseInstance& db_;
   std::mutex& workers_mutex_;
   second_session control_;
-  /// Guards the two fields below, which cancel() reads from another thread.
+  /// Guards the three fields below, which cancel() reads from another thread.
   std::mutex running_mutex_;
   /// The calls of the send in progress, or null.
   std::shared_ptr<calls> running_;
+  /// Set by cancel(): the next send is cancelled as it starts.
+  bool cancelled_ = false;
   std::vector<std::shared_ptr<canceller>> cancelling_;
 };
 
@@ -161,8 +171,7 @@ class statement_dispatcher final : public dispatcher {
   explicit statement_dispatcher(worker_calls& calls) : calls_(calls) {}
 
   /// Asks worker 0 how it plans @p q, with @p q's describe statement on the session that
-  /// statements run on. It is cancelled as a run is, with quack_cancel: the call is no query
-  /// that a number names.
+  /// statements run on, which holds @p q's number meanwhile: the call is cancelled as a run is.
   run_outcome describe(query& q,
                        std::vector<worker>& workers,
                        chunk_sink& watch,
@@ -251,7 +260,9 @@ class coordinator {
   static planned_query plan(bound_statement bound, std::string const& sql);
 
   /// The monitor's thread: every `sirius_gateway_health_interval` seconds, one round of health
-  /// calls on the workers' second sessions. It starts with the first statement.
+  /// calls on the workers' second sessions; every second, it ends the result in `reading_` if
+  /// that lost worker 0 or is open past its statement's deadline. It starts with the first
+  /// statement.
   void watch();
 
   gateway_state& gateway_;
@@ -260,6 +271,10 @@ class coordinator {
   std::condition_variable monitor_wake_;
   bool stopping_ = false;
   std::thread monitor_;
+  /// Guards reading_, and keeps its statement alive for the monitor.
+  std::mutex reading_mutex_;
+  /// The read that holds the turn while its client reads the result, or null.
+  accepted* reading_ = nullptr;
   std::mutex mutex_;
   std::uint64_t arrivals_ = 0;
   std::map<std::uint64_t, query_status> live_;
