@@ -21,6 +21,8 @@
 #include <cuda/stream_ref>
 
 #include <chrono>
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -36,13 +38,76 @@ namespace sirius::exchange {
 class exchange_service;
 
 /**
+ * @brief An all-gather that does not wait: this worker's table goes out when this is made, and the
+ * other workers' are kept as they arrive.
+ *
+ * Every worker makes one with the same stream id. Meant for small tables, such as sort samples;
+ * this worker's is queued without waiting for room under transport::options::max_queued_bytes.
+ * Destroying it stops the stream on this worker: what arrives afterwards is dropped.
+ */
+class pending_all_gather {
+ public:
+  /// No limit on how long the other workers may take.
+  static constexpr std::chrono::milliseconds no_timeout = std::chrono::milliseconds::max();
+
+  /**
+   * @param mine This worker's table, on the GPU; null or empty to contribute nothing.
+   * @param on_complete Called each time complete() may have turned true, from any thread and
+   * possibly before this constructor returns. It must not call into exchange_service.
+   * @param timeout How long the other workers have to send theirs. Once it has passed with a worker
+   * missing, the gather is complete() with all_gather()'s timeout error. No thread waits for
+   * that: the transport's engine thread watches the clock.
+   * @throws the exchange's error; the stream is then left detached.
+   */
+  pending_all_gather(exchange_service& service,
+                     stream_id stream,
+                     std::shared_ptr<cucascade::data_batch> mine,
+                     std::function<void()> on_complete = {},
+                     std::chrono::milliseconds timeout = no_timeout);
+  ~pending_all_gather();
+  pending_all_gather(pending_all_gather const&)            = delete;
+  pending_all_gather& operator=(pending_all_gather const&) = delete;
+
+  /// Every worker's table has arrived, or the gather has failed: tables() will not wait.
+  [[nodiscard]] bool complete() const;
+
+  /// Waits for complete(). Never on the transport's engine thread, which delivers the tables.
+  /// @return false after @p timeout.
+  [[nodiscard]] bool wait(std::chrono::milliseconds timeout) const;
+
+  /// Workers that have sent all they will.
+  [[nodiscard]] std::size_t arrived() const;
+
+  /**
+   * @brief One entry per worker, in worker order, on the GPU; null for a worker that contributed
+   * nothing.
+   *
+   * The tables stay held, so a caller that fails afterwards can ask again. Tables copied back
+   * from host are ordered on @p cuda_stream.
+   *
+   * @param gpu Where tables that landed elsewhere are brought before they are returned.
+   * @throws the exchange's error, or sirius::internal_exception before complete().
+   */
+  [[nodiscard]] std::vector<std::shared_ptr<cucascade::data_batch>> tables(
+    cucascade::memory::memory_space& gpu, ::cuda::stream_ref cuda_stream) const;
+
+ private:
+  struct collector;
+
+  exchange_service* _service;
+  stream_id _stream;
+  std::shared_ptr<collector> _collector;
+};
+
+/**
  * @brief Every worker contributes one small table on @p stream; each gets all of them.
  *
  * Blocks until every worker's table has arrived, so every worker must call it with the same stream
- * id. Meant for small tables, such as sort samples and filters; they are queued without waiting
- * for room under transport::options::max_queued_bytes. Never call it on the transport's
- * engine thread (e.g. from an inbound callback or a finalize it triggers): that thread delivers
- * the tables this waits for. Tables copied back from host are ordered on @p cuda_stream.
+ * id. Meant for small tables, such as filters; they are queued without waiting for room under
+ * transport::options::max_queued_bytes. Never call it on the transport's engine thread (e.g. from
+ * an inbound callback or a finalize it triggers): that thread delivers the tables this waits for.
+ * A pipeline task uses pending_all_gather instead, so that no worker thread waits. Tables copied
+ * back from host are ordered on @p cuda_stream.
  *
  * @param mine This worker's table, on the GPU; null or empty to contribute nothing.
  * @param gpu Where tables that landed elsewhere are brought before they are returned.

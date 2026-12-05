@@ -400,6 +400,41 @@ TEST_CASE("an exchange source hints READY with data, waits while open, ends when
   CHECK_FALSE(source.get_next_task_hint().has_value());
 }
 
+TEST_CASE("an exchange source held by a gate keeps what arrives until the gate opens",
+          "[exchange][operators]")
+{
+  workers c(1);
+  sirius_physical_exchange_source source(key_value_types(), 0, c.all[0].service, 14, {0}, false);
+  sirius_physical_exchange_sink sink(
+    key_value_types(), 0, c.all[0].service, 14, exchange_spec{.routing = mode::broadcast});
+  bool open = false;
+  source.hold_until([&open] { return open; });
+
+  // The batch has arrived and its stream has ended: nothing is handed out, and nothing is lost.
+  sink_batch(sink, key_value_batch(0, 0));
+  sink.finalize_operator();
+  CHECK_FALSE(source.get_next_task_hint().has_value());
+  CHECK(source.get_next_task_input_data() == nullptr);
+  CHECK_FALSE(source.all_ports_empty());
+
+  open      = true;
+  auto hint = source.get_next_task_hint();
+  REQUIRE(hint.has_value());
+  CHECK(hint->hint == sirius::op::TaskCreationHint::READY);
+  REQUIRE(source.get_next_task_input_data() != nullptr);
+  CHECK(source.all_ports_empty());
+
+  // A failed exchange is not held back.
+  stream_id const aborted = sirius::exchange::make_stream_id(5, 1);
+  sirius_physical_exchange_source held(key_value_types(), 0, c.all[0].service, aborted, {0}, false);
+  held.hold_until([] { return false; });
+  c.all[0].service->abort(sirius::exchange::query_of(aborted), "injected failure");
+  hint = held.get_next_task_hint();
+  REQUIRE(hint.has_value());
+  CHECK(hint->hint == sirius::op::TaskCreationHint::READY);
+  CHECK_THROWS(held.get_next_task_input_data());
+}
+
 TEST_CASE("a stream that brings nothing hands on one empty batch, unless nothing is sent to it",
           "[exchange][operators]")
 {

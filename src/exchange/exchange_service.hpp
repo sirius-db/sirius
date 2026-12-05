@@ -18,6 +18,7 @@
 
 #include "exchange/transport.hpp"
 
+#include <chrono>
 #include <exception>
 #include <map>
 #include <memory>
@@ -43,6 +44,9 @@ class inbound {
   /// The exchange failed. A batch callback already selected for delivery may still run
   /// concurrently or afterward.
   virtual void on_error(std::exception_ptr error) = 0;
+  /// The time, from the transport's engine thread, about every transport::options::tick_interval
+  /// while attached: for a receiver that gives up at a deadline.
+  virtual void on_tick(std::chrono::steady_clock::time_point /*now*/) {}
 };
 
 /**

@@ -203,6 +203,11 @@ void sirius_physical_exchange_source::set_memory_space(cucascade::memory::memory
   _state->gpu = &gpu;
 }
 
+void sirius_physical_exchange_source::hold_until(std::function<bool()> open)
+{
+  _open = std::move(open);
+}
+
 void sirius_physical_exchange_source::set_pipeline(
   std::shared_ptr<pipeline::sirius_pipeline> pipeline)
 {
@@ -254,12 +259,15 @@ void sirius_physical_exchange_source::bind_repository()
 
 std::optional<task_creation_hint> sirius_physical_exchange_source::get_next_task_hint()
 {
-  bool finished = false;
+  // Before the lock: the gate reads another operator.
+  bool const open = !_open || _open();
+  bool finished   = false;
   {
     std::lock_guard lock{_state->mutex};
     bind_repository();
-    bool const ready = _state->error || !_state->unordered_empty() ||
-                       (_state->all_ended() && !_state->held.empty()) || _state->owes_empty_batch();
+    bool const ready = _state->error || (open && (!_state->unordered_empty() ||
+                                                  (_state->all_ended() && !_state->held.empty()) ||
+                                                  _state->owes_empty_batch()));
     if (ready) { return task_creation_hint{TaskCreationHint::READY, this}; }
     finished = _state->all_ended();
   }
@@ -284,12 +292,15 @@ bool sirius_physical_exchange_source::all_ports_empty()
 
 std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_input_data()
 {
+  // Before the lock: the gate reads another operator.
+  bool const open = !_open || _open();
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
   cucascade::memory::memory_space* empty_on = nullptr;
   {
     std::lock_guard lock{_state->mutex};
     if (_state->error) { std::rethrow_exception(_state->error); }
     bind_repository();
+    if (!open) { return nullptr; }
     if (!_state->queue.empty()) {
       batches.push_back(std::move(_state->queue.front()));
       _state->queue.pop_front();
