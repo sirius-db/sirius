@@ -43,6 +43,15 @@ std::unique_ptr<duckdb::DuckDB> open_sirius_db(char const* path,
                                                std::filesystem::path const& config_path);
 
 /**
+ * @brief Write to @p out a copy of the config @p base that admits @p limit queries at once.
+ *
+ * @return @p out.
+ */
+std::filesystem::path write_config_admitting(std::filesystem::path const& base,
+                                             int limit,
+                                             std::filesystem::path const& out);
+
+/**
  * @brief Shared test environment that holds a single DuckDB instance and SiriusContext.
  *
  * The constructor creates a DuckDB instance with @p config_path, which triggers the extension

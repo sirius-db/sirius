@@ -49,6 +49,9 @@ enum class Transport : std::uint8_t { kAuto, kHttp, kRdma };
 /// Where SigV4 authentication travels: in the URL query (works everywhere AWS does) or in the
 /// `Authorization` header (for gateways that prefer header auth).
 enum class SigningMode : std::uint8_t { kPresigned, kHeader };
+/// How a fragment's exchange output routes its rows to workers (see
+/// Fragment::declare_exchange_output()).
+enum class ExchangeMode : std::uint8_t { kHash, kGather, kBroadcast };
 
 /// Immutable object-store (S3 API) settings of a `Context`: the origin, region, static
 /// credentials, transport, signing form and trust anchor used by every remote read of an
@@ -163,6 +166,21 @@ class SIRIUS_FFI_EXPORT Context {
   /// @throws std::invalid_argument for a malformed prefix (never a value); the set is unchanged.
   void drop_object_store(std::string_view uri_prefix) const;
 
+  /// The host has finished with exchange query `query` on this worker (see
+  /// Fragment::set_exchange_query()), whether it succeeded or was aborted: waits, up to a minute,
+  /// until the exchange holds none of the batches this worker sent for it, then drops what it keeps
+  /// for the query and whatever still arrives for it. Call it once every fragment of the query on
+  /// this worker has returned from run(); no fragment's own end does this, since a later fragment
+  /// of the query may still be to come. Does not wait for a run in progress, and does nothing on
+  /// a context without a connected exchange. Thread-safe.
+  void end_exchange_query(std::uint64_t query);
+
+  /// Fails exchange query `query` on every worker with `reason`: a fragment of it that is running,
+  /// or runs later, fails instead of waiting for rows. A fragment whose run() fails does this
+  /// itself; this is for a failure the host learns of elsewhere. Does not wait for a run in
+  /// progress, and does nothing on a context without a connected exchange. Thread-safe.
+  void abort_exchange_query(std::uint64_t query, const std::string& reason);
+
  private:
   struct Impl;
   explicit Context(std::unique_ptr<Impl> impl);
@@ -172,6 +190,8 @@ class SIRIUS_FFI_EXPORT Context {
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_from_config(
     const std::string& config_path, std::shared_ptr<ObjectStoreConfig> cfg);
+  friend SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_exchange(
+    const std::string& config_path, const std::string& peers, std::uint32_t worker);
 };
 
 /// One plan fragment of a multi-fragment query, executed on this process's [`Context`].
@@ -184,9 +204,23 @@ class SIRIUS_FFI_EXPORT Context {
 /// drain via relay_from or result_to_arrow.
 ///
 /// Any number of fragments may be built before any runs; run them in any order where each
-/// source runs before its receiver's relay_from. build(), run() and Context::execute_substrait
-/// execute one at a time per Context: a concurrent call waits for the one in progress. run() and
-/// destruction may happen on a thread other than build()'s.
+/// source runs before its receiver's relay_from. run() and destruction may happen on a thread
+/// other than build()'s.
+///
+/// Each Fragment has its own connection to the Context's database, so the fragments of one
+/// Context may be made, built and run at the same time on different threads, and beside
+/// Context::execute_substrait. A fragment that reads an exchange input can therefore wait in
+/// run() while the fragment that sends to it is built and run. One Fragment is still one
+/// thread's at a time: its own build() and run() wait for each other.
+///
+/// A run holds one of the engine's query admission permits from its start until it returns;
+/// build() holds none. The limit is `sirius.max_concurrent_queries`, 1 by default, so by default
+/// runs still execute one at a time. To run N fragments at once, configure a limit of N or more,
+/// which requires `per_stream_reservation: false` (the default). A run that finds no permit
+/// waits for one, as a query does. A fragment that waits for its senders keeps its permit, so
+/// with a limit too small to admit those senders too, none of them ever runs.
+/// Context::abort_exchange_query() ends that wait: the receiver fails and gives its permit back,
+/// and each sender fails once it is admitted.
 class SIRIUS_FFI_EXPORT Fragment {
  public:
   ~Fragment();
@@ -233,9 +267,40 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// unsupported type (integer, boolean, varchar, and decimal keys are supported).
   void declare_output_hash_key(std::uint32_t column_index);
 
+  /// The number of the query this fragment is part of, for its exchange edges: the same on every
+  /// worker, for every fragment of the query, from 1 to 2^44 - 1. Required by
+  /// declare_exchange_input() and declare_exchange_output(), and the Context must have been made
+  /// by make_context_with_exchange().
+  /// @throws after build().
+  void set_exchange_query(std::uint64_t query);
+
+  /// Input stream `stream_id` (its columns declared with declare_input_column()) arrives through
+  /// exchange `exchange_id` of the fragment's query, from `sender_count` workers, instead of by
+  /// relay_from() or push_received(). run() waits for every sender to end it. The fragment starts
+  /// to receive in build(): if build() then fails, the rows that arrive before another attempt
+  /// are lost, so abort the query instead of building again.
+  /// @throws after build().
+  void declare_exchange_input(std::uint64_t stream_id,
+                              std::uint32_t exchange_id,
+                              std::uint32_t sender_count);
+
+  /// The fragment's output goes to other workers through exchange `exchange_id` of its query,
+  /// instead of to output streams. kHash: by a hash of `key_columns`, part i of the split to
+  /// `target_workers[i]`. kBroadcast: every row to every worker of `target_workers`. For both,
+  /// empty `target_workers` means every worker. kGather: every row to the one worker in
+  /// `target_workers`.
+  /// @throws after build(), on a second call, on a gather without exactly one target, or from
+  /// build() itself when output streams are declared too, on key columns that do not fit the
+  /// mode or the plan's output, or on targets that are not distinct workers.
+  void declare_exchange_output(std::uint32_t exchange_id,
+                               ExchangeMode mode,
+                               const std::vector<std::uint32_t>& key_columns,
+                               const std::vector<std::uint32_t>& target_workers);
+
   /// Lower and plan `substrait_plan` against the declared streams.
-  /// Creates a view `sirius_stream_<id>` for each declared input stream. A failed build() rolls
-  /// back and leaves the Fragment unbuilt, so it may be called again.
+  /// Creates a temporary view `sirius_stream_<id>` on this fragment's connection for each
+  /// declared input stream, so other fragments may read the same stream id. A failed build()
+  /// rolls back and leaves the Fragment unbuilt, so it may be called again.
   /// @throws if already built, on an unknown input type name, a declared input the plan never
   /// reads, an invalid output partitioning (see declare_output*), or translation/planning
   /// failure.
@@ -308,6 +373,16 @@ SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_from_config(const std::s
 /// engine bring-up failure) and `std::invalid_argument` for a rejected `cfg`.
 SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_from_config(
   const std::string& config_path, std::shared_ptr<ObjectStoreConfig> cfg);
+
+/// Create a [`Context`] that is worker `worker` of a fixed world of engines, configured from the
+/// YAML file at `config_path` (empty = built-in defaults). `peers` is the "host:port" of every
+/// worker's exchange listener, comma-separated in worker order, the same on every worker. With two
+/// or more peers this connects to all of them before it returns, so start every worker's context
+/// together. The context is host-planned: a plan's scans read exactly the files it names, and the
+/// engine adds no exchange of its own.
+/// @throws std::invalid_argument when `worker` is not below the number of peers.
+SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_exchange(
+  const std::string& config_path, const std::string& peers, std::uint32_t worker);
 
 /// Create a [`Fragment`] on `context`. The context must outlive it.
 SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
