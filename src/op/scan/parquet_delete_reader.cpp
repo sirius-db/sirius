@@ -73,22 +73,6 @@ class delete_prefetch_task : public duckdb::AsyncTask {
   std::function<void()> const& check_stop;
 };
 
-class delete_scan_task : public duckdb::BaseExecutorTask {
- public:
-  delete_scan_task(duckdb::TaskExecutor& executor, std::function<void()> run)
-    : BaseExecutorTask(executor), run(std::move(run))
-  {
-  }
-  void ExecuteTask() override
-  {
-    auto execute = std::move(run);
-    execute();
-  }
-  void Cancel() override { run = nullptr; }
-
- private:
-  std::function<void()> run;
-};
 void scan_delete_row_groups(duckdb::ClientContext& context,
                             duckdb::ParquetReader& reader,
                             duckdb::vector<duckdb::LogicalType> const& types,
@@ -168,6 +152,9 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
         if (io.GetResultType() != AsyncResultType::HAVE_MORE_OUTPUT)
           throw IOException("Parquet delete I/O did not complete");
       }
+      // schedule_io's PrepareScan set this index. One claim is one row group, so every batch
+      // below is from it.
+      auto const row_group = state->scan_state.group_index;
       while (true) {
         if (failure.failed.load(std::memory_order_relaxed)) return;
         verify(*state->scan_state.file_handle);
@@ -190,7 +177,7 @@ void scan_delete_row_groups(duckdb::ClientContext& context,
           } while (!admitted.compare_exchange_weak(
             count, count + chunk.size(), std::memory_order_relaxed));
           if (failure.failed.load(std::memory_order_acquire)) return;
-          consume(chunk);
+          consume(chunk, row_group);
         }
         if (status == AsyncResultType::FINISHED) break;
       }

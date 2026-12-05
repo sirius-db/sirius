@@ -39,8 +39,11 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <map>
+#include <numeric>
 #include <set>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -76,10 +79,16 @@ struct delete_fixture {
   }
   void read(parquet_delete_read_options const& options,
             parquet_delete_bind const& bind,
-            std::function<void(duckdb::DataChunk&)> const& consume)
+            parquet_delete_consumer const& consume)
   {
     read_parquet_delete_batches(
       *connection.context, duckdb::OpenFileInfo(path), options, bind, [&] { return consume; });
+  }
+  void read(parquet_delete_read_options const& options,
+            parquet_delete_bind const& bind,
+            std::function<void(duckdb::DataChunk&)> const& consume)
+  {
+    read(options, bind, [&](duckdb::DataChunk& chunk, uint64_t) { consume(chunk); });
   }
 };
 struct worker_rendezvous {
@@ -116,12 +125,14 @@ TEST_CASE("Parquet deletes project reordered columns across row groups", "[parqu
       REQUIRE(columns[0].type == duckdb::LogicalType::BIGINT);
       return std::vector<uint64_t>{1, 0, 2};
     },
-    [&](duckdb::DataChunk& chunk) {
+    [&](duckdb::DataChunk& chunk, uint64_t row_group) {
       ++batches;
       REQUIRE(chunk.ColumnCount() == 3);
       for (duckdb::idx_t i = 0; i < chunk.size(); ++i) {
         REQUIRE(chunk.GetValue(0, i).GetValue<std::string>() == "data.parquet");
         REQUIRE(chunk.GetValue(1, i).GetValue<int64_t>() == int64_t(count));
+        // The fixture writes row groups of 2048 rows.
+        REQUIRE(row_group == count / 2048);
         REQUIRE(chunk.GetValue(2, i).GetValue<int64_t>() == int64_t(count % 3));
         ++count;
       }
@@ -161,19 +172,23 @@ TEST_CASE("Parquet delete workers claim each group once and propagate consumer f
   };
   worker_rendezvous consumers;
   std::vector<int64_t> positions[2];
+  std::atomic<bool> wrong_group{false};
   auto scan = [&] {
     read_parquet_delete_batches(
       *f.connection.context, duckdb::OpenFileInfo(f.path), options, position_projection, [&] {
         auto worker = workers++;
         REQUIRE(worker < 2);
-        return [&, worker](duckdb::DataChunk& chunk) {
+        return [&, worker](duckdb::DataChunk& chunk, uint64_t row_group) {
           if (fail) {
             ++consumed;
             throw std::runtime_error("consumer failed");
           }
           if (positions[worker].empty()) consumers.wait_for_peer();
-          for (duckdb::idx_t i = 0; i < chunk.size(); ++i)
+          for (duckdb::idx_t i = 0; i < chunk.size(); ++i) {
             positions[worker].push_back(chunk.GetValue(0, i).GetValue<int64_t>());
+            // The fixture writes row groups of 2048 rows.
+            if (row_group != uint64_t(positions[worker].back()) / 2048) wrong_group = true;
+          }
         };
       });
   };
@@ -183,6 +198,7 @@ TEST_CASE("Parquet delete workers claim each group once and propagate consumer f
   } else {
     scan();
     REQUIRE(consumers.threads.size() == 2);
+    REQUIRE_FALSE(wrong_group);
     positions[0].insert(positions[0].end(), positions[1].begin(), positions[1].end());
     std::sort(positions[0].begin(), positions[0].end());
     REQUIRE(positions[0].size() == 10000);
@@ -336,20 +352,67 @@ TEST_CASE("Iceberg consumes shared Parquet batches and rejects malformed positio
   discovery.positional_delete_files.push_back(f.path);
   auto result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
   REQUIRE(result->positional_deletes.size() == 1);
-  auto const& positions = result->positional_deletes.at("data.parquet");
-  REQUIRE(positions.size() == 10000);
-  REQUIRE(positions.front() == 0);
-  REQUIRE(positions.back() == 9999);
+  std::vector<int64_t> ascending(10000);
+  std::iota(ascending.begin(), ascending.end(), 0);
+  REQUIRE(result->positional_deletes.at("data.parquet") == ascending);
+  // The row groups came back in the file's order, whichever worker read them: nothing to sort.
+  REQUIRE(result->position_sets_sorted == 0);
+
+  // A file that is not sorted by position, which the Iceberg rule forbids, is still applied in
+  // order.
+  auto escaped = duckdb::StringUtil::Replace(f.path, "'", "''");
+  std::filesystem::remove(f.path);
+  REQUIRE_FALSE(f.connection
+                  .Query("COPY (SELECT 'data.parquet' AS file_path, (9999 - i)::BIGINT AS pos FROM "
+                         "range(10000) t(i)) TO '" +
+                         escaped + "' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)")
+                  ->HasError());
+  result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
+  REQUIRE(result->positional_deletes.at("data.parquet") == ascending);
+  REQUIRE(result->position_sets_sorted == 1);
 
   for (auto expression : {"NULL::BIGINT", "'bad'::VARCHAR"}) {
     std::filesystem::remove(f.path);
-    auto escaped = duckdb::StringUtil::Replace(f.path, "'", "''");
     auto written =
       f.connection.Query("COPY (SELECT 'data.parquet' AS file_path, " + std::string(expression) +
                          " AS pos) TO '" + escaped + "' (FORMAT PARQUET)");
     REQUIRE_FALSE(written->HasError());
     REQUIRE_THROWS(load_delete_payload(*f.connection.context, "test-table", io, discovery));
   }
+}
+
+TEST_CASE("Iceberg position deletes keep the file's order and sort only unordered positions",
+          "[parquet_delete_reader][iceberg]")
+{
+  // Row groups in the order two workers could hand them over; group 2 spans two data files.
+  std::vector<position_delete_run> runs;
+  runs.push_back({3, "b.parquet", {40, 41}});
+  runs.push_back({0, "a.parquet", {0, 1}});
+  runs.push_back({2, "a.parquet", {6}});
+  runs.push_back({2, "b.parquet", {7, 9}});
+  runs.push_back({1, "a.parquet", {2, 5}});
+  std::unordered_map<std::string, std::vector<int64_t>> positions{{"a.parquet", {-3}}};
+  append_position_delete_runs(std::move(runs), positions);
+  REQUIRE(positions.at("a.parquet") == std::vector<int64_t>{-3, 0, 1, 2, 5, 6});
+  REQUIRE(positions.at("b.parquet") == std::vector<int64_t>{7, 9, 40, 41});
+  REQUIRE_FALSE(sort_delete_positions_if_unordered(positions.at("a.parquet")));
+
+  // A data file whose rows come back after another's reuses its run of that row group. A run
+  // for every switch would cost a file that alternates between data files one run per row.
+  position_delete_run_builder worker;
+  worker.positions_of(0, "a.parquet").push_back(1);
+  worker.positions_of(0, "b.parquet").push_back(2);
+  worker.positions_of(0, "a.parquet").push_back(3);
+  worker.positions_of(1, "a.parquet").push_back(4);
+  REQUIRE(worker.runs.size() == 3);
+  REQUIRE(worker.runs[0].positions == std::vector<int64_t>{1, 3});
+  REQUIRE(worker.runs[2].row_group == 1);
+  REQUIRE(worker.runs[2].positions == std::vector<int64_t>{4});
+
+  // Repeated and negative legacy positions are kept.
+  std::vector<int64_t> unordered{5, -1, 5, 2};
+  REQUIRE(sort_delete_positions_if_unordered(unordered));
+  REQUIRE(unordered == std::vector<int64_t>{-1, 2, 5, 5});
 }
 
 // A remote-shaped filesystem with per-open version tags and conditional reads.
@@ -371,8 +434,9 @@ class delete_remote_fs : public duckdb::FileSystem {
   std::function<void()> before_read;
   std::string bytes;
   duckdb::timestamp_t last_modified{0};
-  uint64_t generation                     = 1;
-  int live_handles                        = 0;
+  uint64_t generation = 1;
+  // Files of one scan are opened and closed on several threads.
+  std::atomic<int> live_handles{0};
   bool versioned                          = true;
   duckdb::ClientContext* expected_context = nullptr;
   explicit delete_remote_fs(std::string const& path)
@@ -633,6 +697,184 @@ TEST_CASE("Remote Parquet deletes preserve caller context and native filesystem 
   auto result = load_delete_payload(*f.connection.context, "remote-table", io, discovery);
   REQUIRE(result->positional_deletes.at("data.parquet").size() == 10000);
   REQUIRE(remote.live_handles == 0);
+}
+
+namespace {
+// Holds the first read of a delete file until a second delete file is being read as well.
+class concurrent_read_probe_fs final : public delete_remote_fs {
+ public:
+  using delete_remote_fs::delete_remote_fs;
+  void Read(duckdb::FileHandle& h, void* buffer, int64_t count, duckdb::idx_t offset) override
+  {
+    {
+      std::unique_lock lock(mutex);
+      ++readers[h.path];
+      most = std::max(most, readers.size());
+      cv.notify_all();
+      if (!gave_up && !cv.wait_for(lock, std::chrono::seconds(5), [&] { return most >= 2; }))
+        gave_up = true;
+    }
+    delete_remote_fs::Read(h, buffer, count, offset);
+    std::lock_guard lock(mutex);
+    if (--readers[h.path] == 0) readers.erase(h.path);
+  }
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::map<std::string, int> readers;
+  std::size_t most = 0;
+  bool gave_up     = false;
+};
+}  // namespace
+
+TEST_CASE("Iceberg position-delete files of one scan are read at the same time",
+          "[parquet_delete_reader][iceberg][remote]")
+{
+  delete_fixture f;
+  REQUIRE_FALSE(f.connection.Query("SET threads=4")->HasError());
+  f.write(1000);
+  auto fs                = duckdb::make_uniq<concurrent_read_probe_fs>(f.path);
+  auto& probe            = *fs;
+  probe.expected_context = f.connection.context.get();
+  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
+  iceberg_delete_discovery discovery;
+  for (auto name : {"a", "b", "c", "d"})
+    discovery.positional_delete_files.push_back("delete-remote://bucket/" + std::string(name) +
+                                                ".parquet");
+  auto io     = sirius::test::make_test_local_ioctx();
+  auto result = load_delete_payload(*f.connection.context, "remote-table", io, discovery);
+  // A one-by-one read never has two files open for reading: it would wait out the probe instead.
+  REQUIRE(probe.most >= 2);
+  REQUIRE(result->positional_deletes.at("data.parquet").size() == 4000);
+  REQUIRE(probe.live_handles == 0);
+}
+
+namespace {
+// Once armed: fails the open of `first.parquet` after another file has been read from, holds
+// that file's later reads until the failure, and slows them down after it.
+class stop_probe_fs final : public delete_remote_fs {
+ public:
+  using delete_remote_fs::delete_remote_fs;
+  duckdb::unique_ptr<duckdb::FileHandle> OpenFile(
+    std::string const& path,
+    duckdb::FileOpenFlags flags,
+    duckdb::optional_ptr<duckdb::FileOpener> opener) override
+  {
+    if (armed && path.ends_with("first.parquet")) {
+      std::unique_lock lock(mutex);
+      cv.wait_for(lock, std::chrono::seconds(5), [&] { return reads > 0; });
+      failed = true;
+      cv.notify_all();
+      throw duckdb::IOException("first file is missing");
+    }
+    return delete_remote_fs::OpenFile(path, flags, opener);
+  }
+  void Read(duckdb::FileHandle& h, void* buffer, int64_t count, duckdb::idx_t offset) override
+  {
+    bool slow = false;
+    {
+      std::unique_lock lock(mutex);
+      ++reads;
+      cv.notify_all();
+      if (armed && reads > 1) {
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return failed; });
+        slow = true;
+      }
+    }
+    if (slow) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    delete_remote_fs::Read(h, buffer, count, offset);
+  }
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::size_t reads = 0;
+  bool armed        = false;
+  bool failed       = false;
+};
+}  // namespace
+
+TEST_CASE("A failing Iceberg position-delete file stops the files listed after it",
+          "[parquet_delete_reader][iceberg][remote]")
+{
+  delete_fixture f;
+  REQUIRE_FALSE(f.connection.Query("SET threads=2")->HasError());
+  // Every row group is read from the file system, so the reads count how far a file got.
+  REQUIRE_FALSE(f.connection.Query("SET enable_external_file_cache=false")->HasError());
+  f.write(200000);
+  auto fs                = duckdb::make_uniq<stop_probe_fs>(f.path);
+  auto& probe            = *fs;
+  probe.expected_context = f.connection.context.get();
+  f.db.GetFileSystem().RegisterSubSystem(std::move(fs));
+  auto io = sirius::test::make_test_local_ioctx();
+
+  iceberg_delete_discovery whole;
+  whole.positional_delete_files.push_back("delete-remote://bucket/whole.parquet");
+  load_delete_payload(*f.connection.context, "remote-table", io, whole);
+  auto const whole_file_reads = probe.reads;
+  REQUIRE(whole_file_reads > 20);
+
+  probe.reads = 0;
+  probe.armed = true;
+  iceberg_delete_discovery discovery;
+  discovery.positional_delete_files.push_back("delete-remote://bucket/first.parquet");
+  discovery.positional_delete_files.push_back("delete-remote://bucket/second.parquet");
+  REQUIRE_THROWS_WITH(load_delete_payload(*f.connection.context, "remote-table", io, discovery),
+                      Catch::Matchers::ContainsSubstring("first file is missing"));
+  // A second file that is not stopped reads all of itself, 20 ms a read, before the load fails.
+  REQUIRE(probe.reads < whole_file_reads / 2);
+  REQUIRE(probe.live_handles == 0);
+}
+
+TEST_CASE("Iceberg position-delete files merge and fail as a one-by-one read would",
+          "[parquet_delete_reader][iceberg]")
+{
+  delete_fixture f;
+  // A window is as wide as the thread count: files are only read at once on several threads.
+  REQUIRE_FALSE(f.connection.Query("SET threads=4")->HasError());
+  auto io    = sirius::test::make_test_local_ioctx();
+  auto write = [&](std::string const& name, std::string const& select) {
+    auto file    = (f.directory / name).string();
+    auto escaped = duckdb::StringUtil::Replace(file, "'", "''");
+    REQUIRE_FALSE(
+      f.connection
+        .Query("COPY (" + select + ") TO '" + escaped + "' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)")
+        ->HasError());
+    return file;
+  };
+  iceberg_delete_discovery discovery;
+
+  SECTION("more files than one window, several per data file, listed out of position order")
+  {
+    std::unordered_map<std::string, std::vector<int64_t>> expected;
+    for (int n = 0; n < 40; ++n) {
+      auto const k    = (n * 17) % 40;
+      auto const data = "data-" + std::to_string(k % 7) + ".parquet";
+      discovery.positional_delete_files.push_back(
+        write("d" + std::to_string(k) + ".parquet",
+              "SELECT '" + data + "' AS file_path, (" + std::to_string(k * 10) +
+                " + i)::BIGINT AS pos FROM range(10) t(i)"));
+      for (int i = 0; i < 10; ++i)
+        expected[data].push_back(k * 10 + i);
+    }
+    for (auto& [data, positions] : expected)
+      std::sort(positions.begin(), positions.end());
+    auto result = load_delete_payload(*f.connection.context, "test-table", io, discovery);
+    REQUIRE(result->positional_deletes == expected);
+  }
+
+  SECTION("the first failing file in list order is the one reported")
+  {
+    auto const good = "SELECT 'data.parquet' AS file_path, i::BIGINT AS pos FROM range(10) t(i)";
+    discovery.positional_delete_files.push_back(write("good-0.parquet", good));
+    // Fails in its last row group, long after the file listed after it has failed at bind.
+    discovery.positional_delete_files.push_back(
+      write("late.parquet",
+            "SELECT 'data.parquet' AS file_path, "
+            "CASE WHEN i < 199999 THEN i END::BIGINT AS pos FROM range(200000) t(i)"));
+    discovery.positional_delete_files.push_back(
+      write("early.parquet", "SELECT 'data.parquet' AS file_path, 'bad' AS pos"));
+    discovery.positional_delete_files.push_back(write("good-1.parquet", good));
+    REQUIRE_THROWS_WITH(load_delete_payload(*f.connection.context, "test-table", io, discovery),
+                        Catch::Matchers::ContainsSubstring("Invalid null position delete"));
+  }
 }
 
 TEST_CASE("Remote Parquet deletes reject replacement and release handles on failure",

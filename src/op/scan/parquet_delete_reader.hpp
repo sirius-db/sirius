@@ -18,10 +18,12 @@
 
 #include <duckdb/common/open_file_info.hpp>
 #include <duckdb/common/types.hpp>
+#include <duckdb/parallel/task_executor.hpp>
 
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -60,11 +62,13 @@ struct parquet_delete_read_options {
 using parquet_delete_bind =
   std::function<std::vector<uint64_t>(std::vector<parquet_delete_column> const&, uint64_t)>;
 
-using parquet_delete_consumer = std::function<void(duckdb::DataChunk&)>;
+// @p row_group is the index, in the file, of the row group the batch was decoded from.
+using parquet_delete_consumer = std::function<void(duckdb::DataChunk&, uint64_t row_group)>;
 
 // The factory runs on the caller's thread once per worker. Each consumer receives
 // batches from its worker only. Consumers may overlap. A callback admitted
-// before a peer publishes failure may finish. Batches across workers are unordered.
+// before a peer publishes failure may finish. One worker decodes a whole row group, so
+// its batches arrive in file order; row groups are unordered, across and within workers.
 // Stop and identity callbacks must be safe to invoke concurrently. All workers
 // use the caller's ClientContext and finish before this call returns or throws.
 // The caller owns the active query/transaction needed for filesystem secret lookup.
@@ -77,5 +81,23 @@ void read_parquet_delete_batches(duckdb::ClientContext& context,
                                  parquet_delete_read_options const& options,
                                  parquet_delete_bind const& bind,
                                  std::function<parquet_delete_consumer()> const& make_consumer);
+
+/// A TaskExecutor task that runs one callable. A cancelled task drops it without running it.
+class delete_scan_task : public duckdb::BaseExecutorTask {
+ public:
+  delete_scan_task(duckdb::TaskExecutor& executor, std::function<void()> run)
+    : BaseExecutorTask(executor), run(std::move(run))
+  {
+  }
+  void ExecuteTask() override
+  {
+    auto execute = std::move(run);
+    execute();
+  }
+  void Cancel() override { run = nullptr; }
+
+ private:
+  std::function<void()> run;
+};
 
 }  // namespace sirius::op::scan
