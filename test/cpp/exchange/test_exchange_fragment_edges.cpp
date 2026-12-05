@@ -473,6 +473,13 @@ TEST_CASE_METHOD(fixture,
       lineitem_input(2, 1).types, 0, c.all[1].service, make_stream_id(11, 2), 1, false);
     CHECK(fresh->get_next_task_hint().value().hint != sirius::op::TaskCreationHint::READY);
     CHECK_FALSE(fresh->all_ports_empty());
+
+    // A fragment that would read the ended query's exchange is refused: it could only see what
+    // arrives after it attached.
+    CHECK_THROWS_MATCHES(
+      receiver(c, 1, 11, /*exchange_id=*/2, 1),
+      sirius::invalid_input_exception,
+      Catch::Matchers::MessageMatches(ContainsSubstring("has ended on this worker")));
   });
 }
 

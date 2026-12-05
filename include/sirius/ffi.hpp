@@ -270,7 +270,9 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// The number of the query this fragment is part of, for its exchange edges: the same on every
   /// worker, for every fragment of the query, from 1 to 2^44 - 1. Required by
   /// declare_exchange_input() and declare_exchange_output(), and the Context must have been made
-  /// by make_context_with_exchange().
+  /// by make_context_with_exchange(). A number is used for one query per Context: once
+  /// Context::end_exchange_query() ended it, build() refuses a fragment that reads an exchange
+  /// input of it.
   /// @throws after build().
   void set_exchange_query(std::uint64_t query);
 
