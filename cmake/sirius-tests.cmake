@@ -39,38 +39,6 @@ set_target_properties(
              RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
 sirius_unittest_runs_program(sirius_extension_host)
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  # One parse of the third-party headers that most test files include. The
-  # header starts with <variant>, which replaces the forced include that
-  # cudf::cudf adds (cmake/sirius-dependencies.cmake). The C extension loader
-  # takes no C++ header. GCC only: with clang and the header,
-  # test_pool_peer_access.cpp does not compile (rmm::mr::cuda_memory_resource
-  # fails the cuda::mr resource concept).
-  target_precompile_headers(
-    sirius_unittest
-    PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/utils/test_pch.hpp>
-  )
-  set_target_properties(sirius_unittest PROPERTIES SIRIUS_PCH_INCLUDES_VARIANT
-                                                   ON)
-  # The largest test files spend their time in code generation, which the header
-  # does not shorten. Without it they start while it is built instead of ending
-  # the build.
-  set(_tests_without_pch "")
-  foreach(_source IN LISTS TEST_SOURCES)
-    file(SIZE "${CMAKE_CURRENT_SOURCE_DIR}/${_source}" _bytes)
-    if(_bytes GREATER 50000)
-      list(APPEND _tests_without_pch ${_source})
-    endif()
-  endforeach()
-  set_source_files_properties(${_tests_without_pch}
-                              PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-  if(NOT VCPKG_BUILD)
-    set_source_files_properties(${_tests_without_pch}
-                                PROPERTIES COMPILE_OPTIONS "-include;variant")
-  endif()
-endif()
-
 # Compile the public API test separately so engine tests remain C++20.
 add_library(
   sirius_public_api_test OBJECT test/cpp/config/test_context_config.cpp
