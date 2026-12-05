@@ -256,7 +256,7 @@ using leaf_buffer_fill =
 // is sized to the DECODED element count (num_rows) times the element width — NOT the
 // compressed byte count. Every buffer that a decode kernel over-reads carries the
 // reachable tail inside its own num_rows, so this stays a plain product. Must stay in
-// lockstep with make_col below; build_compressed_table_header records this so a slab
+// lockstep with make_leaf_columns below; build_compressed_table_header records this so a slab
 // caller reserves the right slice size (a decode kernel reaches the whole column).
 static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_rows)
 {
@@ -265,23 +265,20 @@ static std::uint64_t leaf_alloc_bytes(std::uint8_t type_tag, std::uint64_t num_r
   return num_rows * width;
 }
 
-static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
+// The device columns of @p ld's buffers, allocated from @p leaf_mr (the enumerated leaf
+// buffers, which a caller may want placed in a dedicated arena/slab) and filled from the
+// payload. Any codec decode scratch allocated below the leaf level goes through the decode's
+// own resource instead, so leaf placement stays exact.
+static std::vector<std::unique_ptr<cudf::column>> make_leaf_columns(
   leaf_desc const& ld,
   leaf_buffer_fill const& fill,
-  std::function<void()> const& flush,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  rmm::device_async_resource_ref leaf_mr,
-  std::string* err)
+  rmm::device_async_resource_ref leaf_mr)
 {
-  auto const& bufs = ld.buffers;
-
-  // Helper: allocate a device column (from @p leaf_mr — the enumerated leaf
-  // buffers, which a caller may want placed in a dedicated arena/slab) and fill it
-  // from the i-th payload buffer. Any codec decode scratch allocated below the
-  // leaf level goes through @p mr instead, so leaf placement stays exact.
-  auto make_col = [&](std::size_t i) -> std::unique_ptr<cudf::column> {
-    auto const& bd     = bufs[i];
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.reserve(ld.buffers.size());
+  for (std::size_t i = 0; i < ld.buffers.size(); ++i) {
+    auto const& bd     = ld.buffers[i];
     cudf::data_type dt = tag_to_dtype(bd.type_tag);
     // Fixed-width, not numeric: an identity leaf keeps its column's type, which may
     // be a decimal or chrono type that make_numeric_column rejects.
@@ -293,8 +290,22 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
     if (bd.size_bytes > 0) {
       fill(i, col->mutable_view().head<void>(), static_cast<std::size_t>(bd.size_bytes), stream);
     }
-    return col;
-  };
+    cols.push_back(std::move(col));
+  }
+  return cols;
+}
+
+// The rep of @p ld over @p cols, its buffers' columns from make_leaf_columns, whose fills
+// must already be ordered before @p stream's work: a codec's rep may read its buffers while
+// it is built.
+static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
+  leaf_desc const& ld,
+  std::vector<std::unique_ptr<cudf::column>> cols,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr,
+  std::string* err)
+{
+  auto const& bufs = ld.buffers;
 
   // Delta, Rle, For, Zigzag and Bitpack are codegen-only operators: encode always
   // produces a JIT codegen_fused_representation carrying the fused region's
@@ -307,7 +318,7 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
     auto rep =
       std::make_unique<codegen_fused_representation>(op_id, tag_to_dtype(ld.type_tag), node_rows);
     for (std::size_t i = 0; i < bufs.size(); ++i) {
-      rep->buffers.emplace_back(bufs[i].name, make_col(i));
+      rep->buffers.emplace_back(bufs[i].name, std::move(cols[i]));
     }
     return std::unique_ptr<compressed_representation>(std::move(rep));
   };
@@ -333,15 +344,10 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
     return nullptr;
   }
   std::vector<std::string> names;
-  std::vector<std::unique_ptr<cudf::column>> cols;
   names.reserve(bufs.size());
-  cols.reserve(bufs.size());
-  for (std::size_t i = 0; i < bufs.size(); ++i) {
-    names.push_back(bufs[i].name);
-    cols.push_back(make_col(i));
+  for (auto const& buf : bufs) {
+    names.push_back(buf.name);
   }
-  // A codec's rep may read its buffers while it is built.
-  flush();
   return reconstruct_representation(
     std::string(cname), names, std::move(cols), stream, mr, err, ld.meta);
 }
@@ -694,6 +700,10 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
   };
   compressed_table result;
   result.columns.resize(recs.size());
+  // Every column's leaves are allocated and their fetches enqueued before any rep is built,
+  // so the fetches flush once rather than before each rep that reads its buffers.
+  std::vector<std::unique_ptr<PlanTree>> plan_trees(recs.size());
+  std::vector<std::vector<std::vector<std::unique_ptr<cudf::column>>>> leaf_cols(recs.size());
 
   for (std::size_t ci = 0; ci < recs.size(); ++ci) {
     auto& cr      = recs[ci];
@@ -709,9 +719,9 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
 
     if (cr.tree.nodes.empty()) continue;  // column stored without a plan
 
-    auto plan_tree = std::make_unique<PlanTree>();
-    *plan_tree     = std::move(cr.tree);
-    auto& nodes    = plan_tree->nodes;
+    auto& plan_tree = plan_trees[ci];
+    plan_tree       = std::make_unique<PlanTree>();
+    *plan_tree      = std::move(cr.tree);
 
     // Rebuild the validity sidecar. all_valid and all_null carry no payload, so
     // only a mixed column costs a fetch here.
@@ -728,18 +738,29 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
       if (sz > 0) fetch(cr.validity.payload_offset, sz, validity.mask.data(), stream);
     }
 
+    leaf_cols[ci].reserve(cr.leaf_descs.size());
     for (std::size_t li = 0; li < cr.leaf_descs.size(); ++li) {
-      auto const& ld    = cr.leaf_descs[li];
       auto const& boffs = cr.buf_offsets[li];
+      auto fill         = [&](std::size_t bi, void* dst, std::size_t sz, ::cuda::stream_ref s) {
+        fetch(boffs[bi], sz, dst, s);
+      };
+      leaf_cols[ci].push_back(make_leaf_columns(cr.leaf_descs[li], fill, stream, leaf_mr));
+    }
+  }
+  flush();
+
+  for (std::size_t ci = 0; ci < recs.size(); ++ci) {
+    auto& cr        = recs[ci];
+    auto& plan_tree = plan_trees[ci];
+    if (!plan_tree) continue;
+    auto& nodes = plan_tree->nodes;
+    for (std::size_t li = 0; li < cr.leaf_descs.size(); ++li) {
+      auto const& ld = cr.leaf_descs[li];
       if (ld.node_index >= nodes.size())
         return fail("leaf node_index out of range in col " + std::to_string(ci));
 
-      auto fill = [&](std::size_t bi, void* dst, std::size_t sz, ::cuda::stream_ref s) {
-        fetch(boffs[bi], sz, dst, s);
-      };
-
       std::string rep_err;
-      auto rep = rep_from_leaf_desc(ld, fill, flush, stream, mr, leaf_mr, &rep_err);
+      auto rep = rep_from_leaf_desc(ld, std::move(leaf_cols[ci][li]), stream, mr, &rep_err);
       if (!rep) return fail("rep_from_leaf_desc (col " + std::to_string(ci) + "): " + rep_err);
 
       PlanNode& node = nodes[ld.node_index];
@@ -758,14 +779,11 @@ static compressed_table reconstruct_from_records(std::vector<ColRecord>& recs,
     } catch (std::invalid_argument const& error) {
       return fail(std::string{error.what()} + " in col " + std::to_string(ci));
     }
-    flush();
     if (auto message = derive_dictionary_key_width_hints(*plan_tree, stream); !message.empty()) {
       return fail(message + " in col " + std::to_string(ci));
     }
-    out_col.plan_tree = std::move(plan_tree);
+    result.columns[ci].plan_tree = std::move(plan_tree);
   }
-
-  flush();
   return result;
 }
 
