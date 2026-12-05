@@ -93,6 +93,15 @@ void add_device_to_pinned_blocks(
   std::uint64_t dst_offset,
   std::size_t size);
 
+/// Add to @p batch the copies of @p size bytes from the pinned payload @p src at logical byte
+/// offset @p src_offset into @p dst_device, one per block they touch.
+void add_pinned_blocks_to_device(
+  cuda::device_copy_batch& batch,
+  const cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& src,
+  std::uint64_t src_offset,
+  void* dst_device,
+  std::size_t size);
+
 /// Copy @p size bytes from the pinned payload at logical byte offset @p src_offset
 /// into device @p dst_device, enqueued on @p stream (host→device).
 void copy_pinned_blocks_to_device(
