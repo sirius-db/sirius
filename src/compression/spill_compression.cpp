@@ -54,6 +54,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -480,15 +481,33 @@ std::size_t column_device_bytes(cudf::column_view const& column, ::cuda::stream_
   return bytes;
 }
 
+/// Bytes of columns a released batch may have encoding at once: its largest column's times
+/// SIRIUS_SPILL_ENCODE_INFLIGHT (1 by default; 0 for no limit). A released column's memory
+/// returns as it encodes, so the peak is that of the columns encoding together.
+std::size_t release_encode_budget(std::vector<std::size_t> const& column_bytes)
+{
+  static double const factor = [] {
+    auto const* env = std::getenv("SIRIUS_SPILL_ENCODE_INFLIGHT");
+    return env != nullptr ? std::atof(env) : 1.0;
+  }();
+  if (factor <= 0.0 || column_bytes.empty()) { return 0; }
+  auto const largest = *std::max_element(column_bytes.begin(), column_bytes.end());
+  return std::max<std::size_t>(1, static_cast<std::size_t>(factor * static_cast<double>(largest)));
+}
+
 /// Encodes each column of @p view with its plan on the encode workers, in @p order, column
 /// i under @p reservations[i] when it holds one. A worker chooses the default spill plan of
 /// a column whose entry in @p plans is empty. With @p release, column i is freed as soon
 /// as it encodes, and a column whose encode fails is stored as is; otherwise the first
-/// failure is rethrown once every column has finished.
+/// failure is rethrown once every column has finished. With a nonzero @p budget, a column
+/// starts only once the @p column_bytes of those still encoding leave room for its own, or
+/// none is.
 std::vector<simpatico::compressed_column> encode_columns_on_workers(
   cudf::table_view const& view,
   std::vector<std::string>& plans,
   std::vector<std::size_t> const& order,
+  std::vector<std::size_t> const& column_bytes,
+  std::size_t budget,
   std::vector<std::unique_ptr<cucascade::memory::reservation>>& reservations,
   cucascade::memory::reservation_aware_resource_adaptor& gpu_mr,
   std::vector<std::unique_ptr<cudf::column>>* release)
@@ -497,8 +516,17 @@ std::vector<simpatico::compressed_column> encode_columns_on_workers(
   std::vector<simpatico::compressed_column> encoded(n);
   std::vector<std::exception_ptr> errors(n);
   std::latch done(static_cast<std::ptrdiff_t>(n));
-  auto const mr = rmm::device_async_resource_ref{gpu_mr};
+  std::mutex in_flight_mutex;
+  std::condition_variable column_finished;
+  std::size_t in_flight = 0;
+  auto const mr         = rmm::device_async_resource_ref{gpu_mr};
   for (std::size_t const i : order) {
+    if (budget > 0) {
+      std::unique_lock lock(in_flight_mutex);
+      column_finished.wait(
+        lock, [&] { return in_flight == 0 || in_flight + column_bytes[i] <= budget; });
+      in_flight += column_bytes[i];
+    }
     column_encode_pool().schedule([&, i] {
       auto const stream = encode_worker_stream();
       bool const attached =
@@ -526,6 +554,13 @@ std::vector<simpatico::compressed_column> encode_columns_on_workers(
       if (attached) { gpu_mr.reset_stream_reservation(stream); }
       // With no reservation attached, the free is not credited to this column's.
       if (release != nullptr) { (*release)[i].reset(); }
+      if (budget > 0) {
+        {
+          std::lock_guard lock(in_flight_mutex);
+          in_flight -= column_bytes[i];
+        }
+        column_finished.notify_one();
+      }
       done.count_down();
     });
   }
@@ -651,8 +686,14 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
       return columns[a]->alloc_size() < columns[b]->alloc_size();
     });
     try {
-      out.table.columns =
-        encode_columns_on_workers(view, plans, order, reservations, *gpu_mr, &columns);
+      out.table.columns = encode_columns_on_workers(view,
+                                                    plans,
+                                                    order,
+                                                    column_bytes,
+                                                    release_encode_budget(column_bytes),
+                                                    reservations,
+                                                    *gpu_mr,
+                                                    &columns);
     } catch (std::exception const& e) {
       throw compression::spill_source_released(
         std::string("spill encode failed after the batch was released: ") + e.what());
@@ -666,7 +707,7 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
       return column_bytes[a] > column_bytes[b];
     });
     out.table.columns =
-      encode_columns_on_workers(view, plans, order, reservations, *gpu_mr, nullptr);
+      encode_columns_on_workers(view, plans, order, column_bytes, 0, reservations, *gpu_mr, nullptr);
   } else {
     for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
       plans[i] = compression::default_spill_plan(view.column(i), stream);
