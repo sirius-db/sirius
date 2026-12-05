@@ -497,6 +497,52 @@ TEST_CASE(
   CHECK_THROWS_AS(early.execute(batch, cudf::get_default_stream()), sirius::internal_exception);
 }
 
+TEST_CASE(
+  "sirius_physical_sort_partition fails on a batch that arrives before a cross-worker sample has "
+  "its boundaries",
+  "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto sample_op = make_sort_sample(100000);
+  auto repo      = std::make_unique<cucascade::shared_data_repository>();
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  src_pipeline->set_finished(true);
+  attach_port(sample_op, *repo, src_pipeline);
+
+  duckdb::vector<duckdb::BoundOrderByNode> orders;
+  orders.push_back(make_order(0, duckdb::LogicalType::INTEGER));
+  sirius_physical_sort_partition partition_op(
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+    std::move(orders),
+    {},
+    1000);
+  partition_op.set_sample_op(&sample_op);
+  std::vector<std::shared_ptr<cucascade::data_batch>> const one{
+    make_numeric_batch<int32_t>(*space, {1, 2, 3}, cudf::type_id::INT32)};
+  pipelineable_operator_data const batch{one};
+  pipelineable_operator_data const none{std::vector<std::shared_ptr<cucascade::data_batch>>{}};
+
+  // A sample that stands alone: the batch passes through as one range.
+  CHECK(batch_count(*partition_op.execute(batch, cudf::get_default_stream())) == 1);
+
+  sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>());
+  CHECK_THROWS_AS(partition_op.execute(batch, cudf::get_default_stream()),
+                  sirius::internal_exception);
+  CHECK(batch_count(*partition_op.execute(none, cudf::get_default_stream())) == 0);
+
+  // The two boundary tasks: this worker shares its sample, then makes the boundaries.
+  for (int task = 0; task < 2; ++task) {
+    auto boundary = sample_op.get_next_task_input_data();
+    REQUIRE(boundary != nullptr);
+    prepare(*boundary, *space);
+    (void)sample_op.execute(*boundary, cudf::get_default_stream());
+  }
+  REQUIRE(sample_op.boundaries_computed());
+  CHECK(batch_count(*partition_op.execute(batch, cudf::get_default_stream())) == 1);
+}
+
 TEST_CASE("sirius_physical_sort_sample with no input ends with one partition, whatever its keys",
           "[physical_sort_sample]")
 {
