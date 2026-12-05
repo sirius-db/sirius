@@ -171,30 +171,29 @@ unique_ptr<FunctionData> cancel_bind(ClientContext&,
   return std::move(data);
 }
 
-/// Interrupts the statement that a gateway numbered @p query, on whichever connection holds that
-/// number now, and fails the distributed query of that number here and on every peer, so that no
-/// worker waits for another. A number that no connection holds is left alone: its statement has
-/// ended, and the next one has another number.
+/// Interrupts the statement that runs under the gateway's number @p query now, and fails the
+/// distributed query of that number here and on every peer, so that no worker waits for another.
+/// The distributed session says which connection runs it (begin_statement, tie): one whose
+/// setting is still the number of a statement that has ended runs nothing under it.
 bool cancel_query(ClientContext& context, uint64_t query)
 {
-  bool cancelled = false;
-  for (auto const& connection : ConnectionManager::Get(context).GetConnectionList()) {
-    if (connection.get() == &context) { continue; }
-    auto const state = get_sirius_connection_state(*connection);
-    if (state && state->operator_overrides &&
-        state->operator_overrides->distributed_query_id == query) {
-      connection->Interrupt();
-      cancelled = true;
-    }
+  auto const sirius   = context.registered_state->Get<SiriusContext>("sirius_state");
+  auto* const session = sirius ? sirius->distributed() : nullptr;
+  if (!session) { return false; }
+  // Listed first: the session's lock never nests DuckDB's.
+  auto const connections = ConnectionManager::Get(context).GetConnectionList();
+  if (!session->interrupt(query, [&](std::uint64_t runner) {
+        for (auto const& connection : connections) {
+          if (connection.get() != &context && connection->GetConnectionId() == runner) {
+            connection->Interrupt();
+          }
+        }
+      })) {
+    return false;
   }
-  if (!cancelled) { return false; }
   // A statement that waits on the exchange does not see the interrupt.
-  if (auto const sirius = context.registered_state->Get<SiriusContext>("sirius_state")) {
-    if (auto* session = sirius->distributed()) {
-      if (auto const service = session->service()) {
-        service->abort(query, "cancelled by the gateway");
-      }
-    }
+  if (auto const service = session->service()) {
+    service->abort(query, "cancelled by the gateway");
   }
   return true;
 }
@@ -226,10 +225,23 @@ unique_ptr<FunctionData> describe_bind(ClientContext& context,
   }
   auto const sirius = context.registered_state->Get<SiriusContext>("sirius_state");
   if (!sirius) { throw InvalidInputException("sirius_worker_describe: Sirius is not loaded"); }
-  auto data         = make_uniq<describe_data>();
-  data->description = sirius->describe_distributed_plan(context, input.inputs[0].ToString());
-  types             = {LogicalType::BLOB};
-  names             = {"description"};
+  auto data = make_uniq<describe_data>();
+  // The number is for the read that follows: a describe leaves it unspent, as a SET does, also
+  // when it fails and the workers plan the read themselves.
+  auto const leave_number = [&] {
+    if (auto* session = sirius->distributed()) {
+      session->end_statement(context.GetConnectionId(), /*spent=*/false);
+    }
+  };
+  try {
+    data->description = sirius->describe_distributed_plan(context, input.inputs[0].ToString());
+  } catch (...) {
+    leave_number();
+    throw;
+  }
+  leave_number();
+  types = {LogicalType::BLOB};
+  names = {"description"};
   return std::move(data);
 }
 

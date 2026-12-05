@@ -270,10 +270,13 @@ TEST_CASE("a plan description is the same after its bytes", "[planner][distribut
 
   SECTION("bytes that are not a whole description are refused")
   {
-    CHECK_THROWS_AS(decode(std::string_view{bytes}.substr(0, bytes.size() - 1)),
-                    sirius::invalid_input_exception);
+    // Every prefix, the empty one too: cut within a number, within a text, or after a record.
+    for (std::size_t size = 0; size < bytes.size(); ++size) {
+      CAPTURE(size);
+      CHECK_THROWS_AS(decode(std::string_view{bytes}.substr(0, size)),
+                      sirius::invalid_input_exception);
+    }
     CHECK_THROWS_AS(decode(bytes + std::string(8, '\0')), sirius::invalid_input_exception);
-    CHECK_THROWS_AS(decode(""), sirius::invalid_input_exception);
     // A count of records that the bytes cannot hold.
     auto many = encode(plan_description{});
     many[16]  = '\x7f';
@@ -334,6 +337,11 @@ TEST_CASE("a scan's record holds every worker's shard, and a follower must make 
   REQUIRE(record.shards.size() == 2);
   CHECK(record.shards[0] == std::vector<file_byte_range>{{0, 0, 4}, {1, 0, 2}});
   CHECK(record.shards[1] == std::vector<file_byte_range>{{1, 2, 6}});
+  // A file of no bytes is in the record with its size, and in no worker's shard.
+  auto const hollow = build_shards(files, {{0}, {8}}, 2);
+  CHECK(hollow.bytes == std::vector<std::uint64_t>{0, 8});
+  CHECK(hollow.shards[0] == std::vector<file_byte_range>{{1, 0, 4}});
+  CHECK(hollow.shards[1] == std::vector<file_byte_range>{{1, 4, 4}});
   // Remote files are sized by no worker and dealt whole: file i to worker i mod 2.
   auto const remote = build_shards({"s3://b/0", "s3://b/1", "s3://b/2"}, {}, 2);
   CHECK(remote.bytes.empty());

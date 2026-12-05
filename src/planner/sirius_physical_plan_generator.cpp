@@ -2039,6 +2039,8 @@ void insert_gpu_pipeline_operators_recursive(
 
   switch (slot->type) {
     case sirius::op::SiriusPhysicalOperatorType::TABLE_SCAN:
+      // Lowering a scan lists and sizes its files: a cancel takes effect between two scans.
+      if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
       lower_table_scan(slot, op_params, context);
       break;
     case sirius::op::SiriusPhysicalOperatorType::COLUMN_DATA_SCAN:
@@ -2533,6 +2535,9 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       throw sirius::internal_exception(
         "distributed execution: sirius_exchange_peers set on a connection without Sirius state");
     }
+    // The last point where a cancel leaves nothing behind: no description is made yet, and no
+    // query numbered for the other workers to wait on.
+    if (context.IsInterrupted()) { throw duckdb::InterruptException(); }
     if (describe_into) {
       // sirius_worker_describe: the decisions only. No query is numbered, and the plan is left
       // without its exchanges, for the caller to drop.

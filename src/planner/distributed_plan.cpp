@@ -119,6 +119,13 @@ bool emits_build_rows_only_with_probe(duckdb::JoinType type)
          type != duckdb::JoinType::RIGHT_SEMI && type != duckdb::JoinType::RIGHT_ANTI;
 }
 
+/// Join types that publish their dynamic filters before their probe side drains: a merge would
+/// make that wait on every worker's build, so no worker merges them.
+bool filter_cannot_wait_for_merge(duckdb::JoinType type)
+{
+  return type == duckdb::JoinType::RIGHT_SEMI || type == duckdb::JoinType::RIGHT_ANTI;
+}
+
 /// FNV-1a, 64 bits.
 std::uint64_t fnv(std::string_view text, std::uint64_t hash = 14695981039346656037ULL)
 {
@@ -286,10 +293,7 @@ struct rewriter {
       bbytes <= estimated_bytes(probe_input) / std::max<std::uint64_t>(world - 1, 1);
     if (decided.broadcast || !join.publishes_dynamic_filters()) { return decided; }
     auto const build_rows = join.children[1]->estimated_cardinality;
-    // A right semi or anti join publishes before its probe side drains; a merge would make that
-    // wait on every worker's build.
-    if (build_rows < min_merged_build_rows || join.join_type == duckdb::JoinType::RIGHT_SEMI ||
-        join.join_type == duckdb::JoinType::RIGHT_ANTI) {
+    if (build_rows < min_merged_build_rows || filter_cannot_wait_for_merge(join.join_type)) {
       decided.filters = plan_description::join::filter_publication::cancelled;
       return decided;
     }
@@ -310,15 +314,40 @@ struct rewriter {
   }
 
   /// After hash exchanges a worker's build holds only its share of the keys: a filter from it
-  /// alone would drop rows other workers' builds match, so every worker's Bloom is merged.
+  /// alone would drop rows other workers' builds match, so every worker's Bloom is merged. A
+  /// record that no worker decides for this join (see decide) is refused.
   void merge_filters_across_workers(op::sirius_physical_hash_join& join,
                                     plan_description::join const& decided)
   {
-    using publication = plan_description::join::filter_publication;
-    if (decided.filters == publication::none) { return; }
+    using publication    = plan_description::join::filter_publication;
+    auto const publishes = join.publishes_dynamic_filters();
+    if (decided.filters == publication::none) {
+      if (publishes) {
+        throw sirius::invalid_input_exception(
+          "distributed execution: the plan's description neither merges nor cancels the dynamic "
+          "filters of a {} join whose build is not broadcast: it was made for another plan",
+          duckdb::JoinTypeToString(join.join_type));
+      }
+      return;
+    }
     if (decided.filters == publication::cancelled) {
       join.cancel_dynamic_filter_publication();
       return;
+    }
+    if (!publishes || filter_cannot_wait_for_merge(join.join_type)) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: the plan's description merges the dynamic filters of a {} join, "
+        "which {}: it was made for another plan",
+        duckdb::JoinTypeToString(join.join_type),
+        publishes ? "cannot wait for a merge" : "publishes none");
+    }
+    if (decided.bloom_keys < min_bloom_keys || decided.bloom_keys > max_bloom_keys) {
+      throw sirius::invalid_input_exception(
+        "distributed execution: the plan's description sizes a join's merged Bloom filters for "
+        "{} keys, and no worker sizes them outside {} to {}",
+        decided.bloom_keys,
+        min_bloom_keys,
+        max_bloom_keys);
     }
     auto const keys = join.dynamic_filter_plan().admitted_keys().size();
     if (keys != decided.filter_streams) {

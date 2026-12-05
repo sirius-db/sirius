@@ -563,9 +563,10 @@ class SiriusContext : public ClientContextState {
   SiriusContext(SiriusContext&&)                 = delete;
   SiriusContext& operator=(SiriusContext&&)      = delete;
 
-  /// \brief Called at the beginning of a query execution. Holds no lock and
-  /// performs no shared mutations (those run inside the execution windows);
-  /// it only logs the SQL for log-analysis correlation.
+  /// \brief Called at the beginning of a query execution. Tells the distributed session
+  /// which gateway number the statement holds (distributed_session::begin_statement) and
+  /// logs the SQL for log-analysis correlation; the execution windows make every other
+  /// shared mutation.
   /// \param context The client context.
   void QueryBegin(ClientContext& context) final;
 
@@ -573,7 +574,8 @@ class SiriusContext : public ClientContextState {
   /// ownership is scope-bound (StandaloneQueryScope/SlotGuard).
   void QueryEnd() final;
 
-  /// \brief Called at the end of a query execution with context.
+  /// \brief Called at the end of a query execution with context: the statement no longer
+  /// holds its gateway number.
   /// \param context The client context.
   void QueryEnd(ClientContext& context) final;
 
@@ -965,8 +967,8 @@ class SiriusContext : public ClientContextState {
     std::shared_ptr<sirius::exchange::exchange_service> service);
 
   /// \brief This process's distributed session, or null until its first distributed use (a
-  /// distributed plan, or SET sirius_exchange_worker with the peers set). Once set, it stays until
-  /// this context is destroyed.
+  /// distributed plan, SET sirius_exchange_worker with the peers set, or a statement under a
+  /// gateway's number). Once set, it stays until this context is destroyed.
   [[nodiscard]] sirius::exchange::distributed_session* distributed() const noexcept
   {
     return distributed_.load(std::memory_order_acquire);
