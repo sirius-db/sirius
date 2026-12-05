@@ -8,8 +8,10 @@ on DuckDB CPU and strict Sirius GPU. It reports `still differs`, `now matches`,
 whether that family's quarantine can be removed. Dataset-dependent failures are
 listed in [the corpus README](corpus/README.md).
 
-`fuzz corpus` exits 1 unless every file still differs. A file that starts
-matching means the engine fix landed: remove the file and lift its switch.
+Each GPU corpus session checks interception before comparing results. With
+`--cpu-only`, the command reports CPU harness checks and exits 0 when they all
+pass. In GPU mode, `fuzz corpus` exits 1 unless every file still differs.
+Confirm the engine fix before removing a reproducer or lifting its switch.
 
 `oracle.tlp_share` (default 0.1) adds a GPU-only check to that share of plain
 SELECT queries whose CPU comparison passed: the query is rerun under an integer
@@ -17,14 +19,15 @@ predicate, its negation, and its IS NULL form, and the three results together
 must equal the original. A difference is a `tlp_mismatch`; the finding saves
 the three partition queries and `fuzz replay` reruns them. A partition the GPU
 declines leaves the query's verdict unchanged and is counted as
-`partition_failed` in the summary. A partition that errors, times out or
-crashes is a finding whose query is that partition.
+`partition_failed` in the summary. Replaying a saved mismatch reports a declined
+partition as a fallback, so recheck clears it only after the partitions match.
+A partition that errors, times out or crashes is saved as the finding's query.
 
 Every campaign writes a coverage and budget table to `summary.txt`, machine-readable
 `coverage`, `accounting`, and `budget` sections to `summary.json`, and one row to
 `yield.jsonl` in the output root. Run `pixi run fuzz coverage-check <run-dir>`
-against a completed campaign to require every claimed feature at least once and
-at least one emission per 1,000 queries. `test/fuzz/scripts/nightly.sh 15m
+against a completed campaign. It counts features in the final emitted SQL tree
+and requires every claimed feature at least once and at least once per 1,000 queries. `test/fuzz/scripts/nightly.sh 15m
 <output-root>` runs doctor, corpus, a campaign, and the coverage check. The campaign
 seed is the UTC date unless `FUZZ_SEED` is set. The script
 is run manually; it is not installed in a scheduler.
@@ -346,7 +349,8 @@ views over Parquet files after `CHECKPOINT`. Pinned and Parquet subsets do not
 overlap. The selected tables, tiers, compression choices, and row-group size are
 recorded in a comment in each saved `dataset.sql`; `fuzz replay` recreates the
 Parquet files in its own work directory and reapplies pins after loading the
-dataset. CPU-only replay omits the Sirius pin calls. A storage campaign is the
+dataset. With `--dataset-seed`, replay regenerates the same layout from the
+seed and fuzzer configuration. CPU-only replay omits the Sirius pin calls. A storage campaign is the
 default configuration with, for example,
 `--set data.pin.tables_fraction=0.5 --set data.parquet.tables_fraction=0.5`.
 
@@ -497,8 +501,8 @@ pixi run fuzz recheck /path/run-dir             # every finding of a run
 
 Replay restores the saved TOML, YAML, baseline session settings, comparison mode and the exact
 failing setting variant; it never picks a new variant or invents a dataset. Each replay runs in
-its own shell with `--timeout` (default 180 s) as the query deadline, writes a new attempt
-directory and leaves the finding unchanged. Custom SQL compares as a multiset unless `--ordered`;
+its own shell. `--timeout` (default 180 s) sets the deadline for each CPU and GPU
+query. Replay writes its results in a new attempt directory. Custom SQL compares as a multiset unless `--ordered`;
 `--cpu-only` runs without a GPU and proves nothing about it. The ambiguity filter is not rerun
 for SQL-only replays, so a replay is evidence for investigation, not automatic confirmation.
 

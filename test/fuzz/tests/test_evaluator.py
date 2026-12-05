@@ -30,6 +30,7 @@ from siriusfuzz.runner import (
     wants_reduction,
 )
 from siriusfuzz.reduce import ReductionResult
+from siriusfuzz.schema_gen import Dataset
 from siriusfuzz.session import UNKNOWN_TYPE, RunResult, Session
 from siriusfuzz.sqlast import Alias, ColumnRef, OrderItem, Select, SelectItem, TableRef
 
@@ -106,6 +107,23 @@ class TlpCheck(unittest.TestCase):
         rec = self.check(gpu)
         self.assertEqual(rec.verdict, Verdict.OK.value)
         self.assertTrue(rec.tlp["checked"])
+
+    def test_saved_partition_must_execute_to_clear_mismatch(self):
+        def gpu(sql, cols, rows, session):
+            if "WHERE" in sql:
+                return RunResult(
+                    "error", error="GPU plan generation failed: unsupported filter"
+                )
+            return RunResult("ok", ResultSet(cols, rows))
+
+        sampled = self.check(gpu)
+        self.assertEqual(sampled.verdict, Verdict.OK.value)
+        ev = Evaluator(load_config(None), FakeSession(gpu), lambda _: None)
+        ev.variants = {}
+        ev.forced_tlp = sampled.tlp
+        replay = ev.evaluate(None, sampled.sql, 0, "replay", 0)
+        self.assertEqual(replay.verdict, Verdict.PLAN_FALLBACK.value)
+        self.assertFalse(replay.tlp["checked"])
 
     def test_lost_row_is_a_tlp_mismatch(self):
         def gpu(sql, cols, rows, s):
@@ -538,7 +556,7 @@ class ReportTests(unittest.TestCase):
                 cfg = load_config(None, [f"oracle.ambiguity_filter={ambiguity_filter}"])
                 session = PermutationSensitive(gpu_wrong)
                 ev = Evaluator(cfg, session, lambda m: None)
-                ev.set_dataset(SimpleNamespace(seed=1), "main")
+                ev.set_dataset(Dataset([], 1), "main")
                 check = ev._make_still_fails(
                     QueryRecord(0, "d", 0, "SELECT 1", "mismatch")
                 )

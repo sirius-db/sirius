@@ -187,6 +187,28 @@ class TotalOrder(unittest.TestCase):
         setop = SetOp("UNION ALL", [computed, computed], order_by=list(order))
         self.assertFalse(is_total_order(setop))
 
+    def test_later_setop_arm_can_have_a_computed_sort_key(self):
+        stored = Select(
+            [SelectItem(ColumnRef("a", "f", st.DOUBLE), "first_name")], None
+        )
+        computed = Select(
+            [
+                SelectItem(
+                    Agg("avg", ColumnRef("b", "k", st.INTEGER), kind="float"),
+                    "other_name",
+                )
+            ],
+            None,
+        )
+        order = [OrderItem(Alias("first_name"))]
+        right = SetOp("UNION ALL", [stored, computed])
+        self.assertFalse(
+            is_total_order(SetOp("UNION ALL", [stored, right], order_by=order))
+        )
+        self.assertTrue(
+            is_total_order(SetOp("UNION ALL", [stored, stored], order_by=order))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

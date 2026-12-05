@@ -18,7 +18,8 @@ import tempfile
 import math
 import datetime as dt
 
-from .artifacts import provenance, write_json
+from .artifacts import provenance, sql_literal, write_json
+from .dataset_variants import dataset_sql, for_dataset
 from .probe import execute_probe
 from . import __version__
 from .classify import Verdict
@@ -45,6 +46,7 @@ from .session import (
     check_shell,
     discover_sirius_yaml,
     find_shell,
+    single_select,
 )
 
 SELFTEST_DEFAULT_OVERRIDES = (
@@ -467,7 +469,7 @@ def replay(args: argparse.Namespace, target: pathlib.Path, work: pathlib.Path) -
         ds = DataGenerator(cfg, random.Random(args.dataset_seed)).generate(
             args.dataset_seed
         )
-        (work / "dataset.sql").write_text(ds.schema_sql() + "\n" + ds.data_sql())
+        (work / "dataset.sql").write_text(dataset_sql(ds, for_dataset(cfg.data, ds)))
     environment = provenance(engine.shell, engine.extension)
     write_json(work / "environment.json", environment)
     original_environment = meta.get("environment") or {}
@@ -501,13 +503,24 @@ def replay(args: argparse.Namespace, target: pathlib.Path, work: pathlib.Path) -
     # A tlp_mismatch only shows in its partition queries, which a SQL-only
     # replay cannot regenerate; rerun the saved ones against the saved query.
     saved_tlp = meta.get("tlp") or {}
-    replay_tlp = (
-        {k: saved_tlp[k] for k in ("predicate", "partition_sql")}
-        if meta.get("verdict") == "tlp_mismatch"
-        and saved_tlp.get("partition_sql")
-        and query.name != "reduced.sql"
-        else None
-    )
+    replay_tlp = None
+    if meta.get("verdict") == Verdict.TLP_MISMATCH.value:
+        parts = saved_tlp.get("partition_sql")
+        if (
+            query.name == "reduced.sql"
+            or not isinstance(parts, list)
+            or len(parts) != 3
+            or not all(isinstance(sql, str) and single_select(sql) for sql in parts)
+            or not saved_tlp.get("predicate")
+        ):
+            raise ValueError(
+                "TLP replay requires the original query and three saved partition queries"
+            )
+        if engine.cpu_only and not meta.get("execution", {}).get("cpu_only"):
+            raise ValueError(
+                "replaying a GPU partition mismatch requires GPU execution"
+            )
+        replay_tlp = {"predicate": saved_tlp["predicate"], "partition_sql": parts}
     result = execute_probe(
         {
             "operation": "replay",
@@ -687,16 +700,26 @@ def cmd_corpus(args: argparse.Namespace) -> int:
             )
             try:
                 session.open()
-                session.execute(f"ATTACH '{db_dir / 'case.duckdb'}' AS corpus")
-                session.execute("USE corpus")
+                db_path = db_dir / "case.duckdb"
+                session.execute(f"ATTACH {sql_literal(str(db_path))} AS corpus")
+                session.attached["corpus"] = db_path
+                session.use("corpus")
                 for setup in statements[:-1]:
                     session.execute(setup)
                 session.execute("CHECKPOINT")
+                if session.gpu_available:
+                    ok, why = session.check_interception()
+                    if not ok:
+                        raise SessionError(f"GPU interception check failed: {why}")
                 rec = Evaluator(cfg, session, lambda _: None).evaluate(
                     None, statements[-1], 0, path.stem, 0
                 )
                 verdict = rec.verdict
-                if verdict == "ok":
+                if engine.cpu_only:
+                    status = (
+                        "CPU check passed" if verdict == "ok" else "CPU check failed"
+                    )
+                elif verdict == "ok":
                     status = "now matches"
                 elif verdict in ("mismatch", "variant_mismatch", "tlp_mismatch"):
                     status = "still differs"
@@ -719,7 +742,8 @@ def cmd_corpus(args: argparse.Namespace) -> int:
             print(f"{path.name}: {status} ({verdict}) {detail[:120]}")
     if args.out:
         write_json(pathlib.Path(args.out), rows)
-    return 0 if all(r["status"] == "still differs" for r in rows) else 1
+    expected = "CPU check passed" if engine.cpu_only else "still differs"
+    return 0 if all(r["status"] == expected for r in rows) else 1
 
 
 def cmd_show_config(args: argparse.Namespace) -> int:

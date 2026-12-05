@@ -54,6 +54,7 @@ from .sqlast import (
     Unary,
     Window,
     has_computed_float,
+    has_computed_float_output,
     walk,
 )
 
@@ -215,19 +216,71 @@ class QueryGenerator:
         self._alias_n = 0
         self._cte_n = 0
         for _ in range(8):
-            before = self.stats.copy()
             try:
                 query = self._generate_once()
-                self._tag_types(query)
-                return query
+                break
             except GenerationFailed:
-                # Only report tags carried by a successfully emitted query.
-                self.stats = before
                 continue
-        # Degenerate fallback: a single-table projection is always constructible.
-        query = self._gen_select(depth=0, outer=None)
-        self._tag_types(query)
+        else:
+            query = self._gen_select(depth=0, outer=None)
+        self._record_features(query)
         return query
+
+    def _record_features(self, query: Query) -> None:
+        for node in walk(query):
+            self.stats.update(node.feature_tags)
+            if isinstance(node, (Select, SetOp)):
+                if node.order_by:
+                    self._note("order_by")
+                if node.limit is not None:
+                    self._note("limit")
+            if isinstance(node, Select):
+                for tag, present in (
+                    ("where", node.where is not None),
+                    ("group_by", node.group_by),
+                    ("having", node.having is not None),
+                    ("grouping_sets", node.grouping_sets),
+                    ("distinct", node.distinct),
+                    ("offset", node.offset is not None),
+                ):
+                    if present:
+                        self._note(tag)
+            elif isinstance(node, Join):
+                self._note(f"join:{node.join_type}")
+            elif isinstance(node, SetOp):
+                self._note(f"setop:{node.op}")
+            elif isinstance(node, Agg):
+                self._note(f"agg:{node.name}" + (":distinct" if node.distinct else ""))
+                if node.filter is not None:
+                    self._note("agg:filter")
+                if node.family:
+                    self._note(f"agg:expression:{node.family}")
+            elif isinstance(node, Cast) and node.family:
+                self._note(f"cast_boundary:{node.family}")
+                if node.try_:
+                    self._note("cast_boundary:try_cast")
+            elif isinstance(node, Func):
+                self._note(f"func:{node.name}")
+            elif isinstance(node, Window):
+                self._note("window")
+            elif isinstance(node, SimpleCase):
+                self._note("expr:simple_case")
+            elif isinstance(node, Literal) and node.value is None:
+                self._note("null_literal")
+            elif isinstance(node, OrderItem) and node.nulls:
+                self._note("nulls_first_last")
+            elif isinstance(node, Cte):
+                self._note("cte")
+            elif isinstance(node, Derived):
+                self._note("derived_table")
+            elif isinstance(node, ScalarSubquery):
+                self._note("subquery:scalar")
+            elif isinstance(node, (Exists, InSubquery)):
+                kind = "exists" if isinstance(node, Exists) else "in"
+                self._note(f"subquery:{kind}")
+                if node.negated:
+                    self._note(f"subquery:not_{kind}")
+        self._tag_types(query)
 
     def _tag_types(self, query: Query) -> None:
         refs = [n for n in walk(query) if isinstance(n, ColumnRef)]
@@ -298,7 +351,6 @@ class QueryGenerator:
                     [c for c in table.columns if c.type.kind == "array"]
                 )
                 alias = self._alias()
-                self._note("type:array_projection")
                 return Select(
                     items=[
                         SelectItem(ColumnRef(alias, "k", table.columns[0].type), "c0"),
@@ -307,7 +359,7 @@ class QueryGenerator:
                         ),
                     ],
                     from_=TableRef(table.name, alias),
-                )
+                ).tagged("type:array_projection")
         r = self.rng.random()
         pq = self.f.complexity.query
         if self.f.window_functions and self.rng.random() < 0.06:
@@ -339,7 +391,6 @@ class QueryGenerator:
     # ------------------------------------------------------------------
 
     def _gen_with_cte(self) -> Query:
-        self._note("cte")
         name = f"cte{self._cte_n}"
         self._cte_n += 1
         body = self._gen_select(depth=1, outer=None, exact_outputs=True)
@@ -378,8 +429,6 @@ class QueryGenerator:
             inner.where = Compare("<", key, Literal(1000, st.BIGINT))
         outer_alias = self._alias()
         rank = ColumnRef(outer_alias, "rn", st.BIGINT)
-        self._note("window")
-        self._note("window:consumer")
         return Select(
             items=[
                 SelectItem(ColumnRef(outer_alias, "k", key.type), "c0"),
@@ -387,7 +436,7 @@ class QueryGenerator:
             ],
             from_=Derived(inner, outer_alias),
             where=Between(rank, Literal(1, st.BIGINT), Literal(3, st.BIGINT)),
-        )
+        ).tagged("window:consumer")
 
     def _gen_setop(self, depth: int) -> Query:
         op = self._pick(self._enabled_set_ops())
@@ -445,15 +494,13 @@ class QueryGenerator:
                     Logical("AND", [right.where, pred]) if right.where else pred
                 )
                 arms[1] = right
-        self._note(f"setop:{op}")
         setop = SetOp(op, list(arms))
         names = arms[0].output_names()
         if self.f.order_by.enabled and self.rng.random() < 0.5:
             setop.order_by = self._order_items(names, kinds, total=True)
-            fragile = has_computed_float(arms[0].items)
+            fragile = has_computed_float_output(setop)
             if self.f.limit.enabled and not fragile and self.rng.random() < 0.5:
                 setop.limit = self.rng.choice([1, 5, 10, 100])
-                self._note("limit")
         return setop
 
     def _gen_select(
@@ -483,7 +530,6 @@ class QueryGenerator:
         if self.rng.random() < (0.7 if mode == "full" else 0.5):
             try:
                 predicates.append(self._gen_bool(scope, depth + 1))
-                self._note("where")
             except GenerationFailed:
                 pass
         if predicates:
@@ -517,7 +563,6 @@ class QueryGenerator:
             sel.items = [
                 SelectItem(self._gen_agg_of_kind(required_kind, scope, depth + 1), "c0")
             ]
-            self._note("subquery:scalar")
             return sel
 
         self._gen_body(sel, scope, depth, required, exact_outputs)
@@ -631,11 +676,9 @@ class QueryGenerator:
             if not self.f.float_exact_keys and has_computed_float(sel.items):
                 return
             sel.distinct = True
-            self._note("distinct")
 
     def _gen_grouped(self, sel: Select, scope: Scope, depth: int) -> None:
         rng = self.rng
-        self._note("group_by")
         n_keys = rng.choice([1, 1, 2, 3])
         keys: list[Expr] = []
         for _ in range(n_keys):
@@ -658,19 +701,20 @@ class QueryGenerator:
                     [],
                     kind=arg.kind,
                 )
-                items.append(SelectItem(grouped_window, f"c{len(items)}"))
-                self._note("window:grouped_gap")
+                items.append(
+                    SelectItem(
+                        grouped_window.tagged("window:grouped_gap"), f"c{len(items)}"
+                    )
+                )
         sel.items = items
         sel.group_by = [copy.deepcopy(k) for k in keys]
         if self.f.grouping_sets and rng.random() < 0.3:
             sel.grouping_sets = rng.choice(["ROLLUP", "CUBE"])
-            self._note("grouping_sets")
         if rng.random() < 0.4:
             sel.having = self._gen_having(aggs, depth + 1)
-            self._note("having")
 
     def _gen_ungrouped_agg(self, sel: Select, scope: Scope, depth: int) -> None:
-        self._note("ungrouped_aggregate")
+        sel.feature_tags += ("ungrouped_aggregate",)
         n = self.rng.randint(1, 3)
         aggs = [self._gen_agg(scope, depth + 1, grouped=False) for _ in range(n)]
         self._filter_pair_shapes(aggs, scope)
@@ -693,8 +737,7 @@ class QueryGenerator:
                 kind="int",
                 filter=Compare("<", key, Literal(10, st.BIGINT)),
             )
-            self._note("agg:filter")
-            self._note("agg:filter_shared_arg")
+            aggs[1] = aggs[1].tagged("agg:filter_shared_arg")
         elif choice < 0.2:
             # Every aggregate has a distinct filter.
             for i in range(len(aggs)):
@@ -705,8 +748,7 @@ class QueryGenerator:
                     kind="int",
                     filter=Compare("<", key, Literal(5 + 5 * i, st.BIGINT)),
                 )
-                self._note("agg:filter")
-            self._note("agg:filter_all")
+            aggs[0] = aggs[0].tagged("agg:filter_all")
 
     def _gen_group_key(self, scope: Scope, depth: int) -> Expr:
         cols = [
@@ -731,17 +773,14 @@ class QueryGenerator:
         if col.kind in ("date", "timestamp") and self._func_enabled("year"):
             return Func("year", [col], kind="int")
         if col.kind == "varchar" and self._func_enabled("upper") and r < 0.82:
-            self._note("func:upper")
             return Func("upper", [col], "varchar")
         if col.kind == "varchar" and self._func_enabled("lower") and r < 0.9:
-            self._note("func:lower")
             return Func("lower", [col], "varchar")
         if (
             col.kind == "float"
             and self.f.float_exact_keys
             and self._func_enabled("round")
         ):
-            self._note("func:round")
             return Func("round", [col, Literal(1, st.INTEGER)], "float")
         if col.kind == "varchar" and self._func_enabled("substring"):
             return Func(
@@ -774,13 +813,10 @@ class QueryGenerator:
         if want_order:
             total = want_limit and self.f.limit.require_total_order
             sel.order_by = self._order_items(names, kinds, total=total)
-            self._note("order_by")
         if want_limit and (sel.order_by or not self.f.limit.require_total_order):
             sel.limit = rng.choice([0, 1, 3, 10, 100])
-            self._note("limit")
             if self.f.limit.offset and rng.random() < 0.3:
                 sel.offset = rng.choice([1, 2, 5, 50])
-                self._note("offset")
 
     def _order_items(
         self, names: list[str], kinds: list[str], total: bool
@@ -795,7 +831,6 @@ class QueryGenerator:
             nulls = None
             if self.f.order_by.nulls_first_last and rng.random() < 0.5:
                 nulls = rng.choice(["FIRST", "LAST"])
-                self._note("nulls_first_last")
             items.append(
                 OrderItem(
                     Alias(names[i], kinds[i]), desc=rng.random() < 0.5, nulls=nulls
@@ -836,8 +871,6 @@ class QueryGenerator:
                 weights["6"] = 0.015
             n = self._pick(weights)
             n = min(int(n), max_tables)
-            if n >= 5:
-                self._note("join:long_chain")
         allow_fact = outer is None and depth == 0
         safe_long_chain = mode == "full" and n >= 4
         first, first_scope = self._gen_from_item(
@@ -856,6 +889,7 @@ class QueryGenerator:
             and self.f.joins.star_share > 0
             and rng.random() < self.f.joins.star_share
         )
+        joined = 0
         for join_index in range(n - 1):
             self_variant = None
             if (
@@ -961,13 +995,12 @@ class QueryGenerator:
             )
             if cond is None and jt != "cross":
                 continue  # no joinable pair; skip this table
-            self._note(f"join:{jt}")
-            if self_variant:
-                self._note("join:self")
-                self._note(f"join:self_{self_variant}")
-            if star and join_index >= 1:
-                self._note("join:star")
             tree = Join(tree, right, jt, cond)
+            joined += 1
+            if self_variant:
+                tree = tree.tagged("join:self", f"join:self_{self_variant}")
+            if star and joined >= 2 and cond is not None:
+                tree = tree.tagged("join:star")
             left_rows = (
                 max(1, left_rows) * max(1, right_rows)
                 if left_rows is not None and right_rows is not None
@@ -975,6 +1008,8 @@ class QueryGenerator:
             )
             if jt not in ("semi", "anti"):
                 scope.tables.append(right_scope)
+        if joined >= 4:
+            tree = tree.tagged("join:long_chain")
         return tree, scope
 
     def _gen_grouped_inputs_join(self) -> tuple[Join, Scope]:
@@ -1023,10 +1058,8 @@ class QueryGenerator:
         )
         left = next(c for c in scopes[0].columns if c.name == join_column)
         right = next(c for c in scopes[1].columns if c.name == join_column)
-        self._note("join:grouped_inputs")
-        self._note(f"join:grouped_{join_column}")
-        self._note("join:inner")
-        return Join(sides[0], sides[1], "inner", Compare("=", left, right)), Scope(
+        join = Join(sides[0], sides[1], "inner", Compare("=", left, right))
+        return join.tagged("join:grouped_inputs", f"join:grouped_{join_column}"), Scope(
             scopes
         )
 
@@ -1056,8 +1089,7 @@ class QueryGenerator:
             cols = [
                 ColumnRef(alias, c.name, c.type, c.computed_float) for c in ctes[name]
             ]
-            self._note("cte_ref")
-            return TableRef(name, alias), ScopeTable(alias, cols)
+            return TableRef(name, alias).tagged("cte_ref"), ScopeTable(alias, cols)
         pq = self.f.complexity.query
         if depth < self.f.subqueries.max_depth and rng.random() < pq:
             try:
@@ -1066,7 +1098,6 @@ class QueryGenerator:
             except GenerationFailed:
                 cols = []  # a nested grouping may have no legal keys; use a base table
             if cols:
-                self._note("derived_table")
                 return Derived(sub, alias), ScopeTable(
                     alias, cols, row_upper_bound=sub.limit
                 )
@@ -1151,9 +1182,10 @@ class QueryGenerator:
             ]
             if mixed and rng.random() < 0.25:
                 l, r = rng.choice(mixed)
-                self._note("join:mixed_integer_keys")
-                self._note(f"join:mixed_integer_keys:{l.type.name}_{r.type.name}")
-                return Compare("=", l, r)
+                return Compare("=", l, r).tagged(
+                    "join:mixed_integer_keys",
+                    f"join:mixed_integer_keys:{l.type.name}_{r.type.name}",
+                )
         any_pairs = [(l, r) for l, r in pairs if l.type == r.type]
         if (
             self.f.joins.any_join
@@ -1169,17 +1201,14 @@ class QueryGenerator:
             ]
             if self.f.joins.any_mixed and integer and rng.random() < 0.5:
                 a, b = rng.choice(integer)
-                cond = Compare("=", Arith("+", a, b, kind="int"), Literal(10, a.type))
-                self._note("join:any_mixed")
-            elif second:
+                return Compare(
+                    "=", Arith("+", a, b, kind="int"), Literal(10, a.type)
+                ).tagged("join:any", "join:any_mixed")
+            if second:
                 l2, r2 = rng.choice(second)
-                cond = Logical("OR", [Compare("=", l1, r1), Compare("=", l2, r2)])
-                self._note("join:any_or")
-            else:
-                cond = None
-            if cond is not None:
-                self._note("join:any")
-                return cond
+                return Logical(
+                    "OR", [Compare("=", l1, r1), Compare("=", l2, r2)]
+                ).tagged("join:any", "join:any_or")
         if self.ds.has_facts:
             names = {table.alias: table.table_name for table in scope.tables + [right]}
             fact_pairs = []
@@ -1222,33 +1251,34 @@ class QueryGenerator:
             if key_pairs and rng.random() < 0.7
             else rng.choice(pairs)
         )
-        if l.kind == "decimal" and l.type != r.type:
-            self._note("join:mixed_decimal_keys")
+
         if self.f.joins.expression_keys and l.type == r.type and rng.random() < 0.15:
             if l.kind == "varchar" and self._func_enabled("upper"):
-                self._note("join:expression_keys")
-                self._note("join:expression_upper")
                 return Compare(
                     "=", Func("upper", [l], "varchar"), Func("upper", [r], "varchar")
-                )
+                ).tagged("join:expression_keys", "join:expression_upper")
             if l.kind == "int" and l.type.signed:
-                self._note("join:expression_keys")
                 # Widen first: the column may hold its type's maximum.
                 if l.type.bits < 64 and rng.random() < 0.5:
-                    self._note("join:expression_arith")
                     wide = Arith(
                         "+", Cast(l, st.BIGINT), Literal(1, st.BIGINT), kind="int"
                     )
-                    return Compare("=", wide, Cast(r, st.BIGINT))
-                self._note("join:expression_cast")
-                return Compare("=", Cast(l, st.BIGINT), Cast(r, st.BIGINT))
+                    return Compare("=", wide, Cast(r, st.BIGINT)).tagged(
+                        "join:expression_keys", "join:expression_arith"
+                    )
+                return Compare("=", Cast(l, st.BIGINT), Cast(r, st.BIGINT)).tagged(
+                    "join:expression_keys", "join:expression_cast"
+                )
+        tags = []
+        if l.kind == "decimal" and l.type != r.type:
+            tags.append("join:mixed_decimal_keys")
         if self.f.joins.inequality and allow_ineq_only and rng.random() < 0.08:
-            self._note("join:inequality_only")
-            return Compare(rng.choice(["<", ">", "<=", ">="]), l, r)
+            tags.append("join:inequality_only")
+            return Compare(rng.choice(["<", ">", "<=", ">="]), l, r).tagged(*tags)
         op = "="
         if self.f.joins.null_safe_keys and rng.random() < 0.2:
             op = "IS NOT DISTINCT FROM"
-            self._note("join:null_safe")
+            tags.append("join:null_safe")
         cond: Expr = Compare(op, l, r)
         # cuDF's mixed join needs the equality and inequality columns to be disjoint, so a
         # key column must not reappear in the range condition or under a second key (a
@@ -1256,18 +1286,17 @@ class QueryGenerator:
         others = [(a, b) for a, b in pairs if a is not l and b is not r]
         if self.f.joins.inequality and rng.random() < 0.2 and others:
             l2, r2 = rng.choice(others)
-            self._note("join:inequality")
+            tags.append("join:inequality")
             if (
                 self.f.scalar_functions.join_neighbours
                 and l2.kind == r2.kind == "varchar"
                 and self._func_enabled("upper")
             ):
                 l2, r2 = Func("upper", [l2], "varchar"), Func("upper", [r2], "varchar")
-                self._note("func:upper")
             cond = Logical("AND", [cond, Compare(rng.choice(["<", ">", "<>"]), l2, r2)])
         elif rng.random() < 0.15 and others:
             l2, r2 = rng.choice(others)
-            self._note("join:multi_key")
+            tags.append("join:multi_key")
             cond = Logical("AND", [cond, Compare("=", l2, r2)])
         if (
             self.f.joins.on_filters
@@ -1285,14 +1314,14 @@ class QueryGenerator:
             if ints or constant:
                 if constant:
                     pred: Expr = Literal(False, st.BOOLEAN)
-                    self._note("join:on_filters_constant")
+                    tags.append("join:on_filters_constant")
                 else:
                     col = rng.choice(ints)
                     pred = Compare(">", col, Literal(5, col.type))
                 cond = Logical("AND", [cond, pred])
-                self._note("join:on_filters")
-                self._note(f"join:on_filters_{jt}")
-        return cond
+                tags.append("join:on_filters")
+                tags.append(f"join:on_filters_{jt}")
+        return cond.tagged(*tags)
 
     def _correlation(self, scope: Scope, mode: str) -> Expr | None:
         """Equality between an outer and an inner column; None when uncorrelated."""
@@ -1324,13 +1353,12 @@ class QueryGenerator:
                 raise GenerationFailed("no correlation pair")
             return None
         o, i = self.rng.choice(pairs)
-        self._note("subquery:correlated")
         op = (
             "IS NOT DISTINCT FROM"
             if self.f.joins.null_safe_keys and self.rng.random() < 0.15
             else "="
         )
-        return Compare(op, i, o)
+        return Compare(op, i, o).tagged("subquery:correlated")
 
     # ------------------------------------------------------------------
     # expressions
@@ -1382,12 +1410,10 @@ class QueryGenerator:
             and nulls.null_literals_in_queries
             and self.rng.random() < nulls.null_literal_probability
         ):
-            self._note("null_literal")
             return Literal(None, typ)
         return Literal(self.data.typed_value(typ), typ)
 
     def _compound(self, kind: str, scope: Scope, depth: int) -> Expr:
-        rng = self.rng
         ex = self.f.expressions
         generic: dict[str, float] = {
             "case": 0.6 if ex.case else 0,
@@ -1493,11 +1519,13 @@ class QueryGenerator:
         ):
             choices["cast_boundary"] = 0.3
         what = self._pick(choices)
-        self._note(f"expr:{what}")
+        return self._build_compound(what, kind, scope, depth).tagged(f"expr:{what}")
+
+    def _build_compound(self, what: str, kind: str, scope: Scope, depth: int) -> Expr:
+        rng = self.rng
         if what == "arith":
             return self._gen_arith(kind, scope, depth)
         if what in ("upper", "lower"):
-            self._note(f"func:{what}")
             return Func(what, [self._gen_expr("varchar", scope, depth + 1)], "varchar")
         if what == "round":
             cols = scope.columns("float")
@@ -1505,7 +1533,6 @@ class QueryGenerator:
             args = [arg]
             if rng.random() < 0.5:
                 args.append(Literal(rng.randint(-2, 6), st.INTEGER))
-            self._note("func:round")
             return Func("round", args, "float")
         if what in ("abs", "negate"):
             cols = [
@@ -1514,15 +1541,21 @@ class QueryGenerator:
                 if c.type != st.HUGEINT and (what != "negate" or c.type.signed)
             ]
             arg = rng.choice(cols) if cols else self._literal(kind, CONCRETE[kind])
-            self._note(f"func:{what}")
-            return Func("abs", [arg], kind) if what == "abs" else Unary("-", arg, kind)
+            return (
+                Func("abs", [arg], kind)
+                if what == "abs"
+                else Unary("-", arg, kind).tagged("func:negate")
+            )
         if what == "date_arith":
             left = self._gen_expr("date", scope, depth + 1)
-            self._note("func:date_arith")
             if kind == "int":
-                return Arith("-", left, self._gen_expr("date", scope, depth + 1), "int")
+                return Arith(
+                    "-", left, self._gen_expr("date", scope, depth + 1), "int"
+                ).tagged("func:date_arith")
             op = rng.choice(["+", "-"])
-            return Arith(op, left, Literal(rng.randint(0, 30), st.INTEGER), "date")
+            return Arith(
+                op, left, Literal(rng.randint(0, 30), st.INTEGER), "date"
+            ).tagged("func:date_arith")
         if what == "strlen":
             fn = rng.choice([f for f in ("strlen", "length") if f in self.funcs])
             return Func(fn, [self._gen_expr("varchar", scope, depth + 1)], kind="int")
@@ -1726,7 +1759,6 @@ class QueryGenerator:
                     (self._literal("int", operand.type, allow_null=False), result)
                     for _, result in whens
                 ]
-                self._note("expr:simple_case")
                 return SimpleCase(operand, values, else_, kind)
         return Case(whens, else_, kind=kind)
 
@@ -1764,8 +1796,9 @@ class QueryGenerator:
             if source_type is None or source_type.scale > target.scale:
                 # #2590: reducing-scale decimal casts disagree on rounding.
                 raise GenerationFailed("quarantined decimal scale reduction")
-        self._note(f"cast:{src_kind}->{kind}" + (":try" if try_ else ""))
-        return Cast(source, target, try_=try_)
+        return Cast(source, target, try_=try_).tagged(
+            f"cast:{src_kind}->{kind}" + (":try" if try_ else "")
+        )
 
     def _gen_cast_boundary(self, kind: str, scope: Scope, depth: int) -> Expr:
         c = self.f.casts
@@ -1873,10 +1906,8 @@ class QueryGenerator:
         family, source, target = rng.choice(
             [candidate for candidate in candidates if candidate[0] == chosen_family]
         )
-        self._note(f"cast_boundary:{family}")
         try_cast = c.try_cast and rng.random() < 0.3
-        if try_cast:
-            self._note("cast_boundary:try_cast")
+
         return Cast(source, target, try_=try_cast, family=family)
 
     def _gen_scalar_subquery(self, kind: str, scope: Scope, depth: int) -> Expr:
@@ -1898,7 +1929,6 @@ class QueryGenerator:
 
     def _gen_window(self, scope: Scope, depth: int) -> Expr:
         rng = self.rng
-        self._note("window")
         cols = [
             c
             for c in scope.columns()
@@ -2013,7 +2043,6 @@ class QueryGenerator:
                 and rng.random() < 0.5
             ):
                 arg = Func("upper", [arg], "varchar")
-                self._note("func:upper")
             elif (
                 self.f.scalar_functions.window_args
                 and arg.kind == "float"
@@ -2021,7 +2050,6 @@ class QueryGenerator:
                 and rng.random() < 0.5
             ):
                 arg = Func("round", [arg, Literal(1, st.INTEGER)], "float")
-                self._note("func:round")
         kind = "int" if name == "count" else ("float" if name == "avg" else arg.kind)
         frame = "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW" if running else None
         if self.f.window_gaps and running and rng.random() < 0.25:
@@ -2041,7 +2069,6 @@ class QueryGenerator:
     # -- booleans --------------------------------------------------------
 
     def _gen_bool(self, scope: Scope, depth: int) -> Expr:
-        rng = self.rng
         ex = self.f.expressions
         sq = self.f.subqueries
         deep_ok = depth < self.f.complexity.max_expr_depth
@@ -2063,7 +2090,15 @@ class QueryGenerator:
             "case": 0.2 if ex.case and deep_ok else 0,
         }
         what = self._pick(choices)
-        self._note(f"bool:{what}")
+        pred = self._build_predicate(what, scope, depth)
+        return (
+            pred.tagged(f"bool:{what}")
+            if pred is not None
+            else self._gen_bool(scope, depth)
+        )
+
+    def _build_predicate(self, what: str, scope: Scope, depth: int) -> Expr | None:
+        rng = self.rng
         if what == "compare":
             kind = self._pick_kind_in_scope(scope)
             left = self._gen_expr(kind, scope, depth + 1)
@@ -2130,11 +2165,9 @@ class QueryGenerator:
             try:
                 sub = self._gen_select(depth + 1, outer=scope, mode="exists")
             except GenerationFailed:
-                return self._gen_bool(scope, depth)
-            self._note("subquery:exists")
+                return None
             negated = rng.random() < 0.4
-            if negated:
-                self._note("subquery:not_exists")
+
             return Exists(sub, negated=negated)
         if what == "in_subquery":
             kind = rng.choice(["int", "varchar", "date"])
@@ -2144,11 +2177,9 @@ class QueryGenerator:
                     depth + 1, outer=scope, mode="in", required_kind=kind
                 )
             except GenerationFailed:
-                return self._gen_bool(scope, depth)
-            self._note("subquery:in")
+                return None
             negated = rng.random() < 0.3
-            if negated:
-                self._note("subquery:not_in")
+
             return InSubquery(probe, sub, negated=negated)
         if what == "bool_column":
             return rng.choice(scope.columns("bool"))
@@ -2171,7 +2202,6 @@ class QueryGenerator:
         if name == "count" and distinct_mode != "off":
             distinct = rng.random() < 0.25 and (grouped or distinct_mode == "on")
         if name == "count_star":
-            self._note("agg:count_star")
             return self._maybe_filter_agg(
                 Agg("count_star", None, kind="int"), scope, depth
             )
@@ -2181,7 +2211,6 @@ class QueryGenerator:
                 col = rng.choice(ints)
                 pred = Compare(">", col, Literal(0, col.type))
                 shape = rng.choice(["sum_case", "count_case", "cast_minmax"])
-                self._note(f"agg:expression:{shape}")
                 if shape == "sum_case":
                     arg = Case([(pred, col)], Literal(0, col.type), kind="int")
                     return Cast(
@@ -2200,19 +2229,16 @@ class QueryGenerator:
             kind = rng.choice(["int", "float", "decimal"])
             arg = self._gen_expr(kind, scope, depth + 1)
             out = "float" if name == "avg" else kind
-            self._note(f"agg:{name}")
             agg = self._maybe_filter_agg(Agg(name, arg, kind=out), scope, depth)
             if name == "sum" and kind == "int":
                 if self.f.aggregates.hugeint_sum and exact_type(arg) == st.BIGINT:
-                    self._note("agg:hugeint_sum")
-                    return agg
+                    return agg.tagged("agg:hugeint_sum")
                 # sum(int) is HUGEINT; narrow as _gen_agg_of_kind does so the column type stays
                 # BIGINT (an EMPTY_RESULT over a HUGEINT column falls back to the CPU).
                 return Cast(agg, st.BIGINT)
             return agg
         if name == "count":
             kind = self._pick_kind_in_scope(scope)
-            self._note("agg:count" + (":distinct" if distinct else ""))
             return self._maybe_filter_agg(
                 Agg(
                     "count",
@@ -2225,7 +2251,6 @@ class QueryGenerator:
             )
         if name in ("min", "max", "first"):
             kind = self._pick_kind_in_scope(scope)
-            self._note(f"agg:{name}")
             arg = (
                 self._minmax_arg(kind, scope, depth + 1)
                 if name in ("min", "max")
@@ -2244,14 +2269,9 @@ class QueryGenerator:
             for node in walk(arg)
         ):
             if self.f.aggregates.float_division_minmax:
-                self._note("agg:minmax_float_division")
-            else:
-                cols = scope.columns(kind)
-                arg = (
-                    self.rng.choice(cols)
-                    if cols
-                    else self._literal(kind, CONCRETE[kind])
-                )
+                return arg.tagged("agg:minmax_float_division")
+            cols = scope.columns(kind)
+            arg = self.rng.choice(cols) if cols else self._literal(kind, CONCRETE[kind])
         return arg
 
     def _maybe_filter_agg(self, agg: Agg, scope: Scope, depth: int) -> Agg:
@@ -2270,7 +2290,6 @@ class QueryGenerator:
                 isinstance(n, (Exists, InSubquery, ScalarSubquery)) for n in walk(pred)
             ):
                 agg.filter = pred
-                self._note("agg:filter")
                 return agg
         return agg
 
@@ -2312,8 +2331,7 @@ class QueryGenerator:
         agg = Agg(name, arg, kind=kind)
         if name == "sum" and kind == "int":
             if self.f.aggregates.hugeint_sum and exact_type(arg) == st.BIGINT:
-                self._note("agg:hugeint_sum")
-                return agg
+                return agg.tagged("agg:hugeint_sum")
             # sum(int) is HUGEINT; narrow so the scalar can be compared like other ints.
             return Cast(agg, st.BIGINT)
         return agg

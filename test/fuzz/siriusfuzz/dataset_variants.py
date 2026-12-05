@@ -11,6 +11,7 @@ import random
 from typing import Any
 
 from .config import Data
+from .schema_gen import Dataset
 
 MARKER = "-- siriusfuzz dataset variants: "
 
@@ -45,6 +46,23 @@ def choose(
             for name in pin
         },
     }
+
+
+def for_dataset(data: Data, dataset: Dataset) -> dict[str, Any]:
+    excluded = {
+        table.name
+        for table in dataset.tables
+        if not data.parquet.timestamp_ms
+        and any(c.type.name == "TIMESTAMP_MS" for c in table.columns)
+    }
+    return choose(data, [t.name for t in dataset.tables], dataset.seed, excluded)
+
+
+def dataset_sql(dataset: Dataset, variants: dict[str, Any]) -> str:
+    return (
+        comment(variants)
+        + f"{dataset.schema_sql()}\n{dataset.data_sql()}\nCHECKPOINT;\n"
+    )
 
 
 def comment(variants: dict[str, Any]) -> str:

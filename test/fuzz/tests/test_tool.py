@@ -32,6 +32,7 @@ from siriusfuzz.probe import execute_probe
 from siriusfuzz.report import QueryRecord, Report
 from siriusfuzz.runner import Evaluator, Mailbox, Orchestrator, OrchestratorOptions
 from siriusfuzz.session import (
+    TEARDOWN_SECONDS,
     RunResult,
     Session,
     Shell,
@@ -204,6 +205,18 @@ class ToolTests(unittest.TestCase):
                     args.cpu_only = True
                     self.assertIsNone(_engine(args, cfg).extension)
                     args.cpu_only = False
+
+    def test_plain_duckdb_recognizes_an_unloaded_extension_setting(self):
+        session = Session("duckdb", None, None, pathlib.Path("."), 0)
+        with patch.object(
+            session.shell,
+            "execute",
+            return_value=ShellResult(
+                "error",
+                error='Catalog Error: Setting with name "gpu_execution" is not in the catalog, but it exists in the sirius extension.',
+            ),
+        ):
+            self.assertFalse(session._disable_gpu())
 
     def test_loadable_extension_is_loaded_before_sql_and_reloaded_on_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -538,6 +551,89 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(outcome["status"], "ok", outcome)
             self.assertEqual(outcome["record"]["verdict"], "ok")
             self.assertEqual(outcome["record"]["evidence"]["cpu"]["row_count"], 2)
+
+    @unittest.skipUnless(SHELL, "no DuckDB shell available")
+    def test_seed_replay_uses_campaign_layout_and_replay_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            query = root / "query.sql"
+            query.write_text(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM duckdb_views() WHERE view_name = 't0') THEN 1 ELSE error('missing parquet view') END"
+            )
+            rc = main(
+                [
+                    "replay",
+                    str(query),
+                    "--dataset-seed",
+                    "42",
+                    "--shell",
+                    SHELL,
+                    "--out",
+                    str(root / "out"),
+                    "--cpu-only",
+                    "--timeout",
+                    "7",
+                    "--set",
+                    "data.rows=[2,3]",
+                    "--set",
+                    "data.parquet.tables_fraction=1.0",
+                    "--set",
+                    "data.parquet.timestamp_ms=true",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            outcome = json.loads(
+                next((root / "out").glob("run-*/outcome.json")).read_text()
+            )
+            self.assertEqual(
+                outcome["record"]["evidence"]["cpu"]["budget"], 7 + TEARDOWN_SECONDS
+            )
+
+    @unittest.skipUnless(SHELL, "no DuckDB shell available")
+    def test_cpu_corpus_labels_harness_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "case.sql").write_text("CREATE TABLE t(k INT); SELECT k FROM t;")
+            out = root / "corpus.json"
+            self.assertEqual(
+                main(
+                    [
+                        "corpus",
+                        "--cpu-only",
+                        "--shell",
+                        SHELL,
+                        "--corpus-dir",
+                        tmp,
+                        "--out",
+                        str(out),
+                    ]
+                ),
+                0,
+            )
+            row = json.loads(out.read_text())[0]
+            self.assertEqual(row["status"], "CPU check passed")
+            self.assertEqual(row["file"], "case.sql")
+
+    def test_gpu_corpus_requires_interception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "case.sql").write_text("CREATE TABLE t(k INT); SELECT k FROM t;")
+            out = root / "corpus.json"
+            with patch("siriusfuzz.cli._engine") as engine, patch(
+                "siriusfuzz.cli.Session"
+            ) as session, patch("siriusfuzz.cli.Evaluator") as evaluator:
+                engine.return_value.cpu_only = False
+                session.return_value.check_interception.return_value = (
+                    False,
+                    "canary missing",
+                )
+                self.assertEqual(
+                    main(["corpus", "--corpus-dir", tmp, "--out", str(out)]), 1
+                )
+                evaluator.assert_not_called()
+            row = json.loads(out.read_text())[0]
+            self.assertEqual(row["status"], "error")
+            self.assertIn("canary missing", row["detail"])
 
     def test_replay_restores_bundle_and_does_not_modify_it(self):
         with tempfile.TemporaryDirectory() as tmp:

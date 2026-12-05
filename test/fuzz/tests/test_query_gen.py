@@ -343,9 +343,14 @@ class TypeCoverage(unittest.TestCase):
                 ColumnRef("b", "ub", st.UBIGINT),
             ],
         )
-        for _ in range(200):
-            qg._gen_join_cond(left, right, "inner")
-        self.assertGreater(qg.stats["join:mixed_integer_keys"], 0)
+        conditions = [qg._gen_join_cond(left, right, "inner") for _ in range(200)]
+        self.assertTrue(
+            any(
+                "join:mixed_integer_keys" in cond.feature_tags
+                for cond in conditions
+                if cond
+            )
+        )
         self.assertEqual(
             exact_type(Agg("sum", ColumnRef("a", "b", st.BIGINT), kind="int")),
             st.HUGEINT,
@@ -422,26 +427,30 @@ class CastQuarantine(unittest.TestCase):
 
 
 class JoinBudget(unittest.TestCase):
-    def test_failed_generation_does_not_report_join_tag(self):
-        from siriusfuzz.query_gen import GenerationFailed
-
+    def test_coverage_only_counts_joins_in_the_emitted_query(self):
         cfg = load_config(None)
-        dg = DataGenerator(cfg, random.Random(4))
-        qg = QueryGenerator(cfg, dg.generate(4), random.Random(4), dg)
-        original = qg._generate_once
-        attempts = 0
-
-        def fail_once():
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                qg._note("join:discarded")
-                raise GenerationFailed("discard this attempt")
-            return original()
-
-        qg._generate_once = fail_once
-        qg.generate()
-        self.assertEqual(qg.stats["join:discarded"], 0)
+        dg = DataGenerator(cfg, random.Random(42))
+        qg = QueryGenerator(cfg, dg.generate(42), random.Random(42), dg)
+        join_tags = {
+            f"join:{name}"
+            for name in ("inner", "left", "right", "full", "semi", "anti", "cross")
+        }
+        for _ in range(200):
+            before = qg.stats.copy()
+            query = qg.generate()
+            tags = set(qg.stats - before)
+            joins = [n for n in walk(query) if isinstance(n, Join)]
+            self.assertEqual(tags & join_tags, {f"join:{j.join_type}" for j in joins})
+            if "join:grouped_inputs" in tags:
+                self.assertTrue(
+                    any(
+                        isinstance(j.left, Derived)
+                        and isinstance(j.right, Derived)
+                        and j.left.select.group_by
+                        and j.right.select.group_by
+                        for j in joins
+                    )
+                )
 
     def test_correlated_in_share_does_not_change_exists(self):
         from siriusfuzz import sqltypes as st
@@ -801,9 +810,8 @@ class ExpressionShapes(unittest.TestCase):
                 )
             ]
         )
-        for _ in range(200):
-            qg._gen_cast_boundary("int", scope, 0)
-        self.assertGreater(qg.stats["cast_boundary:integer_sign_change"], 0)
+        casts = [qg._gen_cast_boundary("int", scope, 0) for _ in range(200)]
+        self.assertTrue(any(cast.family == "integer_sign_change" for cast in casts))
 
     def test_scalar_and_case_shapes(self):
         cfg = load_config(
@@ -907,6 +915,34 @@ class WindowAndSetOpShapes(unittest.TestCase):
                 any(isinstance(n, (Exists, InSubquery)) for n in walk(agg.filter))
             )
 
+    def test_union_all_limit_checks_every_arm(self):
+        from itertools import chain, repeat
+        from unittest.mock import patch
+        from siriusfuzz import sqltypes as st
+
+        cfg = load_config(
+            None,
+            [
+                "features.set_ops.union=false",
+                "features.set_ops.except=false",
+                "features.set_ops.intersect=false",
+            ],
+        )
+        dg = DataGenerator(cfg, random.Random(1))
+        qg = QueryGenerator(cfg, dg.generate(1), random.Random(1), dg)
+        col = ColumnRef("a", "f", st.DOUBLE)
+        stored = Select([SelectItem(col, "c0")], None)
+        computed = Select([SelectItem(Arith("+", col, col, "float"), "c0")], None)
+        ordered = 0
+        for _ in range(20):
+            with patch.object(
+                qg, "_gen_select", side_effect=chain([stored], repeat(computed))
+            ):
+                query = qg._gen_setop(0)
+            ordered += bool(query.order_by)
+            self.assertIsNone(query.limit)
+        self.assertGreater(ordered, 0)
+
     def test_set_operations_and_exact_float_keys(self):
         queries = self.generated(
             [
@@ -934,6 +970,10 @@ class WindowAndSetOpShapes(unittest.TestCase):
         self.assertGreaterEqual(len(shared) / len(membership), 0.5)
         for q in queries:
             for n in walk(q):
+                if isinstance(n, SetOp) and n.limit is not None:
+                    self.assertFalse(
+                        any(has_computed_float(arm.items) for arm in n.arms)
+                    )
                 if isinstance(n, SetOp) and "ALL" not in n.op:
                     self.assertFalse(
                         any(has_computed_float(arm.items) for arm in n.arms), n.sql()

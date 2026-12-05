@@ -10,8 +10,9 @@ Nodes are plain dataclasses. ``sql()`` renders DuckDB SQL; ``iter_children`` /
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field, fields
-from typing import Any, Iterator
+from typing import Any, Iterator, Self
 
 from . import sqltypes as st
 
@@ -21,6 +22,15 @@ def q(ident: str) -> str:
 
 
 class Node:
+    # Generator choices that cannot be inferred from SQL alone. The tags follow
+    # the subtree when it is copied and disappear when it is discarded.
+    feature_tags: tuple[str, ...] = ()
+
+    def tagged(self, *features: str) -> Self:
+        node = copy.copy(self)
+        node.feature_tags = self.feature_tags + features
+        return node
+
     def sql(self) -> str:  # pragma: no cover - abstract
         raise NotImplementedError
 
@@ -418,23 +428,21 @@ class Alias(Expr):
         return q(self.name)
 
 
-def output_items(query: "Query") -> list[SelectItem]:
-    """The select list that defines a query's output columns."""
-    node = query
-    while isinstance(node, SetOp):
-        node = node.arms[0]
-    return node.items if isinstance(node, Select) else []
+def has_computed_float_output(query: "Query") -> bool:
+    """A set operation can receive approximate values from any of its arms."""
+    if isinstance(query, SetOp):
+        return any(has_computed_float_output(arm) for arm in query.arms)
+    return has_computed_float(query.items)
 
 
-def has_computed_float(items: list[SelectItem], names: set[str] | None = None) -> bool:
-    """True when an output column (restricted to ``names`` when given) is a FLOAT/DOUBLE
+def has_computed_float(items: list[SelectItem]) -> bool:
+    """True when an output column is a FLOAT/DOUBLE
     produced by an aggregate or arithmetic rather than read from a table. CPU and GPU agree
     on such values only within tolerance, so sorting on them can legitimately permute
     near-ties; they are not usable as ORDER BY keys for a positional comparison or LIMIT.
     """
     return any(
-        (names is None or it.alias in names)
-        and it.expr.kind == "float"
+        it.expr.kind == "float"
         and (not isinstance(it.expr, ColumnRef) or it.expr.computed_float)
         for it in items
     )

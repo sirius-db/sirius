@@ -39,8 +39,8 @@ from .artifacts import runtime_info, write_json
 from .compare import ResultSet, Tolerances, compare_mode, compare_results
 from .config import FuzzConfig
 from .dataset_variants import (
-    choose as choose_dataset_variants,
-    comment as variant_comment,
+    dataset_sql,
+    for_dataset,
 )
 from .query_gen import QueryGenerator
 from .reduce import reduce_query
@@ -320,8 +320,11 @@ class Evaluator:
             if part.status == "error" and gpu:
                 verdict, reason = classify_gpu_error(part.error)
                 if verdict in (Verdict.PLAN_FALLBACK, Verdict.RUNTIME_FALLBACK):
-                    # The base comparison passed and the GPU declines this
-                    # partition: the check could not run, nothing failed.
+                    # Optional sampling may skip a declined partition. During replay
+                    # this partition is the check that must pass to clear the finding.
+                    if self.forced_tlp is not None:
+                        rec.verdict = verdict.value
+                        rec.reason = reason
                     return
             # The partition query is itself the reproducer: it becomes the
             # record's SQL so the finding replays as a plain CPU/GPU run.
@@ -385,20 +388,7 @@ class Evaluator:
                 # The permuted dataset is used only by the CPU ambiguity check.
                 # Pin names are session-wide; pinning the same table name again
                 # would replace the main dataset's pin.
-                perm_variants = choose_dataset_variants(
-                    self.cfg.data,
-                    [table.name for table in getattr(self.dataset, "tables", [])],
-                    self.dataset.seed,
-                    parquet_exclude=(
-                        {
-                            t.name
-                            for t in getattr(self.dataset, "tables", [])
-                            if any(c.type.name == "TIMESTAMP_MS" for c in t.columns)
-                        }
-                        if not self.cfg.data.parquet.timestamp_ms
-                        else set()
-                    ),
-                )
+                perm_variants = for_dataset(self.cfg.data, self.dataset)
                 perm_variants["pin"] = {}
                 self.s.load_dataset(
                     self.dataset,
@@ -720,27 +710,13 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
             ds_seed = args.seed * 1000 + dataset_idx
             generation_start = time.monotonic()
             ds = data_gen.generate(ds_seed)
-            dataset_variants = choose_dataset_variants(
-                cfg.data,
-                [table.name for table in ds.tables],
-                ds_seed,
-                parquet_exclude=(
-                    {
-                        t.name
-                        for t in ds.tables
-                        if any(c.type.name == "TIMESTAMP_MS" for c in t.columns)
-                    }
-                    if not cfg.data.parquet.timestamp_ms
-                    else set()
-                ),
-            )
+            dataset_variants = for_dataset(cfg.data, ds)
             stem = f"w{w}-s{args.spawn_id}-d{dataset_idx}"
             alias = f"fz{w}_{dataset_idx}"
             (run_dir / "datasets").mkdir(parents=True, exist_ok=True)
             (run_dir / "datasets" / f"{stem}.sql").write_text(
                 f"-- siriusfuzz dataset {stem} (seed {ds_seed})\n"
-                + variant_comment(dataset_variants)
-                + f"{ds.schema_sql()}\n{ds.data_sql()}\nCHECKPOINT;\n"
+                + dataset_sql(ds, dataset_variants)
             )
             send(
                 {
