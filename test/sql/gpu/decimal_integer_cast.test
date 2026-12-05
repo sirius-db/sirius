@@ -160,6 +160,7 @@ CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stat
 statement ok
 SET gpu_execution = true;
 
+# path: cpu_replay
 statement error
 SELECT CAST(v AS TINYINT) FROM dec_bounds;
 ----
@@ -226,12 +227,21 @@ Sirius GPU execution failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort d128_2
 SELECT id, TRY_CAST(v AS UHUGEINT) FROM read_parquet('{TEST_DIR}/decimal_integer_cast_decimal_cast.parquet')
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
 
 query II rowsort d128_2
 SELECT id, TRY_CAST(v AS UHUGEINT) FROM read_parquet('{TEST_DIR}/decimal_integer_cast_decimal_cast.parquet')
@@ -248,11 +258,14 @@ endloop
 statement ok
 RESET expression_evaluator_strategy;
 
-# The counters that a GPU query must not move did not move in this file.
+# What this file must do to the execution counters, counted from its statements: 120
+# GPU executions with 120 rebinds, 0 plan-time fallbacks and 8 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
 statement ok
 SET gpu_execution = false;
 
-query IIIII
-SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
 ----
-0	0	0	0	0
+120	120	0	8	0	0	0	0	0	0	0

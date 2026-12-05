@@ -92,8 +92,25 @@ statement ok
 CREATE TABLE cte_write_target (k INTEGER);
 
 statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: plan_time_fallback
+statement ok
 WITH ins AS (INSERT INTO cte_write_target VALUES (42) RETURNING k) SELECT 1;
 
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+statement ok
+SET gpu_execution = true;
+
+# path: gpu
 query II
 SELECT count(*), min(k) FROM cte_write_target;
 ----
@@ -149,12 +166,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query I rowsort delim_3
 SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query I rowsort delim_3
 SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
@@ -178,12 +204,28 @@ statement ok
 SET enable_duckdb_fallback = true;
 
 statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+statement ok
 EXECUTE under_default;
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+statement ok
+SET gpu_execution = true;
 
 statement ok
 SET enable_duckdb_fallback = false;
 
 # Without a CPU fallback, the error names the setting.
+# path: none
 statement error
 SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
 ----
@@ -216,11 +258,14 @@ SELECT count(*) FROM ct o WHERE k > (SELECT avg(k) FROM ct i WHERE i.g < o.g)
 
 endloop
 
-# The counters that a GPU query must not move did not move in this file.
+# What this file must do to the execution counters, counted from its statements: 12
+# GPU executions with 12 rebinds, 3 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
 statement ok
 SET gpu_execution = false;
 
-query IIIII
-SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
 ----
-0	0	0	0	0
+12	12	3	0	0	0	0	0	0	0	0

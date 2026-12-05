@@ -130,14 +130,25 @@ Every file follows one pattern (`test/sql/gpu/cte.test` is a short example):
 
 - `load {TEST_DIR}/<name>.duckdb`, because the native GPU scan reads the blocks of a database file,
   and `CHECKPOINT` after the data is loaded.
-- `SET enable_duckdb_fallback = false`, so a statement that Sirius cannot run on the GPU fails
-  instead of running on the CPU. A result is then a GPU result.
+- `SET enable_duckdb_fallback = false`, so a statement that Sirius cannot plan or run on the GPU
+  fails instead of running on the CPU. That alone does not prove a GPU execution: Sirius can also
+  leave a statement to DuckDB without an error. The footer of the file does (see below).
 - Each query runs inside `foreach gpu false true` with `SET gpu_execution = {gpu}` under one result
   label (`query II rowsort my_label`). The runner fails the file when the CPU and the GPU results
   differ. A label does not take a loop variable: use `reset label` when the query text changes in a
   loop.
 - An expected fallback is a `statement error` with `GPU plan generation failed` (plan time) or
-  `Sirius GPU execution failed` (run time), followed by the same query with fallback on.
+  `Sirius GPU execution failed` (run time), followed by the same query with fallback on. A snapshot
+  of the counters around that query checks its path: one fallback and no execution at plan time,
+  one execution and one replay at run time.
+- The footer of each file states what the whole file does to the counters: the number of GPU
+  executions and rebinds, of plan-time fallbacks and of replays, and zero for the skip and mismatch
+  counters. A new GPU query adds one execution and one rebind; the failing footer prints the
+  numbers it measured. A comment `# path: <name>` above a statement names its path where the
+  statement alone does not show it (`gpu`, `gpu_error`, `plan_time_fallback`, `cpu_replay`).
+- A label compares the printed values. Round a float aggregate whose last bits depend on the
+  reduction order (`round(avg(v), 6)`), and keep a check of result column types in C++
+  (`test/cpp/integration/test_gpu_result_types.cpp`).
 - `sirius_execution_stats()` returns the execution counters (rebinds, executions, fallbacks,
   mismatches) as one row. It exists only with `SIRIUS_ENABLE_TEST_OPTIONS=1`, which the runner
   script sets. Read it into a table (`CREATE TEMP TABLE s AS SELECT * FROM sirius_execution_stats()`)
