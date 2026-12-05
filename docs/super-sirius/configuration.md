@@ -1080,6 +1080,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `use_hw_decompression` | false | Startup-only opt-in to cuDF hardware (on-GPU) decompression for compressed Parquet scans. When set and every GPU reports support, Sirius exports `LIBCUDF_HW_DECOMPRESSION=ON` for the lifetime of the context. Enable only on GPUs known to support it: the support probe is also true on some GPUs (e.g. T4) where the runtime path fails. |
 | `enable_dense_count_join` | true | Fuse `COUNT(col \| *) GROUP BY <preserved-side join key>` over a LEFT/RIGHT integer equi-join into the `DENSE_COUNT_JOIN` operator (TPC-H q13 shape): a direct-address count histogram over the preserved key domain replaces the join build, output materialization, and re-aggregation. |
 | `enable_delim_aggregate_reuse` | true | Compute a decorrelated subquery's MIN/MAX/AVG from the delim CTE's outer rows instead of rescanning the subquery's tables, when the outer rows provably hold every subquery row for their key (TPC-H q2 and q17 shapes). See [Subquery Aggregates from the Delim CTE's Rows](optimizations.md#subquery-aggregates-from-the-delim-ctes-rows). |
+| `enable_equal_join_sharing` | true | Compute two inner joins that hold the same rows under one operator once, as a materialized CTE read in both places (TPC-H q11 shape), when one of them outputs every column of the other. See [Equal Joins Computed Once](optimizations.md#equal-joins-computed-once). |
 | `enable_partial_aggregate_below_join` | true | Compute `SUM`/`MIN`/`MAX` per join key below a join whose other side only adds variable-width columns the aggregate groups by, and combine the partial results above it (TPC-H q10 shape). The join is an inner join, or an outer join that keeps every row of the aggregated side. See [Partial Aggregate Below a Payload Join](optimizations.md#partial-aggregate-below-a-payload-join). |
 | `enable_subquery_key_carry` | true | Restrict every table a correlated subquery ties to its correlation column by an equality to the outer rows' keys, before DuckDB orders the joins (TPC-Havoc Q05 shape). See [Subquery Keys Carried Across an Equality](optimizations.md#subquery-keys-carried-across-an-equality). |
 | `enable_exists_from_aggregate` | true | Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also reads, and keep the outer rows that have a group. See [EXISTS Answered from an Aggregate Subquery](optimizations.md#exists-answered-from-an-aggregate-subquery). |
@@ -1176,7 +1177,7 @@ For TPC-H Parquet runs, the helper script runs queries and labels each
 `(query, iteration)` pair before executing it:
 
 ```bash
-pixi run -- ./test/tpch_performance/run_tpch_parquet_and_generate_telemetry.sh \
+pixi run -- ./test/performance/run_tpch_parquet_and_generate_telemetry.sh \
   --iterations 1 \
   --parquet-dir /data/tpch/sf100/p16/zstd-8/ \
   100
@@ -1304,11 +1305,12 @@ leaving the previous sink active.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `expression_evaluator_strategy` | `ast_interpret` | Expression evaluator strategy: `materialize`, `ast_interpret`, or `ast_jit` |
+| `expression_evaluator_strategy` | `ast_interpret` | Expression evaluator strategy: `materialize`, `ast_interpret`, `ast_jit`, or `nvrtc_jit` (compiles each expression tree into one fused CUDA kernel with NVRTC; see [expression-executor.md](expression-executor.md)) |
 | `enable_regex_jit_impl` | true | Enable the specialized JIT implementation for supported regex patterns |
+| `nvrtc_jit_fuse_multiply_add` | false | Let `nvrtc_jit` kernels fuse a DOUBLE or FLOAT multiplication with an addition or subtraction of its product. Multiply-add chains run faster. The product is no longer rounded before the addition, so the sum can differ from DuckDB and from the other strategies, and where its terms cancel so can its sign, whether it is zero, and whatever is computed from it: comparisons and filter results, CASE branches, casts, join and group keys (see [expression-executor.md](expression-executor.md#setting-the-strategy)). Ignored by the other strategies |
 
 These settings are connection-local: use `SET` or `SET SESSION`; `SET GLOBAL` is
-rejected. `RESET` restores the registered default. Query initialization captures both
+rejected. `RESET` restores the registered default. Query initialization captures these
 settings in an immutable snapshot, so later changes do not affect an existing query.
 Evaluators retain their own policy values rather than reading mutable global defaults.
 
@@ -1429,6 +1431,7 @@ also accept connection-level `SET` overrides using the same names.
 | `mark_join_build_switch_ratio` | 8.0 | STANDARD MARK join build-side switch ratio (0 disables) |
 | `enable_dense_count_join` | true | Enable the fused count-over-outer-join operator; accepted only as a strict boolean under `sirius.operator_params`. |
 | `enable_delim_aggregate_reuse` | true | Compute decorrelated subquery aggregates from the delim CTE's outer rows |
+| `enable_equal_join_sharing` | true | Compute two equal inner joins under one operator once, as a materialized CTE; see [Optimizations](optimizations.md#equal-joins-computed-once). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_equal_join_sharing` in YAML. |
 | `enable_exists_minmax_rewrite` | true | Rewrite sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same table into one scan and a per-key `MIN`/`MAX` aggregate; see [Optimizations](optimizations.md#correlated-exists-minmax-rewrite). |
 | `enable_partial_aggregate_below_join` | true | Aggregate below a join that only adds group-by payload: an inner join, or an outer join that keeps every row of the aggregated side; see [Optimizations](optimizations.md#partial-aggregate-below-a-payload-join). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_partial_aggregate_below_join` in YAML. |
 | `partial_aggregate_min_kept_share` | 0.7 | The share of its unfiltered rows a scan joined to the aggregated input must be estimated to keep for the partial aggregate pushdown to apply; 0 accepts any other side. Test-only: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`, and has no YAML key. |

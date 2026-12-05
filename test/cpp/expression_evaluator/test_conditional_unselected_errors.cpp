@@ -28,6 +28,7 @@
 
 #include <catch.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
+#include <sirius/exception.hpp>
 
 #include <cstdint>
 #include <limits>
@@ -605,7 +606,9 @@ TEST_CASE("CASE raises error() only for rows its WHEN wins",
     CHECK(host_rows<int32_t>(result.column()) == rows<int32_t>{1, 1});
     CHECK(result.selective_evaluations == 0);
     auto const bad = dates({1, 2});
-    REQUIRE_THROWS_WITH(evaluate(*make(), bad.view(), strategy), more_than_one_row);
+    REQUIRE_THROWS_MATCHES(evaluate(*make(), bad.view(), strategy),
+                           sirius::invalid_input_exception,
+                           Catch::Matchers::MessageMatches(more_than_one_row));
   }
   SECTION("later WHEN")
   {
@@ -619,7 +622,9 @@ TEST_CASE("CASE raises error() only for rows its WHEN wins",
     auto const input = dates({1, 3, -1});
     auto result      = evaluate(*make(1), input.view(), strategy);
     CHECK(host_rows<int32_t>(result.column()) == rows<int32_t>{0, 0, 2});
-    REQUIRE_THROWS_WITH(evaluate(*make(-1), input.view(), strategy), more_than_one_row);
+    REQUIRE_THROWS_MATCHES(evaluate(*make(-1), input.view(), strategy),
+                           sirius::invalid_input_exception,
+                           Catch::Matchers::MessageMatches(more_than_one_row));
   }
 }
 

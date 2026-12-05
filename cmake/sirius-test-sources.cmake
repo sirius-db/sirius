@@ -107,17 +107,33 @@ set(TEST_SOURCES
     test/cpp/expression/test_ast_aggregate.cpp
     test/cpp/expression/test_ast_clone.cpp
     test/cpp/expression/test_ast_substitute.cpp
+    test/cpp/expression/test_ast_to_string.cpp
     test/cpp/expression/test_ast_from_duckdb.cpp
     test/cpp/expression/test_ast_scaffold.cpp
     test/cpp/expression/test_comparison_type_mapping.cpp
     test/cpp/expression/test_function_id.cpp
     test/cpp/expression/test_value.cpp
+    test/cpp/expression_evaluator/bench_expression_evaluator.cpp
     test/cpp/expression_evaluator/test_checked_division.cpp
     test/cpp/expression_evaluator/test_conditional_unselected_errors.cpp
     test/cpp/expression_evaluator/test_expression_evaluator.cpp
     test/cpp/expression_evaluator/test_expression_evaluator_ast_equivalence.cpp
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
     test/cpp/expression_evaluator/test_like_multiliteral.cpp
+    test/cpp/expression_evaluator/test_nvrtc_arithmetic.cpp
+    test/cpp/expression_evaluator/test_nvrtc_casts.cpp
+    test/cpp/expression_evaluator/test_nvrtc_compile_failure.cpp
+    test/cpp/expression_evaluator/test_nvrtc_constant_list.cpp
+    test/cpp/expression_evaluator/test_nvrtc_evaluator.cpp
+    test/cpp/expression_evaluator/test_nvrtc_in_list.cpp
+    test/cpp/expression_evaluator/test_nvrtc_kernel_launches.cpp
+    test/cpp/expression_evaluator/test_nvrtc_constant_pool_cache.cpp
+    test/cpp/expression_evaluator/test_nvrtc_overflow_poison.cpp
+    test/cpp/expression_evaluator/test_nvrtc_poison_mask.cpp
+    test/cpp/expression_evaluator/test_nvrtc_predicates.cpp
+    test/cpp/expression_evaluator/test_nvrtc_strings.cpp
+    test/cpp/expression_evaluator/test_nvrtc_temporal.cpp
+    test/cpp/expression_evaluator/test_nvrtc_translation.cpp
     test/cpp/expression_evaluator/test_round_floating_point.cpp
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
@@ -131,8 +147,10 @@ set(TEST_SOURCES
     test/cpp/integration/test_dictionary_carrier_sources.cpp
     test/cpp/integration/test_gpu_execution_cast_date_predicates.cpp
     test/cpp/integration/test_gpu_execution_conditional_errors.cpp
+    test/cpp/integration/test_gpu_execution_string_constants.cpp
     test/cpp/integration/test_gpu_execution_dense_count_join.cpp
     test/cpp/integration/test_gpu_execution_delim_cte_rewrites.cpp
+    test/cpp/integration/test_gpu_execution_equal_join_sharing.cpp
     test/cpp/integration/test_gpu_execution_exists_minmax_rewrite.cpp
     test/cpp/integration/test_gpu_execution_partial_aggregate_pushdown.cpp
     test/cpp/integration/test_gpu_execution_distinct.cpp
@@ -149,6 +167,11 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_parquet_nan.cpp
     test/cpp/integration/test_gpu_execution_semantic_cast_fallback.cpp
     test/cpp/integration/test_gpu_execution_setting_scope.cpp
+    test/cpp/integration/test_gpu_execution_fused_multiply_add.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_casts.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_filter_set.cpp
+    test/cpp/integration/test_gpu_execution_nvrtc_in_list.cpp
+    test/cpp/integration/test_gpu_execution_sql_errors.cpp
     test/cpp/integration/test_gpu_execution_table_function.cpp
     test/cpp/integration/test_required_null_scan.cpp
     test/cpp/integration/test_query_lifecycle_slot.cpp
@@ -294,6 +317,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_dense_count_join_detection.cpp
     test/cpp/planner/test_delim_aggregate_reuse.cpp
     test/cpp/planner/test_delim_cte_rewrites.cpp
+    test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
     test/cpp/planner/test_one_worker_parity.cpp
