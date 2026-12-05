@@ -332,13 +332,23 @@ std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
   std::size_t scans_with_table_rows   = 0;
   std::size_t scans_with_known_widths = 0;
   std::size_t streams                 = 0;
+  std::size_t streams_measured        = 0;
   std::size_t streams_with_rows       = 0;
   op::scan::scan_admission_hint const no_hint{};
   for (auto const* input : inputs) {
     if (input->type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE) {
-      // A stream read has no projection or filter pushdown, so every declared column arrives.
       auto const& stream = input->Cast<op::sirius_physical_streaming_source>();
       ++streams;
+      // A closed stream already holds every batch it will deliver, and each batch states its
+      // size: count those bytes instead of estimating them. That is every stream of a fragment,
+      // which runs only once its inputs are closed.
+      if (auto const held = stream.closed_input_bytes()) {
+        ++streams_measured;
+        estimates.push_back({.measured_bytes = *held});
+        continue;
+      }
+      // Still open: the declared count is all there is. A stream read has no projection or
+      // filter pushdown, so every declared column arrives.
       if (stream.declared_rows().has_value()) { ++streams_with_rows; }
       estimates.push_back(
         {stream_admission_row_count(static_cast<uint64_t>(input->estimated_cardinality),
@@ -375,9 +385,11 @@ std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
   if (!total_bytes.has_value()) {
     SIRIUS_LOG_DEBUG(
       "[gpu_alloc] not estimated: no input, or an input without a row count, among {} scan(s) "
-      "and {} streaming source(s), {} of them with a declared row count -> all {} GPU(s)",
+      "and {} streaming source(s), {} of them closed and {} open with a declared row count -> "
+      "all {} GPU(s)",
       scans,
       streams,
+      streams_measured,
       streams_with_rows,
       n_gpus);
     return gpu_ids;
@@ -405,11 +417,12 @@ std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
   }
   SIRIUS_LOG_DEBUG(
     "[gpu_alloc] estimate sources: {} of {} scan(s) sized from the table's unfiltered row count, "
-    "{} with column widths from Parquet footers or table statistics; {} streaming source(s) "
-    "sized from their declared row count",
+    "{} with column widths from Parquet footers or table statistics; {} of {} streaming "
+    "source(s) sized from the bytes they hold, the rest from their declared row count",
     scans_with_table_rows,
     scans,
     scans_with_known_widths,
+    streams_measured,
     streams);
   if (static_cast<int>(gpu_ids.size()) > k) { gpu_ids.resize(static_cast<size_t>(k)); }
   return gpu_ids;

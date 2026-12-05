@@ -43,7 +43,8 @@ struct stream_input_binding {
   op::sirius_physical_streaming_source* built = nullptr;
 
   /// Reported to the optimizer as the scan's cardinality, and what GPU admission sizes the
-  /// stream from. nullopt keeps DuckDB's default of 1 and leaves the stream unsized.
+  /// stream from while it is still open; a closed stream is sized from the batches it holds.
+  /// nullopt keeps DuckDB's default of 1 and leaves an open stream unsized.
   std::optional<std::uint64_t> estimated_rows;
 };
 

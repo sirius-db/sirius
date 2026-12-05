@@ -407,18 +407,21 @@ struct operator_params {
   /// Share of GPU tier capacity for the histogram when the budget above is 0.
   double dense_count_join_memory_fraction = config::DEFAULT_DENSE_COUNT_JOIN_MEMORY_FRACTION;
 
-  /// Admission-time GPU allocation: target bytes of projected scan input per GPU.
+  /// Admission-time GPU allocation: target bytes of projected input per GPU.
   /// At query start, the engine estimates the bytes the query's scans decode from each scan's
   /// row count (the larger of the planner's estimate and the table's unfiltered count) × the
-  /// width of the columns it reads (output and filter-only), plus each streaming source's
-  /// declared rows × the width of its columns, then assigns
-  /// ceil(total_bytes / admission_bytes_per_gpu) GPUs, clamped to [1, active_gpu_count].
+  /// width of the columns it reads (output and filter-only), plus the bytes each streaming
+  /// source holds (its declared rows × the width of its columns while it is still open), then
+  /// assigns ceil(total_bytes / admission_bytes_per_gpu) GPUs, clamped to
+  /// [1, active_gpu_count].
   /// 0 disables dynamic estimation and falls back to topology.gpus_per_query.
   uint64_t admission_bytes_per_gpu = 0;
 
-  /// Bytes assumed per variable-width column (VARCHAR, LIST, STRUCT) when computing
-  /// per-row byte estimates for admission; a fixed-size ARRAY is sized from its element type
-  /// and length instead. Only used when admission_bytes_per_gpu > 0.
+  /// Bytes assumed per variable-width column (VARCHAR, LIST, STRUCT) when computing per-row
+  /// byte estimates; a fixed-size ARRAY is sized from its element type and length instead.
+  /// Admission reads it only when admission_bytes_per_gpu > 0. The planner reads it for every
+  /// RIGHT SEMI / RIGHT ANTI join, to size the join's kept side against
+  /// max_build_probe_resident_bytes.
   uint64_t avg_variable_column_bytes = 32;
 
   /// Most uncached footers the footer-statistics pass reads for one scan, remote and local files

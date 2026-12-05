@@ -250,7 +250,31 @@ TEST_CASE("an ARRAY column changes the admitted GPU count", "[admission_estimato
   CHECK(scan_bytes_per_row({types[0]}, hint, k_avg_var) == 8 + 3076);
 }
 
-TEST_CASE("stream_admission_row_count sizes a stream from its declared row count only",
+TEST_CASE("total_scan_bytes counts a closed stream's bytes as they are", "[admission_estimator]")
+{
+  constexpr auto k_max = std::numeric_limits<uint64_t>::max();
+  // The bytes are the size: no row count is read, and none is needed.
+  CHECK(total_scan_bytes({{.measured_bytes = 12'000'000}}) == std::optional<uint64_t>{12'000'000});
+  CHECK(total_scan_bytes({{.rows = 0, .bytes_per_row = 0, .measured_bytes = 4096}}) ==
+        std::optional<uint64_t>{4096});
+  // Joined to a small scan: the stream decides the count, as a declared one did.
+  auto const total = total_scan_bytes({{.measured_bytes = 12'000'000}, {25, 8}});
+  REQUIRE(total == std::optional<uint64_t>{12'000'200});
+  CHECK(gpu_count_for_bytes(*total, 4ULL << 20, 4) == 3);
+  // A closed stream that holds nothing is empty, not unknown: the rest of the plan is still
+  // sized. An estimated input of zero rows next to it is still unknown.
+  CHECK(total_scan_bytes({{.measured_bytes = 0}, {25, 8}}) == std::optional<uint64_t>{200});
+  CHECK(total_scan_bytes({{.measured_bytes = 0}}) == std::optional<uint64_t>{0});
+  CHECK(gpu_count_for_bytes(0, 4ULL << 20, 4) == 4);
+  CHECK_FALSE(total_scan_bytes({{.measured_bytes = 12'000'000}, {0, 8}}).has_value());
+  // Saturates like the estimated inputs.
+  CHECK(total_scan_bytes({{.measured_bytes = k_max}, {.measured_bytes = 1}}) ==
+        std::optional<uint64_t>{k_max});
+  CHECK(total_scan_bytes({{.measured_bytes = k_max - 100}, {25, 8}}) ==
+        std::optional<uint64_t>{k_max});
+}
+
+TEST_CASE("stream_admission_row_count sizes an open stream from its declared row count only",
           "[admission_estimator]")
 {
   // DuckDB plans a stream that declared no row count as one row, which is not a size.

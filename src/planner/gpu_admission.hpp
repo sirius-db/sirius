@@ -90,11 +90,16 @@ inline std::vector<int> apply_gpu_cap(std::vector<int> gpu_ids, int cap)
  * @brief Estimated GPU bytes per row of one column of type @p type.
  *
  * Fixed-width types defer to logical_type::fixed_width_byte_size(), which already tracks the
- * cuDF carrier each one lands in. A fixed-size ARRAY costs what the native decoder budgets for
- * it (`op::scan::estimate_decoded_bytes_budget`): a 4-byte list offset per row plus
- * `array_size` elements, each sized by this same rule. Every other variable-width type, and an
- * ARRAY that records no element type or size, has no static width and costs @p avg_var_bytes.
- * Saturates instead of wrapping.
+ * cuDF carrier each one lands in. A fixed-size ARRAY costs a 4-byte list offset per row plus
+ * `array_size` elements, each sized by this same rule; the native decoder budgets an ARRAY
+ * column by calling this (`op::scan::estimate_decoded_bytes_budget`), so the two cannot drift.
+ * Every other variable-width type, and an ARRAY that records no element type or size, has no
+ * static width and costs @p avg_var_bytes. Saturates instead of wrapping.
+ *
+ * Read outside admission too: the kept-side size check of a RIGHT SEMI / RIGHT ANTI join
+ * (sirius_plan_comparison_join.cpp) and the distributed planner's broadcast estimate
+ * (distributed_plan.cpp) both size rows with estimate_bytes_per_row, whatever
+ * `admission_bytes_per_gpu` is.
  */
 inline uint64_t column_bytes_per_row(const sirius::logical_type& type, uint64_t avg_var_bytes)
 {
@@ -244,13 +249,19 @@ inline uint64_t admission_row_count(uint64_t planner_rows, std::optional<uint64_
 }
 
 /**
- * @brief The row count admission sizes a STREAMING_SOURCE from: the count the fragment declared
- * for the stream (`sirius_physical_streaming_source::declared_rows`), or 0 when it declared
- * none.
+ * @brief The row count admission sizes a STREAMING_SOURCE from while the stream is still open:
+ * the count the fragment declared for it (`sirius_physical_streaming_source::declared_rows`),
+ * or 0 when it declared none.
+ *
+ * A closed stream is not sized from a row count at all: every batch is already queued, and
+ * admission adds up their bytes (`sirius_physical_streaming_source::closed_input_bytes`). No
+ * caller admits a fragment before its inputs close today (`exec::streaming_fragment::run()`
+ * refuses an open input), so this is the rule for one that starts earlier.
  *
  * DuckDB plans an undeclared stream as one row, so @p planner_rows alone would size it as
  * empty. Zero makes the plan unsized instead (total_scan_bytes), which keeps every candidate
- * GPU. A declared count is raised to @p planner_rows as a scan's is (admission_row_count).
+ * GPU; a count declared as 0 does the same. A declared count is raised to @p planner_rows as a
+ * scan's is (admission_row_count).
  */
 inline uint64_t stream_admission_row_count(uint64_t planner_rows,
                                            std::optional<uint64_t> declared_rows)
@@ -275,27 +286,38 @@ inline uint64_t accumulate_scan_bytes(uint64_t running, uint64_t rows, uint64_t 
   return running + scan_bytes;
 }
 
-/// Row count and per-row width of one input of the plan, a GPU scan or a streaming source.
+/// Size of one input of the plan, a GPU scan or a streaming source: a row count and per-row
+/// width to estimate it from, or the bytes that were counted.
 struct scan_estimate {
-  uint64_t rows;
-  uint64_t bytes_per_row;
+  uint64_t rows          = 0;
+  uint64_t bytes_per_row = 0;
+  /// Set for an input whose bytes were counted, not estimated: a closed streaming source
+  /// (`sirius_physical_streaming_source::closed_input_bytes`). The input is exactly this many
+  /// bytes, zero included, and `rows` and `bytes_per_row` are not read.
+  std::optional<uint64_t> measured_bytes{};
 };
 
 /**
  * @brief Total projected bytes the plan's inputs bring in (what its scans decode and its
- * streaming sources receive), or nullopt when the plan cannot be sized.
+ * streaming sources hold), or nullopt when the plan cannot be sized.
  *
  * Zero rows is ambiguous — provably empty, or simply unestimated — and the two want
  * opposite treatments. Sirius already reads it as "cannot size" (sirius_physical_sort_sample
  * gates on `estimated_cardinality > 0`), so follow that: one unsized input, or no inputs at
  * all, makes the whole estimate unavailable and admission keeps the full capped fleet
- * rather than sizing from partial information.
+ * rather than sizing from partial information. A measured input is never ambiguous: it adds
+ * its bytes, and one that holds nothing adds nothing.
  */
 inline std::optional<uint64_t> total_scan_bytes(const std::vector<scan_estimate>& scans)
 {
+  constexpr auto k_max = std::numeric_limits<uint64_t>::max();
   if (scans.empty()) { return std::nullopt; }
   uint64_t total = 0;
   for (auto const& s : scans) {
+    if (s.measured_bytes.has_value()) {
+      total = *s.measured_bytes > k_max - total ? k_max : total + *s.measured_bytes;
+      continue;
+    }
     if (s.rows == 0) { return std::nullopt; }
     total = accumulate_scan_bytes(total, s.rows, s.bytes_per_row);
   }
@@ -354,11 +376,12 @@ inline bool admission_estimate_needed(uint64_t bytes_per_gpu,
  *
  * A non-zero `admission_bytes_per_gpu` narrows the candidates to the smallest count that keeps the
  * plan's estimated input bytes under it per GPU (gpu_count_for_bytes). The estimate reads each GPU
- * scan's planner row count, output types and admission hint, and each streaming source's declared
- * row count and column types (stream_admission_row_count). Every candidate is kept when the
- * setting is `0`, when the plan cannot be sized (total_scan_bytes: an input without a row count,
- * such as a stream whose fragment declared none), or on a single GPU, where the estimate is only
- * logged at DEBUG.
+ * scan's planner row count, output types and admission hint. A streaming source that is closed
+ * adds the bytes of the batches it holds, which is its real size; one still open adds its
+ * declared row count times the widths of its column types (stream_admission_row_count). Every
+ * candidate is kept when the setting is `0`, when the plan cannot be sized (total_scan_bytes: an
+ * input without a row count, such as an open stream whose fragment declared none), or on a
+ * single GPU, where the estimate is only logged at DEBUG.
  */
 [[nodiscard]] std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
                                                 std::vector<int> gpu_ids,
