@@ -402,7 +402,8 @@ TEST_CASE("tile merge policy is dense only where it was measured", "[kway_tile_m
   }
 
   // The dense policy on 152 SMs: a 16.8M-row round of 4096-row tiles at fan-in 8.
-  const auto shape = tile_merge_launch_shape(4102, 4096, 8, 152, 0, tile_merge_policy_for(true, 8, 10));
+  const auto shape =
+    tile_merge_launch_shape(4102, 4096, 8, 152, 0, tile_merge_policy_for(true, 8, 10));
   CHECK(shape.sub_tiles == 15);
   CHECK(shape.sub_rows == 274);
   CHECK(shape.block_tiles == 8);

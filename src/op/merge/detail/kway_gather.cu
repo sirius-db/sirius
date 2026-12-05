@@ -366,21 +366,19 @@ std::pair<std::unique_ptr<cudf::column>, bool> finish_strings(pending_column&& p
     std::tie(pending.offsets, chars_bytes) =
       cudf::strings::detail::make_offsets_child_column(sizes, sizes + rows, stream, mr);
   }
-  auto const short_strings =
-    chars_bytes < threshold && chars_bytes <= kShortStringAverageBytes * rows &&
-    pending.offsets->type().id() == cudf::type_id::INT32;
+  auto const short_strings = chars_bytes < threshold &&
+                             chars_bytes <= kShortStringAverageBytes * rows &&
+                             pending.offsets->type().id() == cudf::type_id::INT32;
   rmm::device_uvector<char> chars(0, stream, mr);
   if (short_strings) {
-    chars = rmm::device_uvector<char>(static_cast<std::size_t>(chars_bytes), stream, mr);
+    chars            = rmm::device_uvector<char>(static_cast<std::size_t>(chars_bytes), stream, mr);
     auto const begin = cuda::counting_iterator<cudf::size_type>{0};
-    thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                     begin,
-                     begin + rows,
-                     copy_short_strings_fn<decltype(pairs)>{
-                       pairs,
-                       pending.offsets->view().data<std::int32_t>(),
-                       chars.data(),
-                       too_long});
+    thrust::for_each(
+      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      begin,
+      begin + rows,
+      copy_short_strings_fn<decltype(pairs)>{
+        pairs, pending.offsets->view().data<std::int32_t>(), chars.data(), too_long});
   } else {
     chars = gather_chars_batched(pending.offsets->view(), chars_bytes, pairs, rows, stream, mr);
   }
@@ -539,8 +537,8 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
   // One flag per STRING column: a string was too long for the short-string copy.
   rmm::device_uvector<std::int32_t> too_long(num_strings, stream, temp_mr);
   if (num_strings > 0) {
-    CUDF_CUDA_TRY(cudaMemsetAsync(
-      too_long.data(), 0, too_long.size() * sizeof(std::int32_t), stream.value()));
+    CUDF_CUDA_TRY(
+      cudaMemsetAsync(too_long.data(), 0, too_long.size() * sizeof(std::int32_t), stream.value()));
   }
   bool check_too_long = false;
 
@@ -550,14 +548,8 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
     auto& column          = pending[c];
     auto const null_count = column.validity.nullable ? rows - counts[c] : 0;
     if (is_string(c)) {
-      auto finished = finish_strings(std::move(column),
-                                     map,
-                                     rows,
-                                     null_count,
-                                     host_totals[s],
-                                     too_long.data() + s,
-                                     stream,
-                                     mr);
+      auto finished = finish_strings(
+        std::move(column), map, rows, null_count, host_totals[s], too_long.data() + s, stream, mr);
       ++s;
       columns.push_back(std::move(finished.first));
       check_too_long = check_too_long || finished.second;
