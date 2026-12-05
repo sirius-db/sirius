@@ -745,15 +745,17 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_host(
   auto blob           = std::make_shared<pinned_compressed_blob>();
   blob->payload       = host_mr->allocate_multiple_blocks(encoded.payload_bytes, reservation);
   blob->payload_bytes = encoded.payload_bytes;
+  cuda::device_copy_batch copies;
   for (auto const& buffer : encoded.buffers) {
     if (buffer.size_bytes > 0 && buffer.device_ptr != nullptr) {
-      copy_device_to_pinned_blocks(buffer.device_ptr,
-                                   *blob->payload,
-                                   buffer.offset,
-                                   static_cast<std::size_t>(buffer.size_bytes),
-                                   stream);
+      add_device_to_pinned_blocks(copies,
+                                  buffer.device_ptr,
+                                  *blob->payload,
+                                  buffer.offset,
+                                  static_cast<std::size_t>(buffer.size_bytes));
     }
   }
+  CUDF_CUDA_TRY(copies.enqueue(stream));
   // The device buffers go with `encoded` at return.
   stream.sync();
   blob->header = std::move(encoded.header);

@@ -18,6 +18,7 @@
 
 #include "compressed_scan.hpp"
 #include "compression/simpatico_compressed_representation.hpp"
+#include "cuda/device_copy_batch.hpp"
 
 #include <rmm/device_buffer.hpp>
 
@@ -82,6 +83,15 @@ void copy_device_to_pinned_blocks(
   std::uint64_t dst_offset,
   std::size_t size,
   ::cuda::stream_ref stream);
+
+/// Add to @p batch the copies of @p size bytes from @p src_device into the pinned payload
+/// @p dst at logical byte offset @p dst_offset, one per block they touch.
+void add_device_to_pinned_blocks(
+  cuda::device_copy_batch& batch,
+  const void* src_device,
+  cucascade::memory::fixed_size_host_memory_resource::multiple_blocks_allocation& dst,
+  std::uint64_t dst_offset,
+  std::size_t size);
 
 /// Copy @p size bytes from the pinned payload at logical byte offset @p src_offset
 /// into device @p dst_device, enqueued on @p stream (host→device).
