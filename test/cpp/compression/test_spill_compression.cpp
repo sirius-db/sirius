@@ -1028,3 +1028,46 @@ TEST_CASE("spill compression: columns released as they encode", "[compression][s
   REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
   CHECK(digest(*batch) == expected);
 }
+
+TEST_CASE("spill compression: a reused plan that compresses poorly is chosen afresh",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  auto s                  = enabled_settings();
+  s.release_columns_early = true;
+  scoped_settings settings(s);
+  auto stream = utils::default_stream();
+
+  constexpr std::size_t rows = 1 << 20;
+  std::vector<std::int64_t> sorted(rows), noise(rows), small(rows);
+  std::iota(sorted.begin(), sorted.end(), std::int64_t{0});
+  std::mt19937_64 rng{7};
+  for (std::size_t i = 0; i < rows; ++i) {
+    noise[i] = static_cast<std::int64_t>(rng() >> 44);
+    small[i] = static_cast<std::int64_t>(i % 100);
+  }
+  auto const int64 = cudf::data_type{cudf::type_id::INT64};
+  auto make_batch  = [&](std::vector<std::int64_t> const& keys) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(numeric_column(int64, keys, stream));
+    columns.push_back(numeric_column(int64, small, stream));
+    return gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+  };
+  auto spill = [&](std::vector<std::int64_t> const& keys) {
+    auto batch          = make_batch(keys);
+    auto const expected = digest(*batch);
+    move_to(batch, env().host);
+    REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+    auto const bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+    move_to(batch, env().gpu);
+    CHECK(digest(*batch) == expected);
+    return bytes;
+  };
+
+  // The sorted keys' delta plan is cached, reused for the noise, which it packs a bit wider
+  // than bitpack does, and dropped for that, so the same noise then gets a plan of its own.
+  spill(sorted);
+  auto const reused = spill(noise);
+  auto const chosen = spill(noise);
+  CHECK(chosen < reused);
+}
