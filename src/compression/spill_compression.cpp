@@ -56,7 +56,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -446,15 +445,14 @@ struct encoded_batch {
   std::int64_t num_rows{0};
 };
 
-/// Workers a spilled batch's columns encode on, shared by every downgrade thread
-/// (SIRIUS_SPILL_ENCODE_WORKERS, 8 by default). A column's encode synchronizes its stream
-/// after each operator, so columns overlap only on threads of their own.
+/// Workers a spilled batch's columns encode on, shared by every downgrade thread. A column's
+/// encode synchronizes its stream after each operator, so columns overlap only on threads of
+/// their own; past 8, they contend more than they overlap.
+constexpr std::size_t kColumnEncodeWorkers = 8;
+
 exec::static_thread_pool& column_encode_pool()
 {
-  static exec::static_thread_pool pool([] {
-    auto const* env = std::getenv("SIRIUS_SPILL_ENCODE_WORKERS");
-    return env != nullptr && std::atoi(env) > 0 ? std::atoi(env) : 8;
-  }(), "spill_encode");
+  static exec::static_thread_pool pool(kColumnEncodeWorkers, "spill_encode");
   return pool;
 }
 
@@ -481,18 +479,13 @@ std::size_t column_device_bytes(cudf::column_view const& column, ::cuda::stream_
   return bytes;
 }
 
-/// Bytes of columns a released batch may have encoding at once: its largest column's times
-/// SIRIUS_SPILL_ENCODE_INFLIGHT (1 by default; 0 for no limit). A released column's memory
-/// returns as it encodes, so the peak is that of the columns encoding together.
+/// Bytes of columns a released batch may have encoding at once: its largest column's. A
+/// released column's memory returns as it encodes, so the peak is that of the columns encoding
+/// together, and the largest one encodes alone.
 std::size_t release_encode_budget(std::vector<std::size_t> const& column_bytes)
 {
-  static double const factor = [] {
-    auto const* env = std::getenv("SIRIUS_SPILL_ENCODE_INFLIGHT");
-    return env != nullptr ? std::atof(env) : 1.0;
-  }();
-  if (factor <= 0.0 || column_bytes.empty()) { return 0; }
-  auto const largest = *std::max_element(column_bytes.begin(), column_bytes.end());
-  return std::max<std::size_t>(1, static_cast<std::size_t>(factor * static_cast<double>(largest)));
+  if (column_bytes.empty()) { return 0; }
+  return std::max<std::size_t>(1, *std::max_element(column_bytes.begin(), column_bytes.end()));
 }
 
 /// Encodes each column of @p view with its plan on the encode workers, in @p order, column
