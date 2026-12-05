@@ -27,16 +27,19 @@ namespace sirius::exchange {
 /// - `sirius_worker_info()`: this process's pid; its boot id, a random id made once per process, so
 ///   the gateway can tell a restarted worker from the one it asked to exit; whether it joined
 ///   a set of workers (note_exchange_joined), since only a process that has must restart to join
-///   another; and the distributed query it runs now with the time that query started, for a
-///   gateway that watches its workers;
+///   another; and the distributed query it runs now, NULL while it runs none, for a gateway
+///   that watches its workers;
 /// - `CALL sirius_worker_exit()`: replies, then shuts Sirius down and ends the process, for the
 ///   worker's launcher to start it again. The exchange's peers are fixed once it connects, so
 ///   joining a new set of workers takes a new process. Refused in a process that has not joined;
-/// - `CALL sirius_worker_cancel(K)`: interrupts the statement that the gateway numbered K
-///   (`sirius_distributed_query_id`), on whichever connection holds that number now, and fails
-///   distributed query K on every worker. Called on another connection than the one that runs
-///   the statement. A number that no connection holds is left alone, so a cancel that comes late
-///   does not end the next statement;
+/// - `CALL sirius_worker_cancel(K)`: interrupts the statement that runs under the gateway's
+///   number K (`sirius_distributed_query_id`) now, and fails distributed query K on every worker.
+///   That statement is the first one, other than a SET, to begin on a connection after its number
+///   became K, from its start (so while it binds and plans, before query K is numbered or has an
+///   execution window) to its end; or the one whose execution window runs distributed query K.
+///   Called on another connection than the one that runs the statement. Once the statement has
+///   ended nothing runs under K, though the connection's setting is K still: a cancel that comes
+///   late answers false and does not end the next statement;
 /// - `sirius_worker_describe(sql)`: the decisions of the distributed plan of `sql`, as the calling
 ///   connection would plan it for its workers, in one BLOB (`planner::plan_description`). Nothing
 ///   runs, and no query is numbered;

@@ -107,6 +107,19 @@ SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULL
 ----
 done	true
 
+# A worker follows the description it is given and decides nothing: given worker 0's description
+# of another join of the same tables, every worker refuses to build it into its plan.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT description FROM sirius_worker_describe(''SELECT count(*), sum(a.v + b.v) FROM fact a JOIN fact b ON a.k = b.k'')';
+
+statement error
+FROM sirius_gateway_run('SELECT a.g, count(*) FROM fact a JOIN fact b ON a.k = b.k GROUP BY a.g');
+----
+the plan's description was made for another plan than this worker's
+
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'auto';
+
 # The queries ran as distributed plans: worker 0 joined the exchange.
 query I
 FROM sirius_gateway_run('SELECT joined FROM sirius_worker_info()');

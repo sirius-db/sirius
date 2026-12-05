@@ -263,12 +263,14 @@ struct workers {
 };
 
 /// Rewrites plans[r] as worker r of @p c, each on its own thread; returns each worker's error. The
-/// plans hold the workers' services: declare @p c before them, so it outlives them.
+/// plans hold the workers' services: declare @p c before them, so it outlives them. @p scans, if
+/// given, holds each worker's records of its plan's scans.
 std::vector<std::string> distribute(std::vector<plan>& plans,
                                     workers& c,
                                     fixture& f,
-                                    std::uint64_t query             = 7,
-                                    std::uint64_t sort_sample_bytes = 0)
+                                    std::uint64_t query                             = 7,
+                                    std::uint64_t sort_sample_bytes                 = 0,
+                                    std::vector<sirius::planner::plan_scans>* scans = nullptr)
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -276,8 +278,13 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
   for (worker_t r = 0; r < world; ++r) {
     threads.emplace_back([&, r] {
       try {
-        sirius::planner::distribute_plan(
-          plans[r], c.all[r].service, f.gpu(), query, c.lifecycle, sort_sample_bytes);
+        sirius::planner::distribute_plan(plans[r],
+                                         c.all[r].service,
+                                         f.gpu(),
+                                         query,
+                                         c.lifecycle,
+                                         sort_sample_bytes,
+                                         scans ? &scans->at(r) : nullptr);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -800,6 +807,81 @@ TEST_CASE("instantiate_plan builds a description only into a plan whose joins it
                       Catch::Matchers::ContainsSubstring(
                         "emits unmatched build rows: it was made for another plan"));
   }
+
+  using publication = sirius::planner::plan_description::join::filter_publication;
+  // Filtered builds publish a dynamic filter. Both sides alike, so on 3 workers the join is hashed.
+  auto const hashed =
+    std::string{"SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k WHERE b.v < 5 AND c.v < 5"};
+  auto const join_of = [](plan& p) -> sirius::op::sirius_physical_hash_join& {
+    auto* join = find(*p, T::HASH_JOIN);
+    REQUIRE(join);
+    return join->Cast<sirius::op::sirius_physical_hash_join>();
+  };
+
+  SECTION("a record that leaves a hashed join's filters as they are is refused")
+  {
+    auto described   = f.lowered(hashed);
+    auto description = sirius::planner::describe_plan(described, 3);
+    REQUIRE(description.joins.size() == 1);
+    REQUIRE_FALSE(description.joins[0].broadcast);
+    REQUIRE(description.joins[0].filters == publication::merged);
+    // Built, each worker's filter would hold its own share of the build keys, and drop rows
+    // that another worker's build matches.
+    description.joins[0] = {};
+    auto mine            = f.lowered(hashed);
+    CHECK_THROWS_WITH(
+      instantiate(mine, description),
+      Catch::Matchers::ContainsSubstring("neither merges nor cancels the dynamic filters of a"));
+  }
+
+  SECTION("a record that merges the filters of a join that publishes none is refused")
+  {
+    // No worker's join publishes: its filters have no replica on GPU -1.
+    auto described = f.lowered(hashed);
+    auto mine      = f.lowered(hashed);
+    join_of(described).restrict_dynamic_filter_replicas({-1});
+    join_of(mine).restrict_dynamic_filter_replicas({-1});
+    REQUIRE_FALSE(join_of(mine).publishes_dynamic_filters());
+    auto description = sirius::planner::describe_plan(described, 3);
+    REQUIRE(description.joins.size() == 1);
+    REQUIRE_FALSE(description.joins[0].broadcast);
+    REQUIRE(description.joins[0].filters == publication::none);
+    description.joins[0] = {.filters = publication::merged, .bloom_keys = std::uint64_t{1} << 16};
+    CHECK_THROWS_WITH(instantiate(mine, description),
+                      Catch::Matchers::ContainsSubstring("join, which publishes none"));
+  }
+
+  SECTION("a record that merges the filters of a right semi join is refused")
+  {
+    // The filtered side is the smaller, so DuckDB builds on it: a right semi join.
+    auto const sql   = "SELECT b.k FROM big b SEMI JOIN big2 c ON b.k = c.k WHERE b.v <> 0";
+    auto described   = f.lowered(sql);
+    auto description = sirius::planner::describe_plan(described, 3);
+    REQUIRE(join_of(described).join_type == duckdb::JoinType::RIGHT_SEMI);
+    REQUIRE(description.joins.size() == 1);
+    REQUIRE(description.joins[0].filters == publication::cancelled);
+    description.joins[0].filters    = publication::merged;
+    description.joins[0].bloom_keys = std::uint64_t{1} << 16;
+    auto mine                       = f.lowered(sql);
+    CHECK_THROWS_WITH(instantiate(mine, description),
+                      Catch::Matchers::ContainsSubstring("join, which cannot wait for a merge"));
+  }
+
+  SECTION("a record that sizes the merged Bloom filters as no worker does is refused")
+  {
+    auto described   = f.lowered(hashed);
+    auto description = sirius::planner::describe_plan(described, 3);
+    REQUIRE(description.joins.size() == 1);
+    REQUIRE(description.joins[0].filters == publication::merged);
+    // A worker sizes them for 2^16 to 2^30 keys.
+    for (auto const keys : {(std::uint64_t{1} << 16) - 1, (std::uint64_t{1} << 30) + 1}) {
+      description.joins[0].bloom_keys = keys;
+      auto mine                       = f.lowered(hashed);
+      CHECK_THROWS_WITH(instantiate(mine, description),
+                        Catch::Matchers::ContainsSubstring("merged Bloom filters for " +
+                                                           std::to_string(keys) + " keys"));
+    }
+  }
 }
 
 TEST_CASE("instantiate_plan gives a range-exchanged sort the description's sample size",
@@ -1038,5 +1120,22 @@ TEST_CASE("distribute_plan places a TPC-H Q18 shape whose IN-subquery sums are r
     if (sink_below(*build)->spec().routing == exchange_spec::mode::hash) {
       CHECK(sink_below(*probe));
     }
+  }
+}
+
+TEST_CASE("distribute_plan fails on every worker when a worker sees a file of another size",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+  auto plans = plan_on_every_worker(f, "SELECT k FROM big", 2);
+  // No description is given: each worker's own record of the scan is part of what they compare.
+  std::vector<std::string> const files{"/t/a", "/t/b"};
+  std::vector<sirius::planner::plan_scans> scans(2);
+  scans[0].made     = {sirius::planner::build_shards(files, {{4}, {8}}, 2)};
+  scans[1].made     = {sirius::planner::build_shards(files, {{4}, {9}}, 2)};
+  auto const errors = distribute(plans, c, f, 7, 0, &scans);
+  for (auto const& error : errors) {
+    CHECK_THAT(error, Catch::Matchers::ContainsSubstring("planned this query differently"));
   }
 }

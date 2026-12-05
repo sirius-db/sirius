@@ -336,7 +336,16 @@ void SiriusContext::QueryBegin(ClientContext& context)
   }
   if (conn_state) { query_ordinal = conn_state->next_query_ordinal(); }
 
-  // QueryBegin holds no lock and mutates no shared state: slot ownership is
+  // The statement holds the number that a gateway gave its connection, for sirius_worker_cancel:
+  // read here, on the connection's own thread.
+  auto const number = conn_state && conn_state->operator_overrides
+                        ? conn_state->operator_overrides->distributed_query_id
+                        : 0;
+  if (number != 0 || distributed()) {
+    distributed_session_for_use().begin_statement(context.GetConnectionId(), number);
+  }
+
+  // Beyond that, QueryBegin holds no lock and mutates no shared state: slot ownership is
   // scope-bound (StandaloneQueryScope/SlotGuard) and the begin mutations run
   // inside the execution window. Everything below is observation only and
   // best-effort; a logging or allocation failure must not fail the query it
@@ -393,6 +402,7 @@ void SiriusContext::QueryEnd()
 void SiriusContext::QueryEnd(ClientContext& context)
 {
   if (is_internal_query_active(context)) { return; }
+  if (auto* session = distributed()) { session->end_statement(context.GetConnectionId()); }
   QueryEnd();
 }
 
@@ -2367,6 +2377,13 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     reject_update_to_pinned_table(*this, context, prepared);
   }
   if (is_internal_query_active(context)) { return RebindQueryInfo::DO_NOT_REBIND; }
+  // A gateway sends settings between a query's number and its statement (gpu_execution): a SET
+  // leaves the number it holds to the connection's next statement.
+  if (statement.statement_type == StatementType::SET_STATEMENT) {
+    if (auto* session = distributed()) {
+      session->end_statement(context.GetConnectionId(), /*spent=*/false);
+    }
+  }
   auto conn_state = get_sirius_connection_state(context);
 
   // DuckDB has already built its CPU plan, from the logical plan the pre-optimize hook may have
@@ -2528,6 +2545,19 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       cte_reader_proofs,
       current_query_sql,
       conn_state.get());
+    if (context.IsInterrupted()) {
+      // The plan never runs. Its query, if numbered, fails on every worker and retires here, as
+      // when distribute_plan throws: a peer would wait for this worker's rows.
+      auto* session = validated.distributed_query != 0 ? distributed() : nullptr;
+      if (auto const service = session ? session->service() : nullptr) {
+        try {
+          service->abort(validated.distributed_query, "interrupted while planning");
+          service->forget(validated.distributed_query);
+        } catch (...) {  // best effort: the interrupt goes on
+        }
+      }
+      throw InterruptException();
+    }
 
     // Stash DuckDB's CPU plan before overwriting it, wrapped in a minimal
     // PreparedStatementData. On a runtime GPU failure PhysicalSiriusExecution runs

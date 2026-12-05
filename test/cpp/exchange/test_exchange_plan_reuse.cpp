@@ -34,10 +34,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using window = duckdb::SiriusContext::StandaloneQueryScope;
@@ -113,6 +115,32 @@ TEST_CASE("a failed distributed window aborts its query on the other workers",
                                                  std::chrono::seconds{60}),
                     Catch::Matchers::ContainsSubstring("worker 0 failed"));
   CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds{30});
+
+  // A gateway's cancel of the query that worker 0 runs, on a second connection, ends the wait
+  // that worker 1 is in.
+  auto const cancelled = ctx->next_distributed_query(*con.context);
+  {
+    window w(*ctx, *con.context, "cancelled");
+    auto control       = sirius::test::g_integration_env->make_connection();
+    auto cancel        = std::async(std::launch::async, [&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds{200});
+      auto result = control.Query("SELECT cancelled FROM sirius_worker_cancel(" +
+                                  std::to_string(cancelled) + ")");
+      auto chunk  = result->HasError() ? nullptr : result->Fetch();
+      return chunk && chunk->size() == 1 && chunk->GetValue(0, 0).GetValue<bool>();
+    });
+    auto const waiting = std::chrono::steady_clock::now();
+    CHECK_THROWS_WITH(sirius::exchange::all_gather(*services[1],
+                                                   sirius::exchange::make_stream_id(cancelled, 1),
+                                                   nullptr,
+                                                   gpu,
+                                                   ::cuda::stream_ref{cudaStream_t{}},
+                                                   std::chrono::seconds{60}),
+                      Catch::Matchers::ContainsSubstring("cancelled by the gateway"));
+    CHECK(std::chrono::steady_clock::now() - waiting < std::chrono::seconds{30});
+    CHECK(cancel.get());
+    CHECK(con.context->IsInterrupted());
+  }
 
   ctx->set_exchange_service_for_testing(nullptr);
   services.clear();

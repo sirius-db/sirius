@@ -23,10 +23,12 @@
 #include <unistd.h>
 #include <utils/sirius_test_env.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 using window = duckdb::SiriusContext::StandaloneQueryScope;
 
@@ -111,14 +113,56 @@ TEST_CASE("a distributed session keeps a plan description for the query of its n
   sirius::exchange::distributed_session session;
   CHECK_FALSE(session.take_plan(5));
   session.keep_plan(5, "five");
+  // A gateway runs one statement at a time: the one kept before is of a query that never came.
+  // Before: it stayed for the life of the process.
   session.keep_plan(7, "seven");
-  // A gateway's numbers only rise: what was kept for a lower number is of a query that is past.
-  session.keep_plan(6, "six");
   CHECK_FALSE(session.take_plan(5));
-  CHECK(session.take_plan(6) == std::optional<std::string>{"six"});
-  // Taken once: a statement that runs again is numbered again, and described again.
-  CHECK_FALSE(session.take_plan(6));
   CHECK(session.take_plan(7) == std::optional<std::string>{"seven"});
+  // Taken once: a statement that runs again is numbered again, and described again.
+  CHECK_FALSE(session.take_plan(7));
+  // A gateway's numbers only rise: a query of a higher number drops what was kept for a lower.
+  session.keep_plan(8, "eight");
+  CHECK_FALSE(session.take_plan(9));
+  CHECK_FALSE(session.take_plan(8));
+}
+
+TEST_CASE("a statement holds its connection's number once, from its start to its end",
+          "[exchange][query_windows]")
+{
+  sirius::exchange::distributed_session session;
+  std::vector<std::uint64_t> interrupted;
+  auto const cancel = [&](std::uint64_t query) {
+    interrupted.clear();
+    return session.interrupt(query,
+                             [&](std::uint64_t connection) { interrupted.push_back(connection); });
+  };
+  // Connection 3 starts a statement while its number is 7: nothing of query 7 is planned yet.
+  session.begin_statement(3, 7);
+  CHECK_FALSE(cancel(6));
+  CHECK(cancel(7));
+  CHECK(interrupted == std::vector<std::uint64_t>{3});
+  // A SET leaves the number to the statement after it.
+  session.end_statement(3, false);
+  CHECK_FALSE(cancel(7));
+  session.begin_statement(3, 7);
+  CHECK(cancel(7));
+  session.end_statement(3);
+  // The connection's next statement starts before the gateway sets the next number.
+  session.begin_statement(3, 7);
+  CHECK_FALSE(cancel(7));
+  CHECK(interrupted.empty());
+  session.end_statement(3);
+  session.begin_statement(3, 8);
+  CHECK(cancel(8));
+  session.end_statement(3);
+
+  // A query numbered without the setting has its window.
+  auto const query = session.next_query(3);
+  session.tie(40, query);
+  CHECK(cancel(query));
+  CHECK(interrupted == std::vector<std::uint64_t>{3});
+  session.forget_window(40);
+  CHECK_FALSE(cancel(query));
 }
 
 TEST_CASE("sirius_worker_describe and sirius_worker_use_plan refuse what they cannot use",
@@ -140,13 +184,15 @@ TEST_CASE("sirius_worker_describe and sirius_worker_use_plan refuse what they ca
         std::string::npos);
 }
 
-TEST_CASE("sirius_worker_cancel interrupts the connection that holds the number, and no other",
+TEST_CASE("sirius_worker_cancel interrupts the connection that runs the query, and no other",
           "[exchange][query_windows]")
 {
   REQUIRE(sirius::test::g_integration_env != nullptr);
   if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
-  auto runs         = sirius::test::g_integration_env->make_connection();
-  auto control      = sirius::test::g_integration_env->make_connection();
+  auto runs    = sirius::test::g_integration_env->make_connection();
+  auto control = sirius::test::g_integration_env->make_connection();
+  auto ctx     = runs.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
   auto const cancel = [&](uint64_t query) {
     auto result =
       control.Query("SELECT cancelled FROM sirius_worker_cancel(" + std::to_string(query) + ")");
@@ -156,21 +202,41 @@ TEST_CASE("sirius_worker_cancel interrupts the connection that holds the number,
     REQUIRE(chunk->size() == 1);
     return chunk->GetValue(0, 0).GetValue<bool>();
   };
+  // Above every number that an earlier test of this process gave a statement.
+  auto const first  = ctx->next_distributed_query(*runs.context) + 10;
+  auto const second = first + 10;
   // A gateway numbers each statement on the connection that runs it.
-  REQUIRE_FALSE(runs.Query("SET sirius_distributed_query_id = 41")->HasError());
-  // Another number is another statement: one that has ended, or one still to come.
-  CHECK_FALSE(cancel(40));
+  REQUIRE_FALSE(
+    runs.Query("SET sirius_distributed_query_id = " + std::to_string(first))->HasError());
+  // The setting alone runs nothing.
+  CHECK_FALSE(cancel(first));
   CHECK_FALSE(runs.context->IsInterrupted());
-  CHECK(cancel(41));
-  CHECK(runs.context->IsInterrupted());
-  // The next statement on that connection starts clean, under its own number.
-  REQUIRE_FALSE(runs.Query("SET sirius_distributed_query_id = 42")->HasError());
+  // The statement of that number runs and ends.
+  REQUIRE_FALSE(runs.Query("SELECT 42")->HasError());
+  {
+    // The next statement on that connection starts before the gateway sets its number (worker
+    // 0's describe of the next read). Before: a cancel that came late for the statement that
+    // had ended interrupted this one.
+    window next(*ctx, *runs.context, "next_statement");
+    CHECK_FALSE(cancel(first));
+    CHECK_FALSE(runs.context->IsInterrupted());
+  }
+  {
+    // A cancel during the window of a distributed query reaches the connection that runs it.
+    window w(*ctx, *runs.context, "distributed");
+    REQUIRE(ctx->next_distributed_query(*runs.context, second) == second);
+    CHECK_FALSE(cancel(first));
+    CHECK_FALSE(runs.context->IsInterrupted());
+    CHECK(cancel(second));
+    CHECK(runs.context->IsInterrupted());
+  }
+  // The next statement on that connection starts clean, and the window has ended. The setting
+  // is left as it was found: other tests number their own queries from 0.
+  REQUIRE_FALSE(runs.Query("RESET sirius_distributed_query_id")->HasError());
   CHECK_FALSE(runs.context->IsInterrupted());
-  CHECK_FALSE(cancel(41));
+  CHECK_FALSE(cancel(second));
   CHECK_FALSE(runs.context->IsInterrupted());
   CHECK(control.Query("SELECT * FROM sirius_worker_cancel(0)")->HasError());
-  // Left as it was found: other tests number their own queries from 0.
-  REQUIRE_FALSE(runs.Query("RESET sirius_distributed_query_id")->HasError());
 }
 
 TEST_CASE("sirius_worker_info names this process, one boot id for its life, and whether it joined",
