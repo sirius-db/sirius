@@ -125,9 +125,9 @@ query IIII rowsort row_2
 SELECT l_partkey, r_name, l_quantity, (SELECT max(l2.l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey) AS top FROM lineitem l1, region WHERE r_regionkey < 2
 ----
 
-# C++: the 4th column (mean, a DOUBLE) is compared with a relative tolerance of 1e-6.
+# C++: the 4th column (mean, a DOUBLE) is compared with a relative tolerance of 1e-6. Rounded to 6 decimals.
 query IIII rowsort row_3
-SELECT l_partkey, r_name, l_quantity, (SELECT avg(l2.l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey) AS mean FROM lineitem l1, region WHERE r_regionkey < 2
+SELECT l_partkey, r_name, l_quantity, round((SELECT avg(l2.l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey), 6) AS mean FROM lineitem l1, region WHERE r_regionkey < 2
 ----
 
 # The outer table alone, with NULL keys whose subquery is empty.
@@ -135,9 +135,9 @@ query III rowsort row_4
 SELECT l_partkey, l_quantity, (SELECT max(l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey) AS top FROM lineitem l1
 ----
 
-# C++: the 3rd column (mean, a DOUBLE) is compared with a relative tolerance of 1e-6.
+# C++: the 3rd column (mean, a DOUBLE) is compared with a relative tolerance of 1e-6. Rounded to 6 decimals.
 query III rowsort row_5
-SELECT l_partkey, l_quantity, (SELECT avg(l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey) AS mean FROM lineitem l1
+SELECT l_partkey, l_quantity, round((SELECT avg(l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey), 6) AS mean FROM lineitem l1
 ----
 
 endloop
@@ -196,9 +196,9 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++: the 4th column (mean, a DOUBLE) is compared with a relative tolerance of 1e-6.
+# C++: the 4th column (mean, a DOUBLE, 9e37) has a relative tolerance of 1e-6. round(.., -30) keeps 8 digits.
 query IIII rowsort wide_1
-SELECT a.k, a.v, r_name, (SELECT avg(b.v) FROM wide b WHERE b.k = a.k) AS mean FROM wide a, region WHERE r_regionkey < 2
+SELECT a.k, a.v, r_name, round((SELECT avg(b.v) FROM wide b WHERE b.k = a.k), -30) AS mean FROM wide a, region WHERE r_regionkey < 2
 ----
 
 endloop

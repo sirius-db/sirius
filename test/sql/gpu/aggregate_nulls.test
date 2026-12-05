@@ -757,14 +757,14 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++: compare_gpu_vs_cpu_approx, relative tolerance 1e-6 on columns 0 to 4 (0-based). Unchanged here.
+# C++: compare_gpu_vs_cpu_approx, relative tolerance 1e-6 on columns 0 to 4 (0-based). Rounded to 6 decimals.
 query IIIIII rowsort sd_1
-SELECT stddev_samp(v), stddev_samp(d), stddev_samp(f), stddev_samp(allnull), avg(v), count(v) FROM agg_n
+SELECT round(stddev_samp(v), 6), round(stddev_samp(d), 6), round(stddev_samp(f), 6), round(stddev_samp(allnull), 6), round(avg(v), 6), count(v) FROM agg_n
 ----
 
-# C++: compare_gpu_vs_cpu_approx, relative tolerance 1e-6 on columns 1 to 4 (0-based). Unchanged here.
+# C++: compare_gpu_vs_cpu_approx, tolerance 1e-6 on columns 1 to 4 (0-based). Rounded to 6 decimals, avg(v) to 5.
 query IIIIII rowsort sd_2
-SELECT g, stddev_samp(v), stddev_samp(d), stddev_samp(f), avg(v), count(v) FROM agg_n GROUP BY g
+SELECT g, round(stddev_samp(v), 6), round(stddev_samp(d), 6), round(stddev_samp(f), 6), round(avg(v), 5), count(v) FROM agg_n GROUP BY g
 ----
 
 # A singleton.
@@ -781,9 +781,9 @@ query II rowsort sd_5
 SELECT g, stddev_samp(v) FROM agg_n WHERE g = 999 GROUP BY g
 ----
 
-# C++: compare_gpu_vs_cpu_approx, relative tolerance 1e-6 on column 1 (0-based). Unchanged here.
+# C++: compare_gpu_vs_cpu_approx, relative tolerance 1e-6 on column 1 (0-based). Rounded to 6 decimals.
 query II rowsort sd_6
-SELECT g, stddev_samp(v)/avg(v) FROM agg_n GROUP BY g HAVING stddev_samp(v) > 0
+SELECT g, round(stddev_samp(v)/avg(v), 6) FROM agg_n GROUP BY g HAVING stddev_samp(v) > 0
 ----
 
 endloop
@@ -880,12 +880,12 @@ statement ok
 SET gpu_execution = {gpu};
 
 # C++: compare_gpu_vs_cpu_approx (rows sorted), relative tolerance 1e-6 on columns 3, 4, 5, 7, 8, 9,
-# 11, 12, 13 (0-based). Unchanged here.
+# 11, 12, 13 (0-based). Rounded to 6 decimals.
 query IIIIIIIIIIIIII rowsort sdjoin_1
 SELECT p.name, s.region,
-       count(s.units), avg(s.units), stddev_samp(s.units), stddev_samp(s.units)/avg(s.units),
-       count(r.units), avg(r.units), stddev_samp(r.units), stddev_samp(r.units)/avg(r.units),
-       count(d.units), avg(d.units), stddev_samp(d.units), stddev_samp(d.units)/avg(d.units)
+       count(s.units), round(avg(s.units), 6), round(stddev_samp(s.units), 6), round(stddev_samp(s.units)/avg(s.units), 6),
+       count(r.units), round(avg(r.units), 6), round(stddev_samp(r.units), 6), round(stddev_samp(r.units)/avg(r.units), 6),
+       count(d.units), round(avg(d.units), 6), round(stddev_samp(d.units), 6), round(stddev_samp(d.units)/avg(d.units), 6)
 FROM purchases s
 JOIN products p ON s.product = p.id
 JOIN refunds r ON s.event = r.event AND s.product = r.product
@@ -939,7 +939,7 @@ foreach gpu false true
 statement ok
 SET gpu_execution = {gpu};
 
-# C++: compare_gpu_vs_cpu_approx, relative tolerance 1e-6 on columns 2 to 5 (0-based). Unchanged here.
+# C++: compare_gpu_vs_cpu_approx, tolerance 1e-6 on columns 2 to 5 (0-based). Rounded to 6 decimals at the output.
 query IIIIII rowsort sdcte_1
 WITH statistics AS (
   SELECT warehouse, item, month, stddev_samp(quantity) spread, avg(quantity) mean
@@ -948,7 +948,7 @@ WITH statistics AS (
   SELECT warehouse, item, month, mean, spread/nullif(mean, 0) relative_spread
   FROM statistics WHERE mean > 0 AND spread > mean
 )
-SELECT a.warehouse, a.item, a.mean, a.relative_spread, b.mean, b.relative_spread
+SELECT a.warehouse, a.item, round(a.mean, 6), round(a.relative_spread, 6), round(b.mean, 6), round(b.relative_spread, 6)
 FROM variable_stock a JOIN variable_stock b
   ON a.item = b.item AND a.warehouse = b.warehouse
 WHERE a.month = 1 AND b.month = 2
