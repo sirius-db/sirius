@@ -93,7 +93,7 @@ if(TARGET simpatico)
                                            "${_source}/src")
     target_link_libraries(
       test_cache_worker_${variant}
-      PRIVATE simpatico_cache_identity ${SIMPATICO_NVRTC_LIB}
+      PRIVATE simpatico_cache_identity rmm::rmm ${SIMPATICO_NVRTC_LIB}
               ${SIMPATICO_CUDART_LIB} CUDA::cuda_driver ${CMAKE_DL_LIBS}
               Threads::Threads)
   endforeach()
