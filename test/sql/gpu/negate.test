@@ -169,6 +169,84 @@ endloop
 
 endloop
 
+# The next case creates neg_min with one more row.
+statement ok
+DROP TABLE neg_min;
+
+# ---- case: gpu_execution unary minus of a signed integer minimum matches DuckDB through CPU Replay
+
+statement ok
+CREATE TABLE neg_min AS SELECT * FROM (VALUES (1, 1::INTEGER, 1::BIGINT),
+(2, (-2147483648)::INTEGER, (-9223372036854775808)::BIGINT), (3, NULL, NULL)) v(id, i, b);
+
+statement ok
+CHECKPOINT;
+
+# The C++ case runs once for each strategy.
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach col i b
+
+# With the fallback on, the GPU fails while it runs the statement and DuckDB runs it again: the error
+# is the error of the CPU run, with exactly one GPU execution and one runtime fallback. The counters
+# are read with gpu_execution off, so that the read itself is not a GPU statement.
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT id, -{col} FROM neg_min
+----
+Overflow in negation
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement error
+SELECT id, -{col} FROM neg_min
+----
+Overflow in negation
+
+statement ok
+SET gpu_execution = false;
+
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+1	0	1	1
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+# CASE excludes the smallest value from the negation.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort replay_1
+SELECT id, CASE WHEN id = 2 THEN 0 ELSE -{col} END FROM neg_min
+----
+
+endloop
+
+reset label replay_1
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
 # ---- case: gpu_execution unary minus on a type the GPU does not negate falls back at plan time
 
 # HUGEINT rides an INT64 carrier on the GPU, and DuckDB rejects negating a nonzero unsigned value.

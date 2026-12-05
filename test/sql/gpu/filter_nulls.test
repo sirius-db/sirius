@@ -226,8 +226,8 @@ SET VARIABLE disabled_optimizers_before = current_setting('disabled_optimizers')
 statement ok
 SET disabled_optimizers = getvariable('disabled_optimizers_before') || ',in_clause';
 
-# The CPU answer does not depend on the strategy, so one label serves the three strategies.
-foreach strategy materialize ast_interpret ast_jit
+# The CPU answer does not depend on the strategy, so one label serves every strategy.
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';

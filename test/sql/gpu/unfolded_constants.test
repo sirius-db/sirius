@@ -82,7 +82,7 @@ physical_plan	<!REGEX>:(?i).*coalesce.*
 statement ok
 SET explain_output = 'all';
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
@@ -173,7 +173,7 @@ physical_plan	<!REGEX>:(?i).*coalesce.*
 statement ok
 RESET explain_output;
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
@@ -265,7 +265,7 @@ physical_plan	<!REGEX>:(?i).*coalesce.*
 statement ok
 RESET explain_output;
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
@@ -347,7 +347,7 @@ physical_plan	<!REGEX>:(?i).*coalesce.*
 statement ok
 RESET explain_output;
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';

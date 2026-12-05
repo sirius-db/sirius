@@ -173,10 +173,29 @@ endloop
 
 # ---- case: gpu_execution abs overflow of the smallest integer raises DuckDB's error
 
+# The C++ case runs once for each strategy.
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
 foreach col i8 i16 i32 i64
 
-# The C++ test runs this statement with the session defaults: GPU on and fallback on. cuDF wraps abs
-# of a signed minimum, so Sirius leaves the statement to DuckDB, which raises its error.
+# cuDF wraps abs of a signed minimum, so the GPU fails while it runs the statement and DuckDB runs it
+# again (the session defaults of the C++ test: GPU on and fallback on). The error is the error of the
+# CPU run, with exactly one GPU execution and one runtime fallback. The counters are read with
+# gpu_execution off, so that the read itself is not a GPU statement.
+statement ok
+SET gpu_execution = false;
+
+statement error
+SELECT abs({col}) FROM abs_min;
+----
+Overflow on abs
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
 statement ok
 SET gpu_execution = true;
 
@@ -189,24 +208,43 @@ SELECT abs({col}) FROM abs_min;
 Overflow on abs
 
 statement ok
-SET enable_duckdb_fallback = false;
+SET gpu_execution = false;
 
-# Rows that are filtered out do not raise, and NULL is not an overflow.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+----
+1	0	1	1
+
+statement ok
+SET enable_duckdb_fallback = false;
 
 foreach gpu false true
 
 statement ok
 SET gpu_execution = {gpu};
 
+# Rows that are filtered out do not raise, and NULL is not an overflow.
 query I rowsort min_1
 SELECT abs({col}) AS a FROM abs_min WHERE {col} IS NULL OR {col} > 0
+----
+
+# CASE excludes the smallest value from abs.
+query I rowsort min_2
+SELECT CASE WHEN {col} > 0 THEN abs({col}) ELSE 0 END AS a FROM abs_min
 ----
 
 endloop
 
 reset label min_1
 
+reset label min_2
+
 endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
 
 # ---- case: gpu_execution abs of unsigned integers returns the input
 

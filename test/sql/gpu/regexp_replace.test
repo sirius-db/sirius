@@ -98,8 +98,8 @@ CHECKPOINT;
 
 # ---- case: gpu_execution regexp_replace replaces only the first match
 
-# One label for the three strategies: every strategy must give the CPU answer.
-foreach strategy materialize ast_interpret ast_jit
+# One label for every strategy: every strategy must give the CPU answer.
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
@@ -134,7 +134,7 @@ endloop
 
 endloop
 
-# The C++ case ends with SET expression_evaluator_strategy = 'ast_interpret', the default.
+# The C++ strategy guard puts the setting back at the end of the case.
 statement ok
 RESET expression_evaluator_strategy;
 
