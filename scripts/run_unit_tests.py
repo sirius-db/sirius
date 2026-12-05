@@ -251,7 +251,9 @@ def main() -> int:
                     Job(
                         label=f"shard-{i}",
                         cmd=cmd
-                        + ["--shard-count", str(count), "--shard-index", str(i)],
+                        # A filter can match fewer cases than there are shards.
+                        + ["--shard-count", str(count), "--shard-index", str(i)]
+                        + ["--allow-running-no-tests"],
                         env={
                             "SIRIUS_TEST_SINGLE_GPU": "1",
                             "SIRIUS_TEST_INTEGRATION_CONFIG": str(SHARD_CONFIG),
@@ -327,6 +329,12 @@ def main() -> int:
                 print("Interrupted", file=sys.stderr)
                 return 130
         results += step_results
+        if step == "shards" and all(
+            r.summary.startswith("No tests ran") for r in step_results
+        ):
+            print("No shard ran a test: the filter matches no test case", flush=True)
+            results.append(Result("shards", 1, 0.0, "No tests ran"))
+            break
         if any(r.status != 0 for r in step_results):
             print(f"Stopping after the failed {step} step", flush=True)
             break

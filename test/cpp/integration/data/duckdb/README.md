@@ -11,8 +11,8 @@ These files are intentionally large and are therefore exempt from `.gitignore`'s
 
 TPC-DS at **scale factor 0.01** (~12 MB). Used by
 `test/sql/gpu/tpcds_nulls.test` — the GPU-vs-CPU NULL differential suite.
-Attached read-only as `{SIRIUS_TEST_DATA}/duckdb/tpcds.duckdb`; `scripts/run_sql_tests.py` sets
-`SIRIUS_TEST_DATA` to `test/cpp/integration/data`.
+Attached read-only as `{SIRIUS_TPCDS_TEST_DB_PATH}`; `scripts/run_sql_tests.py` sets it to this file
+unless the `SIRIUS_TPCDS_TEST_DB_PATH` environment variable names another one.
 
 ### Regenerating
 
