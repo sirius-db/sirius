@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 using namespace duckdb;
@@ -604,10 +605,10 @@ TEST_CASE("sirius_physical_sort_sample merges pre-sorted batches for partition b
   REQUIRE(output != nullptr);
   REQUIRE(sample_op.boundaries_computed());
   REQUIRE(sample_op.get_num_partitions() == 2);
-  REQUIRE(sample_op.get_partition_boundaries().num_rows() == 1);
+  REQUIRE(sample_op.get_num_partition_boundaries() == 1);
 
   const auto boundary_key =
-    read_int32_column(sample_op.get_partition_boundaries().view().column(0), 0);
+    read_int32_column(sample_op.get_partition_boundaries(*space, stream).column(0), 0);
   REQUIRE(boundary_key == 50);
 }
 
@@ -644,7 +645,7 @@ TEST_CASE("sirius_physical_sort_sample sizes a complete input from its actual by
 
   (void)sample_op.execute(*input, cudf::get_default_stream());
   CHECK(sample_op.get_num_partitions() == 2);
-  CHECK(sample_op.get_partition_boundaries().num_rows() == 1);
+  CHECK(sample_op.get_num_partition_boundaries() == 1);
 }
 
 TEST_CASE("sirius_physical_sort_sample sizes partial input without duplicate boundaries",
@@ -700,7 +701,7 @@ TEST_CASE("sirius_physical_sort_sample sizes partial input without duplicate bou
   (void)sample_op.execute(*input, cudf::get_default_stream());
   auto const expected_ranges = upstream_finished ? 3 : rows_per_batch;
   CHECK(sample_op.get_num_partitions() == expected_ranges);
-  CHECK(sample_op.get_partition_boundaries().num_rows() == expected_ranges - 1);
+  CHECK(sample_op.get_num_partition_boundaries() == expected_ranges - 1);
 }
 
 TEST_CASE("sirius_physical_sort_sample scales planner bytes by sampled rows",
@@ -803,8 +804,9 @@ TEST_CASE("sirius_physical_sort_sample picks the same boundaries from all input 
   CHECK(stats.sample_key_rows == 3803);
   CHECK(stats.sample_stride == 1);
   REQUIRE(sample_op.get_num_partitions() == 4);
-  CHECK(copy_column_to_host<int32_t>(sample_op.get_partition_boundaries().view().column(0)) ==
-        std::vector<int32_t>{950, 20601, 21552});
+  CHECK(
+    copy_column_to_host<int32_t>(sample_op.get_partition_boundaries(*space, stream).column(0)) ==
+    std::vector<int32_t>{950, 20601, 21552});
 }
 
 TEST_CASE("Sort range count respects bytes, rows, and sample size", "[physical_sort_sample]")
@@ -895,12 +897,96 @@ TEST_CASE("Sort boundary diagnostic failure preserves completed distributed boun
   REQUIRE(sample.boundaries_computed());
   CHECK(sample.get_num_partitions() == 3);
   CHECK_FALSE(sample.get_range_sample_stats().repeated_boundaries.has_value());
-  REQUIRE(sample.get_partition_boundaries().num_rows() == 2);
-  CHECK(read_int32_column(sample.get_partition_boundaries().view().column(0), 0) == 10);
-  CHECK(read_int32_column(sample.get_partition_boundaries().view().column(0), 1) == 20);
+  REQUIRE(sample.get_num_partition_boundaries() == 2);
+  auto const boundaries = sample.get_partition_boundaries(*space, stream);
+  CHECK(read_int32_column(boundaries.column(0), 0) == 10);
+  CHECK(read_int32_column(boundaries.column(0), 1) == 20);
   CHECK(batch_count(*output) == (empty_input ? 0 : 1));
 
   // Completed operators pass through on subsequent execution without invoking the hook again.
   REQUIRE_NOTHROW(sample.execute(*input, stream));
   CHECK(hook->calls == 1);
+}
+
+TEST_CASE("Sort boundary task retried after its hook answered keeps the answer",
+          "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const stream = cudf::get_default_stream();
+
+  // Answers once. With fail_after, the allocation that many attempts after the answer fails.
+  class one_shot_boundaries final : public cross_worker_sort_boundaries {
+   public:
+    one_shot_boundaries(std::unique_ptr<cudf::table> boundaries,
+                        std::shared_ptr<sirius::test::tracked_scan_resource::counters> counters,
+                        std::optional<std::size_t> fail_after)
+      : boundaries_(std::move(boundaries)), counters_(std::move(counters)), fail_after_(fail_after)
+    {
+    }
+    sort_boundaries make(request const&, ::cuda::stream_ref) override
+    {
+      if (++calls != 1) { throw std::logic_error("boundary collective repeated"); }
+      answered_at = counters_->attempts;
+      if (fail_after_) { counters_->fail_at = answered_at + *fail_after_; }
+      return {3, std::move(boundaries_)};
+    }
+    std::size_t calls       = 0;
+    std::size_t answered_at = 0;
+
+   private:
+    std::unique_ptr<cudf::table> boundaries_;
+    std::shared_ptr<sirius::test::tracked_scan_resource::counters> counters_;
+    std::optional<std::size_t> fail_after_;
+  };
+
+  // The task has no input, so the per-GPU copy of the boundaries allocates from the current
+  // resource, and is the task's last allocation. The first pass counts the allocations after the
+  // answer; the second fails the last one.
+  std::size_t after_answer = 0;
+  for (bool const fail : {false, true}) {
+    sirius::test::tracked_scan_resource resource(space->get_default_allocator(), stream);
+    auto boundary_batch = make_numeric_batch<int32_t>(*space, {10, 20}, cudf::type_id::INT32);
+    auto hook           = std::make_shared<one_shot_boundaries>(
+      std::make_unique<cudf::table>(
+        sirius::get_cudf_table_view(*boundary_batch), stream, space->get_default_allocator()),
+      resource.state,
+      fail ? std::optional<std::size_t>{after_answer - 1} : std::nullopt);
+    auto sample = make_sort_sample(1024, 40);
+    sample.set_cross_worker_boundaries(hook);
+    cucascade::shared_data_repository repo;
+    auto source =
+      std::make_shared<mock_gpu_pipeline>(sirius::pipeline::pipeline_build_context{nullptr});
+    source->set_finished(true);
+    attach_port(sample, repo, source);
+    auto input = sample.get_next_task_input_data();
+    REQUIRE(input != nullptr);
+
+    // Restore the process-wide resource even if a REQUIRE fails.
+    struct resource_guard {
+      ::cuda::mr::any_resource<::cuda::mr::device_accessible> previous;
+      ~resource_guard() { (void)cudf::set_current_device_resource(std::move(previous)); }
+    } guard{cudf::set_current_device_resource(
+      ::cuda::mr::any_resource<::cuda::mr::device_accessible>{resource})};
+
+    if (!fail) {
+      REQUIRE_NOTHROW(sample.execute(*input, stream));
+      REQUIRE(resource.state->attempts > hook->answered_at);
+      after_answer = resource.state->attempts - hook->answered_at;
+      continue;
+    }
+
+    REQUIRE_THROWS_AS(sample.execute(*input, stream), rmm::out_of_memory);
+    CHECK_FALSE(sample.boundaries_computed());
+
+    // The retried task does not ask the hook again.
+    REQUIRE_NOTHROW(sample.execute(*input, stream));
+    CHECK(hook->calls == 1);
+    REQUIRE(sample.boundaries_computed());
+    CHECK(sample.get_num_partitions() == 3);
+    REQUIRE(sample.get_num_partition_boundaries() == 2);
+    auto const boundaries = sample.get_partition_boundaries(*space, stream);
+    CHECK(read_int32_column(boundaries.column(0), 0) == 10);
+    CHECK(read_int32_column(boundaries.column(0), 1) == 20);
+  }
 }

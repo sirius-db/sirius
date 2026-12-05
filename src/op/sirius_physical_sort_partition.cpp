@@ -88,13 +88,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
 
   auto start            = std::chrono::high_resolution_clock::now();
   size_t num_parts      = _sample_op->get_num_partitions();
-  auto& boundaries      = _sample_op->get_partition_boundaries();
-  auto boundaries_view  = boundaries.view();
   auto const& fractions = _sample_op->get_equal_key_fractions();
-  if (!fractions.empty() &&
-      boundaries.num_columns() < static_cast<cudf::size_type>(orders.size())) {
-    throw internal_exception("Sort partition cannot split equal keys with incomplete boundaries");
-  }
   bool const split_equal_keys =
     std::any_of(fractions.begin(), fractions.end(), [](double fraction) { return fraction > 0; });
 
@@ -133,6 +127,14 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
       sort_key_cols.push_back(input_table.column(idx));
     }
     cudf::table_view batch_sort_keys(sort_key_cols);
+
+    // The boundaries were computed on the GPU of the boundary task. Read this GPU's copy: the
+    // batch and the boundaries must be in the same memory pool for the searches below.
+    auto boundaries_view = _sample_op->get_partition_boundaries(*space, stream);
+    if (!fractions.empty() &&
+        boundaries_view.num_columns() < static_cast<cudf::size_type>(orders.size())) {
+      throw internal_exception("Sort partition cannot split equal keys with incomplete boundaries");
+    }
 
     // Use lower_bound: haystack=batch (sorted), needles=boundaries
     // Returns P-1 split positions in the batch

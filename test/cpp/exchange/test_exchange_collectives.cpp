@@ -177,6 +177,12 @@ std::vector<std::int64_t> keys_of(cudf::table const& table)
   return utils::copy_column_to_host<std::int64_t>(table.view().column(0));
 }
 
+std::vector<std::int64_t> keys_of(cudf::table_view const& table)
+{
+  cudaDeviceSynchronize();
+  return utils::copy_column_to_host<std::int64_t>(table.column(0));
+}
+
 duckdb::vector<sirius::logical_type> key_types()
 {
   return sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::BIGINT});
@@ -816,7 +822,8 @@ TEST_CASE("distributed SORT_SAMPLE sets the same exchange boundaries on every wo
   // keeps one partition.
   for (worker_t r = 0; r < world; ++r) {
     if (samples[r]->get_num_partitions() <= 1) { continue; }
-    for (auto const k : keys_of(samples[r]->get_partition_boundaries())) {
+    auto const stream = utils::default_stream();
+    for (auto const k : keys_of(samples[r]->get_partition_boundaries(*env().gpu, stream))) {
       if (r > 0) { CHECK(k >= eb[r - 1]); }
       if (r + 1 < world) { CHECK(k < eb[r]); }
     }
