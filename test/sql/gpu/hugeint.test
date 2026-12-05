@@ -145,10 +145,26 @@ SET gpu_execution = true;
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
 statement error
 SELECT s::BIGINT FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 out of range
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -161,12 +177,21 @@ Sirius GPU execution failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort narrow_2
 SELECT k, TRY_CAST(s AS BIGINT) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
 
 query II rowsort narrow_2
 SELECT k, TRY_CAST(s AS BIGINT) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
@@ -186,12 +211,21 @@ Sirius GPU execution failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort narrow_3
 SELECT k, TRY_CAST(s AS DECIMAL(18, 2)) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
 
 query II rowsort narrow_3
 SELECT k, TRY_CAST(s AS DECIMAL(18, 2)) b FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
@@ -231,25 +265,89 @@ SET gpu_execution = true;
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
 statement error
 SELECT k, s * s p FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 Overflow
 
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
 statement error
 SELECT k, s * 5000000000000000000 p FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 Overflow
 
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
 statement error
 SELECT SUM(s * 4000000000000000000) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 Overflow
 
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+# path: cpu_replay
 statement error
 SELECT AVG(s * 4000000000000000000) FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 Overflow
+
+statement ok
+SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
+
+statement ok
+SET gpu_execution = true;
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -264,12 +362,21 @@ Sirius GPU execution failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort ovf_3
 SELECT k, TRY_CAST(s * 3000000000000000000 AS DECIMAL(38, 0)) c FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
 
 query II rowsort ovf_3
 SELECT k, TRY_CAST(s * 3000000000000000000 AS DECIMAL(38, 0)) c FROM (SELECT k, SUM(x) s, SUM(y) t FROM h GROUP BY k);
@@ -382,11 +489,14 @@ SELECT SUM(u) s FROM h;
 
 endloop
 
-# The counters that a GPU query must not move did not move in this file.
+# What this file must do to the execution counters, counted from its statements: 43
+# GPU executions with 43 rebinds, 0 plan-time fallbacks and 8 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
 statement ok
 SET gpu_execution = false;
 
-query IIIII
-SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
 ----
-0	0	0	0	0
+43	43	0	8	0	0	0	0	0	0	0

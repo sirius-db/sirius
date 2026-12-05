@@ -516,12 +516,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort fb_corr_col_1
 SELECT mnl.id, mnl.a <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query II rowsort fb_corr_col_1
 SELECT mnl.id, mnl.a <> ANY (SELECT mnr.b FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
@@ -547,12 +556,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort fb_array_1
 SELECT mnl.id, array_value(mnl.b, mnl.id) <> ANY (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query II rowsort fb_array_1
 SELECT mnl.id, array_value(mnl.b, mnl.id) <> ANY (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
@@ -572,12 +590,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort fb_array_2
 SELECT mnl.id, array_value(mnl.b, mnl.id) IN (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query II rowsort fb_array_2
 SELECT mnl.id, array_value(mnl.b, mnl.id) IN (SELECT array_value(mnr.b, mnr.id) FROM mnr WHERE mnr.a = mnl.a) AS m FROM mnl
@@ -1132,11 +1159,14 @@ RESET max_build_hash_table_bytes;
 statement ok
 SET disabled_optimizers = getvariable('disabled_optimizers_at_load');
 
-# The counters that a GPU query must not move did not move in this file.
+# What this file must do to the execution counters, counted from its statements: 91
+# GPU executions with 91 rebinds, 3 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
 statement ok
 SET gpu_execution = false;
 
-query IIIII
-SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
 ----
-0	0	0	0	0
+91	91	3	0	0	0	0	0	0	0	0

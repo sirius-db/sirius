@@ -52,12 +52,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort fbg_1
 SELECT g, sum(DISTINCT v) s FROM da_t GROUP BY g;
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query II rowsort fbg_1
 SELECT g, sum(DISTINCT v) s FROM da_t GROUP BY g;
@@ -81,12 +90,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort fbg_2
 SELECT g, sum(DISTINCT v) FILTER (WHERE v < 2) s FROM da_t GROUP BY g;
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query II rowsort fbg_2
 SELECT g, sum(DISTINCT v) FILTER (WHERE v < 2) s FROM da_t GROUP BY g;
@@ -111,12 +129,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort fbg_3
 SELECT g, count(DISTINCT (v, s)) FILTER (WHERE v < 2) c FROM da_t GROUP BY g;
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query II rowsort fbg_3
 SELECT g, count(DISTINCT (v, s)) FILTER (WHERE v < 2) c FROM da_t GROUP BY g;
@@ -140,12 +167,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query IIII rowsort fbg_4
 SELECT g, count(DISTINCT v) c, sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t GROUP BY g;
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query IIII rowsort fbg_4
 SELECT g, count(DISTINCT v) c, sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t GROUP BY g;
@@ -171,12 +207,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort fbu_1
 SELECT sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t;
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query II rowsort fbu_1
 SELECT sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t;
@@ -200,12 +245,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query I rowsort fbu_2
 SELECT count(DISTINCT (g, v)) c FROM da_t;
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query I rowsort fbu_2
 SELECT count(DISTINCT (g, v)) c FROM da_t;
@@ -229,12 +283,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query I rowsort fbu_3
 SELECT count(DISTINCT (g, v)) FILTER (WHERE v < 2) c FROM da_t;
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query I rowsort fbu_3
 SELECT count(DISTINCT (g, v)) FILTER (WHERE v < 2) c FROM da_t;
@@ -369,11 +432,14 @@ endloop
 statement ok
 RESET scan_task_batch_size;
 
-# The counters that a GPU query must not move did not move in this file.
+# What this file must do to the execution counters, counted from its statements: 7
+# GPU executions with 7 rebinds, 7 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
 statement ok
 SET gpu_execution = false;
 
-query IIIII
-SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
 ----
-0	0	0	0	0
+7	7	7	0	0	0	0	0	0	0	0

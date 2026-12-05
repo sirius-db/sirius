@@ -176,6 +176,7 @@ SET gpu_execution = true;
 statement ok
 SET enable_duckdb_fallback = true;
 
+# path: cpu_replay
 statement error
 SELECT a::{type}{op}b::{type} FROM div_zero
 ----
@@ -212,6 +213,7 @@ SET gpu_execution = true;
 statement ok
 SET enable_duckdb_fallback = true;
 
+# path: cpu_replay
 statement error
 SELECT a {op} 0 FROM div_zero
 ----
@@ -233,6 +235,7 @@ SET gpu_execution = true;
 statement ok
 SET enable_duckdb_fallback = false;
 
+# path: gpu_error
 statement error
 SELECT a {op} b FROM div_zero
 ----
@@ -260,6 +263,7 @@ SET gpu_execution = true;
 statement ok
 SET enable_duckdb_fallback = true;
 
+# path: cpu_replay
 statement error
 SELECT a::DECIMAL(18,2) % b::DECIMAL(18,2) FROM div_zero
 ----
@@ -317,12 +321,21 @@ Sirius GPU execution failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort null_rt
 SELECT id, a {op} b FROM div_zero
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
 
 query II rowsort null_rt
 SELECT id, a {op} b FROM div_zero
@@ -361,12 +374,21 @@ GPU plan generation failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort null_try
 SELECT id, TRY(a {op} b) FROM div_zero
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
 
 query II rowsort null_try
 SELECT id, TRY(a {op} b) FROM div_zero
@@ -424,6 +446,7 @@ SET gpu_execution = true;
 statement ok
 SET enable_duckdb_fallback = true;
 
+# path: cpu_replay
 statement error
 SELECT a::{type} // b::{type} FROM div_min WHERE id = {id}
 ----
@@ -484,6 +507,7 @@ SET gpu_execution = true;
 statement ok
 SET enable_duckdb_fallback = true;
 
+# path: cpu_replay
 statement error
 SELECT (-170141183460469231731687303715884105728)::HUGEINT // b::HUGEINT FROM div_min WHERE id = 0
 ----
@@ -549,12 +573,21 @@ Sirius GPU execution failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort mixed_replay
 SELECT id, a::{type} % b::{type} FROM div_mixed WHERE g = {group}
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
 
 query II rowsort mixed_replay
 SELECT id, a::{type} % b::{type} FROM div_mixed WHERE g = {group}
@@ -603,12 +636,21 @@ Sirius GPU execution failed
 statement ok
 SET enable_duckdb_fallback = true;
 
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
 query II rowsort mixed_hugeint_replay
 SELECT id, (-170141183460469231731687303715884105728)::HUGEINT % b::HUGEINT FROM div_mixed WHERE g = 0
 ----
 
 statement ok
 SET gpu_execution = false;
+
+# This statement failed on the GPU and DuckDB ran it again: one execution, one replay.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+1	0	1	1
 
 query II rowsort mixed_hugeint_replay
 SELECT id, (-170141183460469231731687303715884105728)::HUGEINT % b::HUGEINT FROM div_mixed WHERE g = 0
@@ -642,11 +684,14 @@ RESET error_on_division_by_zero;
 statement ok
 RESET expression_evaluator_strategy;
 
-# The counters that a GPU query must not move did not move in this file.
+# What this file must do to the execution counters, counted from its statements: 198
+# GPU executions with 198 rebinds, 6 plan-time fallbacks and 69 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
 statement ok
 SET gpu_execution = false;
 
-query IIIII
-SELECT s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
 ----
-0	0	0	0	0
+198	198	6	69	0	0	0	0	0	0	0
