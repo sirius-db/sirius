@@ -177,8 +177,10 @@ TEST_CASE_METHOD(
   create_fault_tables(*this);
   scoped_sirius_setting const scan_batches{*con, kScanBatch, std::uint64_t{1}};
   scoped_sirius_setting const no_backoff{*con, kRetryBackoffSetting, std::uint64_t{0}};
-  for (std::uint64_t const attempts :
-       {std::uint64_t{1}, std::uint64_t{3}, std::uint64_t{7}, std::uint64_t{40}}) {
+  // No more than 7: every replay doubles the task's reservation, and a task that takes nine
+  // holds the whole GPU of the shard config (3 GiB), where the engine fails the query instead of
+  // replaying it (fail_fast_on_full_gpu_oom).
+  for (std::uint64_t const attempts : {std::uint64_t{1}, std::uint64_t{3}, std::uint64_t{7}}) {
     INFO(kTaskOomSetting << " = " << attempts);
     scoped_sirius_setting const task_oom{*con, kTaskOomSetting, attempts};
     check_fault_queries(*this);

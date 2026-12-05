@@ -59,7 +59,8 @@ struct sort_run_limits {
   /// Character bytes of any one string column of a run. A cuDF string column with 32-bit offsets
   /// holds less than 2^31 bytes; concatenating past that would switch the column to 64-bit
   /// offsets, which the operators downstream of the sort are not written for.
-  std::size_t max_string_column_bytes = static_cast<std::size_t>(std::numeric_limits<int32_t>::max());
+  std::size_t max_string_column_bytes =
+    static_cast<std::size_t>(std::numeric_limits<int32_t>::max());
   /// Decoded input bytes of the runs one GPU sorts at the same time. A group is not claimed while
   /// it would take the runs being sorted on its GPU past this, unless nothing is being sorted
   /// there. 0: any number of runs is sorted at once.
@@ -111,16 +112,16 @@ struct order_by_counters {
  *   operator is the sink of its producer's pipeline and sorts every input batch of a task on its
  *   own, so every input batch becomes one sorted run.
  * - **Coalescing** (`enable_run_coalescing()`, set by the planner when `sort_coalesce_runs` is on
- *   and the schema and the sort keys allow it, see `order_by_run_limits()` in the plan generator). The planner puts a PASSTHROUGH_SINK below the operator, so the
- *   operator starts its own pipeline and reads the producer's batches from an input port. A task
- *   then claims a group of batches of up to `sort_run_limits::max_run_bytes`, concatenates them
- *   and sorts the concatenation as ONE run. A range partition therefore receives one run per
- *   group instead of one per input batch, which is what decides how many passes MERGE_SORT needs
- *   (see docs/super-sirius/operators.md). `sort_run_limits::max_concurrent_bytes` bounds the
- *   input of the runs one GPU sorts at once, so a run can be large without every executor thread
- *   holding one, and `sort_run_limits::max_backlog_bytes` holds the producer back while that
- *   much unsorted input is waiting (`input_backlogged()`), so unsorted batches are sorted before
- *   they have to be spilled.
+ *   and the schema and the sort keys allow it, see `order_by_run_limits()` in the plan generator).
+ * The planner puts a PASSTHROUGH_SINK below the operator, so the operator starts its own pipeline
+ * and reads the producer's batches from an input port. A task then claims a group of batches of up
+ * to `sort_run_limits::max_run_bytes`, concatenates them and sorts the concatenation as ONE run. A
+ * range partition therefore receives one run per group instead of one per input batch, which is
+ * what decides how many passes MERGE_SORT needs (see docs/super-sirius/operators.md).
+ * `sort_run_limits::max_concurrent_bytes` bounds the input of the runs one GPU sorts at once, so a
+ * run can be large without every executor thread holding one, and
+ * `sort_run_limits::max_backlog_bytes` holds the producer back while that much unsorted input is
+ * waiting (`input_backlogged()`), so unsorted batches are sorted before they have to be spilled.
  *
  * Coalescing changes which rows share a run, never the rows or how a unit is sorted: every unit
  * still goes through `gpu_order_impl::local_order_by`.
@@ -172,7 +173,8 @@ class sirius_physical_order : public sirius_physical_operator {
 
   //! Coalescing mode: unsorted input waiting for a sort is the last data of the query worth
   //! spilling, since the next task reads all of it back.
-  [[nodiscard]] port_residency_policy input_residency_policy(std::string_view port_id) const override;
+  [[nodiscard]] port_residency_policy input_residency_policy(
+    std::string_view port_id) const override;
 
   //! Coalescing mode: READY when a group is complete (or the producer finished and batches
   //! remain) and its GPU may sort another run, otherwise WAITING on the producer, or no hint
@@ -194,13 +196,14 @@ class sirius_physical_order : public sirius_physical_operator {
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
   //! A coalesced task holds its inputs, their concatenation, the sort's scratch and the output.
-  [[nodiscard]] std::size_t no_history_peak_memory_estimate(const input_stats& stats) const override;
+  [[nodiscard]] std::size_t no_history_peak_memory_estimate(
+    const input_stats& stats) const override;
 
   /**
    * @brief One parked input batch as group planning sees it.
    */
   struct parked_batch {
-    uint64_t id = 0;                  ///< Batch id in the input repository
+    uint64_t id       = 0;            ///< Batch id in the input repository
     std::size_t bytes = 0;            ///< Decoded bytes
     std::optional<std::size_t> rows;  ///< Row count, empty when the representation has none
     /// GPU device holding the batch, or -1 when it is not on a GPU (spilled, or being moved).
@@ -283,7 +286,7 @@ class sirius_physical_order : public sirius_physical_operator {
 
   bool _coalesce = false;
   sort_run_limits _limits{};
-  bool _has_string_column = false;
+  bool _has_string_column              = false;
   std::size_t _non_character_row_bytes = 0;
   //! Input bytes of the claimed groups whose task has not finished, by device, and each claim by
   //! the id of its first batch. Guarded by `lock`.

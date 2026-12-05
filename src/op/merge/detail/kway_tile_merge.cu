@@ -234,7 +234,7 @@ __global__ void tile_merge_kernel(View keys,
 
 /// What the launch shape depends on, of the calling thread's current device.
 struct device_traits {
-  int sm_count{0};                  ///< 0: not queried yet
+  int sm_count{0};  ///< 0: not queried yet
   int compute_capability_major{0};
 };
 
@@ -273,7 +273,7 @@ tile_merge_shape shape_within(std::size_t shared_limit,
 {
   const std::size_t state_bytes = thread_state_bytes(padded_inputs);
   const auto block_limit        = static_cast<std::size_t>(std::max(policy.max_block_threads, 1));
-  const auto max_block_threads  =
+  const auto max_block_threads =
     static_cast<std::int32_t>(std::clamp<std::size_t>(shared_limit / state_bytes, 1, block_limit));
 
   // Sub-tiles per tile that bring the merge threads to about policy.threads_per_sm per SM.
@@ -374,19 +374,20 @@ void launch_tile_merge(View view,
                        cudf::size_type* out_row,
                        rmm::cuda_stream_view stream)
 {
-  tile_merge_kernel<View>
-    <<<shape.blocks, static_cast<unsigned int>(shape.block_threads), shape.shared_bytes,
-       stream.value()>>>(view,
-                         tile_coranks,
-                         k,
-                         padded_inputs,
-                         tiles,
-                         target,
-                         tile_rows,
-                         shape.sub_tiles,
-                         shape.sub_rows,
-                         out_input,
-                         out_row);
+  tile_merge_kernel<View><<<shape.blocks,
+                            static_cast<unsigned int>(shape.block_threads),
+                            shape.shared_bytes,
+                            stream.value()>>>(view,
+                                              tile_coranks,
+                                              k,
+                                              padded_inputs,
+                                              tiles,
+                                              target,
+                                              tile_rows,
+                                              shape.sub_tiles,
+                                              shape.sub_rows,
+                                              out_input,
+                                              out_row);
 }
 
 /// tile_merge with @p requested_sub_tiles sub-tiles per tile (0: chosen from the device); the

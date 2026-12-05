@@ -244,8 +244,8 @@ TEST_CASE_METHOD(OrderByCoalesceFixture,
   // with the producer held back and not, with a fixed-width key and with a string key.
   for (const char* runs : {"1", "2", "0"}) {
     for (const char* backpressure : {"true", "false"}) {
-      INFO("sort_coalesce_concurrent_runs = " << runs << ", sort_input_backpressure = "
-                                              << backpressure);
+      INFO("sort_coalesce_concurrent_runs = " << runs
+                                              << ", sort_input_backpressure = " << backpressure);
       set("sort_coalesce_concurrent_runs", runs);
       set("sort_input_backpressure", backpressure);
       check_order("SELECT k, s, id FROM oc_bp ORDER BY k, id");

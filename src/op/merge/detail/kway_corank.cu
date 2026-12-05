@@ -207,8 +207,8 @@ __global__ void corank_warp_kernel(View view,
 
   while (true) {
     // The widest range (the lowest lane among equals) and the sums of the bounds.
-    std::uint64_t widest =
-      (static_cast<std::uint64_t>(hi - lo) << 32) | static_cast<std::uint32_t>(kWarpSize - 1 - lane);
+    std::uint64_t widest = (static_cast<std::uint64_t>(hi - lo) << 32) |
+                           static_cast<std::uint32_t>(kWarpSize - 1 - lane);
     int64_t sum_lo = lo;
     int64_t sum_hi = hi;
     for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
@@ -217,7 +217,7 @@ __global__ void corank_warp_kernel(View view,
       sum_lo += __shfl_xor_sync(kAllLanes, sum_lo, offset);
       sum_hi += __shfl_xor_sync(kAllLanes, sum_hi, offset);
     }
-    const auto width        = static_cast<cudf::size_type>(widest >> 32);
+    const auto width = static_cast<cudf::size_type>(widest >> 32);
     const int32_t pivot_input =
       kWarpSize - 1 - static_cast<int32_t>(widest & static_cast<std::uint64_t>(kWarpSize - 1));
 
@@ -230,9 +230,11 @@ __global__ void corank_warp_kernel(View view,
     }
 
     const cudf::size_type pivot = __shfl_sync(kAllLanes, lo + (hi - lo) / 2, pivot_input);
-    const cudf::size_type count =
-      !owner ? 0 : lane == pivot_input ? pivot : lower_bound(view, lane, lo, hi, pivot_input, pivot);
-    int64_t before = count;
+    const cudf::size_type count = !owner ? 0
+                                  : lane == pivot_input
+                                    ? pivot
+                                    : lower_bound(view, lane, lo, hi, pivot_input, pivot);
+    int64_t before              = count;
     for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
       before += __shfl_xor_sync(kAllLanes, before, offset);
     }
@@ -247,7 +249,9 @@ __global__ void corank_warp_kernel(View view,
       hi = count;
     }
   }
-  if (owner) { out[static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(k) + lane] = lo; }
+  if (owner) {
+    out[static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(k) + lane] = lo;
+  }
 }
 
 /// The two device-side terms of the safe target.
@@ -323,9 +327,8 @@ void launch_corank(View view,
   // hi and count of every (rank, input), laid out like out.
   rmm::device_uvector<cudf::size_type> scratch(
     2 * out.size(), stream, cudf::get_current_device_resource_ref());
-  corank_kernel<View>
-    <<<blocks, kWarpSize, 0, stream.value()>>>(
-      view, lengths.data(), ranks.data(), out.data(), scratch.data(), scratch.data() + out.size());
+  corank_kernel<View><<<blocks, kWarpSize, 0, stream.value()>>>(
+    view, lengths.data(), ranks.data(), out.data(), scratch.data(), scratch.data() + out.size());
   CUDF_CUDA_TRY(cudaPeekAtLastError());
 }
 
@@ -364,8 +367,8 @@ void corank_split(const kway_key_comparator& cmp,
   const auto warp_switch = current_kway_tuning().warp_corank;
   const bool warp_kernel = lengths.size() <= static_cast<std::size_t>(kWarpSize) &&
                            (warp_switch >= 2 || (warp_switch == 1 && cmp.specialized()));
-  with_key_view(
-    cmp, [&](auto view) { launch_corank(view, lengths, ranks, out, warp_kernel, stream); });
+  with_key_view(cmp,
+                [&](auto view) { launch_corank(view, lengths, ranks, out, warp_kernel, stream); });
 }
 
 // A truncated window with no rows forces the target to 0: the next row of its run is unknown, so

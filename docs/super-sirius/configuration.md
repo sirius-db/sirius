@@ -907,8 +907,8 @@ host ..., cufile failures ...`). On a GDS host, Parquet device reads should land
 `staged`; growing `posix device` bytes or `cufile failures` mean GPUDirect Storage is not
 serving them.
 
-**IBM Storage Scale checklist.** cuCascade's
-[cuFile / GPUDirect Storage guide](../../cucascade/docs/io/cufile-gds.md) has the full
+**IBM Storage Scale checklist.** cuCascade's cuFile / GPUDirect Storage guide
+(`docs/io/cufile-gds.md` in the `cucascade` submodule) has the full
 list and the tuning sweep that measures `reactors_per_device`, `staging_piece_bytes` and
 `max_staging_bytes_per_device` on the deployment host. In short:
 

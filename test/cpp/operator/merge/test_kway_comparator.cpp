@@ -192,8 +192,7 @@ std::unique_ptr<cudf::column> make_column(const host_column& col)
     case kind::timestamp_days:
     case kind::duration_days:
       return make_narrowed_column<int32_t>(col, std::move(mask), null_count);
-    case kind::duration_ns:
-      return make_narrowed_column<int64_t>(col, std::move(mask), null_count);
+    case kind::duration_ns: return make_narrowed_column<int64_t>(col, std::move(mask), null_count);
     case kind::float64:
       return std::make_unique<cudf::column>(
         cudf_type(col.type), size, to_device_buffer(col.doubles), std::move(mask), null_count);
@@ -419,7 +418,7 @@ void check_all_pairs(const std::vector<host_window>& windows,
   // pair as the generic comparator does.
   const auto tuning      = current_kway_tuning();
   const bool fixed_first = windows.front().front().type != kind::string;
-  const bool wanted      =
+  const bool wanted =
     tuning.specialized_keys >= 2 || (tuning.specialized_keys == 1 && windows.front().size() == 1);
   CHECK(cmp.specialized() == (fixed_first && wanted));
   {
