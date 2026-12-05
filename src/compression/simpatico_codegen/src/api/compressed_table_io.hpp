@@ -117,6 +117,11 @@ std::string build_compressed_table_header(compressed_table const& table,
 using payload_fetch_fn = std::function<void(
   std::uint64_t offset, std::size_t size, void* dst_device, ::cuda::stream_ref stream)>;
 
+/// Submits the copies a payload_fetch_fn deferred instead of enqueuing them when called. The
+/// reader calls it before any work it enqueues on @p stream reads a fetched buffer, and before
+/// it returns.
+using payload_flush_fn = std::function<void(::cuda::stream_ref stream)>;
+
 /// Reconstruct a compressed_table from a header produced by
 /// build_compressed_table_header plus a payload accessor. Re-parses the plan
 /// tree from @p header and pulls each leaf buffer's bytes into device memory via
@@ -133,7 +138,8 @@ compressed_table read_compressed_table_from_memory(
   ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out            = nullptr,
-  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
+  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt,
+  payload_flush_fn const& flush                         = {});
 
 /// Give every Bitpack rep of @p table that owns its chunk_count and chunk_bits the per-chunk word
 /// offsets the encoder computed but the header does not store, so each later decode skips its
@@ -156,6 +162,7 @@ compressed_table read_compressed_table_subset_from_memory(
   std::span<const std::size_t> selected_columns,
   ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
-  std::string* error_out            = nullptr);
+  std::string* error_out            = nullptr,
+  payload_flush_fn const& flush     = {});
 
 }  // namespace simpatico
