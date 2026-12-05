@@ -31,10 +31,10 @@
 //! | `HDFS_SCAN_NODE`     | `ReadRel` (named table) |
 //! | `SELECT_NODE`        | `FilterRel`        |
 //! | `PROJECT_NODE`       | `ProjectRel` (common slots materialized first as hidden `ProjectRel`s) |
-//! | `AGGREGATION_NODE`   | `AggregateRel` (one-phase, or two-phase `SUM` via `agg_phase`) |
+//! | `AGGREGATION_NODE`   | `AggregateRel` (one-phase, or two-phase `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` via `agg_phase`) |
 //! | `EXCHANGE_NODE`      | `ReadRel` (named table = the engine's `sirius_stream_<node_id>` view) |
 //! | `SORT_NODE`          | `ProjectRel` (sort tuple) + `SortRel` (global row-number top-N only) |
-//! | `HASH_JOIN_NODE`      | `JoinRel` (inner/outer/left-semi; left/right anti as outer join + `is_null` filter, null-aware left anti as mark join + `not`) |
+//! | `HASH_JOIN_NODE`      | `JoinRel` (inner/outer/left-semi/right-semi; left/right anti as outer join + `is_null` filter, null-aware left anti as mark join + `not`) |
 //! | `NESTLOOP_JOIN_NODE` | `JoinRel` (constant-key inner) + optional `FilterRel`, inner/cross only |
 //!
 //! Node-level `conjuncts` (scan/filter predicates, HAVING, post-join filters) become a
@@ -58,8 +58,11 @@
 //!
 //! Aggregate functions (`sum`, `count`, `min`, `max`, `avg`, and the
 //! `multi_distinct_*` distinct forms) are decomposed by `expr_translator::aggregate_call` for
-//! `AggregateRel` measures. Two-phase plans accept **SUM only** (partial and merge both stay
-//! `sum`); every other aggregate, distinct forms included, is rejected in a partial/merge node.
+//! `AggregateRel` measures. Two-phase plans accept SUM, COUNT, MIN, MAX and AVG: the partial
+//! step emits each measure's partial-state columns and the merge step combines them (`sum`,
+//! `sum` of the counts, `min`, `max`, and for AVG an FP64 sum and a BIGINT count that the merge
+//! sums and divides); `agg_phase::partial_state` types those columns for both fragments.
+//! Distinct in a partial/merge node is rejected.
 //!
 //! Type mapping lives in `type_mapper`. Intentional v1 omissions return
 //! [`TranslateError::UnsupportedType`]: `LARGEINT` (128-bit), `DECIMAL256` and
@@ -147,8 +150,10 @@ pub struct ExchangeInput {
     /// Name of the engine view this exchange's input stream is read through.
     pub stream_view: String,
     /// Sender output names, which become the stream's column names. Bound by position: one per
-    /// column of the exchange's `input_row_tuples`, in row order.
-    pub names: Vec<String>,
+    /// column of the exchange's `input_row_tuples`, in row order. `None` names the columns by
+    /// position (`c0`, `c1`, ...), as many as that row has, for a receiver translated before its
+    /// senders.
+    pub names: Option<Vec<String>>,
 }
 
 /// The schema one exchange's input stream must be declared with, as the plan reads it.
