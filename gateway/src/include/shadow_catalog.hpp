@@ -31,12 +31,13 @@ struct bind_result {
 };
 
 /// The gateway's own copy of what a statement needs to bind: the views, macros, types, sequences,
-/// schemas, settings and secrets of the workers, in a DuckDB instance of its own. It is made from
-/// the DDL log, and from the workers' init SQL before it. Tables are not kept: a statement over one
-/// does not bind here.
+/// schemas, variables and search path of the workers, in a DuckDB instance of its own. It is made
+/// from the DDL log, and from the workers' init SQL before it. Tables are not kept, and no file is
+/// read: a statement over either does not bind here.
 class shadow_catalog {
  public:
-  /// Applies what @p log has that the copy has not; starts over if the log's generation is new.
+  /// Applies what @p log has that the copy has not; starts over if the log's generation is new, or
+  /// the workers' init SQL is not the one the copy was started with.
   /// @return The log position the copy now stands at.
   log_position sync(gateway_state::log_view const& log);
   log_position at() const { return at_; }
@@ -51,6 +52,8 @@ class shadow_catalog {
   std::unique_ptr<duckdb::DuckDB> db_;
   std::unique_ptr<duckdb::Connection> session_;
   log_position at_;
+  /// The workers' init SQL that the copy was started with.
+  std::string init_;
   bool started_ = false;
 };
 

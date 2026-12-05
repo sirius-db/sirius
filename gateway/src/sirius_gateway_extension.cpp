@@ -5,6 +5,7 @@
 #include "coordinator.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "gateway_state.hpp"
 #include "statement_router.hpp"
@@ -421,7 +422,7 @@ unique_ptr<FunctionData> log_bind(ClientContext&,
   return std::move(data);
 }
 
-unique_ptr<FunctionData> queries_bind(ClientContext&,
+unique_ptr<FunctionData> queries_bind(ClientContext& context,
                                       TableFunctionBindInput& input,
                                       vector<LogicalType>& types,
                                       vector<Identifier>& names)
@@ -435,6 +436,9 @@ unique_ptr<FunctionData> queries_bind(ClientContext&,
                LogicalType::BOOLEAN,
                LogicalType::VARCHAR};
   auto data = make_uniq<rows_data>();
+  // Quack's server keeps this state in each session that it makes for a client. A client sees how
+  // the statements fare, but neither their bind errors (column 4) nor their text (column 6).
+  auto const client = context.registered_state->Get<ClientContextState>("quack_session");
   for (auto const& q : input.info->Cast<gateway_info>().coordinator.queries()) {
     data->rows.push_back({q.number == 0 ? Value(LogicalType::UBIGINT) : Value::UBIGINT(q.number),
                           Value(sirius_gateway::to_string(q.at)),
@@ -447,6 +451,7 @@ unique_ptr<FunctionData> queries_bind(ClientContext&,
                           Value(sirius_gateway::holds_credentials(q.sql)
                                   ? "-- not shown: this statement carries credentials"
                                   : q.sql)});
+    if (client) { data->rows.back()[4] = data->rows.back()[6] = Value(LogicalType::VARCHAR); }
   }
   return std::move(data);
 }
@@ -729,7 +734,7 @@ void LoadInternal(ExtensionLoader& loader)
          "Seconds without an answer to the health call after which a worker is lost: "
          "the workers restart, and a read that ran runs again. 0 only reports",
          LogicalType::UBIGINT,
-         Value::UBIGINT(0));
+         Value::UBIGINT(60));
   option("sirius_gateway_query_id_setting",
          "Setting that carries the query number to each worker; empty sends none",
          LogicalType::VARCHAR,
