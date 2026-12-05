@@ -21,6 +21,7 @@
 #include "sirius/exception.hpp"
 #include "sirius_config.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
@@ -135,6 +136,7 @@ void distributed_session::release_connection(std::uint64_t connection)
 {
   std::lock_guard lock{_mutex};
   if (_connection == connection) { _connection.reset(); }
+  _statements.erase(connection);
 }
 
 void distributed_session::tie(std::uint64_t window, std::uint64_t query)
@@ -150,10 +152,57 @@ std::uint64_t distributed_session::query_of(std::uint64_t window) const
   return it == _by_window.end() ? 0 : it->second;
 }
 
+std::optional<std::uint64_t> distributed_session::running() const
+{
+  std::lock_guard lock{_mutex};
+  std::optional<std::uint64_t> latest;
+  for (auto const& [window, query] : _by_window) {
+    if (!latest || query > *latest) { latest = query; }
+  }
+  return latest;
+}
+
 void distributed_session::forget_window(std::uint64_t window)
 {
   std::lock_guard lock{_mutex};
   _by_window.erase(window);
+}
+
+void distributed_session::begin_statement(std::uint64_t connection, std::uint64_t query)
+{
+  std::lock_guard lock{_mutex};
+  _statements.erase(connection);
+  if (query > _spent) { _statements[connection] = query; }
+}
+
+void distributed_session::end_statement(std::uint64_t connection, bool spent)
+{
+  std::lock_guard lock{_mutex};
+  auto const it = _statements.find(connection);
+  if (it == _statements.end()) { return; }
+  if (spent) { _spent = std::max(_spent, it->second); }
+  _statements.erase(it);
+}
+
+bool distributed_session::interrupt(
+  std::uint64_t query,
+  std::function<void(std::uint64_t connection)> const& interrupt_connection) const
+{
+  std::lock_guard lock{_mutex};
+  bool runs = false;
+  for (auto const& [connection, held] : _statements) {
+    if (held != query) { continue; }
+    interrupt_connection(connection);
+    runs = true;
+  }
+  // Only the connection that numbers the distributed queries has windows that run them.
+  if (_connection && std::ranges::any_of(_by_window, [query](auto const& window) {
+        return window.second == query;
+      })) {
+    interrupt_connection(*_connection);
+    runs = true;
+  }
+  return runs;
 }
 
 void distributed_session::abort(std::uint64_t window, std::exception_ptr const& error) noexcept
@@ -216,6 +265,22 @@ void distributed_session::retire(std::uint64_t window)
                     query);
   }
   service->forget(query);
+}
+
+void distributed_session::keep_plan(std::uint64_t query, std::string description)
+{
+  std::lock_guard lock{_mutex};
+  _plan.emplace(query, std::move(description));
+}
+
+std::optional<std::string> distributed_session::take_plan(std::uint64_t query)
+{
+  std::lock_guard lock{_mutex};
+  if (!_plan || _plan->first > query) { return std::nullopt; }
+  std::optional<std::string> kept;
+  if (_plan->first == query) { kept = std::move(_plan->second); }
+  _plan.reset();
+  return kept;
 }
 
 void distributed_session::shutdown()

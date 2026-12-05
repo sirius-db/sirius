@@ -31,6 +31,9 @@ Environment:
   SIRIUS_GATEWAY_JOIN_WAIT          sets sirius_gateway_join_wait
   SIRIUS_GATEWAY_STATEMENT_TIMEOUT  sets sirius_gateway_statement_timeout (default 3600 s; 0 is
                                     none): a client cannot set it
+  SIRIUS_GATEWAY_HEALTH_TIMEOUT     sets sirius_gateway_health_timeout (default 60 s; 0 only
+                                    reports): a worker that has not answered for that long is
+                                    lost, and the workers restart
   SIRIUS_GATEWAY_ALLOW_JOIN         1 lets workers register themselves (default: 1 with 0 workers)
   SIRIUS_GATEWAY_GPUS               with N workers, each worker's GPU (e.g. 0,0)
   SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING, SIRIUS_GATEWAY_EXCHANGE_TCP_LANES,
@@ -212,6 +215,7 @@ init="$logs/gateway.init.sql"
   [ -z "${SIRIUS_GATEWAY_JOIN_WAIT:-}" ] || echo "SET GLOBAL sirius_gateway_join_wait = $SIRIUS_GATEWAY_JOIN_WAIT;"
   [ -z "${SIRIUS_GATEWAY_STATEMENT_TIMEOUT:-}" ] ||
     echo "SET GLOBAL sirius_gateway_statement_timeout = $SIRIUS_GATEWAY_STATEMENT_TIMEOUT;"
+  echo "SET GLOBAL sirius_gateway_health_timeout = ${SIRIUS_GATEWAY_HEALTH_TIMEOUT:-60};"
   [ -z "${SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING:-}" ] ||
     echo "SET GLOBAL sirius_gateway_exchange_host_staging = '$SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING';"
   [ -z "${SIRIUS_GATEWAY_EXCHANGE_TCP_LANES:-}" ] ||

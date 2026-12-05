@@ -210,6 +210,12 @@ class SiriusConnectionState : public ClientContextState {
     return gpu_rewrite_ == gpu_rewrite::replanning_for_cpu;
   }
 
+  /// \brief A statement planned inside another one's planning attempt (`sirius_worker_describe`,
+  /// in the outer statement's bind) goes through both optimizer hooks, which write that attempt.
+  /// The inner statement starts with no rewrite mark and no capture, and the outer one has its
+  /// own back afterwards.
+  class nested_planning;
+
   /// \brief Current classification; provider_internal remains latched.
   [[nodiscard]] sirius::transparent::connection_provenance provenance() const noexcept
   {
@@ -412,6 +418,40 @@ class SiriusConnectionState : public ClientContextState {
   uint64_t query_ordinal_ = 0;
 };
 
+class SiriusConnectionState::nested_planning {
+ public:
+  explicit nested_planning(SiriusConnectionState& state) noexcept
+    : state_(state),
+      rewrite_(std::exchange(state.gpu_rewrite_, gpu_rewrite::none)),
+      captured_generation_(state.captured_generation_),
+      captured_plan_(std::move(state.captured_plan_)),
+      captured_original_views_(std::exchange(state.captured_original_views_, std::nullopt)),
+      staged_cte_reader_proofs_(std::move(state.staged_cte_reader_proofs_)),
+      captured_cte_reader_proofs_(std::move(state.captured_cte_reader_proofs_))
+  {
+  }
+  ~nested_planning() noexcept
+  {
+    state_.gpu_rewrite_                = rewrite_;
+    state_.captured_generation_        = captured_generation_;
+    state_.captured_plan_              = std::move(captured_plan_);
+    state_.captured_original_views_    = std::move(captured_original_views_);
+    state_.staged_cte_reader_proofs_   = std::move(staged_cte_reader_proofs_);
+    state_.captured_cte_reader_proofs_ = std::move(captured_cte_reader_proofs_);
+  }
+  nested_planning(nested_planning const&)            = delete;
+  nested_planning& operator=(nested_planning const&) = delete;
+
+ private:
+  SiriusConnectionState& state_;
+  gpu_rewrite rewrite_;
+  uint64_t captured_generation_;
+  unique_ptr<LogicalOperator> captured_plan_;
+  std::optional<sirius::op::scan::logical_bound_read_view_capture> captured_original_views_;
+  std::shared_ptr<sirius::planner::delim_cte_proofs const> staged_cte_reader_proofs_;
+  std::shared_ptr<sirius::planner::delim_cte_proofs const> captured_cte_reader_proofs_;
+};
+
 /// \brief Resolve the per-connection Sirius state, or nullptr when Sirius has
 /// not registered on this connection.
 shared_ptr<SiriusConnectionState> get_sirius_connection_state(ClientContext& context);
@@ -525,9 +565,10 @@ class SiriusContext : public ClientContextState {
   SiriusContext(SiriusContext&&)                 = delete;
   SiriusContext& operator=(SiriusContext&&)      = delete;
 
-  /// \brief Called at the beginning of a query execution. Holds no lock and
-  /// performs no shared mutations (those run inside the execution windows);
-  /// it only logs the SQL for log-analysis correlation.
+  /// \brief Called at the beginning of a query execution. Tells the distributed session
+  /// which gateway number the statement holds (distributed_session::begin_statement) and
+  /// logs the SQL for log-analysis correlation; the execution windows make every other
+  /// shared mutation.
   /// \param context The client context.
   void QueryBegin(ClientContext& context) final;
 
@@ -535,7 +576,8 @@ class SiriusContext : public ClientContextState {
   /// ownership is scope-bound (StandaloneQueryScope/SlotGuard).
   void QueryEnd() final;
 
-  /// \brief Called at the end of a query execution with context.
+  /// \brief Called at the end of a query execution with context: the statement no longer
+  /// holds its gateway number.
   /// \param context The client context.
   void QueryEnd(ClientContext& context) final;
 
@@ -927,8 +969,8 @@ class SiriusContext : public ClientContextState {
     std::shared_ptr<sirius::exchange::exchange_service> service);
 
   /// \brief This process's distributed session, or null until its first distributed use (a
-  /// distributed plan, or SET sirius_exchange_worker with the peers set). Once set, it stays until
-  /// this context is destroyed.
+  /// distributed plan, SET sirius_exchange_worker with the peers set, or a statement under a
+  /// gateway's number). Once set, it stays until this context is destroyed.
   [[nodiscard]] sirius::exchange::distributed_session* distributed() const noexcept
   {
     return distributed_.load(std::memory_order_acquire);
@@ -937,6 +979,14 @@ class SiriusContext : public ClientContextState {
   /// \brief @p context's open execution window runs distributed query @p query, which an earlier
   /// statement planned (a prepared statement's validated plan). No-op for 0 or without a window.
   void adopt_distributed_query(ClientContext& context, uint64_t query);
+
+  /// \brief The bytes of the plan description of @p sql as this connection would plan it for its
+  /// workers (`planner::describe_plan`): the decisions of the distributed plan, for a gateway to
+  /// give to every worker. Nothing runs, and no query is numbered.
+  /// @throws InvalidInputException on a connection that runs no distributed queries, or that
+  ///         leaves the statement to DuckDB.
+  [[nodiscard]] std::string describe_distributed_plan(ClientContext& context,
+                                                      std::string const& sql);
 
   /// \brief Window @p window's query failed with @p error: if it is a distributed query, every
   /// peer's run of it fails too, rather than waiting for this worker's batches.

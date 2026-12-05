@@ -18,8 +18,9 @@ Without `sirius_exchange_peers`, nothing here applies and queries run in one pro
 
 To set up the workers, the [gateway](distributed-gateway.md) and a client on several machines, see
 the [distributed quick start](distributed-quickstart.md). The gateway forwards each statement to
-every worker. It does not plan or schedule the query: see
-[Gateway, not coordinator](distributed-gateway.md#gateway-not-coordinator).
+every worker, and for a read has worker 0 decide the distributed plan for all of them. It does
+not cut the plan into stages or schedule them: see
+[What the coordinator does, and what it leaves to the workers](distributed-gateway.md#what-the-coordinator-does-and-what-it-leaves-to-the-workers).
 
 ## Contents
 
@@ -282,7 +283,7 @@ for has sent everything. It is used three ways:
   which the operator asks for its boundaries instead of cutting its own sample. It cannot be set
   again once the boundary task is claimed. It waits up to 10 minutes for the other workers' samples,
   keeps what it gathered for a retry of the task, and frees it once the boundaries are made.
-- **The plan-shape check** (below).
+- **The description check** (below).
 - **The Bloom merge** (below).
 
 `leave_all_gather()` takes part in an all-gather with nothing and returns at once, dropping what
@@ -333,16 +334,34 @@ and ungrouped `COUNT(DISTINCT)` partials), and any other operator. Only Parquet 
 `read_parquet`'s file list are split across workers.
 Running such an operator on each worker's share would return a wrong answer.
 
-- **Scan shares.** A table's local parquet files are laid end to end and cut into equal byte
-  spans, one per worker (`byte_ranges_for_worker`). A worker reads the row groups whose start offset
-  falls in its span ([`parquet_byte_range`](../../src/op/scan/parquet_byte_range.hpp)), so every
-  row group is read once, and a one-file table still splits. A table of one row group lands on
-  one worker. Remote files take no byte ranges: each worker keeps files `worker, worker + world, …`.
-  Every worker binds every file, so DuckDB plans every worker from the same statistics.
+- **Scan shards.** A split is a file or a byte range of a file, and a worker's shard is the
+  splits it reads. When a scan is lowered, one builder (`build_shards`) makes the scan's record:
+  its files, the size of each local file, and every worker's shard. A table's local parquet files
+  are laid end to end and cut into equal byte spans, one per worker (`byte_ranges_for_worker`).
+  A worker reads the row groups whose start offset falls in its span
+  ([`parquet_byte_range`](../../src/op/scan/parquet_byte_range.hpp)), so every row group is read
+  once, and a one-file table still splits. A table of one row group lands on one worker. Remote
+  files take no byte ranges: file `i` goes to worker `i mod world`. The record is part of the
+  plan description, so a worker that follows a description reads the shard that the description
+  gives it. Every worker binds every file, so DuckDB plans every worker from the same statistics.
+- **Same files on every worker.** For now every worker reads the same folder path and is assumed
+  to have the same content there, as copies or on a shared file system. If a worker sees other
+  files (another path, count, order or size), the query returns an error. It never runs on one
+  worker's list alone and never returns a wrong answer. The workers compare their lists when
+  they plan (next item). When a worker then opens a file of its share, the file must still have
+  the size its byte range was cut from, and every row group must start inside the file.
+  Two things are outside this rule. Remote files (a path with `://`) are compared by path
+  only: their listing may give no size, and they are dealt whole. Statements that Sirius leaves
+  to DuckDB are not checked: see [Limits](distributed-gateway.md#limits).
 - **Stream ids** come from the connection's distributed-query count, the same on every worker
   because every worker runs the same statements.
-- **Plan-shape check.** Before running, every worker all-gathers a hash of its plan's shape, and
-  every worker fails the query if any differs.
+- **Description check.** Before running, a worker that was given no description all-gathers a
+  hash of its plan description's bytes: the operator tree's fingerprint, the exchanges, the join
+  decisions, the sort sample sizes, and each scan's record. Every worker fails the query
+  if any differs. A worker that was given one by `sirius_worker_use_plan` builds it. It compares
+  only its scans with the description's, one by one in the order they are lowered: the record
+  it made of a scan (the files, their sizes, the shards) must be the description's. It stops on
+  a difference (see [Shared plan](distributed-gateway.md#shared-plan)).
 
 ### Adding a distributed behaviour
 
@@ -358,7 +377,8 @@ else. Where an operator needs the other workers in the middle of its work, it as
   or streams. With none set, the operator runs as in one process.
 - The implementation holds the `exchange_service` and its stream ids.
 - Only `distribute_plan()` builds one and sets it, through one call per hook
-  (`install_sort_boundaries()`, `install_filter_merge()`), and it adds to the plan shape there.
+  (`install_sort_boundaries()`, `install_filter_merge()`), and it records the decision in
+  `plan_description` (and in `encode`/`decode`), which is what the workers compare.
 - Two hooks on every operator cover the rest: `add_finalize_listener()` (act when an operator's
   pipeline ends) and `runs_without_input()` (a task owed with no input).
 
@@ -489,7 +509,8 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   and all-gathers at once instead of waiting; the next query runs normally. A query whose
   execution window fails in `begin_execution_window()` is aborted the same way and retired on
   that worker (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
-  throws after the query was numbered. A failure before the query is numbered tells no peer.
+  throws after the query was numbered, or whose statement is found interrupted once its plan is
+  made. A failure before the query is numbered tells no peer.
   A statement that fails after it was planned and before its window is tied to its query is
   not aborted either, and its peers wait out their timeouts: one cancelled
   or refused while it waits for admission, or a prepared statement whose window fails to begin.
@@ -534,7 +555,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
-| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
+| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the description check, a worker whose planning fails |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_worker_parity]` | One configured peer plans and runs like none |
 | `[pipeline][finalize_listener]` | The callbacks run when an operator's pipeline ends |
@@ -553,10 +574,10 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `src/exchange/transport.*`, `messages.*` | Credits, landing, end of stream, failure |
 | `src/exchange/fabric.*`, `nixl_fabric.*` | Rings; the NIXL fabric and its start-up |
 | `src/exchange/exchange_service.*`, `exchange_runtime.*`, `all_gather.*` | A process's exchange; collectives |
-| `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, abort and retire. `SiriusContext` creates it at the first distributed use; a process that runs none has none |
+| `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, the statement that holds a gateway's number, abort and retire. `SiriusContext` creates it at the first distributed use, or at the first statement under a gateway's number; a process with neither has none |
 | `src/op/sirius_physical_exchange_{sink,source}.*` | The operators |
 | `src/op/cross_worker_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every worker's sample |
-| `src/planner/distributed_plan.*` | The plan rewrite and plan-shape check; each worker's share of a table's files, and the scans no worker can split |
+| `src/planner/distributed_plan.*` | The plan rewrite and description check; each worker's share of a table's files, and the scans no worker can split |
 | `src/op/dynamic_filter/cross_worker_filter_merge.hpp`, `src/op/distributed/bloom_all_gather_merge.*` | The publisher's merge interface; the Bloom merge across workers |
 | `scripts/distributed_run_sql.sh`, `distributed_test_nixl.sh` | Launchers on one host |
 | `scripts/launcher_env.sh` | Defaults every launcher sources: `UCX_TLS`, `DUCKDB_AGENT_MODE` |

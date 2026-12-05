@@ -1,5 +1,6 @@
 #include "gateway_state.hpp"
 
+#include "coordinator.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
@@ -32,6 +33,7 @@
 #include <set>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace sirius_gateway {
 
@@ -86,19 +88,6 @@ bool changes_state(duckdb::SQLStatement& stmt)
   }
 }
 
-bool changes_state(std::string const& sql)
-{
-  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
-  try {
-    parser.ParseQuery(sql);
-  } catch (std::exception&) {
-    return false;
-  }
-  return std::any_of(parser.statements.begin(), parser.statements.end(), [](auto const& stmt) {
-    return changes_state(*stmt);
-  });
-}
-
 /// The number of statements in @p sql; 0 for a text that does not parse, which every worker
 /// refuses.
 duckdb::idx_t statement_count(std::string const& sql)
@@ -112,9 +101,9 @@ duckdb::idx_t statement_count(std::string const& sql)
   return parser.statements.size();
 }
 
-/// Whether @p sql carries credentials (CREATE SECRET, a secret-like setting, an ATTACH token),
-/// which the gateway keeps out of the DDL log file.
-bool holds_credentials(std::string const& sql)
+/// Whether @p sql is one SELECT. A transaction statement and an EXPLAIN change nothing either,
+/// but worker 0 describes the plan of a SELECT only.
+bool is_select(std::string const& sql)
 {
   duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
   try {
@@ -122,35 +111,8 @@ bool holds_credentials(std::string const& sql)
   } catch (std::exception&) {
     return false;
   }
-  auto const secret_like = [](std::string name) {
-    name = duckdb::StringUtil::Lower(name);
-    return std::any_of(std::begin(credential_words), std::end(credential_words), [&](auto word) {
-      return name.find(word) != std::string::npos;
-    });
-  };
-  return std::any_of(parser.statements.begin(), parser.statements.end(), [&](auto const& parsed) {
-    // An EXPLAIN ANALYZE runs its inner statement, and is logged for it.
-    auto const* stmt = parsed.get();
-    while (stmt->type == duckdb::StatementType::EXPLAIN_STATEMENT) {
-      stmt = stmt->template Cast<duckdb::ExplainStatement>().stmt.get();
-    }
-    switch (stmt->type) {
-      case duckdb::StatementType::CREATE_STATEMENT:
-        return stmt->template Cast<duckdb::CreateStatement>().info->type ==
-               duckdb::CatalogType::SECRET_ENTRY;
-      case duckdb::StatementType::SET_STATEMENT:
-        return secret_like(stmt->template Cast<duckdb::SetStatement>().name.GetIdentifierName());
-      case duckdb::StatementType::ATTACH_STATEMENT: {
-        // The parser keeps a constant option, such as TOKEN 'x', in options, and any other
-        // expression in parsed_options.
-        auto const& info  = *stmt->template Cast<duckdb::AttachStatement>().info;
-        auto const secret = [&](auto const& option) { return secret_like(option.first); };
-        return std::any_of(info.options.begin(), info.options.end(), secret) ||
-               std::any_of(info.parsed_options.begin(), info.parsed_options.end(), secret);
-      }
-      default: return false;
-    }
-  });
+  return parser.statements.size() == 1 &&
+         parser.statements[0]->type == duckdb::StatementType::SELECT_STATEMENT;
 }
 
 /// Creates @p dir for this user alone, or takes one that is there when this user owns it: its
@@ -255,52 +217,6 @@ std::string try_save_ddl_log(std::filesystem::path const& file, std::vector<log_
   }
 }
 
-/// Whether @p sql only reads the catalog: SELECTs that write nothing and whose every source, at
-/// any depth, is a `duckdb_*()`, `pragma_*()` or `sirius_worker_info()` table function or one of
-/// the statement's CTEs. Quack sends such reads on every client's ATTACH. @p touches is set when
-/// one of those functions is read, which `SELECT 1` does not.
-bool reads_only_catalog(std::string const& sql, bool* touches = nullptr)
-{
-  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
-  try {
-    parser.ParseQuery(sql);
-  } catch (std::exception&) {
-    return false;
-  }
-  if (parser.statements.empty()) { return false; }
-  for (auto& stmt : parser.statements) {
-    if (stmt->type != duckdb::StatementType::SELECT_STATEMENT) { return false; }
-    statement_facts facts;
-    try {
-      facts = facts_of(*stmt);
-    } catch (std::exception&) {
-      return false;
-    }
-    if (facts.reads_table || facts.writes) { return false; }
-    for (auto const& name : facts.table_functions) {
-      if (!duckdb::StringUtil::StartsWith(name, "duckdb_") &&
-          !duckdb::StringUtil::StartsWith(name, "pragma_") && name != "sirius_worker_info") {
-        return false;
-      }
-      if (touches) { *touches = true; }
-    }
-  }
-  return true;
-}
-
-std::shared_ptr<worker_result> collect(duckdb::QueryResult& query)
-{
-  auto result   = std::make_shared<worker_result>();
-  result->types = query.GetTypes();
-  for (auto const& name : query.GetNames()) {
-    result->names.push_back(name.GetIdentifierName());
-  }
-  while (auto chunk = query.Fetch()) {
-    if (chunk->size() > 0) { result->chunks.push_back(std::move(chunk)); }
-  }
-  return result;
-}
-
 /// The worker another worker's error names as the one that failed first, if any: peers see a
 /// worker's failure as "exchange: query K failed on worker R: ..." or "exchange: worker R failed:
 /// ...".
@@ -368,89 +284,38 @@ bool waited_for_peers(std::string const& message)
          message.find(" peers in ") != std::string::npos;
 }
 
-/// One fan-out's calls, shared with the threads that run them so a call the gateway gives up on
-/// can finish on its own.
-struct fan_out_shared {
-  struct call {
-    std::shared_ptr<Connection> channel;
-    std::vector<std::string> statements;
-    std::unique_ptr<duckdb::QueryResult> result;
-    std::optional<duckdb::ErrorData> error;
-    bool done = false;  // under mutex
-  };
-  explicit fan_out_shared(std::size_t workers) : calls(workers), remaining(workers) {}
-
-  std::vector<call> calls;
-  /// Set once the statement is cancelled: no worker starts another statement of its list.
-  std::atomic<bool> cancel{false};
-  std::mutex mutex;
-  std::condition_variable changed;
-  std::size_t remaining;
-};
-
-void run_call(fan_out_shared& shared, std::size_t index)
-{
-  auto& call = shared.calls[index];
+/// What a call to a worker left: its result, or why it has none.
+struct call_answer {
   std::unique_ptr<duckdb::QueryResult> result;
-  std::optional<duckdb::ErrorData> error;
-  try {
-    for (auto const& sql : call.statements) {
-      if (shared.cancel) {
-        error = duckdb::ErrorData(duckdb::ExceptionType::INTERRUPT,
-                                  "cancelled before this worker started it");
-        break;
-      }
-      result = call.channel->Query(sql);
-      if (result->HasError()) {
-        error = result->GetErrorObject();
-        break;
-      }
-    }
-  } catch (std::exception& e) {
-    error = duckdb::ErrorData(e);
-  }
-  std::lock_guard lock{shared.mutex};
-  call.result = std::move(result);
-  call.error  = std::move(error);
-  call.done   = true;
-  --shared.remaining;
-  shared.changed.notify_all();
-}
-
-/// Sends quack_cancel every 100 ms to one worker while its call is still running, until told to
-/// stop. A cancel to a worker that does not answer blocks, so each worker has its own, apart from
-/// the fan-out, which never waits on them for long.
-struct canceller {
-  std::shared_ptr<fan_out_shared> shared;
-  std::size_t index = 0;  // of the worker's call in shared->calls
-  std::string catalog;
-  std::string session;  // the worker session's Quack connection id
-  std::atomic<bool> stop{false};
-  std::mutex mutex;
-  std::condition_variable finished_cv;
-  bool finished = false;
+  std::string error;
 };
 
-void run_canceller(duckdb::DatabaseInstance& db, std::shared_ptr<canceller> self)
+/// Runs @p call on a thread of its own and waits for it until @p deadline: a worker that does not
+/// answer keeps that thread, not the caller.
+/// @return Nothing if the call has not returned by then.
+std::optional<call_answer> answer_by(steady_clock::time_point deadline,
+                                     std::function<call_answer()> call)
 {
-  try {
-    Connection control{db};
-    while (!self->stop) {
-      {
-        std::lock_guard lock{self->shared->mutex};
-        if (self->shared->calls[self->index].done) { break; }
-      }
-      control.Query("FROM quack_cancel(" + KeywordHelper::WriteQuoted(self->catalog) + ", " +
-                    KeywordHelper::WriteQuoted(self->session) + ")");
-      std::this_thread::sleep_for(100ms);
+  struct waiting {
+    std::mutex mutex;
+    std::condition_variable arrived;
+    std::optional<call_answer> answer;
+  };
+  auto const waited = std::make_shared<waiting>();
+  std::thread([waited, call = std::move(call)] {
+    call_answer answer;
+    try {
+      answer = call();
+    } catch (std::exception& e) {
+      answer.error = duckdb::ErrorData(e).RawMessage();
     }
-  } catch (std::exception& e) {  // the fan-out's grace period still bounds the statement
-    std::fprintf(
-      stderr, "sirius_gateway: the cancel of %s stopped: %s\n", self->catalog.c_str(), e.what());
-  }
-  std::lock_guard lock{self->mutex};
-  self->finished = true;
-  self->finished_cv.notify_all();
+    std::lock_guard lock{waited->mutex};
+    waited->answer = std::move(answer);
+    waited->arrived.notify_all();
+  }).detach();
+  std::unique_lock lock{waited->mutex};
+  waited->arrived.wait_until(lock, deadline, [&] { return waited->answer.has_value(); });
+  return std::move(waited->answer);
 }
 
 }  // namespace
@@ -491,6 +356,139 @@ std::vector<std::string> worker_setup_sql(start_options const& options,
   return sql;
 }
 
+char const* to_string(failure why)
+{
+  switch (why) {
+    case failure::none: return "none";
+    case failure::statement_error: return "statement_error";
+    case failure::worker_lost: return "worker_lost";
+    case failure::partial_change: return "partial_change";
+    case failure::cancelled: return "cancelled";
+    case failure::refused: return "refused";
+  }
+  return "unknown";
+}
+
+bool reads_only_catalog(std::string const& sql, bool* touches)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+  } catch (std::exception&) {
+    return false;
+  }
+  if (parser.statements.empty()) { return false; }
+  for (auto& stmt : parser.statements) {
+    if (stmt->type != duckdb::StatementType::SELECT_STATEMENT) { return false; }
+    statement_facts facts;
+    try {
+      facts = facts_of(*stmt);
+    } catch (std::exception&) {
+      return false;
+    }
+    if (facts.reads_table || facts.writes) { return false; }
+    for (auto const& name : facts.table_functions) {
+      if (!duckdb::StringUtil::StartsWith(name, "duckdb_") &&
+          !duckdb::StringUtil::StartsWith(name, "pragma_") && name != "sirius_worker_info") {
+        return false;
+      }
+      if (touches) { *touches = true; }
+    }
+  }
+  return true;
+}
+
+bool changes_state(std::string const& sql)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+  } catch (std::exception&) {
+    return false;
+  }
+  return std::any_of(parser.statements.begin(), parser.statements.end(), [](auto const& stmt) {
+    return changes_state(*stmt);
+  });
+}
+
+bool explains_only(std::string const& sql)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+  } catch (std::exception&) {
+    return false;
+  }
+  return parser.statements.size() == 1 &&
+         parser.statements[0]->type == duckdb::StatementType::EXPLAIN_STATEMENT &&
+         parser.statements[0]->Cast<duckdb::ExplainStatement>().explain_type !=
+           duckdb::ExplainType::EXPLAIN_ANALYZE;
+}
+
+void refuse_several_statements(std::string const& sql)
+{
+  if (auto const count = statement_count(sql); count > 1) {
+    throw InvalidInputException(
+      "sirius_gateway_run takes one statement, and this text holds %d: call it once for each",
+      count);
+  }
+}
+
+bool holds_credentials(std::string const& sql)
+{
+  duckdb::Parser parser{duckdb::ParserOptions::Builtin()};
+  try {
+    parser.ParseQuery(sql);
+  } catch (std::exception&) {
+    return false;
+  }
+  auto const secret_like = [](std::string name) {
+    name = duckdb::StringUtil::Lower(name);
+    return std::any_of(std::begin(credential_words), std::end(credential_words), [&](auto word) {
+      return name.find(word) != std::string::npos;
+    });
+  };
+  return std::any_of(parser.statements.begin(), parser.statements.end(), [&](auto const& parsed) {
+    // An EXPLAIN ANALYZE runs its inner statement, and is logged for it.
+    auto const* stmt = parsed.get();
+    while (stmt->type == duckdb::StatementType::EXPLAIN_STATEMENT) {
+      stmt = stmt->template Cast<duckdb::ExplainStatement>().stmt.get();
+    }
+    switch (stmt->type) {
+      case duckdb::StatementType::CREATE_STATEMENT:
+        return stmt->template Cast<duckdb::CreateStatement>().info->type ==
+               duckdb::CatalogType::SECRET_ENTRY;
+      case duckdb::StatementType::SET_STATEMENT:
+        return secret_like(stmt->template Cast<duckdb::SetStatement>().name.GetIdentifierName());
+      case duckdb::StatementType::ATTACH_STATEMENT: {
+        // The parser keeps a constant option, such as TOKEN 'x', in options, and any other
+        // expression in parsed_options.
+        auto const& info  = *stmt->template Cast<duckdb::AttachStatement>().info;
+        auto const secret = [&](auto const& option) { return secret_like(option.first); };
+        return std::any_of(info.options.begin(), info.options.end(), secret) ||
+               std::any_of(info.parsed_options.begin(), info.parsed_options.end(), secret);
+      }
+      default: return false;
+    }
+  });
+}
+
+gateway_state::gateway_state(duckdb::DatabaseInstance& db)
+  : db_(db),
+    calls_(std::make_unique<worker_calls>(db,
+                                          state_mutex_,
+                                          [this](uint32_t index, std::string const& sql) {
+                                            std::string why;
+                                            auto const answer = control_call(index, sql, 2s, why);
+                                            return answer && answer->HasError() ? answer->GetError()
+                                                                                : why;
+                                          })),
+    dispatcher_(std::make_unique<statement_dispatcher>(*calls_))
+{
+}
+
+gateway_state::~gateway_state() = default;
+
 void read_settings(ClientContext& context, start_options& options)
 {
   options.duckdb_binary    = setting(context, "sirius_gateway_duckdb_binary", "");
@@ -524,40 +522,36 @@ void gateway_state::fail_locked(std::string reason)
   reason_ = std::move(reason);
 }
 
-/// A place in the FIFO of statements; the holder runs alone. Leaving the line on interrupt
-/// keeps a cancelled client from blocking those behind it.
-class gateway_state::turn {
- public:
-  turn(gateway_state& gateway, ClientContext& context) : gateway_(gateway)
-  {
-    std::unique_lock lock{gateway_.queue_mutex_};
-    ticket_ = gateway_.next_ticket_++;
-    gateway_.queue_.push_back(ticket_);
-    while (gateway_.queue_.front() != ticket_) {
-      gateway_.queue_cv_.wait_for(lock, 100ms);
-      if (context.IsInterrupted()) {
-        leave();
-        throw duckdb::InterruptException();
-      }
+gateway_state::turn::turn(gateway_state& gateway, ClientContext& context) : gateway_(gateway)
+{
+  std::unique_lock lock{gateway_.queue_mutex_};
+  ticket_ = gateway_.next_ticket_++;
+  gateway_.queue_.push_back(ticket_);
+  while (gateway_.queue_.front() != ticket_) {
+    gateway_.queue_cv_.wait_for(lock, 100ms);
+    if (context.IsInterrupted()) {
+      leave();
+      throw duckdb::InterruptException();
     }
   }
-  ~turn()
-  {
-    std::lock_guard lock{gateway_.queue_mutex_};
-    leave();
-  }
+}
 
- private:
-  void leave()
+gateway_state::turn::~turn()
+{
   {
-    auto& queue = gateway_.queue_;
-    queue.erase(std::find(queue.begin(), queue.end(), ticket_));
-    gateway_.queue_cv_.notify_all();
+    std::lock_guard lock{gateway_.state_mutex_};
+    gateway_.running_query_id_ = 0;
   }
+  std::lock_guard lock{gateway_.queue_mutex_};
+  leave();
+}
 
-  gateway_state& gateway_;
-  uint64_t ticket_;
-};
+void gateway_state::turn::leave()
+{
+  auto& queue = gateway_.queue_;
+  queue.erase(std::find(queue.begin(), queue.end(), ticket_));
+  gateway_.queue_cv_.notify_all();
+}
 
 void gateway_state::start(ClientContext& context, start_options options, bool replay_saved)
 {
@@ -609,16 +603,15 @@ void gateway_state::restart(ClientContext& context)
 
 std::shared_ptr<worker_result> gateway_state::run(ClientContext& context, std::string const& sql)
 {
-  // A worker commits each statement of a text on its own. If a later one failed, the earlier ones
-  // would stay on the workers, not always the same ones on each, and nothing would log them.
-  if (auto const count = statement_count(sql); count > 1) {
-    throw InvalidInputException(
-      "sirius_gateway_run takes one statement, and this text holds %d: call it once for each",
-      count);
-  }
+  refuse_several_statements(sql);
   wait_for_workers(context, sql);
   turn t{*this, context};
-  return run_locked(context, sql, false);
+  query q;
+  q.sql = sql;
+  client_sink out{context};
+  auto const ran = run_locked(context, q, false, out);
+  if (ran.error) { ran.error->Throw(); }
+  return out.result;
 }
 
 void gateway_state::wait_for_workers(ClientContext& context, std::string const& sql)
@@ -774,6 +767,9 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     std::lock_guard lock{state_mutex_};
     state_ = cluster_state::starting;
     reason_.clear();
+    if (discard_log || options.worker_init != options_.worker_init) { ++log_generation_; }
+    health_.clear();
+    lost_.clear();
     if (discard_log) {
       ddl_log_.clear();
       saved_log_pending_   = false;
@@ -829,20 +825,23 @@ void gateway_state::start_locked(ClientContext& context, start_options options, 
     for (auto& r : workers_) {
       setup[r.index] = worker_setup_sql(options_, plan.peers, r.index);
     }
-    auto const setup_done = fan_out(context, setup, client_policy(context));
+    client_sink client{context};
+    auto limits = run_settings_of(context);
+    limits.cancel_sql.clear();  // the setup has no query number
+    auto const setup_done = calls_->send(workers_, setup, limits, &client);
     // A worker refused at connect (several GPUs, no fabric memory under 'require') answers at once
     // and never listens, so every other worker waits out its connect timeout: report the refusal.
     // A worker whose call the gateway cancelled (timeout, interrupt) is not the cause either.
     std::string earliest;
     std::string cause;
-    for (uint32_t i = 0; i < setup_done.outcomes.size(); ++i) {
-      if (!setup_done.outcomes[i].error) { continue; }
-      auto const& message = setup_done.outcomes[i].error->RawMessage();
+    for (uint32_t i = 0; i < setup_done.workers.size(); ++i) {
+      if (!setup_done.workers[i].error) { continue; }
+      auto const& message = setup_done.workers[i].error->RawMessage();
       auto const what     = "worker " + std::to_string(i) + " failed its session setup: " + message;
       std::lock_guard lock{state_mutex_};
       last_errors_[workers_[i].name] = what;
       if (earliest.empty()) { earliest = what; }
-      if (cause.empty() && !setup_done.outcomes[i].cancelled && !waited_for_peers(message)) {
+      if (cause.empty() && !setup_done.workers[i].cancelled && !waited_for_peers(message)) {
         cause = what;
       }
     }
@@ -875,7 +874,7 @@ void gateway_state::connect_worker(worker& r,
                                    bool join,
                                    std::atomic<bool> const& give_up)
 {
-  Connection admin{db_};
+  auto admin  = std::make_shared<Connection>(db_);
   auto attach = "ATTACH " + KeywordHelper::WriteQuoted(r.uri) + " AS " + r.catalog + " (TOKEN " +
                 KeywordHelper::WriteQuoted(r.token);
   if (!r.fingerprint.empty()) {
@@ -884,14 +883,38 @@ void gateway_state::connect_worker(worker& r,
     // statement would fail; its plain client waits a day. The statement timeout bounds both.
     // Only raised: an operator's longer value stays.
     duckdb::Value current;
-    if (!admin.context->TryGetCurrentSetting("http_timeout", current) || current.IsNull() ||
+    if (!admin->context->TryGetCurrentSetting("http_timeout", current) || current.IsNull() ||
         current.GetValue<uint64_t>() < 86400) {
-      if (auto const set = admin.Query("SET GLOBAL http_timeout = 86400"); set->HasError()) {
+      if (auto const set = admin->Query("SET GLOBAL http_timeout = 86400"); set->HasError()) {
         throw IOException("worker %d: cannot raise http_timeout: %s", r.index, set->GetError());
       }
     }
   }
   attach += ")";
+  // A registered worker that is stopped takes a connection and answers nothing. Each call to the
+  // worker has a thread of its own and 10 s, as a control call has. One that gets no answer
+  // keeps its connection, and ends the join.
+  auto const ask = [&](std::shared_ptr<Connection>& on, std::string const& sql, char const* what) {
+    auto answer = answer_by(steady_clock::now() + 10s, [on, sql] {
+      call_answer left;
+      left.result = on->Query(sql);
+      return left;
+    });
+    if (answer && answer->result) { return std::move(answer->result); }
+    on = std::make_shared<Connection>(db_);
+    throw IOException("worker %d (%s) at %s: %s: %s",
+                      r.index,
+                      r.name,
+                      r.uri,
+                      what,
+                      answer ? answer->error : std::string{"no answer within 10 s"});
+  };
+  auto const detach = [&] {
+    try {
+      ask(admin, "DETACH DATABASE IF EXISTS " + r.catalog, "DETACH");
+    } catch (IOException&) {  // the error at hand says more, or else the next ATTACH
+    }
+  };
   auto const deadline = steady_clock::now() + patience;
   std::string exit_error;
   for (;;) {
@@ -903,16 +926,16 @@ void gateway_state::connect_worker(worker& r,
       }
     }
     auto channel  = std::make_shared<Connection>(db_);
-    auto attached = admin.Query(attach);
+    auto attached = ask(admin, attach, "ATTACH");
     auto result =
-      attached->HasError() ? std::move(attached) : channel->Query("CONNECT " + r.catalog);
-    if (!result->HasError()) { result = channel->Query("SELECT 1"); }
+      attached->HasError() ? std::move(attached) : ask(channel, "CONNECT " + r.catalog, "CONNECT");
+    if (!result->HasError()) { result = ask(channel, "SELECT 1", "SELECT 1"); }
     // A registered worker's exchange peers are fixed once it joins. While it still runs the
     // process the gateway last saw, and that process has joined, ask it to exit; its launcher
     // starts a new one. A process that never joined serves as it is.
     std::string retiring;
     if (!result->HasError() && join && r.registered) {
-      auto boot = channel->Query(options.boot_id_sql);
+      auto boot = ask(channel, options.boot_id_sql, "its boot id");
       std::string id;
       if (boot->HasError()) {
         result = std::move(boot);
@@ -931,7 +954,7 @@ void gateway_state::connect_worker(worker& r,
         }
       }
       if (!retiring.empty() && !options.joined_sql.empty()) {
-        auto joined = channel->Query(options.joined_sql);
+        auto joined = ask(channel, options.joined_sql, "whether it joined");
         if (joined->HasError()) {
           result = std::move(joined);
           retiring.clear();
@@ -945,13 +968,13 @@ void gateway_state::connect_worker(worker& r,
       if (!retiring.empty()) {
         // An exit that worked drops the connection, so it reports an error too: this one is
         // only shown if the process is still there at the deadline.
-        auto const exited = channel->Query(options.exit_sql);
+        auto const exited = ask(channel, options.exit_sql, "its exit");
         exit_error        = exited->HasError() ? ": " + exited->GetError() : std::string{};
       }
     }
     if (!result->HasError() && retiring.empty()) {
       auto id =
-        admin.Query("SELECT quack_connection_id(" + KeywordHelper::WriteQuoted(r.catalog) + ")");
+        admin->Query("SELECT quack_connection_id(" + KeywordHelper::WriteQuoted(r.catalog) + ")");
       if (id->HasError()) { throw IOException("worker %d: %s", r.index, id->GetError()); }
       std::lock_guard lock{state_mutex_};
       r.session = id->Fetch()->GetValue(0, 0).ToString();
@@ -960,7 +983,7 @@ void gateway_state::connect_worker(worker& r,
     }
     if (give_up || steady_clock::now() >= deadline) {
       channel.reset();
-      admin.Query("DETACH DATABASE IF EXISTS " + r.catalog);
+      detach();
       if (!retiring.empty()) {
         throw IOException("worker %d (%s) still runs the process the gateway asked to exit (%s)%s",
                           r.index,
@@ -972,7 +995,7 @@ void gateway_state::connect_worker(worker& r,
         "worker %d (%s) did not answer at %s: %s", r.index, r.name, r.uri, result->GetError());
     }
     channel.reset();
-    admin.Query("DETACH DATABASE IF EXISTS " + r.catalog);
+    detach();
     std::this_thread::sleep_for(200ms);
   }
 }
@@ -1078,6 +1101,15 @@ void gateway_state::stop_locked()
   for (auto& r : workers_) {
     r.channel.reset();
     admin.Query("DETACH DATABASE IF EXISTS " + r.catalog);
+    // A call still stuck on a second session keeps it: its catalog then stays attached.
+    for (auto const which : {&worker::control, &worker::reads}) {
+      auto const session = std::exchange(r.*which, nullptr);
+      if (!session) { continue; }
+      std::lock_guard held{session->mutex};
+      if (session->calling) { continue; }
+      session->connection.reset();
+      admin.Query("DETACH DATABASE IF EXISTS " + session->catalog);
+    }
     // Every spawned worker is told to end before the first is waited for.
     if (!r.registered && r.stdin_fd >= 0) {
       close(r.stdin_fd);
@@ -1110,12 +1142,32 @@ void gateway_state::recover_locked(ClientContext& context)
     ddl_log_           = log;
     saved_log_pending_ = from_file = true;
   }
+  // Until the log is replayed, a catalog read on a second session would see a part of it.
+  struct replay {
+    gateway_state& gateway;
+    explicit replay(gateway_state& g) : gateway(g)
+    {
+      std::lock_guard lock{gateway.state_mutex_};
+      gateway.replaying_ = true;
+    }
+    ~replay()
+    {
+      std::lock_guard lock{gateway.state_mutex_};
+      gateway.replaying_ = false;
+    }
+  } replaying{*this};
   start_locked(context, options_);
   std::vector<log_entry> kept;
   std::string skipped;
   for (std::size_t i = 0; i < log.size(); ++i) {
+    auto why = failure::none;
     try {
-      run_locked(context, log[i].sql, true);
+      query replayed;
+      replayed.sql = log[i].sql;
+      client_sink unread{context};
+      auto const ran = run_locked(context, replayed, true, unread);
+      why            = ran.why;
+      if (ran.error) { ran.error->Throw(); }
       kept.push_back(log[i]);
     } catch (std::exception& e) {
       auto const error = duckdb::ErrorData(e).RawMessage();
@@ -1124,15 +1176,18 @@ void gateway_state::recover_locked(ClientContext& context)
       // which is never saved. Failing on it would fail every later statement too, including the
       // one that fixes it, so it is dropped, provided it failed alike on every worker (the cluster
       // is still ready) and not because the client cancelled it.
-      bool const cancelled =
-        context.IsInterrupted() || error.find("cancelled on every worker") != std::string::npos;
+      bool const cancelled = context.IsInterrupted() || why == failure::cancelled;
       if (from_file && state_ == cluster_state::ready && !cancelled) {
         skipped += (skipped.empty() ? "" : "; ") + std::string{"skipped saved DDL entry "} +
                    std::to_string(i + 1) + ": " + error;
         continue;
       }
-      state_  = cluster_state::failed;
-      reason_ = "replaying \"" + log[i].sql + "\" failed: " + error;
+      state_ = cluster_state::failed;
+      reason_ =
+        "replaying " +
+        (log[i].secret ? std::string{"a statement that carries credentials, and is not shown,"}
+                       : "\"" + log[i].sql + "\"") +
+        " failed: " + error;
       throw IOException(reason_);
     }
   }
@@ -1144,7 +1199,8 @@ void gateway_state::recover_locked(ClientContext& context)
   std::fprintf(stderr, "sirius_gateway: %s\n", skipped.c_str());
   auto const save_error = try_save_ddl_log(file, kept);
   std::lock_guard lock{state_mutex_};
-  ddl_log_           = std::move(kept);
+  ddl_log_ = std::move(kept);
+  ++log_generation_;
   saved_log_pending_ = false;
   // Shown in sirius_gateway_status's error column until the next state change or start.
   reason_ = skipped + (save_error.empty() ? "" : "; " + save_error);
@@ -1171,25 +1227,27 @@ void gateway_state::auto_start_locked(ClientContext& context)
   read_settings(context, options);
   {
     std::lock_guard lock{state_mutex_};
+    // The catalog copy starts from the init statement: another one is another log.
+    if (options.worker_init != options_.worker_init) { ++log_generation_; }
     options_ = std::move(options);
   }
   // Also after a start that failed, which leaves no workers: replay what ran before it.
   recover_locked(context);
 }
 
-std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
-                                                         std::string const& sql,
-                                                         bool replay)
+bool gateway_state::answer_from_gateway(std::string const& sql, chunk_sink& out)
 {
   bool touches = false;
-  if (workers_.empty() && !replay && reads_only_catalog(sql, &touches) && touches) {
-    // No workers run: the gateway answers a client's ATTACH from its own catalog, so that a node
-    // can attach to register its worker, and attaching starts no workers.
-    Connection local{db_};
-    auto read = local.Query(sql);
-    if (read->HasError()) { read->ThrowError(); }
-    return collect(*read);
-  }
+  if (!workers_.empty() || !reads_only_catalog(sql, &touches) || !touches) { return false; }
+  Connection local{db_};
+  auto read = local.Query(sql);
+  if (read->HasError()) { read->ThrowError(); }
+  out.take(std::move(read));
+  return true;
+}
+
+void gateway_state::make_ready(ClientContext& context, bool replay)
+{
   if (workers_.empty() && !replay) { auto_start_locked(context); }
   if (workers_.empty() && !replay) {
     // A recovery that failed leaves no workers. They are started again here, also the registered
@@ -1244,61 +1302,112 @@ std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
     }
     recover_locked(context);
   }
-  uint64_t query = 0;
-  {
-    std::lock_guard lock{state_mutex_};
-    query             = ++query_id_;
-    running_query_id_ = query;
-  }
-  struct not_running {
-    gateway_state& gateway;
-    ~not_running()
-    {
-      std::lock_guard lock{gateway.state_mutex_};
-      gateway.running_query_id_ = 0;
-    }
-  } clear_running{*this};
+}
 
-  // Catalog reads run on DuckDB alone: Sirius cannot plan some of them, and with fallback off
-  // that would fail every client's ATTACH. The workers' catalogs are the same, so worker 0's answer
-  // is still everyone's.
-  bool const on_cpu = !options_.sirius_extension.empty() && reads_only_catalog(sql);
-  auto const id_setting =
-    setting(context, "sirius_gateway_query_id_setting", "sirius_distributed_query_id");
-  std::vector<std::vector<std::string>> statements(workers_.size());
-  for (auto& sql_of_worker : statements) {
-    if (!id_setting.empty()) {
-      sql_of_worker.push_back("SET " + id_setting + " = " + std::to_string(query));
-    }
-    if (on_cpu) { sql_of_worker.push_back("SET gpu_execution = false"); }
-    sql_of_worker.push_back(sql);
-  }
-  auto const policy   = client_policy(context);
-  auto ran            = fan_out(context, statements, policy);
-  auto const prefix   = "query " + std::to_string(query) + ": ";
+verdict gateway_state::share_plan(query& q, chunk_sink& watch)
+{
   auto const restarts = ", so the gateway restarts the workers before the next statement";
-  // Not after a kill: the cluster is failed then, and the restore would wait behind the call
-  // that is stuck.
-  if (on_cpu && ran.killed.empty()) {
-    // Runs even after a cancel: the client's interrupt must not leave GPU execution off. A
-    // grace period of 0 is no timeout, so the restore gets one second at least.
-    auto const restored =
-      fan_out(context,
-              std::vector<std::vector<std::string>>(workers_.size(), {"SET gpu_execution = true"}),
-              fan_out_policy{false, std::max<uint64_t>(policy.grace_s, 1), policy.grace_s});
-    for (uint32_t i = 0; i < restored.outcomes.size(); ++i) {
-      if (!restored.outcomes[i].error) { continue; }
+  auto const io       = [](std::string const& message) {
+    return duckdb::ErrorData(duckdb::ExceptionType::IO, message);
+  };
+  if (q.description.empty()) {
+    run_outcome described;
+    try {
+      described = dispatcher_->describe(q, workers_, watch, !options_.sirius_extension.empty());
+    } catch (...) {
+      // Worker 0 may have GPU execution off still.
       std::lock_guard lock{state_mutex_};
-      fail_locked("worker " + std::to_string(i) + " could not turn gpu_execution back on: " +
-                  restored.outcomes[i].error->RawMessage());
+      fail_locked("could not ask worker 0 for the plan of a statement" + std::string{restarts});
+      throw;
+    }
+    if (!described.broken.empty()) {
+      std::lock_guard lock{state_mutex_};
+      fail_locked("query " + std::to_string(q.number) + ": " + described.broken + restarts);
+      return {failure::worker_lost, io(reason_)};
+    }
+    // A cancel ends the statement, as one does while it runs. Any other error of the describe
+    // is not reported: the workers plan the statement themselves, and report its own.
+    if (!described.cancelled.empty()) {
+      if (auto stopped = classify(described, q, false); stopped.error) { return stopped; }
     }
   }
+  if (q.description.empty()) { return {}; }
+  static char const digits[] = "0123456789abcdef";
+  std::string hex;
+  hex.reserve(q.description.size() * 2);
+  for (unsigned char const byte : q.description) {
+    hex += digits[byte >> 4];
+    hex += digits[byte & 15];
+  }
+  auto const sql = duckdb::StringUtil::Replace(
+    duckdb::StringUtil::Replace(q.settings.use_plan_sql, "{query}", std::to_string(q.number)),
+    "{description}",
+    "from_hex('" + hex + "')");
+  // Each call's answer is why the worker did not take the description; empty if it did.
+  std::vector<std::future<std::string>> calls;
+  for (uint32_t i = 0; i < workers_.size(); ++i) {
+    calls.push_back(std::async(std::launch::async, [this, i, &sql] {
+      std::string why;
+      auto const answer = control_call(i, sql, 10s, why);
+      return answer && answer->HasError() ? answer->GetError() : why;
+    }));
+  }
+  bool taken = true;
+  for (uint32_t i = 0; i < calls.size(); ++i) {
+    auto const why = calls[i].get();
+    if (!why.empty() && std::exchange(taken, false)) {
+      std::fprintf(stderr,
+                   "sirius_gateway: worker %u did not take the description of query %llu, which "
+                   "runs without one: %s\n",
+                   i,
+                   static_cast<unsigned long long>(q.number),
+                   why.c_str());
+    }
+  }
+  std::lock_guard lock{state_mutex_};
+  // The monitor lost a worker while the workers were given the description. Its cancel found no
+  // statement to stop, and no other follows, so the read would wait for the lost worker.
+  if (state_ == cluster_state::failed) { return {failure::worker_lost, io(reason_)}; }
+  if (taken) {
+    q.shared_plan = true;
+    return {};
+  }
+  // A worker that took the description would follow it, and the others would wait for its
+  // decisions to compare them with their own. Under a new number no worker has a description.
+  q.number          = ++query_id_;
+  running_query_id_ = q.number;
+  return {};
+}
 
-  auto& outcomes = ran.outcomes;
+run_outcome gateway_state::dispatch(query& q, chunk_sink& out)
+{
+  try {
+    auto ran = dispatcher_->run(q, workers_, out);
+    if (!ran.broken.empty()) {
+      std::lock_guard lock{state_mutex_};
+      fail_locked(ran.broken);
+    }
+    return ran;
+  } catch (...) {
+    // Some workers already run the statement and the others never will.
+    std::lock_guard lock{state_mutex_};
+    fail_locked(
+      "could not start the statement on every worker, so the gateway restarts the workers "
+      "before the next statement");
+    throw;
+  }
+}
+
+verdict gateway_state::classify(run_outcome const& ran, query const& q, bool changes)
+{
+  auto const& outcomes = ran.workers;
+  auto const prefix    = "query " + std::to_string(q.number) + ": ";
   std::vector<std::optional<duckdb::ErrorData>> errors(outcomes.size());
   std::size_t failures = 0;
   std::string failed_workers;
   std::set<uint32_t> lost;
+  // A round of health calls found a worker lost, and cancelled the query for it.
+  bool watched   = false;
   bool transport = false;
   for (uint32_t i = 0; i < outcomes.size(); ++i) {
     if (!outcomes[i].error) { continue; }
@@ -1315,48 +1424,64 @@ std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
     for (auto& r : workers_) {
       if (worker_exited(r)) { lost.insert(r.index); }
     }
+    watched = !lost_.empty();
+    lost.insert(lost_.begin(), lost_.end());
     for (auto const i : lost) {
       last_errors_[workers_[i].name] =
-        "lost in query " + std::to_string(query) + ": " +
+        "lost in query " + std::to_string(q.number) + ": " +
         (errors[i] ? errors[i]->RawMessage() : std::string{"the process exited"});
     }
   }
+  auto const numbers = [](auto const& workers) {
+    std::string list;
+    for (auto const i : workers) {
+      list += (list.empty() ? "" : ", ") + std::to_string(i);
+    }
+    return list;
+  };
   // Fail-stop, in order: a killed worker, a lost one, a broken exchange, then a state change only
   // some workers made. Each leaves the workers out of step.
+  auto why = failure::none;
   std::string fatal;
-  if (!ran.killed.empty()) {
-    std::string killed;
-    for (auto const i : ran.killed) {
-      killed += (killed.empty() ? "" : ", ") + std::to_string(i);
-    }
-    fatal = prefix + ran.cancelled + "; worker " + killed + " did not stop within " +
-            std::to_string(policy.grace_s) + " s of the cancel";
+  if (watched) {
+    why   = failure::worker_lost;
+    fatal = prefix + "lost worker " + numbers(lost) + " (" + failed_workers + ")";
+  } else if (!ran.killed.empty()) {
+    why   = failure::cancelled;
+    fatal = prefix + ran.cancelled + "; worker " + numbers(ran.killed) + " did not stop within " +
+            std::to_string(q.settings.grace_s) + " s of the cancel";
   } else if (!lost.empty()) {
-    std::string names;
-    for (auto const i : lost) {
-      names += (names.empty() ? "" : ", ") + std::to_string(i);
-    }
-    fatal = prefix + "lost worker " + names + " (" + failed_workers + ")";
+    why   = failure::worker_lost;
+    fatal = prefix + "lost worker " + numbers(lost) + " (" + failed_workers + ")";
   } else if (transport) {
+    why   = failure::worker_lost;
     fatal = prefix + "the exchange between the workers failed (" + failed_workers + ")";
-  } else if (failures != 0 && failures != outcomes.size() && (replay || changes_state(sql))) {
+  } else if (failures != 0 && failures != outcomes.size() && changes) {
+    why = failure::partial_change;
     fatal =
       prefix + "the workers disagree on a statement that changes state (" + failed_workers + ")";
   }
+  auto const io = [](std::string const& message) {
+    return duckdb::ErrorData(duckdb::ExceptionType::IO, message);
+  };
   if (!fatal.empty()) {
     std::lock_guard lock{state_mutex_};
-    fail_locked(fatal + restarts);
-    throw IOException(reason_);
+    fail_locked(fatal + ", so the gateway restarts the workers before the next statement");
+    return {why, io(reason_)};
   }
   if (!ran.cancelled.empty() && failures != 0) {
-    throw IOException("%s; cancelled on every worker", ran.cancelled);
+    return {failure::cancelled, io(ran.cancelled + "; cancelled on every worker")};
   }
-  if (failures == outcomes.size()) { root_cause(errors).Throw(); }
+  if (failures == outcomes.size()) { return {failure::statement_error, root_cause(errors)}; }
   if (failures != 0) {
     // A read changes nothing, and every worker has retired the query: the workers keep serving.
-    throw IOException("%sthe workers disagree (%s)", prefix, failed_workers);
+    return {failure::statement_error, io(prefix + "the workers disagree (" + failed_workers + ")")};
   }
-  bool const logged = !replay && changes_state(sql);
+  return {};
+}
+
+void gateway_state::log_change(ClientContext& context, std::string const& sql, bool logged)
+{
   bool const secret = logged && holds_credentials(sql);
   auto const file   = ddl_file(context);
   std::vector<log_entry> log;
@@ -1376,133 +1501,299 @@ std::shared_ptr<worker_result> gateway_state::run_locked(ClientContext& context,
     std::lock_guard lock{state_mutex_};
     if (state_ == cluster_state::ready) { reason_ = save_error; }
   }
-
-  // Only worker 0's answer is returned: the others are released before it is collected.
-  for (std::size_t i = 1; i < outcomes.size(); ++i) {
-    outcomes[i].result.reset();
-  }
-  return collect(*outcomes[0].result);
 }
 
-gateway_state::fan_out_policy gateway_state::client_policy(ClientContext& context)
+verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay, chunk_sink& out)
+{
+  // No workers run: the gateway answers a client's ATTACH from its own catalog, so that a node
+  // can attach to register its worker, and attaching starts no workers.
+  if (!replay && answer_from_gateway(q.sql, out)) { return {}; }
+  make_ready(context, replay);
+  if (!replay) {
+    std::optional<std::pair<uint32_t, int>> armed;
+    {
+      std::lock_guard lock{state_mutex_};
+      armed = std::exchange(armed_signal_, std::nullopt);
+    }
+    if (armed) { signal_worker(armed->first, armed->second); }
+  }
+  {
+    std::lock_guard lock{state_mutex_};
+    q.number          = ++query_id_;
+    running_query_id_ = q.number;
+  }
+  q.settings        = run_settings_of(context);
+  q.settings.on_cpu = !options_.sirius_extension.empty() && reads_only_catalog(q.sql);
+  // A worker without Sirius has no sirius_worker_cancel.
+  if (q.settings.cancel_sql == "auto") {
+    q.settings.cancel_sql =
+      options_.sirius_extension.empty() ? "" : "CALL sirius_worker_cancel({query})";
+  }
+  // Nor has it a plan to describe.
+  if (q.settings.describe_sql == "auto") {
+    q.settings.describe_sql = options_.sirius_extension.empty()
+                                ? ""
+                                : "SELECT description FROM sirius_worker_describe({sql})";
+  }
+  ++q.attempts;
+  struct on_workers {
+    gateway_state& gateway;
+    on_workers(gateway_state& g, query& q) : gateway(g)
+    {
+      std::lock_guard lock{gateway.state_mutex_};
+      gateway.running_ = &q;
+      gateway.calls_->forget_cancel();
+    }
+    ~on_workers()
+    {
+      std::lock_guard lock{gateway.state_mutex_};
+      gateway.running_ = nullptr;
+      // The next send may be the session setup of a restart, which the cancel is not for.
+      gateway.calls_->forget_cancel();
+    }
+  };
+  bool const changes = q.planned ? !q.planned->read_only : changes_state(q.sql);
+  // One worker decides the plan of a read, and the others follow it: no worker waits for the
+  // others' decisions to compare them with its own.
+  bool const shares = q.coordinated && !changes && is_select(q.sql) && !reads_only_catalog(q.sql) &&
+                      workers_.size() > 1 && !q.settings.describe_sql.empty() &&
+                      !q.settings.use_plan_sql.empty();
+  q.shared_plan = false;
+  q.started     = steady_clock::now();
+  run_outcome ran;
+  {
+    on_workers shown{*this, q};
+    if (shares) {
+      if (auto stopped = share_plan(q, out); stopped.error) { return stopped; }
+    }
+    ran = dispatch(q, out);
+  }
+  if (auto failed = classify(ran, q, replay || changes); failed.error) { return failed; }
+  log_change(context, q.sql, !replay && changes);
+  return {};
+}
+
+std::unique_ptr<duckdb::QueryResult> gateway_state::control_call(
+  uint32_t index,
+  std::string const& sql,
+  std::chrono::milliseconds patience,
+  std::string& why,
+  std::shared_ptr<control_session> worker::* which)
+{
+  std::shared_ptr<control_session> session;
+  std::string attach;
+  bool gpu = false;
+  {
+    std::lock_guard lock{state_mutex_};
+    if (index >= workers_.size() || !workers_[index].channel) {
+      why = "no worker " + std::to_string(index) + " runs";
+      return nullptr;
+    }
+    auto& r    = workers_[index];
+    auto& kept = r.*which;
+    if (!kept) {
+      kept = std::make_shared<control_session>();
+      kept->catalog =
+        "sirius_control_" + std::to_string(index) + "_" + std::to_string(control_serial_++);
+    }
+    session = kept;
+    attach =
+      "ATTACH " + KeywordHelper::WriteQuoted(r.uri) + " AS " + session->catalog + " (TOKEN " +
+      KeywordHelper::WriteQuoted(r.token) +
+      (r.fingerprint.empty() ? std::string{}
+                             : ", SSL_FINGERPRINT " + KeywordHelper::WriteQuoted(r.fingerprint)) +
+      ")";
+    gpu = !options_.sirius_extension.empty();
+  }
+  auto const deadline = steady_clock::now() + patience;
+  auto const in_time  = "no answer within " + std::to_string(patience.count()) + " ms";
+  // The session's one call at a time. After a call that got no answer, none starts until that
+  // one returns: a worker that stays silent keeps one thread, and its callers do not wait.
+  {
+    std::unique_lock lock{session->mutex};
+    session->returned.wait_until(
+      lock, deadline, [&] { return !session->calling || session->silent; });
+    if (session->calling) {
+      why = session->silent ? "no answer to an earlier call, which has not returned" : in_time;
+      return nullptr;
+    }
+    session->calling = true;
+  }
+  auto const release = [session] {
+    {
+      std::lock_guard lock{session->mutex};
+      session->calling = session->silent = false;
+    }
+    session->returned.notify_all();
+  };
+  std::optional<call_answer> answer;
+  try {
+    answer = answer_by(deadline, [&db = db_, session, attach, gpu, sql, release] {
+      call_answer left;
+      try {
+        if (!session->connection) {
+          Connection admin{db};
+          auto connection = std::make_shared<Connection>(db);
+          auto opened     = admin.Query(attach);
+          if (!opened->HasError()) { opened = connection->Query("CONNECT " + session->catalog); }
+          if (!opened->HasError() && gpu) {
+            opened = connection->Query("SET gpu_execution = false");
+          }
+          if (opened->HasError()) {
+            left.error = opened->GetError();
+            connection.reset();
+            admin.Query("DETACH DATABASE IF EXISTS " + session->catalog);
+          } else {
+            session->connection = std::move(connection);
+          }
+        }
+        if (session->connection) { left.result = session->connection->Query(sql); }
+      } catch (std::exception& e) {
+        left.error = duckdb::ErrorData(e).RawMessage();
+      }
+      release();
+      return left;
+    });
+  } catch (...) {  // no thread
+    release();
+    throw;
+  }
+  if (answer) {
+    why = answer->error;
+    return std::move(answer->result);
+  }
+  std::lock_guard lock{session->mutex};
+  session->silent = session->calling;
+  why             = in_time;
+  return nullptr;
+}
+
+void gateway_state::check_workers(std::string const& sql,
+                                  std::chrono::milliseconds patience,
+                                  std::chrono::seconds lost_after)
+{
+  std::vector<std::pair<uint32_t, std::string>> names;
+  {
+    std::lock_guard lock{state_mutex_};
+    if (state_ != cluster_state::ready) { return; }
+    for (auto const& r : workers_) {
+      names.emplace_back(r.index, r.name);
+    }
+  }
+  for (auto const& [index, name] : names) {
+    std::string why;
+    auto answer    = control_call(index, sql, patience, why);
+    auto const now = steady_clock::now();
+    uint64_t query = 0;
+    std::string boot;
+    bool answered = answer != nullptr;
+    if (answer && answer->HasError()) {
+      why = answer->GetErrorObject().RawMessage();
+      // Not an answer of the worker: the session behind the call is gone.
+      answered = !worker_unreachable(why);
+    } else if (answer) {
+      auto const& columns = answer->GetNames();
+      auto const chunk    = answer->Fetch();
+      for (duckdb::idx_t c = 0; chunk && chunk->size() > 0 && c < columns.size(); ++c) {
+        if (chunk->GetValue(c, 0).IsNull()) { continue; }
+        if (columns[c].GetIdentifierName() == "query") {
+          query = chunk->GetValue(c, 0).GetValue<uint64_t>();
+        } else if (columns[c].GetIdentifierName() == "boot_id") {
+          boot = chunk->GetValue(c, 0).ToString();
+        }
+      }
+    }
+    std::lock_guard lock{state_mutex_};
+    // The workers stopped or restarted meanwhile: the answers are of the old ones.
+    if (state_ != cluster_state::ready || index >= workers_.size() ||
+        workers_[index].name != name) {
+      return;
+    }
+    auto const known = health_.find(name) != health_.end();
+    auto& kept       = health_[name];
+    if (!known) { kept.answered = now; }
+    kept.query = query;
+    // A registered worker that its launcher restarted answers on the same port, as a process that
+    // has none of what the gateway's sessions set, and no place among the other workers' peers.
+    auto const* spec     = find_registered(name);
+    bool const restarted = spec && !boot.empty() && boot != spec->boot_id;
+    if (answered) {
+      kept.answered = now;
+      kept.text     = restarted     ? "restarted: another process than the one that joined"
+                      : why.empty() ? "ok"
+                                    : "the health call failed: " + why;
+      if (!restarted || lost_after.count() == 0) { continue; }
+    } else {
+      kept.text = "no answer: " + why;
+      if (lost_after.count() == 0 ||
+          (!worker_unreachable(why) && now - kept.answered < lost_after)) {
+        continue;
+      }
+    }
+    auto const what = "worker " + std::to_string(index) + " (" + name + ") " +
+                      (restarted ? "restarted: its process " + boot +
+                                     " is not the one that joined, " + spec->boot_id
+                                 : "does not answer its health call (" + why + ")");
+    last_errors_[name] = "lost: " + what;
+    lost_.insert(index);
+    fail_locked(what + ", so the gateway restarts the workers before the next statement");
+    // As after a cancel that a worker ignores: a spawned worker's process is the gateway's own,
+    // and one that does not answer would hold up the restart as well.
+    if (workers_[index].pid > 0) { kill(workers_[index].pid, SIGKILL); }
+    if (running_) { dispatcher_->cancel(*running_, workers_); }
+    return;
+  }
+}
+
+bool gateway_state::lost(uint32_t index)
+{
+  std::lock_guard lock{state_mutex_};
+  return lost_.count(index) != 0;
+}
+
+std::shared_ptr<worker_result> gateway_state::read_catalog(ClientContext& context,
+                                                           std::string const& sql)
+{
+  {
+    std::lock_guard lock{state_mutex_};
+    if (state_ != cluster_state::ready || workers_.empty() || replaying_) { return nullptr; }
+  }
+  std::string why;
+  auto read = control_call(0, sql, 10s, why, &worker::reads);
+  // An error is left to the turn's way, which reports it as the workers give it.
+  if (!read || read->HasError()) { return nullptr; }
+  client_sink out{context};
+  out.take(std::move(read));
+  return out.result;
+}
+
+verdict gateway_state::stream_broke(query const& q, duckdb::ErrorData const& error)
+{
+  run_outcome ran;
+  ran.workers.resize(workers_.size());
+  ran.workers[0].error = error;
+  return classify(ran, q, false);
+}
+
+run_settings run_settings_of(ClientContext& context)
 {
   // Clamped to a year, as sirius_gateway_join_wait is: a larger value overflows the time
   // arithmetic.
   constexpr uint64_t year = 365ULL * 24 * 3600;
-  return fan_out_policy{
-    true,
-    std::min<uint64_t>(std::stoull(setting(context, "sirius_gateway_statement_timeout", "3600")),
-                       year),
-    std::min<uint64_t>(std::stoull(setting(context, "sirius_gateway_cancel_grace", "30")), year)};
-}
-
-gateway_state::fan_out_result gateway_state::fan_out(
-  ClientContext& context,
-  std::vector<std::vector<std::string>> const& statements,
-  fan_out_policy policy)
-{
-  auto shared = std::make_shared<fan_out_shared>(workers_.size());
-  std::vector<std::thread> threads;
-  for (std::size_t i = 0; i < workers_.size(); ++i) {
-    shared->calls[i].channel    = workers_[i].channel;
-    shared->calls[i].statements = statements[i];
-  }
-  threads.reserve(workers_.size());
-  try {
-    for (std::size_t i = 0; i < workers_.size(); ++i) {
-      threads.emplace_back([shared, i] { run_call(*shared, i); });
-    }
-  } catch (...) {
-    // Some workers already run the statement and the others never will.
-    shared->cancel = true;
-    for (auto& started : threads) {
-      started.join();
-    }
-    std::lock_guard lock{state_mutex_};
-    fail_locked(
-      "could not start the statement on every worker, so the gateway restarts the workers "
-      "before the next statement");
-    throw;
-  }
-
-  fan_out_result out;
-  std::vector<std::shared_ptr<canceller>> cancelling;
-  std::vector<bool> running_at_cancel(workers_.size(), false);
-  auto const started = steady_clock::now();
-  std::optional<steady_clock::time_point> cancelled_at;
-  std::optional<steady_clock::time_point> killed_at;
-  for (;;) {
-    {
-      std::unique_lock lock{shared->mutex};
-      if (shared->changed.wait_for(lock, 100ms, [&] { return shared->remaining == 0; })) { break; }
-    }
-    auto const now = steady_clock::now();
-    if (!cancelled_at) {
-      if (policy.watch_client && context.IsInterrupted()) {
-        out.cancelled = "interrupted";
-      } else if (policy.timeout_s != 0 && now - started > std::chrono::seconds(policy.timeout_s)) {
-        out.cancelled = "timed out after " + std::to_string(policy.timeout_s) + " s";
-      } else {
-        continue;
-      }
-      cancelled_at   = now;
-      shared->cancel = true;
-      {
-        std::lock_guard lock{shared->mutex};
-        for (std::size_t i = 0; i < workers_.size(); ++i) {
-          running_at_cancel[i] = !shared->calls[i].done;
-        }
-      }
-      for (auto const& r : workers_) {
-        auto one     = std::make_shared<canceller>();
-        one->shared  = shared;
-        one->index   = r.index;
-        one->catalog = r.catalog;
-        one->session = r.session;
-        cancelling.push_back(one);
-        std::thread(run_canceller, std::ref(db_), std::move(one)).detach();
-      }
-    } else if (!killed_at && now - *cancelled_at > std::chrono::seconds(policy.grace_s)) {
-      // A spawned worker's process is the gateway's own: killing it ends the call. A registered
-      // one is left to the cluster's failure, which the next statement's restart handles.
-      killed_at = now;
-      std::lock_guard state_lock{state_mutex_};
-      std::lock_guard lock{shared->mutex};
-      for (uint32_t i = 0; i < workers_.size(); ++i) {
-        if (shared->calls[i].done) { continue; }
-        out.killed.push_back(i);
-        if (workers_[i].pid > 0) { kill(workers_[i].pid, SIGKILL); }
-      }
-    } else if (killed_at && now - *killed_at > 10s) {
-      break;  // the calls still stuck are abandoned
-    }
-  }
-
-  auto const cancel_deadline = steady_clock::now() + 5s;
-  for (auto& one : cancelling) {
-    one->stop = true;
-  }
-  for (auto& one : cancelling) {
-    std::unique_lock lock{one->mutex};
-    one->finished_cv.wait_until(lock, cancel_deadline, [&] { return one->finished; });
-  }
-  std::lock_guard lock{shared->mutex};
-  out.outcomes.resize(workers_.size());
-  for (std::size_t i = 0; i < workers_.size(); ++i) {
-    auto& call                = shared->calls[i];
-    out.outcomes[i].cancelled = running_at_cancel[i];
-    if (call.done) {
-      threads[i].join();
-      out.outcomes[i].result = std::move(call.result);
-      out.outcomes[i].error  = std::move(call.error);
-    } else {
-      threads[i].detach();
-      out.outcomes[i].abandoned = true;
-      out.outcomes[i].error     = duckdb::ErrorData(
-        duckdb::ExceptionType::IO, "worker " + std::to_string(i) + " did not answer; abandoned");
-    }
-  }
-  return out;
+  run_settings settings;
+  settings.timeout_s = std::min<uint64_t>(
+    std::stoull(setting(context, "sirius_gateway_statement_timeout", "3600")), year);
+  settings.grace_s =
+    std::min<uint64_t>(std::stoull(setting(context, "sirius_gateway_cancel_grace", "30")), year);
+  settings.number_setting =
+    setting(context, "sirius_gateway_query_id_setting", "sirius_distributed_query_id");
+  settings.read_retries = std::stoull(setting(context, "sirius_gateway_read_retries", "1"));
+  settings.cancel_sql   = setting(context, "sirius_gateway_worker_cancel_sql", "auto");
+  settings.describe_sql = setting(context, "sirius_gateway_worker_describe_sql", "auto");
+  settings.use_plan_sql = setting(context,
+                                  "sirius_gateway_worker_use_plan_sql",
+                                  "CALL sirius_worker_use_plan({query}, {description})");
+  return settings;
 }
 
 std::vector<uint32_t> gateway_state::unreachable_registered(std::chrono::milliseconds patience)
@@ -1543,6 +1834,12 @@ void gateway_state::signal_worker(uint32_t index, int signal)
   for (int i = 0; signal == SIGKILL && i < 500 && !worker_exited(*process); ++i) {
     std::this_thread::sleep_for(10ms);
   }
+}
+
+void gateway_state::signal_worker_at_next_statement(uint32_t index, int signal)
+{
+  std::lock_guard lock{state_mutex_};
+  armed_signal_ = std::pair{index, signal};
 }
 
 void gateway_state::test_serve(start_options const& options,
@@ -1591,6 +1888,10 @@ std::vector<gateway_state::worker_status> gateway_state::status()
                     state_,
                     reason,
                     last_error(r.name)});
+    if (auto const it = health_.find(r.name); it != health_.end()) {
+      rows.back().health       = it->second.text;
+      rows.back().worker_query = it->second.query;
+    }
   }
   // Added since the workers last started: they join on the next statement.
   for (auto const& spec : registered_) {
@@ -1631,6 +1932,22 @@ std::vector<log_entry> gateway_state::ddl_log()
 {
   std::lock_guard lock{state_mutex_};
   return ddl_log_;
+}
+
+gateway_state::log_view gateway_state::ddl_log_from(log_position seen)
+{
+  std::lock_guard lock{state_mutex_};
+  auto const from =
+    seen.generation == log_generation_ ? std::min(seen.entries, ddl_log_.size()) : 0;
+  return {{log_generation_, ddl_log_.size()},
+          {ddl_log_.begin() + static_cast<std::ptrdiff_t>(from), ddl_log_.end()},
+          options_.worker_init};
+}
+
+log_position gateway_state::ddl_log_end()
+{
+  std::lock_guard lock{state_mutex_};
+  return {log_generation_, ddl_log_.size()};
 }
 
 }  // namespace sirius_gateway

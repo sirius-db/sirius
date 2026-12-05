@@ -1,0 +1,131 @@
+# name: test/sql/sirius_gateway_catalog_copy.test
+# description: the gateway's copy of the workers' catalog over CPU workers: what it takes from the DDL log, and what it leaves to the workers
+# group: [sirius_gateway]
+
+require sirius_gateway
+
+require quack
+
+# Quack's errors mention HTTP, which the runner would otherwise take as a reason to skip the file.
+set ignore_error_messages
+
+statement ok
+SET GLOBAL sirius_gateway_duckdb_binary = '{BUILD_DIRECTORY}/duckdb';
+
+statement ok
+SET GLOBAL sirius_gateway_query_id_setting = 'VARIABLE sirius_query_id';
+
+statement ok
+SET GLOBAL sirius_gateway_log_dir = '{TEST_DIR}/sirius_gateway_catalog_copy';
+
+# The monitor makes no round of health calls on its own here.
+statement ok
+SET GLOBAL sirius_gateway_health_interval = 0;
+
+# The copy runs the workers' init SQL before the DDL log. A plain EXPLAIN there defines nothing.
+statement ok
+SET GLOBAL sirius_gateway_worker_init = 'EXPLAIN CREATE VIEW only_explained AS SELECT 1 AS g';
+
+query I
+SELECT count(*) FROM sirius_gateway_start(2, quack_base_port := 19610) WHERE state = 'up' AND cluster = 'ready';
+----
+2
+
+statement error
+FROM sirius_gateway_run('SELECT g FROM only_explained');
+----
+only_explained
+
+# The console sees each statement's text, and why the gateway did not bind it.
+query TTI
+SELECT sql, failure, unbound LIKE '%Table with name only_explained does not exist%' FROM sirius_gateway_queries();
+----
+SELECT g FROM only_explained	statement_error	true
+
+# A plain EXPLAIN of a definition changes nothing: the view keeps its columns in the copy as on
+# the workers, and the DDL log has no entry to replay.
+statement ok
+FROM sirius_gateway_run('CREATE VIEW v AS SELECT 42 AS x');
+
+statement ok
+FROM sirius_gateway_run('EXPLAIN CREATE OR REPLACE VIEW v AS SELECT 1 AS a, 2 AS b');
+
+query I
+FROM sirius_gateway_run('SELECT x FROM v');
+----
+42
+
+query TT
+SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT x FROM v';
+----
+done	NULL
+
+query I
+SELECT count(*) FROM sirius_gateway_log() WHERE sql LIKE 'EXPLAIN%';
+----
+0
+
+# A variable that cannot be set in the copy, here from a table, does not keep its older value
+# there: the gateway does not know it, and the client gets the workers' value with its own type.
+statement ok
+FROM sirius_gateway_run('CREATE TABLE t AS SELECT 2.5::DOUBLE AS k');
+
+statement ok
+FROM sirius_gateway_run('SET VARIABLE scale = 1');
+
+statement ok
+FROM sirius_gateway_run('SET VARIABLE scale = (SELECT avg(k) FROM t)');
+
+query RT
+SELECT s, typeof(s) FROM sirius_gateway_run('SELECT getvariable(''scale'') AS s');
+----
+2.5	DOUBLE
+
+# The copy reads no file: the workers bind a statement that names one, and its errors are theirs.
+statement ok
+COPY (SELECT 1 AS a) TO '{TEST_DIR}/sirius_gateway_catalog_copy/one.csv';
+
+query I
+FROM sirius_gateway_run('SELECT a FROM read_csv(''{TEST_DIR}/sirius_gateway_catalog_copy/one.csv'')');
+----
+1
+
+query TI
+SELECT phase, unbound LIKE '%disabled by configuration%' FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT a FROM read_csv%';
+----
+done	true
+
+statement error
+FROM sirius_gateway_run('SELECT no_such_column FROM read_csv(''{TEST_DIR}/sirius_gateway_catalog_copy/one.csv'')');
+----
+worker 0:
+
+query TT
+SELECT phase, failure FROM sirius_gateway_queries() WHERE sql LIKE 'SELECT no_such_column FROM read_csv%';
+----
+failed	statement_error
+
+# Of the settings, the copy takes the schema that names are looked up in.
+statement ok
+FROM sirius_gateway_run('CREATE SCHEMA s');
+
+statement ok
+FROM sirius_gateway_run('CREATE VIEW s.three AS SELECT 3 AS n');
+
+statement ok
+FROM sirius_gateway_run('USE s');
+
+query I
+FROM sirius_gateway_run('SELECT n FROM three');
+----
+3
+
+query TT
+SELECT phase, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT n FROM three';
+----
+done	NULL
+
+query I
+SELECT state FROM sirius_gateway_stop();
+----
+stopped

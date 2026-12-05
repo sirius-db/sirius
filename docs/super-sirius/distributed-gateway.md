@@ -5,30 +5,32 @@ same order, with the same query numbers. The gateway does that for its clients. 
 to one DuckDB endpoint over [Quack](https://duckdb.org/docs/2.0/quack/overview) and runs plain
 SQL. The gateway sends each statement to every worker, one statement at a time, and returns worker 0's
 result. The workers still plan and execute; the gateway orders, numbers, guards and restarts them.
+A [coordinator](#the-coordinator) in the gateway takes each statement through one life, from its
+text to its end: it binds and plans the statement before any worker sees it, queues it, runs it,
+and passes the result on.
 
 ```mermaid
 flowchart LR
     C1["Client"] --> G
     C2["Client"] --> G
-    G["Gateway (CPU DuckDB + sirius_gateway): router, FIFO, query numbers, DDL log"] -->|"one Quack session per worker"| R0["Worker 0: DuckDB + Sirius, GPU"]
+    G["Gateway (CPU DuckDB + sirius_gateway): router, coordinator, FIFO, query numbers, DDL log"] -->|"up to three Quack sessions per worker"| R0["Worker 0: DuckDB + Sirius, GPU"]
     G --> R1["Worker 1"]
     G --> RN["Worker N-1"]
     R0 <-->|NIXL exchange| R1
     R1 <-->|NIXL| RN
 ```
 
-## Gateway, not coordinator
+## What the coordinator does, and what it leaves to the workers
 
-Like a query coordinator, the gateway is the process clients connect to, and it returns the
-result. In between it only forwards the statement:
+The coordinator is a first step (issue 2855). It does not yet cut a plan into stages:
 
-| | A coordinator | The gateway |
+| | A coordinator of stages | The gateway |
 |---|---|---|
-| Planning | Splits the plan into stages and schedules them | None. It parses a statement to route it, and each worker plans the whole statement |
-| What a worker gets | A task of its own, over specific input files | The client's statement and a query number, the same text for every worker |
-| Input files | The coordinator picks them | Each worker takes its share, from its number among the workers, so every worker must see the same files |
-| Result | Collects it from the workers | Returns worker 0's result. The workers have combined rows among themselves, and the gateway is not on that path |
-| Failure | Can run a failed task again | Fail-stop: the statement fails. If the workers may be out of step, the next statement restarts every worker and replays the DDL log |
+| Planning | Splits the plan into stages and schedules them | Binds each statement that reads no table and no file on its own copy of the catalog: to refuse a statement that has an error of its own, to know whether it changes state, and to know a read's result schema. It cuts nothing from a plan: each worker plans the whole statement |
+| What a worker gets | A task of its own, over specific input files | The client's statement and a query number, the same text for every worker, and for a read worker 0's description of its plan |
+| Input files | The coordinator picks them | Each worker takes its share, from its number among the workers, so every worker must see the same files. A worker compares its list of each scan with worker 0's, through the plan's description, and stops on a difference |
+| Result | Collects it from the workers | Returns worker 0's result, chunk by chunk for a read it planned. The workers have combined rows among themselves, and the gateway is not on that path |
+| Failure | Can run a failed task again | A read that lost a worker runs again once, on restarted workers. Anything else is fail-stop: the statement fails, and if the workers may be out of step, the next statement restarts every worker and replays the DDL log |
 
 ## Quick path
 
@@ -92,19 +94,28 @@ as lanes when every worker sends to every other.
 
 1. Quack hands every client statement to `sirius_gateway_route`, which rewrites it to
    `FROM sirius_gateway_run('<statement>')`, or keeps it on the gateway (see [Routing](#routing)).
-2. The statement waits for its turn: the gateway runs one statement at a time, in arrival order
+2. The coordinator binds and plans the statement on the gateway (see
+   [The coordinator](#the-coordinator)). A statement with an error of its own is refused here. A
+   catalog read that changes nothing is answered by worker 0 at once, on a second session.
+3. The statement waits for its turn: the gateway runs one statement at a time, in arrival order
    across all clients, so every worker sees the same order.
-3. It takes the next query number K and sends `SET sirius_distributed_query_id = K`, then the
-   statement, to every worker in parallel. The workers must run together: they wait on each other
-   inside the exchanges.
-4. When every worker is done it returns worker 0's result. A statement that succeeded on every worker
-   and is not a `SELECT`, `EXPLAIN` or transaction statement is appended to the DDL log: DDL, but
+4. It takes the next query number K. For a read, worker 0 first describes its plan, and every
+   worker is given the description for K (see [Shared plan](#shared-plan)). It then sends
+   `SET sirius_distributed_query_id = K`, then the statement, to every worker in parallel. The
+   workers must run together: they wait on each other inside the exchanges.
+5. When every worker has answered without an error, worker 0's result goes to the client. A
+   statement that succeeded on every worker and changes state is appended to the DDL log: DDL, but
    also `INSERT`, `COPY`, `SET`, `CALL`, `ATTACH`. A `SELECT` whose CTE is DML or a `COPY`
    changes state and is logged too, as is an `EXPLAIN ANALYZE` of a statement that changes
-   state. Every entry runs again on restarted workers.
+   state, and a `SELECT` that the bind shows to move a sequence. Any other `EXPLAIN` runs
+   nothing, whatever it explains, and is not logged. Every entry runs again on restarted workers.
 
-The gateway holds one Quack session per worker, and every client's statements go through it:
-Sirius runs a process's distributed queries on one connection only.
+The gateway holds one Quack session per worker for statements, and every client's statements go
+through it: Sirius runs a process's distributed queries on one connection only. Two second
+sessions per worker, each opened when first needed, carry what must not wait for that statement.
+One carries health calls, cancels and the plan description of a read, which each worker is given
+before the read is sent. The other carries catalog reads, so neither kind waits for the other.
+Worker 0 makes the description on its statement session.
 
 **Query numbers.** Exchange streams are numbered by query, so every worker must give a query the
 same number. The gateway assigns K, strictly increasing for its whole life. A worker never plans
@@ -116,7 +127,151 @@ stream id keeps every bit of it.
 **Catalog reads**, SELECTs whose every table is a `duckdb_*()`, `pragma_*()` or
 `sirius_worker_info()` function, like those Quack sends on every client's `ATTACH`, run on Sirius
 workers with `gpu_execution` off: Sirius cannot plan some of them, and fallback is off on every
-worker.
+worker. The gateway binds a catalog read first. One that the bind shows to change state (a
+`nextval`) takes a turn and runs on every worker. Worker 0 answers any other on its second
+session for catalog reads, without a turn and without a query number, while the workers are
+ready and are not replaying the DDL log after a start. Otherwise the read takes a turn like any
+statement.
+
+## The coordinator
+
+`gateway/src/coordinator.cpp`. `sirius_gateway_coordinator = false` turns it off: each statement
+then runs as it did before the gateway had a coordinator, with nothing of this section.
+
+**The life of a query.** Each statement is a query with a record, which
+`sirius_gateway_queries()` shows for the statements that have not ended and the last 32 that have:
+
+| Phase | What happened |
+|---|---|
+| `received` | The gateway has the text |
+| `bound` | It bound against the gateway's copy of the catalog, and the gateway has its result schema. A statement that names a table, a file or anything else the gateway's copy lacks skips it, and `unbound` says why |
+| `queued` | It waits for the turn. A read that lost a worker comes back here |
+| `running` | It has the turn: the workers run it, and worker 0's rows go to the client |
+| `done`, `failed`, `cancelled` | Its end. `failure` is `refused`, `statement_error`, `worker_lost`, `partial_change` or `cancelled` |
+
+**Binding.** The gateway keeps its own copy of what a statement needs to bind, in a DuckDB instance
+of its own (`gateway/src/shadow_catalog.cpp`): the workers' views, macros, types, sequences,
+schemas and variables. It makes the copy from the DDL log, and from
+`sirius_gateway_worker_init` before it, and brings it up to the log before each bind. It keeps no
+tables and no secrets, and it reads no file (`enable_external_access = false`): the files are on
+the workers' hosts. Of the `SET` statements it applies only `SET VARIABLE` and the settings a
+bind reads: `schema` (which `USE` sets), `search_path`, `default_collation`, `integer_division`,
+`lambda_syntax`, `max_expression_depth`, `old_implicit_casting`, `order_by_non_integer_literal`
+and `pivot_limit`. A `SET` that fails on the copy resets that name there. A plain `EXPLAIN` is
+not applied. So:
+
+- A statement over views that read neither a table nor a file, or over no table at all, is bound
+  and planned.
+- A statement with an error of its own, in its syntax or against what it names (a column, a type),
+  is **refused**: it gets no query number and reaches no worker. If a statement that may change
+  state is ahead of it in the queue, the refusal waits for the turn, and the statement is bound
+  again: the one ahead may define what it lacks.
+- A statement that names a table, a file, a view over either, or anything else the copy does not
+  have, is **not bound**. It runs as it does without a coordinator, and its errors are the
+  workers'.
+- If the DDL log changed while a bound statement waited, it is bound again when it gets the turn.
+  A read that is passed on (below) then fails with "the catalog changed while the statement
+  waited", unless the new bind gives the column names and types that the client was told.
+
+**The result.** A read that the gateway planned has its schema from that plan, so it runs when
+the client starts to read it, and worker 0's rows are passed on as they come, without a copy of
+the whole result on the gateway. It holds the turn until its last row, or until the client stops
+reading, which cancels it on worker 0. The monitor's thread checks such a result every second,
+also with health calls off. Once the statement timeout is past or worker 0 is lost, it ends the
+result and gives the turn back, even if the client does not fetch; the client's next fetch gets
+that error. Any other statement runs when it is accepted, and its result is kept whole, as
+before: one that the gateway did not bind, such as a read of a file (only worker 0's result has
+its schema), one that changes state, a catalog read, and one with a column whose type only the
+workers know. If worker 0 returns other types than the gateway planned, the rows are cast to the
+planned ones.
+
+**File lists.** The gateway compares no file lists. Every worker compares its own lists with
+worker 0's, through the plan's description (see "Same files on every worker" in
+[The plan rewrite](distributed-sirius.md#the-plan-rewrite)).
+
+**The queue.** One statement has the turn at a time. A catalog read that worker 0 answers on its
+second session and a refused statement take none, so they do not wait behind a long query.
+`sirius_gateway_status()` counts the queue, and `sirius_gateway_queries()` shows who is in it.
+
+**Health.** A monitor calls every worker on its second session every
+`sirius_gateway_health_interval` seconds (`sirius_gateway_worker_health_sql`, by default
+`sirius_worker_info()`, which names the worker's process and the distributed query it runs). The
+status shows each worker's answer as `health` and `worker_query`. A worker that cannot be
+reached, or has not answered for `sirius_gateway_health_timeout` seconds (default 60), is lost:
+the cluster fails, a spawned worker is killed, and the statement that runs is cancelled as one
+that lost a worker. So is a registered worker whose answer has another `boot_id` than the
+process that joined: its launcher restarted it. With a timeout of 0 the monitor only reports.
+`sirius_gateway_check_workers()` makes one round at once.
+
+**Retry.** A read that lost a worker, or the exchange between the workers, runs again
+`sirius_gateway_read_retries` times (default 1): the workers restart and replay the DDL log, and
+the read takes a new number, all under the same turn. A statement that changes state does not run
+again, since some workers may have made the change. A read whose rows already went to the client
+fails.
+
+**Cancel.** On Sirius workers the cancel names the query: `CALL sirius_worker_cancel(K)` on each
+worker's second session, every 100 ms while the worker still runs it
+(`sirius_gateway_worker_cancel_sql`). The worker interrupts only the statement that holds number
+K or runs distributed query K, and fails that query on every worker. A statement holds the
+number its session has when it starts. A number is held once: a `SET` or a describe leaves it to
+the next statement, and after a statement that held it has ended, no later one holds it. So a
+cancel that comes late stops nothing. The planner checks for the cancel between its steps:
+before it lowers each scan, before it distributes or describes the plan, and once the plan is
+made. A cancel during planning therefore takes effect when the current step ends. On workers
+without Sirius the gateway sends `quack_cancel`, which has no number.
+
+## Shared plan
+
+One worker decides the distributed plan of a read, and every worker builds it. Otherwise each
+worker decides for itself, and the workers compare what they decided before they run (the
+description check in [distributed-sirius.md](distributed-sirius.md#the-plan-rewrite)).
+It is part of the coordinator: `sirius_gateway_coordinator = false` turns it off too.
+
+**What worker 0 describes, and when.** Before a read first runs, the gateway asks worker 0 to
+describe its plan: `SELECT description FROM sirius_worker_describe('<the read>')`, on the session
+that statements run on, with `gpu_execution` off around the call as for a catalog read. Worker 0
+plans the read as that session would run it, and runs nothing. So worker 0 plans a shared read
+twice. The description is one BLOB of what a distributed plan decides: each exchange, join and
+sort decision, each Parquet scan's files, sizes and shards, and a fingerprint of the plan it was
+made for (see "Description check" in [The plan rewrite](distributed-sirius.md#the-plan-rewrite)).
+
+The statement timeout counts from the start of the describe. A cancel or the timeout during the
+describe ends the statement. Worker 0's statement session holds the query's number during the
+describe, so the describe is cancelled by number, as a run is.
+
+**What a worker does with a description.** Each run gives the description to every worker with
+the query's number: `CALL sirius_worker_use_plan(K, description)` on the second sessions, before
+the gateway sends the number and the read. The worker refuses bytes that are not a description,
+and keeps a description for K. When it then plans query K, it builds what the description says:
+it decides nothing, and it does not wait for the other workers' descriptions to compare them
+with its own. `shared_plan` in `sirius_gateway_queries()` says whether every worker took the
+description for the last run.
+
+**A worker whose plan does not match.** Each worker still binds and plans the statement itself.
+If its plan has another fingerprint than the description, the worker fails the statement with
+"the plan's description was made for another plan than this worker's", and fails query K on
+every worker. The statement fails, and the workers keep serving. A worker that lists other files
+for a scan than the description, or a file of another size, does the same. So does a worker
+whose description holds a join record that no worker's planner makes: one that neither merges
+nor cancels the dynamic filters of a join that publishes them, one that merges the filters of a
+join that publishes none or of a right semi or anti join, or one that sizes the merged Bloom
+filters outside 2^16 to 2^30 keys.
+
+**A worker that does not take the description.** If the call fails on a worker, or a worker does
+not answer it within 10 s, the read takes a new number, for which no worker has a description,
+and runs without one: no worker follows a plan that the others lack. The gateway prints the first
+such worker's reason to its standard error. If the monitor loses a worker meanwhile, the read
+ends as it does when it loses a worker while it runs, and runs again on restarted workers.
+
+**No description.** If the describe fails or returns nothing, every worker plans the read itself,
+and the error reported is the read's own. Only a read gets a description: one `SELECT` that
+changes nothing. A statement that changes state, an `EXPLAIN`, a catalog read, a single worker,
+workers without Sirius, and a statement that runs with the coordinator off share no plan. A read
+that the gateway did not bind (one over a table or a file) is described like any other.
+
+**Retry.** A read that runs again after it lost a worker is given the same bytes under its new
+number. Worker 0 is not asked again, unless the read has no description yet: it is then described
+again.
 
 ## Routing
 
@@ -124,10 +279,11 @@ worker.
 |---|---|
 | Anything else | Every worker, through `sirius_gateway_run` |
 | `BEGIN`, `COMMIT`, `ROLLBACK` | The client's own gateway session: one client's transaction never holds the others' statements. Each statement still commits on the workers as it runs |
-| `sirius_gateway_status()`, `sirius_gateway_log()` | The gateway |
+| `sirius_gateway_status()`, `sirius_gateway_log()`, `sirius_gateway_queries()` | The gateway |
 | `SET` of a setting the gateway sets on each worker (`sirius_distributed_query_id`, `sirius_exchange_*`, `enable_duckdb_fallback`, `gpu_execution`) | Refused |
 | `sirius_gateway_add_worker`, `sirius_gateway_drop_worker`, with `sirius_gateway_allow_join` on (`sirius_gateway.sh` with 0 workers sets it) | The gateway: a node registers its worker. A client's token already runs any SQL on every worker |
-| Other `sirius_gateway_*`, `quack_*`, `sirius_worker_*` calls anywhere in a statement, and `SET` of such settings | Refused: gateway console only. A `CALL` or `SELECT` is searched as a tree, subqueries and CTEs included. Any other statement (`CREATE TABLE AS`, `INSERT`, `COPY`, a view, a macro) is searched by name: such a name before an opening parenthesis is refused, a table's or a column's too |
+| Other `sirius_gateway_*`, `quack_*`, `sirius_worker_*` calls anywhere in a statement, and `SET` of such settings | Refused: gateway console only. A `CALL` or `SELECT` is searched as a tree, subqueries and CTEs included. Any other statement (`CREATE TABLE AS`, `INSERT`, `COPY`, a view, a macro) is searched by name: such a name before an opening parenthesis is refused, a table's or a column's too, except right after `TABLE`, `INTO` or `VIEW` |
+| `query`, `query_table`, `json_execute_serialized_sql` called anywhere in a statement | Refused: each runs SQL from a string, which the router does not read. Searched as in the row above |
 | `PREPARE`, `EXECUTE` | Refused: a prepared plan keeps the query number it was planned with |
 | A batch of statements that does not parse | Refused whole, with the parser's error: none of its statements runs |
 
@@ -219,19 +375,27 @@ statement restarts every worker and replays the DDL log.
 | Before the statement: a registered worker's Quack port took no connection within 2 s | `failed`; this statement restarts every worker and replays the DDL log, then runs |
 | A worker exited, could not be reached, or still ran at the end of the cancel ladder | `failed` |
 | The exchange failed on a worker (its transport is gone for every later query) | `failed` |
+| A read that lost a worker or the exchange, with the coordinator on | `failed`, then the read runs again once on restarted workers; its second failure is the statement's |
+| The gateway refused the statement when it bound it | Error; no worker saw the statement |
 | A state change that only some workers made, cancelled or not | `failed` |
-| A worker could not turn `gpu_execution` back on after a catalog read | `failed` |
+| A worker's plan does not match the description it was given | Error on every worker; the workers keep serving |
+| A worker has other files for a scan than the description, or a file of another size | Error on every worker; the workers keep serving |
+| A file changed its size after the query was planned | Error from the worker that opens it; the workers keep serving |
+| A worker did not take the description of a read | No error: the read runs under a new number, and every worker decides its own plan |
+| A worker could not turn `gpu_execution` back on after a catalog read or a describe | `failed` |
 | A DDL-log entry failed while it was replayed on restarted workers | `failed`, naming the entry. Except for the saved log that a fresh gateway replays: see [Limits](#limits) |
 | Otherwise cancelled (client interrupt, `sirius_gateway_statement_timeout`) | Error; the workers keep serving |
 | A statement that failed on every worker | Error with the root cause: from the lowest failing worker, each "failed on worker R" is followed to the worker that blames no other. The workers keep serving; nothing is logged |
 | A read that failed on some workers only | Error; the workers keep serving, since every worker retired the query |
 
 **Cancel ladder.** On a client interrupt or the statement timeout, no worker starts the next
-statement in its list, and `quack_cancel` goes to each worker still running every 100 ms. After
-`sirius_gateway_cancel_grace` the gateway kills each spawned worker still running; it cannot kill
-a registered one. Every worker still running at that point, registered ones included, makes the
-cluster `failed`. A call still stuck 10 s later is
-abandoned.
+statement in its list, and the cancel goes to each worker still running every 100 ms:
+`sirius_worker_cancel(K)` on a Sirius worker's second session, `quack_cancel` otherwise. Worker 0
+of a read that is passed on counts as running until the gateway takes its result: it has
+answered, and still computes the rows. After `sirius_gateway_cancel_grace` the gateway kills
+each spawned worker still running; it cannot kill a registered one. Every worker still running
+at that point, registered ones included, makes the cluster `failed`. A call still stuck 10 s
+later is abandoned.
 
 ## SQL surface
 
@@ -243,15 +407,21 @@ abandoned.
 | `sirius_gateway_restart()` | Restarts every worker and replays the DDL log |
 | `sirius_gateway_stop()` | Stops spawned workers and disconnects registered ones |
 | `sirius_gateway_run(sql)` | Runs `sql`, one statement, on every worker; what the router rewrites statements to. A text of several statements is refused |
-| `sirius_gateway_status()` | One row per worker: process, name, state, cluster state and its `error` (why it is stopped or failed, what it waits for, or a note while it is `ready`: a skipped saved entry, or a log it could not save), `last_error` (the worker's last failure to join, to answer, or to keep running), query numbers, queue |
+| `sirius_gateway_status()` | One row per worker: process, name, state, cluster state and its `error` (why it is stopped or failed, what it waits for, or a note while it is `ready`: a skipped saved entry, or a log it could not save), `last_error` (the worker's last failure to join, to answer, or to keep running), query numbers, queue, `health` (the worker's last answer to the health call) and `worker_query` (the query it said it runs) |
+| `sirius_gateway_queries()` | One row per query that has not ended, in order of arrival, then the last 32 that have: `query` (its number, NULL if it got none), `phase`, `attempts`, `failure`, `unbound` (why the gateway did not bind it), `shared_plan` (whether every worker took worker 0's description for its last run), `sql`. A statement that carries credentials is not shown. `sql` and `unbound` show on the gateway's console only: a client gets NULL there |
+| `sirius_gateway_check_workers()` | One round of health calls now, then the status |
 | `sirius_gateway_log()` | The DDL log. A statement that carries credentials shows as `-- not shown: this statement carries credentials` |
 | `sirius_gateway_route(user, sql)` | Quack's authorization callback that routes each client statement: `SET GLOBAL quack_authorization_function = 'sirius_gateway_route'` |
-| `sirius_gateway_test_signal(worker, signal)`, `sirius_gateway_test_serve(port, token, init)`, `sirius_gateway_test_worker_setup(peers, worker)` | Test hooks |
+| `sirius_gateway_test_signal(worker, signal, at_next_statement :=)`, `sirius_gateway_test_serve(port, token, init)`, `sirius_gateway_test_worker_setup(peers, worker)` | Test hooks |
 
 On the workers, Sirius adds `sirius_worker_info()`, which returns the process's `pid`, its
-`boot_id`, and whether it has `joined` a set of workers (its exchange connected to its peers, or
-the gateway set it up as its only worker), and `sirius_worker_exit()`
-(`src/exchange/worker_control.cpp`).
+`boot_id`, whether it has `joined` a set of workers (its exchange connected to its peers, or
+the gateway set it up as its only worker), and the distributed `query` it runs; `sirius_worker_exit()`; `sirius_worker_cancel(K)`;
+`sirius_worker_describe(sql)`, which returns the decisions of the calling session's distributed
+plan of `sql` as one BLOB, `description`, and runs nothing; and
+`sirius_worker_use_plan(K, description)`, which keeps such a description for query K, whose
+planner then follows it (`src/exchange/worker_control.cpp`; see [Shared plan](#shared-plan)).
+A released extension has none of these.
 
 The gateway reads the settings that shape a start (`sirius_gateway_duckdb_binary`,
 `sirius_gateway_sirius_extension`, `sirius_gateway_worker_init`, the six
@@ -278,30 +448,59 @@ when they are used, so a change applies from the next statement.
 | `sirius_gateway_min_workers` | 1 | Registered workers the first statement waits for before it starts them |
 | `sirius_gateway_join_wait` | 600 | Seconds a statement waits for `sirius_gateway_min_workers` workers to register before it fails; 0 fails at once. Capped at one year |
 | `sirius_gateway_state_dir` | | Directory for `ddl.sql`, the DDL log kept across the gateway's restarts; empty keeps it in memory only. `sirius_gateway.sh` sets `~/.sirius/gateways/<cluster>`. Created with mode 700, or the gateway's user's own, as the log directory |
-| `sirius_gateway_statement_timeout` | 3600 | Seconds before a statement is cancelled; 0 is none. A worker waiting on a peer that never ran the query has no bound of its own |
+| `sirius_gateway_statement_timeout` | 3600 | Seconds before a statement is cancelled, counted from the start of its describe if it has one; 0 is none. A worker waiting on a peer that never ran the query has no bound of its own |
 | `sirius_gateway_cancel_grace` | 30 | Seconds a cancelled statement may keep running before its workers are killed |
 | `sirius_gateway_worker_boot_id_sql` | `SELECT boot_id FROM sirius_worker_info()` | Names a registered worker's process |
 | `sirius_gateway_worker_joined_sql` | `SELECT joined FROM sirius_worker_info()` | Says whether that process has joined a set of workers, so must restart to join another; empty restarts it every time, which needs a `sirius_gateway_worker_exit_sql` that a process that has not joined accepts: `sirius_worker_exit()` refuses there |
 | `sirius_gateway_worker_exit_sql` | `CALL sirius_worker_exit()` | Ends it, for its launcher to restart it |
 | `sirius_gateway_query_id_setting` | `sirius_distributed_query_id` | Setting that carries K to each worker; empty sends none |
+| `sirius_gateway_coordinator` | true | Runs each statement through the coordinator, which also shares worker 0's plan of each read; false runs it as the gateway did without one |
+| `sirius_gateway_worker_describe_sql` | `auto` | Query that returns worker 0's description of its plan of the read `{sql}`, as one BLOB. `auto` is `SELECT description FROM sirius_worker_describe({sql})` for Sirius workers, and no shared plan for workers without Sirius, as is an empty value |
+| `sirius_gateway_worker_use_plan_sql` | `CALL sirius_worker_use_plan({query}, {description})` | Statement that gives a worker the plan `{description}` to follow for query `{query}`, on the worker's second session; empty shares no plan |
+| `sirius_gateway_read_retries` | 1 | Times a read runs again after it lost a worker |
+| `sirius_gateway_health_interval` | 5 | Seconds between the monitor's rounds of health calls; 0 makes none |
+| `sirius_gateway_worker_health_sql` | `FROM sirius_worker_info()` | The health call; a column named `query` is taken as the query the worker runs, and one named `boot_id` as its process |
+| `sirius_gateway_health_timeout` | 60 | Seconds without an answer after which a worker is lost; 0 only reports. `sirius_gateway.sh` sets it from `SIRIUS_GATEWAY_HEALTH_TIMEOUT` |
+| `sirius_gateway_worker_cancel_sql` | `auto` | Statement that cancels query `{query}` on a worker's second session. `auto` is `CALL sirius_worker_cancel({query})` for Sirius workers, and `quack_cancel` on the first session for workers without Sirius, as is an empty value |
 
 ## Limits
 
-- **One statement at a time** for the whole gateway, including the catalog reads of each
-  client's `ATTACH`.
+- **One statement at a time** for the whole gateway. Without the coordinator that includes the
+  catalog reads of each client's `ATTACH`.
+- **What the gateway binds:** only statements over what its copy of the catalog keeps. A
+  statement over a table, a file or a view over either is not bound: it is not refused early,
+  and its result is kept whole on the gateway. A change that does not go through the DDL log is
+  not in the copy: an object a worker's own launcher made, or the effect of `ALTER` on anything
+  but a view.
+- **Files of a statement that DuckDB runs:** the rule that every worker has the same files (see
+  "Same files on every worker" in [The plan rewrite](distributed-sirius.md#the-plan-rewrite)) is
+  checked only where Sirius plans the
+  statement: a `SELECT`, and a `COPY` that the GPU takes. `CREATE TABLE AS`, `INSERT ... SELECT`,
+  `EXPLAIN ANALYZE` and any other `COPY` run on DuckDB on every worker, each over all the files
+  that worker lists, and nothing compares those lists.
+- **Catalog reads on the second session:** that session is not the one statements run on. It has
+  neither their temporary objects nor the settings and variables a client set, so `duckdb_settings()`
+  shows a worker's defaults there.
+- **A read that is passed on holds the turn** until the client has read it or stopped, or the
+  statement timeout ends it.
 - **Shared worker sessions:** a client's `SET` reaches every client's statements, and is logged and
   replayed. `CREATE TABLE` and `INSERT` give one copy of the rows per worker. `now()` and `random()`
   evaluate on each worker. A `ROLLBACK` does not undo what ran on the workers.
 - **A statement that calls a gateway function** runs in the client's gateway session, so it may
   read nothing else there: a table, a file or another table function in it is refused, and so
   is DML or a `COPY` in one of its CTEs. The name of one of its own CTEs is not a table.
-- **SQL in a string** is not routed: `query('FROM sirius_worker_exit()')` runs its text on every
-  worker. The refusal of console-only calls guards against mistakes, not against a client, whose
-  token already runs any SQL on every worker.
-- **`sirius_gateway_run` runs at bind time:** on the gateway's console, a `PREPARE` or an
-  `EXPLAIN` of a `sirius_gateway_run` call runs its statement on every worker.
-- **`nextval` in a `SELECT`:** `SELECT nextval('s')` changes state but is not logged, so it is
-  not replayed: the gateway parses a statement and does not bind it, and sees a read.
+- **SQL in a string:** the router refuses `query`, `query_table` and
+  `json_execute_serialized_sql`, but not `gpu_execution('<sql>')`, which also takes SQL in a
+  string. In a statement that it searches by name, a table of such a name before a parenthesis is
+  refused too (`COPY query (a) FROM ...`), which errs on the safe side. The refusal of
+  console-only calls guards against mistakes, not against a client, whose token already runs any
+  SQL on every worker.
+- **`sirius_gateway_run` runs at bind time**, except for a read the gateway planned: on the
+  gateway's console, a `PREPARE` or an `EXPLAIN` of a `sirius_gateway_run` call runs any other
+  statement on every worker.
+- **`nextval` in a `SELECT`:** the bind sees that `SELECT nextval('s')` changes state, so it is
+  logged and replayed. Without the coordinator, or in a statement the gateway does not bind, the
+  parser sees a read, and it is not.
 - **State across gateway restarts:** with `sirius_gateway_state_dir` set (`sirius_gateway.sh`
   sets it), the DDL log is also written to `<state_dir>/ddl.sql`, mode 600, after each statement
   that adds to it. If that write fails, the statement still succeeds, and the status `error`
@@ -334,14 +533,16 @@ when they are used, so a change applies from the next statement.
   a host name: a worker that registers under a name is looked up by the system's resolver, with
   its timeout. `sirius_node.sh` registers an IP address unless the gateway itself was given a
   name. The probe only checks that the port takes a TCP connection. It
-  misses a worker that hangs with its port open, which only the statement timeout finds, and a worker
-  that its launcher has already started again on the same port. The gateway cannot kill a
-  registered worker; a cancel it ignores holds the gateway's turn for up to the grace period plus
-  15 s, and the cluster is then `failed`.
+  misses a worker that hangs with its port open, and a worker that its launcher has already
+  started again on the same port: the monitor's health calls find both, unless
+  `sirius_gateway_health_timeout` is 0; then only the statement timeout does. The gateway cannot
+  kill a registered worker; a cancel it ignores holds the gateway's turn for up to the grace
+  period plus 15 s, and the cluster is then `failed`.
 - **Joins** wait up to 10 minutes each, and a registered worker whose launcher is gone fails every
   restart until it is dropped.
-- **A cancel during planning** (the shape all-gather ignores interrupts) can escalate to killing
-  the workers.
+- **Cancel tests on GPU workers:** `distributed/cancel.test` cancels a read while its plan is
+  made. No other phase of a query has such a test.
+- **Health calls** tell whether a worker answers and which query it runs, not how loaded it is.
 - **CI:** nothing builds or tests `gateway/` automatically. `pixi run test-gateway` runs its SQL
   tests on CPU workers, `pixi run test-distributed-sql` those on GPU workers, and
   `pixi run test-scripts` the tests of the launch scripts.
@@ -363,6 +564,8 @@ build/release/test/unittest "test/sql/*"
 | `sirius_gateway_state.test` | The DDL log in `sirius_gateway_state_dir`, without credential statements, replayed by a gateway that restarted; `sirius_gateway_start` clearing it |
 | `sirius_gateway_replay.test` | A saved entry that fails on replay skipped and dropped; `replay_saved := true`; a state dir the gateway cannot write |
 | `sirius_gateway_autostart.test` | The first statement starting the registered workers, `sirius_gateway_min_workers` and `sirius_gateway_join_wait`, a worker registered by a client while a statement waits, no start after a stop |
+| `sirius_gateway_coordinator.test` | The coordinator: a query's record, a refused statement that reaches no worker, what is and is not bound, a result of many chunks passed on, a client that stops reading, a catalog read without a turn, health calls and a lost worker, a read that runs again after a kill, the cancel by number, a plan that worker 0 describes and every worker follows, the statements that share none, the timeout counted from the describe, and the switch that turns the coordinator off |
+| `sirius_gateway_catalog_copy.test` | What the gateway's copy of the catalog applies and what it does not: a plain `EXPLAIN`, a variable that cannot be set there, a statement that reads a file, the schema that `USE` sets |
 
 On two GPU workers that the gateway starts on GPU 0, the files of `gateway/test/sql/distributed/`,
 with `pixi run test-distributed-sql` (it needs `pixi run build-distributed` and one GPU; the command
@@ -371,16 +574,27 @@ above and `pixi run test-gateway` skip these files):
 | File | Covers |
 |---|---|
 | `distributed/aggregate.test` | Grouped, global and filtered aggregates |
-| `distributed/join.test` | A small build side, both sides exchanged by the key, a filtered build side |
-| `distributed/sort.test` | A full sort, a limit above a sort, a sort of an aggregate |
+| `distributed/join.test` | A small build side, a join of a table with itself, a filtered build side, a full outer join; `shared_plan` is true |
+| `distributed/sort.test` | A full sort, a limit above a sort, a sort of an aggregate; `shared_plan` is true |
+| `distributed/cancel.test` | A read cancelled while its plan is made, with and without a shared plan; the workers keep serving |
 
 Each file writes its Parquet files, runs a query through `sirius_gateway_run` and again on the
 runner's own DuckDB, and the two answers must be equal. A new behaviour that shows in a query's
 answer gets a file there: it needs no compile. Wire formats, credits, failed writes and the shape of
-a plan stay C++ unit tests.
+a plan stay C++ unit tests. `pixi run test-distributed-sql` sets `SIRIUS_ENABLE_TEST_OPTIONS=1`,
+which `cancel.test` needs for the test option that holds its plan.
 
-The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are unit-tested in
-`test/cpp/exchange/test_exchange_query_windows.cpp` and `test_exchange_plan_reuse.cpp`.
+The query-number rules, `sirius_worker_info`'s boot id, `joined` and running query, and
+`sirius_worker_cancel` are unit-tested in `test/cpp/exchange/test_exchange_query_windows.cpp` and
+`test_exchange_plan_reuse.cpp`; a worker's refusal of another file list in
+`test/cpp/planner/test_distributed_scan_refusals.cpp`. For the shared plan: what
+`sirius_worker_describe` and `sirius_worker_use_plan` refuse, and the descriptions a worker
+keeps, in `test_exchange_query_windows.cpp`; that `sirius_worker_describe` describes the plan the
+statement runs in `test/cpp/planner/test_describe_run_plan.cpp`; a worker that plans query K from
+the description it was given, and one that refuses a description of other files, in
+`test_exchange_plan_reuse.cpp`; a worker that builds another worker's description, and one that
+refuses a description of another plan, in `test_exchange_distribute_plan.cpp`; a description that
+is the same after its bytes in `test_distributed_scan_refusals.cpp`.
 `pixi run build-distributed-tests` builds the unit tests of distributed execution, and
 `pixi run test-distributed` runs them with the SQL tests above on CPU workers and the script tests.
 
@@ -389,7 +603,10 @@ The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are uni
 | Path | What |
 |---|---|
 | `gateway/src/statement_router.cpp` | Routing |
-| `gateway/src/gateway_state.cpp` | FIFO turn, query numbers, fan-out and cancel ladder, outcomes, DDL log and its file, registry, joins, the wait for workers |
+| `gateway/src/coordinator.cpp` | The coordinator: a query's record and life, the bind before the queue, the result passed on, the retry, the monitor |
+| `gateway/src/shadow_catalog.cpp` | The gateway's copy of the workers' catalog, made from the DDL log; and the bind |
+| `gateway/src/statement_dispatcher.cpp` | How a query runs on the workers today: the same statement to each (`statement_dispatcher`), over the fan-out and the cancel ladder (`worker_calls`). The gateway holds a `dispatcher`, so a dispatcher of stages is to stand beside it |
+| `gateway/src/gateway_state.cpp` | FIFO turn, query numbers, one run of a statement in phases, outcomes and their kinds, DDL log and its file, registry, joins, the wait for workers, the second sessions |
 | `gateway/src/worker_supervisor.cpp` | Starting and ending spawned workers; the port probe |
 | `gateway/src/sirius_gateway_extension.cpp` | SQL functions and settings |
 | `scripts/sirius_gateway.sh` | Starts a gateway (`pixi run sirius-gateway`), and its spawned workers if asked; writes `~/.sirius/gateways/<cluster>/` |
@@ -400,4 +617,4 @@ The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are uni
 | `scripts/sirius_worker_cpus.py` | Picks the CPUs a worker runs on, for `sirius_worker.sh` |
 | `scripts/sirius_worker.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
 | `scripts/sirius_net.sh` | Picks this host's address and interface in `priority_networks` |
-| `src/exchange/worker_control.cpp` | `sirius_worker_info` (pid, boot id, joined), `sirius_worker_exit` |
+| `src/exchange/worker_control.cpp` | `sirius_worker_info` (pid, boot id, joined, running query), `sirius_worker_exit`, `sirius_worker_cancel`, `sirius_worker_describe`, `sirius_worker_use_plan` |

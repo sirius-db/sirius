@@ -63,4 +63,16 @@ namespace sirius::op::scan::detail {
 [[nodiscard]] std::vector<cudf::size_type> row_groups_in_byte_range(
   cudf::io::parquet::FileMetaData const& metadata, std::uint64_t start, std::uint64_t length);
 
+/**
+ * @brief Refuses a footer with a row group that starts at or past the end of its file.
+ *
+ * The ranges of a split tile the file's bytes, so no range holds such an offset: no reader
+ * would own the row group, and its rows would be lost with no error.
+ *
+ * @param file_bytes The size of the file @p metadata was read from.
+ * @throws sirius::invalid_input_exception naming the first such row group.
+ */
+void require_row_groups_in_file(cudf::io::parquet::FileMetaData const& metadata,
+                                std::uint64_t file_bytes);
+
 }  // namespace sirius::op::scan::detail

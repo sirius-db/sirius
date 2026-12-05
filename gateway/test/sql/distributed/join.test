@@ -69,6 +69,12 @@ query III rowsort dim
 SELECT region, count(*), sum(v) FROM fact JOIN dim USING (d) GROUP BY region;
 ----
 
+# Every worker took worker 0's description for the run.
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
 # Both sides are fact: the workers exchange both by the join key.
 query II nosort self
 FROM sirius_gateway_run('SELECT count(*), sum(a.v + b.v) FROM fact a JOIN fact b ON a.k = b.k');
@@ -86,6 +92,33 @@ FROM sirius_gateway_run('SELECT name, count(*) FROM fact JOIN dim USING (d) WHER
 query II rowsort region
 SELECT name, count(*) FROM fact JOIN dim USING (d) WHERE region = 3 AND name LIKE 'name_1%' GROUP BY name;
 ----
+
+# A full outer join is never broadcast: both sides are exchanged by the join key.
+query II nosort outer
+FROM sirius_gateway_run('SELECT count(*), sum(coalesce(a.v, 0) + coalesce(b.v, 0)) FROM (SELECT k, v FROM fact WHERE k < 150000) a FULL OUTER JOIN (SELECT k, v FROM fact WHERE k >= 50000) b ON a.k = b.k');
+----
+
+query II nosort outer
+SELECT count(*), sum(coalesce(a.v, 0) + coalesce(b.v, 0)) FROM (SELECT k, v FROM fact WHERE k < 150000) a FULL OUTER JOIN (SELECT k, v FROM fact WHERE k >= 50000) b ON a.k = b.k;
+----
+
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
+# A worker follows the description it is given and decides nothing: given worker 0's description
+# of another join of the same tables, every worker refuses to build it into its plan.
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'SELECT description FROM sirius_worker_describe(''SELECT count(*), sum(a.v + b.v) FROM fact a JOIN fact b ON a.k = b.k'')';
+
+statement error
+FROM sirius_gateway_run('SELECT a.g, count(*) FROM fact a JOIN fact b ON a.k = b.k GROUP BY a.g');
+----
+the plan's description was made for another plan than this worker's
+
+statement ok
+SET GLOBAL sirius_gateway_worker_describe_sql = 'auto';
 
 # The queries ran as distributed plans: worker 0 joined the exchange.
 query I

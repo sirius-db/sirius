@@ -60,6 +60,12 @@ query II nosort sorted
 SELECT k, v FROM fact WHERE g = 3 ORDER BY d DESC, k;
 ----
 
+# Every worker took worker 0's description for the run.
+query TT
+SELECT phase, shared_plan FROM sirius_gateway_queries() ORDER BY query DESC NULLS LAST LIMIT 1;
+----
+done	true
+
 # A limit above the sort.
 query II nosort top
 FROM sirius_gateway_run('SELECT k, v FROM fact ORDER BY k DESC LIMIT 5');
