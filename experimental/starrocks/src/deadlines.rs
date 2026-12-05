@@ -32,9 +32,9 @@ pub(crate) struct Deadline {
 
 #[derive(Debug, Default)]
 struct State {
-    by_query: HashMap<u64, Deadline>,
+    by_query: HashMap<FragmentInstanceId, Deadline>,
     /// The same deadlines in time order, so a check reads only those that passed.
-    by_time: BTreeSet<(Instant, u64)>,
+    by_time: BTreeSet<(Instant, FragmentInstanceId)>,
     /// A watcher thread is checking the deadlines.
     watched: bool,
 }
@@ -51,14 +51,14 @@ impl Deadlines {
     /// says so with [`watcher_stopped`](Self::watcher_stopped).
     pub(crate) fn start(&self, query: FragmentInstanceId, timeout: Duration) -> bool {
         let mut state = self.lock();
-        if let Entry::Vacant(entry) = state.by_query.entry(query.query_hi()) {
+        if let Entry::Vacant(entry) = state.by_query.entry(query) {
             let deadline = Deadline {
                 query,
                 at: Instant::now() + timeout,
                 timeout,
             };
             entry.insert(deadline);
-            state.by_time.insert((deadline.at, query.query_hi()));
+            state.by_time.insert((deadline.at, query));
         }
         !std::mem::replace(&mut state.watched, true)
     }
@@ -68,19 +68,19 @@ impl Deadlines {
         self.lock().watched = false;
     }
 
-    /// `query` (any instance id of it) ended here: its deadline no longer applies.
+    /// `query` ended here: its deadline no longer applies.
     pub(crate) fn end(&self, query: FragmentInstanceId) {
         let mut state = self.lock();
-        if let Some(deadline) = state.by_query.remove(&query.query_hi()) {
-            state.by_time.remove(&(deadline.at, query.query_hi()));
+        if let Some(deadline) = state.by_query.remove(&query) {
+            state.by_time.remove(&(deadline.at, query));
         }
     }
 
-    /// How long `query` (any instance id of it) has left, if it has a deadline here.
+    /// How long `query` has left, if it has a deadline here.
     pub(crate) fn remaining(&self, query: FragmentInstanceId) -> Option<Duration> {
         self.lock()
             .by_query
-            .get(&query.query_hi())
+            .get(&query)
             .map(|deadline| deadline.at.saturating_duration_since(Instant::now()))
     }
 
@@ -139,10 +139,7 @@ mod tests {
             "start a watcher"
         );
         assert!(
-            !deadlines.start(
-                FragmentInstanceId::from_halves(4, 7),
-                Duration::from_secs(60)
-            ),
+            !deadlines.start(query, Duration::from_secs(60)),
             "one watcher at a time"
         );
         assert!(deadlines.remaining(query).unwrap() <= Duration::from_millis(50));
@@ -169,11 +166,15 @@ mod tests {
                 Duration::from_millis(millis),
             );
         }
-        deadlines.end(FragmentInstanceId::from_halves(3, 9));
-        assert_eq!(deadlines.len(), 3);
+        let twin = FragmentInstanceId::from_halves(4, 9);
+        deadlines.start(twin, Duration::from_secs(10));
+        deadlines.end(FragmentInstanceId::from_halves(3, 0));
+        deadlines.end(twin);
+        assert_eq!(deadlines.len(), 3, "query 4 keeps its own");
+        assert_eq!(deadlines.remaining(twin), None);
         std::thread::sleep(Duration::from_millis(40));
         let (passed, left) = deadlines.take_passed(Instant::now());
-        let order: Vec<u64> = passed.iter().map(|d| d.query.query_hi()).collect();
+        let order: Vec<u64> = passed.iter().map(|d| d.query.halves().0).collect();
         assert_eq!(order, [2, 1], "the ended query 3 is not among them");
         assert!(left);
         assert_eq!(deadlines.len(), 1);

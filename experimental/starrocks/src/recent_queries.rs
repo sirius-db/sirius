@@ -30,17 +30,17 @@ const MAX_ENDED_QUERIES: usize = 65_536;
 /// How every cause of a normal end (QUERY_FINISHED, LIMIT_REACH) begins.
 pub(crate) const ENDED_NORMALLY: &str = "the query ended normally";
 
-/// Values by query ([`FragmentInstanceId::query_hi`]), each kept for a fixed time after it was
-/// first recorded, and at most `cap` of them.
+/// Values by query id, each kept for a fixed time after it was first recorded, and at most `cap`
+/// of them.
 #[derive(Debug)]
 pub(crate) struct RecentQueries<V> {
     window: Duration,
     cap: usize,
     /// What it holds for each query, and when that was recorded.
-    entries: HashMap<u64, (Instant, V)>,
+    entries: HashMap<FragmentInstanceId, (Instant, V)>,
     /// When each query was recorded, oldest first. An entry whose time no longer matches
     /// `entries` was removed or replaced, and is skipped.
-    recorded: VecDeque<(Instant, u64)>,
+    recorded: VecDeque<(Instant, FragmentInstanceId)>,
 }
 
 impl<V> Default for RecentQueries<V> {
@@ -60,7 +60,11 @@ impl<V> RecentQueries<V> {
     }
 
     /// `query`'s value, recorded with `value()` first if it has none.
-    pub(crate) fn get_or_insert_with(&mut self, query: u64, value: impl FnOnce() -> V) -> &mut V {
+    pub(crate) fn get_or_insert_with(
+        &mut self,
+        query: FragmentInstanceId,
+        value: impl FnOnce() -> V,
+    ) -> &mut V {
         self.expire();
         if let std::collections::hash_map::Entry::Vacant(entry) = self.entries.entry(query) {
             let now = Instant::now();
@@ -71,7 +75,7 @@ impl<V> RecentQueries<V> {
         &mut self.entries.get_mut(&query).expect("recorded above").1
     }
 
-    pub(crate) fn get(&mut self, query: u64) -> Option<&V> {
+    pub(crate) fn get(&mut self, query: FragmentInstanceId) -> Option<&V> {
         self.expire();
         self.entries.get(&query).map(|(_, value)| value)
     }
@@ -81,7 +85,7 @@ impl<V> RecentQueries<V> {
         self.window = window;
     }
 
-    pub(crate) fn remove(&mut self, query: u64) -> Option<V> {
+    pub(crate) fn remove(&mut self, query: FragmentInstanceId) -> Option<V> {
         self.entries.remove(&query).map(|(_, value)| value)
     }
 
@@ -107,7 +111,7 @@ impl<V> RecentQueries<V> {
         while self.entries.len() > self.cap {
             if let Some(query) = self.forget_oldest() {
                 warn!(
-                    query_hi = query,
+                    %query,
                     cap = self.cap,
                     "forgetting an ended query early: too many are remembered"
                 );
@@ -116,7 +120,7 @@ impl<V> RecentQueries<V> {
     }
 
     /// Forgets the oldest recorded query, returning it unless its record was already gone.
-    fn forget_oldest(&mut self) -> Option<u64> {
+    fn forget_oldest(&mut self) -> Option<FragmentInstanceId> {
         let (at, query) = self.recorded.pop_front()?;
         match self.entries.get(&query) {
             Some((recorded, _)) if *recorded == at => {
@@ -178,11 +182,11 @@ impl QueryEnds {
         Some(window)
     }
 
-    /// Records that `query` (any instance id of it) failed or ended because of `cause`, unless it
-    /// already had a cause, which is kept. Returns whether this was the first.
+    /// Records that `query` failed or ended because of `cause`, unless it already had a cause,
+    /// which is kept. Returns whether this was the first.
     pub(crate) fn fail(&self, query: FragmentInstanceId, cause: &str) -> bool {
         let mut ends = self.lock();
-        let end = ends.get_or_insert_with(query.query_hi(), QueryEnd::default);
+        let end = ends.get_or_insert_with(query, QueryEnd::default);
         if end.cause.is_some() {
             return false;
         }
@@ -196,7 +200,7 @@ impl QueryEnds {
     /// overtaken by it.
     pub(crate) fn fail_unless_ended(&self, query: FragmentInstanceId, cause: &str) -> bool {
         let mut ends = self.lock();
-        let end = ends.get_or_insert_with(query.query_hi(), QueryEnd::default);
+        let end = ends.get_or_insert_with(query, QueryEnd::default);
         if end.cause.is_some() || end.by_fe {
             return false;
         }
@@ -206,15 +210,13 @@ impl QueryEnds {
 
     /// Why `query` ended here, if it did.
     pub(crate) fn cause(&self, query: FragmentInstanceId) -> Option<Arc<str>> {
-        self.lock()
-            .get(query.query_hi())
-            .and_then(|end| end.cause.clone())
+        self.lock().get(query).and_then(|end| end.cause.clone())
     }
 
     /// The FE cancelled `query` because of `cause`. Returns how many cancels it sent for it so far.
     pub(crate) fn cancel(&self, query: FragmentInstanceId, cause: &str) -> u32 {
         let mut ends = self.lock();
-        let end = ends.get_or_insert_with(query.query_hi(), QueryEnd::default);
+        let end = ends.get_or_insert_with(query, QueryEnd::default);
         end.by_fe = true;
         end.cause.get_or_insert_with(|| Arc::from(cause));
         end.cancels += 1;
@@ -224,23 +226,19 @@ impl QueryEnds {
     /// This CN's result sink of `query` delivered its last row.
     pub(crate) fn delivered(&self, query: FragmentInstanceId) {
         self.lock()
-            .get_or_insert_with(query.query_hi(), QueryEnd::default)
+            .get_or_insert_with(query, QueryEnd::default)
             .by_fe = true;
     }
 
     /// Whether the FE already ended `query`, so a failure of it is only teardown.
     pub(crate) fn ended_by_fe(&self, query: FragmentInstanceId) -> bool {
-        self.lock()
-            .get(query.query_hi())
-            .is_some_and(|end| end.by_fe)
+        self.lock().get(query).is_some_and(|end| end.by_fe)
     }
 
     /// How many cancels the FE sent for `query`.
     #[cfg(test)]
     pub(crate) fn cancels(&self, query: FragmentInstanceId) -> u32 {
-        self.lock()
-            .get(query.query_hi())
-            .map_or(0, |end| end.cancels)
+        self.lock().get(query).map_or(0, |end| end.cancels)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RecentQueries<QueryEnd>> {
@@ -254,25 +252,29 @@ impl QueryEnds {
 mod tests {
     use super::*;
 
+    fn query(n: i64) -> FragmentInstanceId {
+        FragmentInstanceId::from_halves(1, n)
+    }
+
     #[test]
     fn a_query_is_remembered_for_the_window_however_many_others_end() {
         let mut recent = RecentQueries::new(Duration::from_millis(200), usize::MAX);
-        *recent.get_or_insert_with(1, || "first") = "first";
+        *recent.get_or_insert_with(query(1), || "first") = "first";
         assert_eq!(
-            *recent.get_or_insert_with(1, || "second"),
+            *recent.get_or_insert_with(query(1), || "second"),
             "first",
             "the first value is kept"
         );
-        for query in 2..5000 {
-            recent.get_or_insert_with(query, || "burst");
+        for n in 2..5000 {
+            recent.get_or_insert_with(query(n), || "burst");
         }
         assert_eq!(
-            recent.get(1),
+            recent.get(query(1)),
             Some(&"first"),
             "a burst of queries pushes out none"
         );
         std::thread::sleep(Duration::from_millis(250));
-        assert_eq!(recent.get(1), None);
+        assert_eq!(recent.get(query(1)), None);
         assert_eq!(recent.len(), 0);
     }
 
@@ -328,39 +330,43 @@ mod tests {
     #[test]
     fn past_the_cap_the_oldest_query_is_forgotten() {
         let mut recent = RecentQueries::new(REMEMBER_FOR, 3);
-        for query in 1..=4 {
-            recent.get_or_insert_with(query, || query);
+        for n in 1..=4 {
+            recent.get_or_insert_with(query(n), || n);
         }
         assert_eq!(recent.len(), 3);
-        assert_eq!(recent.get(1), None);
-        assert_eq!(recent.get(4), Some(&4));
+        assert_eq!(recent.get(query(1)), None);
+        assert_eq!(recent.get(query(4)), Some(&4));
         // A removed and re-recorded query is not forgotten by its old record.
-        recent.remove(2);
-        recent.get_or_insert_with(2, || 20);
-        recent.get_or_insert_with(5, || 5);
-        assert_eq!(recent.get(2), Some(&20));
-        assert_eq!(recent.get(3), None);
+        recent.remove(query(2));
+        recent.get_or_insert_with(query(2), || 20);
+        recent.get_or_insert_with(query(5), || 5);
+        assert_eq!(recent.get(query(2)), Some(&20));
+        assert_eq!(recent.get(query(3)), None);
     }
 
     #[test]
     fn one_record_per_query_shared_by_failure_cancel_and_delivery() {
         let ends = QueryEnds::default();
         let query = FragmentInstanceId::from_halves(9, 0);
-        let instance = FragmentInstanceId::from_halves(9, 4);
-        assert!(ends.fail(instance, "scan exploded"));
+        let twin = FragmentInstanceId::from_halves(9, 4);
+        assert!(ends.fail(query, "scan exploded"));
         assert!(!ends.fail(query, "a later error"));
         assert!(!ends.ended_by_fe(query));
         assert_eq!(
             ends.cancel(query, "query cancelled: the user cancelled the query"),
             1
         );
-        assert_eq!(ends.cancel(instance, "again"), 2);
+        assert_eq!(ends.cancel(query, "again"), 2);
         assert_eq!(
             ends.cause(query).as_deref(),
             Some("scan exploded"),
             "the first cause is kept"
         );
-        assert!(ends.ended_by_fe(instance));
+        assert!(ends.ended_by_fe(query));
+        assert_eq!(ends.cause(twin), None, "the record is the query's alone");
+        assert!(!ends.ended_by_fe(twin));
+        assert_eq!(ends.cancels(twin), 0);
+        assert!(ends.fail_unless_ended(twin, "query timed out after 1 s on this CN"));
 
         let delivered = FragmentInstanceId::from_halves(10, 2);
         ends.delivered(delivered);

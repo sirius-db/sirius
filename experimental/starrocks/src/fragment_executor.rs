@@ -119,7 +119,8 @@ pub trait FragmentExecutor: std::fmt::Debug + Send + Sync {
     fn abort_exchange_query(&self, _query: u64, _reason: &str) {}
 
     /// Exchange mode: this CN is done with exchange query `query`, failed or not, and the engine
-    /// may drop what its exchange keeps for it. Returns at once. The default has no exchange.
+    /// may drop what its exchange keeps for it, its abort included: no fragment of it runs here
+    /// any more. Returns at once. The default has no exchange.
     fn end_exchange_query(&self, _query: u64) {}
 }
 

@@ -23,7 +23,10 @@ use crate::proto::starrocks::PUniqueId;
 /// 64-bit halves (thrift `TUniqueId` on dispatch, proto `PUniqueId` on
 /// `fetch_data`). It is held here as a [`Uuid`] so the two wire forms compare
 /// equal and logs render the canonical hyphenated form instead of `hi-lo`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+///
+/// A query id is held the same way. Both halves tell one query from another: the FE's ids are
+/// UUIDv7, so two queries of one millisecond share `hi` once in 4,096.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FragmentInstanceId(Uuid);
 
 impl FragmentInstanceId {
@@ -32,10 +35,9 @@ impl FragmentInstanceId {
         Self(Uuid::from_u64_pair(hi as u64, lo as u64))
     }
 
-    /// The `hi` half, which a fragment instance shares with its query: the FE derives instance
-    /// ids as `(query.hi, query.lo + n)` (`ExecutionDAG.setInstanceId`).
-    pub(crate) fn query_hi(self) -> u64 {
-        self.0.as_u64_pair().0
+    /// The `hi` and `lo` halves.
+    pub(crate) fn halves(self) -> (u64, u64) {
+        self.0.as_u64_pair()
     }
 }
 
@@ -57,12 +59,20 @@ impl fmt::Display for FragmentInstanceId {
     }
 }
 
+/// One result fragment's slot.
+#[derive(Debug)]
+struct Slot {
+    /// The fragment's query, so a failure anywhere in the query fails this slot, and
+    /// `fetch_data`, which names only the instance, finds the query.
+    query: FragmentInstanceId,
+    state: FragmentState,
+}
+
 /// One buffered fragment result and where the FE `fetch_data` poll is in draining it.
 #[derive(Debug)]
 enum FragmentState {
-    /// A result fragment accepted before its exchange inputs arrived. `query` is the FE query
-    /// id, so a failure anywhere in the query fails this slot.
-    Waiting { query: FragmentInstanceId },
+    /// A result fragment accepted before its exchange inputs arrived.
+    Waiting,
     /// Rows produced, not yet delivered.
     Pending(TResultBatch),
     /// Rows delivered, at the given time; the next poll reports end-of-stream.
@@ -76,7 +86,7 @@ impl FragmentState {
     fn ended_at(&self) -> Option<Instant> {
         match self {
             Self::Drained(at) | Self::Failed(_, at) => Some(*at),
-            Self::Waiting { .. } | Self::Pending(_) => None,
+            Self::Waiting | Self::Pending(_) => None,
         }
     }
 }
@@ -115,19 +125,19 @@ pub(crate) struct ResultStore {
 
 #[derive(Debug, Default)]
 struct Slots {
-    by_id: HashMap<FragmentInstanceId, FragmentState>,
+    by_id: HashMap<FragmentInstanceId, Slot>,
     /// Ended slots in the order they ended. An entry whose slot no longer ended at that time was
     /// dropped or replaced since, and is skipped.
     ended: VecDeque<(Instant, FragmentInstanceId)>,
 }
 
 impl Slots {
-    /// Puts `state` in `id`'s slot, noting when it ended if it did.
-    fn set(&mut self, id: FragmentInstanceId, state: FragmentState) {
+    /// Puts `state` in the slot of `query`'s instance `id`, noting when it ended if it did.
+    fn set(&mut self, id: FragmentInstanceId, query: FragmentInstanceId, state: FragmentState) {
         if let Some(ended) = state.ended_at() {
             self.ended.push_back((ended, id));
         }
-        self.by_id.insert(id, state);
+        self.by_id.insert(id, Slot { query, state });
     }
 
     /// Drops the slots that ended longer ago than `window`, and the oldest past the cap.
@@ -141,7 +151,7 @@ impl Slots {
             if self
                 .by_id
                 .get(&id)
-                .and_then(FragmentState::ended_at)
+                .and_then(|slot| slot.state.ended_at())
                 .is_some_and(|at| at == ended)
             {
                 self.by_id.remove(&id);
@@ -165,21 +175,30 @@ impl ResultStore {
     /// waits for its rows instead of reporting an unknown fragment. A slot that already exists is
     /// kept, so a repeated dispatch cannot hide rows or a failure behind a fresh wait.
     pub(crate) fn reserve(&self, id: FragmentInstanceId, query: FragmentInstanceId) {
-        self.lock()
-            .by_id
-            .entry(id)
-            .or_insert(FragmentState::Waiting { query });
+        let state = FragmentState::Waiting;
+        self.lock().by_id.entry(id).or_insert(Slot { query, state });
     }
 
-    /// Buffers an executed fragment's result for later `fetch_data` collection. A failure is
-    /// sticky: a fragment that finishes after its query failed delivers no rows.
-    pub(crate) fn insert(&self, id: FragmentInstanceId, batch: TResultBatch) {
+    /// Buffers the result of `query`'s executed fragment `id` for later `fetch_data` collection.
+    /// A failure is sticky: a fragment that finishes after its query failed delivers no rows.
+    pub(crate) fn insert(
+        &self,
+        id: FragmentInstanceId,
+        query: FragmentInstanceId,
+        batch: TResultBatch,
+    ) {
         let mut results = self.lock();
-        if !matches!(results.by_id.get(&id), Some(FragmentState::Failed(..))) {
-            results.set(id, FragmentState::Pending(batch));
+        let failed = |slot: &Slot| matches!(slot.state, FragmentState::Failed(..));
+        if !results.by_id.get(&id).is_some_and(failed) {
+            results.set(id, query, FragmentState::Pending(batch));
         }
         drop(results);
         self.ready.notify_all();
+    }
+
+    /// The query of the fragment whose slot `id` names, if it has one.
+    pub(crate) fn query_of(&self, id: FragmentInstanceId) -> Option<FragmentInstanceId> {
+        self.lock().by_id.get(&id).map(|slot| slot.query)
     }
 
     /// Keeps an ended slot for `window` after it ended.
@@ -190,20 +209,20 @@ impl ResultStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = window;
     }
 
-    /// Drops `query`'s (any instance id of it) slots whose rows were all delivered: the FE
-    /// cancelled the query, so it polls no more.
+    /// Drops `query`'s slots whose rows were all delivered: the FE cancelled the query, so it
+    /// polls no more.
     pub(crate) fn forget_delivered(&self, query: FragmentInstanceId) {
-        self.lock().by_id.retain(|id, state| {
-            id.query_hi() != query.query_hi() || !matches!(state, FragmentState::Drained(_))
+        self.lock().by_id.retain(|_, slot| {
+            slot.query != query || !matches!(slot.state, FragmentState::Drained(_))
         });
     }
 
-    /// Whether a result slot of `query` (any instance id of it) still waits for its rows.
+    /// Whether a result slot of `query` still waits for its rows.
     pub(crate) fn waits_for(&self, query: FragmentInstanceId) -> bool {
-        self.lock().by_id.values().any(|state| {
-            matches!(state, FragmentState::Waiting { query: waiting }
-                if waiting.query_hi() == query.query_hi())
-        })
+        self.lock()
+            .by_id
+            .values()
+            .any(|slot| slot.query == query && matches!(slot.state, FragmentState::Waiting))
     }
 
     /// How many slots the store holds, ended or not.
@@ -213,22 +232,24 @@ impl ResultStore {
     }
 
     /// Fails every result slot of `query` not yet delivered, so `fetch_data` reports `error` at
-    /// once instead of waiting out its timeout, and rows nobody will fetch are freed. `query` may
-    /// be any instance id of the query: this matches on the hi half they share.
+    /// once instead of waiting out its timeout, and rows nobody will fetch are freed.
     pub(crate) fn fail_query(&self, query: FragmentInstanceId, error: &str) {
         let mut slots = self.lock();
         let failing: Vec<FragmentInstanceId> = slots
             .by_id
             .iter()
-            .filter(|(id, state)| match state {
-                FragmentState::Waiting { query: waiting } => waiting.query_hi() == query.query_hi(),
-                FragmentState::Pending(_) => id.query_hi() == query.query_hi(),
-                FragmentState::Drained(_) | FragmentState::Failed(..) => false,
+            .filter(|(_, slot)| {
+                slot.query == query
+                    && matches!(
+                        slot.state,
+                        FragmentState::Waiting | FragmentState::Pending(_)
+                    )
             })
             .map(|(id, _)| *id)
             .collect();
         for id in failing {
-            slots.set(id, FragmentState::Failed(error.to_string(), Instant::now()));
+            let failed = FragmentState::Failed(error.to_string(), Instant::now());
+            slots.set(id, query, failed);
         }
         drop(slots);
         self.ready.notify_all();
@@ -253,9 +274,12 @@ impl ResultStore {
         let deadline = Instant::now() + timeout;
         let mut guard = self.lock();
         loop {
-            match guard.by_id.get_mut(&id) {
-                None => return Err(format!("no buffered result for fragment instance {id}")),
-                Some(FragmentState::Waiting { .. }) => {
+            let Some(slot) = guard.by_id.get_mut(&id) else {
+                return Err(format!("no buffered result for fragment instance {id}"));
+            };
+            let query = slot.query;
+            match &mut slot.state {
+                FragmentState::Waiting => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return Err(format!(
@@ -269,26 +293,28 @@ impl ResultStore {
                         .unwrap_or_else(PoisonError::into_inner)
                         .0;
                 }
-                Some(FragmentState::Pending(_)) => {
+                FragmentState::Pending(_) => {
                     let drained = FragmentState::Drained(Instant::now());
-                    let Some(FragmentState::Pending(batch)) = guard.by_id.remove(&id) else {
+                    let Some(FragmentState::Pending(batch)) =
+                        guard.by_id.remove(&id).map(|slot| slot.state)
+                    else {
                         unreachable!("state matched Pending")
                     };
-                    guard.set(id, drained);
+                    guard.set(id, query, drained);
                     return Ok(FetchOutcome {
                         batch: Some(batch),
                         packet_seq: 0,
                         eos: false,
                     });
                 }
-                Some(FragmentState::Drained(_)) => {
+                FragmentState::Drained(_) => {
                     return Ok(FetchOutcome {
                         batch: None,
                         packet_seq: 1,
                         eos: true,
                     });
                 }
-                Some(FragmentState::Failed(error, _)) => return Err(error.clone()),
+                FragmentState::Failed(error, _) => return Err(error.clone()),
             }
         }
     }
@@ -326,7 +352,11 @@ mod tests {
     fn delivers_rows_once_then_reports_eos_on_repeat_polls() {
         let store = ResultStore::default();
         let id = FragmentInstanceId::from_halves(1, 2);
-        store.insert(id, batch(&["a", "b"]));
+        store.insert(
+            id,
+            FragmentInstanceId::from_halves(1, 0),
+            batch(&["a", "b"]),
+        );
 
         let first = store.take_next(id, Duration::ZERO).expect("known fragment");
         assert!(!first.eos);
@@ -349,14 +379,15 @@ mod tests {
     fn ended_slots_age_out_after_the_window_and_delivered_ones_go_on_a_cancel() {
         let store = ResultStore::default();
         store.set_window(Duration::from_millis(200));
-        let (drained, failed) = (
+        let (query, drained, failed) = (
+            FragmentInstanceId::from_halves(8, 0),
             FragmentInstanceId::from_halves(8, 1),
             FragmentInstanceId::from_halves(8, 2),
         );
-        store.insert(drained, batch(&["a"]));
+        store.insert(drained, query, batch(&["a"]));
         store.take_next(drained, Duration::ZERO).unwrap();
-        store.reserve(failed, FragmentInstanceId::from_halves(8, 0));
-        store.fail_query(failed, "scan exploded");
+        store.reserve(failed, query);
+        store.fail_query(query, "scan exploded");
         // Inside the window a repeat poll still reads EOS, and the failure its cause.
         assert!(store.take_next(drained, Duration::ZERO).unwrap().eos);
         assert_eq!(
@@ -368,11 +399,11 @@ mod tests {
 
         // The FE's cancel drops a delivered slot at once, never a failed one.
         store.set_window(crate::recent_queries::REMEMBER_FOR);
-        store.insert(drained, batch(&["a"]));
+        store.insert(drained, query, batch(&["a"]));
         store.take_next(drained, Duration::ZERO).unwrap();
-        store.reserve(failed, FragmentInstanceId::from_halves(8, 0));
-        store.fail_query(failed, "scan exploded");
-        store.forget_delivered(FragmentInstanceId::from_halves(8, 0));
+        store.reserve(failed, query);
+        store.fail_query(query, "scan exploded");
+        store.forget_delivered(query);
         assert!(store.take_next(drained, Duration::ZERO).is_err());
         assert!(store.take_next(failed, Duration::ZERO).is_err());
         assert_eq!(store.len(), 1);
@@ -382,8 +413,9 @@ mod tests {
     fn a_failure_frees_rows_nobody_fetched_and_ended_slots_are_capped() {
         let store = ResultStore::default();
         let pending = FragmentInstanceId::from_halves(11, 1);
-        store.insert(pending, batch(&["a"]));
-        store.fail_query(FragmentInstanceId::from_halves(11, 0), "scan exploded");
+        let query = FragmentInstanceId::from_halves(11, 0);
+        store.insert(pending, query, batch(&["a"]));
+        store.fail_query(query, "scan exploded");
         assert_eq!(
             store.take_next(pending, Duration::ZERO).unwrap_err(),
             "scan exploded",
@@ -412,12 +444,13 @@ mod tests {
     fn reserved_fragment_blocks_until_rows_arrive() {
         let store = std::sync::Arc::new(ResultStore::default());
         let id = FragmentInstanceId::from_halves(3, 4);
-        store.reserve(id, FragmentInstanceId::from_halves(3, 0));
+        let query = FragmentInstanceId::from_halves(3, 0);
+        store.reserve(id, query);
         let waiting = store.clone();
         let poll = std::thread::spawn(move || waiting.take_next(id, Duration::from_secs(5)));
         // Let the poller block first, so the Condvar wait is what delivers the rows.
         std::thread::sleep(Duration::from_millis(50));
-        store.insert(id, batch(&["x"]));
+        store.insert(id, query, batch(&["x"]));
         let outcome = poll.join().unwrap().expect("rows arrived");
         assert_eq!(outcome.batch.unwrap().rows.len(), 1);
     }
@@ -426,8 +459,9 @@ mod tests {
     fn reserve_keeps_an_existing_slot() {
         let store = ResultStore::default();
         let id = FragmentInstanceId::from_halves(7, 1);
-        store.insert(id, batch(&["x"]));
-        store.reserve(id, FragmentInstanceId::from_halves(7, 0));
+        let query = FragmentInstanceId::from_halves(7, 0);
+        store.insert(id, query, batch(&["x"]));
+        store.reserve(id, query);
         let outcome = store
             .take_next(id, Duration::ZERO)
             .expect("rows survive a repeated reserve");
@@ -447,11 +481,34 @@ mod tests {
         );
         store.reserve(id, query);
         store.reserve(other_id, other);
-        // By another instance of the query.
-        store.fail_query(FragmentInstanceId::from_halves(5, 3), "merge exploded");
+        store.fail_query(query, "merge exploded");
         let err = store.take_next(id, Duration::from_secs(5)).unwrap_err();
         assert!(err.contains("merge exploded"), "{err}");
         let err = store.take_next(other_id, Duration::ZERO).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn a_query_that_shares_its_hi_half_with_another_keeps_its_slots() {
+        let store = ResultStore::default();
+        let id = |lo| FragmentInstanceId::from_halves(5, lo);
+        let (query, twin) = (id(100), id(200));
+        let (waiting, pending, drained) = (id(201), id(202), id(203));
+        store.reserve(waiting, twin);
+        store.insert(pending, twin, batch(&["a"]));
+        store.insert(drained, twin, batch(&["b"]));
+        store.take_next(drained, Duration::ZERO).unwrap();
+
+        store.fail_query(query, "merge exploded");
+        store.forget_delivered(query);
+        assert!(!store.waits_for(query));
+        assert!(store.waits_for(twin));
+        assert_eq!(store.query_of(waiting), Some(twin));
+        assert_eq!(store.query_of(id(101)), None);
+        let rows = store.take_next(pending, Duration::ZERO).unwrap();
+        assert_eq!(rows.batch.unwrap().rows.len(), 1);
+        assert!(store.take_next(drained, Duration::ZERO).unwrap().eos);
+        let err = store.take_next(waiting, Duration::ZERO).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
     }
 
@@ -487,7 +544,7 @@ mod tests {
         );
         store.reserve(id, query);
         store.fail_query(query, "merge exploded");
-        store.insert(id, batch(&["late"]));
+        store.insert(id, query, batch(&["late"]));
         let err = store.take_next(id, Duration::ZERO).unwrap_err();
         assert!(err.contains("merge exploded"), "{err}");
     }

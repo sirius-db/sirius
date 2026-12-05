@@ -97,13 +97,14 @@ impl ExchangeWorld {
     }
 }
 
-/// The engine's number for `query` (any instance id of it), which names the query's streams on
-/// the exchange: the same on every CN, from 1 to 2^44 - 1. Only the id's `hi` half goes in,
-/// because that is the half a query shares with its instances.
+/// The engine's number for the query with id `query`, which names the query's streams on the
+/// exchange: the same on every CN, from 1 to 2^44 - 1. Both halves of the id go in: `hi` alone
+/// is a millisecond and 12 random bits, which two queries share too often.
 pub(crate) fn exchange_query_number(query: FragmentInstanceId) -> u64 {
     const BITS: u32 = 44;
-    let hi = query.query_hi();
-    match (hi ^ (hi >> BITS)) & ((1 << BITS) - 1) {
+    let (hi, lo) = query.halves();
+    let id = hi ^ lo;
+    match (id ^ (id >> BITS)) & ((1 << BITS) - 1) {
         0 => 1,
         number => number,
     }
@@ -121,12 +122,23 @@ struct QueryEdges {
     held: HashSet<ExchangeEnd>,
     /// Fragments accepted and not finished.
     running: usize,
+    /// The query is over on this CN: the last fragment to finish owes the engine its end.
+    over: bool,
 }
 
-/// The queries with fragments on the engine's exchange here, by
-/// [`FragmentInstanceId::query_hi`]. The engine is owed one `end_exchange_query` for each.
+/// When the engine is owed the end of a query that is over on this CN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndOwed {
+    /// None of its fragments runs here.
+    Now,
+    /// Some still run here: [`ExchangeQueries::finished`] says when the last one has.
+    AfterItsFragments,
+}
+
+/// The queries with fragments on the engine's exchange here, by query id. The engine is owed
+/// one `end_exchange_query` for each.
 #[derive(Debug, Default)]
-pub(crate) struct ExchangeQueries(Mutex<HashMap<u64, QueryEdges>>);
+pub(crate) struct ExchangeQueries(Mutex<HashMap<FragmentInstanceId, QueryEdges>>);
 
 impl ExchangeQueries {
     /// Accepts a fragment of `query` with `edges`, which then counts as running until
@@ -150,7 +162,7 @@ impl ExchangeQueries {
             )
             .collect();
         let mut queries = self.lock();
-        let query_edges = queries.entry(query.query_hi()).or_default();
+        let query_edges = queries.entry(query).or_default();
         if let Some(end) = ends.iter().find(|end| query_edges.held.contains(end)) {
             let (role, node_id) = match end {
                 ExchangeEnd::Receiver(node_id) => ("reads", node_id),
@@ -166,27 +178,49 @@ impl ExchangeQueries {
         Ok(())
     }
 
-    /// A fragment of `query` accepted here finished, however it ended.
-    pub(crate) fn finished(&self, query: FragmentInstanceId) {
-        if let Some(edges) = self.lock().get_mut(&query.query_hi()) {
-            edges.running = edges.running.saturating_sub(1);
+    /// A fragment of `query` accepted here finished, however it ended. Returns whether the
+    /// engine is now owed the query's end: the query is over here and this was its last fragment
+    /// running.
+    pub(crate) fn finished(&self, query: FragmentInstanceId) -> bool {
+        let mut queries = self.lock();
+        let Some(edges) = queries.get_mut(&query) else {
+            return false;
+        };
+        edges.running = edges.running.saturating_sub(1);
+        let owed = edges.over && edges.running == 0;
+        if owed {
+            queries.remove(&query);
         }
+        owed
     }
 
     /// Whether a fragment of `query` accepted here has not finished.
     pub(crate) fn running(&self, query: FragmentInstanceId) -> bool {
         self.lock()
-            .get(&query.query_hi())
+            .get(&query)
             .is_some_and(|edges| edges.running > 0)
     }
 
-    /// Forgets `query`, which is over on this CN. Returns whether it had fragments on the
-    /// exchange here and had not ended yet: the engine is then owed its end.
-    pub(crate) fn end(&self, query: FragmentInstanceId) -> bool {
-        self.lock().remove(&query.query_hi()).is_some()
+    /// `query` is over on this CN. Returns when the engine is owed its end, or `None` if it had
+    /// no fragment on the exchange here or was over already. `abort` runs first, under the lock
+    /// [`finished`](Self::finished) takes: an end the last fragment owes can then only follow
+    /// what `abort` queued, and the engine drops an abort that follows the end.
+    pub(crate) fn end(&self, query: FragmentInstanceId, abort: impl FnOnce()) -> Option<EndOwed> {
+        let mut queries = self.lock();
+        let edges = queries.get_mut(&query)?;
+        if edges.over {
+            return None;
+        }
+        abort();
+        if edges.running == 0 {
+            queries.remove(&query);
+            return Some(EndOwed::Now);
+        }
+        edges.over = true;
+        Some(EndOwed::AfterItsFragments)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, QueryEdges>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<FragmentInstanceId, QueryEdges>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -298,24 +332,38 @@ mod tests {
     }
 
     #[test]
-    fn a_querys_number_is_the_same_for_all_its_instances_nonzero_and_44_bits() {
-        let number = |hi: u64, lo: i64| {
-            exchange_query_number(FragmentInstanceId::from_halves(hi as i64, lo))
+    fn a_querys_number_is_of_its_whole_id_the_same_on_every_cn_nonzero_and_44_bits() {
+        let number = |hi: u64, lo: u64| {
+            exchange_query_number(FragmentInstanceId::from_halves(hi as i64, lo as i64))
         };
-        let hi = 0x01a2_33c9_b718_7221;
-        assert_eq!(
-            number(hi, 0x6a),
-            number(hi, 0x70),
-            "instance ids differ only in lo"
+        let (hi, lo) = (0x01a2_33c9_b718_7221, 0x87e0_a4f6_4225_fd69);
+        assert_eq!(number(hi, lo), 0x73f_f535_eb61);
+        assert_ne!(
+            number(hi, lo),
+            number(hi, lo + 0x100),
+            "two queries of one millisecond differ only in lo"
         );
-        assert_ne!(number(hi, 0), number(hi + 1, 0));
-        // Every one of these folds to 0: the top 20 bits cancel the low 20.
-        for zero in [0, (1 << 44) | 1, (0xf_ffff << 44) | 0xf_ffff] {
-            assert_eq!(number(zero, 5), 1, "{zero:#x}");
+        assert_ne!(number(hi, lo), number(hi + 1, lo));
+        // Every one of these folds to 0: the halves cancel, or the top 20 bits the low 20.
+        for (hi, lo) in [
+            (0, 0),
+            (hi, hi),
+            ((1 << 44) | 1, 0),
+            (0xf_ffff << 44, 0xf_ffff),
+        ] {
+            assert_eq!(number(hi, lo), 1, "{hi:#x} {lo:#x}");
         }
-        for hi in [1, u64::MAX, 1 << 63, 0xdead_beef_0bad_f00d, hi] {
-            let number = number(hi, 0);
-            assert!((1..1 << 44).contains(&number), "{hi:#x} -> {number:#x}");
+        for (hi, lo) in [
+            (1, 0),
+            (u64::MAX, 0),
+            (0, 1 << 63),
+            (0xdead_beef_0bad_f00d, lo),
+        ] {
+            let number = number(hi, lo);
+            assert!(
+                (1..1 << 44).contains(&number),
+                "{hi:#x} {lo:#x} -> {number:#x}"
+            );
         }
     }
 
@@ -335,38 +383,58 @@ mod tests {
     fn a_query_holds_each_exchange_end_once_until_it_ends() {
         let queries = ExchangeQueries::default();
         let query = FragmentInstanceId::from_halves(7, 0);
-        let instance = |n| FragmentInstanceId::from_halves(7, n);
-        queries.accept(instance(1), &edges(&[], Some(2))).unwrap();
+        queries.accept(query, &edges(&[], Some(2))).unwrap();
         // The merge both reads exchange 2 and sends to exchange 4.
-        queries.accept(instance(2), &edges(&[2], Some(4))).unwrap();
-        let second_sender = queries
-            .accept(instance(3), &edges(&[], Some(2)))
-            .unwrap_err();
+        queries.accept(query, &edges(&[2], Some(4))).unwrap();
+        let second_sender = queries.accept(query, &edges(&[], Some(2))).unwrap_err();
         assert!(
             second_sender.contains("sends to exchange 2"),
             "{second_sender}"
         );
-        let second_receiver = queries.accept(instance(4), &edges(&[2], None)).unwrap_err();
+        let second_receiver = queries.accept(query, &edges(&[2], None)).unwrap_err();
         assert!(
             second_receiver.contains("reads exchange 2"),
             "{second_receiver}"
         );
         // Another query's exchange 2 is another exchange.
-        let other = FragmentInstanceId::from_halves(8, 0);
+        let other = FragmentInstanceId::from_halves(7, 8);
         queries.accept(other, &edges(&[2], None)).unwrap();
 
         assert!(queries.running(query));
-        queries.finished(instance(1));
+        assert!(!queries.finished(query));
         assert!(queries.running(query), "the merge still runs");
-        queries.finished(instance(2));
+        assert!(!queries.finished(query), "the query is not over");
         assert!(!queries.running(query));
+        assert!(queries.running(other));
 
-        assert!(queries.end(query), "the engine is owed the query's end");
-        assert!(!queries.end(query), "once");
-        assert!(queries.end(other));
-        assert!(
-            !queries.end(FragmentInstanceId::from_halves(9, 0)),
+        let end = |query| queries.end(query, || ());
+        assert_eq!(
+            end(query),
+            Some(EndOwed::Now),
+            "the engine is owed the query's end"
+        );
+        assert_eq!(end(query), None, "once");
+        assert_eq!(
+            end(FragmentInstanceId::from_halves(9, 0)),
+            None,
             "never here"
         );
+    }
+
+    #[test]
+    fn a_query_over_while_its_fragments_run_is_owed_its_end_by_the_last_to_finish() {
+        let queries = ExchangeQueries::default();
+        let query = FragmentInstanceId::from_halves(7, 0);
+        queries.accept(query, &edges(&[], Some(2))).unwrap();
+        queries.accept(query, &edges(&[2], Some(4))).unwrap();
+        let aborts = std::cell::Cell::new(0);
+        let end = || queries.end(query, || aborts.set(aborts.get() + 1));
+        assert_eq!(end(), Some(EndOwed::AfterItsFragments));
+        assert_eq!(end(), None, "over already");
+        assert_eq!(aborts.get(), 1, "aborted once");
+        assert!(!queries.finished(query), "the merge still runs");
+        assert!(queries.finished(query), "the last fragment owes the end");
+        assert!(!queries.finished(query), "once");
+        assert_eq!(end(), None, "and the query is gone");
     }
 }

@@ -12,9 +12,8 @@ const PURGED_QUERIES: usize = 4096;
 
 #[derive(Debug)]
 struct State {
-    /// How many runs each query has in flight, by [`FragmentInstanceId::query_hi`]. A query
-    /// with none has no entry.
-    running: HashMap<u64, usize>,
+    /// How many runs each query has in flight. A query with none has no entry.
+    running: HashMap<FragmentInstanceId, usize>,
     /// Queries purged here: a run of one that was still queued never starts.
     purged: RecentQueries<()>,
 }
@@ -40,7 +39,6 @@ impl RunningQuery {
     /// Records a run of `query` as in flight until the returned [`Run`] drops. Returns `None`
     /// when `query` was already purged: the run must then not start.
     pub(crate) fn begin(&self, query: Option<FragmentInstanceId>) -> Option<Run<'_>> {
-        let query = query.map(FragmentInstanceId::query_hi);
         let mut state = self.lock();
         if let Some(query) = query {
             if state.purged.get(query).is_some() {
@@ -67,15 +65,13 @@ impl RunningQuery {
 
     /// Records that `query` was purged: a run of it still queued never starts.
     pub(crate) fn purge(&self, query: FragmentInstanceId) {
-        self.lock()
-            .purged
-            .get_or_insert_with(query.query_hi(), || ());
+        self.lock().purged.get_or_insert_with(query, || ());
     }
 
     /// Whether a run of `query` is in flight.
     #[cfg(test)]
     pub(crate) fn is_running(&self, query: FragmentInstanceId) -> bool {
-        self.lock().running.contains_key(&query.query_hi())
+        self.lock().running.contains_key(&query)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -89,7 +85,7 @@ impl RunningQuery {
 #[derive(Debug)]
 pub(crate) struct Run<'a> {
     running: &'a RunningQuery,
-    query: Option<u64>,
+    query: Option<FragmentInstanceId>,
 }
 
 impl Drop for Run<'_> {
@@ -125,13 +121,11 @@ mod tests {
     #[test]
     fn a_queued_run_of_a_purged_query_never_starts() {
         let running = RunningQuery::default();
-        running.purge(FragmentInstanceId::from_halves(5, 0));
+        let purged = FragmentInstanceId::from_halves(5, 0);
+        running.purge(purged);
+        assert_eq!(running.run_as(Some(purged), || ()), None);
         assert_eq!(
-            running.run_as(Some(FragmentInstanceId::from_halves(5, 7)), || ()),
-            None
-        );
-        assert_eq!(
-            running.run_as(Some(FragmentInstanceId::from_halves(6, 7)), || 42),
+            running.run_as(Some(FragmentInstanceId::from_halves(5, 7)), || 42),
             Some(42)
         );
     }
@@ -141,12 +135,10 @@ mod tests {
         let running = RunningQuery::default();
         let (ours, theirs) = (
             FragmentInstanceId::from_halves(7, 1),
-            FragmentInstanceId::from_halves(8, 1),
+            FragmentInstanceId::from_halves(7, 2),
         );
         let receiver = running.begin(Some(ours)).unwrap();
-        let sender = running
-            .begin(Some(FragmentInstanceId::from_halves(7, 2)))
-            .unwrap();
+        let sender = running.begin(Some(ours)).unwrap();
         let other = running.begin(Some(theirs)).unwrap();
         drop(receiver);
         assert!(running.is_running(ours), "its sender still runs");

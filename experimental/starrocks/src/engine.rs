@@ -621,10 +621,11 @@ mod tests {
                 exchange: None,
             })
         };
-        engine.refuse_query(FragmentInstanceId::from_halves(90, 0));
-        let refused = run(FragmentInstanceId::from_halves(90, 5)).unwrap_err();
+        let purged = FragmentInstanceId::from_halves(90, 0);
+        engine.refuse_query(purged);
+        let refused = run(purged).unwrap_err();
         assert!(refused.contains("purged before it ran"), "{refused}");
-        let result = run(FragmentInstanceId::from_halves(91, 5))
+        let result = run(FragmentInstanceId::from_halves(90, 5))
             .expect("another query still runs")
             .expect("a result fragment returns rows");
         let rows: usize = result.batches.iter().map(RecordBatch::num_rows).sum();
