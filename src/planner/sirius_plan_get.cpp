@@ -39,6 +39,7 @@
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/local_storage.hpp"
+#include "exchange/fragment_edges.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_plan_bindings.hpp"
 #include "expression/ast/from_duckdb.hpp"
@@ -773,6 +774,11 @@ sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet&
       "declares %llu columns, plan requests %llu)",
       static_cast<unsigned long long>(binding.types.size()),
       static_cast<unsigned long long>(column_ids.size()));
+  }
+
+  if (binding.exchange) {
+    return sirius::exchange::make_fragment_source(
+      context, *catalog, bind->stream_id, op.EstimateCardinality(context));
   }
 
   auto view = std::make_shared<sirius::op::scan::bound_read_view const>(
