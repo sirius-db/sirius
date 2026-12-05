@@ -1453,6 +1453,43 @@ TEST_CASE("a hash PARTITION takes its waiting input batches in one task",
   CHECK(received == sent);
 }
 
+TEST_CASE("a hash PARTITION whose input still arrives waits for a full input group",
+          "[physical_partition][partition_input_group]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto* space  = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto producer   = std::make_shared<controllable_pipeline>(false);
+  auto const feed = [&](grouped_partition_fixture& f) {
+    f.router.get_port("default")->src_pipeline = producer;
+    for (auto const& values : std::vector<std::vector<int32_t>>{{1, 2}, {3, 4}, {5}}) {
+      f.input.add_data_batch(make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32));
+    }
+  };
+  SECTION("fewer bytes than a group stay queued until the producer finishes")
+  {
+    grouped_partition_fixture f(partition_spec{{0}});
+    feed(f);
+    CHECK_FALSE(f.router.get_next_task_input_data());
+    CHECK(f.input.total_size() == 3);
+    producer->finished.store(true);
+    auto input = f.router.get_next_task_input_data();
+    REQUIRE(input);
+    CHECK(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size() == 3);
+    CHECK(f.input.total_size() == 0);
+  }
+  SECTION("a PARTITION that keeps a single key's order takes a batch as it arrives")
+  {
+    partition_spec spec{{0}};
+    spec.preserve_input_order = true;
+    grouped_partition_fixture f(std::move(spec));
+    feed(f);
+    auto input = f.router.get_next_task_input_data();
+    REQUIRE(input);
+    CHECK(dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches().size() == 1);
+  }
+}
+
 TEST_CASE("a hash PARTITION sizes its input group for its output batches",
           "[physical_partition][partition_input_group]")
 {
