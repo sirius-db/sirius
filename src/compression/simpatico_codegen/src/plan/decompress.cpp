@@ -883,7 +883,11 @@ void DecodeWalk::materialize(NodeId nid)
       channels.push_back(std::move(terminal_entry(value, *channel->second)));
     }
   }
-  auto rep        = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  auto rep = reconstruct_decode_representation(node, names, std::move(channels), frame);
+  if (auto* const split = dynamic_cast<str_split_compressed_representation*>(rep.get())) {
+    store(key, split->release_strings(frame));
+    return;
+  }
   auto dictionary = dictionary_output_of(*rep, nid, /*owned=*/true);
   store(key, dictionary ? std::move(dictionary) : decode_leaf(*rep, nid));
 }
