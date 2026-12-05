@@ -1,0 +1,507 @@
+# name: test/sql/gpu/integer_sum_overflow.test
+# description: SUM and AVG over integer columns on the GPU never wrap around INT64 and equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/integer_sum_overflow.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# DuckDB accumulates SUM and AVG over INTEGER and BIGINT in 128 bits and returns HUGEINT for SUM, unless its
+# statistics prove that the total fits in INT64 (sum_no_overflow). The GPU sums in INT64 while that is provably
+# exact and over DECIMAL128 otherwise, and returns the exact HUGEINT, even past BIGINT.
+#
+# The C++ file compares the AVG columns with a relative tolerance of 1e-12 (all but the AVGs over allnull and
+# empty_t, which are NULL or have no rows) and every SUM exactly, because an AVG over a 128-bit sum can differ
+# from DuckDB in the last bits. Every AVG here is over integers (a column, or SUMs of one): one exact sum and one
+# division. With this data the two engines print the same text on a GB200 and on the CI runners, so the labels
+# compare the text exactly.
+#
+# The C++ file also compares result column types (require_same_result_types, and HUGEINT in the last case). A
+# .test file cannot compare types: those queries only have to run with both engines here.
+
+# ---- case: integer sum overflow - BIGINT SUM and AVG past INT64, grouped and ungrouped
+
+# The repro: ten rows of 4e18 sum to 4e19, past 2^63 - 1 = 9.22e18. The GPU used to return the INT64 wrap-around
+# 3106511852580896768 for SUM and 3.1e17 for AVG.
+statement ok
+CREATE TABLE big AS SELECT 4000000000000000000::BIGINT AS x, (i % 2)::INTEGER AS g FROM range(10) t(i);
+
+statement ok
+CHECKPOINT;
+
+# DuckDB's plan on the CPU has sum, not sum_no_overflow.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT SUM(x) FROM big
+----
+physical_plan	<REGEX>:.*sum\(.*
+
+query II
+EXPLAIN SELECT SUM(x) FROM big
+----
+physical_plan	<!REGEX>:.*sum_no_overflow.*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort big_1
+SELECT AVG(x) FROM big;
+----
+
+query II rowsort big_2
+SELECT g, AVG(x) FROM big GROUP BY g;
+----
+
+query I rowsort big_3
+SELECT SUM(x) FROM big;
+----
+
+query II rowsort big_4
+SELECT g, SUM(x) FROM big GROUP BY g;
+----
+
+# C++ compares only the column types of this query between the engines.
+statement ok
+SELECT g, SUM(x), AVG(x) FROM big GROUP BY g;
+
+endloop
+
+# ---- case: integer sum overflow - totals exactly at and just past INT64_MAX and INT64_MIN
+
+# 2^62 + (2^62 - 1) = INT64_MAX, and -2^62 - 2^62 = INT64_MIN: both still fit, but two rows of 2^62 already fail
+# the per-batch bound, so they are summed over DECIMAL128.
+statement ok
+CREATE TABLE at_max AS SELECT * FROM (VALUES (0, 4611686018427387904::BIGINT), (0, 4611686018427387903::BIGINT), (1, -4611686018427387904::BIGINT), (1, -4611686018427387904::BIGINT)) t(g, x);
+
+statement ok
+CREATE TABLE past_max AS SELECT * FROM (VALUES (0, 4611686018427387904::BIGINT), (0, 4611686018427387904::BIGINT)) t(g, x);
+
+statement ok
+CREATE TABLE past_min AS SELECT * FROM (VALUES (0, -4611686018427387904::BIGINT), (0, -4611686018427387904::BIGINT), (0, -1::BIGINT)) t(g, x);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort edge_1
+SELECT g, SUM(x) s FROM at_max GROUP BY g;
+----
+
+query I rowsort edge_2
+SELECT SUM(x) s FROM at_max WHERE g = 0;
+----
+
+query I rowsort edge_3
+SELECT SUM(x) s FROM at_max WHERE g = 1;
+----
+
+query II rowsort edge_4
+SELECT g, AVG(x) a FROM at_max GROUP BY g;
+----
+
+query I rowsort edge_5
+SELECT SUM(x) FROM past_max;
+----
+
+query II rowsort edge_6
+SELECT g, SUM(x) FROM past_max GROUP BY g;
+----
+
+query I rowsort edge_7
+SELECT SUM(x) FROM past_min;
+----
+
+query II rowsort edge_8
+SELECT g, SUM(x) FROM past_min GROUP BY g;
+----
+
+query I rowsort edge_9
+SELECT AVG(x) FROM past_max;
+----
+
+# FIRST before SUM also exercises the merge's output reordering with a HUGEINT result.
+query III rowsort edge_10
+SELECT g, first(g), SUM(x) FROM past_max GROUP BY g;
+----
+
+query II rowsort edge_11
+SELECT g, AVG(x) FROM past_min GROUP BY g;
+----
+
+endloop
+
+# ---- case: integer sum overflow - large values of both signs whose total fits
+
+# Alternating +-4e18: any prefix of three same-sign rows exceeds INT64, but each group's total is small. The GPU
+# sums over DECIMAL128 and returns the exact total.
+statement ok
+CREATE TABLE mixed AS SELECT (i % 3)::INTEGER g, CASE WHEN i % 2 = 0 THEN 4000000000000000000 ELSE -3999999999999999999 END::BIGINT x FROM range(3000) t(i);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mixed_1
+SELECT g, SUM(x) s FROM mixed GROUP BY g;
+----
+
+query I rowsort mixed_2
+SELECT SUM(x) s FROM mixed;
+----
+
+query III rowsort mixed_3
+SELECT g, AVG(x) a, SUM(x) s FROM mixed GROUP BY g;
+----
+
+query I rowsort mixed_4
+SELECT AVG(x) a FROM mixed;
+----
+
+# Grouping sets re-aggregate the partial sums for the coarser sets.
+query II rowsort mixed_5
+SELECT g, SUM(x) s FROM mixed GROUP BY ROLLUP(g);
+----
+
+endloop
+
+# ---- case: integer sum overflow - NULLs, all-NULL groups and empty input
+
+statement ok
+CREATE TABLE nulls AS SELECT (i % 3)::INTEGER g, CASE WHEN i % 3 = 2 THEN NULL ELSE 3000000000000000000 + i END::BIGINT x FROM range(9) t(i);
+
+statement ok
+CREATE TABLE allnull AS SELECT (i % 2)::INTEGER g, NULL::BIGINT x FROM range(10) t(i);
+
+statement ok
+CREATE TABLE empty_t (g INTEGER, x BIGINT);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Groups 0 and 1 hold three values of 3e18 (9e18 + small, within INT64); group 2 is all NULL.
+query III rowsort nulls_1
+SELECT g, SUM(x) s, COUNT(x) c FROM nulls GROUP BY g;
+----
+
+query II rowsort nulls_2
+SELECT g, AVG(x) a FROM nulls GROUP BY g;
+----
+
+query II rowsort nulls_3
+SELECT g, SUM(x) s FROM allnull GROUP BY g;
+----
+
+query II rowsort nulls_4
+SELECT SUM(x) s, AVG(x) a FROM allnull;
+----
+
+query II rowsort nulls_5
+SELECT SUM(x) s, AVG(x) a FROM empty_t;
+----
+
+query III rowsort nulls_6
+SELECT g, SUM(x) s, AVG(x) a FROM empty_t GROUP BY g;
+----
+
+# All three non-NULL groups together exceed INT64: NULLs are skipped, not counted as zero.
+query I rowsort nulls_7
+SELECT SUM(x) FROM nulls;
+----
+
+query I rowsort nulls_8
+SELECT AVG(x) a FROM nulls;
+----
+
+endloop
+
+# ---- case: integer sum overflow - narrower integer inputs match DuckDB
+
+statement ok
+CREATE TABLE narrow AS SELECT (i % 4)::INTEGER g, (2147483647 - i)::INTEGER i32, (-2147483648 + i)::INTEGER n32, (32767 - (i % 7))::SMALLINT i16, (-128 + (i % 5))::TINYINT i8, (4294967295 - i)::UINTEGER u32, (65535 - i % 3)::USMALLINT u16 FROM range(5000) t(i);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIIII rowsort narrow_1
+SELECT g, SUM(i32) a, SUM(n32) b, SUM(i16) c, SUM(i8) d, SUM(u32) e, SUM(u16) f FROM narrow GROUP BY g;
+----
+
+query IIIIII rowsort narrow_2
+SELECT SUM(i32) a, SUM(n32) b, SUM(i16) c, SUM(i8) d, SUM(u32) e, SUM(u16) f FROM narrow;
+----
+
+query IIIIII rowsort narrow_3
+SELECT g, AVG(i32) a, AVG(n32) b, AVG(i16) c, AVG(i8) d, AVG(u32) e FROM narrow GROUP BY g;
+----
+
+query IIIII rowsort narrow_4
+SELECT AVG(i32) a, AVG(n32) b, AVG(i16) c, AVG(i8) d, AVG(u32) e FROM narrow;
+----
+
+# C++ compares only the column types of this query between the engines.
+statement ok
+SELECT g, SUM(i32), SUM(i16), SUM(u32) FROM narrow GROUP BY g;
+
+endloop
+
+# ---- case: integer sum overflow - sums DuckDB proves fit keep the INT64 path
+
+# DuckDB's statistics bound 100000 rows of at most 999 well inside INT64 and plan sum_no_overflow, which the GPU
+# sums in INT64 exactly as before.
+statement ok
+CREATE TABLE small AS SELECT (i % 7)::INTEGER g, (i % 1000)::BIGINT x, (i % 1000)::INTEGER y FROM range(100000) t(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT g, SUM(x), SUM(y) FROM small GROUP BY g
+----
+physical_plan	<REGEX>:.*sum_no_overflow.*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort small_1
+SELECT g, SUM(x) s, SUM(y) t FROM small GROUP BY g;
+----
+
+query II rowsort small_2
+SELECT SUM(x) s, SUM(y) t FROM small;
+----
+
+query II rowsort small_3
+SELECT g, AVG(x) a FROM small GROUP BY g;
+----
+
+# C++ compares only the column types of this query between the engines.
+statement ok
+SELECT g, SUM(x), AVG(x) FROM small GROUP BY g;
+
+endloop
+
+# ---- case: integer sum overflow - ClickBench Q03 AVG(UserID) over several batches
+
+# The ClickBench Q03 shape: AVG over a BIGINT id averaging ~2.5e18 across enough rows to span several scan
+# batches, so the partial sums are merged. Every batch overflows INT64, so every partial is DECIMAL128. Q03's own
+# AVG(UserID) is rewritten to SUM / COUNT; both forms stay on the GPU.
+statement ok
+CREATE TABLE hits AS SELECT (2500000000000000000 + (hash(i) % 1000000000000000000)::BIGINT - 500000000000000000)::BIGINT AS UserID, (i % 16)::INTEGER AS CounterID FROM range(30000000) t(i);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort hits_1
+SELECT AVG(UserID) FROM hits;
+----
+
+query III rowsort hits_2
+SELECT CounterID, AVG(UserID) a, COUNT(*) c FROM hits GROUP BY CounterID;
+----
+
+query II rowsort hits_3
+SELECT CounterID, AVG(UserID) a FROM hits GROUP BY CounterID;
+----
+
+query I rowsort hits_4
+SELECT SUM(UserID) FROM hits;
+----
+
+endloop
+
+# ---- case: integer sum overflow - partials that fit per batch but not when merged
+
+# 4e11 per row: a batch of a few million rows stays far below INT64, so each batch sums in INT64, but 30M rows
+# reach 1.2e19 in magnitude, beyond the merge's 2^62 bound (and beyond what DuckDB's statistics can prove, so
+# these are not sum_no_overflow). Alternating signs keep every group's total of x small, while the merge still
+# widens.
+statement ok
+CREATE TABLE wide_merge AS SELECT (i % 5)::INTEGER g, CASE WHEN i % 2 = 0 THEN 400000000000 ELSE -399999999999 END::BIGINT x, 400000000000::BIGINT y FROM range(30000000) t(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT SUM(y) FROM wide_merge
+----
+physical_plan	<!REGEX>:.*sum_no_overflow.*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort merge_1
+SELECT g, SUM(x) s FROM wide_merge GROUP BY g;
+----
+
+query I rowsort merge_2
+SELECT SUM(x) s FROM wide_merge;
+----
+
+# A FIRST of the key carries the same row in both engines. After the SUM the partials are already in output
+# order, before it they are reordered; either way the SUM is narrowed.
+query III rowsort merge_3
+SELECT g, SUM(x) s, first(g) f FROM wide_merge GROUP BY g;
+----
+
+query III rowsort merge_4
+SELECT g, first(g) f, SUM(x) s FROM wide_merge GROUP BY g;
+----
+
+query II rowsort merge_5
+SELECT g, AVG(y) a FROM wide_merge GROUP BY g;
+----
+
+# y sums to 2.4e18 per group, which fits BIGINT, but 1.2e19 in total, which needs HUGEINT.
+query II rowsort merge_6
+SELECT g, SUM(y) s FROM wide_merge GROUP BY g;
+----
+
+query I rowsort merge_7
+SELECT SUM(y) FROM wide_merge;
+----
+
+endloop
+
+# ---- case: integer sum overflow - SUM and AVG over an inner SUM (a HUGEINT input)
+
+# Each inner group sums to 8e18, which fits BIGINT; the outer sum over HUGEINT reaches 3.2e19.
+statement ok
+CREATE TABLE inner_t AS SELECT (i % 4)::INTEGER g, 4000000000000000000::BIGINT x FROM range(8) r(i);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort inner_1
+SELECT AVG(s) FROM (SELECT g, SUM(x) s FROM inner_t GROUP BY g);
+----
+
+query I rowsort inner_2
+SELECT SUM(s) FROM (SELECT g, SUM(x) s FROM inner_t GROUP BY g);
+----
+
+query I rowsort inner_3
+SELECT SUM(s) FROM (SELECT g, SUM(x) s FROM inner_t GROUP BY g) WHERE g < 1;
+----
+
+endloop
+
+# ---- case: integer sum overflow - totals past BIGINT return HUGEINT with fallback disabled
+
+# The #2067 repro: one past INT64_MAX and one past INT64_MIN.
+statement ok
+CREATE TABLE wide_sum AS SELECT * FROM (VALUES (0, 9223372036854775807::BIGINT), (0, 1::BIGINT), (1, -9223372036854775807::BIGINT), (1, -2::BIGINT)) t(g, x);
+
+# The fuzzer's shape: twelve INT64_MIN and eleven INT64_MAX per key.
+statement ok
+CREATE TABLE extremes AS SELECT (i % 3)::INTEGER k, CASE WHEN i % 23 < 12 THEN -9223372036854775808 ELSE 9223372036854775807 END::BIGINT x FROM range(69) t(i);
+
+statement ok
+CHECKPOINT;
+
+# The C++ case turns the fallback off here and on again at its end. This file has it off since the header, and
+# keeps it off.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# The values of s that the C++ case asserts for the GPU result. Its HUGEINT type check cannot be written here.
+query II nosort
+SELECT g, SUM(x) s FROM wide_sum GROUP BY g ORDER BY g;
+----
+0	9223372036854775808
+1	-9223372036854775809
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort wide_1
+SELECT g, SUM(x) s FROM wide_sum GROUP BY g;
+----
+
+query I rowsort wide_2
+SELECT SUM(x) s FROM wide_sum WHERE g = 0;
+----
+
+query II rowsort wide_3
+SELECT k, SUM(x) s FROM extremes GROUP BY k;
+----
+
+query I rowsort wide_4
+SELECT SUM(x) s FROM extremes;
+----
+
+endloop
+
+# What this file must do to the execution counters, counted from its statements: 57
+# GPU executions with 57 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+57	57	0	0	0	0	0	0	0	0	0

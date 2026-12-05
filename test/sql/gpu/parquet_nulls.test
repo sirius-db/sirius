@@ -1,0 +1,1174 @@
+# name: test/sql/gpu/parquet_nulls.test
+# description: NULLs read by the GPU parquet reader (flat types, dictionary pages, row groups, NULL runs, FLBA decimals) equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/parquet_nulls.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# The parquet reader encodes nullability with definition levels, not with a validity bitmap, and
+# each nullable encoding path needs its own file:
+#   nulls      optional columns, wholly NULL and partially NULL, one of each per physical encoding:
+#              INT32, INT64, DOUBLE, FLOAT, BOOLEAN, BYTE_ARRAY, DATE (INT32), TIMESTAMP (INT64) and
+#              DECIMAL at the INT32 and INT64 widths
+#   dict_nulls dictionary-encoded column with NULL entries
+#   multi_rg   NULLs across row groups, ragged tail
+#   dense      OPTIONAL columns with no NULL (the baseline)
+#   runs       constant-valid run then all-NULL run; long NULL prefix then valid suffix
+#   flba_dec   FIXED_LEN_BYTE_ARRAY decimal with NULLs (reader-side filter pushdown is off)
+# The three parquet decimal widths are covered: precision <= 9 is INT32, <= 18 is INT64, > 18 is
+# FIXED_LEN_BYTE_ARRAY. Precision <= 4 is avoided: DuckDB stores it as INT16, which Sirius leaves to
+# the CPU for reasons that have nothing to do with NULLs.
+# Known gap: INT96 timestamps need a file from another writer; DuckDB writes the INT64 form only.
+#
+# The C++ fixtures write every file with a DuckDB that has no Sirius, and they assert the on-disk
+# encoding and the NULL population of the file from parquet_schema(), parquet_metadata() and the
+# decoded contents: every result check below compares the GPU with the CPU on the SAME file, so a
+# wrong file would leave both sides agreeing while proving nothing. Here the files are written and
+# checked once, on the CPU.
+statement ok
+SET gpu_execution = false;
+
+# ---------------------------------------------------------------------------------------------------
+# ParquetNullFixture: nulls.parquet. id is always valid; n_* are wholly NULL and p_* are partially
+# NULL (valid on even rows), one of each per type. A wholly-NULL column has every definition level 0
+# and may carry no value page; a partially-NULL column carries a per-row definition level stream
+# that must be zipped back against the values. BOOLEAN values are bit-packed, so the validity and
+# value bit streams are easy to misalign. The types are declared on the table: inferred from a bare
+# COPY (SELECT ...), range() gives BIGINT and a literal like 1.5 is DECIMAL.
+# ---------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE nt (
+  id      INTEGER,
+  n_int   INTEGER,
+  n_big   BIGINT,
+  n_dbl   DOUBLE,
+  n_flt   FLOAT,
+  n_dec32 DECIMAL(9,2),
+  n_dec64 DECIMAL(18,2),
+  n_date  DATE,
+  n_ts    TIMESTAMP,
+  n_bool  BOOLEAN,
+  n_str   VARCHAR,
+  p_int   INTEGER,
+  p_big   BIGINT,
+  p_dbl   DOUBLE,
+  p_flt   FLOAT,
+  p_dec32 DECIMAL(9,2),
+  p_dec64 DECIMAL(18,2),
+  p_date  DATE,
+  p_ts    TIMESTAMP,
+  p_bool  BOOLEAN,
+  p_str   VARCHAR);
+
+statement ok
+INSERT INTO nt SELECT
+  i,
+  NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+  CASE WHEN i % 2 = 0 THEN i END,
+  CASE WHEN i % 2 = 0 THEN i * 1000 END,
+  CASE WHEN i % 2 = 0 THEN i * 1.5 END,
+  CASE WHEN i % 2 = 0 THEN i * 0.25 END,
+  CASE WHEN i % 2 = 0 THEN i END,
+  CASE WHEN i % 2 = 0 THEN i END,
+  CASE WHEN i % 2 = 0 THEN DATE '2021-01-01' + CAST(i AS INTEGER) END,
+  CASE WHEN i % 2 = 0 THEN TIMESTAMP '2021-01-01 00:00:00' + INTERVAL (i) HOUR END,
+  CASE WHEN i % 2 = 0 THEN (i % 4 = 0) END,
+  CASE WHEN i % 2 = 0 THEN 'v' || CAST(i AS VARCHAR) END
+  FROM range(1, 17) AS t(i);
+
+statement ok
+COPY nt TO '{TEST_DIR}/parquet_nulls_nulls.parquet' (FORMAT PARQUET);
+
+# Every physical encoding that the file claims to exercise, so that a change in DuckDB's writer
+# cannot collapse two columns onto one path.
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_int' LIMIT 1
+----
+INT32
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_big' LIMIT 1
+----
+INT64
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_dbl' LIMIT 1
+----
+DOUBLE
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_flt' LIMIT 1
+----
+FLOAT
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_dec32' LIMIT 1
+----
+INT32
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_dec64' LIMIT 1
+----
+INT64
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_date' LIMIT 1
+----
+INT32
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_ts' LIMIT 1
+----
+INT64
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_bool' LIMIT 1
+----
+BOOLEAN
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_str' LIMIT 1
+----
+BYTE_ARRAY
+
+# A physical type alone is ambiguous (INT32 is INTEGER, DATE and a narrow DECIMAL), so the
+# annotations too. The C++ helper asserts precision and scale for the decimals only; the regex
+# accepts any value in the cells that it does not read.
+query III
+SELECT converted_type, precision, scale FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_date' AND num_children IS NULL LIMIT 1
+----
+DATE	<REGEX>:.*	<REGEX>:.*
+
+query III
+SELECT converted_type, precision, scale FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_ts' AND num_children IS NULL LIMIT 1
+----
+TIMESTAMP_MICROS	<REGEX>:.*	<REGEX>:.*
+
+query III
+SELECT converted_type, precision, scale FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_str' AND num_children IS NULL LIMIT 1
+----
+UTF8	<REGEX>:.*	<REGEX>:.*
+
+query III
+SELECT converted_type, precision, scale FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_dec32' AND num_children IS NULL LIMIT 1
+----
+DECIMAL	9	2
+
+query III
+SELECT converted_type, precision, scale FROM parquet_schema('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE name = 'p_dec64' AND num_children IS NULL LIMIT 1
+----
+DECIMAL	18	2
+
+# 16 rows; every n_* wholly NULL, every p_* valid on the 8 even ids. For each column, first the
+# statistics of the file (NULL count, values), then the decoded contents (rows, non-NULL rows).
+foreach col n_int n_big n_dbl n_flt n_dec32 n_dec64 n_date n_ts n_bool n_str
+
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE path_in_schema = '{col}'
+----
+16	16
+
+query II
+SELECT COUNT(*), COUNT({col}) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+16	0
+
+endloop
+
+foreach col p_int p_big p_dbl p_flt p_dec32 p_dec64 p_date p_ts p_bool p_str
+
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE path_in_schema = '{col}'
+----
+8	16
+
+query II
+SELECT COUNT(*), COUNT({col}) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+16	8
+
+endloop
+
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE path_in_schema = 'id'
+----
+0	16
+
+query II
+SELECT COUNT(*), COUNT(id) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+16	16
+
+# ---------------------------------------------------------------------------------------------------
+# ParquetDictNullFixture: dict_nulls.parquet. DuckDB dictionary-encodes low-cardinality string
+# columns. The encoding is named PLAIN_DICTIONARY under parquet V1 and RLE_DICTIONARY under V2, and
+# the list has one entry per data page, so the check is for the part DICTIONARY: it fails if the
+# column falls back to PLAIN.
+# ---------------------------------------------------------------------------------------------------
+statement ok
+COPY (
+  SELECT
+    i AS id,
+    CASE
+      WHEN i % 3 = 0 THEN NULL
+      WHEN i % 3 = 1 THEN 'alpha'
+      ELSE 'beta'
+    END AS cat,
+    CASE WHEN i % 5 = 0 THEN NULL ELSE i * 10 END AS val
+  FROM range(1, 31) AS t(i)
+) TO '{TEST_DIR}/parquet_nulls_dict_nulls.parquet' (FORMAT PARQUET);
+
+query I
+SELECT CAST(encodings AS VARCHAR) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_dict_nulls.parquet') WHERE path_in_schema = 'cat' LIMIT 1
+----
+<REGEX>:.*DICTIONARY.*
+
+# 30 rows: cat is NULL on the 10 multiples of 3, val on the 6 multiples of 5.
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_dict_nulls.parquet') WHERE path_in_schema = 'cat'
+----
+10	30
+
+query II
+SELECT COUNT(*), COUNT(cat) FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet')
+----
+30	20
+
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_dict_nulls.parquet') WHERE path_in_schema = 'val'
+----
+6	30
+
+query II
+SELECT COUNT(*), COUNT(val) FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet')
+----
+30	24
+
+# ---------------------------------------------------------------------------------------------------
+# ParquetMultiRowGroupFixture: multi_rg.parquet. 4 * 2048 + 203 = 8395 rows with ROW_GROUP_SIZE 2048
+# give four full row groups and a ragged tail of 203 rows; 203 is not a multiple of 8 (the
+# granularity of a validity mask word), where off-by-one errors in the last partial word show up.
+# ORDER BY, not incidental ordering: every claim about WHICH rows land in WHICH row group depends on
+# the order. part is NULL on the multiples of 7, not 4: 2048 is a multiple of 4, so a period of 4
+# would give every group the same mask and a decoder that reuses the mask of the first group would
+# pass; 7 is co-prime with 2048, so each group starts at another phase and holds another number of
+# NULLs.
+# ---------------------------------------------------------------------------------------------------
+statement ok
+COPY (
+  SELECT
+    CAST(i AS INTEGER) AS id,
+    CAST(NULL AS INTEGER) AS n_int,
+    CAST(CASE WHEN i % 7 <> 0 THEN i ELSE NULL END AS INTEGER) AS part
+  FROM range(1, 8396) AS t(i)
+  ORDER BY i
+) TO '{TEST_DIR}/parquet_nulls_multi_rg.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+
+# The exact layout, not just a count: the ragged-tail check targets rows by id, which isolates the
+# last group only if the split is as claimed.
+query I
+SELECT row_group_num_rows FROM parquet_metadata('{TEST_DIR}/parquet_nulls_multi_rg.parquet') GROUP BY row_group_id, row_group_num_rows ORDER BY row_group_id
+----
+2048
+2048
+2048
+2048
+203
+
+# 8395 rows; part is NULL on the 1199 multiples of 7 in [1, 8395].
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE path_in_schema = 'n_int'
+----
+8395	8395
+
+query II
+SELECT COUNT(*), COUNT(n_int) FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet')
+----
+8395	0
+
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE path_in_schema = 'part'
+----
+1199	8395
+
+query II
+SELECT COUNT(*), COUNT(part) FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet')
+----
+8395	7196
+
+# The NULL count per row group, in order, pins the row-to-group mapping. The counts differ between
+# groups because the period does not divide the group size: that is what makes a reused mask
+# detectable.
+query I
+SELECT stats_null_count FROM parquet_metadata('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE path_in_schema = 'part' ORDER BY row_group_id
+----
+292
+293
+292
+293
+29
+
+query I
+SELECT stats_null_count FROM parquet_metadata('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE path_in_schema = 'n_int' ORDER BY row_group_id
+----
+2048
+2048
+2048
+2048
+203
+
+# ---------------------------------------------------------------------------------------------------
+# ParquetDenseColFixture: dense.parquet. OPTIONAL columns that hold no NULL at all: every definition
+# level is 1 and the reader must give an all-valid column, not invent NULLs. This is the shape of
+# most real data. Statistics propagation is off while the file is written: DuckDB v2 otherwise
+# infers REQUIRED columns from the absence of NULLs.
+# ---------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE dense (id INTEGER, val INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO dense SELECT i, i * 2, 'str_' || CAST(i AS VARCHAR) FROM range(1, 33) AS t(i);
+
+# disabled_optimizers belongs to the whole database, and Sirius publishes its optimizer mask in it
+# when it loads. The C++ fixture sets and resets it in a DuckDB without Sirius. In this one database
+# a RESET would drop the mask for the GPU queries of the rest of the file, so the value from before
+# goes back (SET x = <old>) in place of the fixture's RESET.
+statement ok
+SET VARIABLE optimizers_before_dense = current_setting('disabled_optimizers');
+
+statement ok
+SET disabled_optimizers = 'statistics_propagation';
+
+statement ok
+COPY dense TO '{TEST_DIR}/parquet_nulls_dense.parquet' (FORMAT PARQUET);
+
+statement ok
+SET disabled_optimizers = getvariable('optimizers_before_dense');
+
+query I
+SELECT current_setting('disabled_optimizers') = getvariable('optimizers_before_dense')
+----
+true
+
+# What DuckDB wrote: OPTIONAL, with no NULL present.
+query I
+SELECT repetition_type FROM parquet_schema('{TEST_DIR}/parquet_nulls_dense.parquet') WHERE name = 'id' AND num_children IS NULL LIMIT 1
+----
+OPTIONAL
+
+query I
+SELECT repetition_type FROM parquet_schema('{TEST_DIR}/parquet_nulls_dense.parquet') WHERE name = 'val' AND num_children IS NULL LIMIT 1
+----
+OPTIONAL
+
+query I
+SELECT repetition_type FROM parquet_schema('{TEST_DIR}/parquet_nulls_dense.parquet') WHERE name = 's' AND num_children IS NULL LIMIT 1
+----
+OPTIONAL
+
+foreach col id val s
+
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_dense.parquet') WHERE path_in_schema = '{col}'
+----
+0	32
+
+query II
+SELECT COUNT(*), COUNT({col}) FROM read_parquet('{TEST_DIR}/parquet_nulls_dense.parquet')
+----
+32	32
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------
+# ParquetNullRunFixture: runs.parquet. The run layouts of allnull_scan, for the parquet reader. Both
+# columns hold long single-valued runs, where a reader may take a constant/RLE fast path and mask
+# the wrong side: c_run is the constant 7 on the first 500 rows and NULL after; c_pre is NULL on the
+# first 7000 rows and valid after. The runs are contiguous only if the rows are written in order.
+# ---------------------------------------------------------------------------------------------------
+statement ok
+COPY (
+  SELECT
+    i AS id,
+    CASE WHEN i < 500 THEN 7 ELSE NULL END AS c_run,
+    CASE WHEN i >= 7000 THEN i ELSE NULL END AS c_pre
+  FROM range(8000) AS t(i)
+  ORDER BY i
+) TO '{TEST_DIR}/parquet_nulls_runs.parquet' (FORMAT PARQUET);
+
+# 8000 rows (ids 0..7999): c_run is valid on the first 500, c_pre on the last 1000.
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_runs.parquet') WHERE path_in_schema = 'c_run'
+----
+7500	8000
+
+query II
+SELECT COUNT(*), COUNT(c_run) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet')
+----
+8000	500
+
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_runs.parquet') WHERE path_in_schema = 'c_pre'
+----
+7000	8000
+
+query II
+SELECT COUNT(*), COUNT(c_pre) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet')
+----
+8000	1000
+
+# ---------------------------------------------------------------------------------------------------
+# ParquetFlbaDecimalNullFixture: flba_dec.parquet. DuckDB picks the physical type of a decimal by
+# precision; DECIMAL(38,4) forces FIXED_LEN_BYTE_ARRAY. Sirius turns off reader-side row-group
+# filter pushdown when an FLBA / BYTE_ARRAY decimal is among the scanned columns (cudf's statistics
+# filter cannot compare a fixed_point scalar with those statistics) and applies the filter after
+# the decode (parquet_gpu_ingestible.cpp). The DECIMAL annotation, not FLBA alone, is what that
+# branch keys off.
+# ---------------------------------------------------------------------------------------------------
+statement ok
+COPY (
+  SELECT
+    i AS id,
+    CASE WHEN i % 3 <> 0 THEN CAST(i AS DECIMAL(38,4)) ELSE NULL END AS big_dec,
+    CAST(NULL AS DECIMAL(38,4)) AS n_big_dec
+  FROM range(1, 41) AS t(i)
+) TO '{TEST_DIR}/parquet_nulls_flba_dec.parquet' (FORMAT PARQUET);
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE name = 'big_dec' LIMIT 1
+----
+FIXED_LEN_BYTE_ARRAY
+
+query I
+SELECT type FROM parquet_schema('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE name = 'n_big_dec' LIMIT 1
+----
+FIXED_LEN_BYTE_ARRAY
+
+query III
+SELECT converted_type, precision, scale FROM parquet_schema('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE name = 'big_dec' AND num_children IS NULL LIMIT 1
+----
+DECIMAL	38	4
+
+query III
+SELECT converted_type, precision, scale FROM parquet_schema('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE name = 'n_big_dec' AND num_children IS NULL LIMIT 1
+----
+DECIMAL	38	4
+
+# 40 rows; big_dec is NULL on the 13 multiples of 3 in [1, 40].
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE path_in_schema = 'big_dec'
+----
+13	40
+
+query II
+SELECT COUNT(*), COUNT(big_dec) FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet')
+----
+40	27
+
+query II
+SELECT SUM(stats_null_count), SUM(num_values) FROM parquet_metadata('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE path_in_schema = 'n_big_dec'
+----
+40	40
+
+query II
+SELECT COUNT(*), COUNT(n_big_dec) FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet')
+----
+40	0
+
+# ===================================================================================================
+# Wholly-NULL columns
+# ===================================================================================================
+
+# ---- case: parquet nulls — wholly-NULL column projection preserves NULLs
+
+# Every typed NULL column must come back as NULL on the GPU, not as sentinel or garbage values.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIIIIIIII rowsort wn_proj_1
+SELECT id, n_int, n_big, n_dbl, n_flt, n_dec32, n_dec64, n_date, n_ts, n_bool, n_str FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — COUNT(*) vs COUNT(col) on wholly-NULL columns
+
+# COUNT(*) is 16; every COUNT(n_*) is 0 because all values are NULL.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIIIIIIII rowsort wn_count_1
+SELECT COUNT(*), COUNT(n_int), COUNT(n_big), COUNT(n_dbl), COUNT(n_flt), COUNT(n_dec32), COUNT(n_dec64), COUNT(n_date), COUNT(n_ts), COUNT(n_bool), COUNT(n_str) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — aggregates skip NULLs on wholly-NULL columns
+
+# SUM/MIN/MAX over a wholly-NULL column must return NULL, not 0 or a sentinel.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort wn_agg_1
+SELECT SUM(n_int), MIN(n_int), MAX(n_int) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query III rowsort wn_agg_2
+SELECT SUM(n_dec32), MIN(n_dec32), MAX(n_dec32) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query III rowsort wn_agg_3
+SELECT SUM(n_dec64), MIN(n_dec64), MAX(n_dec64) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query IIII rowsort wn_agg_4
+SELECT MIN(n_date), MAX(n_date), MIN(n_ts), MAX(n_ts) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — IS NULL / IS NOT NULL on wholly-NULL column
+
+# Every row is NULL: IS NULL keeps all 16 rows, IS NOT NULL keeps none.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort wn_isnull_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE n_int IS NULL
+----
+
+query I rowsort wn_isnull_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE n_int IS NOT NULL
+----
+
+query I rowsort wn_isnull_3
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE n_date IS NULL
+----
+
+query I rowsort wn_isnull_4
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE n_bool IS NULL
+----
+
+query I rowsort wn_isnull_5
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE n_str IS NULL ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet nulls — column-pruned scan projecting only a wholly-NULL column
+
+# A wholly-NULL column selected ON ITS OWN. Every other case keeps `id` or aggregates over the full
+# schema, which can mask a column-pruning bug: an error in leaf selection or column-name plumbing
+# shows up only when the NULL column is the sole projected column.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort wn_alone_1
+SELECT n_int FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query I rowsort wn_alone_2
+SELECT n_str FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query I rowsort wn_alone_3
+SELECT n_dec32 FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query I rowsort wn_alone_4
+SELECT n_dec64 FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query I rowsort wn_alone_5
+SELECT n_bool FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query I rowsort wn_alone_6
+SELECT n_ts FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — column-pruned scan projecting only a partially-NULL column
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort pn_alone_1
+SELECT p_int FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query I rowsort pn_alone_2
+SELECT p_str FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query I rowsort pn_alone_3
+SELECT p_bool FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ===================================================================================================
+# Partially-NULL columns (per-row definition levels, every type)
+# ===================================================================================================
+
+# ---- case: parquet nulls — partially-NULL columns keep their valid rows across all types
+
+# Each p_* column is valid only on even ids. A definition-level decode bug for any one type shows up
+# as a wrong value or a wrongly-placed NULL here.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIIIIIIII rowsort pn_proj_1
+SELECT id, p_int, p_big, p_dbl, p_flt, p_dec32, p_dec64, p_date, p_ts, p_bool, p_str FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — aggregates over partially-NULL columns across all types
+
+# COUNT must be 8 (the even ids in [1,16]) for every partially-NULL column.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIIIIIIII rowsort pn_agg_1
+SELECT COUNT(p_int), COUNT(p_big), COUNT(p_dbl), COUNT(p_flt), COUNT(p_dec32), COUNT(p_dec64), COUNT(p_date), COUNT(p_ts), COUNT(p_bool), COUNT(p_str) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query III rowsort pn_agg_2
+SELECT SUM(p_int), MIN(p_int), MAX(p_int) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query III rowsort pn_agg_3
+SELECT SUM(p_big), MIN(p_big), MAX(p_big) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query III rowsort pn_agg_4
+SELECT SUM(p_dec32), MIN(p_dec32), MAX(p_dec32) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query III rowsort pn_agg_5
+SELECT SUM(p_dec64), MIN(p_dec64), MAX(p_dec64) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query IIII rowsort pn_agg_6
+SELECT MIN(p_date), MAX(p_date), MIN(p_ts), MAX(p_ts) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query II rowsort pn_agg_7
+SELECT MIN(p_str), MAX(p_str) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — floating-point aggregates over partially-NULL columns
+
+# The order of a floating-point sum differs between the GPU reduction and the serial CPU sum, so the
+# C++ test compares the two sums of the first query with a relative tolerance of 1e-6. Here that query
+# rounds them: SUM(p_dbl) (108) to 5 decimals, SUM(p_flt) (18) to 6.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort pn_float_1
+SELECT round(SUM(p_dbl), 5), round(SUM(p_flt), 6) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query IIII rowsort pn_float_2
+SELECT MIN(p_dbl), MAX(p_dbl), MIN(p_flt), MAX(p_flt) FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — IS NULL / IS NOT NULL across partially-NULL types
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort pn_isnull_1
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_int IS NULL ORDER BY id
+----
+
+query I rowsort pn_isnull_2
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_int IS NOT NULL ORDER BY id
+----
+
+query I rowsort pn_isnull_3
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_dec32 IS NOT NULL ORDER BY id
+----
+
+query I rowsort pn_isnull_4
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_dec64 IS NOT NULL ORDER BY id
+----
+
+query I rowsort pn_isnull_5
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_date IS NOT NULL ORDER BY id
+----
+
+query I rowsort pn_isnull_6
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_ts IS NOT NULL ORDER BY id
+----
+
+query I rowsort pn_isnull_7
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_str IS NOT NULL ORDER BY id
+----
+
+# BOOLEAN is bit-packed: a misalignment of validity and value bits shows up as rows that move
+# between the NULL and the non-NULL set.
+query II rowsort pn_isnull_8
+SELECT id, p_bool FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_bool IS NOT NULL ORDER BY id
+----
+
+query I rowsort pn_isnull_9
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet') WHERE p_bool ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet nulls — COALESCE on partially-NULL column
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort pn_coalesce_1
+SELECT id, COALESCE(p_int, -1) AS v FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+query II rowsort pn_coalesce_2
+SELECT id, COALESCE(p_str, 'none') AS v FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — CASE expression over partially-NULL column
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort pn_case_1
+SELECT id, CASE WHEN p_int IS NULL THEN 0 ELSE p_int END AS v FROM read_parquet('{TEST_DIR}/parquet_nulls_nulls.parquet')
+----
+
+endloop
+
+# ===================================================================================================
+# Dictionary-encoded column with NULLs
+# ===================================================================================================
+
+# ---- case: parquet nulls — dictionary-encoded string column with nulls projection
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort dict_proj_1
+SELECT id, cat FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — IS NULL on dictionary-encoded column
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort dict_isnull_1
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet') WHERE cat IS NULL
+----
+
+query I rowsort dict_isnull_2
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet') WHERE cat IS NULL ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet nulls — GROUP BY dictionary-encoded column with nulls
+
+# The NULL group key must form its own group (SQL NULL semantics for GROUP BY).
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort dict_group_1
+SELECT cat, COUNT(*), SUM(val) FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet') GROUP BY cat
+----
+
+endloop
+
+# ---- case: parquet nulls — numeric column with nulls aggregates
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIII rowsort dict_agg_1
+SELECT COUNT(*), COUNT(val), SUM(val), MIN(val), MAX(val) FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — filter on nullable numeric column
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort dict_filter_1
+SELECT id, val FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet') WHERE val > 50 ORDER BY id
+----
+
+# A comparison with NULL in the predicate: val = NULL must return false, not true.
+query I rowsort dict_filter_2
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_dict_nulls.parquet') WHERE val IS NOT DISTINCT FROM NULL ORDER BY id
+----
+
+endloop
+
+# ===================================================================================================
+# Several row groups with NULLs
+# ===================================================================================================
+
+# ---- case: parquet nulls — wholly-NULL column across multiple row groups
+
+# COUNT(n_int) must be 0 across every row group; SUM must be NULL. Aggregated, not row by row: the
+# file is large on purpose and a full row comparison would test nothing that the counts do not pin.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort mrg_wn_1
+SELECT COUNT(*), COUNT(n_int), SUM(n_int) FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet')
+----
+
+query I rowsort mrg_wn_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE n_int IS NULL
+----
+
+query I rowsort mrg_wn_3
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE n_int IS NOT NULL
+----
+
+endloop
+
+# ---- case: parquet nulls — partially-NULL column across multiple row groups
+
+# `part` is NULL on the rows with id % 7 = 0; a row group boundary must not corrupt the validity
+# mask of the adjacent rows.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort mrg_pn_1
+SELECT COUNT(*), COUNT(part), SUM(part) FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet')
+----
+
+query I rowsort mrg_pn_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE part IS NULL
+----
+
+query I rowsort mrg_pn_3
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE part IS NOT NULL
+----
+
+# Row level, at every group boundary. The aggregates above cannot see a validity mask shifted
+# across a boundary: the NULL count stays 1199 and a shift that swaps which ids are masked can keep
+# the SUM. Only (id, value) pairs in order catch that. The C++ loop over the boundaries 2048, 4096
+# and 6144 builds the bounds boundary - 8 and boundary + 8; a loop variable cannot give both, so the
+# three queries are written out with the text that the C++ test sends.
+query II nosort mrg_pn_4
+SELECT id, part FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE id BETWEEN 2040 AND 2056 ORDER BY id
+----
+
+query II nosort mrg_pn_5
+SELECT id, part FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE id BETWEEN 4088 AND 4104 ORDER BY id
+----
+
+query II nosort mrg_pn_6
+SELECT id, part FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE id BETWEEN 6136 AND 6152 ORDER BY id
+----
+
+# The ragged tail.
+query II nosort mrg_pn_7
+SELECT id, part FROM read_parquet('{TEST_DIR}/parquet_nulls_multi_rg.parquet') WHERE id > 8192 ORDER BY id
+----
+
+endloop
+
+# ===================================================================================================
+# Dense (zero-NULL) columns, the baseline
+# ===================================================================================================
+
+# ---- case: parquet nulls — dense zero-NULL columns produce no spurious NULLs
+
+# Every definition level is 1; the reader must not synthesize any NULL. IS NULL must return no rows.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort dense_1
+SELECT id, val, s FROM read_parquet('{TEST_DIR}/parquet_nulls_dense.parquet')
+----
+
+query III rowsort dense_2
+SELECT COUNT(*), COUNT(val), COUNT(s) FROM read_parquet('{TEST_DIR}/parquet_nulls_dense.parquet')
+----
+
+query I rowsort dense_3
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_dense.parquet') WHERE val IS NULL
+----
+
+query I rowsort dense_4
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_dense.parquet') WHERE s IS NULL
+----
+
+endloop
+
+# ===================================================================================================
+# Run-shaped NULL layouts
+# ===================================================================================================
+
+# ---- case: parquet nulls — constant-valid run followed by an all-NULL run
+
+# c_run is 7 for ids [0,500) and NULL after. If the constant valid run were wrongly masked,
+# COUNT(c_run) / SUM(c_run) would drop below 500 / 3500.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIII rowsort run_valid_1
+SELECT COUNT(*), COUNT(c_run), SUM(c_run), MIN(c_run), MAX(c_run) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet')
+----
+
+query I rowsort run_valid_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet') WHERE c_run IS NOT NULL
+----
+
+query I rowsort run_valid_3
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet') WHERE c_run IS NULL
+----
+
+# c_run is the CONSTANT 7, so ANY corruption of its validity mask that keeps the count also keeps
+# COUNT, SUM, MIN and MAX. A window around the transition would catch a shift at that one point
+# only, so every row is compared, in order.
+query II nosort run_valid_4
+SELECT id, c_run FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet') ORDER BY id
+----
+
+# The valid set stated outright, so a corruption that is symmetric across the comparison still fails.
+query I nosort run_valid_5
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet') WHERE c_run IS NOT NULL ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet nulls — long NULL prefix followed by a valid suffix
+
+# c_pre is NULL for ids [0,7000) and valid after. COUNT(c_pre) = 1000 and the SUM over [7000,8000)
+# hold only if the trailing valid rows were not masked.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIII rowsort run_prefix_1
+SELECT COUNT(*), COUNT(c_pre), SUM(c_pre), MIN(c_pre), MAX(c_pre) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet')
+----
+
+query I rowsort run_prefix_2
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet') WHERE c_pre IS NOT NULL
+----
+
+# As for c_run, though the payload of c_pre varies, so SUM would catch some shifts; every row is
+# compared regardless.
+query II nosort run_prefix_3
+SELECT id, c_pre FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet') ORDER BY id
+----
+
+query I nosort run_prefix_4
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet') WHERE c_pre IS NOT NULL ORDER BY id
+----
+
+endloop
+
+# ---- case: parquet nulls — run-shaped columns projected alone
+
+# Column-pruned: the run column is the only projected column.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort run_alone_1
+SELECT COUNT(c_run) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet')
+----
+
+query I rowsort run_alone_2
+SELECT COUNT(c_pre) FROM read_parquet('{TEST_DIR}/parquet_nulls_runs.parquet')
+----
+
+endloop
+
+# ===================================================================================================
+# FLBA / BYTE_ARRAY decimal with NULLs
+# ===================================================================================================
+
+# ---- case: parquet nulls — FLBA decimal projection preserves NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort flba_proj_1
+SELECT id, big_dec, n_big_dec FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet')
+----
+
+query III rowsort flba_proj_2
+SELECT COUNT(*), COUNT(big_dec), COUNT(n_big_dec) FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — FLBA decimal aggregates skip NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort flba_agg_1
+SELECT SUM(big_dec), MIN(big_dec), MAX(big_dec) FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet')
+----
+
+# Wholly-NULL FLBA decimal: SUM/MIN/MAX must all be NULL.
+query III rowsort flba_agg_2
+SELECT SUM(n_big_dec), MIN(n_big_dec), MAX(n_big_dec) FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet')
+----
+
+endloop
+
+# ---- case: parquet nulls — filter on FLBA decimal with NULLs (post-decode path)
+
+# Filters over an FLBA decimal take the post-decode path, because Sirius turns off reader-side
+# row-group pushdown when such a column is scanned. The comparison must exclude the NULL rows
+# (three-valued logic), not compare them as sentinel values.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort flba_filter_1
+SELECT id, big_dec FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE big_dec > 20 ORDER BY id
+----
+
+query I rowsort flba_filter_2
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE big_dec IS NULL ORDER BY id
+----
+
+query I rowsort flba_filter_3
+SELECT id FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE big_dec IS NOT NULL ORDER BY id
+----
+
+# A comparison against NULL rows must give no match, not a sentinel hit.
+query I rowsort flba_filter_4
+SELECT COUNT(*) FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet') WHERE n_big_dec > 0
+----
+
+endloop
+
+# ---- case: parquet nulls — FLBA decimal projected alone
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort flba_alone_1
+SELECT big_dec FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet')
+----
+
+query I rowsort flba_alone_2
+SELECT n_big_dec FROM read_parquet('{TEST_DIR}/parquet_nulls_flba_dec.parquet')
+----
+
+endloop
+
+# What this file must do to the execution counters, counted from its statements: 84
+# GPU executions with 84 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+84	84	0	0	0	0	0	0	0	0	0

@@ -1,0 +1,445 @@
+# name: test/sql/gpu/distinct_aggregate_fallback.test
+# description: DISTINCT aggregates the GPU does not support are refused at plan time and left to DuckDB; COUNT(DISTINCT) runs on the GPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/distinct_aggregate_fallback.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# The GPU aggregates support DISTINCT only in COUNT, and ungrouped COUNT(DISTINCT) only on a single
+# column. The other DISTINCT aggregates must fall back to the CPU at plan time and return DuckDB's
+# rows. With the fallback disabled they must fail at plan time.
+
+# Every value of v and s repeats, so DISTINCT changes SUM, AVG and COUNT (create_distinct_table in the
+# C++ file, used by the first five cases).
+statement ok
+CREATE TABLE da_t AS SELECT (i % 3)::INTEGER g, (i % 5)::INTEGER v, (i * 7)::BIGINT w, 's' || (i % 4) s FROM range(60) r(i);
+
+# The table of "ungrouped COUNT(DISTINCT) merges sets across batches".
+statement ok
+CREATE TABLE da_big AS SELECT (i % 1000)::INTEGER v, CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 333)::BIGINT END n FROM range(300000) r(i);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: distinct aggregates - unsupported grouped DISTINCT aggregates fall back and match the CPU
+
+# SUM(DISTINCT)
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT g, sum(DISTINCT v) s FROM da_t GROUP BY g;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fbg_1
+SELECT g, sum(DISTINCT v) s FROM da_t GROUP BY g;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fbg_1
+SELECT g, sum(DISTINCT v) s FROM da_t GROUP BY g;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# SUM(DISTINCT) with a FILTER clause
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT g, sum(DISTINCT v) FILTER (WHERE v < 2) s FROM da_t GROUP BY g;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fbg_2
+SELECT g, sum(DISTINCT v) FILTER (WHERE v < 2) s FROM da_t GROUP BY g;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fbg_2
+SELECT g, sum(DISTINCT v) FILTER (WHERE v < 2) s FROM da_t GROUP BY g;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# Multi-column COUNT(DISTINCT) with a FILTER clause. The FILTER mask would need a NULL STRUCT, which
+# the GPU evaluator cannot build.
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT g, count(DISTINCT (v, s)) FILTER (WHERE v < 2) c FROM da_t GROUP BY g;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fbg_3
+SELECT g, count(DISTINCT (v, s)) FILTER (WHERE v < 2) c FROM da_t GROUP BY g;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fbg_3
+SELECT g, count(DISTINCT (v, s)) FILTER (WHERE v < 2) c FROM da_t GROUP BY g;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# SUM(DISTINCT) and AVG(DISTINCT) next to COUNT(DISTINCT)
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT g, count(DISTINCT v) c, sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t GROUP BY g;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query IIII rowsort fbg_4
+SELECT g, count(DISTINCT v) c, sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t GROUP BY g;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query IIII rowsort fbg_4
+SELECT g, count(DISTINCT v) c, sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t GROUP BY g;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: distinct aggregates - unsupported ungrouped DISTINCT aggregates fall back and match the CPU
+
+# SUM and AVG with DISTINCT
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fbu_1
+SELECT sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fbu_1
+SELECT sum(DISTINCT v) s, avg(DISTINCT v) a FROM da_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# Multi-column COUNT(DISTINCT)
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT count(DISTINCT (g, v)) c FROM da_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort fbu_2
+SELECT count(DISTINCT (g, v)) c FROM da_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort fbu_2
+SELECT count(DISTINCT (g, v)) c FROM da_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# Multi-column COUNT(DISTINCT) with a FILTER clause
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT count(DISTINCT (g, v)) FILTER (WHERE v < 2) c FROM da_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort fbu_3
+SELECT count(DISTINCT (g, v)) FILTER (WHERE v < 2) c FROM da_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort fbu_3
+SELECT count(DISTINCT (g, v)) FILTER (WHERE v < 2) c FROM da_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: distinct aggregates - refused at plan time when the fallback is disabled
+
+# The C++ case requires two parts in the error: "GPU plan generation failed" and the reason. Sirius
+# puts the first right before the second ("GPU plan generation failed: <reason>"), so one text has both.
+# The refused statement must not count as a GPU execution. The counters are read with gpu_execution
+# off, so that the read itself is not a GPU statement.
+statement ok
+SET enable_duckdb_fallback = false;
+
+# Grouped SUM(DISTINCT)
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT g, sum(DISTINCT v) s FROM da_t GROUP BY g;
+----
+GPU plan generation failed: DISTINCT in grouped aggregates other than COUNT
+
+statement ok
+SET gpu_execution = false;
+
+query I
+SELECT s.executions - b.executions FROM sirius_execution_stats() s, stats_before b;
+----
+0
+
+# Ungrouped SUM(DISTINCT)
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT sum(DISTINCT v) s FROM da_t;
+----
+GPU plan generation failed: DISTINCT in ungrouped aggregates other than COUNT
+
+statement ok
+SET gpu_execution = false;
+
+query I
+SELECT s.executions - b.executions FROM sirius_execution_stats() s, stats_before b;
+----
+0
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: distinct aggregates - grouped COUNT(DISTINCT) still runs on the GPU
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Next to plain aggregates
+query III rowsort gcd_1
+SELECT g, count(DISTINCT v) c, sum(w) s FROM da_t GROUP BY g;
+----
+
+# With a FILTER clause
+query II rowsort gcd_2
+SELECT g, count(DISTINCT v) FILTER (WHERE v < 2) c FROM da_t GROUP BY g;
+----
+
+endloop
+
+# ---- case: distinct aggregates - ungrouped COUNT(DISTINCT) runs on the GPU
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Next to plain aggregates: the shape of TPC-DS Q16, Q94 and Q95.
+query III rowsort ucd_1
+SELECT count(DISTINCT v) c, sum(w) s, count(*) n FROM da_t;
+----
+
+# On several columns and types
+query IIIII rowsort ucd_2
+SELECT count(DISTINCT v), count(DISTINCT w % 4), count(DISTINCT (v * 1.5)::DOUBLE), count(DISTINCT (v::DECIMAL(7, 2))), count(DISTINCT s) FROM da_t;
+----
+
+# On an empty input
+query II rowsort ucd_3
+SELECT count(DISTINCT v) c, count(*) n FROM da_t WHERE w < 0;
+----
+
+# With a FILTER clause
+query I rowsort ucd_4
+SELECT count(DISTINCT v) FILTER (WHERE v < 2) c FROM da_t;
+----
+
+endloop
+
+# ---- case: distinct aggregates - ungrouped COUNT(DISTINCT) merges sets across batches
+
+# Values repeat across batches, so the merge must union the sets rather than add the counts.
+statement ok
+SET scan_task_batch_size = 65536;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort merge_1
+SELECT count(DISTINCT v) c, count(DISTINCT n) d, count(*) r FROM da_big;
+----
+
+endloop
+
+statement ok
+RESET scan_task_batch_size;
+
+# What this file must do to the execution counters, counted from its statements: 7
+# GPU executions with 7 rebinds, 7 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+7	7	7	0	0	0	0	0	0	0	0

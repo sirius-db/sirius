@@ -1,0 +1,301 @@
+# name: test/sql/gpu/unsigned_narrowing.test
+# description: UBIGINT mixed with signed operands runs on the GPU through exact HUGEINT widening, direct UBIGINT operations run on the GPU, and narrowing casts of UBIGINT are left to DuckDB at plan time
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/unsigned_narrowing.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# The C++ fixture runs every case of this file with in_clause, compressed_materialization and
+# late_materialization added to disabled_optimizers (disabled_optimizers_guard) and with the
+# ast_interpret expression evaluator. As the guard does, the optimizers are added to the current value
+# (the optimizers that Sirius disables at load stay disabled) and the old value comes back at the end
+# of the file. SET VARIABLE is planned as a query, so it runs with the GPU off.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET VARIABLE disabled_optimizers_before = current_setting('disabled_optimizers');
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before') || ',in_clause,compressed_materialization,late_materialization';
+
+# The C++ fixture sets the evaluator and loads the data under the default.
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET expression_evaluator_strategy='ast_interpret';
+
+statement ok
+CREATE TABLE u (id INTEGER, k UBIGINT);
+
+statement ok
+CREATE TABLE s (id INTEGER, k BIGINT);
+
+statement ok
+INSERT INTO u VALUES (1,0),(2,9223372036854775807),(3,9223372036854775808),(4,9223372036854775809),(5,18446744073709551615),(6,NULL),(7,0),(8,4294967295),(9,4294967296);
+
+statement ok
+INSERT INTO s VALUES (1,0),(2,0),(3,-1),(4,-2),(5,9223372036854775807),(6,NULL),(7,42);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: mixed unsigned joins widen to exact HUGEINT keys on the GPU
+
+# DuckDB widens UBIGINT and BIGINT operands to HUGEINT, whose DECIMAL128 carrier holds every UBIGINT
+# value, so these run exactly on the GPU. The C++ case loops over the four join kinds (JOIN, LEFT JOIN,
+# RIGHT JOIN, FULL OUTER JOIN); the kinds have spaces, so the four blocks are written out.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort join_1
+SELECT u.id,s.id FROM u JOIN s ON u.k=s.k
+----
+
+query II rowsort join_2
+SELECT u.id,s.id FROM u LEFT JOIN s ON u.k=s.k
+----
+
+query II rowsort join_3
+SELECT u.id,s.id FROM u RIGHT JOIN s ON u.k=s.k
+----
+
+query II rowsort join_4
+SELECT u.id,s.id FROM u FULL OUTER JOIN s ON u.k=s.k
+----
+
+query II rowsort join_5
+SELECT u.id,s.id FROM u LEFT JOIN s ON u.k IS NOT DISTINCT FROM s.k
+----
+
+query II rowsort join_6
+SELECT u.id,s.id FROM u JOIN s ON u.k>s.k
+----
+
+query II rowsort join_7
+SELECT u.id,s.id FROM u JOIN s ON (u.k % 3::INTEGER)=s.k
+----
+
+query I rowsort join_8
+SELECT u.id FROM u WHERE EXISTS (SELECT 1 FROM s WHERE s.k=u.k)
+----
+
+endloop
+
+# ---- case: mixed unsigned expressions widen to exact HUGEINT operands on the GPU
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort expr_1
+SELECT id,k = -1::BIGINT,k > 9223372036854775807::BIGINT FROM u
+----
+
+query I rowsort expr_2
+SELECT id FROM u WHERE k > -1::BIGINT
+----
+
+query II rowsort expr_3
+SELECT k % 3::INTEGER,COUNT(*) FROM u GROUP BY k % 3::INTEGER
+----
+
+query II rowsort expr_4
+SELECT id,CASE WHEN id=1 THEN -1::BIGINT ELSE k END FROM u
+----
+
+query II rowsort expr_5
+SELECT id,TRY_CAST(k AS HUGEINT) FROM u
+----
+
+endloop
+
+# ---- case: direct unsigned narrowing casts fall back before execution
+
+# check_rejection of the C++ file, for each query: with fallback on, Sirius leaves the statement to
+# DuckDB at plan time and the result is the CPU result; with fallback off, the statement fails and the
+# error has "Unsupported". One error line checks both texts, "GPU plan generation failed" (the plan-time
+# rejection) and "Unsupported". The query text changes with the target, so the label is reset at the
+# end of each iteration.
+
+foreach target TINYINT SMALLINT INTEGER BIGINT UTINYINT USMALLINT UINTEGER
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,TRY_CAST(k AS {target}) FROM u
+----
+<REGEX>:.*(GPU plan generation failed.*Unsupported|Unsupported.*GPU plan generation failed).*
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort reject_1
+SELECT id,TRY_CAST(k AS {target}) FROM u
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort reject_1
+SELECT id,TRY_CAST(k AS {target}) FROM u
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+reset label reject_1
+
+endloop
+
+# CAST uses the same guard; these inputs also succeed on the CPU.
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,CAST(k AS BIGINT) FROM u WHERE id IN (1,2,6,7)
+----
+<REGEX>:.*(GPU plan generation failed.*Unsupported|Unsupported.*GPU plan generation failed).*
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort reject_2
+SELECT id,CAST(k AS BIGINT) FROM u WHERE id IN (1,2,6,7)
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort reject_2
+SELECT id,CAST(k AS BIGINT) FROM u WHERE id IN (1,2,6,7)
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,CAST(k AS UINTEGER) FROM u WHERE id IN (1,6,7,8)
+----
+<REGEX>:.*(GPU plan generation failed.*Unsupported|Unsupported.*GPU plan generation failed).*
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort reject_3
+SELECT id,CAST(k AS UINTEGER) FROM u WHERE id IN (1,6,7,8)
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort reject_3
+SELECT id,CAST(k AS UINTEGER) FROM u WHERE id IN (1,6,7,8)
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# ---- case: direct UINT64 operations retain exact GPU execution
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIII rowsort direct_1
+SELECT id,k,k % 3::UBIGINT,k > 9223372036854775807::UBIGINT FROM u
+----
+
+query II rowsort direct_2
+SELECT l.id,r.id FROM u l LEFT JOIN u r ON l.k=r.k
+----
+
+query II rowsort direct_3
+SELECT k % 3::UBIGINT,COUNT(*) FROM u GROUP BY k % 3::UBIGINT
+----
+
+query II rowsort direct_4
+SELECT id,id::UINTEGER::BIGINT FROM u
+----
+
+endloop
+
+# The settings of the fixture go back.
+statement ok
+RESET expression_evaluator_strategy;
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before');
+
+# What this file must do to the execution counters, counted from its statements: 17
+# GPU executions with 17 rebinds, 9 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+17	17	9	0	0	0	0	0	0	0	0

@@ -34,9 +34,19 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 
-struct NativeLeaseFixture : sirius::test::GpuExecutionFixture {
+// Runs before GpuExecutionFixture's constructor, which opens a private database when the shared
+// integration environment is not active. A [child_process] case gets that environment only in a
+// child started by run_test_child; anywhere else it must fail here.
+struct require_shared_integration_env {
+  require_shared_integration_env()
+  {
+    REQUIRE(sirius::test::g_integration_env != nullptr);
+    REQUIRE(sirius::test::g_integration_env->is_active());
+  }
+};
+
+struct NativeLeaseFixture : require_shared_integration_env, sirius::test::GpuExecutionFixture {
   ~NativeLeaseFixture()
   {
     auto state = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -110,28 +120,6 @@ void prepare_native_table(NativeLeaseFixture& fixture, bool sync_observer = true
   query_ok(*fixture.con, "SELECT count(*) FROM native_lease_t");
 }
 
-bool wait_for_key(duckdb::SiriusContext& context, std::chrono::milliseconds timeout)
-{
-  auto const deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (context.get_scan_manager().holds_any_checkpoint_key()) { return true; }
-    std::this_thread::sleep_for(5ms);
-  }
-  return false;
-}
-
-bool wait_for_key_count(duckdb::SiriusContext& context,
-                        std::size_t expected,
-                        std::chrono::milliseconds timeout)
-{
-  auto const deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (context.get_scan_manager().checkpoint_key_count() == expected) { return true; }
-    std::this_thread::sleep_for(5ms);
-  }
-  return false;
-}
-
 struct phase_gate {
   std::mutex mutex;
   std::condition_variable cv;
@@ -159,6 +147,13 @@ struct phase_gate {
     cv.notify_all();
   }
   ~phase_gate() { release(); }
+};
+
+// Declare after each future whose worker cannot finish until the gate is released: a failed
+// REQUIRE then releases the gate before that future joins its worker.
+struct gate_release_guard {
+  phase_gate& gate;
+  ~gate_release_guard() { gate.release(); }
 };
 
 struct scoped_native_observer {
@@ -273,7 +268,7 @@ void check_metadata_walk_lease(bool cache_hit)
 }  // namespace
 
 TEST_CASE("native checkpoint observer requires its session test option",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -395,7 +390,7 @@ TEST_CASE("never-entered execution windows preserve local CPU fallback",
 }
 
 TEST_CASE("native checkpoint lease starts at execution preparation and releases on success",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -404,14 +399,19 @@ TEST_CASE("native checkpoint lease starts at execution preparation and releases 
   auto sibling = sibling_connection(fixture);
   auto context = sirius::test::get_registered_sirius_context(*con);
 
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1200");
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
   auto query = std::async(std::launch::async, [&] {
     auto result       = con->Query("SELECT sum(i) FROM native_lease_t");
     auto const failed = result->HasError();
     return std::make_pair(failed, scalar_or_error(std::move(result)));
   });
+  gate_release_guard release{prepared};
 
-  REQUIRE(wait_for_key(*context, 5s));
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto checkpoint = sibling->Query("CHECKPOINT");
   REQUIRE(checkpoint);
   REQUIRE(checkpoint->HasError());
@@ -421,6 +421,7 @@ TEST_CASE("native checkpoint lease starts at execution preparation and releases 
     return result->HasError() ? result->GetError() : std::string{};
   });
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
+  prepared.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
   auto [failed, value] = query.get();
   INFO(value);
@@ -433,21 +434,21 @@ TEST_CASE("native checkpoint lease starts at execution preparation and releases 
 }
 
 TEST_CASE("native metadata cache hits retain checkpoint protection",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   check_metadata_walk_lease(true);
 }
 
 TEST_CASE("fresh parallel native metadata walks retain checkpoint protection",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   check_metadata_walk_lease(false);
 }
 
 TEST_CASE("planning and retained prepared native plans hold no checkpoint lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -470,20 +471,25 @@ TEST_CASE("planning and retained prepared native plans hold no checkpoint lease"
   CHECK_FALSE(context->get_scan_manager().holds_any_checkpoint_key());
   query_ok(*sibling, "CHECKPOINT");
 
-  query_ok(*con, "SET sirius_test_pause_native_after_prepare_ms = 1000");
+  phase_gate before_window;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "before_window") { before_window.stop(); }
+  });
   auto query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT count(*) FROM native_lease_t");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(query.wait_for(150ms) == std::future_status::timeout);
+  gate_release_guard release{before_window};
+  REQUIRE(before_window.wait());
   CHECK_FALSE(context->get_scan_manager().holds_any_checkpoint_key());
   query_ok(*sibling, "CHECKPOINT");
+  before_window.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
   CHECK(query.get() == "300000");
 }
 
 TEST_CASE("native walk refusal is an execution failure and releases before replay",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -532,7 +538,7 @@ TEST_CASE("native walk refusal is an execution failure and releases before repla
 }
 
 TEST_CASE("explicit native walk refusal releases before checkpoint and CPU replay",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -543,19 +549,25 @@ TEST_CASE("explicit native walk refusal releases before checkpoint and CPU repla
   auto context      = sirius::test::get_registered_sirius_context(*con);
   auto const before = context->get_transparent_execution_stats();
   query_ok(*con, "SET sirius_test_inject_native_walk_failure = 'native_lease_t'");
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1200");
   auto const inner = "SELECT count(*) FROM " + attach_alias + ".main.native_lease_t";
 
+  phase_gate walk_failed;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_walk_failed") { walk_failed.stop(); }
+  });
   auto explicit_query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT * FROM gpu_execution('" + inner + "')");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release{walk_failed};
+  REQUIRE(walk_failed.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
+  walk_failed.release();
   REQUIRE(explicit_query.wait_for(10s) == std::future_status::ready);
   CHECK(explicit_query.get() == "300000");
   REQUIRE(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -563,7 +575,6 @@ TEST_CASE("explicit native walk refusal releases before checkpoint and CPU repla
   auto const after = context->get_transparent_execution_stats();
   CHECK(after.lease_held_at_replay == before.lease_held_at_replay);
   CHECK_FALSE(context->get_scan_manager().holds_any_checkpoint_key());
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 0");
   query_ok(*con, "SET gpu_execution = false");
   query_ok(*con, "SET enable_duckdb_fallback = false");
   auto failed = con->Query("SELECT * FROM gpu_execution('" + inner + "')");
@@ -577,7 +588,7 @@ TEST_CASE("explicit native walk refusal releases before checkpoint and CPU repla
 }
 
 TEST_CASE("native checkpoint lease releases on cancellation with a forced checkpoint",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -585,19 +596,25 @@ TEST_CASE("native checkpoint lease releases on cancellation with a forced checkp
   prepare_native_table(fixture);
   auto sibling = sibling_connection(fixture);
   auto context = sirius::test::get_registered_sirius_context(*con);
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1500");
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
 
   auto cancelled = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT sum(i) FROM native_lease_t");
     return result->HasError();
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release{prepared};
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
   con->Interrupt();
+  prepared.release();
   CHECK(cancelled.wait_for(5s) == std::future_status::ready);
   CHECK(cancelled.get());
   CHECK(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -607,7 +624,7 @@ TEST_CASE("native checkpoint lease releases on cancellation with a forced checkp
 }
 
 TEST_CASE("native checkpoint lease releases on a decode error-result",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -630,7 +647,7 @@ TEST_CASE("native checkpoint lease releases on a decode error-result",
 }
 
 TEST_CASE("framework internal connections remain read-only while a native lease is held",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -640,18 +657,24 @@ TEST_CASE("framework internal connections remain read-only while a native lease 
   auto sibling        = sibling_connection(fixture);
   auto internal_outer = sibling_connection(fixture);
   auto context        = sirius::test::get_registered_sirius_context(*con);
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1500");
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
 
   auto query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT sum(i) FROM native_lease_t");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release_query{prepared};
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
 
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_checkpoint{prepared};
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
 
   auto internal        = duckdb::SiriusContext::open_internal_connection(*internal_outer->context);
@@ -664,6 +687,7 @@ TEST_CASE("framework internal connections remain read-only while a native lease 
   CHECK_THROWS_AS(internal.Query("UPDATE " + qualified + " SET i = i WHERE false"),
                   duckdb::InvalidInputException);
 
+  prepared.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
   CHECK(query.get() == "44999850000");
   CHECK(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -672,7 +696,7 @@ TEST_CASE("framework internal connections remain read-only while a native lease 
 }
 
 TEST_CASE("a multi-native plan releases every checkpoint key",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -680,18 +704,26 @@ TEST_CASE("a multi-native plan releases every checkpoint key",
   prepare_native_table(fixture);
   auto sibling = sibling_connection(fixture);
   auto context = sirius::test::get_registered_sirius_context(*con);
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 700");
+  phase_gate both_prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared" && context->get_scan_manager().checkpoint_key_count() == 2) {
+      both_prepared.stop();
+    }
+  });
 
   auto query = std::async(std::launch::async, [&] {
     auto result = con->Query(
       "SELECT count(*) FROM native_lease_t lhs JOIN native_lease_t rhs ON lhs.i = rhs.i");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key_count(*context, 2, 5s));
+  gate_release_guard release{both_prepared};
+  REQUIRE(both_prepared.wait());
+  CHECK(context->get_scan_manager().checkpoint_key_count() == 2);
   auto checkpoint = sibling->Query("CHECKPOINT");
   REQUIRE(checkpoint);
   REQUIRE(checkpoint->HasError());
   CHECK(checkpoint->GetErrorType() == duckdb::ExceptionType::TRANSACTION);
+  both_prepared.release();
   CHECK(query.wait_for(10s) == std::future_status::ready);
   CHECK(query.get() == "300000");
   CHECK(context->get_scan_manager().checkpoint_key_count() == 0);
@@ -699,7 +731,7 @@ TEST_CASE("a multi-native plan releases every checkpoint key",
 }
 
 TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transactions",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -709,15 +741,20 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
   auto writer                = sibling_connection(fixture);
   auto reader                = sibling_connection(fixture);
   auto context               = sirius::test::get_registered_sirius_context(*con);
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1800");
   query_ok(*writer, "SET gpu_execution = false");
   query_ok(*reader, "SET gpu_execution = false");
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
 
   auto query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT sum(i) FROM native_lease_t");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release_query{prepared};
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = checkpoint_connection->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
@@ -728,6 +765,7 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
     auto result = writer->Query("INSERT INTO native_lease_t VALUES (300000)");
     return result->HasError() ? result->GetError() : std::string{};
   });
+  gate_release_guard release_write{prepared};
   CHECK(write.wait_for(150ms) == std::future_status::timeout);
   query_ok(*reader, "BEGIN TRANSACTION READ ONLY");
   auto read = reader->Query("SELECT count(*) FROM native_lease_t");
@@ -736,6 +774,7 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
   CHECK(read->Collection().GetValue(0, 0).ToString() == "300000");
   query_ok(*reader, "ROLLBACK");
 
+  prepared.release();
   CHECK(query.wait_for(5s) == std::future_status::ready);
   CHECK(query.get() == "44999850000");
   CHECK(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -747,7 +786,7 @@ TEST_CASE("a waiting forced checkpoint stalls writes but not read-only transacti
 }
 
 TEST_CASE("native-first planning cannot deadlock a cold Iceberg metadata connection",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -792,7 +831,7 @@ TEST_CASE("native-first planning cannot deadlock a cold Iceberg metadata connect
 }
 
 TEST_CASE("prepared native re-execution reacquires a fresh checkpoint lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -837,7 +876,7 @@ TEST_CASE("prepared native re-execution reacquires a fresh checkpoint lease",
 }
 
 TEST_CASE("pin_table holds the native checkpoint lease through materialization",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -883,7 +922,7 @@ TEST_CASE("pin_table holds the native checkpoint lease through materialization",
 }
 
 TEST_CASE("epoch-invalidated execution rebuild takes the native checkpoint lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -929,7 +968,7 @@ TEST_CASE("epoch-invalidated execution rebuild takes the native checkpoint lease
 }
 
 TEST_CASE("replay admission uses its completed window rather than a later live lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1005,7 +1044,7 @@ TEST_CASE("replay admission uses its completed window rather than a later live l
 }
 
 TEST_CASE("unwinding an unfinished window releases its native checkpoint lease",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1042,7 +1081,7 @@ TEST_CASE("unwinding an unfinished window releases its native checkpoint lease",
 }
 
 TEST_CASE("Iceberg metadata settings do not change the database default",
-          "[scan][iceberg][integration]")
+          "[scan][iceberg][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1073,7 +1112,7 @@ TEST_CASE("Iceberg metadata settings do not change the database default",
 }
 
 TEST_CASE("internal metadata queries cannot escape their read-only transaction",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1110,7 +1149,7 @@ TEST_CASE("internal metadata queries cannot escape their read-only transaction",
 }
 
 TEST_CASE("explicit error-result releases its lease before CPU replay",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1120,20 +1159,26 @@ TEST_CASE("explicit error-result releases its lease before CPU replay",
   auto sibling      = sibling_connection(fixture);
   auto context      = sirius::test::get_registered_sirius_context(*con);
   auto const before = context->get_transparent_execution_stats();
-  query_ok(*con, "SET sirius_test_pause_native_decode_ms = 1200");
   query_ok(*con, "SET sirius_test_inject_native_decode_failure = 'native_lease_t'");
   auto const inner = "SELECT count(*) FROM " + attach_alias + ".main.native_lease_t";
 
+  phase_gate prepared;
+  scoped_native_observer observer(*context, [&](auto&, auto phase, auto) {
+    if (phase == "native_prepared") { prepared.stop(); }
+  });
   auto explicit_query = std::async(std::launch::async, [&] {
     auto result = con->Query("SELECT * FROM gpu_execution('" + inner + "')");
     return scalar_or_error(std::move(result));
   });
-  REQUIRE(wait_for_key(*context, 5s));
+  gate_release_guard release{prepared};
+  REQUIRE(prepared.wait());
+  CHECK(context->get_scan_manager().holds_any_checkpoint_key());
   auto forced_checkpoint = std::async(std::launch::async, [&] {
     auto result = sibling->Query("FORCE CHECKPOINT");
     return result->HasError() ? result->GetError() : std::string{};
   });
   CHECK(forced_checkpoint.wait_for(150ms) == std::future_status::timeout);
+  prepared.release();
   CHECK(explicit_query.wait_for(10s) == std::future_status::ready);
   CHECK(explicit_query.get() == "300000");
   CHECK(forced_checkpoint.wait_for(5s) == std::future_status::ready);
@@ -1156,7 +1201,7 @@ TEST_CASE("failed checkpoint cleanup retains keys and prevents replay",
 }
 
 TEST_CASE("checkpoint leases are released only for their owning query",
-          "[scan][native][checkpoint][integration]")
+          "[scan][native][checkpoint][integration][child_process]")
 {
   if (sirius::test::run_isolated()) { return; }
   NativeLeaseFixture fixture;
@@ -1197,7 +1242,7 @@ TEST_CASE("checkpoint leases are released only for their owning query",
 }
 
 TEST_CASE("native and Iceberg planning completes under a waiting forced checkpoint",
-          "[scan][native][checkpoint][iceberg][verdict][integration]")
+          "[scan][native][checkpoint][iceberg][verdict][integration][child_process]")
 {
   if (sirius::test::run_isolated()) return;
   NativeLeaseFixture fixture;

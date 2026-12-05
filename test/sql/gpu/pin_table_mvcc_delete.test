@@ -1,0 +1,773 @@
+# name: test/sql/gpu/pin_table_mvcc_delete.test
+# description: a table pinned in DuckDB format gives the CPU rows on the GPU while rows are deleted and inserted, and a state the pin cannot serve is left to DuckDB at plan time
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/pin_table_mvcc_delete.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# A table pinned with format='duckdb' keeps serving GPU queries while DELETEs land: every query must give
+# the rows DuckDB gives at its own snapshot (keep-masks over the cached base). A state the masks cannot
+# represent (a snapshot older than the pin, inserts of the query's own transaction, a column the pin does
+# not cover) must be declined at plan time and left to DuckDB, never read from disk without the MVCC state.
+#
+# The C++ fixture gives each case a new database and the table name t. Here each case has its own table,
+# <case>_t, in the one database of the file, and unpins it at its end, so no CHECKPOINT runs under a pin.
+# The C++ test pins, deletes and inserts with gpu_execution on (the default); so does this file.
+statement ok
+SET gpu_execution = true;
+
+# ---- case: mvcc delete: committed post-pin deletes are masked out of the cached serve
+
+statement ok
+CREATE TABLE masked_t AS SELECT range::INTEGER AS k, (range * 2)::INTEGER AS v FROM range(300000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='masked_t', tier='gpu');
+
+# Rows at word, vector and row-group boundaries, plus a spread.
+statement ok
+DELETE FROM masked_t WHERE k IN (0, 31, 32, 2047, 2048, 122879, 122880, 122881, 299999) OR k % 50000 = 17;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort masked_1
+SELECT count(*), sum(k), sum(v) FROM masked_t;
+----
+
+query II rowsort masked_2
+SELECT k, v FROM masked_t WHERE k < 5000;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('masked_t');
+
+# ---- case: mvcc delete: pre-pin checkpointed tombstones are filtered
+
+statement ok
+CREATE TABLE tomb_t AS SELECT range::INTEGER AS k FROM range(300000);
+
+statement ok
+CHECKPOINT;
+
+# Sparse deletes survive the checkpoint as persisted tombstones (the vacuum only rewrites row groups whose
+# counts drop enough to merge): the cache then holds the deleted rows and the mask must drop them.
+statement ok
+DELETE FROM tomb_t WHERE k % 1000 = 7;
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='tomb_t', tier='gpu');
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort tomb_1
+SELECT count(*), sum(k) FROM tomb_t;
+----
+
+query I rowsort tomb_2
+SELECT k FROM tomb_t WHERE k < 3000;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('tomb_t');
+
+# ---- case: mvcc delete: the query's own uncommitted deletes are honored and rollback restores
+
+statement ok
+CREATE TABLE own_del_t AS SELECT range::INTEGER AS k FROM range(100000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='own_del_t', tier='gpu');
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+DELETE FROM own_del_t WHERE k < 1000;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort own_del_1
+SELECT count(*), min(k) FROM own_del_t;
+----
+
+endloop
+
+statement ok
+ROLLBACK;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Every row is back.
+query II rowsort own_del_2
+SELECT count(*), min(k) FROM own_del_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('own_del_t');
+
+# ---- case: mvcc delete: an untouched pin serves the all-visible fast path
+
+statement ok
+CREATE TABLE clean_t AS SELECT range::INTEGER AS k FROM range(200000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='clean_t', tier='gpu');
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort clean_1
+SELECT count(*), sum(k) FROM clean_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('clean_t');
+
+# ---- case: mvcc delete: host-tier pins mask deletes too
+
+statement ok
+CREATE TABLE host_t AS SELECT range::INTEGER AS k FROM range(300000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='host_t', tier='host');
+
+statement ok
+DELETE FROM host_t WHERE k IN (5, 2048, 122880) OR k % 70000 = 3;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort host_1
+SELECT count(*), sum(k) FROM host_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('host_t');
+
+# ---- case: mvcc delete: multi-chunk pin masks the dirty chunk and fast-paths the clean one
+
+# The config caps scan_task_batch_size at 100 MB; 13M BIGINTs decode past it, so the pin has more than one
+# chunk.
+statement ok
+CREATE TABLE chunks_t AS SELECT range AS k FROM range(13000000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='chunks_t', tier='gpu');
+
+# All deletes land in the first row groups: the later chunks stay without a mask.
+statement ok
+DELETE FROM chunks_t WHERE k < 100000 AND k % 7 = 0;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort chunks_1
+SELECT count(*), sum(k) FROM chunks_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('chunks_t');
+
+# ---- case: mvcc delete: a fully-deleted table serves an empty result
+
+statement ok
+CREATE TABLE empty_t AS SELECT range::INTEGER AS k FROM range(50000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='empty_t', tier='gpu');
+
+statement ok
+DELETE FROM empty_t;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# COUNT(*) can be answered from metadata, without a scan of the stale disk image.
+query I rowsort empty_1
+SELECT count(*) FROM empty_t;
+----
+
+# Scans anchored on a column are served from the cache, masked down to no rows.
+query I rowsort empty_2
+SELECT count(k) FROM empty_t;
+----
+
+query I rowsort empty_3
+SELECT k FROM empty_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('empty_t');
+
+# ---- case: mvcc delete: masks are recomputed per query as deletes accumulate
+
+statement ok
+CREATE TABLE accum_t AS SELECT range::INTEGER AS k FROM range(100000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='accum_t', tier='gpu');
+
+statement ok
+DELETE FROM accum_t WHERE k < 10;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort accum_1
+SELECT count(*), min(k) FROM accum_t;
+----
+
+endloop
+
+statement ok
+DELETE FROM accum_t WHERE k >= 99990;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort accum_2
+SELECT count(*), max(k) FROM accum_t;
+----
+
+endloop
+
+statement ok
+DELETE FROM accum_t WHERE k % 2 = 0;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort accum_3
+SELECT count(*), sum(k) FROM accum_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('accum_t');
+
+# ---- case: mvcc guards: a transaction older than the pin falls back until it commits
+
+statement ok
+CREATE TABLE older_t AS SELECT range::INTEGER AS k FROM range(100000);
+
+statement ok
+CHECKPOINT;
+
+# Connection A (con_a, a second connection to the same database) opens its snapshot BEFORE the pin
+# exists. It keeps the default enable_duckdb_fallback = true, as in the C++ test.
+statement ok con_a
+SET gpu_execution = true;
+
+statement ok con_a
+BEGIN TRANSACTION;
+
+# Fixes the start time of A's transaction on this database.
+# path: gpu
+statement ok con_a
+SELECT count(*) FROM older_t;
+
+# The default connection deletes and pins: the base of the pin is newer than A's snapshot, and A must
+# still see the rows from before the delete.
+statement ok
+DELETE FROM older_t WHERE k < 500;
+
+statement ok
+CALL pin_table(format='duckdb', name='older_t', tier='gpu');
+
+# The C++ test asserts the counters of A's statement: no rebind, one plan-time fallback, no execution.
+# The error pattern (fallback off) cannot say this here: an error would end A's transaction, which must
+# stay open until the COMMIT below. The counters belong to the Sirius context that all connections of
+# the database share; the default connection reads them with gpu_execution off.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
+
+# SUM anchors a cached column (a bare COUNT can be answered from metadata). A's snapshot predates the
+# delete: the fallback must serve all rows. The C++ test asserts the first cell only.
+# path: plan_time_fallback
+query II con_a
+SELECT count(k), sum(k) FROM older_t;
+----
+100000	<REGEX>:[0-9]+
+
+query IIIIIIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions,
+s.runtime_fallbacks - b.runtime_fallbacks, s.certificate_mismatches - b.certificate_mismatches,
+s.certificate_incompletes - b.certificate_incompletes,
+s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures,
+s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_before b;
+----
+0	1	0	0	0	0	0	0
+
+statement ok
+SET gpu_execution = true;
+
+statement ok con_a
+COMMIT;
+
+# A fresh snapshot, newer than the base of the pin, and no inserts: served from the cache. With fallback
+# off on A, a result is a GPU result.
+statement ok con_a
+SET enable_duckdb_fallback = false;
+
+query II con_a
+SELECT count(k), sum(k) FROM older_t;
+----
+99500	<REGEX>:[0-9]+
+
+statement ok con_a
+SET enable_duckdb_fallback = true;
+
+statement ok
+CALL unpin_table('older_t');
+
+# ---- case: mvcc insert: committed post-pin inserts serve from the cache plus the delta
+
+statement ok
+CREATE TABLE delta_t AS SELECT range::INTEGER AS k FROM range(50000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='delta_t', tier='gpu');
+
+statement ok
+INSERT INTO delta_t SELECT range::INTEGER + 50000 FROM range(100);
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort delta_1
+SELECT count(*), max(k), sum(k) FROM delta_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('delta_t');
+
+# ---- case: mvcc guards: own-transaction inserts decline; commit serves, rollback resumes
+
+statement ok
+CREATE TABLE own_ins_t AS SELECT range::INTEGER AS k FROM range(50000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='own_ins_t', tier='gpu');
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+INSERT INTO own_ins_t VALUES (900001), (900002);
+
+# The statement sees the rows of its own transaction, which the cache cannot serve: Sirius leaves it to
+# DuckDB at plan time. An error ends an open transaction, so the answer is compared first (fallback on)
+# and the statement that fails with fallback off is the last one before ROLLBACK.
+statement ok
+SET gpu_execution = true;
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+# path: plan_time_fallback
+query II rowsort own_ins_1
+SELECT count(*), max(k) FROM own_ins_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+query II rowsort own_ins_1
+SELECT count(*), max(k) FROM own_ins_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT count(*), max(k) FROM own_ins_t;
+----
+GPU plan generation failed
+
+statement ok
+ROLLBACK;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Cache serving resumes.
+query II rowsort own_ins_2
+SELECT count(*), max(k) FROM own_ins_t;
+----
+
+endloop
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+INSERT INTO own_ins_t VALUES (900001), (900002);
+
+statement ok
+COMMIT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# The committed rows are served by the insert delta.
+query II rowsort own_ins_3
+SELECT count(*), max(k) FROM own_ins_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('own_ins_t');
+
+# ---- case: mvcc guards: column-mismatch always declines while MVCC-pinned
+
+statement ok
+CREATE TABLE colmis_t AS SELECT range::INTEGER AS a, (range * 3)::INTEGER AS b FROM range(100000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='colmis_t', tier='gpu', cols=['a']);
+
+# The pin cannot serve column b: the scan is declined even though every row is visible (a read from disk
+# for a clean table is future work, #1160).
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT sum(b) FROM colmis_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort colmis_1
+SELECT sum(b) FROM colmis_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort colmis_1
+SELECT sum(b) FROM colmis_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# After a committed DELETE the disk image is stale: still declined, never the read from disk.
+statement ok
+DELETE FROM colmis_t WHERE a < 100;
+
+statement error
+SELECT sum(b) FROM colmis_t;
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort colmis_2
+SELECT sum(b) FROM colmis_t;
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort colmis_2
+SELECT sum(b) FROM colmis_t;
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# The covered column keeps being served from the cache, masked.
+query II rowsort colmis_3
+SELECT count(*), sum(a) FROM colmis_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('colmis_t');
+
+# ---- case: mvcc guards: pinning a table with update chains is refused until CHECKPOINT
+
+statement ok
+CREATE TABLE chains_t AS SELECT range::INTEGER AS k, (range * 2)::INTEGER AS v FROM range(50000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+UPDATE chains_t SET v = v + 1 WHERE k < 10;
+
+statement error
+CALL pin_table(format='duckdb', name='chains_t', tier='gpu');
+----
+update chains
+
+# CHECKPOINT folds the chains into the base data.
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='chains_t', tier='gpu');
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort chains_1
+SELECT sum(v) FROM chains_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('chains_t');
+
+# ---- case: mvcc guards: pinning a table with uncheckpointed appends is refused until CHECKPOINT
+
+statement ok
+CREATE TABLE appends_t AS SELECT range::INTEGER AS k, (range * 2)::INTEGER AS v FROM range(50000);
+
+statement ok
+CHECKPOINT;
+
+# A small append stays in transient segments.
+statement ok
+INSERT INTO appends_t VALUES (50000, 100000);
+
+statement error
+CALL pin_table(format='duckdb', name='appends_t', tier='gpu');
+----
+uncheckpointed rows
+
+# CHECKPOINT flushes the append into the persistent image.
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='appends_t', tier='gpu');
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort appends_1
+SELECT count(*), sum(v) FROM appends_t;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('appends_t');
+
+# ---- case: mvcc delete: a masked pinned table joins an unpinned table correctly
+
+statement ok
+CREATE TABLE join_t AS SELECT range::INTEGER AS k FROM range(100000);
+
+statement ok
+CREATE TABLE u AS SELECT range::INTEGER AS k, (range % 10)::INTEGER AS g FROM range(100000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='join_t', tier='gpu');
+
+statement ok
+DELETE FROM join_t WHERE k % 3 = 0;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort join_1
+SELECT u.g, count(*) FROM join_t JOIN u ON join_t.k = u.k GROUP BY u.g ORDER BY u.g;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('join_t');
+
+# ---- case: mvcc delete: a self-join of a masked pinned table masks both sides
+
+statement ok
+CREATE TABLE selfjoin_t AS SELECT range::INTEGER AS k, (range % 100)::INTEGER AS g FROM range(100000);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+CALL pin_table(format='duckdb', name='selfjoin_t', tier='gpu');
+
+statement ok
+DELETE FROM selfjoin_t WHERE k % 3 = 0 OR k IN (31, 32, 2048);
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Two GPU scans hit the same pinned entry: the mask job runs once and each scan serves its own copy. The
+# join predicate pairs each row with its neighbor, so a mask that leaks on either side changes the counts.
+query II rowsort selfjoin_1
+SELECT a.g, count(*) FROM selfjoin_t a JOIN selfjoin_t b ON a.k = b.k + 1 GROUP BY a.g ORDER BY a.g;
+----
+
+endloop
+
+statement ok
+CALL unpin_table('selfjoin_t');
+
+# What this file must do to the execution counters, counted from its statements: 25
+# GPU executions with 25 rebinds, 4 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+25	25	4	0	0	0	0	0	0	0	0

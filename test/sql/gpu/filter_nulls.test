@@ -1,0 +1,465 @@
+# name: test/sql/gpu/filter_nulls.test
+# description: NULL semantics in filters and scalar projections on the GPU equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/filter_nulls.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# Issue #1095: three-valued predicate logic, IS [NOT] NULL, IS [NOT] DISTINCT FROM, BETWEEN / IN with
+# NULLs, and NULL propagation through COALESCE, NULLIF, CASE, CAST, arithmetic, string and date
+# expressions.
+
+# One nullable column per data type under test, plus a never-null id so every row stays identifiable.
+statement ok
+CREATE TABLE nt (id INTEGER, i INTEGER, b BIGINT, dec DECIMAL(10,2), dbl DOUBLE, s VARCHAR, dt DATE);
+
+# Fully populated rows, a row with every payload NULL, rows with a NULL in some columns, duplicates
+# (for equality / DISTINCT) and edge values (zero, negative, empty string).
+statement ok
+INSERT INTO nt VALUES
+(1, 10,  100,  10.50,  1.5, 'apple',  DATE '2021-01-15'),
+(2, NULL, NULL, NULL,  NULL, NULL,    NULL),
+(3, 10,  NULL, 20.00,  NULL, 'apple', DATE '2022-06-30'),
+(4, NULL, 100, NULL,   2.5,  NULL,    DATE '2021-01-15'),
+(5, 20,  200,  30.25,  3.5,  'banana', NULL),
+(6, 0,  -50,  -5.00,   0.0,  '',      DATE '2020-12-31'),
+(7, 10,  100,  10.50,  1.5,  'apple', DATE '2021-01-15'),
+(8, NULL, NULL, 40.00, 4.5,  'cherry', DATE '2023-03-03');
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution IS NULL / IS NOT NULL per column type
+
+foreach col i b dec dbl s dt
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort isnull_1
+SELECT id FROM nt WHERE {col} IS NULL
+----
+
+query I rowsort isnull_2
+SELECT id FROM nt WHERE {col} IS NOT NULL
+----
+
+endloop
+
+reset label isnull_1
+
+reset label isnull_2
+
+endloop
+
+# ---- case: gpu_execution comparison predicates filter NULL results (three-valued)
+
+# A comparison against NULL is UNKNOWN, so WHERE must exclude those rows for every operator.
+foreach op = <> < <= > >=
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort cmp_1
+SELECT id FROM nt WHERE i {op} 10
+----
+
+query I rowsort cmp_2
+SELECT id FROM nt WHERE dec {op} 10.50
+----
+
+endloop
+
+reset label cmp_1
+
+reset label cmp_2
+
+endloop
+
+# ---- case: gpu_execution IS [NOT] DISTINCT FROM treats NULL as a value
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Against a constant.
+query I rowsort distinct_1
+SELECT id FROM nt WHERE i IS NOT DISTINCT FROM 10
+----
+
+query I rowsort distinct_2
+SELECT id FROM nt WHERE i IS DISTINCT FROM 10
+----
+
+query I rowsort distinct_3
+SELECT id FROM nt WHERE i IS NOT DISTINCT FROM NULL
+----
+
+query I rowsort distinct_4
+SELECT id FROM nt WHERE s IS NOT DISTINCT FROM NULL
+----
+
+# Column against column: NULL and NULL must be "not distinct".
+query I rowsort distinct_5
+SELECT id FROM nt WHERE i IS NOT DISTINCT FROM b
+----
+
+query I rowsort distinct_6
+SELECT id FROM nt WHERE i IS DISTINCT FROM b
+----
+
+endloop
+
+# ---- case: gpu_execution three-valued AND / NOT
+
+# The boolean is projected, not filtered on: WHERE collapses FALSE and UNKNOWN, so it cannot tell
+# whether TRUE AND NULL gives NULL (correct) or FALSE. The rows span TRUE / FALSE / NULL outcomes.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort and_not_1
+SELECT id, (i = 10 AND b = 100) AS r FROM nt
+----
+
+query II rowsort and_not_2
+SELECT id, (NOT (i = 10)) AS r FROM nt
+----
+
+endloop
+
+# ---- case: gpu_execution three-valued OR, TRUE-OR-NULL branch
+
+# TRUE OR UNKNOWN = TRUE: the row (i=10, b=NULL) satisfies i = 10, so it is kept although b = 200 is NULL.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort or_true_1
+SELECT id FROM nt WHERE i = 10 OR b = 200
+----
+
+endloop
+
+# ---- case: gpu_execution three-valued OR, IS-NULL-OR-match branch
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort or_isnull_1
+SELECT id FROM nt WHERE (i IS NULL) OR (b = 100)
+----
+
+endloop
+
+# ---- case: gpu_execution BETWEEN and IN with NULLs
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort between_in_1
+SELECT id FROM nt WHERE i BETWEEN 0 AND 15
+----
+
+query I rowsort between_in_2
+SELECT id FROM nt WHERE dec BETWEEN 0.00 AND 25.00
+----
+
+query I rowsort between_in_3
+SELECT id FROM nt WHERE i IN (10, 20)
+----
+
+query I rowsort between_in_4
+SELECT id FROM nt WHERE i NOT IN (10, 20)
+----
+
+query I rowsort between_in_5
+SELECT id FROM nt WHERE s IN ('apple', 'cherry')
+----
+
+endloop
+
+# ---- case: gpu_execution IN / NOT IN with a NULL list entry
+
+# A NULL list entry never matches but turns a non-match into NULL: x IN (NULL, 10) is TRUE for 10 and
+# NULL otherwise, never FALSE. Booleans are projected so NULL and FALSE stay distinguishable. Column
+# entries take the comparison-chain path, where a NULL row of i must not hide a match on another entry.
+
+# disabled_optimizers_guard(in_clause): keep the IN lists as IN expressions rather than letting DuckDB
+# rewrite them. As the guard does, in_clause is added to the current value (the optimizers that Sirius
+# disables at load stay disabled) and the old value comes back at the end of the case.
+# SET VARIABLE is planned as a query, so it runs with the GPU off.
+statement ok
+SET gpu_execution = false;
+
+statement ok
+SET VARIABLE disabled_optimizers_before = current_setting('disabled_optimizers');
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before') || ',in_clause';
+
+# The CPU answer does not depend on the strategy, so one label serves every strategy.
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
+
+statement ok
+SET expression_evaluator_strategy = '{strategy}';
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort in_null_1
+SELECT id, i IN (NULL, 10, 20) AS r FROM nt
+----
+
+query II rowsort in_null_2
+SELECT id, i IN (NULL, NULL) AS r FROM nt
+----
+
+query II rowsort in_null_3
+SELECT id, i NOT IN (NULL, NULL) AS r FROM nt
+----
+
+query II rowsort in_null_4
+SELECT id, i IN (NULL, NULL) AS r FROM nt WHERE FALSE
+----
+
+query II rowsort in_null_5
+SELECT id, i NOT IN (10, NULL) AS r FROM nt
+----
+
+query II rowsort in_null_6
+SELECT id, s IN ('apple', NULL, 'cherry') AS r FROM nt
+----
+
+query II rowsort in_null_7
+SELECT id, dec IN (10.50, NULL) AS r FROM nt
+----
+
+query II rowsort in_null_8
+SELECT id, dt IN (NULL, DATE '2021-01-15') AS r FROM nt
+----
+
+query II rowsort in_null_9
+SELECT id, b IN (i, 100) AS r FROM nt
+----
+
+query II rowsort in_null_10
+SELECT id, b NOT IN (NULL, i, 200) AS r FROM nt
+----
+
+query I rowsort in_null_11
+SELECT id FROM nt WHERE i IN (NULL, 10)
+----
+
+query II rowsort in_null_12
+SELECT id, CASE WHEN s IN (NULL, 'apple') THEN -906929.2003 ELSE 0.5000 END AS r FROM nt
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET expression_evaluator_strategy;
+
+statement ok
+SET disabled_optimizers = getvariable('disabled_optimizers_before');
+
+# ---- case: gpu_execution COALESCE / NULLIF / CASE projections propagate NULL
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort coalesce_1
+SELECT id, COALESCE(i, -1) AS c FROM nt
+----
+
+query II rowsort coalesce_2
+SELECT id, COALESCE(i, b, 0) AS c FROM nt
+----
+
+query II rowsort coalesce_3
+SELECT id, COALESCE(s, 'none') AS c FROM nt
+----
+
+query II rowsort coalesce_4
+SELECT id, NULLIF(i, 10) AS c FROM nt
+----
+
+query II rowsort coalesce_5
+SELECT id, CASE WHEN i IS NULL THEN 'na' WHEN i = 10 THEN 'ten' ELSE 'other' END AS c FROM nt
+----
+
+query II rowsort coalesce_6
+SELECT id, CASE WHEN b > 0 THEN b ELSE NULL END AS c FROM nt
+----
+
+endloop
+
+# ---- case: gpu_execution arithmetic propagates NULL
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort arith_1
+SELECT id, i + b AS r FROM nt
+----
+
+query II rowsort arith_2
+SELECT id, i - 5 AS r FROM nt
+----
+
+query II rowsort arith_3
+SELECT id, dec * 2 AS r FROM nt
+----
+
+query II rowsort arith_4
+SELECT id, dbl / 2 AS r FROM nt
+----
+
+query II rowsort arith_5
+SELECT id, i + b + dec AS r FROM nt
+----
+
+endloop
+
+# ---- case: gpu_execution CAST propagates NULL
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort cast_1
+SELECT id, CAST(i AS BIGINT) AS r FROM nt
+----
+
+query II rowsort cast_2
+SELECT id, CAST(dec AS DOUBLE) AS r FROM nt
+----
+
+query II rowsort cast_3
+SELECT id, CAST(b AS DOUBLE) AS r FROM nt
+----
+
+endloop
+
+# ---- case: gpu_execution string functions propagate NULL
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort string_1
+SELECT id, length(s) AS r FROM nt
+----
+
+query II rowsort string_2
+SELECT id, substring(s, 1, 2) AS r FROM nt
+----
+
+endloop
+
+# ---- case: gpu_execution concat() ignores NULL arguments
+
+# DuckDB's concat() ignores NULL arguments (concat(NULL, '_x') = '_x'), and the || operator propagates
+# NULL ('a' || NULL = NULL). The two map to distinct function ids, so both must match DuckDB.
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort concat_1
+SELECT id, concat(s, '_x') AS r FROM nt
+----
+
+query II rowsort concat_2
+SELECT id, concat(s, s) AS r FROM nt
+----
+
+endloop
+
+# ---- case: gpu_execution || operator propagates NULL
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort pipes_1
+SELECT id, s || '_x' AS r FROM nt
+----
+
+query II rowsort pipes_2
+SELECT id, s || s AS r FROM nt
+----
+
+endloop
+
+# ---- case: gpu_execution date functions propagate NULL
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort date_1
+SELECT id, year(dt) AS r FROM nt
+----
+
+query II rowsort date_2
+SELECT id, month(dt) AS r FROM nt
+----
+
+query II rowsort date_3
+SELECT id, day(dt) AS r FROM nt
+----
+
+endloop
+
+# What this file must do to the execution counters, counted from its statements: 110
+# GPU executions with 110 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+110	110	0	0	0	0	0	0	0	0	0

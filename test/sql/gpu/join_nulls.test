@@ -1,0 +1,549 @@
+# name: test/sql/gpu/join_nulls.test
+# description: NULL keys in inner, outer, semi, anti and mark joins on the GPU equal DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/join_nulls.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# Issue #1095: equi-joins never match NULL keys (NULL != NULL), LEFT/RIGHT/FULL OUTER joins pad with
+# NULL, and SEMI/ANTI (EXISTS / NOT EXISTS) and MARK (IN) joins treat NULL keys as DuckDB does.
+
+# Two tables with NULL keys on both sides, plus duplicate keys (10 on the left, 20 on the right) so
+# match multiplicity is exercised, and non-overlapping keys (left 30, right 40) so each side has an
+# unmatched non-NULL row.
+statement ok
+CREATE TABLE l (id INTEGER, k INTEGER);
+
+statement ok
+CREATE TABLE r (id INTEGER, k INTEGER);
+
+statement ok
+INSERT INTO l VALUES (1, 10), (2, 20), (3, NULL), (4, 30), (5, 10);
+
+statement ok
+INSERT INTO r VALUES (1, 10), (2, 20), (3, 20), (4, NULL), (5, 40);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution INNER join does not match NULL keys
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# NULL = NULL is UNKNOWN, so rows with a NULL key (l.3, r.4) never join.
+query II rowsort inner_1
+SELECT l.id AS lid, r.id AS rid FROM l JOIN r ON l.k = r.k
+----
+
+# Explicit: a NULL-keyed left row joins nothing.
+query I rowsort inner_2
+SELECT l.id FROM l JOIN r ON l.k = r.k WHERE l.k IS NULL
+----
+
+endloop
+
+# ---- case: gpu_execution LEFT join NULL-pads unmatched (including NULL-key) rows
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort left_1
+SELECT l.id AS lid, r.id AS rid FROM l LEFT JOIN r ON l.k = r.k
+----
+
+endloop
+
+# ---- case: gpu_execution RIGHT join NULL-pads unmatched (including NULL-key) rows
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort right_1
+SELECT l.id AS lid, r.id AS rid FROM l RIGHT JOIN r ON l.k = r.k
+----
+
+endloop
+
+# ---- case: gpu_execution FULL OUTER join NULL-pads both sides
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort full_1
+SELECT l.id AS lid, r.id AS rid FROM l FULL OUTER JOIN r ON l.k = r.k
+----
+
+endloop
+
+# ---- case: gpu_execution SEMI / ANTI join (EXISTS / NOT EXISTS) with NULL keys
+# EXISTS / NOT EXISTS use the join key equality (NULL != NULL), so the NULL-key left row is absent
+# from SEMI and present in ANTI.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort exists_1
+SELECT l.id FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k)
+----
+
+query I rowsort exists_2
+SELECT l.id FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k)
+----
+
+endloop
+
+# ---- case: gpu_execution MARK join (IN) emits TRUE/FALSE/NULL
+# IN produces a three-valued mark: TRUE when a key matches, NULL when the probe is NULL or no match
+# exists while the build side contains a NULL, else FALSE.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# The full build side contains a NULL, so an unmatched non-NULL probe (l.k=30) yields NULL, never
+# FALSE: this exercises TRUE and NULL.
+query II rowsort in_1
+SELECT l.id, l.k IN (SELECT k FROM r) AS m FROM l
+----
+
+# A NULL-free build side lets an unmatched non-NULL probe produce FALSE: l.k=30 is absent from the
+# keys 10, 20, 40 with no NULL present (l.k=NULL is still NULL and matches are TRUE).
+query II rowsort in_2
+SELECT l.id, l.k IN (SELECT k FROM r WHERE k IS NOT NULL) AS m FROM l
+----
+
+endloop
+
+# ---- case: gpu_execution NULL NOT IN a constant empty subquery is true
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort const_1
+SELECT NULL::INTEGER IN (SELECT 1 WHERE false)
+----
+
+query I rowsort const_2
+SELECT NULL::INTEGER NOT IN (SELECT 1 WHERE false)
+----
+
+endloop
+
+# ---- case: gpu_execution IN and NOT IN with an empty subquery have definite marks
+# Cover an optimizer-produced EMPTY_RESULT, a runtime-empty filter and a physical empty table. NULL
+# probe keys must still yield FALSE for IN and TRUE for NOT IN in every case.
+# C++: GENERATE over the key type (INTEGER, VARCHAR) and over four empty sources (WHERE
+# CAST(NULL AS BOOLEAN), WHERE false, WHERE k <> k, and a build table without rows), each with new
+# tables. The sources have spaces, so their blocks are written out. The source without rows comes
+# first here: mark_build then gets its rows by the same INSERT for the other three sources.
+
+foreach key_type INTEGER VARCHAR
+
+statement ok
+CREATE TABLE mark_probe (id INTEGER, k {key_type});
+
+statement ok
+CREATE TABLE mark_build (k {key_type});
+
+statement ok
+INSERT INTO mark_probe VALUES (1, '1'), (2, NULL), (3, '2');
+
+statement ok
+CHECKPOINT;
+
+# Empty source: the build table has no rows.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mark_1
+SELECT id, k IN (SELECT k FROM mark_build ) AS m FROM mark_probe
+----
+
+query II rowsort mark_2
+SELECT id, k NOT IN (SELECT k FROM mark_build ) AS m FROM mark_probe
+----
+
+# Reduced from fuzz finding 041-mismatch-89bc93ce: an erroneous NULL mark takes ELSE.
+query II rowsort mark_3
+SELECT id, CASE WHEN k NOT IN (SELECT k FROM mark_build ) THEN 1.0000::DECIMAL(18,4) ELSE 573493.3702::DECIMAL(18,4) END FROM mark_probe
+----
+
+endloop
+
+reset label mark_1
+
+reset label mark_2
+
+reset label mark_3
+
+# The other three sources filter a build table that has a key and a NULL.
+statement ok
+INSERT INTO mark_build VALUES ('1'), (NULL);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# Empty source: WHERE CAST(NULL AS BOOLEAN)
+query II rowsort mark_4
+SELECT id, k IN (SELECT k FROM mark_build WHERE CAST(NULL AS BOOLEAN)) AS m FROM mark_probe
+----
+
+query II rowsort mark_5
+SELECT id, k NOT IN (SELECT k FROM mark_build WHERE CAST(NULL AS BOOLEAN)) AS m FROM mark_probe
+----
+
+query II rowsort mark_6
+SELECT id, CASE WHEN k NOT IN (SELECT k FROM mark_build WHERE CAST(NULL AS BOOLEAN)) THEN 1.0000::DECIMAL(18,4) ELSE 573493.3702::DECIMAL(18,4) END FROM mark_probe
+----
+
+# Empty source: WHERE false
+query II rowsort mark_7
+SELECT id, k IN (SELECT k FROM mark_build WHERE false) AS m FROM mark_probe
+----
+
+query II rowsort mark_8
+SELECT id, k NOT IN (SELECT k FROM mark_build WHERE false) AS m FROM mark_probe
+----
+
+query II rowsort mark_9
+SELECT id, CASE WHEN k NOT IN (SELECT k FROM mark_build WHERE false) THEN 1.0000::DECIMAL(18,4) ELSE 573493.3702::DECIMAL(18,4) END FROM mark_probe
+----
+
+# Empty source: WHERE k <> k
+query II rowsort mark_10
+SELECT id, k IN (SELECT k FROM mark_build WHERE k <> k) AS m FROM mark_probe
+----
+
+query II rowsort mark_11
+SELECT id, k NOT IN (SELECT k FROM mark_build WHERE k <> k) AS m FROM mark_probe
+----
+
+query II rowsort mark_12
+SELECT id, CASE WHEN k NOT IN (SELECT k FROM mark_build WHERE k <> k) THEN 1.0000::DECIMAL(18,4) ELSE 573493.3702::DECIMAL(18,4) END FROM mark_probe
+----
+
+endloop
+
+reset label mark_4
+
+reset label mark_5
+
+reset label mark_6
+
+reset label mark_7
+
+reset label mark_8
+
+reset label mark_9
+
+reset label mark_10
+
+reset label mark_11
+
+reset label mark_12
+
+# The next key type creates both tables again.
+statement ok
+DROP TABLE mark_probe;
+
+statement ok
+DROP TABLE mark_build;
+
+endloop
+
+# ---- case: gpu_execution mixed SEMI and ANTI joins keep matches after NULL build rows
+
+statement ok
+CREATE TABLE mixed_left (k BIGINT, v UINTEGER);
+
+statement ok
+INSERT INTO mixed_left VALUES (1, 134), (2, 7), (NULL, 3);
+
+statement ok
+CREATE TABLE mixed_right (k BIGINT, v UINTEGER);
+
+statement ok
+INSERT INTO mixed_right VALUES (1, NULL), (1, 0), (2, NULL);
+
+statement ok
+CHECKPOINT;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort mixed_1
+SELECT l.* FROM mixed_left l SEMI JOIN mixed_right r ON l.k = r.k AND l.v <> r.v
+----
+
+query II rowsort mixed_2
+SELECT l.* FROM mixed_left l ANTI JOIN mixed_right r ON l.k = r.k AND l.v <> r.v
+----
+
+endloop
+
+# ---- case: gpu_execution mixed SEMI and ANTI nullable residuals with cast hash keys
+# The larger table stays on the physical left. Selecting the small table produces RIGHT_SEMI or
+# RIGHT_ANTI; both orientations have NULLs in the residual's build column. INTEGER is unsupported by
+# cuDF AST casts: the keys must stay on the hash path, and SELECT l.* checks that build validity
+# columns do not leak into the output.
+# C++: GENERATE over the join type (SEMI, ANTI), the side of the small table, and the residual
+# (<>, IS NOT DISTINCT FROM), each with new tables of the same content.
+
+statement ok
+CREATE TABLE cast_big (id INTEGER, k BIGINT, v INTEGER);
+
+statement ok
+INSERT INTO cast_big VALUES (1, 1, NULL), (2, 1, 0), (3, 2, NULL), (4, NULL, 3), (5, 3, 8);
+
+statement ok
+INSERT INTO cast_big SELECT 10 + i, 1, 0 FROM range(20) t(i);
+
+statement ok
+CREATE TABLE cast_small (id INTEGER, k SMALLINT, v INTEGER);
+
+statement ok
+INSERT INTO cast_small VALUES (1, 1, NULL), (2, 1, 134), (3, 2, 7), (4, NULL, 3), (5, 4, 9);
+
+statement ok
+CHECKPOINT;
+
+# DuckDB's plan of each of the eight queries has the intended join type. An expected row does not
+# take a loop variable, so these checks are written out, ahead of the comparisons.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT l.* FROM cast_big l SEMI JOIN cast_small r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v <> r.v
+----
+physical_plan	<REGEX>:.*Join Type: SEMI.*
+
+query II
+EXPLAIN SELECT l.* FROM cast_big l SEMI JOIN cast_small r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v IS NOT DISTINCT FROM r.v
+----
+physical_plan	<REGEX>:.*Join Type: SEMI.*
+
+query II
+EXPLAIN SELECT l.* FROM cast_small l SEMI JOIN cast_big r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v <> r.v
+----
+physical_plan	<REGEX>:.*Join Type: RIGHT_SEMI.*
+
+query II
+EXPLAIN SELECT l.* FROM cast_small l SEMI JOIN cast_big r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v IS NOT DISTINCT FROM r.v
+----
+physical_plan	<REGEX>:.*Join Type: RIGHT_SEMI.*
+
+query II
+EXPLAIN SELECT l.* FROM cast_big l ANTI JOIN cast_small r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v <> r.v
+----
+physical_plan	<REGEX>:.*Join Type: ANTI.*
+
+query II
+EXPLAIN SELECT l.* FROM cast_big l ANTI JOIN cast_small r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v IS NOT DISTINCT FROM r.v
+----
+physical_plan	<REGEX>:.*Join Type: ANTI.*
+
+query II
+EXPLAIN SELECT l.* FROM cast_small l ANTI JOIN cast_big r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v <> r.v
+----
+physical_plan	<REGEX>:.*Join Type: RIGHT_ANTI.*
+
+query II
+EXPLAIN SELECT l.* FROM cast_small l ANTI JOIN cast_big r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v IS NOT DISTINCT FROM r.v
+----
+physical_plan	<REGEX>:.*Join Type: RIGHT_ANTI.*
+
+foreach join_type SEMI ANTI
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# The large table on the left.
+query III rowsort cast_1
+SELECT l.* FROM cast_big l {join_type} JOIN cast_small r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v <> r.v
+----
+
+query III rowsort cast_2
+SELECT l.* FROM cast_big l {join_type} JOIN cast_small r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v IS NOT DISTINCT FROM r.v
+----
+
+# The small table on the left: the RIGHT_ family.
+query III rowsort cast_3
+SELECT l.* FROM cast_small l {join_type} JOIN cast_big r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v <> r.v
+----
+
+query III rowsort cast_4
+SELECT l.* FROM cast_small l {join_type} JOIN cast_big r ON CAST(l.k AS INTEGER) = CAST(r.k AS INTEGER) AND l.v IS NOT DISTINCT FROM r.v
+----
+
+endloop
+
+reset label cast_1
+
+reset label cast_2
+
+reset label cast_3
+
+reset label cast_4
+
+endloop
+
+# ---- case: gpu_execution selective mixed SEMI and ANTI joins with one NULL residual
+# Only one build residual is NULL in either orientation. The equality keys narrow five billion
+# possible row pairs to 50,000 candidates; a conditional full-predicate join loses that selectivity.
+# A result regression rather than a hardware-dependent timer.
+# C++: GENERATE over the join type (SEMI, ANTI) and the side of the small table, each with new
+# tables of the same content.
+
+statement ok
+CREATE TABLE selective_big AS SELECT i::INTEGER AS k, CASE WHEN i = 0 THEN NULL ELSE 1 END AS v FROM range(100000) t(i);
+
+statement ok
+CREATE TABLE selective_small AS SELECT i::INTEGER AS k, CASE WHEN i = 0 THEN NULL ELSE 0 END AS v FROM range(50000) t(i);
+
+statement ok
+CHECKPOINT;
+
+foreach join_type SEMI ANTI
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort sel_1
+SELECT count(*) FROM selective_big l {join_type} JOIN selective_small r ON l.k = r.k AND l.v <> r.v
+----
+
+query I rowsort sel_2
+SELECT count(*) FROM selective_small l {join_type} JOIN selective_big r ON l.k = r.k AND l.v <> r.v
+----
+
+endloop
+
+reset label sel_1
+
+reset label sel_2
+
+endloop
+
+# ---- case: gpu_execution inner join keeps residual columns until filtering
+# The OR uses both inputs; its columns are absent from the projected result.
+# C++: GENERATE over two key conditions. They have spaces, so both queries are written out.
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort residual_1
+SELECT r.k AS rk, l.k AS lk FROM l JOIN r ON l.k = r.k AND (l.id < r.id OR l.id + r.id > 8)
+----
+
+query II rowsort residual_2
+SELECT r.k AS rk, l.k AS lk FROM l JOIN r ON CAST(l.k AS SMALLINT) = CAST(r.k AS SMALLINT) AND (l.id < r.id OR l.id + r.id > 8)
+----
+
+endloop
+
+# ---- case: gpu_execution tuple join keys fall back during planning
+
+statement ok
+CREATE TABLE tuple_l AS SELECT row(id, k) AS k FROM l
+
+statement ok
+CREATE TABLE tuple_r AS SELECT row(id, k) AS k FROM r
+
+statement ok
+CHECKPOINT
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT count(*) FROM tuple_l l JOIN tuple_r r ON l.k = r.k
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query I rowsort tuple_1
+SELECT count(*) FROM tuple_l l JOIN tuple_r r ON l.k = r.k
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query I rowsort tuple_1
+SELECT count(*) FROM tuple_l l JOIN tuple_r r ON l.k = r.k
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+# What this file must do to the execution counters, counted from its statements: 51
+# GPU executions with 51 rebinds, 1 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+51	51	1	0	0	0	0	0	0	0	0

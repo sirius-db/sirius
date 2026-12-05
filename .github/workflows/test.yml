@@ -290,6 +290,9 @@ jobs:
           nvidia-smi
           python3 scripts/run_unit_tests.py --require-gpus 2 -- --abort
 
+      - name: Run GPU SQL tests
+        run: python3 scripts/run_sql_tests.py
+
       - name: Run Rust bindings tests
         run: |
           export LD_LIBRARY_PATH="$PWD/build/release:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

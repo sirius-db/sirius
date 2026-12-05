@@ -1788,6 +1788,77 @@ static void ProfilerStopFunction(ClientContext& context,
   data.finished = true;
 }
 
+// sirius_execution_stats(): the scalar counters of SiriusContext::transparent_execution_stats as
+// one row, so that a SQL test can assert what the C++ tests read through the context. Test only:
+// registered with SIRIUS_ENABLE_TEST_OPTIONS=1.
+struct execution_stats_column {
+  const char* name;
+  uint64_t SiriusContext::transparent_execution_stats::* counter;
+};
+
+constexpr execution_stats_column execution_stats_columns[] = {
+  {"successful_rebinds", &SiriusContext::transparent_execution_stats::successful_rebinds},
+  {"fallbacks", &SiriusContext::transparent_execution_stats::fallbacks},
+  {"executions", &SiriusContext::transparent_execution_stats::executions},
+  {"runtime_fallbacks", &SiriusContext::transparent_execution_stats::runtime_fallbacks},
+  {"fallback_replans", &SiriusContext::transparent_execution_stats::fallback_replans},
+  {"exists_minmax_rewrites", &SiriusContext::transparent_execution_stats::exists_minmax_rewrites},
+  {"partial_aggregate_pushdowns",
+   &SiriusContext::transparent_execution_stats::partial_aggregate_pushdowns},
+  {"provider_internal_skips", &SiriusContext::transparent_execution_stats::provider_internal_skips},
+  {"hidden_catalog_skips", &SiriusContext::transparent_execution_stats::hidden_catalog_skips},
+  {"classification_failures", &SiriusContext::transparent_execution_stats::classification_failures},
+  {"read_view_mismatches", &SiriusContext::transparent_execution_stats::read_view_mismatches},
+  {"certificate_mismatches", &SiriusContext::transparent_execution_stats::certificate_mismatches},
+  {"certificate_incompletes", &SiriusContext::transparent_execution_stats::certificate_incompletes},
+  {"execution_rebuilds", &SiriusContext::transparent_execution_stats::execution_rebuilds},
+  {"checkpoint_revalidation_failures",
+   &SiriusContext::transparent_execution_stats::checkpoint_revalidation_failures},
+  {"lease_held_at_replay", &SiriusContext::transparent_execution_stats::lease_held_at_replay},
+};
+
+struct ExecutionStatsState : public GlobalTableFunctionState {
+  bool finished = false;
+};
+
+static unique_ptr<GlobalTableFunctionState> ExecutionStatsInit(ClientContext& context,
+                                                               TableFunctionInitInput& input)
+{
+  return make_uniq<ExecutionStatsState>();
+}
+
+static unique_ptr<FunctionData> ExecutionStatsBind(ClientContext& context,
+                                                   TableFunctionBindInput& input,
+                                                   vector<LogicalType>& return_types,
+                                                   vector<Identifier>& names)
+{
+  for (auto const& column : execution_stats_columns) {
+    return_types.emplace_back(LogicalType::UBIGINT);
+    names.emplace_back(column.name);
+  }
+  return nullptr;
+}
+
+static void ExecutionStatsFunction(ClientContext& context,
+                                   TableFunctionInput& data_p,
+                                   DataChunk& output)
+{
+  auto& state = data_p.global_state->Cast<ExecutionStatsState>();
+  if (state.finished) { return; }
+  auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  if (!sirius_ctx) {
+    throw InvalidInputException(
+      "sirius_execution_stats requires the Sirius context to be initialized");
+  }
+  auto const stats   = sirius_ctx->get_transparent_execution_stats();
+  idx_t column_index = 0;
+  for (auto const& column : execution_stats_columns) {
+    output.data[column_index++].Append(Value::UBIGINT(stats.*column.counter));
+  }
+  output.CheckCardinality(1);
+  state.finished = true;
+}
+
 struct SiriusAnalyzeParquetData : public TableFunctionData {
   std::string path;
 };
@@ -2748,6 +2819,13 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
     "reset_sirius_cache", {}, ResetSiriusCacheFunction, ResetSiriusCacheBind);
   CreateTableFunctionInfo reset_sirius_cache_info(reset_sirius_cache);
   catalog.CreateTableFunction(transaction, reset_sirius_cache_info);
+
+  if (test_options_enabled()) {
+    TableFunction execution_stats(
+      "sirius_execution_stats", {}, ExecutionStatsFunction, ExecutionStatsBind, ExecutionStatsInit);
+    CreateTableFunctionInfo execution_stats_info(execution_stats);
+    catalog.CreateTableFunction(transaction, execution_stats_info);
+  }
 }
 
 // Process-global Config writes are refused once the Sirius runtime is

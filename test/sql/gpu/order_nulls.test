@@ -1,0 +1,176 @@
+# name: test/sql/gpu/order_nulls.test
+# description: ORDER BY and TOP-N with NULLs in the sort key (ASC/DESC x NULLS FIRST/LAST) give the same row order on the GPU as DuckDB on the CPU
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/order_nulls.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# Issue #1095. The comparisons are position-sensitive (nosort), so the place of the NULLs is checked
+# and not sorted away.
+
+# Every 7th row has a NULL key; the other keys cycle 0..99, so ties exercise the secondary id ordering.
+statement ok
+CREATE TABLE ord_n AS SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE CAST(i % 100 AS INTEGER) END AS k, CAST(i AS INTEGER) AS id FROM range(30000) AS t(i);
+
+statement ok
+CHECKPOINT;
+
+# The table of the heavy-key case: half of the rows share the key 7.
+statement ok
+CREATE TABLE ord_heavy AS SELECT CASE WHEN i < 5000 THEN 7 ELSE CAST(i AS INTEGER) END AS k, CAST(i AS INTEGER) AS v FROM range(10000) AS t(i);
+
+statement ok
+CHECKPOINT;
+
+# ---- case: gpu_execution ORDER BY places NULLs correctly for ASC and DESC
+# A small sort partition: the 30k rows span several partitions, so the merge path (not only a
+# one-partition sort) runs with NULL keys.
+# The loops give the four sections of the C++ case in its order: ASC FIRST, ASC LAST, DESC FIRST, DESC LAST.
+
+statement ok
+SET max_sort_partition_bytes = 65536;
+
+foreach direction ASC DESC
+
+foreach position FIRST LAST
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II nosort order_1
+SELECT k, id FROM ord_n ORDER BY k {direction} NULLS {position}, id ASC
+----
+
+endloop
+
+reset label order_1
+
+endloop
+
+endloop
+
+statement ok
+RESET max_sort_partition_bytes;
+
+# ---- case: gpu_execution TOP-N single-key places NULLs correctly for ASC and DESC
+# One sort key, no tie-break: with LIMIT 50 the boundary k value has far more than 50 ties, so the
+# emitted k values are deterministic even though the rows that fill the ties are not.
+
+foreach direction ASC DESC
+
+foreach position FIRST LAST
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I nosort topn_single_1
+SELECT k FROM ord_n ORDER BY k {direction} NULLS {position} LIMIT 50
+----
+
+endloop
+
+reset label topn_single_1
+
+endloop
+
+endloop
+
+# ---- case: gpu_execution TOP-N multi-key places NULLs correctly for ASC and DESC
+
+foreach direction ASC DESC
+
+foreach position FIRST LAST
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II nosort topn_multi_1
+SELECT k, id FROM ord_n ORDER BY k {direction} NULLS {position}, id ASC LIMIT 50
+----
+
+endloop
+
+reset label topn_multi_1
+
+endloop
+
+endloop
+
+# ---- case: gpu_execution ORDER BY preserves rows and key order with a heavy key
+# The sort partition is far smaller than the 5000 rows of the key 7.
+
+statement ok
+SET max_sort_partition_bytes = 4096;
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I nosort heavy_1
+SELECT k FROM ord_heavy ORDER BY k
+----
+
+query II rowsort heavy_2
+SELECT k, v FROM ord_heavy ORDER BY k
+----
+
+endloop
+
+# The C++ case then reads the GPU rows of the second query in the order they come and requires 10000
+# rows whose k never goes down. The order of v among equal k is free, so a nosort label cannot hold
+# this result. The CPU writes the expected rows to a file instead: the 10000 values of k in ORDER BY k
+# order, each with a pattern in place of v. The runner compares the GPU rows with the file one by one.
+statement ok
+SET gpu_execution = false;
+
+query I
+COPY (SELECT k, '<REGEX>:[0-9]+' AS v FROM ord_heavy ORDER BY k) TO '{TEST_DIR}/order_nulls_heavy_k.csv' (HEADER, DELIMITER '|');
+----
+10000
+
+statement ok
+SET gpu_execution = true;
+
+query II nosort
+SELECT k, v FROM ord_heavy ORDER BY k
+----
+<FILE>:{TEST_DIR}/order_nulls_heavy_k.csv
+
+statement ok
+RESET max_sort_partition_bytes;
+
+# What this file must do to the execution counters, counted from its statements: 15
+# GPU executions with 15 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+15	15	0	0	0	0	0	0	0	0	0

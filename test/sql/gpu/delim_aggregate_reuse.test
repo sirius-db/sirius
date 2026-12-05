@@ -1,0 +1,224 @@
+# name: test/sql/gpu/delim_aggregate_reuse.test
+# description: correlated MIN/MAX/AVG subqueries on the GPU equal DuckDB on the CPU, with enable_delim_aggregate_reuse on and off
+# group: [gpu]
+
+require-env SIRIUS_TEST_GPU
+
+require-env SIRIUS_EXTENSION_PATH
+
+# The counters function and the internal settings exist only with this variable set.
+require-env SIRIUS_ENABLE_TEST_OPTIONS 1
+
+require parquet
+
+# The native GPU scan reads the blocks of a database file.
+load {TEST_DIR}/delim_aggregate_reuse.duckdb
+
+statement ok
+LOAD '{SIRIUS_EXTENSION_PATH}';
+
+# From here a GPU-candidate statement that Sirius cannot plan or run fails. A result is a GPU result.
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
+
+# Correlated MIN/MAX/AVG subqueries that Sirius computes from the delim CTE's outer rows. Parts 5 and 7
+# appear twice, so the outer rows repeat their lineitems; some lineitems have a NULL part, and some
+# parts have no lineitems.
+
+# The fixture turns the rewrite on. Every comparison then runs with it on and with it off.
+statement ok
+SET enable_delim_aggregate_reuse = true;
+
+statement ok
+CREATE TABLE part (p_partkey BIGINT, p_brand VARCHAR, p_size INTEGER, p_mfgr VARCHAR);
+
+statement ok
+INSERT INTO part SELECT range, 'Brand#' || (range % 3), range % 4, 'M' || (range % 2) FROM range(1, 81);
+
+statement ok
+INSERT INTO part VALUES (5, 'Brand#2', 1, 'M1'), (7, 'Brand#1', 3, 'M1');
+
+statement ok
+CREATE TABLE lineitem (l_partkey BIGINT, l_quantity DECIMAL(15, 2), l_extendedprice DECIMAL(15, 2));
+
+statement ok
+INSERT INTO lineitem SELECT CASE WHEN range % 97 = 0 THEN NULL ELSE (range * 7) % 70 + 1 END, ((range * 13) % 5000) / 100, (range % 1000) * 1.25 FROM range(4000);
+
+statement ok
+CREATE TABLE partsupp (ps_partkey BIGINT, ps_suppkey BIGINT, ps_supplycost DECIMAL(15, 2));
+
+statement ok
+INSERT INTO partsupp SELECT p, (p + s * 10) % 40 + 1, ((p * 31 + s * 17) % 97) / 10 FROM range(1, 81) t(p), range(4) u(s);
+
+statement ok
+CREATE TABLE supplier (s_suppkey BIGINT, s_name VARCHAR, s_nationkey INTEGER, s_acctbal DECIMAL(15, 2));
+
+statement ok
+INSERT INTO supplier SELECT range, 'S' || range, range % 25, range * 3.25 FROM range(1, 41);
+
+statement ok
+CREATE TABLE nation (n_nationkey INTEGER, n_name VARCHAR, n_regionkey INTEGER);
+
+statement ok
+INSERT INTO nation SELECT range, 'N' || range, range % 5 FROM range(25);
+
+statement ok
+CREATE TABLE region (r_regionkey INTEGER, r_name VARCHAR);
+
+statement ok
+INSERT INTO region VALUES (0, 'AFRICA'), (1, 'AMERICA'), (2, 'ASIA'), (3, 'EUROPE'), (4, 'MIDDLE EAST');
+
+statement ok
+CHECKPOINT;
+
+# In every case below the CPU answer does not depend on the rewrite, so one label serves both values
+# of the setting: the GPU must give the CPU answer with the rewrite and without it.
+
+# ---- case: gpu_execution correlated AVG in the shape of TPC-H q17
+
+foreach reuse true false
+
+statement ok
+SET enable_delim_aggregate_reuse = {reuse};
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query I rowsort q17_1
+SELECT sum(l_extendedprice) AS total FROM lineitem, part WHERE p_partkey = l_partkey AND p_brand IN ('Brand#1', 'Brand#2') AND l_quantity < (SELECT 0.8 * avg(l_quantity) FROM lineitem WHERE l_partkey = p_partkey)
+----
+
+query III rowsort q17_2
+SELECT p_partkey, l_quantity, l_extendedprice FROM lineitem, part WHERE p_partkey = l_partkey AND p_size < 3 AND l_quantity >= (SELECT avg(l_quantity) FROM lineitem WHERE l_partkey = p_partkey)
+----
+
+endloop
+
+endloop
+
+statement ok
+SET enable_delim_aggregate_reuse = true;
+
+# ---- case: gpu_execution correlated aggregate values per outer row
+
+foreach reuse true false
+
+statement ok
+SET enable_delim_aggregate_reuse = {reuse};
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort row_1
+SELECT p_partkey, l_quantity, (SELECT max(l_quantity) - min(l_quantity) FROM lineitem WHERE l_partkey = p_partkey) AS spread FROM lineitem, part WHERE p_partkey = l_partkey AND p_brand = 'Brand#1'
+----
+
+# Keyed by the lineitems' own column, NULL for some, with every lineitem repeated per region.
+query IIII rowsort row_2
+SELECT l_partkey, r_name, l_quantity, (SELECT max(l2.l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey) AS top FROM lineitem l1, region WHERE r_regionkey < 2
+----
+
+# C++: the 4th column (mean, a DOUBLE) is compared with a relative tolerance of 1e-6. Rounded to 6 decimals.
+query IIII rowsort row_3
+SELECT l_partkey, r_name, l_quantity, round((SELECT avg(l2.l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey), 6) AS mean FROM lineitem l1, region WHERE r_regionkey < 2
+----
+
+# The outer table alone, with NULL keys whose subquery is empty.
+query III rowsort row_4
+SELECT l_partkey, l_quantity, (SELECT max(l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey) AS top FROM lineitem l1
+----
+
+# C++: the 3rd column (mean, a DOUBLE) is compared with a relative tolerance of 1e-6. Rounded to 6 decimals.
+query III rowsort row_5
+SELECT l_partkey, l_quantity, round((SELECT avg(l_quantity) FROM lineitem l2 WHERE l2.l_partkey = l1.l_partkey), 6) AS mean FROM lineitem l1
+----
+
+endloop
+
+endloop
+
+statement ok
+SET enable_delim_aggregate_reuse = true;
+
+# ---- case: gpu_execution correlated MIN in the shape of TPC-H q2
+
+foreach reuse true false
+
+statement ok
+SET enable_delim_aggregate_reuse = {reuse};
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query IIIII rowsort q2_1
+SELECT s_acctbal, s_name, n_name, p_partkey, p_mfgr FROM part, supplier, partsupp, nation, region WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey AND p_size = 1 AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'EUROPE' AND ps_supplycost = (SELECT min(ps_supplycost) FROM partsupp, supplier, nation, region WHERE p_partkey = ps_partkey AND s_suppkey = ps_suppkey AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'EUROPE')
+----
+
+endloop
+
+endloop
+
+statement ok
+SET enable_delim_aggregate_reuse = true;
+
+# ---- case: gpu_execution correlated AVG whose repeated sum would overflow 128 bits
+
+# One 9e37 fits a 128-bit sum; the outer rows repeat it once per region, and two copies would not. A
+# single row, because the GPU's own guard bounds a batch's sum by its row count times its largest
+# value. Parquet, because the GPU scan of a native table lacks DECIMAL128 storage.
+statement ok
+COPY (SELECT 1::BIGINT AS k, 90000000000000000000000000000000000000::DECIMAL(38, 0) AS v) TO '{TEST_DIR}/delim_aggregate_reuse_wide.parquet' (FORMAT PARQUET);
+
+statement ok
+CREATE VIEW wide AS SELECT * FROM read_parquet('{TEST_DIR}/delim_aggregate_reuse_wide.parquet');
+
+# Without fallback, an overflow on either path fails the query instead of being replayed on the CPU.
+# The C++ case turns fallback off here; in this file it is off since the header.
+statement ok
+SET enable_duckdb_fallback = false;
+
+foreach reuse true false
+
+statement ok
+SET enable_delim_aggregate_reuse = {reuse};
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+# C++: the 4th column (mean, a DOUBLE, 9e37) has a relative tolerance of 1e-6. round(.., -30) keeps 8 digits.
+query IIII rowsort wide_1
+SELECT a.k, a.v, r_name, round((SELECT avg(b.v) FROM wide b WHERE b.k = a.k), -30) AS mean FROM wide a, region WHERE r_regionkey < 2
+----
+
+endloop
+
+endloop
+
+statement ok
+SET enable_delim_aggregate_reuse = true;
+
+statement ok
+RESET enable_delim_aggregate_reuse;
+
+# What this file must do to the execution counters, counted from its statements: 18
+# GPU executions with 18 rebinds, 0 plan-time fallbacks and 0 replays on the CPU. A statement
+# that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
+# and the mismatch counters do not move.
+statement ok
+SET gpu_execution = false;
+
+query IIIIIIIIIII
+SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
+----
+18	18	0	0	0	0	0	0	0	0	0

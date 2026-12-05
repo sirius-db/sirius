@@ -34,6 +34,7 @@
 #include <array>
 #include <barrier>
 #include <future>
+#include <iostream>
 #include <thread>
 
 using namespace sirius::transparent;
@@ -118,6 +119,65 @@ TEST_CASE("replay admission checks transactions cancellation and nonrollbackable
   REQUIRE_FALSE(bound->HasError());
   auto properties = bound->GetStatementProperties();
   CHECK_FALSE(properties.IsReadOnly());
+}
+
+TEST_CASE("late failure classification uses exception types rather than message text",
+          "[transparent][late_failure]")
+{
+  auto io = std::make_exception_ptr(duckdb::IOException("reader failed"));
+  CHECK(classify_failure(io, late_failure_cause::gpu_error).cause == late_failure_cause::reader_io);
+  auto credentials = std::make_exception_ptr(cucascade::io::credential_error("signing failed"));
+  CHECK(classify_failure(credentials, late_failure_cause::gpu_error).cause ==
+        late_failure_cause::reader_io);
+  auto descriptor =
+    std::make_exception_ptr(cucascade::io::descriptor_mismatch_error("descriptor mismatch"));
+  CHECK(classify_failure(descriptor, late_failure_cause::gpu_error).cause ==
+        late_failure_cause::reader_io);
+  auto text_only = std::make_exception_ptr(
+    std::runtime_error("OOM physical input checkpoint certificate reader failed"));
+  CHECK(classify_failure(text_only).cause == late_failure_cause::other);
+  CHECK(classify_failure(text_only, late_failure_cause::gpu_error).cause ==
+        late_failure_cause::gpu_error);
+}
+
+TEST_CASE("Arrow schema drift reason survives terminal and preparation classification",
+          "[transparent][late_failure][fw_s4]")
+{
+  auto raw         = GENERATE(false, true);
+  auto same_cause  = GENERATE(false, true);
+  std::string text = "Arrow schema does not match its bound program";
+  CAPTURE(raw, same_cause);
+  auto original = raw ? std::make_exception_ptr(arrow_schema_drift_error(text))
+                      : std::make_exception_ptr(classified_execution_error(
+                          late_failure_cause::physical_input, text, kArrowSchemaDrift));
+  auto direct   = classify_failure(original, late_failure_cause::resource);
+  CHECK(direct.cause == late_failure_cause::physical_input);
+  CHECK(direct.detail == text);
+  CHECK(direct.reason == kArrowSchemaDrift);
+
+  sirius::pipeline::completion_handler terminal;
+  terminal.report_error(original);
+  CHECK(terminal.terminal_error() == original);
+  CHECK(terminal.failure().cause == direct.cause);
+  CHECK(terminal.failure().detail == direct.detail);
+  CHECK(terminal.failure().reason == direct.reason);
+
+  auto cause = same_cause ? late_failure_cause::physical_input : late_failure_cause::resource;
+  sirius::scan_manager::preparation_failure prepared{
+    cause, std::nullopt, "prepared input rejected", original};
+  auto result = sirius::scan_manager::classify_failure(prepared);
+  CHECK(result.cause == cause);
+  CHECK(result.detail == prepared.detail);
+  CHECK(result.reason == (same_cause ? kArrowSchemaDrift : ""));
+  sirius::pipeline::completion_handler completion;
+  completion.report_error(prepared);
+  CHECK(completion.terminal_error() == original);
+  CHECK(completion.failure().cause == result.cause);
+  CHECK(completion.failure().detail == result.detail);
+  CHECK(completion.failure().reason == result.reason);
+  CHECK_FALSE(completion.failure_reason());
+  prepared.original = {};
+  CHECK(sirius::scan_manager::classify_failure(prepared).reason.empty());
 }
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
@@ -427,65 +487,6 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   }
 }
 
-TEST_CASE("late failure classification uses exception types rather than message text",
-          "[transparent][late_failure]")
-{
-  auto io = std::make_exception_ptr(duckdb::IOException("reader failed"));
-  CHECK(classify_failure(io, late_failure_cause::gpu_error).cause == late_failure_cause::reader_io);
-  auto credentials = std::make_exception_ptr(cucascade::io::credential_error("signing failed"));
-  CHECK(classify_failure(credentials, late_failure_cause::gpu_error).cause ==
-        late_failure_cause::reader_io);
-  auto descriptor =
-    std::make_exception_ptr(cucascade::io::descriptor_mismatch_error("descriptor mismatch"));
-  CHECK(classify_failure(descriptor, late_failure_cause::gpu_error).cause ==
-        late_failure_cause::reader_io);
-  auto text_only = std::make_exception_ptr(
-    std::runtime_error("OOM physical input checkpoint certificate reader failed"));
-  CHECK(classify_failure(text_only).cause == late_failure_cause::other);
-  CHECK(classify_failure(text_only, late_failure_cause::gpu_error).cause ==
-        late_failure_cause::gpu_error);
-}
-
-TEST_CASE("Arrow schema drift reason survives terminal and preparation classification",
-          "[transparent][late_failure][fw_s4]")
-{
-  auto raw         = GENERATE(false, true);
-  auto same_cause  = GENERATE(false, true);
-  std::string text = "Arrow schema does not match its bound program";
-  CAPTURE(raw, same_cause);
-  auto original = raw ? std::make_exception_ptr(arrow_schema_drift_error(text))
-                      : std::make_exception_ptr(classified_execution_error(
-                          late_failure_cause::physical_input, text, kArrowSchemaDrift));
-  auto direct   = classify_failure(original, late_failure_cause::resource);
-  CHECK(direct.cause == late_failure_cause::physical_input);
-  CHECK(direct.detail == text);
-  CHECK(direct.reason == kArrowSchemaDrift);
-
-  sirius::pipeline::completion_handler terminal;
-  terminal.report_error(original);
-  CHECK(terminal.terminal_error() == original);
-  CHECK(terminal.failure().cause == direct.cause);
-  CHECK(terminal.failure().detail == direct.detail);
-  CHECK(terminal.failure().reason == direct.reason);
-
-  auto cause = same_cause ? late_failure_cause::physical_input : late_failure_cause::resource;
-  sirius::scan_manager::preparation_failure prepared{
-    cause, std::nullopt, "prepared input rejected", original};
-  auto result = sirius::scan_manager::classify_failure(prepared);
-  CHECK(result.cause == cause);
-  CHECK(result.detail == prepared.detail);
-  CHECK(result.reason == (same_cause ? kArrowSchemaDrift : ""));
-  sirius::pipeline::completion_handler completion;
-  completion.report_error(prepared);
-  CHECK(completion.terminal_error() == original);
-  CHECK(completion.failure().cause == result.cause);
-  CHECK(completion.failure().detail == result.detail);
-  CHECK(completion.failure().reason == result.reason);
-  CHECK_FALSE(completion.failure_reason());
-  prepared.original = {};
-  CHECK(sirius::scan_manager::classify_failure(prepared).reason.empty());
-}
-
 namespace {
 struct empty_cleanup_coalescer final : sirius::op::scan::batch_coalescer {
   size_t target_batch_bytes() const noexcept override { return 1; }
@@ -532,25 +533,35 @@ void retire_test_reader(sirius::pipeline::completion_handler& completion,
 }  // namespace
 
 TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
-          "[integration][transparent][preparation_cleanup]")
+          "[integration][transparent][preparation_cleanup][child_process]")
 {
-  // Each combination gets a fresh process because failed cleanup poisons the runtime.
+  // One child process for each execution domain runs its four outcomes. Failed cleanup poisons
+  // the runtime, so each combination rebuilds the child's runtime before it starts. Twelve
+  // rebuilds in one child take half of the child deadline when another shard loads the GPU.
   auto const* child = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
-  auto variant =
-    child && *child ? std::stoi(child) : GENERATE(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
-  if (sirius::test::run_isolated(std::to_string(variant))) return;
+  auto first        = child && *child ? std::stoi(child) : GENERATE(0, 4, 8);
+  if (sirius::test::run_isolated(std::to_string(first))) return;
+  auto variant = first + GENERATE(0, 1, 2, 3);
+  sirius::test::g_integration_env->pause();
+  sirius::test::g_integration_env->resume();
   using domain = sirius::scan_manager::preparation_coordinator::execution_domain;
   enum class outcome { clean_after_error, close_error_only, error_then_finish, error_then_unwind };
   auto execution =
     std::array{domain::metadata_worker, domain::query_owner, domain::native_reader}[variant / 4];
   auto mode = static_cast<outcome>(variant % 4);
   CAPTURE(execution, mode);
+  // Flushed, so a timeout or a signal in the child still names the combination. Printed after
+  // the rebuild, so a failure tearing down a poisoned runtime names the one that poisoned it.
+  std::cout << "reader cleanup variant=" << variant << " execution=" << static_cast<int>(execution)
+            << " mode=" << static_cast<int>(mode) << std::endl;
   bool const close_error   = mode != outcome::clean_after_error;
   bool const initial_error = mode != outcome::close_error_only;
   sirius::test::duckdb_identity_fixture checkpoint_storage;
   sirius::test::GpuExecutionFixture fixture;
-  auto& con     = fixture.con;
-  auto state    = sirius::test::get_registered_sirius_context(*con);
+  auto& con  = fixture.con;
+  auto state = sirius::test::get_registered_sirius_context(*con);
+  REQUIRE(state->get_runtime_health() == duckdb::SiriusContext::runtime_health::OK);
+  REQUIRE(state->get_scan_manager().checkpoint_key_count() == 0);
   auto before   = state->get_transparent_execution_stats();
   bool failed   = false;
   auto query_id = sirius::make_query_id(0);
