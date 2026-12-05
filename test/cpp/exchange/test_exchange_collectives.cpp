@@ -485,7 +485,7 @@ std::vector<sort_range_rows> partition_received(sirius_physical_sort_sample& sam
 {
   sirius::op::sirius_physical_sort_partition partition(
     key_types(), sirius::op::copy_orders(sample.orders), {}, 60'000);
-  partition.set_sample_op(&sample);
+  partition.set_range_layout(sample.range_layout());
   std::vector<sort_range_rows> ranges(sample.get_num_partitions());
   drain(source, worker, [&](auto& data) {
     auto cut            = partition.execute(data, utils::default_stream());
@@ -2003,13 +2003,16 @@ TEST_CASE("a range exchange cuts a key evenly when the sample has fewer rows tha
   spec.column_order    = {cudf::order::ASCENDING};
   spec.null_precedence = {cudf::null_order::BEFORE};
 
-  // The sinks and what the hooks hand them before the hooks, which call into them.
+  // The sinks, their layouts and what the hooks hand them before the hooks, which call into them.
   std::vector<std::vector<std::int64_t>> boundaries(world);
   std::vector<std::vector<double>> fractions(world);
+  std::vector<std::shared_ptr<sirius::op::sort_range_layout>> layouts;
   std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks;
   for (worker_t r = 0; r < world; ++r) {
     sinks.push_back(std::make_unique<sirius::op::sirius_physical_exchange_sink>(
       key_types(), 0, c.all[r].service, 39, spec));
+    layouts.push_back(std::make_shared<sirius::op::sort_range_layout>());
+    sinks.back()->set_range_layout(layouts.back());
   }
   std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
   for (worker_t r = 0; r < world; ++r) {
@@ -2022,7 +2025,7 @@ TEST_CASE("a range exchange cuts a key evenly when the sample has fewer rows tha
       [&, r](std::shared_ptr<cudf::table const> made, std::vector<double> cut) {
         boundaries[r] = keys_of(*made);
         fractions[r]  = cut;
-        sinks[r]->set_range_boundaries(std::move(made), std::move(cut));
+        layouts[r]->set_exchange_boundaries(std::move(made), std::move(cut));
       }));
   }
 
@@ -2090,17 +2093,20 @@ TEST_CASE("a retried boundary task gives the range exchange the same boundary an
   spec.column_order    = {cudf::order::ASCENDING};
   spec.null_precedence = {cudf::null_order::BEFORE};
 
-  // The sinks and what each call hands them before the hooks, which call into them.
+  // The sinks, their layouts and what each call hands them before the hooks, which call into them.
   struct handed {
     std::vector<std::int64_t> boundaries;
     std::vector<double> fractions;
   };
   std::vector<std::vector<handed>> calls(world);
   bool failed_once = false;
+  std::vector<std::shared_ptr<sirius::op::sort_range_layout>> layouts;
   std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks;
   for (worker_t r = 0; r < world; ++r) {
     sinks.push_back(std::make_unique<sirius::op::sirius_physical_exchange_sink>(
       key_types(), 0, c.all[r].service, 45, spec));
+    layouts.push_back(std::make_shared<sirius::op::sort_range_layout>());
+    sinks.back()->set_range_layout(layouts.back());
   }
   std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
   for (worker_t r = 0; r < world; ++r) {
@@ -2112,8 +2118,8 @@ TEST_CASE("a retried boundary task gives the range exchange the same boundary an
       spec.null_precedence,
       [&, r](std::shared_ptr<cudf::table const> made, std::vector<double> cut) {
         calls[r].push_back({keys_of(*made), cut});
-        sinks[r]->set_range_boundaries(std::move(made), std::move(cut));
-        // Worker 0's task fails once, with its sink already set.
+        layouts[r]->set_exchange_boundaries(std::move(made), std::move(cut));
+        // Worker 0's task fails once, with its sink's layout already set.
         if (r == 0 && !std::exchange(failed_once, true)) {
           throw rmm::out_of_memory("injected after the exchange's boundaries");
         }
@@ -2128,7 +2134,7 @@ TEST_CASE("a retried boundary task gives the range exchange the same boundary an
   hooks[1]->share({{}, 0, 1 << 20, 1, {}, true}, utils::default_stream());
   wait_until([&] { return hooks[0]->ready() && hooks[1]->ready(); });
 
-  // The summaries stay held when the first attempt fails, and the retry sets the sink again.
+  // The summaries stay held when the first attempt fails, and the retry sets the layout again.
   CHECK_THROWS_AS(hooks[0]->make(utils::default_stream()), rmm::out_of_memory);
   CHECK(hooks[0]->holds_gathered_samples());
   static_cast<void>(hooks[0]->make(utils::default_stream()));
@@ -2187,13 +2193,16 @@ TEST_CASE("a worker whose range starts inside a sample row cuts its ranges from 
   spec.column_order    = {cudf::order::ASCENDING};
   spec.null_precedence = {cudf::null_order::BEFORE};
 
-  // The sinks and what the hooks hand them before the hooks, which call into them.
+  // The sinks, their layouts and what the hooks hand them before the hooks, which call into them.
   std::vector<std::vector<std::int64_t>> boundaries(world);
   std::vector<std::vector<double>> fractions(world);
+  std::vector<std::shared_ptr<sirius::op::sort_range_layout>> layouts;
   std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks;
   for (worker_t r = 0; r < world; ++r) {
     sinks.push_back(std::make_unique<sirius::op::sirius_physical_exchange_sink>(
       key_types(), 0, c.all[r].service, 41, spec));
+    layouts.push_back(std::make_shared<sirius::op::sort_range_layout>());
+    sinks.back()->set_range_layout(layouts.back());
   }
   std::vector<std::shared_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
   for (worker_t r = 0; r < world; ++r) {
@@ -2206,7 +2215,7 @@ TEST_CASE("a worker whose range starts inside a sample row cuts its ranges from 
       [&, r](std::shared_ptr<cudf::table const> made, std::vector<double> cut) {
         boundaries[r] = keys_of(*made);
         fractions[r]  = cut;
-        sinks[r]->set_range_boundaries(std::move(made), std::move(cut));
+        layouts[r]->set_exchange_boundaries(std::move(made), std::move(cut));
       }));
   }
   // Workers 0 to 2 take part through their hooks alone. Worker 3 has a SORT_SAMPLE, so that a

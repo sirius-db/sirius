@@ -171,9 +171,9 @@ void install_filter_merge(op::sirius_physical_hash_join& join,
                           std::size_t bloom_keys);
 
 /// Has @p sample take its boundaries from every worker's sample, all-gathered on @p stream, and
-/// give the range exchange's boundaries to @p sink, the EXCHANGE_SINK after it, in whose order
-/// the samples are merged. @p sink must outlive @p sample's boundary task. A sample left at all
-/// input takes @p sort_sample_bytes of it instead, unless that is 0.
+/// @p sink, the EXCHANGE_SINK after it, route by the exchange boundaries of @p sample's range
+/// layout. The samples are merged in @p sink's order. A sample left at all input takes
+/// @p sort_sample_bytes of it instead, unless that is 0.
 void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              op::sirius_physical_exchange_sink& sink,
                              std::shared_ptr<exchange::exchange_service> service,

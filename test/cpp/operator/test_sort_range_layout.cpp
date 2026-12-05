@@ -17,13 +17,20 @@
 #include "operator_test_utils.hpp"
 #include "sort_range_test_utils.hpp"
 
+#include <cudf/table/table.hpp>
+#include <cudf/utilities/default_stream.hpp>
+
 #include <catch.hpp>
+#include <op/sort_range_layout.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <random>
+#include <stdexcept>
+#include <vector>
 
 using namespace sirius::test::operator_utils;
 using namespace sirius::test::sort_range;
@@ -608,4 +615,104 @@ TEST_CASE("Sort ranges split equal keys from a thinned complete or partial sampl
             return r.rows > 0;
           }) == 1);
   }
+}
+
+TEST_CASE("Sort sample hands its partitions to its layout", "[sort_range_layout]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const stream = cudf::get_default_stream();
+
+  constexpr std::size_t rows_per_batch = 50;
+  std::vector<std::int32_t> high_keys(rows_per_batch);
+  std::iota(high_keys.begin(), high_keys.end(), 50);
+  std::vector<std::int32_t> low_keys(rows_per_batch);
+  std::iota(low_keys.begin(), low_keys.end(), 0);
+  auto batch_high = make_numeric_batch<std::int32_t>(*space, high_keys, cudf::type_id::INT32);
+  auto batch_low  = make_numeric_batch<std::int32_t>(*space, low_keys, cudf::type_id::INT32);
+
+  // Two partitions: 1000 estimated rows of the sampled width exceed 2500 bytes per partition.
+  sirius::op::sirius_physical_sort_sample sample(
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+    one_order(),
+    1000,
+    sirius::op::split_equal_keys::no,
+    1'000'000,
+    2500);
+  auto const range_layout = sample.range_layout();
+  REQUIRE(range_layout != nullptr);
+  CHECK_FALSE(range_layout->ready());
+  CHECK(range_layout->num_partitions() == 1);
+  CHECK(range_layout->partition_boundaries() == nullptr);
+
+  keep_key_rows(sample, {batch_high, batch_low}, stream);
+  (void)sample.execute(sirius::op::pipelineable_operator_data({batch_high, batch_low}), stream);
+
+  REQUIRE(range_layout->ready());
+  CHECK(range_layout->num_partitions() == 2);
+  CHECK(range_layout->sample_stats().num_ranges == 2);
+  REQUIRE(range_layout->partition_boundaries() != nullptr);
+  CHECK(copy_column_to_host<std::int32_t>(range_layout->partition_boundaries()->view().column(0)) ==
+        std::vector<std::int32_t>{50});
+  // The operator's accessors read the layout.
+  CHECK(&sample.get_partition_boundaries() == range_layout->partition_boundaries());
+  CHECK(sample.get_num_partitions() == 2);
+}
+
+TEST_CASE("Sort partition cuts by a layout set without a sample operator", "[sort_range_layout]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto const stream = cudf::get_default_stream();
+
+  auto range_layout = std::make_shared<sirius::op::sort_range_layout>();
+  sirius::op::sirius_physical_sort_partition partition(
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+    one_order(),
+    {},
+    30);
+  partition.set_range_layout(range_layout);
+
+  std::vector<std::int32_t> keys(30);
+  std::iota(keys.begin(), keys.end(), 0);
+  auto const batch = make_numeric_batch<std::int32_t>(*space, keys, cudf::type_id::INT32);
+
+  // Until the layout is ready the batch stays whole.
+  {
+    auto out          = partition.execute(sirius::op::pipelineable_operator_data({batch}), stream);
+    auto const& whole = dynamic_cast<sirius::op::sort_partition_output const&>(*out);
+    CHECK(whole.partitions == std::vector<std::size_t>{0});
+    CHECK(whole.get_data_batches().size() == 1);
+  }
+
+  // Boundaries 10 and 20: a row equal to a boundary starts the next partition.
+  auto const boundary_rows =
+    make_numeric_batch<std::int32_t>(*space, {10, 20}, cudf::type_id::INT32);
+  sirius::op::sort_range_layout::stats chosen;
+  chosen.num_ranges = 3;
+  range_layout->set_partitions(
+    3,
+    std::make_unique<cudf::table>(
+      sirius::get_cudf_table_view(*boundary_rows), stream, space->get_default_allocator()),
+    {},
+    chosen);
+  REQUIRE(range_layout->ready());
+  CHECK_THROWS_AS(range_layout->set_partitions(1, nullptr, {}, chosen), std::logic_error);
+
+  auto out        = partition.execute(sirius::op::pipelineable_operator_data({batch}), stream);
+  auto const& cut = dynamic_cast<sirius::op::sort_partition_output const&>(*out);
+  REQUIRE(cut.partitions == std::vector<std::size_t>{0, 1, 2});
+  auto const& slices = cut.get_data_batches();
+  REQUIRE(slices.size() == 3);
+  for (std::size_t i = 0; i < slices.size(); ++i) {
+    std::vector<std::int32_t> expected(10);
+    std::iota(expected.begin(), expected.end(), static_cast<std::int32_t>(10 * i));
+    CHECK(copy_column_to_host<std::int32_t>(sirius::get_cudf_table_view(*slices[i]).column(0)) ==
+          expected);
+  }
+
+  // The operator frees the boundary rows when its pipeline ends.
+  REQUIRE(range_layout->partition_boundaries() != nullptr);
+  partition.finalize_operator();
+  CHECK(range_layout->partition_boundaries() == nullptr);
 }

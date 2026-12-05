@@ -386,8 +386,6 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     REQUIRE(hook->key_columns.size() == 1);
     CHECK(hook->key_columns[0] == 0);
     CHECK(hook->num_parts[0] == 1);
-    CHECK(sample_op.get_range_sample_stats().complete_input);
-    CHECK(sample_op.get_range_sample_stats().est_source == "measured");
 
     // This process has shared its sample. The task has ended, and nothing waits for the other
     // processes but the pipeline, which stays open.
@@ -419,6 +417,9 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     CHECK(hook->key_columns.size() == 1);
     CHECK(sample_op.boundaries_computed());
     CHECK(sample_op.get_num_partitions() == 1);
+    // The layout holds what the first task learned of the sample.
+    CHECK(sample_op.get_range_sample_stats().complete_input);
+    CHECK(sample_op.get_range_sample_stats().est_source == "measured");
     CHECK(sample_op.all_ports_empty());
     CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(nullptr), std::logic_error);
     CHECK(sample_op.cross_worker_boundaries() == hook.get());
@@ -537,7 +538,7 @@ TEST_CASE(
     std::move(orders),
     {},
     1000);
-  partition_op.set_sample_op(&sample_op);
+  partition_op.set_range_layout(sample_op.range_layout());
   std::vector<std::shared_ptr<cucascade::data_batch>> const one{
     make_numeric_batch<int32_t>(*space, {1, 2, 3}, cudf::type_id::INT32)};
   pipelineable_operator_data const batch{one};
@@ -1468,7 +1469,7 @@ TEST_CASE("sirius_physical_sort_partition never splits tied rows on the full key
   CHECK(sample_op.get_num_partitions() == 6);
 
   sirius_physical_sort_partition partition_op(types, copy_orders(orders), {0}, 0);
-  partition_op.set_sample_op(&sample_op);
+  partition_op.set_range_layout(sample_op.range_layout());
   std::map<int32_t, std::set<std::size_t>> ranges_of_value;
   for (auto const& batch : batches) {
     auto output =
@@ -1530,7 +1531,7 @@ TEST_CASE("sirius_physical_sort_partition never splits rows tied on a key prefix
   CHECK(sample_op.get_num_partitions() <= 9);
 
   sirius_physical_sort_partition partition_op(two_int_types(), copy_orders(orders), {0, 1}, 0);
-  partition_op.set_sample_op(&sample_op);
+  partition_op.set_range_layout(sample_op.range_layout());
 
   std::map<std::optional<int32_t>, std::set<std::size_t>> ranges_of_prefix;
   std::size_t total_rows = 0;
@@ -1581,7 +1582,7 @@ TEST_CASE("sirius_physical_sort_partition rejects a key type that differs from t
   REQUIRE(sample_op.get_num_partitions() > 1);
 
   sirius_physical_sort_partition partition_op(two_int_types(), copy_orders(orders), {0, 1}, 0);
-  partition_op.set_sample_op(&sample_op);
+  partition_op.set_range_layout(sample_op.range_layout());
   auto wide = make_prefix_batch(*space, key, valid, value, cudf::type_id::INT64);
   CHECK_THROWS_AS(
     partition_op.execute(pipelineable_operator_data({wide}), cudf::get_default_stream()),
