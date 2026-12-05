@@ -64,7 +64,7 @@ The main components are:
 
 The probe key's entry ordinal and a target's output ordinal are different coordinate spaces. The discovery walk performs that translation; channel push, storage, and lookup all use the target output ordinal.
 
-For build evidence, projections and a plain deduplication aggregate over a `CTE_REF` retain the underlying opaque-relation evidence. The aggregate must have no aggregate expressions or grouping functions and use ordinary grouping over all its keys. This permits filters built from the deduplicated output; it does not trace scan lineage through a CTE reference.
+For build evidence, projections and a plain deduplication aggregate over a `CTE_REF` retain the underlying opaque-relation evidence. The aggregate must have no aggregate expressions or grouping functions and use ordinary grouping over all its keys. This permits filters built from the deduplicated output; it does not trace scan lineage through a CTE reference. A streaming fragment's input (`sirius_stream_source`) is the same kind of evidence: its rows come from another fragment, so a join in the fragment whose build is that input can filter the scans on its probe side.
 
 A SEMI or ANTI comparison join anywhere in the build subtree (either side variant) is also evidence. Such a join only removes rows, so the build it feeds is reduced like a filtered one. DuckDB's own join-filter test does not count it. DuckDB attaches a correlated subquery's outer keys with a semi join on one table; this evidence lets the join above that table publish the reduction to its probe side.
 

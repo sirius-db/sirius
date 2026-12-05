@@ -25,10 +25,13 @@ Keep the default per-thread reservation tracking mode. `per_stream_reservation: 
 when the limit exceeds one: conversions may change streams, and the underlying per-stream tracker
 reset cannot safely race allocation on another user's stream.
 
-Concurrent FFI/streaming calls on one Context are outside this contract; the FFI Context
-serializes them. Building a fragment does not retain a query admission permit. Running one
-holds a permit through execution and retirement, and nested execution windows fail explicitly.
-Independent DatabaseInstances sharing the process GPU allocator also require a separate ownership
+FFI fragments follow this contract. Each `sirius::ffi::Fragment` has its own connection, so the
+fragments of one Context are built and run at the same time, up to the admission limit (see
+[Concurrent fragments](streaming-fragments.md#concurrent-fragments)). Building a fragment takes
+shared planning access and does not retain a query admission permit. Running one holds a permit
+through execution and retirement, also while it waits for the senders of an exchange input, and
+nested execution windows on one connection fail explicitly.
+Independent DatabaseInstances sharing the process GPU allocator require a separate ownership
 contract. Multiple connections to one DatabaseInstance use the shared runtime described here.
 
 ## Admission, planning and maintenance
