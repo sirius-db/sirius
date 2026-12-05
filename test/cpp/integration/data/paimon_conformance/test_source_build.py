@@ -170,6 +170,27 @@ class SourceBuildTests(unittest.TestCase):
         actual_logged_run = builder.run
 
         def probe_or_run(args, **kwargs):
+            # The fake archives and CLI follow the fixture recipe. The real
+            # Git pin gate is exercised separately by HostCompatibilityTests.
+            if args == [
+                "git",
+                "-C",
+                str(builder.ROOT),
+                "ls-tree",
+                "HEAD",
+                "--",
+                "duckdb",
+                "sirius-duckdb/duckdb",
+            ]:
+                pin = self.recipe["sources"]["duckdb"]["commit"]
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout=(
+                        f"160000 commit {pin}\tduckdb\n"
+                        f"160000 commit {pin}\tsirius-duckdb/duckdb\n"
+                    ),
+                )
             if args[0] == str(self.cli):
                 return subprocess.CompletedProcess(
                     args,
