@@ -36,7 +36,7 @@ CREATE TABLE dec_cast AS SELECT id, v::DECIMAL(9,2) AS d9, v::DECIMAL(18,2) AS d
 statement ok
 CHECKPOINT;
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
@@ -80,7 +80,7 @@ endloop
 
 endloop
 
-# The CPU answer does not depend on the strategy, so one label serves the three strategies.
+# The CPU answer does not depend on the strategy, so one label serves every strategy.
 foreach gpu false true
 
 statement ok
@@ -113,7 +113,7 @@ CREATE TABLE dec_bounds AS SELECT id, v::DECIMAL(18,2) AS v FROM (VALUES (1,127.
 statement ok
 CHECKPOINT;
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
@@ -139,7 +139,8 @@ SELECT CAST(v AS TINYINT) FROM dec_bounds;
 Sirius GPU execution failed
 
 # ... and with the fallback on DuckDB runs the statement again: the error is the error of the CPU run,
-# with exactly one runtime fallback. Both runs are held to the whole first line of the message (the
+# with exactly one GPU execution and one runtime fallback (the C++ test's CPU Replay path: no
+# plan-time fallback). Both runs are held to the whole first line of the message (the
 # runner matches one line). The counters are read with gpu_execution off, so that the read itself is
 # not a GPU statement.
 statement ok
@@ -167,10 +168,10 @@ Conversion Error: Failed to cast decimal value 128 to type INT8 when casting fro
 statement ok
 SET gpu_execution = false;
 
-query I
-SELECT s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before b;
 ----
-1
+1	0	1	1
 
 statement ok
 SET enable_duckdb_fallback = false;
@@ -197,7 +198,7 @@ RESET expression_evaluator_strategy;
 statement ok
 COPY (SELECT id, v::DECIMAL(38,2) AS v FROM (VALUES (1,'18446744073709551615.49'), (2,'18446744073709551615.50'), (3,'9223372036854775807.49'), (4,'9223372036854775807.50'), (5,'-9223372036854775808.49'), (6,'-9223372036854775808.50'), (7,NULL)) t(id,v)) TO '{TEST_DIR}/decimal_integer_cast_decimal_cast.parquet' (FORMAT PARQUET);
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';

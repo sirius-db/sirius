@@ -23,9 +23,9 @@ statement ok
 CREATE TEMP TABLE stats_at_start AS SELECT * FROM sirius_execution_stats();
 
 # The three C++ cases create a table timestamps, anew for each GENERATE value (column type and
-# strategy). Here a case creates it once for each column type, the three strategies read it, and it
+# strategy). Here a case creates it once for each column type, the strategies read it, and it
 # is dropped before the next type. The CPU answer does not depend on the strategy, so one label
-# serves the three strategies.
+# serves every strategy.
 # check_extraction of the C++ file also requires that every result column is BIGINT, with the CPU and
 # with the GPU. A label compares the printed values only, so the column types are not checked here.
 
@@ -105,7 +105,7 @@ INSERT INTO timestamps VALUES (19, NULL), (20, NULL);
 statement ok
 CHECKPOINT;
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
@@ -167,7 +167,7 @@ INSERT INTO timestamps VALUES (0, '1994-12-31', '1994-01-01 00:00:00'), (1, '199
 statement ok
 CHECKPOINT;
 
-foreach strategy materialize ast_interpret ast_jit
+foreach strategy materialize ast_interpret ast_jit nvrtc_jit
 
 statement ok
 SET expression_evaluator_strategy = '{strategy}';
@@ -230,7 +230,8 @@ DROP TABLE timestamps;
 
 # ---- case: timestamp precision casts match DuckDB
 
-# The C++ case runs for each source precision and each strategy. The targets are every finer
+# The C++ case runs for each source precision and for three strategies that it lists itself (it does
+# not use the shared list, so it has no nvrtc_jit run). The targets are every finer
 # precision, and for TIMESTAMP_NS the rounding cast to microseconds. The targets and the unit in the
 # GPU message depend on the source, so the four sources are written out.
 # Every finite value of timestamps fits TIMESTAMP_NS, which spans 1677-09-21 to 2262-04-11. The
