@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "data/spill_provenance.hpp"
 #include "log/logging.hpp"
 
 #include <cuda/stream>
@@ -107,6 +108,18 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
 
   // Acquire a read-only lock
   cucascade::read_only_data_batch read_accessor = batch->to_read_only();
+  if (spill_provenance::trace::on()) {
+    auto const tier = read_accessor.get_current_tier();
+    auto const& ctx = spill_provenance::tl_task_context;
+    spill_provenance::trace_event("C",
+                                  batch->get_batch_id(),
+                                  tier == cucascade::memory::Tier::GPU    ? 'G'
+                                  : tier == cucascade::memory::Tier::HOST ? 'H'
+                                                                          : 'D',
+                                  ctx.pipeline_id,
+                                  ctx.task_id,
+                                  ctx.first_op_id);
+  }
 
   // Determine the target memory space
   const auto* target_space =
@@ -176,8 +189,25 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
           };
           // mut_accessor to the original batch dropped.
         }
+        auto const restore_start = std::chrono::steady_clock::now();
+        std::uint64_t const restore_bytes =
+          spill_provenance::enabled()
+            ? mut_accessor.get_data()->get_uncompressed_data_size_in_bytes()
+            : 0;
         mut_accessor.convert_to<cucascade::gpu_table_representation>(
           registry, target_space, stream);
+        if (spill_provenance::enabled()) {
+          stream.sync();
+          auto const restore_ns = spill_provenance::elapsed_ns(restore_start);
+          spill_provenance::registry::get().record_restored(
+            batch->get_batch_id(), restore_bytes, restore_ns);
+          spill_provenance::trace_event("R",
+                                        batch->get_batch_id(),
+                                        restore_bytes,
+                                        restore_ns,
+                                        spill_provenance::tl_task_context.pipeline_id,
+                                        spill_provenance::tl_task_context.task_id);
+        }
 
         // exclusive mutable access dropped.
       }

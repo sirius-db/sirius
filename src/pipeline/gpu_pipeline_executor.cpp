@@ -20,6 +20,7 @@
 #include "cucascade/memory/stream_pool.hpp"
 #include "cuda/device_health.hpp"
 #include "cuda_runtime_api.h"
+#include "data/spill_provenance.hpp"
 #include "downgrade/downgrade_executor.hpp"
 #include "exec/leased_callable.hpp"
 #include "log/logging.hpp"
@@ -32,6 +33,7 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <util/stream_check_wrapper.hpp>
 
 #include <atomic>
@@ -296,6 +298,16 @@ void gpu_pipeline_executor::process_task(
       auto* mem_space = _memory_space;
       size_t freed    = 0;
       std::mutex reservation_mutex;
+      auto const demand_start_ns = spill_provenance::now_ns();
+      absl::Cleanup demand_trace = [&] {
+        spill_provenance::trace_event("D",
+                                      demand_start_ns,
+                                      static_cast<std::int64_t>(gpu_task->get_pipeline_id()),
+                                      static_cast<std::int64_t>(gpu_task->get_task_id()),
+                                      bytes_needs,
+                                      shortfall,
+                                      freed);
+      };
       try {
         freed =
           _downgrade_executor
