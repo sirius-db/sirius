@@ -386,6 +386,10 @@ struct str_split_compressed_representation : standalone_compressed_representatio
 
   [[nodiscard]] std::unique_ptr<cudf::column> decompress(decode_frame& frame) const override;
 
+  /// decompress() for a rep nothing else reads: moves the channels into the strings column
+  /// instead of copying them, leaving channels_ empty.
+  [[nodiscard]] std::unique_ptr<cudf::column> release_strings(decode_frame& frame);
+
   OpId kind() const override { return OpId::StrSplit; }
 };
 
