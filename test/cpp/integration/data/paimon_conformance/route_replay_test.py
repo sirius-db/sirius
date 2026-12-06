@@ -111,6 +111,24 @@ class RouteReplay(unittest.TestCase):
                 "wrong-owner native evidence",
             ),
             ("Native Arrow import joined", "device=0", "device=7", "pool device"),
+            (
+                "Native Arrow import joined",
+                "device=0",
+                "device=00",
+                "Noncanonical native GPU device",
+            ),
+            (
+                "Native Arrow import joined contract=1 generation=6 unit=1",
+                "unit=1",
+                "unit=99",
+                "Arrow import owner or unit",
+            ),
+            (
+                "Native Arrow import joined contract=1 generation=6 unit=1",
+                "unit=1",
+                "unit=01",
+                "Arrow import owner or unit",
+            ),
             ("Native Arrow import joined", " attempt=1", "", "native evidence"),
             (
                 "Native Arrow import joined",
@@ -142,7 +160,12 @@ class RouteReplay(unittest.TestCase):
                 "generation=7",
                 "Arrow import owner",
             ),
-            ("Native Arrow import joined", None, "", "native evidence"),
+            (
+                "Native Arrow import joined contract=1 generation=6 unit=1",
+                None,
+                "",
+                "native evidence",
+            ),
             (
                 "Paimon reader EOF",
                 "attempt=1",
@@ -200,6 +223,24 @@ class RouteReplay(unittest.TestCase):
                     self.assertIn(before, gpu["log"][index])
                     gpu["log"][index] = gpu["log"][index].replace(before, after)
                 self.replay(gpu, 1, diagnostic)
+
+    def test_native_units_must_follow_claim_order(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        imports = [
+            i
+            for i, line in enumerate(gpu["log"])
+            if line.startswith("Native Arrow import joined")
+        ]
+        first, second = imports
+        gpu["log"][first], gpu["log"][second] = gpu["log"][second], gpu["log"][first]
+        self.replay(gpu, 1, "Arrow import owner or unit")
+
+    def test_native_backing_requires_canonical_contract(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        gpu["log"] = [
+            line.replace("contract=1 ", "contract=01 ") for line in gpu["log"]
+        ]
+        self.replay(gpu, 1, "Paimon backing")
 
     def test_native_eof_cannot_precede_import_or_follow_retirement(self):
         for prefix in ("Native Arrow import joined", "Native Arrow ledger retirement"):

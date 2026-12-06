@@ -350,9 +350,9 @@ void require_gpu(std::string const& log,
   static const std::regex retired{
     R"(^Native Arrow ledger retirement contract=([0-9]+) generation=([0-9]+) permits=0 units=0$)"};
   std::string contract, generation, attempt;
-  std::set<std::uint64_t> units;
   std::set<std::uint64_t> import_devices;
-  std::uint64_t rows    = 0;
+  // This binding uses the Arrow driver's serial, zero-based claim sequence.
+  std::uint64_t next_unit = 0, rows = 0;
   unsigned native_stage = 0;
   while (std::getline(input, line)) {
     std::smatch match;
@@ -387,8 +387,10 @@ void require_gpu(std::string const& log,
       continue;
     }
     if (std::regex_match(line, match, backing)) {
-      if (!contract.empty() || !window.empty() || std::stoull(match[1]) == 0 ||
-          std::stoull(match[2]) == 0 || std::stoull(match[2]) > std::stoull(match[3]))
+      auto const contract_id = std::stoull(match[1]);
+      if (!contract.empty() || !window.empty() || contract_id == 0 ||
+          match[1] != std::to_string(contract_id) || std::stoull(match[2]) == 0 ||
+          std::stoull(match[2]) > std::stoull(match[3]))
         throw std::runtime_error("Paimon backing is ambiguous or uncharged");
       contract = match[1];
     } else if (std::regex_match(line, match, window_begin)) {
@@ -434,7 +436,7 @@ void require_gpu(std::string const& log,
       if (std::regex_match(line, match, imported) && native_stage == 0) {
         if (match[1] != contract || (!generation.empty() && match[2] != generation) ||
             match[2] == "0" || match[2] != std::to_string(observation.planning_generation) ||
-            !units.emplace(std::stoull(match[3])).second)
+            match[3] != std::to_string(next_unit))
           throw std::runtime_error("Native Arrow import owner or unit mismatch");
         auto const imported_attempt = std::stoull(match[6]);
         if (imported_attempt == 0 || match[6] != std::to_string(imported_attempt) ||
@@ -445,8 +447,12 @@ void require_gpu(std::string const& log,
         auto const count = std::stoull(match[4]);
         if (match[4] != std::to_string(count) || count == 0 || count > expected.rows - rows)
           throw std::runtime_error("Unexpected native row count");
+        auto const device = std::stoull(match[5]);
+        if (match[5] != std::to_string(device))
+          throw std::runtime_error("Noncanonical native GPU device");
+        ++next_unit;
         rows += count;
-        import_devices.emplace(std::stoull(match[5]));
+        import_devices.emplace(device);
       } else if (std::regex_match(line, match, eof) && native_stage == 0 && rows == expected.rows &&
                  match[1] == contract && match[2] == generation && match[3] == attempt &&
                  match[4] == std::to_string(expected.id)) {
