@@ -98,6 +98,7 @@ following variables to absolute, canonical paths before launching the pair:
 SIRIUS_TEST_SINGLE_GPU=1 pixi run --locked python3 \
   test/cpp/integration/data/paimon_conformance/run_e2e.py \
   --binary "$SIRIUS_UNITTEST" --sha256 "$SIRIUS_UNITTEST_SHA256" \
+  --discover \
   --input-receipt "$SIRIUS_PAIMON_INPUT_RECEIPT" \
   --output "$SIRIUS_PAIMON_E2E_ARTIFACTS/attempts"
 ```
@@ -121,13 +122,54 @@ checker. Retain the as-loaded module records and same-binary discovery XML
 alongside the attempt. Record the combined verdicts using
 [#2213](https://github.com/sirius-db/sirius/issues/2213).
 
-Select `[paimon_e2e_history]` separately on the same frozen test binary and save
-its discovery and execution XML. The case runs ordinary SQL with fallback off
+Run the launcher again with `--group history --discover` on the same frozen
+test binary. This selects `[paimon_e2e_history]` and retains its own discovery
+XML, execution XML, exit status and both statement receipts. The case runs ordinary SQL with fallback off
 and compares explicit snapshot 1 with the default latest snapshot, using the
 independent three-row and four-row expectations. The successful latest query
 must fail comparison against the historical expectation. Track this result
 separately from the two route cases. Empty and unknown snapshot checks are
 outside this historical test.
+
+### Memory accounting
+
+The admitted Paimon SDK pool caps requests that use the supplied allocator.
+The cap covers the SDK pool's charged backing. Track allocations outside that
+allocator separately, including planning objects and metadata, snapshot and
+manifest decoding, allocator-independent Avro and Parquet work buffers, and
+Arrow export objects or buffers whose allocator differs from the supplied pool.
+Track Sirius's copied Arrow batches and GPU allocations in their owning engine
+budgets. The exact outside-pool coverage, limits and maximum qualified input
+sizes depend on the SDK, enabled formats and build. Record them with the
+qualified versions and resource evidence. For cancellation and errors, check
+that the measured work retires and resources return to the initialized baseline.
+
+### Report references
+
+Use the public acceptance requirements in
+[#2213](https://github.com/sirius-db/sirius/issues/2213). Record PASS, FAIL or
+NOT RUN for each row in the version-bound qualification report, with the original
+outputs and the scope of each executed case. Preserve separate evidence for M1
+append-only and M2 primary-key tables.
+
+| Row | Evidence to link from the qualification report |
+| --- | --- |
+| Q01 | GPU pair attempt, authenticated scan and owned GPU route |
+| Q02 | Forced-CPU pair attempt and designated checker rejection |
+| Q03 | History attempt and separate empty and unknown snapshot results |
+| Q04 | Batch counts, terminal read and independent result |
+| Q05 | Projected and filter-only columns, schema and typed result |
+| Q06 | Prepared, repeated and multiple scan SQL and per-scan bindings |
+| Q07 | Concurrent writer, schema and snapshot-retention observations |
+| Q08 | Read and import error outcomes before and after progress |
+| Q09 | In-flight cancellation and retirement records |
+| Q10 | Memory limits, input sizes, admission and refusal evidence |
+| Q11 | Resource cleanup, replay decisions and same-connection queries |
+| Q12 | Fresh-session load orders, actual image origins and ABI checks |
+| Q13 | Clean acquisition, immutable build and installation evidence |
+| Q14 | CI job, discovery and execution reports, exit status and artifacts |
+| Q15 | M2 independent primary-key results and [duckdb-paimon #95](https://github.com/polardb/duckdb-paimon/issues/95) disposition |
+| Q16 | Results from the affected checks on actual merged revisions |
 
 ### CPU reader
 

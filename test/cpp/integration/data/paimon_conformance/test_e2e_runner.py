@@ -41,11 +41,17 @@ class E2ERunnerTests(unittest.TestCase):
         mode=0o755,
         extra=(),
         env=None,
+        selector="[paimon_e2e]",
+        discovery=None,
     ):
         self.binary.write_text(
             f"#!{sys.executable}\n"
             "import os, pathlib, signal, sys, time\n"
-            "assert sys.argv[1] == '[paimon_e2e]'\n"
+            f"assert sys.argv[1] == {selector!r}\n"
+            "if sys.argv[2] == '--list-tests':\n"
+            "    assert sys.argv[3:5] == ['--reporter', 'xml']\n"
+            f"    pathlib.Path(sys.argv[sys.argv.index('--out')+1]).write_text({discovery!r})\n"
+            "    raise SystemExit(0)\n"
             "assert sys.argv[2:6] == ['--warn', 'NoAssertions', '--reporter', 'xml']\n"
             "pathlib.Path('launched').write_text('yes')\n"
             + (
@@ -117,6 +123,46 @@ class E2ERunnerTests(unittest.TestCase):
                 self.root = Path(tmp)
                 self.binary = self.root / "child"
                 self.assertEqual(self.invoke(xml, expected=1)["state"], "FAIL")
+
+    def test_history_requires_named_discovery_and_execution(self):
+        name = "Paimon E2E binds a retained historical snapshot"
+        discovery = (
+            f"<MatchingTests><TestCase><Name>{name}</Name></TestCase></MatchingTests>"
+        )
+        execution = (
+            '<Catch2TestRun xml-format-version="3">'
+            f'<TestCase name="{name}"><OverallResult success="true" skips="0"/></TestCase>'
+            '<OverallResults successes="1" failures="0" expectedFailures="0" skips="0"/>'
+            '<OverallResultsCases successes="1" failures="0" expectedFailures="0" skips="0"/>'
+            "</Catch2TestRun>"
+        )
+        for found, ran, expected, phase in (
+            (discovery, execution, 0, None),
+            ("<MatchingTests/>", execution, 1, "discovery"),
+            (discovery, XML, 1, "execution"),
+        ):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp)
+                self.binary = self.root / "child"
+                result = self.invoke(
+                    ran,
+                    extra=("--group", "history", "--discover"),
+                    selector="[paimon_e2e_history]",
+                    discovery=found,
+                    expected=expected,
+                )
+                self.assertEqual(
+                    (self.attempt / "discovery/tests.xml").read_text(), found
+                )
+                self.assertEqual(result["discovery"]["process"]["exit_status"], 0)
+                if phase:
+                    self.assertIn(phase, result["error"])
+                else:
+                    self.assertEqual(result["discovery"]["cases"], [name])
+                    self.assertEqual(result["cases"], [name])
+                self.assertEqual(
+                    (self.attempt / "launched").exists(), phase != "discovery"
+                )
 
     def test_missing_input_receipt_stops_before_launch(self):
         report = self.invoke(

@@ -31,6 +31,7 @@ CASES = {
     "Paimon E2E append snapshot GPU",
     "Paimon E2E forced CPU rejects GPU qualification",
 }
+HISTORY_CASES = {"Paimon E2E binds a retained historical snapshot"}
 
 
 class TerminationRequested(BaseException):
@@ -115,10 +116,10 @@ def verify_inputs(path):
     return {"receipt_sha256": hashlib.sha256(raw).hexdigest(), **receipt}
 
 
-def case_evidence(root):
+def case_evidence(root, names=("gpu", "forced-cpu")):
     evidence = {}
     seen_contexts = set()
-    for name in ("gpu", "forced-cpu"):
+    for name in names:
         case = root / name
         files = {
             filename: digest(case / filename)
@@ -140,7 +141,7 @@ def case_evidence(root):
             raise ValueError("Cases share a telemetry context")
         seen_contexts.add(telemetry)
         entities = ["Query", "Task"]
-        if name == "gpu":
+        if name != "forced-cpu":
             entities += [
                 "Plan",
                 "Operator",
@@ -171,14 +172,26 @@ def case_evidence(root):
     return evidence
 
 
-def verify_xml(raw):
+def verify_discovery(raw, expected):
+    root = ET.fromstring(raw)
+    names = [case.findtext("Name") for case in root.findall("TestCase")]
+    if (
+        root.tag != "MatchingTests"
+        or len(names) != len(expected)
+        or set(names) != expected
+    ):
+        raise ValueError(f"Incomplete or unexpected E2E case discovery: {names}")
+    return names
+
+
+def verify_xml(raw, expected=CASES):
     root = ET.fromstring(raw)
     if root.tag != "Catch2TestRun" or root.get("xml-format-version") != "3":
         raise ValueError("Expected Catch2 XML format 3")
     cases = root.findall("TestCase")
     names = [case.get("name") for case in cases]
-    if len(names) != len(CASES) or set(names) != CASES:
-        raise ValueError(f"Incomplete or unexpected E2E case discovery: {names}")
+    if len(names) != len(expected) or set(names) != expected:
+        raise ValueError(f"Incomplete or unexpected E2E case execution: {names}")
     for case in cases:
         results = case.findall("OverallResult")
         if len(results) != 1 or results[0].attrib != {"success": "true", "skips": "0"}:
@@ -196,7 +209,7 @@ def verify_xml(raw):
             raise ValueError("Skipped assertions in E2E report")
     for tag, expected_successes in (
         ("OverallResults", None),
-        ("OverallResultsCases", len(CASES)),
+        ("OverallResultsCases", len(expected)),
     ):
         results = root.findall(tag)
         if len(results) != 1:
@@ -378,6 +391,12 @@ def main(argv=None):
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument("--group", choices=("pair", "history"), default="pair")
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help="Require and retain Catch2 discovery before execution",
+    )
     parser.add_argument(
         "--input-receipt", type=Path, help="Frozen input pins for qualification"
     )
@@ -388,10 +407,19 @@ def main(argv=None):
         parser.error("timeout must be finite and positive")
     args.output.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="run-", dir=args.output)).resolve()
+    selector, expected_cases, evidence_names = (
+        ("[paimon_e2e]", CASES, ("gpu", "forced-cpu"))
+        if args.group == "pair"
+        else (
+            "[paimon_e2e_history]",
+            HISTORY_CASES,
+            ("history", "history-latest-control"),
+        )
+    )
     report = {
         "state": "NOT RUN",
-        "scope": "selected C++ test pair; not a complete E2E or build-provenance qualification",
-        "expected_cases": sorted(CASES),
+        "scope": f"selected C++ {args.group} cases",
+        "expected_cases": sorted(expected_cases),
         "process": {"termination": "not_started", "exit_status": None},
     }
     status = 1
@@ -409,9 +437,9 @@ def main(argv=None):
             if not evidence.is_absolute() or evidence.resolve(strict=True) != evidence:
                 raise ValueError("Expected canonical case evidence directory")
             report["case_evidence_root"] = str(evidence)
-            if any(os.path.lexists(evidence / name) for name in ("gpu", "forced-cpu")):
+            if any(os.path.lexists(evidence / name) for name in evidence_names):
                 raise ValueError(
-                    "Case evidence directory already contains a pair attempt"
+                    "Case evidence directory already contains a selected attempt"
                 )
         binary = args.binary.resolve(strict=True)
         observed = digest(binary)
@@ -420,9 +448,40 @@ def main(argv=None):
         )
         if observed != args.sha256:
             raise ValueError("Test binary SHA256 mismatch")
+        if args.discover:
+            discovery = directory / "discovery"
+            discovery.mkdir()
+            xml = discovery / "tests.xml"
+            command = [
+                str(binary),
+                selector,
+                "--list-tests",
+                "--reporter",
+                "xml",
+                "--out",
+                str(xml),
+            ]
+            discovery_report = report["discovery"] = {
+                "argv": command,
+                "process": {"termination": "not_started", "exit_status": None},
+            }
+            run_child(
+                command,
+                discovery,
+                args.timeout,
+                discovery_report["process"],
+                interrupts,
+            )
+            interrupts.check()
+            if digest(binary) != observed:
+                raise ValueError("Test binary changed during discovery")
+            with regular_reader(xml) as stream:
+                raw_xml = stream.read()
+            discovery_report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
+            discovery_report["cases"] = verify_discovery(raw_xml, expected_cases)
         command = [
             str(binary),
-            "[paimon_e2e]",
+            selector,
             "--warn",
             "NoAssertions",
             "--reporter",
@@ -438,12 +497,12 @@ def main(argv=None):
             raise ValueError("Test binary changed during execution")
         with regular_reader(directory / "tests.xml") as stream:
             raw_xml = stream.read()
-        report["cases"] = verify_xml(raw_xml)
+        report["cases"] = verify_xml(raw_xml, expected_cases)
         report["xml_sha256"] = hashlib.sha256(raw_xml).hexdigest()
         if args.input_receipt is not None:
             if verify_inputs(args.input_receipt) != report["inputs"]:
                 raise ValueError("Input receipt changed during execution")
-            report["case_evidence"] = case_evidence(evidence)
+            report["case_evidence"] = case_evidence(evidence, evidence_names)
         interrupts.check()
         report["state"] = "PASS"
         status = 0
