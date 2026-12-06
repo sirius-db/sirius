@@ -130,6 +130,87 @@ mod ffi {
             config_path: &CxxString,
             cfg: SharedPtr<ObjectStoreConfig>,
         ) -> Result<UniquePtr<Context>>;
+
+        /// One plan fragment of a multi-fragment query, running on the [`Context`] it was made
+        /// from. The contract of every member is documented on the C++ class.
+        type Fragment;
+
+        /// Create a [`Fragment`] on `context`.
+        ///
+        /// # Safety
+        /// `context` must outlive the returned fragment, which keeps a reference to it. The
+        /// safe [`crate::Fragment`] wrapper upholds this by sharing ownership of the context.
+        unsafe fn make_fragment(context: Pin<&mut Context>) -> Result<UniquePtr<Fragment>>;
+
+        /// Name of the view a plan reads to consume input stream `stream_id`.
+        fn stream_view_name(stream_id: u64) -> UniquePtr<CxxString>;
+
+        /// Declare one column of input stream `stream_id`, in plan order. `ty` is a DuckDB
+        /// type name. Fails after `build()`.
+        fn declare_input_column(
+            self: Pin<&mut Fragment>,
+            stream_id: u64,
+            name: &CxxString,
+            ty: &CxxString,
+        ) -> Result<()>;
+
+        /// Declare a sender that must close input stream `stream_id` before it ends.
+        fn declare_input_sender(
+            self: Pin<&mut Fragment>,
+            stream_id: u64,
+            sender_id: u32,
+        ) -> Result<()>;
+
+        /// Declare the row count of input stream `stream_id`, summed over its senders.
+        fn declare_input_cardinality(
+            self: Pin<&mut Fragment>,
+            stream_id: u64,
+            rows: u64,
+        ) -> Result<()>;
+
+        /// Declare an output stream. A fragment without one is a result fragment.
+        fn declare_output(self: Pin<&mut Fragment>, stream_id: u64) -> Result<()>;
+
+        /// Every declared output receives the full fragment output.
+        fn declare_output_broadcast(self: Pin<&mut Fragment>) -> Result<()>;
+
+        /// Declare one hash-partition key column of a multi-output fragment.
+        fn declare_output_hash_key(self: Pin<&mut Fragment>, column_index: u32) -> Result<()>;
+
+        /// Lower and plan the serialized Substrait plan against the declared streams. A failed
+        /// build leaves the fragment unbuilt.
+        fn build(self: Pin<&mut Fragment>, substrait_plan: &CxxString) -> Result<()>;
+
+        /// Move every batch parked on `source`'s output stream `source_stream_id` into this
+        /// fragment's input stream `input_stream_id`, then close `sender_id` on it. Returns
+        /// the number of batches moved.
+        fn relay_from(
+            self: Pin<&mut Fragment>,
+            source: Pin<&mut Fragment>,
+            source_stream_id: u64,
+            input_stream_id: u64,
+            sender_id: u32,
+        ) -> Result<usize>;
+
+        fn close_input(self: Pin<&mut Fragment>, stream_id: u64, sender_id: u32) -> Result<()>;
+
+        /// Execute the fragment and block until its pipelines finish.
+        fn run(self: Pin<&mut Fragment>) -> Result<()>;
+
+        /// Write a result fragment's rows into the Arrow C Data Interface stream at
+        /// `out_stream_addr`.
+        ///
+        /// # Safety
+        /// `out_stream_addr` must be the address of a valid, writable `ArrowArrayStream` that
+        /// outlives this call.
+        unsafe fn result_to_arrow(self: Pin<&mut Fragment>, out_stream_addr: usize) -> Result<()>;
+
+        fn output_batch_count(self: &Fragment, stream_id: u64) -> Result<usize>;
+
+        fn output_row_count(self: &Fragment, stream_id: u64) -> Result<u64>;
+
+        /// DuckDB type names of the output columns of an intermediate fragment.
+        fn output_types(self: &Fragment) -> Result<UniquePtr<CxxVector<CxxString>>>;
     }
 }
 
@@ -155,5 +236,8 @@ pub use ffi::{
     Context, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
     drop_object_store_prefix, make_context, make_context_from_config,
     make_context_from_config_with_object_store, make_object_store_config,
-    object_store_config_for_uri,
+    object_store_config_for_uri, stream_view_name,
 };
+// A raw fragment keeps a reference to its context, so its constructor is not public: the safe
+// `crate::Fragment` is the only way to make one.
+pub(crate) use ffi::{Fragment, make_fragment};

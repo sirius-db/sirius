@@ -74,6 +74,11 @@ Use `sirius-ffi` for the existing execution API:
 use sirius_ffi::SiriusContext;
 ```
 
+`SiriusContext::fragment()` returns a `Fragment`, the binding of `sirius::ffi::Fragment`: one
+plan fragment of a multi-fragment query, with declared input and output streams, `relay_from`
+between fragments and an Arrow result. A fragment keeps its engine alive and can be moved to
+another thread; calls into one engine run one at a time.
+
 The raw C++ bridge is available through
 `sirius_ffi::bridge` and re-exported from the `sirius-ffi` crate root, including
 `ObjectStoreConfigArgs` and its factories. StarRocks and Doris use this crate.
