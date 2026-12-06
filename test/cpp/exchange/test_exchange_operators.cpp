@@ -1377,6 +1377,14 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
                   sirius::invalid_input_exception);
   CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 2)), sirius::invalid_input_exception);
   CHECK_NOTHROW(sink.set_range_boundaries(boundaries({1}, 1)));
+  // Equal-key fractions: one for each boundary, in [0, 1).
+  CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 1), {0.5, 0.5}),
+                  sirius::invalid_input_exception);
+  CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 1), {1.0}),
+                  sirius::invalid_input_exception);
+  CHECK_THROWS_AS(sink.set_range_boundaries(boundaries({1}, 1), {-0.5}),
+                  sirius::invalid_input_exception);
+  CHECK_NOTHROW(sink.set_range_boundaries(boundaries({1}, 1), {0.5}));
 
   // Without its boundaries, a range sink would send every row to one worker.
   sirius_physical_exchange_sink unbounded(key_value_types(), 0, c.all[0].service, 13, range);
@@ -1524,4 +1532,64 @@ TEST_CASE("a source's last end leaves finishing its pipeline to the task creator
   // What the task creator does on its own thread once the source has nothing left to run.
   pipeline->update_pipeline_status(false);
   CHECK(pipeline->is_pipeline_finished());
+}
+
+TEST_CASE("range exchange cuts the rows equal to a boundary by its fraction",
+          "[exchange][operators]")
+{
+  workers c(2);
+  stream_id const stream = 14;
+  exchange_spec spec;
+  spec.routing         = mode::range;
+  spec.key_columns     = {0};
+  spec.column_order    = {cudf::order::ASCENDING};
+  spec.null_precedence = {cudf::null_order::BEFORE};
+  std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
+  for (worker_t r = 0; r < c.world(); ++r) {
+    sources.push_back(std::make_unique<sirius_physical_exchange_source>(
+      key_value_types(), 0, c.all[r].service, stream, std::set<worker_t>{0, 1}, false));
+  }
+  // Each worker's sorted batch: 500 keys below 7, 1,000 rows of key 7, 500 keys above it.
+  static constexpr std::int64_t boundary = 7;
+  auto const batch_of                    = [](worker_t worker) {
+    std::vector<std::int64_t> keys;
+    for (std::int64_t k = 0; k < 500; ++k) {
+      keys.push_back(k - 1'000);
+    }
+    keys.insert(keys.end(), 1'000, boundary);
+    for (std::int64_t k = 0; k < 500; ++k) {
+      keys.push_back(boundary + 1 + k);
+    }
+    std::vector<std::int32_t> values(keys.size(), static_cast<std::int32_t>(worker));
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys));
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT32}, values));
+    return gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+  };
+  for (worker_t r = c.world(); r-- > 0;) {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(
+      numeric_column(cudf::data_type{cudf::type_id::INT64}, std::vector<std::int64_t>{boundary}));
+    // A quarter of the rows equal to the boundary go to worker 0, the rest to worker 1.
+    sink.set_range_boundaries(std::make_shared<cudf::table>(std::move(cols)), {0.25});
+    sink_batch(sink, batch_of(r));
+    sink.finalize_operator();
+  }
+
+  auto const low   = flat(drain(*sources[0]));
+  auto const high  = flat(drain(*sources[1]));
+  auto const count = [](std::vector<std::int64_t> const& keys, auto pred) {
+    return static_cast<std::size_t>(std::count_if(keys.begin(), keys.end(), pred));
+  };
+  auto const below = [](std::int64_t k) { return k < boundary; };
+  auto const equal = [](std::int64_t k) { return k == boundary; };
+  auto const above = [](std::int64_t k) { return k > boundary; };
+  // 250 of each batch's 1,000 equal rows go below the cut, whatever the batch's rounding offset.
+  CHECK(count(low, below) == 1'000);
+  CHECK(count(low, equal) == 500);
+  CHECK(count(low, above) == 0);
+  CHECK(count(high, below) == 0);
+  CHECK(count(high, equal) == 1'500);
+  CHECK(count(high, above) == 1'000);
 }

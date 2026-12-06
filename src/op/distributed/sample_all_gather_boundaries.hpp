@@ -52,10 +52,10 @@ namespace sirius::op {
  * boundaries from the part of the sample inside its range. Every worker takes part, one with no
  * input included.
  *
- * When the request asks to split equal keys, each partition boundary comes with the fraction of
- * the rows equal to it that precede it, so a key with many rows is cut across this worker's
- * partitions. The range exchange is not cut that way: every row equal to one of its boundaries
- * goes to one worker.
+ * When the request asks to split equal keys, every boundary comes with the fraction of the rows
+ * equal to it that precede it, so a key with many rows is cut across the workers and across each
+ * worker's partitions. A worker's range of the global sample is then its equal share of it, which
+ * may start or end inside the rows of one key.
  *
  * No thread waits for another worker: share() sends this worker's summary and returns, and the
  * summaries of the others are kept as they arrive. A query that fails on any worker fails the
@@ -71,6 +71,10 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   static constexpr std::size_t distributed_summary_rows = 1024;
   //! Sample rows each of a worker's partitions gets from the global sample.
   static constexpr std::size_t summary_rows_per_partition = 32;
+  //! Receives the range exchange's boundaries and, for each, the fraction of the rows equal to it
+  //! that go to the lower worker; no fractions when every such row goes to the higher one.
+  using set_exchange_boundaries_fn =
+    std::function<void(std::shared_ptr<cudf::table const>, std::vector<double>)>;
   //! all_gather's default: the sort cannot go on without every worker's sample.
   static constexpr std::chrono::milliseconds default_timeout{std::chrono::minutes{10}};
 
@@ -78,19 +82,19 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
    * @param stream The all-gather's stream id, the same on every worker.
    * @param gpu Where gathered summaries are merged.
    * @param column_order The order of each sort key column.
-   * @param set_exchange_boundaries Receives the range exchange's boundaries.
+   * @param set_exchange_boundaries Receives the range exchange's boundaries and their equal-key
+   * fractions.
    * @param timeout The query fails when every worker's summary and end have not arrived here this
    * long after share() began to send this worker's. Each worker counts from its own share(), and
    * a summary sent in time but delivered late is late.
    */
-  sample_all_gather_boundaries(
-    std::shared_ptr<exchange::exchange_service> service,
-    exchange::stream_id stream,
-    cucascade::memory::memory_space& gpu,
-    std::vector<cudf::order> column_order,
-    std::vector<cudf::null_order> null_precedence,
-    std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries,
-    std::chrono::milliseconds timeout = default_timeout);
+  sample_all_gather_boundaries(std::shared_ptr<exchange::exchange_service> service,
+                               exchange::stream_id stream,
+                               cucascade::memory::memory_space& gpu,
+                               std::vector<cudf::order> column_order,
+                               std::vector<cudf::null_order> null_precedence,
+                               set_exchange_boundaries_fn set_exchange_boundaries,
+                               std::chrono::milliseconds timeout = default_timeout);
   ~sample_all_gather_boundaries() override;
 
   //! Sends a summary of the request's sample (sorted, possibly empty) to every worker; this worker
@@ -136,7 +140,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   cucascade::memory::memory_space* _gpu;
   std::vector<cudf::order> _column_order;
   std::vector<cudf::null_order> _null_precedence;
-  std::function<void(std::shared_ptr<cudf::table const>)> _set_exchange_boundaries;
+  set_exchange_boundaries_fn _set_exchange_boundaries;
   std::chrono::milliseconds _timeout;
   std::function<void()> _wake;
   //! From share()'s request, for make().

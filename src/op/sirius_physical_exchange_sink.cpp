@@ -22,6 +22,7 @@
 #include "exchange/wire.hpp"
 #include "log/logging.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
+#include "op/sort_equal_key_cut.hpp"
 #include "sirius/exception.hpp"
 
 #include <cudf/binaryop.hpp>
@@ -128,7 +129,7 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
 }
 
 void sirius_physical_exchange_sink::set_range_boundaries(
-  std::shared_ptr<cudf::table const> boundaries)
+  std::shared_ptr<cudf::table const> boundaries, std::vector<double> equal_key_fractions)
 {
   auto const workers = static_cast<cudf::size_type>(_service->world_size());
   if (!boundaries || boundaries->num_rows() != workers - 1 ||
@@ -138,8 +139,20 @@ void sirius_physical_exchange_sink::set_range_boundaries(
       workers - 1,
       _spec.key_columns.size());
   }
+  bool const fractions_fit =
+    equal_key_fractions.empty() ||
+    (equal_key_fractions.size() == static_cast<std::size_t>(workers - 1) &&
+     std::all_of(equal_key_fractions.begin(), equal_key_fractions.end(), [](double fraction) {
+       return fraction >= 0 && fraction < 1;
+     }));
+  if (!fractions_fit) {
+    throw sirius::invalid_input_exception(
+      "exchange sink: equal-key fractions must be one in [0, 1) for each of the {} boundaries",
+      workers - 1);
+  }
   std::lock_guard lock{_boundaries_mutex};
-  _boundaries = std::move(boundaries);
+  _boundaries         = std::move(boundaries);
+  _boundary_fractions = std::move(equal_key_fractions);
 }
 
 std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
@@ -262,17 +275,22 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
 
   // Range: the batch is sorted on the keys, so each worker's rows are one contiguous run. Worker i
   // starts at the first row not below boundary i - 1: a row equal to a boundary goes to the
-  // higher worker, as SORT_PARTITION splits, and each run stays sorted.
+  // higher worker, as SORT_PARTITION splits, and each run stays sorted. With equal-key fractions
+  // the cut moves into the rows equal to the boundary, again as SORT_PARTITION splits: those rows
+  // are equal on every key, so the run on either side stays sorted.
   std::shared_ptr<cudf::table const> boundaries;
+  std::vector<double> fractions;
   {
     std::lock_guard lock{_boundaries_mutex};
     boundaries = _boundaries;
+    fractions  = _boundary_fractions;
   }
   if (!boundaries) {
     throw sirius::internal_exception("exchange sink: range routing before its boundaries are set");
   }
   auto const table  = get_cudf_table_view(batch);
-  auto const starts = cudf::lower_bound(table.select(_spec.key_columns),
+  auto const keys   = table.select(_spec.key_columns);
+  auto const starts = cudf::lower_bound(keys,
                                         boundaries->view(),
                                         _spec.column_order,
                                         _spec.null_precedence,
@@ -285,6 +303,22 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
                                 cudaMemcpyDeviceToHost,
                                 stream.get()));
   CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  if (splits_equal_keys(fractions)) {
+    auto const ends = cudf::upper_bound(keys,
+                                        boundaries->view(),
+                                        _spec.column_order,
+                                        _spec.null_precedence,
+                                        stream,
+                                        space->get_default_allocator());
+    std::vector<cudf::size_type> past(workers - 1);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(past.data(),
+                                  ends->view().data<cudf::size_type>(),
+                                  past.size() * sizeof(cudf::size_type),
+                                  cudaMemcpyDeviceToHost,
+                                  stream.get()));
+    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    cut_within_equal_keys(split, past, fractions, batch_cut_offset(batch.get_batch_id()));
+  }
   std::vector<cudf::size_type> bounds{0};
   for (auto const at : split) {
     bounds.push_back(at);

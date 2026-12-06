@@ -57,7 +57,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <numeric>
 #include <optional>
 #include <set>
 #include <source_location>
@@ -204,7 +203,7 @@ struct distributed_sampling {
   std::shared_ptr<exchange_service> service;
   sirius::exchange::stream_id stream{0};
   cucascade::memory::memory_space* gpu{nullptr};
-  std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries;
+  sirius::op::sample_all_gather_boundaries::set_exchange_boundaries_fn set_exchange_boundaries;
 };
 
 /// A SORT_SAMPLE on column 0, ascending unless told otherwise, with partitions small enough that
@@ -699,8 +698,10 @@ TEST_CASE("a SORT_SAMPLE does not wait for a peer's sample, and an aborted query
   workers c(2);
   auto const stream = sirius::exchange::make_stream_id(9, 1);
   cucascade::shared_data_repository repo;
-  auto sample =
-    make_sample({c.all[0].service, stream, env().gpu, [](std::shared_ptr<cudf::table const>) {}});
+  auto sample = make_sample({c.all[0].service,
+                             stream,
+                             env().gpu,
+                             [](std::shared_ptr<cudf::table const>, std::vector<double>) {}});
   std::vector<std::shared_ptr<cucascade::data_batch>> const input{keys_batch(0, 1, 20'000)};
   hand_over(*sample, repo, input);
 
@@ -737,7 +738,7 @@ TEST_CASE("sharing a sample does not wait, and the last sample in wakes every wo
       *env().gpu,
       std::vector<cudf::order>{cudf::order::ASCENDING},
       std::vector<cudf::null_order>{cudf::null_order::BEFORE},
-      [](std::shared_ptr<cudf::table const>) {}));
+      [](std::shared_ptr<cudf::table const>, std::vector<double>) {}));
     hooks[r]->on_ready([&wakes, r] { ++wakes[r]; });
   }
   auto const keys = keys_table(0, 1, 1'000);
@@ -1272,7 +1273,7 @@ TEST_CASE("a worker that never shares its sample fails the others at the gather'
     *env().gpu,
     std::vector<cudf::order>{cudf::order::ASCENDING},
     std::vector<cudf::null_order>{cudf::null_order::BEFORE},
-    [](std::shared_ptr<cudf::table const>) {},
+    [](std::shared_ptr<cudf::table const>, std::vector<double>) {},
     std::chrono::milliseconds{500});
   hook.on_ready([&wakes] { ++wakes; });
   auto const keys = keys_table(0, 1, 1'000);
@@ -1402,10 +1403,13 @@ TEST_CASE("distributed SORT_SAMPLE sets the same exchange boundaries on every wo
   std::vector<std::unique_ptr<sirius_physical_sort_sample>> samples;
   std::vector<std::shared_ptr<cudf::table const>> boundaries(world);
   for (worker_t r = 0; r < world; ++r) {
-    samples.push_back(make_sample(
-      {c.all[r].service, 21, env().gpu, [&boundaries, r](std::shared_ptr<cudf::table const> b) {
-         boundaries[r] = std::move(b);
-       }}));
+    samples.push_back(
+      make_sample({c.all[r].service,
+                   21,
+                   env().gpu,
+                   [&boundaries, r](std::shared_ptr<cudf::table const> b, std::vector<double>) {
+                     boundaries[r] = std::move(b);
+                   }}));
   }
   // Skewed inputs: worker 0 holds low keys, worker 1 spread ones, worker 2 none at all.
   std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> inputs(world);
@@ -1450,17 +1454,17 @@ TEST_CASE("an OOM in the task that makes the boundaries retries without gatherin
   std::vector<std::shared_ptr<cudf::table const>> boundaries(world);
   bool failed_once = false;
   for (worker_t r = 0; r < world; ++r) {
-    samples.push_back(
-      make_sample({c.all[r].service,
-                   22,
-                   env().gpu,
-                   [&boundaries, &failed_once, r](std::shared_ptr<cudf::table const> b) {
-                     // Runs once every worker's sample is in.
-                     if (r == 0 && !std::exchange(failed_once, true)) {
-                       throw rmm::out_of_memory("injected after the all-gather");
-                     }
-                     boundaries[r] = std::move(b);
-                   }}));
+    samples.push_back(make_sample(
+      {c.all[r].service,
+       22,
+       env().gpu,
+       [&boundaries, &failed_once, r](std::shared_ptr<cudf::table const> b, std::vector<double>) {
+         // Runs once every worker's sample is in.
+         if (r == 0 && !std::exchange(failed_once, true)) {
+           throw rmm::out_of_memory("injected after the all-gather");
+         }
+         boundaries[r] = std::move(b);
+       }}));
   }
   std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> inputs(world);
   inputs[0]        = {keys_batch(0, 1, 20'000)};
@@ -1647,7 +1651,7 @@ TEST_CASE("a range exchange on gathered boundaries leaves every worker a sorted 
   CHECK(all == expected);
 }
 
-TEST_CASE("a distributed sort cuts a key with many rows across a worker's partitions",
+TEST_CASE("a distributed sort cuts a key with many rows across workers and their partitions",
           "[exchange][collectives]")
 {
   bool const split_equal_keys = GENERATE(false, true);
@@ -1736,9 +1740,11 @@ TEST_CASE("a distributed sort cuts a key with many rows across a worker's partit
   // No row is lost, and the ranges are in key order on each worker and from worker 0 to worker 1.
   std::size_t total = 0;
   std::optional<std::int64_t> previous_top;
+  std::vector<std::size_t> received(world, 0);
   for (worker_t r = 0; r < world; ++r) {
     for (auto const& in : ranges[r]) {
       total += in.rows;
+      received[r] += in.rows;
       if (in.rows == 0) { continue; }
       if (previous_top) { CHECK(in.low >= *previous_top); }
       previous_top = in.top;
@@ -1746,49 +1752,58 @@ TEST_CASE("a distributed sort cuts a key with many rows across a worker's partit
   }
   CHECK(total == static_cast<std::size_t>(4 * rows));
 
-  // Worker 0 keeps the keys below the heavy one, each once in the sample: nothing to split.
-  CHECK(samples[0]->get_range_sample_stats().split_equal_keys == split_equal_keys);
-  CHECK(samples[0]->get_range_sample_stats().split_boundaries == 0);
-
-  // Worker 1 receives every row of the heavy key and the keys above it.
-  auto const& mine = ranges[1];
-  REQUIRE(mine.size() > 2);
-  std::vector<std::size_t> sizes;
-  for (auto const& in : mine) {
-    sizes.push_back(in.rows);
+  if (!split_equal_keys) {
+    // Every row of the heavy key goes to worker 1, and to one of its ranges.
+    CHECK(received[0] == static_cast<std::size_t>(rows));
+    CHECK(received[1] == static_cast<std::size_t>(3 * rows));
+    std::size_t largest = 0;
+    std::size_t empty   = 0;
+    for (auto const& in : ranges[1]) {
+      largest = std::max(largest, in.rows);
+      empty += in.rows == 0 ? 1 : 0;
+    }
+    CHECK(largest >= static_cast<std::size_t>(2 * rows));
+    CHECK(empty > 0);
+    for (worker_t r = 0; r < world; ++r) {
+      CHECK(samples[r]->get_equal_key_fractions().empty());
+      CHECK_FALSE(samples[r]->get_range_sample_stats().split_equal_keys);
+      CHECK(samples[r]->get_range_sample_stats().split_boundaries == 0);
+    }
+    return;
   }
-  auto const received = std::accumulate(sizes.begin(), sizes.end(), std::size_t{0});
-  CHECK(received == static_cast<std::size_t>(3 * rows));
-  auto const [smallest, largest] = std::minmax_element(sizes.begin(), sizes.end());
-  auto const share               = received / sizes.size();
-  auto const stats               = samples[1]->get_range_sample_stats();
-  auto const& fractions          = samples[1]->get_equal_key_fractions();
-  CHECK(stats.split_equal_keys == split_equal_keys);
-  if (split_equal_keys) {
+
+  // The heavy key is cut between the workers: each receives half of all rows.
+  CHECK(received[0] == static_cast<std::size_t>(2 * rows));
+  CHECK(received[1] == static_cast<std::size_t>(2 * rows));
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    auto const& mine = ranges[r];
+    REQUIRE(mine.size() > 2);
+    auto const stats      = samples[r]->get_range_sample_stats();
+    auto const& fractions = samples[r]->get_equal_key_fractions();
+    CHECK(stats.split_equal_keys);
     // One fraction per boundary: it rises through the boundaries on the heavy key, and is 0 on
-    // the keys above it.
+    // every other key, which the sample holds once.
     REQUIRE(fractions.size() == mine.size() - 1);
-    auto const bounds = keys_of(samples[1]->get_partition_boundaries());
+    auto const bounds = keys_of(samples[r]->get_partition_boundaries());
     REQUIRE(bounds.size() == fractions.size());
-    double previous = 0;
+    std::optional<double> previous;
     for (std::size_t i = 0; i < fractions.size(); ++i) {
-      if (bounds[i] == heavy) {
-        CHECK(fractions[i] > previous);
-        CHECK(fractions[i] < 1);
-        previous = fractions[i];
-      } else {
+      if (bounds[i] != heavy) {
         CHECK(fractions[i] == 0);
+        continue;
       }
+      CHECK(fractions[i] >= 0);
+      CHECK(fractions[i] < 1);
+      if (previous) { CHECK(fractions[i] > *previous); }
+      previous = fractions[i];
     }
     CHECK(stats.split_boundaries > 1);
     // Every range holds about its share of what the worker received.
-    CHECK(*largest <= share * 3 / 2);
-    CHECK(*smallest >= share / 2);
-  } else {
-    // Every row of the heavy key is in one range.
-    CHECK(fractions.empty());
-    CHECK(stats.split_boundaries == 0);
-    CHECK(*largest >= static_cast<std::size_t>(2 * rows));
-    CHECK(*smallest == 0);
+    auto const share = received[r] / mine.size();
+    for (auto const& in : mine) {
+      CHECK(in.rows <= share * 3 / 2);
+      CHECK(in.rows >= share / 2);
+    }
   }
 }

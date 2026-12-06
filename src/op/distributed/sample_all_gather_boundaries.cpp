@@ -55,7 +55,7 @@ sample_all_gather_boundaries::sample_all_gather_boundaries(
   cucascade::memory::memory_space& gpu,
   std::vector<cudf::order> column_order,
   std::vector<cudf::null_order> null_precedence,
-  std::function<void(std::shared_ptr<cudf::table const>)> set_exchange_boundaries,
+  set_exchange_boundaries_fn set_exchange_boundaries,
   std::chrono::milliseconds timeout)
   : _service(std::move(service)),
     _stream(stream),
@@ -256,20 +256,40 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   if (world > 1) {
     std::shared_ptr<cudf::table const> exchange_boundaries =
       sirius_physical_sort_sample::evenly_spaced(global, 0, total, world, stream, mr);
-    // This worker's range of the global sample: from the first row not below its lower boundary
-    // to the first not below its upper one, as the exchange routes rows.
-    auto const starts = cudf::lower_bound(
-      global, exchange_boundaries->view(), column_order, null_precedence, stream, mr);
+    std::vector<double> exchange_fractions;
     std::vector<cudf::size_type> at(world - 1);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(at.data(),
-                                  starts->view().data<cudf::size_type>(),
-                                  at.size() * sizeof(cudf::size_type),
-                                  cudaMemcpyDeviceToHost,
-                                  stream.get()));
-    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    if (split_equal_keys) {
+      // The exchange cuts inside the rows equal to a boundary, at the row the boundary was picked
+      // from. This worker's range of the global sample is then its equal share of it.
+      exchange_fractions =
+        sirius_physical_sort_sample::equal_key_fractions(global,
+                                                         0,
+                                                         total,
+                                                         world,
+                                                         exchange_boundaries->view(),
+                                                         column_order,
+                                                         null_precedence,
+                                                         stream,
+                                                         mr);
+      for (std::size_t i = 1; i < world; ++i) {
+        at[i - 1] = static_cast<cudf::size_type>(sirius_physical_sort_sample::evenly_spaced_row(
+          0, static_cast<std::size_t>(total), i, world));
+      }
+    } else {
+      // This worker's range of the global sample: from the first row not below its lower boundary
+      // to the first not below its upper one, as the exchange routes rows.
+      auto const starts = cudf::lower_bound(
+        global, exchange_boundaries->view(), column_order, null_precedence, stream, mr);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(at.data(),
+                                    starts->view().data<cudf::size_type>(),
+                                    at.size() * sizeof(cudf::size_type),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    }
     if (worker > 0) { lo = at[worker - 1]; }
     if (worker + 1 < world) { hi = at[worker]; }
-    _set_exchange_boundaries(std::move(exchange_boundaries));
+    _set_exchange_boundaries(std::move(exchange_boundaries), std::move(exchange_fractions));
   }
 
   // This worker's partition boundaries, from the part of the global sample inside its range.
@@ -278,8 +298,8 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   auto boundaries =
     sirius_physical_sort_sample::evenly_spaced(global, lo, hi - lo, parts_here, stream, mr);
   if (!split_equal_keys) { return {parts_here, std::move(boundaries), {}}; }
-  // The exchange sends every row equal to a key to one worker, so the rows of the global sample
-  // equal to a boundary all lie inside this worker's range, and stand for the rows it receives.
+  // Of the rows of the global sample equal to a boundary, those inside this worker's range stand
+  // for the rows the exchange sends it.
   auto fractions = sirius_physical_sort_sample::equal_key_fractions(
     global, lo, hi - lo, parts_here, boundaries->view(), column_order, null_precedence, stream, mr);
   return {parts_here, std::move(boundaries), std::move(fractions)};

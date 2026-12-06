@@ -198,8 +198,8 @@ std::unique_ptr<cudf::table> sirius_physical_sort_sample::evenly_spaced(
 {
   std::vector<int32_t> indices;
   for (std::size_t i = 1; i < parts; ++i) {
-    auto const at = static_cast<std::size_t>(rows) * i / parts;
-    indices.push_back(first + static_cast<int32_t>(std::min<std::size_t>(at, rows - 1)));
+    indices.push_back(static_cast<int32_t>(evenly_spaced_row(
+      static_cast<std::size_t>(first), static_cast<std::size_t>(rows), i, parts)));
   }
   auto const column = index_column(indices, stream, mr);
   return cudf::gather(sorted, column->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
@@ -271,12 +271,12 @@ std::vector<double> sirius_physical_sort_sample::equal_key_fractions(
                                 stream.get()));
   CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
   std::vector<double> fractions(parts - 1);
+  auto const begin = static_cast<std::size_t>(first);
+  auto const end   = begin + static_cast<std::size_t>(rows);
   for (std::size_t i = 1; i < parts; ++i) {
-    // The row evenly_spaced() picked for this boundary.
-    auto const q = static_cast<std::size_t>(first) +
-                   std::min<std::size_t>(static_cast<std::size_t>(rows) * i / parts, rows - 1);
-    auto const a = static_cast<std::size_t>(run_first[i - 1]);
-    auto const b = static_cast<std::size_t>(run_past[i - 1]);
+    auto const q = evenly_spaced_row(begin, static_cast<std::size_t>(rows), i, parts);
+    auto const a = std::max(begin, static_cast<std::size_t>(run_first[i - 1]));
+    auto const b = std::min(end, static_cast<std::size_t>(run_past[i - 1]));
     if (a > q || q >= b) {
       throw internal_exception("Sort sample boundary is outside its equal-key run");
     }

@@ -237,7 +237,7 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 | Mode | Routes | Notes |
 |---|---|---|
 | `hash` | by a hash of the key columns | PARTITION's key casts; its own seed, so PARTITION's split of each worker's share stays even. With `null_keys_to_every_worker`, a row with a NULL in a key column goes to every worker |
-| `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each worker's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
+| `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each worker's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts, or inside the rows equal to a boundary when it comes with an equal-key fraction |
 | `broadcast` | every row to every worker | |
 | `gather` | every row to one worker | With `ordered`, each batch travels under the position of the task output it came from |
 
@@ -324,11 +324,15 @@ It is used three ways:
   (0, all input) takes one scan batch instead; a sort that stays on worker 0 has no exchange and
   still waits for all its input.
 
-  A key with many rows is cut across a worker's `SORT_PARTITION` ranges, as in one process: each
-  of the worker's boundaries comes with the fraction of the rows equal to it that precede it. The
-  exchange sends every row equal to a key to one worker, so the rows of the global sample equal to
-  a boundary all lie inside that worker's range. The exchange itself is not cut that way, so such
-  a key still lands on one worker, which may then hold more rows than the others.
+  A key with many rows is cut across the workers and across each worker's `SORT_PARTITION`
+  ranges, as a sort in one process cuts it across its ranges. Every boundary comes with the
+  fraction of the rows equal to it that precede it in the global sample. The exchange sink sends
+  that fraction of a batch's rows equal to an exchange boundary to the lower worker
+  (`set_range_boundaries()`), so each worker's range of the global sample is its equal share of
+  it, and may start or end inside the rows of one key. A worker's own fractions count only the
+  sample rows inside its range. Rows equal on every sort key can go to either side of a boundary,
+  so the result is still sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY`
+  planner turns on.
 
   The boundary work is two tasks, and neither takes a batch:
 
@@ -608,7 +612,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; batch numbers given by the sender; no room; failed writes |
 | `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
-| `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
+| `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs and on a key with many rows, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_worker_parity]` | One configured peer plans and runs like none |

@@ -28,6 +28,7 @@
 
 #include <rmm/resource_ref.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -269,6 +270,16 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
 
+  //! The row boundary @p i of @p parts is picked from, among @p rows rows that start at
+  //! @p first: first + i * rows / parts.
+  [[nodiscard]] static constexpr std::size_t evenly_spaced_row(std::size_t first,
+                                                               std::size_t rows,
+                                                               std::size_t i,
+                                                               std::size_t parts) noexcept
+  {
+    return first + std::min(rows * i / parts, rows - 1);
+  }
+
   //! Rows i * rows / parts of @p sorted for i in [1, parts), offset by @p first: parts - 1
   //! evenly spaced boundaries.
   static std::unique_ptr<cudf::table> evenly_spaced(cudf::table_view sorted,
@@ -279,8 +290,9 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     rmm::device_async_resource_ref mr);
 
   //! For each of the @p boundaries evenly_spaced() picks with the same @p first, @p rows and
-  //! @p parts: how far through the rows of @p sorted equal to it the picked row sits, 0 for the
-  //! first of them.
+  //! @p parts: how far through the rows equal to it the picked row sits, 0 for the first of them.
+  //! Only the rows of @p sorted in [first, first + rows) count: the rest belong to another
+  //! process.
   static std::vector<double> equal_key_fractions(
     cudf::table_view sorted,
     cudf::size_type first,
