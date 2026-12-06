@@ -559,6 +559,40 @@ physical_profile_result check_parquet_split_profile(cudf::io::parquet::FileMetaD
   return result;
 }
 
+physical_profile_result check_declared_parquet_schema(
+  cudf::io::parquet::FileMetaData const& metadata,
+  std::span<std::string const> declared_names,
+  std::span<duckdb::LogicalType const> declared_types,
+  std::span<uint8_t const> original_annotations)
+{
+  physical_profile_result result;
+  auto refuse = [&](std::string text) {
+    result.reason = verdict_reason::parquet_type_unqualified;
+    result.text   = std::move(text);
+    return result;
+  };
+  if (declared_names.size() != declared_types.size())
+    throw std::logic_error("declared Parquet schema has mismatched names and types");
+  auto const schema = io::parquet_helpers::extract_schema(metadata, true, original_annotations);
+  std::unordered_map<std::string, std::vector<std::size_t>> fields_by_name;
+  for (std::size_t index = 0; index < schema.names.size(); ++index)
+    fields_by_name[schema.names[index]].push_back(index);
+  for (std::size_t d = 0; d < declared_names.size(); ++d) {
+    auto const found = fields_by_name.find(declared_names[d]);
+    if (found == fields_by_name.end())
+      return refuse("Parquet file has no column '" + declared_names[d] + "'");
+    if (found->second.size() != 1)
+      return refuse("Parquet file has several columns named '" + declared_names[d] + "'");
+    auto const& actual = schema.types[found->second.front()];
+    if (actual != declared_types[d])
+      return refuse("Parquet column '" + declared_names[d] + "' is " + actual.ToString() +
+                    ", declared " + declared_types[d].ToString());
+  }
+  result.approved   = true;
+  result.validation = check_bit(later_check::schema_per_file);
+  return result;
+}
+
 physical_profile_result check_iceberg_file_schema(cudf::io::parquet::FileMetaData const& metadata,
                                                   iceberg_table_schema const& table,
                                                   std::string_view probe_path,

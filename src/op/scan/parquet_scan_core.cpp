@@ -1600,6 +1600,16 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
       verdict_reason::parquet_encrypted,
       "Encrypted Parquet column metadata is not GPU-decodable: " + file_path);
   }
+  if (_info->validate_declared_schema) {
+    auto const declared = check_declared_parquet_schema(
+      metadata, _info->names, _info->bound_types, resolved_metadata->original_logical_annotations);
+    if (!declared.approved) {
+      if (_info->profiles->counters) _info->profiles->counters->record(declared.reason);
+      throw unsupported_physical_input(
+        _info->contract_id, file_path, declared.reason, declared.text + ": " + file_path);
+    }
+    schema_validation |= declared.validation;
+  }
   if (_source_kind == parquet_source_kind::PLAIN_PARQUET && _plan->has_user_virtual_columns()) {
     int64_t rows = 0;
     for (auto const& group : metadata.row_groups) {
@@ -1791,8 +1801,12 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   // (which fall back to the parquet encoded-uncompressed size in rg_contribution).
   std::vector<std::size_t> selected_chunk_decoded_width;
   std::unordered_set<std::size_t> pure_filter_chunk_indices;
+  // A declared schema is already checked against the footer; a file without row groups has no
+  // column chunk to resolve it by.
+  bool const declared_without_groups =
+    _info->validate_declared_schema && metadata.row_groups.empty();
   // Empty evolved files have a footer schema but no column chunks to account.
-  if (file_projected && (!mapping || !metadata.row_groups.empty())) {
+  if (file_projected && !declared_without_groups && (!mapping || !metadata.row_groups.empty())) {
     // Delete keys are read and dropped like pure-filter columns, so they are accounted alike.
     auto filter_only_positions = _plan->filter_only_batch_positions();
     filter_only_positions.merge(_plan->delete_key_batch_positions());
@@ -2595,7 +2609,7 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
   // Both checks consume retained evidence before either decoder is dispatched.
   auto required_checks =
     check_bit(later_check::footer_per_file) | check_bit(later_check::profile_per_file);
-  if (_info->physical_schema || physical.field_mapping)
+  if (_info->physical_schema || physical.field_mapping || _info->validate_declared_schema)
     required_checks |= check_bit(later_check::schema_per_file);
   if (!execution.validation ||
       !execution.validation->consume(info, _info->contract_id, required_checks))

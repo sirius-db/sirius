@@ -54,6 +54,15 @@ physical_profile_result check_parquet_split_profile(
   leaf_set const& semantic_columns,
   std::span<uint8_t const> original_logical_annotations = {});
 
+// Checks a declared schema against the footer's: each declared column must be one top-level
+// field of that name with that decoded type. Reads the schema tree, so it holds for a file
+// without row groups and for columns the scan does not read.
+physical_profile_result check_declared_parquet_schema(
+  cudf::io::parquet::FileMetaData const&,
+  std::span<std::string const> declared_names,
+  std::span<duckdb::LogicalType const> declared_types,
+  std::span<uint8_t const> original_logical_annotations = {});
+
 struct iceberg_table_schema {
   struct field {
     std::string name;

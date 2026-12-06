@@ -23,14 +23,28 @@
 #include <cudf/types.hpp>
 
 #include <duckdb/common/types.hpp>
+#include <duckdb/common/unique_ptr.hpp>
 #include <duckdb/common/vector.hpp>
 
 #include <memory>
 #include <optional>
 #include <vector>
 
+namespace duckdb {
+class SiriusContext;
+}  // namespace duckdb
+
+namespace sirius {
+struct operator_params;
+}  // namespace sirius
+
 namespace sirius::op {
 class sirius_dynamic_filter_set;
+class sirius_physical_operator;
+namespace scan {
+enum class dynamic_filter_apply_mode;
+class parquet_ingestible_table_info;
+}  // namespace scan
 }  // namespace sirius::op
 
 namespace sirius::transparent {
@@ -59,5 +73,14 @@ struct gpu_scan_leaf_spec {
   std::optional<op::scan::scan_admission_hint> admission_hint;
   bool host_export_available = true;
 };
+
+/// Builds the GPU scan leaf of a Parquet description whose contract is registered in
+/// @p spec's registry. Returns a typed empty source when the file selection is empty.
+duckdb::unique_ptr<op::sirius_physical_operator> assemble_parquet_scan_leaf(
+  std::unique_ptr<op::scan::parquet_ingestible_table_info> info,
+  gpu_scan_leaf_spec const& spec,
+  operator_params const& op_params,
+  op::scan::dynamic_filter_apply_mode mode,
+  duckdb::SiriusContext* sirius_ctx);
 
 }  // namespace sirius::planner

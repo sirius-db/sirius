@@ -72,10 +72,7 @@ namespace sirius::op::scan {
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
 /**
- * @brief Parquet bind-data carrier; factory for @c parquet_gpu_ingestible.
- *
- * Populated once by the pipeline converter from the DuckDB
- * @c parquet_scan binding, parked on the gpu scan operator until
+ * @brief Parquet scan description; factory for @c parquet_gpu_ingestible.
  */
 class parquet_ingestible_table_info : public ingestible_table_info {
  public:
@@ -129,8 +126,16 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// Schema (P-space) indices of value-delete keys, already reachable through @ref column_ids
   /// and @ref projection_ids. The plan gives those the query does not output the DELETE_KEY role.
   std::vector<std::size_t> delete_key_primary_indices;
+  /// The bound schema is a caller's declaration, not what a binder read from the files: every
+  /// file is checked against all of it at open, whether or not a column is read.
+  bool validate_declared_schema = false;
+  /// A pinned table is matched by file set and column names; it knows neither the scan's byte
+  /// ranges nor a declared type.
+  bool cached_rows_allowed = true;
 
   parquet_ingestible_table_info() = default;
+
+  bool allows_cached_rows() const override { return cached_rows_allowed; }
 
   /// True when file @p index is read whole (no ranges, or a `(0,0)` range among them).
   [[nodiscard]] bool reads_whole_file(std::size_t index) const

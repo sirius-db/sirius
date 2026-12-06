@@ -2145,6 +2145,23 @@ bool physical_sidecars_enabled(duckdb::ClientContext& context)
 
 }  // namespace
 
+scan_contract_provenance standalone_scan_contract_provenance()
+{
+  return scan_contract_provenance{std::nullopt, reserve_standalone_plan_generation()};
+}
+
+duckdb::unique_ptr<op::sirius_physical_operator> assemble_parquet_scan_leaf(
+  std::unique_ptr<op::scan::parquet_ingestible_table_info> info,
+  gpu_scan_leaf_spec const& spec,
+  operator_params const& op_params,
+  op::scan::dynamic_filter_apply_mode mode,
+  duckdb::SiriusContext* sirius_ctx)
+{
+  auto prepared = prepare_scan_source(std::move(info), spec);
+  if (prepared.empty_source) { return std::move(prepared.empty_source); }
+  return assemble_gpu_scan_leaf(std::move(prepared.ingestible), spec, op_params, mode, sirius_ctx);
+}
+
 duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
   std::shared_ptr<op::scan::gpu_ingestible> ingestible,
   op::sirius_physical_table_scan const& scan,
