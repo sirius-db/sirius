@@ -42,11 +42,13 @@ using sirius::planner::admission_estimate_needed;
 using sirius::planner::admission_row_count;
 using sirius::planner::apply_gpu_cap;
 using sirius::planner::blended_string_width;
+using sirius::planner::column_bytes_per_row;
 using sirius::planner::estimate_bytes_per_row;
 using sirius::planner::footer_string_width;
 using sirius::planner::gpu_count_for_bytes;
 using sirius::planner::scan_bytes_per_row;
 using sirius::planner::scan_estimate;
+using sirius::planner::stream_admission_row_count;
 using sirius::planner::total_scan_bytes;
 
 namespace {
@@ -162,6 +164,135 @@ TEST_CASE("estimate_bytes_per_row charges variable-width columns the configured 
   REQUIRE(estimate_bytes_per_row(types, k_avg_var) == 2 * k_avg_var);
   // The fallback is configurable, so the same schema scales with it.
   REQUIRE(estimate_bytes_per_row(types, 8) == 16);
+}
+
+TEST_CASE("estimate_bytes_per_row sizes a fixed-size ARRAY from its element type and length",
+          "[admission_estimator]")
+{
+  auto const f32       = logical_type::make(type_id::FLOAT);
+  auto const embedding = logical_type::make_array(f32, 768);
+  REQUIRE(column_bytes_per_row(embedding, k_avg_var) == 4 + 768 * 4);
+  REQUIRE(estimate_bytes_per_row({embedding}, k_avg_var) == 3076);
+  REQUIRE(estimate_bytes_per_row({embedding}, 8) == 3076);
+  REQUIRE(estimate_bytes_per_row(
+            {logical_type::make(type_id::BIGINT), embedding, logical_type::make(type_id::VARCHAR)},
+            k_avg_var) == 8 + 3076 + k_avg_var);
+
+  CHECK(column_bytes_per_row(logical_type::make_array(logical_type::make(type_id::DOUBLE), 3),
+                             k_avg_var) == 4 + 3 * 8);
+  CHECK(column_bytes_per_row(logical_type::make_array(logical_type::make(type_id::BOOLEAN), 5),
+                             k_avg_var) == 4 + 5);
+  CHECK(column_bytes_per_row(logical_type::make_array(logical_type::make_decimal(38, 2), 2),
+                             k_avg_var) == 4 + 2 * 16);
+  CHECK(column_bytes_per_row(logical_type::make_array(logical_type::make(type_id::HUGEINT), 2),
+                             k_avg_var) == 4 + 2 * 16);
+}
+
+TEST_CASE("estimate_bytes_per_row sizes nested and variable-width ARRAY elements",
+          "[admission_estimator]")
+{
+  auto const f32 = logical_type::make(type_id::FLOAT);
+  // FLOAT[4][3]: each inner array has an offset of its own.
+  CHECK(column_bytes_per_row(logical_type::make_array(logical_type::make_array(f32, 4), 3),
+                             k_avg_var) == 4 + 3 * (4 + 4 * 4));
+  CHECK(column_bytes_per_row(logical_type::make_array(logical_type::make(type_id::VARCHAR), 3),
+                             k_avg_var) == 4 + 3 * k_avg_var);
+  CHECK(column_bytes_per_row(logical_type::make_array(logical_type::make(type_id::LIST), 3), 10) ==
+        4 + 3 * 10);
+  CHECK(column_bytes_per_row(logical_type::make_array(logical_type::make(type_id::STRUCT), 2),
+                             k_avg_var) == 4 + 2 * k_avg_var);
+
+  // No recorded size or element type: nothing to size from.
+  CHECK(column_bytes_per_row(logical_type::make_array(f32, 0), k_avg_var) == k_avg_var);
+  CHECK(column_bytes_per_row(logical_type::make(type_id::ARRAY), k_avg_var) == k_avg_var);
+  CHECK(column_bytes_per_row(logical_type::make(type_id::LIST), k_avg_var) == k_avg_var);
+  CHECK(column_bytes_per_row(logical_type::make(type_id::STRUCT), k_avg_var) == k_avg_var);
+}
+
+TEST_CASE("an ARRAY width saturates instead of wrapping", "[admission_estimator]")
+{
+  constexpr auto k_max      = std::numeric_limits<uint64_t>::max();
+  constexpr auto k_max_size = std::numeric_limits<uint32_t>::max();
+  auto const varchar        = logical_type::make(type_id::VARCHAR);
+  auto const huge           = logical_type::make_array(varchar, k_max_size);
+  CHECK(column_bytes_per_row(huge, k_max / 2) == k_max);
+  // Nesting multiplies the element counts past 2^64.
+  auto deep = logical_type::make(type_id::FLOAT);
+  for (int level = 0; level < 4; ++level) {
+    deep = logical_type::make_array(deep, k_max_size);
+  }
+  CHECK(column_bytes_per_row(deep, k_avg_var) == k_max);
+  CHECK(estimate_bytes_per_row({deep, logical_type::make(type_id::BIGINT)}, k_avg_var) == k_max);
+  // The offset is part of the sum that must fit.
+  CHECK(column_bytes_per_row(logical_type::make_array(varchar, 1), k_max - 5) == k_max - 1);
+  CHECK(column_bytes_per_row(logical_type::make_array(varchar, 1), k_max - 3) == k_max);
+  // A saturated width resolves to every GPU, not to one.
+  auto const total = total_scan_bytes({{1000, estimate_bytes_per_row({deep}, k_avg_var)}});
+  REQUIRE(total.has_value());
+  CHECK(gpu_count_for_bytes(*total, 1024, 4) == 4);
+}
+
+TEST_CASE("an ARRAY column changes the admitted GPU count", "[admission_estimator]")
+{
+  // At the 32-byte average the same rows are 40 MB, which is one GPU.
+  constexpr uint64_t rows    = 1'000'000;
+  constexpr uint64_t per_gpu = 1ULL << 30;
+  const std::vector<logical_type> types{
+    logical_type::make(type_id::BIGINT),
+    logical_type::make_array(logical_type::make(type_id::FLOAT), 768)};
+  auto const total = total_scan_bytes({{rows, estimate_bytes_per_row(types, k_avg_var)}});
+  REQUIRE(total == std::optional<uint64_t>{rows * 3084});
+  CHECK(gpu_count_for_bytes(*total, per_gpu, 4) == 3);
+  CHECK(gpu_count_for_bytes(rows * (8 + k_avg_var), per_gpu, 4) == 1);
+
+  scan_admission_hint hint;
+  hint.filter_only_columns = {{types[1], std::nullopt}};
+  CHECK(scan_bytes_per_row({types[0]}, hint, k_avg_var) == 8 + 3076);
+}
+
+TEST_CASE("total_scan_bytes counts a closed stream's bytes as they are", "[admission_estimator]")
+{
+  constexpr auto k_max = std::numeric_limits<uint64_t>::max();
+  // The bytes are the size: no row count is read, and none is needed.
+  CHECK(total_scan_bytes({{.measured_bytes = 12'000'000}}) == std::optional<uint64_t>{12'000'000});
+  CHECK(total_scan_bytes({{.rows = 0, .bytes_per_row = 0, .measured_bytes = 4096}}) ==
+        std::optional<uint64_t>{4096});
+  // Joined to a small scan: the stream decides the count, as a declared one did.
+  auto const total = total_scan_bytes({{.measured_bytes = 12'000'000}, {25, 8}});
+  REQUIRE(total == std::optional<uint64_t>{12'000'200});
+  CHECK(gpu_count_for_bytes(*total, 4ULL << 20, 4) == 3);
+  // A closed stream that holds nothing is empty, not unknown: the rest of the plan is still
+  // sized. An estimated input of zero rows next to it is still unknown.
+  CHECK(total_scan_bytes({{.measured_bytes = 0}, {25, 8}}) == std::optional<uint64_t>{200});
+  CHECK(total_scan_bytes({{.measured_bytes = 0}}) == std::optional<uint64_t>{0});
+  CHECK(gpu_count_for_bytes(0, 4ULL << 20, 4) == 4);
+  CHECK_FALSE(total_scan_bytes({{.measured_bytes = 12'000'000}, {0, 8}}).has_value());
+  // Saturates like the estimated inputs.
+  CHECK(total_scan_bytes({{.measured_bytes = k_max}, {.measured_bytes = 1}}) ==
+        std::optional<uint64_t>{k_max});
+  CHECK(total_scan_bytes({{.measured_bytes = k_max - 100}, {25, 8}}) ==
+        std::optional<uint64_t>{k_max});
+}
+
+TEST_CASE("stream_admission_row_count sizes an open stream from its declared row count only",
+          "[admission_estimator]")
+{
+  // DuckDB plans a stream that declared no row count as one row, which is not a size.
+  CHECK(stream_admission_row_count(1, std::nullopt) == 0);
+  CHECK(stream_admission_row_count(1'000'000, std::nullopt) == 0);
+  CHECK_FALSE(
+    total_scan_bytes({{stream_admission_row_count(1, std::nullopt), 12}, {25, 8}}).has_value());
+  CHECK(stream_admission_row_count(1'000'000, uint64_t{1'000'000}) == 1'000'000);
+  CHECK(stream_admission_row_count(10, uint64_t{1'000'000}) == 1'000'000);
+  CHECK(stream_admission_row_count(2'000'000, uint64_t{1'000'000}) == 2'000'000);
+  // Zero rows declared reads as unsized, as a scan of zero rows does.
+  CHECK(stream_admission_row_count(0, uint64_t{0}) == 0);
+  // A large stream joined to a small scan needs more GPUs than the scan alone.
+  auto const total =
+    total_scan_bytes({{stream_admission_row_count(1'000'000, uint64_t{1'000'000}), 12}, {25, 8}});
+  REQUIRE(total == std::optional<uint64_t>{12'000'200});
+  CHECK(gpu_count_for_bytes(*total, 4ULL << 20, 4) == 3);
+  CHECK(gpu_count_for_bytes(25 * 8, 4ULL << 20, 4) == 1);
 }
 
 TEST_CASE("estimate_bytes_per_row mixes fixed and variable widths", "[admission_estimator]")
