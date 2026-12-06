@@ -16,14 +16,13 @@ import re
 import select
 import signal
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-from process_anchor import LAUNCH_FAILED
+from process_anchor import CHILD_STATUS, LAUNCH_FAILED
 from corpus_checks import validate_inventory
 
 
@@ -169,24 +168,45 @@ def verify_build_revisions(raw, revisions, context):
     return {"event": event_name, "revisions": expected}
 
 
-def runtime_expectations(inputs):
+def runtime_expectations(inputs, binary):
     roles = inputs.get("runtime_images", {})
     required = {"host", "backend", "provider", "sdk"}
     if not isinstance(roles, dict) or required - roles.keys():
         raise ValueError(
             "Missing expected runtime host, backend, provider or SDK image"
         )
-    if roles["provider"] != "paimon_provider":
-        raise ValueError("Runtime provider must refer to the pinned Paimon provider")
-    return {role: inputs["artifacts"][artifact] for role, artifact in roles.items()}
+    backend = roles["backend"]
+    sdk = roles["sdk"]
+    allowed = {
+        "host": {"duckdb_host"},
+        "backend": {"sirius", "sirius_backend", "duckdb_host"},
+        "provider": {"paimon_provider"},
+        "sdk": {"paimon_sdk", backend},
+    }
+    expected = {}
+    owners = {}
+    for role, artifact in roles.items():
+        alternatives = allowed.get(role)
+        if alternatives is None and role.startswith("sdk_"):
+            alternatives = {role, backend} if sdk == backend else {role}
+        if alternatives is None or artifact not in alternatives:
+            raise ValueError(f"Invalid artifact alias for runtime role {role}")
+        pin = inputs["artifacts"][artifact]
+        file = Path(pin["path"]).stat()
+        if owners.setdefault((file.st_dev, file.st_ino), artifact) != artifact:
+            raise ValueError(f"Distinct runtime artifacts share one image for {role}")
+        expected[role] = pin
+    if backend == "duckdb_host" and Path(expected["host"]["path"]) != binary:
+        raise ValueError("Host-embedded backend must be in the launched test ELF")
+    return expected
 
 
-def verify_runtime_identity(raw, maps, result, expected, binary_sha):
+def verify_runtime_identity(raw, maps, result, expected, binary_sha, child_pid):
     identity = json.loads(raw)
     pid = identity["pid"]
     measured = re.findall(r"^process_id=([1-9][0-9]*)$", result, re.MULTILINE)
-    if type(pid) is not int or measured != [str(pid)]:
-        raise ValueError("Runtime identity PID differs from the measured statement")
+    if type(pid) is not int or pid != child_pid or measured != [str(child_pid)]:
+        raise ValueError("Runtime identity PID differs from the launched test child")
     if identity["binary_sha256"] != binary_sha:
         raise ValueError("Runtime identity does not belong to this test ELF")
     if identity["maps_sha256"] != hashlib.sha256(maps).hexdigest():
@@ -341,32 +361,32 @@ def verify_xml(raw, expected=CASES):
 
 
 def read_child_status(descriptor, data, deadline, interrupts=None):
-    """Read a closed launch-failure record or a signed C++ exit status."""
+    """Read a closed launch failure or the anchor's direct child PID and exit."""
     while (remaining := deadline - time.monotonic()) > 0:
         if interrupts is not None:
             interrupts.check()
-        if len(data) > 4:
+        if len(data) > CHILD_STATUS.size:
             raise RuntimeError("Invalid C++ status length")
         if select.select([descriptor], [], [], min(remaining, 0.02))[0]:
-            chunk = os.read(descriptor, 5 - len(data))
+            chunk = os.read(descriptor, CHILD_STATUS.size + 1 - len(data))
             if not chunk:
                 if time.monotonic() >= deadline:
                     return None
                 if data == LAUNCH_FAILED:
                     return LAUNCH_FAILED
-                if len(data) != 4:
+                if len(data) != CHILD_STATUS.size:
                     raise RuntimeError("Missing or truncated C++ status")
-                code = struct.unpack("!i", data)[0]
-                if not -signal.NSIG < code <= 255:
+                pid, code = CHILD_STATUS.unpack(data)
+                if pid == 0 or not -signal.NSIG < code <= 255:
                     raise RuntimeError("Invalid C++ status")
-                return code
+                return pid, code
             data.extend(chunk)
     return None
 
 
 def run_child(argv, directory, timeout, facts, interrupts):
     process = None
-    code = None
+    outcome = None
     primary = None
     channels = []
     data = bytearray()
@@ -411,15 +431,16 @@ def run_child(argv, directory, timeout, facts, interrupts):
         os.close(status_write)
         channels.remove(status_write)
         facts["termination"] = "running"
-        code = read_child_status(
+        outcome = read_child_status(
             status_read, data, time.monotonic() + timeout, interrupts
         )
-        if code is None:
+        if outcome is None:
             facts["termination"] = "timeout"
             raise RuntimeError(f"E2E process timed out after {timeout}s")
-        if code == LAUNCH_FAILED:
+        if outcome == LAUNCH_FAILED:
             facts["termination"] = "launch_error"
             raise RuntimeError("Could not launch the C++ test binary. See stderr.log")
+        _, code = outcome
         facts["termination"] = "signal" if code < 0 else "exited"
         if code:
             raise RuntimeError(f"E2E test binary exited with status {code}")
@@ -438,11 +459,11 @@ def run_child(argv, directory, timeout, facts, interrupts):
             # Capture the active exception without replacing it with a later
             # cleanup error. A cancellation asks the anchor to publish the
             # actual C++ status before we stop the retained group.
-            if code is None:
+            if outcome is None:
                 try:
                     os.write(control_write, b"x")
-                    code = read_child_status(status_read, data, time.monotonic() + 3)
-                    if code is None:
+                    outcome = read_child_status(status_read, data, time.monotonic() + 3)
+                    if outcome is None:
                         cleanup["errors"].append("C++ status remains unknown")
                 except Exception as error:
                     cleanup["errors"].append(type(error).__name__ + ": " + str(error))
@@ -460,12 +481,14 @@ def run_child(argv, directory, timeout, facts, interrupts):
                     cleanup["errors"].append("Anchor ended before group cleanup")
             except Exception as error:
                 cleanup["errors"].append(type(error).__name__ + ": " + str(error))
-            if code is None:
+            if outcome is None:
                 # Closing the anchor can make a previously incomplete
                 # status channel terminal. Retain a newly observed C++ raw
                 # status even though the attempt already failed.
                 try:
-                    code = read_child_status(status_read, data, time.monotonic() + 0.02)
+                    outcome = read_child_status(
+                        status_read, data, time.monotonic() + 0.02
+                    )
                 except Exception as error:
                     cleanup["errors"].append(type(error).__name__ + ": " + str(error))
         for descriptor in channels:
@@ -489,8 +512,8 @@ def run_child(argv, directory, timeout, facts, interrupts):
             )
         if facts["termination"] == "running":
             facts["termination"] = "unknown"
-        if code != LAUNCH_FAILED:
-            facts["exit_status"] = code
+        if isinstance(outcome, tuple):
+            facts["child_pid"], facts["exit_status"] = outcome
     if primary is not None:
         raise primary
     if cleanup["errors"]:
@@ -566,8 +589,6 @@ def main(argv=None):
                 report["ci_build"] = verify_build_revisions(
                     raw_revisions.decode(), report["inputs"]["revisions"], os.environ
                 )
-            if require_identity:
-                expected_images = runtime_expectations(report["inputs"])
             evidence = Path(os.environ["SIRIUS_PAIMON_E2E_ARTIFACTS"])
             if not evidence.is_absolute() or evidence.resolve(strict=True) != evidence:
                 raise ValueError("Expected canonical case evidence directory")
@@ -583,6 +604,8 @@ def main(argv=None):
         )
         if observed != args.sha256:
             raise ValueError("Test binary SHA256 mismatch")
+        if require_identity:
+            expected_images = runtime_expectations(report["inputs"], binary)
         if args.discover:
             discovery = directory / "discovery"
             discovery.mkdir()
@@ -653,7 +676,12 @@ def main(argv=None):
                     measured = stream.read().decode()
                 report["loaded_module_identity"]["statements"][name] = (
                     verify_runtime_identity(
-                        raw_identity, raw_maps, measured, expected_images, observed
+                        raw_identity,
+                        raw_maps,
+                        measured,
+                        expected_images,
+                        observed,
+                        report["process"]["child_pid"],
                     )
                 )
             report["loaded_module_identity"]["state"] = "PASS"

@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-from run_e2e import verify_build_revisions
+from run_e2e import runtime_expectations, verify_build_revisions
 
 
 RUNNER = Path(__file__).with_name("run_e2e.py")
@@ -249,6 +249,43 @@ class E2ERunnerTests(unittest.TestCase):
                 build.replace(pins["checkout"], pins["head"]), pins, context
             )
 
+    def test_distinct_runtime_roles_cannot_alias_through_hardlinks(self):
+        artifacts = {}
+        for name in (
+            "duckdb_host",
+            "sirius",
+            "paimon_provider",
+            "paimon_sdk",
+            "sdk_avro",
+        ):
+            path = self.root / name
+            path.touch()
+            artifacts[name] = {"path": str(path)}
+        roles = dict(
+            host="duckdb_host",
+            backend="sirius",
+            provider="paimon_provider",
+            sdk="paimon_sdk",
+            sdk_avro="sdk_avro",
+        )
+        pins = dict(artifacts=artifacts, runtime_images=roles)
+        self.assertEqual(
+            runtime_expectations(pins, self.binary)["sdk"], artifacts["paimon_sdk"]
+        )
+        roles.update(backend="duckdb_host", sdk="duckdb_host", sdk_avro="duckdb_host")
+        host = self.root / "duckdb_host"
+        self.assertEqual(
+            runtime_expectations(pins, host)["sdk_avro"], artifacts["duckdb_host"]
+        )
+        roles.update(backend="sirius", sdk="sirius", sdk_avro="sirius")
+        provider = self.root / "paimon_provider"
+        provider.unlink()
+        os.link(self.root / "sirius", provider)
+        with self.assertRaisesRegex(
+            ValueError, "Distinct runtime artifacts share one image"
+        ):
+            runtime_expectations(pins, self.binary)
+
     def test_qualification_records_frozen_inputs_and_case_logs(self):
         warehouse = self.root / "warehouse"
         warehouse.mkdir()
@@ -387,6 +424,10 @@ class E2ERunnerTests(unittest.TestCase):
         for receipt, diagnostic in (
             ("", "runtime-identity.json"),
             (
+                witness.replace("os.getpid()", "os.getppid()"),
+                "PID differs from the launched test child",
+            ),
+            (
                 witness.replace(
                     "'images': images",
                     "'images': {**images, 'sdk': images['provider']}",
@@ -427,6 +468,25 @@ class E2ERunnerTests(unittest.TestCase):
                     self.assertTrue(
                         (self.attempt / "forced-cpu-runtime-identity.json").is_file()
                     )
+                    measured = report["loaded_module_identity"]["statements"][
+                        "forced-cpu"
+                    ]
+                    self.assertEqual(measured["pid"], report["process"]["child_pid"])
+                    self.assertNotEqual(
+                        measured["pid"], report["process"]["anchor_pid"]
+                    )
+        original_roles = pins["runtime_images"]
+        pins["runtime_images"] = dict.fromkeys(original_roles, "paimon_provider")
+        pin_file.write_text(json.dumps(pins))
+        shutil.rmtree(artifacts)
+        artifacts.mkdir()
+        (self.attempt / "report.json").unlink()
+        report = self.invoke(
+            extra=(*extra, "--require-runtime-identity"), env=env, expected=1
+        )
+        self.assertIn("Invalid artifact alias", report["error"])
+        self.assertEqual(report["process"]["termination"], "not_started")
+        pins["runtime_images"] = original_roles
         build, revisions, context = self.ci_fixture()
         build_path = self.root / "build-revisions.txt"
         build_path.write_text(build)

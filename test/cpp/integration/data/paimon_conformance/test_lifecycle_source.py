@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import struct
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -66,14 +65,15 @@ class AnchoredLifecycleTests(unittest.TestCase):
         return facts, error, order
 
     def test_unreaped_anchor_signalled_before_wait(self):
-        facts, error, order = self.exercise(struct.pack("!i", 0))
+        facts, error, order = self.exercise(run_e2e.CHILD_STATUS.pack(12346, 0))
         self.assertIsNone(error)
         self.assertEqual(order, ["group_signal", "reap"])
         self.assertEqual(facts["exit_status"], 0)
+        self.assertEqual(facts["child_pid"], 12346)
         self.assertEqual(facts["cleanup"]["anchor_exit_status"], -signal.SIGKILL)
 
     def test_status_eof_after_deadline_is_not_success(self):
-        data = bytearray(struct.pack("!i", 0))
+        data = bytearray(run_e2e.CHILD_STATUS.pack(12346, 0))
         with mock.patch.object(
             run_e2e.time, "monotonic", side_effect=[0.0, 0.003]
         ), mock.patch.object(
@@ -88,7 +88,7 @@ class AnchoredLifecycleTests(unittest.TestCase):
 
     def test_cpp_failure_and_raw_survive_group_error(self):
         facts, error, _ = self.exercise(
-            struct.pack("!i", 7), group_error=PermissionError("denied")
+            run_e2e.CHILD_STATUS.pack(12346, 7), group_error=PermissionError("denied")
         )
         self.assertEqual(facts["exit_status"], 7)
         self.assertIn("status 7", str(error))
@@ -99,8 +99,9 @@ class AnchoredLifecycleTests(unittest.TestCase):
         for payload in (
             b"",
             b"\0\0",
-            struct.pack("!i", 256),
-            struct.pack("!i", 0) + b"x",
+            run_e2e.CHILD_STATUS.pack(0, 0),
+            run_e2e.CHILD_STATUS.pack(12346, 256),
+            run_e2e.CHILD_STATUS.pack(12346, 0) + b"x",
         ):
             with self.subTest(payload=payload):
                 facts, error, order = self.exercise(payload)
@@ -110,7 +111,9 @@ class AnchoredLifecycleTests(unittest.TestCase):
                 self.assertEqual(facts["cleanup"]["state"], "UNKNOWN")
 
     def test_unexpected_anchor_exit_is_not_pair_success(self):
-        facts, error, _ = self.exercise(struct.pack("!i", 0), anchor_exit=0)
+        facts, error, _ = self.exercise(
+            run_e2e.CHILD_STATUS.pack(12346, 0), anchor_exit=0
+        )
         self.assertEqual(facts["exit_status"], 0)
         self.assertIsNotNone(error)
         self.assertEqual(facts["cleanup"]["state"], "UNKNOWN")
@@ -126,7 +129,7 @@ class AnchoredLifecycleTests(unittest.TestCase):
         with mock.patch.object(
             run_e2e, "read_child_status", side_effect=ValueError("observer failed")
         ) as observer:
-            facts, error, order = self.exercise(struct.pack("!i", 0))
+            facts, error, order = self.exercise(run_e2e.CHILD_STATUS.pack(12346, 0))
         self.assertIsInstance(error, ValueError)
         self.assertEqual(order, ["group_signal", "reap"])
         self.assertEqual(observer.call_count, 3)

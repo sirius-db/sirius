@@ -133,14 +133,20 @@ revisions before starting the tests.
 
 Runtime qualification also requires a `runtime_images` object in the input
 receipt with `host`, `backend`, `provider` and `sdk` roles referring to hashed
-artifacts. Use `paimon_provider` for the provider and include separate roles
-for any separately loaded SDK modules. For an embedded SDK, its runtime role
-refers to the containing image while the SDK input pin remains separate.
+artifacts. Use `duckdb_host` for the host, `paimon_provider` for the provider,
+and `sirius` or `sirius_backend` for a separate backend. A host-embedded backend
+uses `duckdb_host` and must reside in the launched test ELF. Use `paimon_sdk`
+for a shared SDK and use its backend's artifact key for an embedded SDK. A
+separate SDK module such as `sdk_avro` uses its own artifact key. Modules
+embedded with the SDK use its containing backend's key.
 The runtime observer attributes the actual roles and records `runtime-identity.json`
 and raw Linux `runtime-maps.txt` beside each statement's `result.txt`. The JSON
-contains the measured `pid`, `binary_sha256`, `maps_sha256` and `images`
+contains the measured `pid`, the `binary_sha256` from `/proc/self/exe`,
+`maps_sha256` and `images`
 with the same roles and actual mapped `path`, `sha256`, `device` and `inode`.
-CI requires these records. For an equivalent local run use
+The launcher independently records the direct child PID from its private
+launch channel and requires both statement and observer to match it. CI
+requires these records. For an equivalent local run use
 `--require-runtime-identity`. Preserve the actual install and signature
 receipts separately, and join the observed images to those approved inputs.
 

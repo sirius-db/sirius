@@ -8,6 +8,7 @@ import sys
 
 
 LAUNCH_FAILED = b"L"
+CHILD_STATUS = struct.Struct("!Ii")
 
 
 def main():
@@ -26,7 +27,7 @@ def main():
                 # Single reaper: an unreaped direct child still reserves its PID.
                 child.kill()
                 break
-        outcome = struct.pack("!i", child.wait())
+        outcome = CHILD_STATUS.pack(child.pid, child.wait())
     try:
         if os.write(status, outcome) != len(outcome):
             raise RuntimeError("Incomplete child status write")
