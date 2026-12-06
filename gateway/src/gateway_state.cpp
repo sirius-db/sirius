@@ -290,10 +290,11 @@ struct call_answer {
   std::string error;
 };
 
-/// Runs @p call on a thread of its own and waits for it until @p deadline: a worker that does not
-/// answer keeps that thread, not the caller.
+/// Runs @p call on a thread of its own and waits for it until @p deadline, or until @p give_up is
+/// set: a worker that does not answer keeps that thread, not the caller.
 /// @return Nothing if the call has not returned by then.
 std::optional<call_answer> answer_by(steady_clock::time_point deadline,
+                                     std::atomic<bool> const& give_up,
                                      std::function<call_answer()> call)
 {
   struct waiting {
@@ -314,8 +315,16 @@ std::optional<call_answer> answer_by(steady_clock::time_point deadline,
     waited->arrived.notify_all();
   }).detach();
   std::unique_lock lock{waited->mutex};
-  waited->arrived.wait_until(lock, deadline, [&] { return waited->answer.has_value(); });
+  while (!waited->answer && !give_up && steady_clock::now() < deadline) {
+    waited->arrived.wait_until(lock, std::min(deadline, steady_clock::now() + 100ms));
+  }
   return std::move(waited->answer);
+}
+
+std::optional<call_answer> answer_by(steady_clock::time_point deadline,
+                                     std::function<call_answer()> call)
+{
+  return answer_by(deadline, std::atomic<bool>{false}, std::move(call));
 }
 
 }  // namespace
@@ -892,10 +901,13 @@ void gateway_state::connect_worker(worker& r,
   }
   attach += ")";
   // A registered worker that is stopped takes a connection and answers nothing. Each call to the
-  // worker has a thread of its own and 10 s, as a control call has. One that gets no answer
-  // keeps its connection, and ends the join.
+  // worker has a thread of its own. A worker that still closes a cancelled query answers late,
+  // so a call waits as long as the join can, and 10 s at least, as a control call has, or until
+  // another join fails or the client leaves. One that gets no answer keeps its connection, and
+  // ends the join.
+  auto const deadline = steady_clock::now() + patience;
   auto const ask = [&](std::shared_ptr<Connection>& on, std::string const& sql, char const* what) {
-    auto answer = answer_by(steady_clock::now() + 10s, [on, sql] {
+    auto answer = answer_by(std::max(deadline, steady_clock::now() + 10s), give_up, [on, sql] {
       call_answer left;
       left.result = on->Query(sql);
       return left;
@@ -907,15 +919,19 @@ void gateway_state::connect_worker(worker& r,
                       r.name,
                       r.uri,
                       what,
-                      answer ? answer->error : std::string{"no answer within 10 s"});
+                      answer ? answer->error : std::string{"no answer before the join ended"});
   };
+  // Also made once the join has ended, so with 10 s of its own. The error at hand says more than
+  // its own, or else the next ATTACH.
   auto const detach = [&] {
-    try {
-      ask(admin, "DETACH DATABASE IF EXISTS " + r.catalog, "DETACH");
-    } catch (IOException&) {  // the error at hand says more, or else the next ATTACH
-    }
+    auto const detached =
+      answer_by(steady_clock::now() + 10s, [admin, sql = "DETACH DATABASE IF EXISTS " + r.catalog] {
+        call_answer left;
+        left.result = admin->Query(sql);
+        return left;
+      });
+    if (!detached) { admin = std::make_shared<Connection>(db_); }
   };
-  auto const deadline = steady_clock::now() + patience;
   std::string exit_error;
   for (;;) {
     {
