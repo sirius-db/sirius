@@ -70,9 +70,10 @@ harness behavior, including rejection of failed, incomplete or undiscovered test
 
 The route checker also has a CPU replay suite. It compiles the live C++ checker
 against the pinned DuckDB submodule's yyjson sources. Its fixture retains the
-checker inputs from a prior successful GPU and forced-CPU pair, with paths,
-process and telemetry IDs, and the timestamp origin replaced. The tests replay
-both inputs and reject targeted changes to their route evidence.
+checker inputs derived from a prior successful GPU and forced-CPU pair. Paths,
+process and telemetry IDs, and the timestamp origin are normalized. The replay
+fixture adds attempt fields to exercise the current import contract. The tests
+replay both inputs and reject targeted changes to their route evidence.
 
 ```bash
 git submodule update --init --depth=1 duckdb

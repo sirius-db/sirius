@@ -68,8 +68,13 @@ class RouteReplay(unittest.TestCase):
         self.assertEqual(result.returncode, exit_code, result.stderr)
         self.assertIn(diagnostic, result.stderr)
 
-    def test_real_gpu(self):
+    def test_complete_gpu_evidence(self):
         self.replay(self.fixtures["gpu"], 0)
+
+    def test_imports_and_eof_share_one_nonzero_attempt(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        gpu["log"] = [line.replace("attempt=1", "attempt=29") for line in gpu["log"]]
+        self.replay(gpu, 0)
 
     def test_real_cpu_rejected_from_observed_route(self):
         self.replay(self.fixtures["forced-cpu"], 3, "authenticated CPU delegation")
@@ -106,6 +111,69 @@ class RouteReplay(unittest.TestCase):
                 "wrong-owner native evidence",
             ),
             ("Native Arrow import joined", "device=0", "device=7", "pool device"),
+            ("Native Arrow import joined", " attempt=1", "", "native evidence"),
+            (
+                "Native Arrow import joined",
+                "attempt=1",
+                "attempt=0",
+                "Native Arrow import attempt",
+            ),
+            (
+                "Native Arrow import joined",
+                "attempt=1",
+                "attempt=01",
+                "Native Arrow import attempt",
+            ),
+            (
+                "Native Arrow import joined",
+                "attempt=1",
+                "attempt=2",
+                "Native Arrow import attempt",
+            ),
+            (
+                "Native Arrow import joined",
+                "contract=1",
+                "contract=2",
+                "Arrow import owner",
+            ),
+            (
+                "Native Arrow import joined",
+                "generation=6",
+                "generation=7",
+                "Arrow import owner",
+            ),
+            ("Native Arrow import joined", None, "", "native evidence"),
+            (
+                "Paimon reader EOF",
+                "attempt=1",
+                "attempt=2",
+                "wrong-owner native evidence",
+            ),
+            (
+                "Native Arrow ledger retirement",
+                "contract=1",
+                "contract=2",
+                "native evidence",
+            ),
+            (
+                "Native Arrow ledger retirement",
+                "generation=6",
+                "generation=7",
+                "native evidence",
+            ),
+            (
+                "Native Arrow ledger retirement",
+                "permits=0",
+                "permits=1",
+                "native evidence",
+            ),
+            ("Native Arrow ledger retirement", "units=0", "units=1", "native evidence"),
+            (
+                "[window] end",
+                "outcome=ok",
+                "outcome=cancelled",
+                "window did not end successfully",
+            ),
             (
                 "Pipeline #",
                 "GPU_SCAN (id=0)",
@@ -131,6 +199,33 @@ class RouteReplay(unittest.TestCase):
                 else:
                     self.assertIn(before, gpu["log"][index])
                     gpu["log"][index] = gpu["log"][index].replace(before, after)
+                self.replay(gpu, 1, diagnostic)
+
+    def test_native_eof_cannot_precede_import_or_follow_retirement(self):
+        for prefix in ("Native Arrow import joined", "Native Arrow ledger retirement"):
+            with self.subTest(record=prefix):
+                gpu = copy.deepcopy(self.fixtures["gpu"])
+                log = gpu["log"]
+                eof = next(
+                    i
+                    for i, line in enumerate(log)
+                    if line.startswith("Paimon reader EOF")
+                )
+                other = next(i for i, line in enumerate(log) if line.startswith(prefix))
+                log[eof], log[other] = log[other], log[eof]
+                self.replay(gpu, 1, "out-of-order")
+
+    def test_duplicate_native_records_are_rejected(self):
+        for prefix, diagnostic in (
+            ("Native Arrow import joined", "Arrow import owner or unit"),
+            ("Paimon reader EOF", "out-of-order"),
+            ("Native Arrow ledger retirement", "out-of-order"),
+        ):
+            with self.subTest(record=prefix):
+                gpu = copy.deepcopy(self.fixtures["gpu"])
+                log = gpu["log"]
+                index = next(i for i, line in enumerate(log) if line.startswith(prefix))
+                log.insert(index, log[index])
                 self.replay(gpu, 1, diagnostic)
 
     def test_foreign_or_duplicate_query_records_rejected(self):

@@ -344,12 +344,12 @@ void require_gpu(std::string const& log,
   static const std::regex backing{
     R"(^Paimon reader backing contract=([0-9]+) requested_bytes=([0-9]+) charged_bytes=([0-9]+)$)"};
   static const std::regex imported{
-    R"(^Native Arrow import joined contract=([0-9]+) generation=([0-9]+) unit=([0-9]+) rows=([0-9]+) device=([0-9]+)$)"};
+    R"(^Native Arrow import joined contract=([0-9]+) generation=([0-9]+) unit=([0-9]+) rows=([0-9]+) device=([0-9]+) attempt=([0-9]+)$)"};
   static const std::regex eof{
     R"(^Paimon reader EOF contract=([0-9]+) generation=([0-9]+) attempt=([0-9]+) snapshot=([0-9]+)$)"};
   static const std::regex retired{
     R"(^Native Arrow ledger retirement contract=([0-9]+) generation=([0-9]+) permits=0 units=0$)"};
-  std::string contract, generation;
+  std::string contract, generation, attempt;
   std::set<std::uint64_t> units;
   std::set<std::uint64_t> import_devices;
   std::uint64_t rows    = 0;
@@ -436,6 +436,11 @@ void require_gpu(std::string const& log,
             match[2] == "0" || match[2] != std::to_string(observation.planning_generation) ||
             !units.emplace(std::stoull(match[3])).second)
           throw std::runtime_error("Native Arrow import owner or unit mismatch");
+        auto const imported_attempt = std::stoull(match[6]);
+        if (imported_attempt == 0 || match[6] != std::to_string(imported_attempt) ||
+            (!attempt.empty() && match[6] != attempt))
+          throw std::runtime_error("Native Arrow import attempt is invalid or mismatched");
+        attempt          = match[6];
         generation       = match[2];
         auto const count = std::stoull(match[4]);
         if (match[4] != std::to_string(count) || count == 0 || count > expected.rows - rows)
@@ -443,7 +448,7 @@ void require_gpu(std::string const& log,
         rows += count;
         import_devices.emplace(std::stoull(match[5]));
       } else if (std::regex_match(line, match, eof) && native_stage == 0 && rows == expected.rows &&
-                 match[1] == contract && match[2] == generation && std::stoull(match[3]) != 0 &&
+                 match[1] == contract && match[2] == generation && match[3] == attempt &&
                  match[4] == std::to_string(expected.id)) {
         native_stage = 1;
       } else if (std::regex_match(line, match, retired) && native_stage == 1 &&
