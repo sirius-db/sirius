@@ -75,7 +75,10 @@ def verify_inputs(path):
     with regular_reader(path) as stream:
         raw = stream.read()
     receipt = json.loads(raw)
-    if not isinstance(receipt, dict) or set(receipt) != {"revisions", "artifacts"}:
+    if not isinstance(receipt, dict) or set(receipt) not in (
+        {"revisions", "artifacts"},
+        {"revisions", "artifacts", "runtime_images"},
+    ):
         raise ValueError("Expected one input receipt with revisions and artifacts")
     revisions = receipt["revisions"]
     for role in ("base", "head", "duckdb", "sirius", "paimon_provider", "paimon_sdk"):
@@ -114,6 +117,110 @@ def verify_inputs(path):
     with regular_reader(fixture) as stream:
         validate_inventory(fixture.parent, json.load(stream))
     return {"receipt_sha256": hashlib.sha256(raw).hexdigest(), **receipt}
+
+
+def verify_build_revisions(raw, revisions, context):
+    workspace = Path(context["GITHUB_WORKSPACE"]).resolve(strict=True)
+
+    def rev_parse(directory, argument):
+        return subprocess.check_output(
+            ["git", "-C", str(directory), "rev-parse", argument], text=True, timeout=10
+        ).strip()
+
+    checkout = rev_parse(workspace, "HEAD")
+    duckdb = workspace / "duckdb"
+    if Path(rev_parse(duckdb, "--show-toplevel")) != duckdb:
+        raise ValueError("Missing actual DuckDB checkout")
+    duckdb_sha = rev_parse(duckdb, "HEAD")
+    if duckdb_sha != rev_parse(workspace, "HEAD:duckdb"):
+        raise ValueError("DuckDB checkout does not match the tested gitlink")
+
+    def read_revision(label):
+        matches = re.findall(rf"^{label} ([a-f0-9]{{40}})$", raw, re.MULTILINE)
+        if len(matches) != 1:
+            raise ValueError(f"Expected one built {label} revision")
+        return matches[0]
+
+    if checkout != context["GITHUB_SHA"] or checkout != read_revision("Sirius"):
+        raise ValueError("Actual checkout does not match the CI event and build record")
+    with regular_reader(Path(context["GITHUB_EVENT_PATH"])) as stream:
+        event = json.load(stream)
+    event_name = context["GITHUB_EVENT_NAME"]
+    if event_name == "pull_request":
+        base = event["pull_request"]["base"]["sha"]
+        head = event["pull_request"]["head"]["sha"]
+    elif event_name == "push":
+        base, head = event["before"], checkout
+    elif event_name == "workflow_dispatch":
+        base = head = checkout
+    else:
+        raise ValueError(f"Unsupported CI qualification event: {event_name}")
+    expected = {
+        "base": base,
+        "head": head,
+        "checkout": checkout,
+        "sirius": checkout,
+        "duckdb": duckdb_sha,
+        "paimon_sdk": read_revision("Paimon"),
+    }
+    for role, sha in expected.items():
+        if not re.fullmatch("[a-f0-9]{40}", sha) or revisions.get(role) != sha:
+            raise ValueError(f"Input revision mismatch for {role}: expected {sha}")
+    return {"event": event_name, "revisions": expected}
+
+
+def runtime_expectations(inputs):
+    roles = inputs.get("runtime_images", {})
+    required = {"host", "backend", "provider", "sdk"}
+    if not isinstance(roles, dict) or required - roles.keys():
+        raise ValueError(
+            "Missing expected runtime host, backend, provider or SDK image"
+        )
+    if roles["provider"] != "paimon_provider":
+        raise ValueError("Runtime provider must refer to the pinned Paimon provider")
+    return {role: inputs["artifacts"][artifact] for role, artifact in roles.items()}
+
+
+def verify_runtime_identity(raw, maps, result, expected, binary_sha):
+    identity = json.loads(raw)
+    pid = identity["pid"]
+    measured = re.findall(r"^process_id=([1-9][0-9]*)$", result, re.MULTILINE)
+    if type(pid) is not int or measured != [str(pid)]:
+        raise ValueError("Runtime identity PID differs from the measured statement")
+    if identity["binary_sha256"] != binary_sha:
+        raise ValueError("Runtime identity does not belong to this test ELF")
+    if identity["maps_sha256"] != hashlib.sha256(maps).hexdigest():
+        raise ValueError("Runtime identity does not match its raw mappings")
+    images = identity["images"]
+    if not isinstance(images, dict) or images.keys() != expected.keys():
+        raise ValueError("Missing or unexpected runtime image roles")
+    mapped = set()
+    for line in os.fsdecode(maps).splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and "x" in fields[1] and fields[5].startswith("/"):
+            _, _, _, device, inode, path = fields
+            major, minor = (int(part, 16) for part in device.split(":"))
+            mapped.add((path, major, minor, int(inode)))
+    for role, pin in expected.items():
+        image = images[role]
+        path = Path(pin["path"])
+        current = path.stat()
+        if (
+            image["path"] != str(path)
+            or image["sha256"] != pin["sha256"]
+            or type(image["device"]) is not int
+            or type(image["inode"]) is not int
+            or (image["device"], image["inode"]) != (current.st_dev, current.st_ino)
+        ):
+            raise ValueError(f"Runtime image identity mismatch for {role}")
+        if (
+            str(path),
+            os.major(current.st_dev),
+            os.minor(current.st_dev),
+            current.st_ino,
+        ) not in mapped:
+            raise ValueError(f"Runtime image absent from measured mappings for {role}")
+    return identity
 
 
 def case_evidence(root, names=("gpu", "forced-cpu")):
@@ -405,6 +512,8 @@ def main(argv=None):
     parser.add_argument(
         "--input-receipt", type=Path, help="Frozen input pins for qualification"
     )
+    parser.add_argument("--ci-build-revisions", type=Path)
+    parser.add_argument("--require-runtime-identity", action="store_true")
     args = parser.parse_args(argv)
     if os.name != "posix":
         parser.error("This runner requires POSIX process-group cleanup")
@@ -435,9 +544,30 @@ def main(argv=None):
     }
     try:
         interrupts.check()
+        require_identity = (
+            args.require_runtime_identity or args.ci_build_revisions is not None
+        )
+        if require_identity and args.input_receipt is None:
+            raise ValueError("Runtime qualification requires a frozen input receipt")
         if args.input_receipt is not None:
+            with regular_reader(args.input_receipt) as stream:
+                (directory / "input-receipt.json").write_bytes(stream.read())
             report["inputs"] = verify_inputs(args.input_receipt)
             report["loaded_module_identity"] = "NOT RUN by this launcher"
+            if (
+                digest(directory / "input-receipt.json")
+                != report["inputs"]["receipt_sha256"]
+            ):
+                raise ValueError("Input receipt changed during capture")
+            if args.ci_build_revisions is not None:
+                with regular_reader(args.ci_build_revisions) as stream:
+                    raw_revisions = stream.read()
+                (directory / "build-revisions.txt").write_bytes(raw_revisions)
+                report["ci_build"] = verify_build_revisions(
+                    raw_revisions.decode(), report["inputs"]["revisions"], os.environ
+                )
+            if require_identity:
+                expected_images = runtime_expectations(report["inputs"])
             evidence = Path(os.environ["SIRIUS_PAIMON_E2E_ARTIFACTS"])
             if not evidence.is_absolute() or evidence.resolve(strict=True) != evidence:
                 raise ValueError("Expected canonical case evidence directory")
@@ -508,6 +638,25 @@ def main(argv=None):
             if verify_inputs(args.input_receipt) != report["inputs"]:
                 raise ValueError("Input receipt changed during execution")
             report["case_evidence"] = case_evidence(evidence, evidence_names)
+        if require_identity:
+            report["loaded_module_identity"] = {"state": "FAIL", "statements": {}}
+            for name in evidence_names:
+                with regular_reader(
+                    evidence / name / "runtime-identity.json"
+                ) as stream:
+                    raw_identity = stream.read()
+                (directory / f"{name}-runtime-identity.json").write_bytes(raw_identity)
+                with regular_reader(evidence / name / "runtime-maps.txt") as stream:
+                    raw_maps = stream.read()
+                (directory / f"{name}-runtime-maps.txt").write_bytes(raw_maps)
+                with regular_reader(evidence / name / "result.txt") as stream:
+                    measured = stream.read().decode()
+                report["loaded_module_identity"]["statements"][name] = (
+                    verify_runtime_identity(
+                        raw_identity, raw_maps, measured, expected_images, observed
+                    )
+                )
+            report["loaded_module_identity"]["state"] = "PASS"
         interrupts.check()
         report["state"] = "PASS"
         status = 0

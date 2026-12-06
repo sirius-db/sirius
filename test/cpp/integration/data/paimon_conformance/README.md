@@ -122,6 +122,28 @@ checker. Retain the as-loaded module records and same-binary discovery XML
 alongside the attempt. Record the combined verdicts using
 [#2213](https://github.com/sirius-db/sirius/issues/2213).
 
+For the SDK-ON CI job, pass its `build-revisions.txt` with
+`--ci-build-revisions`. CI adds `revisions.checkout` to the receipt. On
+`pull_request`, `base` and `head` are the event's base and PR head, while
+`checkout` and the test build's `sirius` identify the tested merge checkout.
+For a push, `base` is the prior revision and `head` is the tested checkout.
+Manual dispatch uses the tested checkout for all three. The launcher checks
+the actual checkout and DuckDB gitlink, plus the job's built Sirius and SDK
+revisions before starting the tests.
+
+Runtime qualification also requires a `runtime_images` object in the input
+receipt with `host`, `backend`, `provider` and `sdk` roles referring to hashed
+artifacts. Use `paimon_provider` for the provider and include separate roles
+for any separately loaded SDK modules. For an embedded SDK, its runtime role
+refers to the containing image while the SDK input pin remains separate.
+The runtime observer attributes the actual roles and records `runtime-identity.json`
+and raw Linux `runtime-maps.txt` beside each statement's `result.txt`. The JSON
+contains the measured `pid`, `binary_sha256`, `maps_sha256` and `images`
+with the same roles and actual mapped `path`, `sha256`, `device` and `inode`.
+CI requires these records. For an equivalent local run use
+`--require-runtime-identity`. Preserve the actual install and signature
+receipts separately, and join the observed images to those approved inputs.
+
 Run the launcher again with `--group history --discover` on the same frozen
 test binary. This selects `[paimon_e2e_history]` and retains its own discovery
 XML, execution XML, exit status and both statement receipts. The case runs ordinary SQL with fallback off

@@ -13,6 +13,8 @@ import tempfile
 import time
 import unittest
 
+from run_e2e import verify_build_revisions
+
 
 RUNNER = Path(__file__).with_name("run_e2e.py")
 XML = """<Catch2TestRun catch2-version="3.16.1" xml-format-version="3">
@@ -176,6 +178,77 @@ class E2ERunnerTests(unittest.TestCase):
         )
         self.assertEqual(report["process"]["termination"], "not_started")
 
+    def ci_fixture(self):
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="Test",
+            GIT_AUTHOR_EMAIL="test@example.invalid",
+            GIT_COMMITTER_NAME="Test",
+            GIT_COMMITTER_EMAIL="test@example.invalid",
+        )
+
+        def git(directory, *args):
+            return subprocess.check_output(
+                ["git", "-C", str(directory), *args], env=env, text=True
+            ).strip()
+
+        duckdb = self.root / "duckdb"
+        duckdb.mkdir()
+        git(duckdb, "init", "-q")
+        git(duckdb, "commit", "-qm", "duckdb", "--allow-empty")
+        duckdb_sha = git(duckdb, "rev-parse", "HEAD")
+        git(self.root, "init", "-q")
+        git(
+            self.root,
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"160000,{duckdb_sha},duckdb",
+        )
+        git(self.root, "commit", "-qm", "base")
+        base = git(self.root, "rev-parse", "HEAD")
+        git(self.root, "commit", "-qm", "head", "--allow-empty")
+        head = git(self.root, "rev-parse", "HEAD")
+        git(self.root, "commit", "-qm", "tested checkout", "--allow-empty")
+        checkout = git(self.root, "rev-parse", "HEAD")
+        sdk = "1" * 40
+        event = self.root / "event.json"
+        event.write_text(
+            json.dumps({"pull_request": {"base": {"sha": base}, "head": {"sha": head}}})
+        )
+        context = {
+            "GITHUB_WORKSPACE": str(self.root),
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_SHA": checkout,
+        }
+        pins = dict(
+            base=base,
+            head=head,
+            checkout=checkout,
+            sirius=checkout,
+            duckdb=duckdb_sha,
+            paimon_sdk=sdk,
+        )
+        build = f"Sirius {checkout}\nPaimon {sdk}\n"
+        return build, pins, context
+
+    def test_ci_checkout_is_distinct_from_pr_head(self):
+        build, pins, context = self.ci_fixture()
+        self.assertEqual(
+            verify_build_revisions(build, pins, context)["revisions"], pins
+        )
+        with self.assertRaisesRegex(ValueError, "revision mismatch for head"):
+            verify_build_revisions(build, dict(pins, head=pins["checkout"]), context)
+        with self.assertRaisesRegex(ValueError, "revision mismatch for checkout"):
+            verify_build_revisions(build, dict(pins, checkout=pins["head"]), context)
+        with self.assertRaisesRegex(
+            ValueError, "does not match the CI event and build record"
+        ):
+            verify_build_revisions(
+                build.replace(pins["checkout"], pins["head"]), pins, context
+            )
+
     def test_qualification_records_frozen_inputs_and_case_logs(self):
         warehouse = self.root / "warehouse"
         warehouse.mkdir()
@@ -286,6 +359,100 @@ class E2ERunnerTests(unittest.TestCase):
                 (artifacts / "forced-cpu" / "result.txt").read_bytes()
             ).hexdigest(),
         )
+        pins["runtime_images"] = dict(
+            host="duckdb_host",
+            backend="sirius",
+            provider="paimon_provider",
+            sdk="sirius",
+        )
+        pin_file.write_text(json.dumps(pins))
+        images = {}
+        for role, artifact in pins["runtime_images"].items():
+            path = paths[artifact]
+            images[role] = dict(
+                pins["artifacts"][artifact],
+                device=path.stat().st_dev,
+                inode=path.stat().st_ino,
+            )
+        witness = (
+            "import hashlib, json\n"
+            f"images = {images!r}\n"
+            "for role in ('gpu', 'forced-cpu'):\n"
+            "    (root / role / 'result.txt').write_text(f'process_id={os.getpid()}\\n')\n"
+            '    maps = \'\'.join(f\'1000-2000 r-xp 00000000 {os.major(image["device"]):x}:{os.minor(image["device"]):x} {image["inode"]} {image["path"]}\\n\' for image in images.values()).encode()\n'
+            "    (root / role / 'runtime-maps.txt').write_bytes(maps)\n"
+            "    receipt = {'pid': os.getpid(), 'images': images, 'binary_sha256': hashlib.sha256(pathlib.Path(sys.argv[0]).read_bytes()).hexdigest(), 'maps_sha256': hashlib.sha256(maps).hexdigest()}\n"
+            "    (root / role / 'runtime-identity.json').write_text(json.dumps(receipt))\n"
+        )
+        for receipt, diagnostic in (
+            ("", "runtime-identity.json"),
+            (
+                witness.replace(
+                    "'images': images",
+                    "'images': {**images, 'sdk': images['provider']}",
+                ),
+                "identity mismatch for sdk",
+            ),
+            (
+                witness.replace(
+                    "for image in images.values()",
+                    "for image in images.values() if image != images['provider']",
+                ),
+                "absent from measured mappings for provider",
+            ),
+            (witness, None),
+        ):
+            with self.subTest(runtime=diagnostic):
+                shutil.rmtree(artifacts)
+                artifacts.mkdir()
+                (self.attempt / "report.json").unlink()
+                report = self.invoke(
+                    ending=ending + receipt,
+                    extra=(*extra, "--require-runtime-identity"),
+                    env=env,
+                    expected=int(diagnostic is not None),
+                )
+                self.assertEqual(
+                    (self.attempt / "input-receipt.json").read_bytes(),
+                    pin_file.read_bytes(),
+                )
+                if diagnostic:
+                    self.assertIn(diagnostic, report["error"])
+                    if receipt:
+                        self.assertTrue(
+                            (self.attempt / "gpu-runtime-maps.txt").is_file()
+                        )
+                else:
+                    self.assertEqual(report["loaded_module_identity"]["state"], "PASS")
+                    self.assertTrue(
+                        (self.attempt / "forced-cpu-runtime-identity.json").is_file()
+                    )
+        build, revisions, context = self.ci_fixture()
+        build_path = self.root / "build-revisions.txt"
+        build_path.write_text(build)
+        pins["revisions"].update(revisions, head=revisions["checkout"])
+        pin_file.write_text(json.dumps(pins))
+        (self.attempt / "report.json").unlink()
+        report = self.invoke(
+            extra=(*extra, "--ci-build-revisions", str(build_path)),
+            env={**env, **context},
+            expected=1,
+        )
+        self.assertIn("revision mismatch for head", report["error"])
+        self.assertEqual(report["process"]["termination"], "not_started")
+        self.assertEqual((self.attempt / "build-revisions.txt").read_text(), build)
+        shutil.rmtree(artifacts)
+        artifacts.mkdir()
+        pins["revisions"].update(revisions)
+        pin_file.write_text(json.dumps(pins))
+        (self.attempt / "report.json").unlink()
+        report = self.invoke(
+            ending=ending + witness,
+            extra=(*extra, "--ci-build-revisions", str(build_path)),
+            env={**env, **context},
+        )
+        self.assertEqual(report["ci_build"]["revisions"], revisions)
+        self.assertEqual(report["loaded_module_identity"]["state"], "PASS")
         paths["paimon_provider"].write_text("wrong provider")
         (self.attempt / "report.json").unlink()
         report = self.invoke(extra=extra, env=env, expected=1)
