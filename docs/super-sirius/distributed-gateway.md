@@ -196,8 +196,13 @@ second session and a refused statement take none, so they do not wait behind a l
 **Health.** A monitor calls every worker on its second session every
 `sirius_gateway_health_interval` seconds (`sirius_gateway_worker_health_sql`, by default
 `sirius_worker_info()`, which names the worker's process and the distributed query it runs). The
-status shows each worker's answer as `health` and `worker_query`. A worker that cannot be
-reached, or has not answered for `sirius_gateway_health_timeout` seconds (default 60), is lost:
+status shows each worker's answer as `health` and `worker_query`. A worker that gives no answer
+in time while its port still takes a connection (for a spawned worker: while its process runs)
+is late: the status says for how long, the gateway's stderr has one line when that starts and
+one when the worker answers again, and a statement that runs goes on, bounded by its own
+timeout, or by nothing if that is 0. A worker that cannot be reached, or one that has not
+answered for `sirius_gateway_health_timeout` seconds (default 60) while no statement had the
+turn, is lost:
 the cluster fails, a spawned worker is killed, and the statement that runs is cancelled as one
 that lost a worker. So is a registered worker whose answer has another `boot_id` than the
 process that joined: its launcher restarted it. With a timeout of 0 the monitor only reports.
@@ -460,7 +465,7 @@ when they are used, so a change applies from the next statement.
 | `sirius_gateway_read_retries` | 1 | Times a read runs again after it lost a worker |
 | `sirius_gateway_health_interval` | 5 | Seconds between the monitor's rounds of health calls; 0 makes none |
 | `sirius_gateway_worker_health_sql` | `FROM sirius_worker_info()` | The health call; a column named `query` is taken as the query the worker runs, and one named `boot_id` as its process |
-| `sirius_gateway_health_timeout` | 60 | Seconds without an answer after which a worker is lost; 0 only reports. `sirius_gateway.sh` sets it from `SIRIUS_GATEWAY_HEALTH_TIMEOUT` |
+| `sirius_gateway_health_timeout` | 60 | Seconds without an answer after which a worker that runs no statement is lost. A worker whose port takes no connection is lost at once, and a worker that answers late during a statement is only reported; 0 only reports. `sirius_gateway.sh` sets it from `SIRIUS_GATEWAY_HEALTH_TIMEOUT` |
 | `sirius_gateway_worker_cancel_sql` | `auto` | Statement that cancels query `{query}` on a worker's second session. `auto` is `CALL sirius_worker_cancel({query})` for Sirius workers, and `quack_cancel` on the first session for workers without Sirius, as is an empty value |
 
 ## Limits
@@ -534,12 +539,13 @@ when they are used, so a change applies from the next statement.
   its timeout. `sirius_node.sh` registers an IP address unless the gateway itself was given a
   name. The probe only checks that the port takes a TCP connection. It
   misses a worker that hangs with its port open, and a worker that its launcher has already
-  started again on the same port: the monitor's health calls find both, unless
-  `sirius_gateway_health_timeout` is 0; then only the statement timeout does. The gateway cannot
-  kill a registered worker; a cancel it ignores holds the gateway's turn for up to the grace
-  period plus 15 s, and the cluster is then `failed`.
-- **Joins** wait up to 10 minutes each, and a registered worker whose launcher is gone fails every
-  restart until it is dropped.
+  started again on the same port. Unless `sirius_gateway_health_timeout` is 0, the monitor's
+  health calls find the second at once, and the first once no statement runs: during a statement
+  such a worker is only reported as late, and the statement timeout ends the statement. The
+  gateway cannot kill a registered worker; a cancel it ignores holds the gateway's turn for up to
+  the grace period plus 15 s, and the cluster is then `failed`.
+- **Joins** wait up to 10 minutes each, also for a worker that takes the connection and gives no
+  answer, and a registered worker whose launcher is gone fails every restart until it is dropped.
 - **Cancel tests on GPU workers:** `distributed/cancel.test` cancels a read while its plan is
   made. No other phase of a query has such a test.
 - **Health calls** tell whether a worker answers and which query it runs, not how loaded it is.
@@ -564,7 +570,7 @@ build/release/test/unittest "test/sql/*"
 | `sirius_gateway_state.test` | The DDL log in `sirius_gateway_state_dir`, without credential statements, replayed by a gateway that restarted; `sirius_gateway_start` clearing it |
 | `sirius_gateway_replay.test` | A saved entry that fails on replay skipped and dropped; `replay_saved := true`; a state dir the gateway cannot write |
 | `sirius_gateway_autostart.test` | The first statement starting the registered workers, `sirius_gateway_min_workers` and `sirius_gateway_join_wait`, a worker registered by a client while a statement waits, no start after a stop |
-| `sirius_gateway_coordinator.test` | The coordinator: a query's record, a refused statement that reaches no worker, what is and is not bound, a result of many chunks passed on, a client that stops reading, a catalog read without a turn, health calls and a lost worker, a read that runs again after a kill, the cancel by number, a plan that worker 0 describes and every worker follows, the statements that share none, the timeout counted from the describe, and the switch that turns the coordinator off |
+| `sirius_gateway_coordinator.test` | The coordinator: a query's record, a refused statement that reaches no worker, what is and is not bound, a result of many chunks passed on, a client that stops reading, a catalog read without a turn, health calls, a late worker and a lost one, a read that runs again after a kill, the cancel by number, a plan that worker 0 describes and every worker follows, the statements that share none, the timeout counted from the describe, and the switch that turns the coordinator off |
 | `sirius_gateway_catalog_copy.test` | What the gateway's copy of the catalog applies and what it does not: a plain `EXPLAIN`, a variable that cannot be set there, a statement that reads a file, the schema that `USE` sets |
 
 On two GPU workers that the gateway starts on GPU 0, the files of `gateway/test/sql/distributed/`,
