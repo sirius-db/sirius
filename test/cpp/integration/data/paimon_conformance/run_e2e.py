@@ -174,7 +174,12 @@ def case_evidence(root, names=("gpu", "forced-cpu")):
 
 def verify_discovery(raw, expected):
     root = ET.fromstring(raw)
-    names = [case.findtext("Name") for case in root.findall("TestCase")]
+    names = []
+    for case in root.findall("TestCase"):
+        fields = case.findall("Name")
+        if len(fields) != 1 or len(fields[0]) or not fields[0].text:
+            raise ValueError("Expected one case name in E2E discovery")
+        names.append(fields[0].text)
     if (
         root.tag != "MatchingTests"
         or len(names) != len(expected)

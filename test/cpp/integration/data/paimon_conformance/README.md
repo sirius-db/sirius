@@ -167,7 +167,7 @@ append-only and M2 primary-key tables.
 | Q11 | Resource cleanup, replay decisions and same-connection queries |
 | Q12 | Fresh-session load orders, actual image origins and ABI checks |
 | Q13 | Clean acquisition, immutable build and installation evidence |
-| Q14 | CI job, discovery and execution reports, exit status and artifacts |
+| Q14 | CI job, discovery and execution reports, exit status, checker rejection controls and artifact hashes |
 | Q15 | M2 independent primary-key results and [duckdb-paimon #95](https://github.com/polardb/duckdb-paimon/issues/95) disposition |
 | Q16 | Results from the affected checks on actual merged revisions |
 

@@ -139,6 +139,12 @@ class E2ERunnerTests(unittest.TestCase):
         for found, ran, expected, phase in (
             (discovery, execution, 0, None),
             ("<MatchingTests/>", execution, 1, "discovery"),
+            (
+                discovery.replace("</TestCase>", "<Name>wrong</Name></TestCase>"),
+                execution,
+                1,
+                "discovery",
+            ),
             (discovery, XML, 1, "execution"),
         ):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
