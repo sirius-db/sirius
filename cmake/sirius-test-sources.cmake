@@ -322,6 +322,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_physical_sort_sample.cpp
     test/cpp/operator/test_sort_range_layout.cpp
     test/cpp/operator/test_sort_key_sample.cpp
+    test/cpp/operator/test_per_gpu_sort_boundaries.cpp
     test/cpp/operator/test_physical_filter.cpp
     test/cpp/operator/test_physical_gpu_values.cpp
     test/cpp/operator/test_output_order.cpp

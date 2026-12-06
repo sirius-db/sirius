@@ -377,18 +377,41 @@ sirius_physical_sort_sample::range_sizing sirius_physical_sort_sample::size_rang
   return sizing;
 }
 
+sort_boundaries& sirius_physical_sort_sample::cross_worker_made(
+  cross_worker_sort_boundaries::request const& request, ::cuda::stream_ref stream)
+{
+  if (!_cross_worker_made) { _cross_worker_made = _cross_worker_boundaries->make(request, stream); }
+  return *_cross_worker_made;
+}
+
+void sirius_physical_sort_sample::store_boundaries(sort_boundaries& made,
+                                                   cucascade::memory::memory_space const* owner,
+                                                   ::cuda::stream_ref stream)
+{
+  // Synchronizes the stream, so the rows are complete before a task on another stream reads them.
+  std::unique_ptr<per_gpu_sort_boundaries> boundaries;
+  if (made.table) {
+    boundaries = std::make_unique<per_gpu_sort_boundaries>(made.table->view(), owner, stream);
+  }
+  _num_partitions       = made.num_partitions;
+  _partition_boundaries = std::move(boundaries);
+  _equal_key_fractions  = std::move(made.equal_key_fractions);
+  // Last: made may be the kept answer.
+  _cross_worker_made.reset();
+}
+
 void sirius_physical_sort_sample::set_boundaries_without_sample(range_sample_stats stats,
                                                                 ::cuda::stream_ref stream)
 {
-  auto made =
-    _cross_worker_boundaries
-      ? _cross_worker_boundaries->make({{}, 0, _sort_sample_bytes, 1, batch_telemetry()}, stream)
-      : sort_boundaries{};
-  _num_partitions           = made.num_partitions;
-  _partition_boundaries     = std::move(made.table);
-  _equal_key_fractions      = std::move(made.equal_key_fractions);
+  sort_boundaries none;
+  auto& made = _cross_worker_boundaries
+                 ? cross_worker_made({{}, 0, _sort_sample_bytes, 1, batch_telemetry()}, stream)
+                 : none;
+
+  auto const repeated = count_repeated_boundaries(made.table.get(), stream);
+  store_boundaries(made, nullptr, stream);
   stats.num_ranges          = _num_partitions;
-  stats.repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
+  stats.repeated_boundaries = repeated;
   stats.split_equal_keys    = equal_key_fractions_enabled();
   _range_stats              = stats;
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
@@ -427,18 +450,22 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
   }
   cudf::table_view const sort_keys_view = merged_keys ? merged_keys->view() : key_tables.front();
   auto const sample_key_rows            = static_cast<std::size_t>(sort_keys_view.num_rows());
-  auto made =
+  sort_boundaries local;
+  if (!_cross_worker_boundaries) {
+    local = local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
+  }
+  auto& made =
     _cross_worker_boundaries
-      ? _cross_worker_boundaries->make(
+      ? cross_worker_made(
           {sort_keys_view, summary.bytes, _sort_sample_bytes, sizing.num_parts, batch_telemetry()},
           stream)
-      : local_boundaries(sort_keys_view, sizing.num_parts, &space, stream);
-  _num_partitions           = made.num_partitions;
-  _partition_boundaries     = std::move(made.table);
-  _equal_key_fractions      = std::move(made.equal_key_fractions);
+      : local;
+
+  auto const repeated = count_repeated_boundaries(made.table.get(), stream);
+  store_boundaries(made, &space, stream);
   stats.sample_key_rows     = sample_key_rows;
   stats.num_ranges          = _num_partitions;
-  stats.repeated_boundaries = count_repeated_boundaries(_partition_boundaries.get(), stream);
+  stats.repeated_boundaries = repeated;
   stats.split_equal_keys    = equal_key_fractions_enabled();
   stats.split_boundaries    = static_cast<std::size_t>(
     std::count_if(_equal_key_fractions.begin(), _equal_key_fractions.end(), [](double fraction) {
@@ -446,8 +473,9 @@ void sirius_physical_sort_sample::set_boundaries(sample_summary const& summary,
     }));
   _range_stats = stats;
 
-  // sort_partition runs in the same gpu_pipeline_task immediately after execute() returns, so
-  // _partition_boundaries is visible before partition runs.
+  // Once DONE is visible the task creator starts a task per remaining batch, each on the GPU that
+  // holds its batch and on its own stream. Their SORT_PARTITION reads _partition_boundaries, which
+  // gives each GPU its own copy.
   _boundary_state.store(BoundaryState::DONE, std::memory_order_release);
 }
 

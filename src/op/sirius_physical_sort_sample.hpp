@@ -17,6 +17,7 @@
 #pragma once
 
 #include "op/cross_worker_sort_boundaries.hpp"
+#include "op/per_gpu_sort_boundaries.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_key_sample.hpp"
@@ -161,9 +162,20 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     input_stats const& stats) const override;
 
-  //! Get the computed partition boundaries (P-1 rows, all sort keys). When splitting equal keys,
-  //! get_equal_key_fractions() gives the fraction of matching rows preceding each boundary.
-  const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
+  //! Get the computed partition boundaries (P-1 rows, all sort keys) in @p space's memory, for a
+  //! task on @p stream: each GPU reads its own copy. Only valid once boundaries_computed() is true
+  //! and get_num_partitions() is above 1. When splitting equal keys, get_equal_key_fractions()
+  //! gives the fraction of matching rows preceding each boundary.
+  [[nodiscard]] cudf::table_view get_partition_boundaries(
+    cucascade::memory::memory_space const& space, ::cuda::stream_ref stream) const
+  {
+    return _partition_boundaries->view_for(space, stream);
+  }
+  //! Number of partition boundary rows (0 when the sort has one partition)
+  [[nodiscard]] cudf::size_type get_num_partition_boundaries() const
+  {
+    return _partition_boundaries ? _partition_boundaries->num_rows() : 0;
+  }
   [[nodiscard]] std::vector<double> const& get_equal_key_fractions() const noexcept
   {
     return _equal_key_fractions;
@@ -178,7 +190,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     return _boundary_state.load(std::memory_order_acquire) == BoundaryState::DONE;
   }
 
-  //! Release the partition boundaries table to free GPU memory
+  //! Release the partition boundaries and every GPU's copy of them. Call only after all
+  //! SORT_PARTITION tasks have finished.
   void clear_partition_boundaries() { _partition_boundaries.reset(); }
 
   //! Boundaries come from @p hook instead of this operator's sample alone. Set while planning.
@@ -291,6 +304,17 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                       cucascade::memory::memory_space& space,
                       ::cuda::stream_ref stream);
 
+  //! The hook's answer to @p request. The hook answers once, so its answer is kept until
+  //! store_boundaries() has taken it: a retried boundary task reads it here.
+  sort_boundaries& cross_worker_made(cross_worker_sort_boundaries::request const& request,
+                                     ::cuda::stream_ref stream);
+  //! Sets the partition count, boundaries and fractions from @p made, whose rows are on
+  //! @p stream's GPU. @p owner is the memory space of the task's input, null without input.
+  //! Throws before anything is set if the per-GPU copy cannot be allocated.
+  void store_boundaries(sort_boundaries& made,
+                        cucascade::memory::memory_space const* owner,
+                        ::cuda::stream_ref stream);
+
   //! Whether this operator's boundaries may carry equal-key fractions. A hook's never do.
   [[nodiscard]] bool equal_key_fractions_enabled() const noexcept
   {
@@ -305,8 +329,9 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! See key_sample().
   std::shared_ptr<sort_key_sample> _key_sample = std::make_shared<sort_key_sample>();
 
-  //! Partition boundary rows (P-1 rows containing sort key column values)
-  std::unique_ptr<cudf::table> _partition_boundaries;
+  //! Partition boundary rows (P-1 rows containing sort key column values). Set before
+  //! _boundary_state becomes DONE and not replaced afterwards.
+  std::unique_ptr<per_gpu_sort_boundaries> _partition_boundaries;
   std::vector<double> _equal_key_fractions;
   bool _split_equal_keys = false;
 
@@ -332,6 +357,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
 
   //! See set_cross_worker_boundaries().
   std::shared_ptr<cross_worker_sort_boundaries> _cross_worker_boundaries;
+  //! See cross_worker_made().
+  std::optional<sort_boundaries> _cross_worker_made;
 };
 
 }  // namespace op
