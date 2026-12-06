@@ -19,7 +19,15 @@
 
 #include <cudf/utilities/error.hpp>
 
+#include <raft/core/device_mdspan.hpp>
+#include <raft/core/operators.hpp>
+#include <raft/core/resource/cuda_stream.hpp>
+#include <raft/linalg/map.cuh>
+#include <raft/linalg/norm.cuh>
+#include <raft/linalg/reduce.cuh>
+
 #include <rmm/device_buffer.hpp>
+#include <rmm/device_uvector.hpp>
 
 #include <cub/device/device_select.cuh>
 #include <thrust/iterator/counting_iterator.h>
@@ -31,7 +39,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <random>
 #include <vector>
 
 namespace sirius::vss {
@@ -422,43 +429,6 @@ __global__ void column_min_max_kernel(
   }
 }
 
-// One warp per row.
-__global__ void quantize_rows_int8_kernel(float const* x,
-                                          int64_t rows,
-                                          int64_t d,
-                                          float const* offset,
-                                          float scale,
-                                          int8_t* out,
-                                          float* row_error,
-                                          unsigned* max_error_bits,
-                                          float norm_slack)
-{
-  auto const warps = static_cast<int64_t>(gridDim.x) * (blockDim.x / 32);
-  auto const lane  = static_cast<int64_t>(threadIdx.x % 32);
-  float const inv  = 1.f / scale;
-  for (int64_t r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; r < rows; r += warps) {
-    float err = 0.f, sq = 0.f;
-    for (int64_t j = lane; j < d; j += 32) {
-      float const v  = x[r * d + j];
-      float const q  = fminf(fmaxf(rintf((v - offset[j]) * inv), -127.f), 127.f);
-      out[r * d + j] = static_cast<int8_t>(q);
-      float const e  = v - fmaf(scale, q, offset[j]);
-      err            = fmaf(e, e, err);
-      sq             = fmaf(v, v, sq);
-    }
-    for (int o = 16; o > 0; o /= 2) {
-      err += __shfl_xor_sync(0xffffffffu, err, o);
-      sq += __shfl_xor_sync(0xffffffffu, sq, o);
-    }
-    if (lane == 0) {
-      // Rounded up by a relative 1e-6 so the float sum cannot understate the error it bounds.
-      float const e = (sqrtf(err) + norm_slack * sqrtf(sq)) * (1.f + 1e-6f);
-      if (row_error != nullptr) { row_error[r] = e; }
-      if (max_error_bits != nullptr) { atomicMax(max_error_bits, __float_as_uint(e)); }
-    }
-  }
-}
-
 __global__ void int8_code_limit_kernel(float const* bound,
                                        float const* probe_error,
                                        float code_error,
@@ -737,312 +707,136 @@ float decode_ordered_float(unsigned int bits)
   return f;
 }
 
-std::vector<float> random_rotation(int64_t d, std::uint64_t seed)
+namespace rabitq = cuvs::preprocessing::quantize::rabitq;
+
+rabitq::rotator<float> make_code_rotator(raft::resources const& res, int64_t d, std::uint64_t seed)
 {
-  std::mt19937_64 gen{seed};
-  std::normal_distribution<double> normal{0.0, 1.0};
-  std::vector<double> m(static_cast<std::size_t>(d * d));
-  for (int64_t i = 0; i < d; ++i) {
-    double* row = m.data() + i * d;
-    // Redrawn in the (never seen) case that the row falls inside the span of the earlier ones.
-    for (double norm = 0; norm < 1e-6;) {
-      for (int64_t j = 0; j < d; ++j) {
-        row[j] = normal(gen);
-      }
-      // Modified Gram-Schmidt, twice, against the rows already made orthonormal.
-      for (int pass = 0; pass < 2; ++pass) {
-        for (int64_t p = 0; p < i; ++p) {
-          double const* prev = m.data() + p * d;
-          double dot         = 0;
-          for (int64_t j = 0; j < d; ++j) {
-            dot += row[j] * prev[j];
-          }
-          for (int64_t j = 0; j < d; ++j) {
-            row[j] -= dot * prev[j];
-          }
-        }
-      }
-      norm = 0;
-      for (int64_t j = 0; j < d; ++j) {
-        norm += row[j] * row[j];
-      }
-      norm = std::sqrt(norm);
-      if (norm >= 1e-6) {
-        for (int64_t j = 0; j < d; ++j) {
-          row[j] /= norm;
-        }
-      }
-    }
-  }
-  return std::vector<float>(m.begin(), m.end());
+  rabitq::params params;
+  params.rotator = d <= 64 ? rabitq::rotator_kind::matmul : rabitq::rotator_kind::fht_kac;
+  params.seed    = seed;
+  return rabitq::make_rotator(res, params, d);
 }
 
-namespace {
-
-constexpr int kRotTile = 64;  // rows and output components per block
-constexpr int kRotStep = 16;  // k per shared-memory stage
-
-/// out[i, j] = sum_k r[j, k] x[i, k], one 64 x 64 output tile per block, each thread 4 x 4 of it.
-/// Every output is one fmaf chain over k = 0..d-1 in order, whatever the tile, launch or stream:
-/// a row's rotation -- and its codes -- never depends on which rows it was batched with, which
-/// cuBLAS does not promise (its kernel choice follows the shape and the streams active).
-__global__ void rotate_rows_kernel(
-  float const* __restrict__ x, int64_t rows, int64_t d, float const* __restrict__ r, float* out)
-{
-  __shared__ float xs[kRotStep][kRotTile + 1];
-  __shared__ float rs[kRotStep][kRotTile + 1];
-  auto const row0 = static_cast<int64_t>(blockIdx.x) * kRotTile;
-  auto const col0 = static_cast<int64_t>(blockIdx.y) * kRotTile;
-  int const tx    = threadIdx.x % 16;
-  int const ty    = threadIdx.x / 16;
-  float acc[4][4] = {};
-  for (int64_t k0 = 0; k0 < d; k0 += kRotStep) {
-    for (int q = 0; q < 4; ++q) {
-      int const i  = ty + 16 * q;
-      auto const k = k0 + tx;
-      xs[tx][i]    = (row0 + i < rows && k < d) ? x[(row0 + i) * d + k] : 0.f;
-      rs[tx][i]    = (col0 + i < d && k < d) ? r[(col0 + i) * d + k] : 0.f;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int kk = 0; kk < kRotStep; ++kk) {
-      float a[4], b[4];
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        a[q] = xs[kk][ty + 16 * q];
-        b[q] = rs[kk][tx + 16 * q];
-      }
-#pragma unroll
-      for (int p = 0; p < 4; ++p) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-          acc[p][q] = fmaf(a[p], b[q], acc[p][q]);
-        }
-      }
-    }
-    __syncthreads();
-  }
-  for (int p = 0; p < 4; ++p) {
-    auto const i = row0 + ty + 16 * p;
-    if (i >= rows) { continue; }
-    for (int q = 0; q < 4; ++q) {
-      auto const j = col0 + tx + 16 * q;
-      if (j < d) { out[i * d + j] = acc[p][q]; }
-    }
-  }
-}
-
-/// The same products and order for widths that are a multiple of 16, faster: a block takes 64 rows
-/// x 16 Q components, each thread 4 consecutive rows x Q consecutive components, so its operands
-/// come from shared memory as vectors and each value loaded feeds 4 or Q multiply-adds (the 64 x
-/// 64 tiles above feed 2 per load, and leave a third of a 96-wide rotation's tiles empty). Deep10M
-/// int8 lists (10M x 96, rotated twice): 41 ms a pass in rotate_rows_kernel on an RTX A5000.
-constexpr int kWideRowsPerThread = 8;  // rows per thread of the wide kernel (block: 16 x that)
-
-// With kMinMax the rotated rows are not written: each component's minimum and maximum over them
-// go to min_b / max_b (order-preserving bits, as column_min_max), the values those rows would hold.
-template <int Q, int R, bool kMinMax = false>
-__global__ void __launch_bounds__(256) rotate_rows_wide_kernel(float const* __restrict__ x,
-                                                               int64_t rows,
-                                                               int64_t d,
-                                                               float const* __restrict__ r,
-                                                               float* out,
-                                                               unsigned* min_b = nullptr,
-                                                               unsigned* max_b = nullptr)
-{
-  constexpr int kRows  = 16 * R;
-  constexpr int kCols  = 16 * Q;
-  constexpr int kPitch = kCols + 4;  // keeps every row 16-byte aligned
-  __shared__ __align__(16) float xs[kRotStep][kRows + 4];
-  __shared__ __align__(16) float rs[kRotStep][kPitch];
-  auto const row0 = static_cast<int64_t>(blockIdx.x) * kRows;
-  auto const col0 = static_cast<int64_t>(blockIdx.y) * kCols;
-  int const tx    = threadIdx.x % 16;
-  int const ty    = threadIdx.x / 16;
-  float acc[R][Q] = {};
-  for (int64_t k0 = 0; k0 < d; k0 += kRotStep) {
-    // Four consecutive components of a row per 16-byte load: kRows rows of x, kCols rows of r.
-    for (int e = threadIdx.x; e < kRows * 4; e += 256) {
-      int const i = e / 4, kq = (e % 4) * 4;
-      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-      if (row0 + i < rows) { v = *reinterpret_cast<float4 const*>(x + (row0 + i) * d + k0 + kq); }
-      xs[kq][i]     = v.x;
-      xs[kq + 1][i] = v.y;
-      xs[kq + 2][i] = v.z;
-      xs[kq + 3][i] = v.w;
-    }
-    for (int e = threadIdx.x; e < kCols * 4; e += 256) {
-      int const c = e / 4, kq = (e % 4) * 4;
-      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-      if (col0 + c < d) { v = *reinterpret_cast<float4 const*>(r + (col0 + c) * d + k0 + kq); }
-      rs[kq][c]     = v.x;
-      rs[kq + 1][c] = v.y;
-      rs[kq + 2][c] = v.z;
-      rs[kq + 3][c] = v.w;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int kk = 0; kk < kRotStep; ++kk) {
-      float a[R];
-#pragma unroll
-      for (int p = 0; p < R; p += 4) {
-        float4 const a4 = *reinterpret_cast<float4 const*>(&xs[kk][R * ty + p]);
-        a[p]            = a4.x;
-        a[p + 1]        = a4.y;
-        a[p + 2]        = a4.z;
-        a[p + 3]        = a4.w;
-      }
-      float b[Q];
-#pragma unroll
-      for (int q = 0; q < Q; ++q) {
-        b[q] = rs[kk][tx * Q + q];
-      }
-#pragma unroll
-      for (int p = 0; p < R; ++p) {
-#pragma unroll
-        for (int q = 0; q < Q; ++q) {
-          acc[p][q] = fmaf(a[p], b[q], acc[p][q]);
-        }
-      }
-    }
-    __syncthreads();
-  }
-  if constexpr (kMinMax) {
-    // This thread's rows per component, then the 16 thread rows of each component combined.
-    __shared__ float lo_s[16][kCols], hi_s[16][kCols];
-#pragma unroll
-    for (int q = 0; q < Q; ++q) {
-      float lo = INFINITY, hi = -INFINITY;
-#pragma unroll
-      for (int p = 0; p < R; ++p) {
-        if (row0 + R * ty + p < rows) {
-          lo = fminf(lo, acc[p][q]);
-          hi = fmaxf(hi, acc[p][q]);
-        }
-      }
-      lo_s[ty][tx * Q + q] = lo;
-      hi_s[ty][tx * Q + q] = hi;
-    }
-    __syncthreads();
-    for (int c = threadIdx.x; c < kCols; c += 256) {
-      if (col0 + c >= d) { continue; }
-      float lo = INFINITY, hi = -INFINITY;
-#pragma unroll
-      for (int t = 0; t < 16; ++t) {
-        lo = fminf(lo, lo_s[t][c]);
-        hi = fmaxf(hi, hi_s[t][c]);
-      }
-      atomicMin(min_b + col0 + c, ordered_bits(lo));
-      atomicMax(max_b + col0 + c, ordered_bits(hi));
-    }
-  } else {
-#pragma unroll
-    for (int p = 0; p < R; ++p) {
-      auto const i = row0 + R * ty + p;
-      if (i >= rows) { continue; }
-#pragma unroll
-      for (int q = 0; q < Q; ++q) {
-        auto const j = col0 + tx * Q + q;
-        if (j < d) { out[i * d + j] = acc[p][q]; }
-      }
-    }
-  }
-}
-
-/// The wide kernel's tile width for @p d: components cut into as few tiles of at most 128 as
-/// possible, each a multiple of 16 (16 Q components). 0 when the wide kernel does not apply.
-int wide_rotation_q(int64_t d, float const* x, float const* rotation)
-{
-  bool const aligned = reinterpret_cast<std::uintptr_t>(x) % 16 == 0 &&
-                       reinterpret_cast<std::uintptr_t>(rotation) % 16 == 0;
-  if (d % 16 != 0 || d > 1024 || !aligned) { return 0; }
-  auto const tiles = (d + 127) / 128;
-  return static_cast<int>((d / tiles + 15) / 16);
-}
-
-template <bool kMinMax>
-void launch_wide_rotation(int q,
-                          float const* x,
-                          int64_t rows,
-                          int64_t d,
-                          float const* rotation,
-                          float* out,
-                          unsigned* min_b,
-                          unsigned* max_b,
-                          ::cuda::stream_ref stream)
-{
-  constexpr int R = kWideRowsPerThread;
-  dim3 const grid(static_cast<unsigned>((rows + 16 * R - 1) / (16 * R)),
-                  static_cast<unsigned>((d + 16 * q - 1) / (16 * q)));
-  auto go = [&](auto kernel) {
-    kernel<<<grid, 256, 0, stream.get()>>>(x, rows, d, rotation, out, min_b, max_b);
-  };
-  switch (q) {
-    case 1: go(rotate_rows_wide_kernel<1, R, kMinMax>); break;
-    case 2: go(rotate_rows_wide_kernel<2, R, kMinMax>); break;
-    case 3: go(rotate_rows_wide_kernel<3, R, kMinMax>); break;
-    case 4: go(rotate_rows_wide_kernel<4, R, kMinMax>); break;
-    case 5: go(rotate_rows_wide_kernel<5, R, kMinMax>); break;
-    case 6: go(rotate_rows_wide_kernel<6, R, kMinMax>); break;
-    case 7: go(rotate_rows_wide_kernel<7, R, kMinMax>); break;
-    default: go(rotate_rows_wide_kernel<8, R, kMinMax>); break;
-  }
-  CUDF_CHECK_CUDA(stream.get());
-}
-
-}  // namespace
-
-void rotate_rows(float const* x,
+void rotate_rows(raft::resources const& res,
+                 rabitq::rotator<float> const& rotator,
+                 float const* x,
                  int64_t rows,
                  int64_t d,
-                 float const* rotation,
                  float* out,
-                 ::cuda::stream_ref stream)
+                 rmm::device_async_resource_ref mr)
 {
+  auto const p       = rotator.padded_dim;
+  auto const rotated = raft::make_device_matrix_view<float, int64_t>(out, rows, p);
   if (rows == 0) { return; }
-  auto const row_blocks = static_cast<unsigned>((rows + kRotTile - 1) / kRotTile);
-  // A width that is a multiple of 16 (every INT8 one) goes to the wide kernel.
-  if (auto const q = wide_rotation_q(d, x, rotation); q > 0) {
-    launch_wide_rotation<false>(q, x, rows, d, rotation, out, nullptr, nullptr, stream);
+  if (d == p) {
+    rabitq::rotate(
+      res, rotator, raft::make_device_matrix_view<float const, int64_t>(x, rows, d), rotated);
     return;
   }
-  dim3 const grid(row_blocks, static_cast<unsigned>((d + kRotTile - 1) / kRotTile));
-  rotate_rows_kernel<<<grid, 256, 0, stream.get()>>>(x, rows, d, rotation, out);
-  CUDF_CHECK_CUDA(stream.get());
+  // cuVS rotates whole padded rows: each row with zeros after it, rotated in place where it can.
+  bool const in_place = rotator.kind == rabitq::rotator_kind::fht_kac;
+  rmm::device_uvector<float> staged(
+    in_place ? 0 : static_cast<std::size_t>(rows * p), raft::resource::get_cuda_stream(res), mr);
+  float* const padded = in_place ? out : staged.data();
+  raft::linalg::map_offset(res,
+                           raft::make_device_vector_view<float, int64_t>(padded, rows * p),
+                           [x, d, p] __device__(int64_t i) {
+                             auto const c = i % p;
+                             return c < d ? x[(i / p) * d + c] : 0.f;
+                           });
+  rabitq::rotate(
+    res, rotator, raft::make_device_matrix_view<float const, int64_t>(padded, rows, p), rotated);
+  // The staged rows go back to `mr` on return, where a task on another stream could take them
+  // while the rotation still reads them.
+  if (!in_place) { raft::resource::sync_stream(res); }
 }
 
-bool rotate_rows_min_max(float const* x,
-                         int64_t rows,
-                         int64_t d,
-                         float const* rotation,
-                         unsigned int* min_bits,
-                         unsigned int* max_bits,
-                         ::cuda::stream_ref stream)
+float rotation_slack(raft::resources const& res, rabitq::rotator<float> const& rotator)
 {
-  auto const q = wide_rotation_q(d, x, rotation);
-  if (q == 0) { return false; }
-  if (rows > 0) {
-    launch_wide_rotation<true>(q, x, rows, d, rotation, nullptr, min_bits, max_bits, stream);
+  double const u = 1.0 / 16777216.0;
+  auto const p   = rotator.padded_dim;
+  if (rotator.kind == rabitq::rotator_kind::fht_kac) {
+    return static_cast<float>((4.0 * std::ceil(std::log2(static_cast<double>(p))) + 12.0) * u *
+                              1.01);
   }
-  return true;
+  std::vector<float> q(static_cast<std::size_t>(p * p));
+  CUDF_CUDA_TRY(cudaMemcpyAsync(q.data(),
+                                rotator.rotation_matrix.data_handle(),
+                                q.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost,
+                                raft::resource::get_cuda_stream(res).get()));
+  raft::resource::sync_stream(res);
+  double frobenius = 0, off_orthogonal = 0;
+  for (int64_t i = 0; i < p; ++i) {
+    for (int64_t j = 0; j < p; ++j) {
+      double dot = 0;
+      for (int64_t k = 0; k < p; ++k) {
+        dot += static_cast<double>(q[i * p + k]) * q[j * p + k];
+      }
+      if (i == j) { frobenius += dot; }
+      auto const e = dot - (i == j ? 1.0 : 0.0);
+      off_orthogonal += e * e;
+    }
+  }
+  double const gamma = static_cast<double>(p) * u / (1.0 - static_cast<double>(p) * u);
+  return static_cast<float>((gamma * std::sqrt(frobenius) + std::sqrt(off_orthogonal)) * 1.01);
 }
 
-void quantize_rows_int8(float const* x,
+void quantize_rows_int8(raft::resources const& res,
+                        cuvs::preprocessing::quantize::scalar::quantizer const& quantizer,
+                        float const* x,
                         int64_t rows,
                         int64_t d,
-                        float const* offset,
-                        float scale,
                         int8_t* out,
                         float* row_error,
-                        unsigned int* max_error_bits,
-                        ::cuda::stream_ref stream,
+                        float* max_error,
+                        rmm::device_async_resource_ref mr,
                         float norm_slack)
 {
+  namespace scalar  = cuvs::preprocessing::quantize::scalar;
+  auto const input  = raft::make_device_matrix_view<float const, int64_t>(x, rows, d);
+  auto const codes  = raft::make_device_matrix_view<int8_t, int64_t>(out, rows, d);
+  auto const stream = raft::resource::get_cuda_stream(res);
   if (rows == 0) { return; }
-  auto const grid = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-  quantize_rows_int8_kernel<<<grid, 256, 0, stream.get()>>>(
-    x, rows, d, offset, scale, out, row_error, max_error_bits, norm_slack);
-  CUDF_CHECK_CUDA(stream.get());
+  if (row_error == nullptr && max_error == nullptr) {
+    scalar::transform(res, quantizer, input, codes);
+    return;
+  }
+  // cuVS bounds each row's coding error in double, already rounded up.
+  rmm::device_uvector<double> coding(static_cast<std::size_t>(rows), stream, mr);
+  scalar::transform(res,
+                    quantizer,
+                    input,
+                    codes,
+                    raft::make_device_vector_view<double, int64_t>(coding.data(), rows));
+  rmm::device_uvector<float> norms(
+    norm_slack > 0.f ? static_cast<std::size_t>(rows) : 0, stream, mr);
+  if (norm_slack > 0.f) {
+    raft::linalg::norm<raft::linalg::L2Norm, raft::Apply::ALONG_ROWS>(
+      res,
+      input,
+      raft::make_device_vector_view<float, int64_t>(norms.data(), rows),
+      raft::sqrt_op{});
+  }
+  rmm::device_uvector<float> own_errors(
+    row_error == nullptr ? static_cast<std::size_t>(rows) : 0, stream, mr);
+  auto const errors = raft::make_device_vector_view<float, int64_t>(
+    row_error != nullptr ? row_error : own_errors.data(), rows);
+  raft::linalg::map_offset(
+    res, errors, [coded = coding.data(), norm = norms.data(), norm_slack] __device__(int64_t i) {
+      double const slack = norm_slack > 0.f ? static_cast<double>(norm_slack) * norm[i] : 0.0;
+      return __double2float_ru(coded[i] + slack);
+    });
+  if (max_error != nullptr) {
+    raft::linalg::reduce<raft::Apply::ALONG_ROWS>(
+      res,
+      raft::make_device_matrix_view<float const, int64_t>(errors.data_handle(), 1, rows),
+      raft::make_device_vector_view<float, int64_t>(max_error, 1),
+      0.f,
+      true,
+      raft::identity_op{},
+      raft::max_op{});
+  }
 }
 
 void int8_code_limit(float const* bound,

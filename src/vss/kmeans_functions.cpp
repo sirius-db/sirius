@@ -553,38 +553,45 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   // INT8 codes need each component's range over every row, taken while the chunks are resident.
   bool const want_int8 = storage == list_storage::int8;
   std::optional<rmm::device_uvector<unsigned int>> col_min, col_max;
-  // INT8 rows are rotated before they are coded (cluster_lists::code_rotation), unless
-  // SIRIUS_VSS_INT8_ROTATE=0. The range pass and the coding pass both see the rotated rows.
-  std::unique_ptr<rmm::device_buffer> rotation;
+  // INT8 rows are rotated before they are coded (cluster_lists::code_rotator), unless
+  // SIRIUS_VSS_INT8_ROTATE=0: a cuVS rotation, which zero-pads a row to a multiple of 32
+  // components, so the codes are code_dim wide. The range pass and the coding pass both see the
+  // rotated rows.
+  std::optional<cuvs::preprocessing::quantize::rabitq::rotator<float>> rotator;
+  // The rotation the passes apply: `rotator`'s, then the lists' once they take it over.
+  cuvs::preprocessing::quantize::rabitq::rotator<float> const* rotation = nullptr;
+
+  float rotation_error = 0;
+  if (want_int8) {
+    auto const* env = std::getenv("SIRIUS_VSS_INT8_ROTATE");
+    if (env == nullptr || std::string_view{env} != "0") {
+      // The rotation lives as long as the lists, so its state is allocated on their stream.
+      raft::device_resources persistent_res{persistent};
+      rotation       = &rotator.emplace(make_code_rotator(
+        persistent_res, dim, 0x5151'7a7e'0000'0000ull + static_cast<std::uint64_t>(dim)));
+      rotation_error = rotation_slack(persistent_res, *rotation);
+    }
+  }
+  auto const code_dim = rotation != nullptr ? rotation->padded_dim : dim;
   std::optional<rmm::device_uvector<float>> rotated;
   auto const rotated_rows = [&](float const* x, std::int64_t rows) -> float const* {
-    if (!rotation) { return x; }
-    if (!rotated || rotated->size() < static_cast<std::size_t>(rows * dim)) {
+    if (rotation == nullptr) { return x; }
+    if (!rotated || rotated->size() < static_cast<std::size_t>(rows * code_dim)) {
       if (rotated) { stream.sync(); }  // the old buffer may still be read by queued work
-      rotated.emplace(static_cast<std::size_t>(rows * dim), stream, mr);
+      rotated.emplace(static_cast<std::size_t>(rows * code_dim), stream, mr);
     }
-    rotate_rows(x, rows, dim, static_cast<float const*>(rotation->data()), rotated->data(), stream);
+    rotate_rows(res, *rotation, x, rows, dim, rotated->data(), mr);
     return rotated->data();
   };
   if (want_int8) {
-    col_min.emplace(static_cast<std::size_t>(dim), stream, mr);
-    col_max.emplace(static_cast<std::size_t>(dim), stream, mr);
+    col_min.emplace(static_cast<std::size_t>(code_dim), stream, mr);
+    col_max.emplace(static_cast<std::size_t>(code_dim), stream, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(col_min->data(),
+                                  0xff,
+                                  static_cast<std::size_t>(code_dim) * sizeof(unsigned int),
+                                  stream.get()));
     CUDF_CUDA_TRY(cudaMemsetAsync(
-      col_min->data(), 0xff, static_cast<std::size_t>(dim) * sizeof(unsigned int), stream.get()));
-    CUDF_CUDA_TRY(cudaMemsetAsync(
-      col_max->data(), 0, static_cast<std::size_t>(dim) * sizeof(unsigned int), stream.get()));
-    auto const* env = std::getenv("SIRIUS_VSS_INT8_ROTATE");
-    if (env == nullptr || std::string_view{env} != "0") {
-      auto const host =
-        random_rotation(dim, 0x5151'7a7e'0000'0000ull + static_cast<std::uint64_t>(dim));
-      rotation = std::make_unique<rmm::device_buffer>(host.size() * sizeof(float), stream, mr);
-      CUDF_CUDA_TRY(cudaMemcpyAsync(rotation->data(),
-                                    host.data(),
-                                    host.size() * sizeof(float),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      stream.sync();  // `host` goes out of scope
-    }
+      col_max->data(), 0, static_cast<std::size_t>(code_dim) * sizeof(unsigned int), stream.get()));
   }
   {
     // One list (the exact join's compact layout) labels nothing: every row is in it, and the
@@ -611,17 +618,8 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
       }
       if (want_int8) {
         auto const* chunk_rows = list_column_as_dataset_view(staged.view, dim).data_handle();
-        // A rotation's range is taken as the rows are rotated, without writing them out.
-        if (!rotation || !rotate_rows_min_max(chunk_rows,
-                                              rows,
-                                              dim,
-                                              static_cast<float const*>(rotation->data()),
-                                              col_min->data(),
-                                              col_max->data(),
-                                              stream)) {
-          column_min_max(
-            rotated_rows(chunk_rows, rows), rows, dim, col_min->data(), col_max->data(), stream);
-        }
+        column_min_max(
+          rotated_rows(chunk_rows, rows), rows, code_dim, col_min->data(), col_max->data(), stream);
       }
       // Before the copy below, which waits for the labels: into pageable memory it is synchronous.
       walk.prefetch_after(i);
@@ -680,13 +678,15 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                         : check_uint8 && non_uint8_host == 0 ? list_encoding::uint8
                         : storage == list_storage::exact     ? list_encoding::float16
                                                              : list_encoding::float32;
-  // INT8 codes: each component centered on the middle of its range, one scale sized so the
-  // widest component's range fills [-127, 127]. A single scale keeps code dot products
-  // proportional to FP32 ones, which is what lets the int8 GEMM filter.
-  std::vector<float> code_offset_host;
-  float code_scale = 0.f;
+  // INT8 codes come from cuVS's PER_DIM_SHARED_SCALE quantizer: each component's range is
+  // widened around its middle to the widest component's range, which fills the int8 codes. One
+  // scale keeps code distances proportional to FP32 ones, which is what lets the int8 GEMM
+  // filter. cuVS trains the same bounds, but only from one contiguous matrix, not pinned chunks.
+  std::vector<double> code_mins_host;
+  double code_width = 0;
   if (want_int8) {
-    std::vector<unsigned int> lo(static_cast<std::size_t>(dim)), hi(static_cast<std::size_t>(dim));
+    std::vector<unsigned int> lo(static_cast<std::size_t>(code_dim)),
+      hi(static_cast<std::size_t>(code_dim));
     CUDF_CUDA_TRY(cudaMemcpyAsync(lo.data(),
                                   col_min->data(),
                                   lo.size() * sizeof(unsigned int),
@@ -698,15 +698,20 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                                   cudaMemcpyDeviceToHost,
                                   stream.get()));
     stream.sync();
-    code_offset_host.resize(static_cast<std::size_t>(dim));
-    float half_range = 0.f;
+    code_mins_host.resize(lo.size());
     for (std::size_t j = 0; j < lo.size(); ++j) {
-      auto const a        = decode_ordered_float(lo[j]);
-      auto const b        = decode_ordered_float(hi[j]);
-      code_offset_host[j] = 0.5f * (a + b);
-      half_range          = std::max(half_range, 0.5f * (b - a));
+      code_mins_host[j] = decode_ordered_float(lo[j]);
+      code_width = std::max(code_width, double{decode_ordered_float(hi[j])} - code_mins_host[j]);
     }
-    code_scale = half_range > 0.f ? half_range / 127.f : 1.f;
+    // A positive width keeps the scale the bound kernels divide by positive when every component
+    // is constant; the codes' measured error covers it.
+    double const width = code_width > 0 ? code_width : 1.0;
+    for (std::size_t j = 0; j < lo.size(); ++j) {
+      // Widened from the lower bound, so the widest component keeps its bounds exactly.
+      double const range = double{decode_ordered_float(hi[j])} - code_mins_host[j];
+      code_mins_host[j] -= (width - range) * 0.5;
+    }
+    code_width = width;
   }
 
   // A stable counting sort, split over threads by row range: per-thread histograms, then each
@@ -790,7 +795,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
   // the device with each staged chunk.
   auto const elem_bytes = list_encoding_bytes(encoding);
   auto const vec_bytes =
-    static_cast<std::size_t>(n_rows) * static_cast<std::size_t>(dim) * elem_bytes;
+    static_cast<std::size_t>(n_rows) * static_cast<std::size_t>(code_dim) * elem_bytes;
   auto const row_bytes = static_cast<std::size_t>(n_rows) * sizeof(std::int64_t);
   auto* host_mr =
     c.host_space->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>();
@@ -853,18 +858,18 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
                          : std::min<std::int64_t>(n_rows, max_list_elements / dim);
     // Four rows of slack past the end: the int8 search rounds a slice up to a multiple of 4 rows.
     lists.device_vectors = std::make_unique<rmm::device_buffer>(
-      vec_bytes + 4 * static_cast<std::size_t>(dim) * elem_bytes, persistent, persistent_mr);
+      vec_bytes + 4 * static_cast<std::size_t>(code_dim) * elem_bytes, persistent, persistent_mr);
   } else {
-    lists.tier       = cucascade::memory::Tier::HOST;
-    lists.host_space = const_cast<cucascade::memory::memory_space*>(c.host_space);
-    lists.chunk_rows =
-      std::min<std::int64_t>(std::min<std::int64_t>(n_rows, staged_rows), max_list_elements / dim);
+    lists.tier            = cucascade::memory::Tier::HOST;
+    lists.host_space      = const_cast<cucascade::memory::memory_space*>(c.host_space);
+    lists.chunk_rows      = std::min<std::int64_t>(std::min<std::int64_t>(n_rows, staged_rows),
+                                              max_list_elements / code_dim);
     auto const n_chunks_h = static_cast<std::size_t>(lists.num_chunks());
     host_chunks.reserve(n_chunks_h);
     for (std::size_t ch = 0; ch < n_chunks_h; ++ch) {
       host_chunks.push_back(host_mr->allocate_multiple_blocks(
         static_cast<std::size_t>(lists.rows_in_chunk(static_cast<std::int64_t>(ch))) *
-        static_cast<std::size_t>(dim) * elem_bytes));
+        static_cast<std::size_t>(code_dim) * elem_bytes));
     }
   }
   auto const per_row_mr = on_device ? persistent_mr : mapped_host_resource();
@@ -958,26 +963,26 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
     static_cast<std::int32_t*>(lists.list_offsets->data()), lists.chunk_rows, dim, persistent);
   persistent.sync();
 
-  std::optional<rmm::device_uvector<unsigned int>> code_error_bits, half_error_bits;
+  std::optional<rmm::device_uvector<unsigned int>> half_error_bits;
+  std::optional<rmm::device_uvector<float>> code_error_max;
   if (encoding == list_encoding::float16 && lists.has_exact_rows()) {
     half_error_bits.emplace(1, stream, mr);
     CUDF_CUDA_TRY(cudaMemsetAsync(half_error_bits->data(), 0, sizeof(unsigned int), stream.get()));
   }
   if (encoding == list_encoding::int8) {
-    lists.code_scale  = code_scale;
-    lists.code_offset = std::make_unique<rmm::device_buffer>(
-      code_offset_host.size() * sizeof(float), persistent, persistent_mr);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(lists.code_offset->data(),
-                                  code_offset_host.data(),
-                                  code_offset_host.size() * sizeof(float),
+    // The quantizer lives as long as the lists, so its bounds are allocated on their stream.
+    raft::device_resources persistent_res{persistent};
+    auto mins = raft::make_device_vector<double, std::int64_t>(persistent_res, code_dim);
+    CUDF_CUDA_TRY(cudaMemcpyAsync(mins.data_handle(),
+                                  code_mins_host.data(),
+                                  code_mins_host.size() * sizeof(double),
                                   cudaMemcpyHostToDevice,
                                   persistent.get()));
-    if (rotation) {
-      lists.code_rotation = std::make_unique<rmm::device_buffer>(
-        rotation->data(), rotation->size(), persistent, persistent_mr);
-    }
-    code_error_bits.emplace(1, stream, mr);
-    CUDF_CUDA_TRY(cudaMemsetAsync(code_error_bits->data(), 0, sizeof(unsigned int), stream.get()));
+    lists.code_quantizer.emplace(persistent_res, raft::make_const_mdspan(mins.view()), code_width);
+    if (rotator) { rotation = &lists.code_rotator.emplace(std::move(*rotator)); }
+    lists.code_rotation_slack = rotation_error;
+    code_error_max.emplace(1, stream, mr);
+    CUDF_CUDA_TRY(cudaMemsetAsync(code_error_max->data(), 0, sizeof(float), stream.get()));
     persistent.sync();
   }
 
@@ -1195,19 +1200,19 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
         }
       }
       if (encoding == list_encoding::int8) {
-        grouped_i8.emplace(static_cast<std::size_t>(rows * dim), stream, mr);
+        grouped_i8.emplace(static_cast<std::size_t>(rows * code_dim), stream, mr);
         grouped_sq.emplace(static_cast<std::size_t>(rows), stream, mr);
-        quantize_rows_int8(rotated_rows(grouped.data(), rows),
+        quantize_rows_int8(res,
+                           *lists.code_quantizer,
+                           rotated_rows(grouped.data(), rows),
                            rows,
-                           dim,
-                           static_cast<float const*>(lists.code_offset->data()),
-                           lists.code_scale,
+                           code_dim,
                            grouped_i8->data(),
                            nullptr,
-                           code_error_bits->data(),
-                           stream,
-                           rotation ? rotation_slack(dim) : 0.f);
-        int8_row_sq_norms(grouped_i8->data(), rows, dim, grouped_sq->data(), stream);
+                           code_error_max->data(),
+                           mr,
+                           rotation_error);
+        int8_row_sq_norms(grouped_i8->data(), rows, code_dim, grouped_sq->data(), stream);
         grouped_bytes = reinterpret_cast<std::byte const*>(grouped_i8->data());
         scatter(grouped_sq->data(), sizeof(std::int32_t), lists.row_sq->data());
       }
@@ -1255,7 +1260,7 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
       auto const bytes  = static_cast<std::size_t>(rows_c) * lists.row_bytes();
       cucascade::memory::column_metadata meta{};
       meta.type_id     = static_cast<std::int32_t>(type_id);
-      meta.num_rows    = static_cast<std::int32_t>(rows_c * dim);
+      meta.num_rows    = static_cast<std::int32_t>(rows_c * lists.code_dim());
       meta.null_count  = 0;
       meta.has_data    = true;
       meta.data_offset = 0;
@@ -1288,10 +1293,9 @@ cluster_lists_result run_kmeans_build_lists(duckdb::SiriusContext& ctx,
     CUDF_CUDA_TRY(cudaMemcpy(&bits, half_error_bits->data(), sizeof(bits), cudaMemcpyDeviceToHost));
     std::memcpy(&lists.half_error, &bits, sizeof(bits));
   }
-  if (code_error_bits) {
-    unsigned int bits = 0;
-    CUDF_CUDA_TRY(cudaMemcpy(&bits, code_error_bits->data(), sizeof(bits), cudaMemcpyDeviceToHost));
-    std::memcpy(&lists.code_error, &bits, sizeof(bits));
+  if (code_error_max) {
+    CUDF_CUDA_TRY(
+      cudaMemcpy(&lists.code_error, code_error_max->data(), sizeof(float), cudaMemcpyDeviceToHost));
   }
 
   phase("pass 2 scatter");
