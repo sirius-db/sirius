@@ -166,9 +166,10 @@ void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_
 
   {
     std::lock_guard lock{_mutex};
-    _num_parts     = num_parts;
-    _telemetry     = request.telemetry;
-    _share_entered = true;
+    _num_parts        = num_parts;
+    _split_equal_keys = request.split_equal_keys;
+    _telemetry        = request.telemetry;
+    _share_entered    = true;
   }
   // Not under _mutex: summaries that are already here complete the gather while it is made, and
   // _wake may ask ready(). The caller looks at ready() again once this has returned.
@@ -198,7 +199,7 @@ sort_boundaries sample_all_gather_boundaries::make(::cuda::stream_ref stream)
   auto const gathered = gather->tables(*_gpu, stream.get());
   sort_boundaries made;
   try {
-    made = boundaries_from(gathered, _num_parts, _telemetry, stream);
+    made = boundaries_from(gathered, _num_parts, _split_equal_keys, _telemetry, stream);
     // The boundaries may be copied straight from a gathered batch: that read ends before the
     // batch is freed.
     CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
@@ -222,6 +223,7 @@ sort_boundaries sample_all_gather_boundaries::make(::cuda::stream_ref stream)
 sort_boundaries sample_all_gather_boundaries::boundaries_from(
   std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
   std::size_t num_parts,
+  bool split_equal_keys,
   telemetry::batch_telemetry_info const& telemetry,
   ::cuda::stream_ref stream)
 {
@@ -273,8 +275,14 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   // This worker's partition boundaries, from the part of the global sample inside its range.
   auto const parts_here = std::min<std::size_t>(num_parts, std::max<cudf::size_type>(1, hi - lo));
   if (parts_here <= 1) { return {}; }
-  return {parts_here,
-          sirius_physical_sort_sample::evenly_spaced(global, lo, hi - lo, parts_here, stream, mr)};
+  auto boundaries =
+    sirius_physical_sort_sample::evenly_spaced(global, lo, hi - lo, parts_here, stream, mr);
+  if (!split_equal_keys) { return {parts_here, std::move(boundaries), {}}; }
+  // The exchange sends every row equal to a key to one worker, so the rows of the global sample
+  // equal to a boundary all lie inside this worker's range, and stand for the rows it receives.
+  auto fractions = sirius_physical_sort_sample::equal_key_fractions(
+    global, lo, hi - lo, parts_here, boundaries->view(), column_order, null_precedence, stream, mr);
+  return {parts_here, std::move(boundaries), std::move(fractions)};
 }
 
 }  // namespace sirius::op

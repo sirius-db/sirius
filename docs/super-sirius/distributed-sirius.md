@@ -324,6 +324,12 @@ It is used three ways:
   (0, all input) takes one scan batch instead; a sort that stays on worker 0 has no exchange and
   still waits for all its input.
 
+  A key with many rows is cut across a worker's `SORT_PARTITION` ranges, as in one process: each
+  of the worker's boundaries comes with the fraction of the rows equal to it that precede it. The
+  exchange sends every row equal to a key to one worker, so the rows of the global sample equal to
+  a boundary all lie inside that worker's range. The exchange itself is not cut that way, so such
+  a key still lands on one worker, which may then hold more rows than the others.
+
   The boundary work is two tasks, and neither takes a batch:
 
   ```mermaid

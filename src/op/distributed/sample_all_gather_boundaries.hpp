@@ -52,6 +52,11 @@ namespace sirius::op {
  * boundaries from the part of the sample inside its range. Every worker takes part, one with no
  * input included.
  *
+ * When the request asks to split equal keys, each partition boundary comes with the fraction of
+ * the rows equal to it that precede it, so a key with many rows is cut across this worker's
+ * partitions. The range exchange is not cut that way: every row equal to one of its boundaries
+ * goes to one worker.
+ *
  * No thread waits for another worker: share() sends this worker's summary and returns, and the
  * summaries of the others are kept as they arrive. A query that fails on any worker fails the
  * gather on every worker. So does a summary, or the end that follows it, that has not arrived here
@@ -122,6 +127,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
     std::size_t num_parts,
+    bool split_equal_keys,
     telemetry::batch_telemetry_info const& telemetry,
     ::cuda::stream_ref stream);
 
@@ -135,6 +141,7 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   std::function<void()> _wake;
   //! From share()'s request, for make().
   std::size_t _num_parts = 1;
+  bool _split_equal_keys = false;
   telemetry::batch_telemetry_info _telemetry;
 
   //! Guards the members below: the task creator asks ready() while a task shares or makes.

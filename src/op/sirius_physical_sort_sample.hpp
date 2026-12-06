@@ -236,7 +236,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! @throws std::logic_error once the boundary task has been claimed.
   void set_cross_worker_boundaries(std::shared_ptr<cross_worker_sort_boundaries> hook,
                                    uint64_t sample_bytes = 0);
-  //! Whether rows equal to a boundary may be split across ranges. Fixed at construction.
+  //! Whether rows equal to a boundary may be split across ranges. Fixed at construction. A
+  //! cross-worker hook is asked for the same split inside this process's range.
   [[nodiscard]] op::split_equal_keys split_equal_keys() const noexcept { return _split_equal_keys; }
   //! The hook set by set_cross_worker_boundaries(), or null when this operator's sample stands
   //! alone.
@@ -276,6 +277,20 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     std::size_t parts,
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
+
+  //! For each of the @p boundaries evenly_spaced() picks with the same @p first, @p rows and
+  //! @p parts: how far through the rows of @p sorted equal to it the picked row sits, 0 for the
+  //! first of them.
+  static std::vector<double> equal_key_fractions(
+    cudf::table_view sorted,
+    cudf::size_type first,
+    cudf::size_type rows,
+    std::size_t parts,
+    cudf::table_view boundaries,
+    std::vector<cudf::order> const& column_order,
+    std::vector<cudf::null_order> const& null_precedence,
+    ::cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
 
  private:
   //! Evenly spaced boundaries for @p num_parts partitions from this operator's own sorted
@@ -343,10 +358,11 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! process's sample.
   void set_shared_boundaries(cucascade::memory::memory_space& space, ::cuda::stream_ref stream);
 
-  //! Whether this operator's boundaries may carry equal-key fractions. A hook's never do.
+  //! Whether this operator's boundaries may carry equal-key fractions, its own or a cross-worker
+  //! hook's.
   [[nodiscard]] bool equal_key_fractions_enabled() const noexcept
   {
-    return _split_equal_keys == op::split_equal_keys::yes && _cross_worker_boundaries == nullptr;
+    return _split_equal_keys == op::split_equal_keys::yes;
   }
 
   [[nodiscard]] BoundaryState boundary_state() const noexcept
