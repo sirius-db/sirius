@@ -1856,13 +1856,15 @@ TEST_CASE("FRAG-18: a stream-only fragment cut to one GPU reads batches held on 
   run_ok("USE tpch;");
 
   std::string expected_count;
-  std::string expected_sum;
+  std::string expected_sum_k;
+  std::string expected_sum_v;
   {
     sirius::test::scoped_sirius_setting cpu_execution{*con, "gpu_execution", false};
-    auto cpu = run_ok("SELECT count(*), sum(l_partkey) FROM lineitem");
+    auto cpu = run_ok("SELECT count(*), sum(l_orderkey), sum(l_partkey) FROM lineitem");
     REQUIRE(cpu->RowCount() == 1);
     expected_count = cpu->Collection().GetValue(0, 0).ToString();
-    expected_sum   = cpu->Collection().GetValue(1, 0).ToString();
+    expected_sum_k = cpu->Collection().GetValue(1, 0).ToString();
+    expected_sum_v = cpu->Collection().GetValue(2, 0).ToString();
   }
 
   auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -1903,10 +1905,11 @@ TEST_CASE("FRAG-18: a stream-only fragment cut to one GPU reads batches held on 
     }
 
     // No row count is declared: admission sizes the receiver from the batches its closed stream
-    // holds, and at a terabyte per GPU that is one GPU, the first.
+    // holds, and at a terabyte per GPU that is one GPU, the first. The query reads both stream
+    // columns, in their declared order: a stream read takes no projection.
     fragment_spec receiver_spec;
     receiver_spec.plan_source =
-      sirius::test::sql_plan_source("SELECT count(*), sum(v) FROM sirius_stream_source(0)");
+      sirius::test::sql_plan_source("SELECT count(*), sum(k), sum(v) FROM sirius_stream_source(0)");
     receiver_spec.inputs[0] = stream_input_spec{{"k", "v"}, sender.sink_types(), {0}};
     streaming_fragment receiver(*con->context, std::move(receiver_spec));
     admission.emplace(*con, "admission_bytes_per_gpu", std::uint64_t{1} << 40);
@@ -1933,7 +1936,8 @@ TEST_CASE("FRAG-18: a stream-only fragment cut to one GPU reads batches held on 
     REQUIRE_FALSE(result->HasError());
     REQUIRE(result->RowCount() == 1);
     CHECK(result->Collection().GetValue(0, 0).ToString() == expected_count);
-    CHECK(result->Collection().GetValue(1, 0).ToString() == expected_sum);
+    CHECK(result->Collection().GetValue(1, 0).ToString() == expected_sum_k);
+    CHECK(result->Collection().GetValue(2, 0).ToString() == expected_sum_v);
 
     con->Rollback();
   } catch (...) {
