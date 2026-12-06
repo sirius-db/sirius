@@ -566,6 +566,16 @@ SELECT count(*) FROM sirius_gateway_status() WHERE state = 'up' AND cluster = 'r
 statement ok
 SET GLOBAL sirius_gateway_health_timeout = 0;
 
+# With a timeout of 0 the same worker is only reported: the status says for how long it has been
+# late, and the cluster stays ready. The worker goes on by itself after 3 s.
+statement ok
+FROM sirius_gateway_test_signal(0, 19, resume_after_ms := 3000);
+
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE worker = 0 AND health LIKE 'late: no answer for % s' AND cluster = 'ready';
+----
+1
+
 # A read that loses a worker runs again once (sirius_gateway_read_retries): the workers restart
 # and replay the DDL log first, and the read takes a new number. The test hook kills worker 1 when
 # the next statement is about to go to the workers.
@@ -645,16 +655,23 @@ FROM sirius_gateway_run('SELECT s + 300 FROM seven');
 307
 
 # The monitor makes its rounds on its own, every sirius_gateway_health_interval seconds. A worker
-# that stops when a read starts gives no answer: the monitor loses it after
-# sirius_gateway_health_timeout, kills it and cancels the read, which runs again.
+# that stops when a read starts gives no answer, but its process is there: the monitor reports
+# it as late for longer than sirius_gateway_health_timeout and does not end the read. The worker
+# goes on after 6 s, and the read ends on its first run. Both workers answer first, so that the
+# time without an answer counts from here.
 statement ok
-SET GLOBAL sirius_gateway_health_timeout = 1;
+SET GLOBAL sirius_gateway_health_timeout = 2;
 
 statement ok
 SET GLOBAL sirius_gateway_health_interval = 1;
 
+query I
+SELECT count(*) FROM sirius_gateway_check_workers() WHERE health = 'ok' AND cluster = 'ready';
+----
+2
+
 statement ok
-FROM sirius_gateway_test_signal(1, 19, at_next_statement := true);
+FROM sirius_gateway_test_signal(1, 19, at_next_statement := true, resume_after_ms := 6000);
 
 query I
 FROM sirius_gateway_run('SELECT s + 400 FROM seven');
@@ -664,7 +681,7 @@ FROM sirius_gateway_run('SELECT s + 400 FROM seven');
 query TITT
 SELECT phase, attempts, failure, unbound FROM sirius_gateway_queries() WHERE sql = 'SELECT s + 400 FROM seven';
 ----
-done	2	NULL	NULL
+done	1	NULL	NULL
 
 statement ok
 SET GLOBAL sirius_gateway_health_interval = 0;

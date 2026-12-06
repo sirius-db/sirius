@@ -285,11 +285,16 @@ class gateway_state {
   /// One round of health calls: runs @p sql on every worker's second session, and keeps each
   /// answer for status(): whether the worker answered, and the `query` column if the answer has
   /// one.
-  /// @param patience How long one call waits.
-  /// @param lost_after A worker that cannot be reached, or has given no answer for this long, is
-  ///        lost: the cluster fails, and the statement that runs is cancelled as one that lost a
-  ///        worker. So is a registered worker whose answer has a `boot_id` column with another
-  ///        value than the process that joined: its launcher restarted it. 0 only reports.
+  /// @param patience How long one call waits, and then the question whether a worker that gave
+  ///        no answer is still there.
+  /// @param lost_after A worker that is gone (it cannot be reached, its process exited, or its
+  ///        Quack port takes no connection), or one that is there and has given no answer for
+  ///        this long while no statement had the turn, is lost: the cluster fails, and the
+  ///        statement that runs is cancelled as one that lost a worker. A worker that is there
+  ///        and gives no answer while a statement has the turn is late: it is reported, and the
+  ///        statement goes on. A registered worker whose answer has a `boot_id` column with
+  ///        another value than the process that joined is lost too: its launcher restarted it.
+  ///        0 only reports.
   void check_workers(std::string const& sql,
                      std::chrono::milliseconds patience,
                      std::chrono::seconds lost_after);
@@ -322,8 +327,8 @@ class gateway_state {
     std::string error;
     /// The worker's last failure to join, to answer, or to keep running; empty if none.
     std::string last_error;
-    /// The worker's last answer to the health call: "ok", or why it is not; empty before the
-    /// first call.
+    /// The worker's last answer to the health call: "ok", for how long it has been late, or why
+    /// it gave none; empty before the first call.
     std::string health;
     /// The distributed query the worker said it runs, or 0.
     uint64_t worker_query = 0;
@@ -384,6 +389,9 @@ class gateway_state {
   /// Workers whose Quack port takes no connection within @p patience; probed in parallel, outside
   /// state_mutex_. Spawned workers are left to worker_exited.
   std::vector<uint32_t> unreachable_registered(std::chrono::milliseconds patience);
+  /// Whether worker @p index is still there: a spawned worker by its process, a registered one by
+  /// its Quack port, which gets @p patience to take a connection, outside state_mutex_.
+  bool still_there(uint32_t index, std::chrono::milliseconds patience);
   /// Under state_mutex_: the registered worker named @p name, or null.
   worker_spec* find_registered(std::string const& name);
   void stop_locked();
@@ -453,11 +461,14 @@ class gateway_state {
   /// sirius_gateway_start or sirius_gateway_stop clears it.
   bool auto_start_ = true;
   std::string reason_;
-  /// Per worker name: its last answer to the health call, and when it last answered at all.
+  /// Per worker name: its last answer to the health call, when it last answered at all, when it
+  /// last gave no answer while a statement ran, and whether it has been late since it answered.
   struct health {
     std::string text;
     uint64_t query = 0;
     std::chrono::steady_clock::time_point answered;
+    std::chrono::steady_clock::time_point excused;
+    bool late = false;
   };
   std::map<std::string, health> health_;
   /// Workers that a round of health calls found lost, since the workers started.

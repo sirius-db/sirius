@@ -739,8 +739,9 @@ void LoadInternal(ExtensionLoader& loader)
          LogicalType::VARCHAR,
          Value("FROM sirius_worker_info()"));
   option("sirius_gateway_health_timeout",
-         "Seconds without an answer to the health call after which a worker is lost: "
-         "the workers restart, and a read that ran runs again. 0 only reports",
+         "Seconds without an answer to the health call after which a worker that runs no "
+         "statement is lost. A worker whose port takes no connection is lost at once, and a "
+         "worker that answers late during a statement is only reported. 0 only reports",
          LogicalType::UBIGINT,
          Value::UBIGINT(60));
   option("sirius_gateway_query_id_setting",

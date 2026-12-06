@@ -1703,6 +1703,16 @@ void gateway_state::check_workers(std::string const& sql,
         }
       }
     }
+    // No answer: a worker that is still there is busy, not gone. Asked outside the lock.
+    bool const gone = !answered && (worker_unreachable(why) || !still_there(index, patience));
+    // Written to the gateway's stderr once the lock is released.
+    struct note {
+      std::string line;
+      ~note()
+      {
+        if (!line.empty()) { std::fprintf(stderr, "sirius_gateway: %s\n", line.c_str()); }
+      }
+    } said;
     std::lock_guard lock{state_mutex_};
     // The workers stopped or restarted meanwhile: the answers are of the old ones.
     if (state_ != cluster_state::ready || index >= workers_.size() ||
@@ -1717,16 +1727,34 @@ void gateway_state::check_workers(std::string const& sql,
     // has none of what the gateway's sessions set, and no place among the other workers' peers.
     auto const* spec     = find_registered(name);
     bool const restarted = spec && !boot.empty() && boot != spec->boot_id;
+    auto const silent    = std::chrono::duration_cast<std::chrono::seconds>(now - kept.answered);
     if (answered) {
+      if (std::exchange(kept.late, false)) {
+        said.line = "worker " + std::to_string(index) + " answers again after " +
+                    std::to_string(silent.count()) + " s";
+      }
       kept.answered = now;
       kept.text     = restarted     ? "restarted: another process than the one that joined"
                       : why.empty() ? "ok"
                                     : "the health call failed: " + why;
       if (!restarted || lost_after.count() == 0) { continue; }
     } else {
-      kept.text = "no answer: " + why;
+      // A worker whose port still takes a connection is late, not gone.
+      kept.text =
+        gone ? "no answer: " + why : "late: no answer for " + std::to_string(silent.count()) + " s";
+      // A statement runs until its turn ends: worker 0 may still compute a result that is passed
+      // on, which running_ does not tell.
+      bool const busy = running_query_id_ != 0;
+      if (busy) { kept.excused = now; }
+      // The statement timeout bounds a statement. The health timeout bounds an idle worker, and
+      // counts no time before the last round that a statement saw.
       if (lost_after.count() == 0 ||
-          (!worker_unreachable(why) && now - kept.answered < lost_after)) {
+          (!gone && (busy || now - std::max(kept.answered, kept.excused) < lost_after))) {
+        if (!gone && !std::exchange(kept.late, true)) {
+          said.line =
+            "worker " + std::to_string(index) + " is " + kept.text +
+            (busy ? "; query " + std::to_string(running_query_id_) + " continues" : std::string{});
+        }
         continue;
       }
     }
@@ -1743,6 +1771,21 @@ void gateway_state::check_workers(std::string const& sql,
     if (running_) { dispatcher_->cancel(*running_, workers_); }
     return;
   }
+}
+
+bool gateway_state::still_there(uint32_t index, std::chrono::milliseconds patience)
+{
+  std::string host;
+  uint32_t port = 0;
+  {
+    std::lock_guard lock{state_mutex_};
+    if (index >= workers_.size()) { return false; }
+    auto& r = workers_[index];
+    if (!r.registered) { return !worker_exited(r); }
+    host = r.quack_host;
+    port = r.quack_port;
+  }
+  return accepts_connections(host, port, patience);
 }
 
 bool gateway_state::lost(uint32_t index)
