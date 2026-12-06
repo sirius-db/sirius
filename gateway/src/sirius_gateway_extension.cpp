@@ -363,7 +363,8 @@ unique_ptr<FunctionData> status_bind(ClientContext&,
 
 /// Test hook: sends a signal to one worker's process, to stand in for a crash (SIGKILL) or a worker
 /// that stops answering (SIGSTOP); with at_next_statement, when the next statement is about to go
-/// to the workers. Console only, like every sirius_gateway_* function.
+/// to the workers; with resume_after_ms, SIGCONT follows that long after, for a worker that
+/// answers late. Console only, like every sirius_gateway_* function.
 unique_ptr<FunctionData> test_signal_bind(ClientContext&,
                                           TableFunctionBindInput& input,
                                           vector<LogicalType>& types,
@@ -372,15 +373,19 @@ unique_ptr<FunctionData> test_signal_bind(ClientContext&,
   auto const worker = input.inputs[0].GetValue<uint32_t>();
   auto const signal = input.inputs[1].GetValue<int32_t>();
   bool later        = false;
+  std::chrono::milliseconds resume_after{0};
   for (auto const& [name, value] : input.named_parameters) {
     if (StringUtil::Lower(name.GetIdentifierName()) == "at_next_statement") {
       later = !value.IsNull() && value.GetValue<bool>();
+    } else if (StringUtil::Lower(name.GetIdentifierName()) == "resume_after_ms" &&
+               !value.IsNull()) {
+      resume_after = std::chrono::milliseconds(value.GetValue<int32_t>());
     }
   }
   if (later) {
-    gateway_of(input).signal_worker_at_next_statement(worker, signal);
+    gateway_of(input).signal_worker_at_next_statement(worker, signal, resume_after);
   } else {
-    gateway_of(input).signal_worker(worker, signal);
+    gateway_of(input).signal_worker(worker, signal, resume_after);
   }
   return status_rows(gateway_of(input), types, names);
 }
@@ -564,6 +569,9 @@ void LoadInternal(ExtensionLoader& loader)
   // Sent when the next statement is about to go to the workers, so that it loses the worker.
   test_signal.GetSignature().AddKeywordOnly(
     "at_next_statement", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+  // SIGCONT follows that long after the signal, so that a stopped worker goes on.
+  test_signal.GetSignature().AddKeywordOnly(
+    "resume_after_ms", LogicalType::INTEGER, Value::INTEGER(0));
   loader.RegisterFunction(test_signal);
   loader.RegisterFunction(add("sirius_gateway_test_worker_setup",
                               {LogicalType::VARCHAR, LogicalType::INTEGER},

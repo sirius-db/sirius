@@ -15,6 +15,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace sirius_gateway {
@@ -333,10 +334,13 @@ class gateway_state {
   uint64_t running_query_id();
   /// Test hook (`sirius_gateway_test_signal`): sends @p signal to worker @p index's process, or for
   /// a registered worker, to the sirius_gateway_test_serve process that serves it.
-  void signal_worker(uint32_t index, int signal);
+  /// @param resume_after If not 0, SIGCONT follows that long after: a stopped worker goes on.
+  void signal_worker(uint32_t index, int signal, std::chrono::milliseconds resume_after = {});
   /// Test hook: the signal is sent when the next statement is about to go to the workers, so that
-  /// the statement loses the worker.
-  void signal_worker_at_next_statement(uint32_t index, int signal);
+  /// the statement loses the worker, or with @p resume_after waits for it.
+  void signal_worker_at_next_statement(uint32_t index,
+                                       int signal,
+                                       std::chrono::milliseconds resume_after = {});
   /// Test hook (`sirius_gateway_test_serve`): starts a DuckDB that runs @p init_sql, then serves
   /// Quack on 127.0.0.1:@p port, for tests to register as a worker. It ends with the gateway.
   void test_serve(start_options const& options,
@@ -459,7 +463,7 @@ class gateway_state {
   /// Workers that a round of health calls found lost, since the workers started.
   std::set<uint32_t> lost_;
   /// Set by signal_worker_at_next_statement until the next statement takes it.
-  std::optional<std::pair<uint32_t, int>> armed_signal_;
+  std::optional<std::tuple<uint32_t, int, std::chrono::milliseconds>> armed_signal_;
   /// The query on the workers now, for a round of health calls to cancel; null if none.
   query* running_            = nullptr;
   uint64_t control_serial_   = 0;

@@ -412,7 +412,7 @@ later is abandoned.
 | `sirius_gateway_check_workers()` | One round of health calls now, then the status |
 | `sirius_gateway_log()` | The DDL log. A statement that carries credentials shows as `-- not shown: this statement carries credentials` |
 | `sirius_gateway_route(user, sql)` | Quack's authorization callback that routes each client statement: `SET GLOBAL quack_authorization_function = 'sirius_gateway_route'` |
-| `sirius_gateway_test_signal(worker, signal, at_next_statement :=)`, `sirius_gateway_test_serve(port, token, init)`, `sirius_gateway_test_worker_setup(peers, worker)` | Test hooks |
+| `sirius_gateway_test_signal(worker, signal, at_next_statement :=, resume_after_ms :=)`, `sirius_gateway_test_serve(port, token, init)`, `sirius_gateway_test_worker_setup(peers, worker)` | Test hooks |
 
 On the workers, Sirius adds `sirius_worker_info()`, which returns the process's `pid`, its
 `boot_id`, whether it has `joined` a set of workers (its exchange connected to its peers, or

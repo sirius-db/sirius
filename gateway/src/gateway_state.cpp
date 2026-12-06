@@ -1510,12 +1510,12 @@ verdict gateway_state::run_locked(ClientContext& context, query& q, bool replay,
   if (!replay && answer_from_gateway(q.sql, out)) { return {}; }
   make_ready(context, replay);
   if (!replay) {
-    std::optional<std::pair<uint32_t, int>> armed;
+    std::optional<std::tuple<uint32_t, int, std::chrono::milliseconds>> armed;
     {
       std::lock_guard lock{state_mutex_};
       armed = std::exchange(armed_signal_, std::nullopt);
     }
-    if (armed) { signal_worker(armed->first, armed->second); }
+    if (armed) { signal_worker(std::get<0>(*armed), std::get<1>(*armed), std::get<2>(*armed)); }
   }
   {
     std::lock_guard lock{state_mutex_};
@@ -1817,7 +1817,9 @@ std::vector<uint32_t> gateway_state::unreachable_registered(std::chrono::millise
   return dead;
 }
 
-void gateway_state::signal_worker(uint32_t index, int signal)
+void gateway_state::signal_worker(uint32_t index,
+                                  int signal,
+                                  std::chrono::milliseconds resume_after)
 {
   std::lock_guard lock{state_mutex_};
   if (index >= workers_.size()) { throw InvalidInputException("no running worker %d", index); }
@@ -1830,16 +1832,24 @@ void gateway_state::signal_worker(uint32_t index, int signal)
   }
   if (!process || process->pid <= 0) { throw InvalidInputException("no running worker %d", index); }
   kill(process->pid, signal);
+  if (resume_after.count() > 0) {
+    std::thread([pid = process->pid, resume_after] {
+      std::this_thread::sleep_for(resume_after);
+      kill(pid, SIGCONT);
+    }).detach();
+  }
   // A killed worker is gone before this returns, so the next statement finds it gone.
   for (int i = 0; signal == SIGKILL && i < 500 && !worker_exited(*process); ++i) {
     std::this_thread::sleep_for(10ms);
   }
 }
 
-void gateway_state::signal_worker_at_next_statement(uint32_t index, int signal)
+void gateway_state::signal_worker_at_next_statement(uint32_t index,
+                                                    int signal,
+                                                    std::chrono::milliseconds resume_after)
 {
   std::lock_guard lock{state_mutex_};
-  armed_signal_ = std::pair{index, signal};
+  armed_signal_ = std::tuple{index, signal, resume_after};
 }
 
 void gateway_state::test_serve(start_options const& options,
