@@ -53,7 +53,11 @@ struct exchange_spec {
   std::vector<int> key_columns;
   /// hash: per-key cast before hashing, as PARTITION's; empty = hash as-is.
   std::vector<cudf::data_type> key_cast_types;
-  std::uint32_t hash_seed = default_hash_seed;
+  /// hash: key_cast_types are hash types every sender of the exchange shares (a DECIMAL key
+  /// hashes as FLOAT64, say), reached by a real conversion, rather than a prepared join key's
+  /// types, which only a compressed carrier may differ from.
+  bool normalize_key_casts = false;
+  std::uint32_t hash_seed  = default_hash_seed;
   /// hash: a row with a NULL in any key column goes to every worker, and so does one row of each
   /// sender's input, so a worker's share is empty only when every worker's is. A MARK join's build
   /// needs both: an unmatched probe row's mark is NULL when the build has a NULL key, or when the
