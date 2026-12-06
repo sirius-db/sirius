@@ -52,8 +52,8 @@ constexpr int kWarp  = 32;
 
 // How a metric becomes "smaller GEMM score is closer". L2 ranks by |x|^2 - 2 q.x, which is one
 // GEMM over [q, 1] and [-2x, |x|^2]; cosine ranks by -q^.x^, a GEMM over unit vectors. Either
-// way the selection or the threshold reads the GEMM output directly, and only survivors are
-// turned into the metric's own distance.
+// way the threshold reads the GEMM output directly, and only survivors are turned into the
+// metric's own distance.
 // A cosine THRESHOLD instead keeps the raw dot product and applies 1 - q.x / (|q||x|) per pair:
 // on the boundary that is what decides membership, and it is the formula DuckDB and cuVS round
 // the same way, where normalizing first moves a few boundary pairs.
@@ -146,16 +146,6 @@ __device__ __forceinline__ float score_to_distance(float s, float qn, int kind)
   if (kind == static_cast<int>(score_kind::cosine)) { return 1.f + s; }
   auto const v = fmaxf(s + qn, 0.f);
   return kind == static_cast<int>(score_kind::l2) ? sqrtf(v) : v;
-}
-
-__global__ void finish_topk_kernel(
-  float* vals, int64_t rows, int64_t k, float const* norms, int kind)
-{
-  auto const total = rows * k;
-  for (int64_t p = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; p < total;
-       p += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-    vals[p] = score_to_distance(vals[p], norms[p / k], kind);
-  }
 }
 
 // One pass over a [t x n] score tile: every entry at or under its row's bound is appended as an
@@ -392,62 +382,6 @@ std::size_t gemm_search_tile_bytes()
 bool gemm_search_supports(cuvs::distance::DistanceType metric)
 {
   return score_kind_of(metric).has_value();
-}
-
-knn_result gemm_topk(raft::device_resources const& res,
-                     dataset_matrix_view dataset,
-                     dataset_matrix_view queries,
-                     int64_t k,
-                     cuvs::distance::DistanceType metric,
-                     rmm::device_async_resource_ref mr)
-{
-  auto const kind = score_kind_of(metric);
-  CUDF_EXPECTS(kind.has_value(), "gemm_topk: unsupported metric");
-  CUDF_EXPECTS(k >= 1 && k <= dataset.extent(0), "VSS k must satisfy 1 <= k <= n_rows");
-  auto const stream = raft::resource::get_cuda_stream(res);
-  gemm_search search(res, dataset, queries, *kind, mr);
-  auto const m = search.m;
-  auto const n = search.n;
-
-  auto const out_size = column_size(m * k, "vector join top-k");
-  auto neighbors      = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT64}, out_size, cudf::mask_state::UNALLOCATED, stream, mr);
-  auto distances = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::FLOAT32}, out_size, cudf::mask_state::UNALLOCATED, stream, mr);
-  auto* out_n = neighbors->mutable_view().data<int64_t>();
-  auto* out_d = distances->mutable_view().data<float>();
-
-  search.for_each_tile(res, [&](int64_t q0, int64_t t) {
-    cuvs::selection::select_k(
-      res,
-      raft::make_device_matrix_view<const float, int64_t, raft::row_major>(
-        search.scores.data(), t, n),
-      std::nullopt,
-      raft::make_device_matrix_view<float, int64_t, raft::row_major>(out_d + q0 * k, t, k),
-      raft::make_device_matrix_view<int64_t, int64_t, raft::row_major>(out_n + q0 * k, t, k),
-      /*select_min=*/true,
-      /*sorted=*/true);
-  });
-  finish_topk_kernel<<<grid_for(m * k), kBlock, 0, stream.get()>>>(
-    out_d, m, k, search.qn.data(), static_cast<int>(*kind));
-  CUDF_CHECK_CUDA(stream.get());
-  return knn_result{std::move(neighbors), std::move(distances), m, k};
-}
-
-knn_result gemm_l2_topk(raft::device_resources const& res,
-                        dataset_matrix_view dataset,
-                        dataset_matrix_view queries,
-                        int64_t k,
-                        bool take_sqrt,
-                        rmm::device_async_resource_ref mr)
-{
-  return gemm_topk(res,
-                   dataset,
-                   queries,
-                   k,
-                   take_sqrt ? cuvs::distance::DistanceType::L2SqrtExpanded
-                             : cuvs::distance::DistanceType::L2Expanded,
-                   mr);
 }
 
 threshold_join_result gemm_threshold(raft::device_resources const& res,
