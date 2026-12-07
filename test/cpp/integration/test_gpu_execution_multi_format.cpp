@@ -2635,6 +2635,7 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
                                               {1, 0, placement::least_loaded_first_gpu_held}}));
   bool const first_gpu_held = placed == placement::least_loaded_first_gpu_held;
   int const sole_gpu        = first_gpu_held ? 1 : 0;
+  CAPTURE(gpus_per_query, admission_bytes_per_gpu, placed == placement::prefix, first_gpu_held);
   sirius::test::scratch_dir scratch{"iceberg_equality_2gpu"};
   {
     std::ofstream config(scratch.path() / "2gpu.yaml");
