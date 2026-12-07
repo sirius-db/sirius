@@ -205,6 +205,18 @@ class ToolTests(unittest.TestCase):
                     self.assertIsNone(_engine(args, cfg).extension)
                     args.cpu_only = False
 
+    def test_plain_duckdb_recognizes_an_unloaded_extension_setting(self):
+        session = Session("duckdb", None, None, pathlib.Path("."), 0)
+        with patch.object(
+            session.shell,
+            "execute",
+            return_value=ShellResult(
+                "error",
+                error='Catalog Error: Setting with name "gpu_execution" is not in the catalog, but it exists in the sirius extension.',
+            ),
+        ):
+            self.assertFalse(session._disable_gpu())
+
     def test_loadable_extension_is_loaded_before_sql_and_reloaded_on_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = Session(

@@ -562,7 +562,12 @@ class Session:
         result = self.shell.execute("SET gpu_execution = false", timeout=120)
         if result.status == "ok":
             return True
-        if "unrecognized configuration parameter" in result.error:
+        # Since DuckDB 2.0.1, a plain shell knows the setting belongs to the
+        # loadable Sirius extension and reports a catalog error until LOAD.
+        if (
+            "unrecognized configuration parameter" in result.error
+            or 'Setting with name "gpu_execution" is not in the catalog' in result.error
+        ):
             return False
         raise SessionError(result.error or result.log or f"shell {result.status}")
 

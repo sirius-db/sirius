@@ -30,6 +30,7 @@ from siriusfuzz.runner import (
     wants_reduction,
 )
 from siriusfuzz.reduce import ReductionResult
+from siriusfuzz.schema_gen import Dataset
 from siriusfuzz.session import UNKNOWN_TYPE, RunResult, Session
 from siriusfuzz.sqlast import Alias, ColumnRef, OrderItem, Select, SelectItem, TableRef
 
@@ -444,7 +445,7 @@ class ReportTests(unittest.TestCase):
                 cfg = load_config(None, [f"oracle.ambiguity_filter={ambiguity_filter}"])
                 session = PermutationSensitive(gpu_wrong)
                 ev = Evaluator(cfg, session, lambda m: None)
-                ev.set_dataset(SimpleNamespace(seed=1), "main")
+                ev.set_dataset(Dataset([], 1), "main")
                 check = ev._make_still_fails(
                     QueryRecord(0, "d", 0, "SELECT 1", "mismatch")
                 )
@@ -744,6 +745,9 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(untagged.verdict, Verdict.RUNTIME_FALLBACK.value)
             self.assertEqual(wrong.verdict, Verdict.KNOWN_ISSUE.value)
             summary = report.finish()
+            # The known mismatch was compared; the two fallbacks were not.
+            self.assertEqual(summary["budget"]["compared"], 1)
+            self.assertEqual(summary["budget"]["lost_queries"]["known_issue"], 1)
             runtime = summary["gaps"]["runtime"]
             self.assertEqual(len(runtime), 1)
             self.assertEqual(runtime[0]["count"], 2)

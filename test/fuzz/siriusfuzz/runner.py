@@ -116,6 +116,7 @@ class Evaluator:
             cfg.oracle.float32_rel_tol, cfg.oracle.float64_rel_tol, cfg.oracle.abs_tol
         )
         self.timeout = cfg.oracle.query_timeout_seconds
+        self.cpu_timeout = cfg.oracle.cpu_timeout_seconds
         self.variants: dict[str, list[Any]] = {}
         if session.gpu_available:
             for name, values in cfg.variants.settings.items():
@@ -151,7 +152,7 @@ class Evaluator:
             comparison=mode,
         )
         rec.labels = labels(query) if query is not None else []
-        cpu = self.s.run(sql, gpu=False, timeout=self.timeout)
+        cpu = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
         rec.elapsed_cpu = cpu.elapsed
         if cpu.status == "crash":
             return self._crashed(rec, cpu, "CPU phase: ")
@@ -166,7 +167,7 @@ class Evaluator:
         self._type_columns(sql, cpu.result)
         if not self.s.gpu_available:
             # cpu-only harness check: a second CPU run must agree with the first.
-            gpu = self.s.run(sql, gpu=False, timeout=self.timeout)
+            gpu = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
         else:
             gpu = self.s.run(sql, gpu=True, timeout=self.timeout)
         rec.elapsed_gpu = gpu.elapsed
@@ -197,7 +198,9 @@ class Evaluator:
             rec.detail = f"compare={mode}: {outcome.detail}"
             rec.diffs = outcome.diffs
             return rec
+        started = time.monotonic()
         self._run_variants(rec, sql, cpu.result, gpu.result, mode)
+        rec.phase_seconds["setting_variants"] = time.monotonic() - started
         return rec
 
     # -- helpers -------------------------------------------------------------
@@ -235,7 +238,7 @@ class Evaluator:
                     permutation_seed=self.dataset.seed + 1,
                 )
             self.s.use(self.perm_alias)
-            perm = self.s.run(sql, gpu=False, timeout=self.timeout)
+            perm = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
         finally:
             self.s.use(self.alias)
         if perm.status != "ok" or perm.result is None:
@@ -354,7 +357,7 @@ class Evaluator:
             )
 
         def cpu_ok(sql: str, typed: bool = False) -> RunResult | None:
-            res = self.s.run(sql, gpu=False, timeout=self.timeout)
+            res = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
             if res.status != "ok" or res.result is None:
                 return None
             if typed:  # only result comparisons need the types
@@ -540,6 +543,7 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
             if args.max_queries is not None and done_queries >= args.max_queries:
                 break
             ds_seed = args.seed * 1000 + dataset_idx
+            generation_start = time.monotonic()
             ds = data_gen.generate(ds_seed)
             stem = f"w{w}-s{args.spawn_id}-d{dataset_idx}"
             alias = f"fz{w}_{dataset_idx}"
@@ -547,6 +551,14 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
             (run_dir / "datasets" / f"{stem}.sql").write_text(
                 f"-- siriusfuzz dataset {stem} (seed {ds_seed})\n{ds.schema_sql()}\n{ds.data_sql()}\nCHECKPOINT;\n"
             )
+            send(
+                {
+                    "type": "accounting",
+                    "stats": {"data_generation": time.monotonic() - generation_start},
+                    "dataset": stem,
+                }
+            )
+            load_start = time.monotonic()
             try:
                 session.load_dataset(ds, alias)
             except Exception as e:  # noqa: BLE001
@@ -554,11 +566,22 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                 send({"type": "done", "reason": f"dataset load failed: {e}"})
                 return
             evaluator.set_dataset(ds, alias)
+            load_seconds = time.monotonic() - load_start
+            send(
+                {
+                    "type": "accounting",
+                    "stats": {"data_loading": load_seconds},
+                    "dataset": stem,
+                }
+            )
+            log(
+                f"dataset loaded: {stem} rows={sum(t.row_count for t in ds.tables)} load_seconds={load_seconds:.3f}"
+            )
             send(
                 {
                     "type": "dataset",
                     "stem": stem,
-                    "rows": sum(len(t.rows) for t in ds.tables),
+                    "rows": sum(t.row_count for t in ds.tables),
                 }
             )
             if dataset_idx == 0 and session.gpu_available:
@@ -579,7 +602,18 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                     break
                 if args.max_queries is not None and done_queries >= args.max_queries:
                     break
+                generation_start = time.monotonic()
                 query = qgen.generate()
+                send({"type": "generated"})
+                send(
+                    {
+                        "type": "accounting",
+                        "stats": {
+                            "query_generation": time.monotonic() - generation_start
+                        },
+                        "dataset": stem,
+                    }
+                )
                 new_stats = qgen.stats - reported_stats
                 if new_stats:
                     send({"type": "stats", "stats": dict(new_stats)})
@@ -594,8 +628,16 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                     }
                 )
                 try:
+                    eval_start = time.monotonic()
                     session.begin_query(sql)
                     rec = evaluator.evaluate(query, sql, w, stem, ds_seed)
+                    eval_seconds = time.monotonic() - eval_start
+                    rec.phase_seconds["cpu_run"] = rec.elapsed_cpu
+                    rec.phase_seconds["gpu_run"] = rec.elapsed_gpu
+                    rec.phase_seconds["evaluation_other"] = max(
+                        0.0, eval_seconds - sum(rec.phase_seconds.values())
+                    )
+                    rec.generator_tags = sorted(new_stats)
                     rec.evidence = dict(session.evidence)
                     send({"type": "result", "record": asdict(rec)})
                     if (
@@ -604,7 +646,17 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                         and wants_reduction(rec, args.mode, reduced)
                     ):
                         session.stage = "reduction"
+                        reduction_start = time.monotonic()
                         evaluator.reduce(rec, query)
+                        send(
+                            {
+                                "type": "accounting",
+                                "stats": {
+                                    "reduction": time.monotonic() - reduction_start
+                                },
+                                "dataset": stem,
+                            }
+                        )
                         send({"type": "reduction", "record": asdict(rec)})
                 except Exception as e:  # noqa: BLE001
                     # Harness bug or a shell that would not restart: the orchestrator
@@ -720,6 +772,7 @@ class Orchestrator:
     ):
         self.cfg = cfg
         self.report = report
+        self.report.workers = opts.workers
         self.seed = seed
         self.opts = opts
         self.ctx = mp.get_context("spawn")
@@ -863,7 +916,13 @@ class Orchestrator:
                     msg = self.queue.get_nowait()
                 except queue_mod.Empty:
                     break
-                if msg["type"] in ("result", "reduction", "stats"):
+                if msg["type"] in (
+                    "result",
+                    "reduction",
+                    "stats",
+                    "generated",
+                    "accounting",
+                ):
                     self._handle(msg, set())
         return self.report.finish()
 
@@ -982,6 +1041,10 @@ class Orchestrator:
             self.report.datasets += 1
         elif t == "stats":
             self.report.add_feature_stats(msg["stats"])
+        elif t == "generated":
+            self.report.generated += 1
+        elif t == "accounting":
+            self.report.add_accounting(msg["stats"], w, msg.get("dataset"))
         elif t == "canary":
             self._say(
                 f"[w{w}] interception canary: {'ok' if msg['ok'] else 'FAILED'} ({msg['why']})"
