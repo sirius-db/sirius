@@ -2664,25 +2664,29 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
   auto const spaces =
     sirius->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
   REQUIRE(spaces.size() == 2);
+  auto const* first  = spaces[0]->get_device_id() == 0 ? spaces[0] : spaces[1];
   auto const* second = spaces[0]->get_device_id() == 1 ? spaces[0] : spaces[1];
+  REQUIRE(first->get_device_id() == 0);
   REQUIRE(second->get_device_id() == 1);
-  auto const idle = second->get_available_memory();
+  // Indexed by GPU: what each has free before the query, and the least it has during the scan.
+  std::array const idle{first->get_available_memory(), second->get_available_memory()};
+  auto while_scanning = idle;
 
   // The table's five data files differ in the delete groups that apply to them, so each is a
   // batch of its own, and the batches alternate between the admitted devices.
   std::mutex mutex;
   std::set<int> devices;
-  std::size_t second_while_scanning    = idle;
   auto counters                        = sirius->physical_counters();
   auto reset                           = reset_after_test(counters->scan_execution_for_testing,
                                 counters->iceberg_equality_open_for_testing);
   counters->scan_execution_for_testing = [&](bool, auto const&) {
     std::lock_guard lock{mutex};
     devices.insert(rmm::get_current_cuda_device().value());
-    second_while_scanning = std::min(second_while_scanning, second->get_available_memory());
+    while_scanning[0] = std::min(while_scanning[0], first->get_available_memory());
+    while_scanning[1] = std::min(while_scanning[1], second->get_available_memory());
   };
   // By the last delete file, the earlier groups are built on every device the load was given.
-  std::size_t second_while_loading            = idle;
+  std::size_t second_while_loading            = idle[1];
   counters->iceberg_equality_open_for_testing = [&](std::string const&) {
     second_while_loading = std::min(second_while_loading, second->get_available_memory());
   };
@@ -2721,14 +2725,16 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
   {
     std::lock_guard lock{mutex};
     if (gpus_per_query == 1 || admission_bytes_per_gpu != 0) {
-      // No task runs on the other GPU. When that is the second, it holds no tables while the
-      // scan runs. When it is the first, the tables the second GPU's were copied from are gone.
+      // No task runs on the other GPU, and it holds no tables while the scan runs. When it is
+      // the first GPU, those are the tables the second GPU's were copied from.
+      auto const other_gpu = static_cast<std::size_t>(1 - sole_gpu);
       CHECK(devices == std::set<int>{sole_gpu});
-      CHECK((second_while_scanning == idle) == (sole_gpu == 0));
+      CHECK(while_scanning[other_gpu] == idle[other_gpu]);
       // A cap of one GPU under `prefix` placement builds nothing on the second. The estimate
       // and `least_loaded` placement choose after the load, so its tables are built there, and
       // released when the query goes to the first.
-      CHECK((second_while_loading == idle) == (gpus_per_query == 1 && placed == placement::prefix));
+      CHECK((second_while_loading == idle[1]) ==
+            (gpus_per_query == 1 && placed == placement::prefix));
     } else {
       CHECK(devices == std::set<int>{0, 1});
     }
