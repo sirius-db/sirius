@@ -29,7 +29,9 @@ SESSION=("SET query_timeout = $QUERY_TIMEOUT_S" "SET pipeline_dop = 1" "SET para
 #   TPCH_SESSION="SET disable_join_reorder = true"
 [[ -n ${TPCH_SESSION:-} ]] && SESSION+=("$TPCH_SESSION")
 # The fragments of one query on a CN are one query group in its engine, which holds one admission
-# permit however many they are, so the engine's default of one query at a time is enough. The
+# permit however many they are, so the engine's default of one query at a time is enough for the
+# one client here. Clients that run N queries at once need max_concurrent_queries of N or more:
+# with fewer, two queries can each hold one CN's permit and wait for the other's. The
 # memory limits keep four engines on one host from each claiming a whole GPU and 90% of a NUMA
 # node's RAM, the engine's defaults.
 ENGINE_CONFIG=${ENGINE_CONFIG:-'sirius:

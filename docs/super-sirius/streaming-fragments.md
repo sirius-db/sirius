@@ -307,6 +307,11 @@ every member states alike: how many members the group expects and a timeout.
 - **The group holds its permit until it is sealed.** Members that do not overlap, a sender that
   finished before its receiver arrived for example, are still one admission. The timeout bounds
   a group whose expected members never all arrive.
+- **Several queries at once.** Each worker admits groups in its own arrival order, and nothing
+  admits a query across workers. With a limit below the number of queries the host runs at
+  once, two queries can each hold one worker's permit while their fragments on the other worker
+  wait for it, until a timeout stops them. The host keeps its concurrent queries at or below
+  `sirius.max_concurrent_queries`.
 - **What the group knows of a member.** A window ticket, a stop request and an outcome
   (`query_group_member`). It names no fragment and no connection, so another kind of member can
   join the same group.
