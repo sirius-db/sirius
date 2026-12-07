@@ -2262,11 +2262,12 @@ void test_temporaries_released_at_submission(rmm::device_async_resource_ref upst
      true,
      true,
      true},
+    // A rebuilt str_split moves its decoded channels into the strings column it returns.
     {"input -> str_split -> offsets, chars\nstr_split.offsets -> delta -> differences\n"
      "str_split.offsets.differences -> bitpack\n",
      true,
      true,
-     true},
+     false},
     // ANS, like LZ4, exercises nvCOMP's metadata and scratch uploads; nvCOMP's LZ4 path also tries
     // a hardware decompression call that compute-sanitizer reports independently of this code.
     {"input -> ans\n", false, true, true},
