@@ -1624,16 +1624,17 @@ TEST_CASE("Eligible selector skips ineligible rows and nulls a group with none",
           "[operator][merge_grouped_agg][row_selector]")
 {
   // Key 0's first row under t (t = 1) is ineligible, so it keeps v = 10 (t = 2). Key 1 holds one
-  // FALSE and one NULL eligibility, so its carried columns are NULL. With M2 beside it, the local
-  // stage sorts the selector's masked ranks together with the keys first.
+  // FALSE and one NULL eligibility, so its carried columns are NULL. The keys are out of order, so
+  // with M2 beside it the local stage sorts the selector's masked ranks together with the keys
+  // before the groupby.
   auto* mem_space    = get_shared_mem_space();
   bool const with_m2 = GENERATE(false, true);
   CAPTURE(with_m2);
   std::vector<selector_column> columns{
-    {std::vector<int64_t>{0, 0, 1, 1}},
-    {std::vector<int64_t>{10, 11, 12, 13}},
-    {std::vector<int64_t>{2, 1, 4, 3}},
-    {std::vector<bool>{true, false, false, false}, {true, true, true, false}}};
+    {std::vector<int64_t>{1, 0, 1, 0}},
+    {std::vector<int64_t>{12, 10, 13, 11}},
+    {std::vector<int64_t>{4, 2, 3, 1}},
+    {std::vector<bool>{false, true, false, false}, {true, true, false, true}}};
   if (with_m2) { columns.push_back({std::vector<double>{1.0, 2.0, 3.0, 4.0}}); }
   auto input        = make_selector_batch(columns, *mem_space);
   auto ro_batch     = input->to_read_only();
