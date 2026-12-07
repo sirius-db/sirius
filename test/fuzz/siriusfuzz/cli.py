@@ -666,6 +666,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     args.fail_on_findings = True
     args.duration = None
     args.max_respawns = 0
+    args.prior_signatures = None
     if args.queries is None:
         args.queries = 150
     if args.seed is None:

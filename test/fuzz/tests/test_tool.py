@@ -372,6 +372,7 @@ class ToolTests(unittest.TestCase):
         defaults = build_parser().parse_args(["selftest", "--queries", "100"])
         with patch("siriusfuzz.cli.cmd_run", return_value=0):
             self.assertEqual(cmd_selftest(defaults), 0)
+        self.assertIsNone(defaults.prior_signatures)
         default_cfg = load_config(None, defaults.set)
         self.assertEqual(default_cfg.data.rows, [8, 16])
         self.assertEqual(default_cfg.features.joins.max_tables, 2)
