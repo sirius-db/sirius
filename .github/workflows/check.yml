@@ -79,7 +79,7 @@ jobs:
       - name: Test thread sweep harness
         run: |
           set -o pipefail
-          bash test/tpch_performance/test_sweep_threads.sh 2>&1 | tee /tmp/harness.log
+          bash test/performance/test_sweep_threads.sh 2>&1 | tee /tmp/harness.log
 
       - name: Surface thread sweep harness errors
         if: failure()
@@ -278,15 +278,15 @@ jobs:
           && matrix.build.cudf-channel == 'stable'
         run: |
           set -euo pipefail
-          pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --check
-          pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --all-targets -- -D warnings
+          pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --check
+          pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --all-targets -- -D warnings
           RUSTFLAGS="--cfg miri" pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --test miri -- -D warnings
-          pixi run --locked cargo test --locked --no-run --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder
+          pixi run --locked cargo test --locked --no-run --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
           pixi run --locked cmake --build build/release --target sirius_rust_plan_test_library
           export SIRIUS_BUILD_DIR="$PWD/build/release/test/rust-plan"
           export LD_LIBRARY_PATH="$SIRIUS_BUILD_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           pixi run --locked cargo test --locked --manifest-path rust/Cargo.toml -p sirius --test plan
-          pixi run --locked cargo test --locked --manifest-path rust/Cargo.toml -p sirius-plan-builder
+          pixi run --locked cargo test --locked --manifest-path rust/Cargo.toml -p sirius-plan-builder -p sirius-substrait
           pixi run --locked cargo run --locked --manifest-path rust/Cargo.toml -p sirius --example plan
 
       - name: Build (vcpkg)

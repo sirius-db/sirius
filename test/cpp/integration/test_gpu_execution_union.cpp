@@ -548,7 +548,8 @@ TEST_CASE_METHOD(UnionFixture,
   auto const prior = prior_result->Collection().GetValue(0, 0);
   {
     sirius::test::scoped_sirius_setting collation{*con, "default_collation", "nocase"};
-    expect_plan_fallback_matches_cpu("SELECT v FROM ua UNION SELECT v FROM ub");
+    expect_result_matches_cpu("SELECT v FROM ua UNION SELECT v FROM ub",
+                              sirius::test::execution_path::plan_time_fallback);
   }
   // A failed restore would leak nocase into every later integration case.
   REQUIRE(con->Query("SELECT current_setting('default_collation');")->Collection().GetValue(0, 0) ==
