@@ -2182,6 +2182,61 @@ TEST_CASE("a worker whose range starts inside a sample row cuts its ranges from 
   CHECK(ranges[1].top == b);
 }
 
+TEST_CASE("a worker's range of the global sample ends at the exact rank of its cut",
+          "[exchange][collectives]")
+{
+  worker_t const world = 3;
+  workers c(world);
+  // What the hooks' callbacks fill before the hooks, which call them.
+  std::vector<std::vector<double>> fractions(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      44,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [&fractions, r](std::shared_ptr<cudf::table const>, std::vector<double> cut) {
+        fractions[r] = std::move(cut);
+      }));
+  }
+  // The global sample is worker 0's 24 rows: one key on rows 1 to 22, between two others. A
+  // worker's range is eight of the rows, and every worker asks for eight partitions.
+  constexpr std::int64_t heavy = 2;
+  constexpr std::size_t parts  = 8;
+  {
+    std::vector<std::int64_t> keys(24, heavy);
+    keys.front() = heavy - 1;
+    keys.back()  = heavy + 1;
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys));
+    cudf::table const sample{std::move(columns)};
+    hooks[0]->share({sample.view(), 1 << 20, 1 << 20, parts, {}, true}, utils::default_stream());
+  }
+  for (worker_t r = 1; r < world; ++r) {
+    hooks[r]->share({{}, 0, 1 << 20, parts, {}, true}, utils::default_stream());
+  }
+  wait_until([&] {
+    return std::all_of(hooks.begin(), hooks.end(), [](auto const& hook) { return hook->ready(); });
+  });
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    auto const made = hooks[r]->make(utils::default_stream());
+    // The exchange cuts at ranks 8 and 16, both inside the heavy key.
+    CHECK(fractions[r] == std::vector<double>{7.0 / 22.0, 15.0 / 22.0});
+    // Every range holds eight whole rows. Worked back from its fraction, the second cut's rank is
+    // 1 + 15/22 * 22, which is 15.999999999999998 in doubles: worker 1's range then ended in row
+    // 15, and it made seven partitions.
+    REQUIRE(made.num_partitions == parts);
+    if (r != 1) { continue; }
+    // Worker 1's rows 8 to 15 are all the heavy key, so its boundaries are an eighth apart.
+    CHECK(keys_of(*made.table) == std::vector<std::int64_t>(parts - 1, heavy));
+    CHECK(made.equal_key_fractions ==
+          std::vector<double>{0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875});
+  }
+}
+
 TEST_CASE("keys the sample holds once get no equal-key fraction when it has many rows",
           "[exchange][collectives]")
 {

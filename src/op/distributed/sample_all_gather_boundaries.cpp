@@ -80,7 +80,9 @@ sample_cut place_cut(
   if (fine && run.past - run.first == 1) { return {0.0, begin}; }
   // Below 1: the rank is below the range's end, and rounding must not make the fraction 1.
   auto const fraction = std::clamp((rank - begin) / (end - begin), 0.0, std::nextafter(1.0, 0.0));
-  return {fraction, begin + fraction * (end - begin)};
+  // The rank asked for, not one worked back from the fraction: rounding can put that just below
+  // a whole row, and the range that ends at this cut would lose the row.
+  return {fraction, std::clamp(rank, begin, end)};
 }
 
 }  // namespace
