@@ -538,8 +538,8 @@ using column_stager = std::function<void(std::size_t column,
                                          ::cuda::stream_ref stream)>;
 
 /// Workers a spilled batch's columns encode on, shared by every downgrade thread. A column's
-/// encode synchronizes its stream after each operator, so columns overlap only on threads of
-/// their own; past 8, they contend more than they overlap.
+/// encode waits on its stream whenever it reads a device value, so columns overlap only on
+/// threads of their own; past 8, they contend more than they overlap.
 constexpr std::size_t kColumnEncodeWorkers = 8;
 
 exec::static_thread_pool& column_encode_pool()

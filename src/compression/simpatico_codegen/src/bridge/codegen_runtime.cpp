@@ -1622,8 +1622,6 @@ int launch_encode_measure_pack(const simpatico::CodegenHead& head,
     }
   }
   launch(pack, pack_fn, pack_ptrs, "cpp encode: pack cuLaunchKernel");
-  SIMPATICO_CUDA_CHECK(
-    cudaStreamSynchronize(stream.get()), -1, "cpp encode: measure/pack encode sync failed");
 
   // Publish one rep per op that owns buffers, typed as the full path types them.
   auto const meta = [&](std::size_t i, cudf::data_type type, std::size_t rows) {
