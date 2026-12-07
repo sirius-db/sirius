@@ -275,9 +275,8 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
   d("z.pin", z.enable_pin_table_compression)("z.min", z.min_batch_size_bytes)(
     "z.max", z.max_compressed_fraction)("z.plans", z.input_plan_dir)(
     "z.spill", z.enable_spill_compression)("z.spill_min", z.spill_min_batch_bytes)(
-    "z.spill_max", z.spill_max_compressed_fraction)(
-    "z.spill_reserve", z.spill_encode_reserve_fraction)("z.spill_release",
-                                                        z.spill_release_columns_early);
+    "z.spill_max", z.spill_max_compressed_fraction)("z.spill_reserve",
+                                                    z.spill_encode_reserve_fraction);
   return d.str();
 }
 
@@ -592,7 +591,6 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(z.spill_min_batch_bytes == 32 * MiB);
   CHECK(z.spill_max_compressed_fraction == 0.5);
   CHECK(z.spill_encode_reserve_fraction == 0.25);
-  CHECK(z.spill_release_columns_early);
 
   auto const& o = c.get_operator_params();
   CHECK_FALSE(o.enable_late_materialization);
