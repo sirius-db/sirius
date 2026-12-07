@@ -402,6 +402,13 @@ void inline_shared_sort_keys(duckdb::LogicalAggregate& op)
   }
 }
 
+// Whether the eligibility FILTER may test @p input for NULL: it evaluates the input a second time,
+// and the GPU cannot test a nested value for NULL.
+bool can_test_for_null(duckdb::Expression const& input)
+{
+  return can_share_expression(input) && !input.GetReturnType().IsNested();
+}
+
 duckdb::unique_ptr<duckdb::Expression> is_not_null(duckdb::unique_ptr<duckdb::Expression> input)
 {
   auto test = duckdb::make_uniq<duckdb::BoundOperatorExpression>(
@@ -526,8 +533,8 @@ duckdb::unique_ptr<duckdb::Expression> bind_first(duckdb::ClientContext& context
 // Rebuilds a selector function f(v, t) [ORDER BY o] [FILTER p] as first(v ORDER BY t, o) FILTER
 // (its NULL checks [AND p]), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any
 // other any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND
-// p]). Other expressions, an exported state, an unordered any_value over a nested v, and f over a
-// volatile input that the FILTER would evaluate a second time, are left alone.
+// p]). Other expressions, an exported state, an unordered any_value over a nested v, and f over an
+// input the FILTER would test for NULL that is volatile or nested, are left alone.
 void decode_row_selector(duckdb::ClientContext& context,
                          duckdb::unique_ptr<duckdb::Expression>& expression)
 {
@@ -547,9 +554,9 @@ void decode_row_selector(duckdb::ClientContext& context,
     }
   }
   bool const skips_null_value = function == nullptr || function->skips_null_value;
-  if ((skips_null_value && !can_share_expression(*children[0])) ||
+  if ((skips_null_value && !can_test_for_null(*children[0])) ||
       (function != nullptr && !is_decodable_sort_key(*children[1]) &&
-       !can_share_expression(*children[1]))) {
+       !can_test_for_null(*children[1]))) {
     return;
   }
   expression = bind_first(context,

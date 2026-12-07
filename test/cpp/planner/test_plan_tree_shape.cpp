@@ -3104,6 +3104,22 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     require_rejected(query, "Unsupported expression in aggregate");
   }
 
+  // The eligibility mask would test the STRUCT for NULL, which the GPU cannot do.
+  SECTION("a NULL-skipping selector over a nested value is not decoded")
+  {
+    auto const* query = GENERATE(
+      "SELECT id % 2 AS g, arg_max({'v': val}, id) FROM big_left GROUP BY id % 2",
+      "SELECT id % 2 AS g, any_value({'v': val} ORDER BY id) FROM big_left GROUP BY id % 2");
+    require_rejected(query, "Unsupported expression in aggregate");
+  }
+
+  SECTION("a NULL-keeping selector over a nested value still decodes")
+  {
+    auto plan = generate_sirius_plan(
+      *con, "SELECT id % 2 AS g, arg_max_null({'v': val}, id) FROM big_left GROUP BY id % 2");
+    REQUIRE(find_first(plan.get(), SiriusPhysicalOperatorType::HASH_GROUP_BY) != nullptr);
+  }
+
   SECTION("a volatile value the eligibility mask does not read still decodes")
   {
     require_rejected("SELECT first(random() ORDER BY id) FROM big_left",
