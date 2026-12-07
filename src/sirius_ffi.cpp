@@ -564,6 +564,17 @@ void Context::abort_exchange_query(std::uint64_t query, const std::string& reaso
   if (auto const service = impl_->connected_exchange()) { service->abort(query, reason); }
 }
 
+void Context::cancel_query(std::uint64_t query, const std::string& reason, bool normal_end) const
+{
+  impl_->context->query_groups().cancel(
+    query, std::make_exception_ptr(sirius::invalid_input_exception(reason)), normal_end);
+  // A failure the host learned of elsewhere: no fragment of the query waits for rows on any
+  // worker, also where this one has no member that would say so.
+  if (!normal_end) {
+    if (auto const service = impl_->connected_exchange()) { service->abort(query, reason); }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Fragment
 // ---------------------------------------------------------------------------
@@ -596,6 +607,7 @@ struct Fragment::Impl {
   std::vector<int> hash_key_columns;
   std::optional<sirius::exec::exchange_output> exchange_output;
   std::optional<std::uint64_t> exchange_query;
+  std::optional<sirius::exec::query_group_options> query_group;
 
   // One streaming_fragment for both terminals. Empty outputs is a RESULT_COLLECTOR.
   std::unique_ptr<sirius::exec::streaming_fragment> fragment;
@@ -720,6 +732,13 @@ void Fragment::set_exchange_query(std::uint64_t query)
   impl_->exchange_query = query;
 }
 
+void Fragment::set_query_group(std::uint32_t expected_members, std::uint64_t timeout_ms)
+{
+  impl_->require_not_built("set_query_group");
+  impl_->query_group = sirius::exec::query_group_options{
+    expected_members, std::chrono::milliseconds(static_cast<std::int64_t>(timeout_ms))};
+}
+
 void Fragment::declare_exchange_input(std::uint64_t stream_id,
                                       std::uint32_t exchange_id,
                                       std::uint32_t sender_count)
@@ -789,6 +808,13 @@ void Fragment::build(const std::string& substrait_plan)
                                        *duckdb::query_operator_options(*impl_->conn->context)),
                                      *impl_->exchange_query};
     }
+    if (impl_->query_group) {
+      if (!impl_->exchange_query) {
+        throw sirius::invalid_input_exception(
+          "Fragment: set_query_group() needs set_exchange_query(), the group's number");
+      }
+      spec.group = sirius::exec::group_membership{*impl_->exchange_query, *impl_->query_group};
+    }
     spec.plan_source = [this, &substrait_plan, captured](duckdb::ClientContext&) {
       impl_->create_stream_views();
       return lower_substrait(*impl_->conn, substrait_plan, *captured);
@@ -834,11 +860,28 @@ void Fragment::close_input(std::uint64_t stream_id, std::uint32_t sender_id)
   impl_->fragment->close_input(stream_id, sender_id);
 }
 
+void Fragment::start()
+{
+  impl_->require_built("start()");
+  impl_->fragment->start([impl = impl_.get()](const std::function<void()>& run) {
+    // Scans read DuckDB MVCC state through the active transaction.
+    in_transaction(impl->conn_mutex, *impl->conn, run);
+  });
+}
+
+bool Fragment::wait()
+{
+  impl_->require_built("wait()");
+  return impl_->fragment->wait() == sirius::exec::fragment_outcome::completed;
+}
+
 void Fragment::run()
 {
-  impl_->require_built("run()");
-  // Scans read DuckDB MVCC state through the active transaction.
-  in_transaction(impl_->conn_mutex, *impl_->conn, [&] { impl_->fragment->run(); });
+  start();
+  if (!wait()) {
+    throw sirius::invalid_input_exception(
+      "Fragment: the run was cancelled at the end of its query");
+  }
 }
 
 void Fragment::result_to_arrow(std::uintptr_t out_stream_addr)

@@ -124,6 +124,15 @@ mod ffi {
         /// edges: the same for every fragment of the query on every worker.
         fn set_exchange_query(self: Pin<&mut Fragment>, query: u64) -> Result<()>;
 
+        /// The fragment's run is a member of its query's group on this
+        /// context, which `expected_members` fragments join and which stops
+        /// `timeout_ms` after its first member started (0: never).
+        fn set_query_group(
+            self: Pin<&mut Fragment>,
+            expected_members: u32,
+            timeout_ms: u64,
+        ) -> Result<()>;
+
         /// Read input stream `stream_id` from exchange `exchange_id` of the
         /// fragment's query, which `sender_count` workers send on.
         fn declare_exchange_input(
@@ -146,6 +155,13 @@ mod ffi {
         /// Plan `substrait_plan` against the declared streams.
         fn build(self: Pin<&mut Fragment>, substrait_plan: &CxxString) -> Result<()>;
 
+        /// Start the fragment's run on a thread of the engine, and return.
+        fn start(self: Pin<&mut Fragment>) -> Result<()>;
+
+        /// Block until the started run is over. False: it was cancelled at
+        /// a normal end of its query.
+        fn wait(self: Pin<&mut Fragment>) -> Result<bool>;
+
         /// Execute the fragment. Blocks until its pipelines finish.
         fn run(self: Pin<&mut Fragment>) -> Result<()>;
 
@@ -157,6 +173,14 @@ mod ffi {
         /// `ArrowArrayStream` that outlives this call. The safe wrapper upholds
         /// this.
         unsafe fn result_to_arrow(self: Pin<&mut Fragment>, out_stream_addr: usize) -> Result<()>;
+
+        /// Stop query group `query` on this context with `reason`.
+        fn cancel_query(
+            self: &Context,
+            query: u64,
+            reason: &CxxString,
+            normal_end: bool,
+        ) -> Result<()>;
 
         /// The host has finished with exchange query `query` on this worker:
         /// waits for its sends to drain, then drops what the exchange keeps

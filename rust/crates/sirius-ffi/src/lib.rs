@@ -27,7 +27,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::path::Path;
 
-use arrow_array::ffi_stream::{RecordBatchStreamReader, FFI_ArrowArrayStream};
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use cxx::{Exception, UniquePtr, let_cxx_string};
@@ -149,6 +149,21 @@ impl SiriusContext {
         collect_arrow_stream(stream)
     }
 
+    /// Stops query group `query` on this context (see [`Fragment::set_query_group`]) with
+    /// `reason`: each of its fragments ends, and its [`wait`](Fragment::wait) reports `reason`.
+    /// With `normal_end` the host has what it needed: a fragment this stops is cancelled, not
+    /// failed. Without it the exchange query of that number also fails on every worker. A query
+    /// with no fragment here yet is recorded as ended, and its fragments are refused.
+    pub fn cancel_query(
+        &self,
+        query: u64,
+        reason: &str,
+        normal_end: bool,
+    ) -> Result<(), Exception> {
+        let_cxx_string!(reason = reason);
+        self.inner.borrow().cancel_query(query, &reason, normal_end)
+    }
+
     /// The host has finished with exchange query `query` on this worker, whether it succeeded or
     /// was aborted: waits (up to a minute) for the batches this worker sent for it, then drops what
     /// the exchange keeps for the query and whatever still arrives for it. Call it once every
@@ -262,15 +277,46 @@ impl Fragment<'_> {
         };
         let key_columns = to_cxx(key_columns);
         let target_workers = to_cxx(target_workers);
+        self.inner.pin_mut().declare_exchange_output(
+            exchange_id,
+            mode,
+            &key_columns,
+            &target_workers,
+        )
+    }
+
+    /// The fragment's run is a member of its query's group on this context: the fragments of
+    /// one host query, which share one admission permit, one cancel, one deadline and one first
+    /// failure. The group's number is that of [`set_exchange_query`](Fragment::set_exchange_query).
+    /// `expected_members` fragments join it, and it stops `timeout_ms` after its first member
+    /// started (0: never). Every fragment of the query states the same two values.
+    pub fn set_query_group(
+        &mut self,
+        expected_members: u32,
+        timeout_ms: u64,
+    ) -> Result<(), Exception> {
         self.inner
             .pin_mut()
-            .declare_exchange_output(exchange_id, mode, &key_columns, &target_workers)
+            .set_query_group(expected_members, timeout_ms)
     }
 
     /// Plan `substrait_plan` against the declared streams.
     pub fn build(&mut self, substrait_plan: &[u8]) -> Result<(), Exception> {
         let_cxx_string!(plan = substrait_plan);
         self.inner.pin_mut().build(&plan)
+    }
+
+    /// Start the fragment's run on a thread of the engine and return: it waits neither for
+    /// admission nor for rows.
+    pub fn start(&mut self) -> Result<(), Exception> {
+        self.inner.pin_mut().start()
+    }
+
+    /// Block until the run that [`start`](Fragment::start) began is over. `Ok(false)`: it was
+    /// cancelled because the host ended its query normally. An error is the run's failure, or
+    /// the cause that stopped its query group.
+    pub fn wait(&mut self) -> Result<bool, Exception> {
+        self.inner.pin_mut().wait()
     }
 
     /// Execute the fragment. Blocks until its pipelines finish.

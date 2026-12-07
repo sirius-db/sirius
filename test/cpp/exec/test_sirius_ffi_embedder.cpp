@@ -391,6 +391,112 @@ TEST_CASE("FFI a sender that is not admitted while its receiver waits ends with 
   REQUIRE(result_i64s(*next) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
 }
 
+TEST_CASE("FFI the fragments of a query group complete with one permit, the receiver first",
+          "[isolated_context][sirius_ffi][query_group]")
+{
+  using namespace std::chrono_literals;
+  sirius::test::scratch_dir scratch("ffi_embedder_query_group");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  // One query at a time, as in the case above, where the sender is never admitted.
+  auto ctx = sirius::ffi::make_context_with_exchange(
+    isolated_memory_config_path().string(),
+    "127.0.0.1:" + std::to_string(sirius::test::free_port()),
+    0);
+  auto const receiver_of = [&](std::uint64_t query, std::uint64_t timeout_ms) {
+    auto fragment = sirius::ffi::make_fragment(*ctx);
+    fragment->set_exchange_query(query);
+    fragment->set_query_group(/*expected_members=*/2, timeout_ms);
+    fragment->declare_input_column(0, "a", "BIGINT");
+    fragment->declare_exchange_input(0, /*exchange_id=*/1, /*sender_count=*/1);
+    fragment->build(stream_read_plan(0));
+    return fragment;
+  };
+  auto const sender_of = [&](std::uint64_t query, std::uint64_t timeout_ms) {
+    auto fragment = sirius::ffi::make_fragment(*ctx);
+    fragment->set_exchange_query(query);
+    fragment->set_query_group(/*expected_members=*/2, timeout_ms);
+    fragment->declare_exchange_output(1, sirius::ffi::ExchangeMode::kGather, {}, {0});
+    fragment->build(local_files_plan(path));
+    return fragment;
+  };
+  auto const error_of_wait = [](sirius::ffi::Fragment& fragment) -> std::string {
+    try {
+      return fragment.wait() ? "completed" : "cancelled";
+    } catch (std::exception const& e) {
+      return e.what();
+    }
+  };
+
+  SECTION("the sender joins the group of a receiver that waits for it")
+  {
+    auto receiver = receiver_of(1, 60000);
+    // Returns while the receiver waits for rows.
+    receiver->start();
+    std::this_thread::sleep_for(300ms);
+    auto sender = sender_of(1, 60000);
+    sender->start();
+    REQUIRE(sender->wait());
+    REQUIRE(receiver->wait());
+    REQUIRE(result_i64s(*receiver) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+
+    // Both members are over: the group has ended, and its number is refused.
+    auto late = sender_of(1, 60000);
+    REQUIRE_THROWS_WITH(late->start(), Catch::Matchers::ContainsSubstring("has ended"));
+  }
+
+  SECTION("a member with other options is refused")
+  {
+    auto receiver = receiver_of(2, 60000);
+    receiver->start();
+    auto sender = sender_of(2, 1000);
+    REQUIRE_THROWS_WITH(sender->start(), Catch::Matchers::ContainsSubstring("other options"));
+    // The refused member failed, and so did its group.
+    CHECK_THAT(error_of_wait(*receiver), Catch::Matchers::ContainsSubstring("other options"));
+  }
+
+  SECTION("cancel_query() stops a receiver that waits for rows")
+  {
+    auto receiver = receiver_of(3, 60000);
+    receiver->start();
+    std::this_thread::sleep_for(300ms);
+    ctx->cancel_query(3, "the host gave up", /*normal_end=*/false);
+    CHECK_THAT(error_of_wait(*receiver), Catch::Matchers::ContainsSubstring("the host gave up"));
+    auto late = sender_of(3, 60000);
+    REQUIRE_THROWS_WITH(late->start(), Catch::Matchers::ContainsSubstring("has ended"));
+  }
+
+  SECTION("a normal end cancels a receiver without a failure")
+  {
+    auto receiver = receiver_of(4, 60000);
+    receiver->start();
+    std::this_thread::sleep_for(300ms);
+    ctx->cancel_query(4, "QUERY_FINISHED", /*normal_end=*/true);
+    CHECK(error_of_wait(*receiver) == "cancelled");
+  }
+
+  SECTION("the timeout stops a receiver whose sender never comes")
+  {
+    auto receiver = receiver_of(5, 500);
+    receiver->start();
+    CHECK_THAT(error_of_wait(*receiver),
+               Catch::Matchers::ContainsSubstring("reached its deadline of 500 ms"));
+  }
+
+  SECTION("a cancel before the first fragment refuses the query")
+  {
+    ctx->cancel_query(6, "cancelled before it started", /*normal_end=*/false);
+    auto receiver = receiver_of(6, 60000);
+    REQUIRE_THROWS_WITH(receiver->start(), Catch::Matchers::ContainsSubstring("has ended"));
+  }
+
+  // Every group gave its permit back: the engine admits the next query.
+  auto next = sirius::ffi::make_fragment(*ctx);
+  next->build(local_files_plan(path));
+  next->run();
+  REQUIRE(result_i64s(*next) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}
+
 TEST_CASE("FFI two fragments that read the same stream id are built at the same time",
           "[isolated_context][sirius_ffi]")
 {

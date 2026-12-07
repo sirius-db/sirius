@@ -166,6 +166,14 @@ class SIRIUS_FFI_EXPORT Context {
   /// @throws std::invalid_argument for a malformed prefix (never a value); the set is unchanged.
   void drop_object_store(std::string_view uri_prefix) const;
 
+  /// Stops query group `query` on this Context (see Fragment::set_query_group()) with `reason`:
+  /// a member that waits for admission or for rows, or that executes, ends, and its wait()
+  /// reports `reason`. With `normal_end` the host has what it needed from the query: a member
+  /// this stops is cancelled, not failed. Without it the exchange query of that number also
+  /// fails on every worker, as with abort_exchange_query(). A query that has no member here yet
+  /// is recorded as ended, so its fragments are refused when they start. Thread-safe.
+  void cancel_query(std::uint64_t query, const std::string& reason, bool normal_end) const;
+
   /// The host has finished with exchange query `query` on this worker (see
   /// Fragment::set_exchange_query()), whether it succeeded or was aborted: waits, up to a minute,
   /// until the exchange holds none of the batches this worker sent for it, then drops what it keeps
@@ -213,14 +221,14 @@ class SIRIUS_FFI_EXPORT Context {
 /// run() while the fragment that sends to it is built and run. One Fragment is still one
 /// thread's at a time: its own build() and run() wait for each other.
 ///
-/// A run holds one of the engine's query admission permits from its start until it returns;
-/// build() holds none. The limit is `sirius.max_concurrent_queries`, 1 by default, so by default
-/// runs still execute one at a time. To run N fragments at once, configure a limit of N or more,
-/// which requires `per_stream_reservation: false` (the default). A run that finds no permit
-/// waits for one, as a query does. A fragment that waits for its senders keeps its permit, so
-/// with a limit too small to admit those senders too, none of them ever runs.
-/// Context::abort_exchange_query() ends that wait: the receiver fails and gives its permit back,
-/// and each sender fails once it is admitted.
+/// A run that is not a member of a query group (see set_query_group()) holds one of the
+/// engine's query admission permits from its start until it returns; build() holds none. The limit
+/// is `sirius.max_concurrent_queries`, 1 by default, so by default runs still execute one at a
+/// time. To run N fragments at once, configure a limit of N or more, which requires
+/// `per_stream_reservation: false` (the default). A run that finds no permit waits for one, as a
+/// query does. A fragment that waits for its senders keeps its permit, so with a limit too small to
+/// admit those senders too, none of them ever runs. Context::abort_exchange_query() ends that wait:
+/// the receiver fails and gives its permit back, and each sender fails once it is admitted.
 class SIRIUS_FFI_EXPORT Fragment {
  public:
   ~Fragment();
@@ -276,6 +284,21 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// @throws after build().
   void set_exchange_query(std::uint64_t query);
 
+  /// The fragment's run is a member of its query's group on this Context: the fragments of one
+  /// host query, which the engine admits once. The group's number is that of
+  /// set_exchange_query(), which is therefore required. `expected_members` is how many fragments
+  /// of the query this Context gets; the group is complete once that many have started.
+  /// `timeout_ms`, when not zero, stops the group that long after its first member started.
+  /// Every fragment of one query states the same two values, or its start() is refused.
+  ///
+  /// The members share one admission permit, so a fragment that waits for rows does not keep its
+  /// senders from running, whatever the limit. A failure of one member, Context::cancel_query()
+  /// or the timeout stops them all, and every wait() then reports that one cause. The group ends
+  /// when it is complete or stopped and its last member is over: the exchange then forgets the
+  /// query, and a fragment that names it later is refused.
+  /// @throws after build().
+  void set_query_group(std::uint32_t expected_members, std::uint64_t timeout_ms);
+
   /// Input stream `stream_id` (its columns declared with declare_input_column()) arrives through
   /// exchange `exchange_id` of the fragment's query, from `sender_count` workers, instead of by
   /// relay_from() or push_received(). run() waits for every sender to end it. The fragment starts
@@ -327,11 +350,23 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// @throws before build() or on unknown stream/sender.
   void close_input(std::uint64_t stream_id, std::uint32_t sender_id);
 
-  /// Execute the fragment and block until pipelines finish. Every input must be closed first
-  /// (relay_from and close_input close their sender). Runs once; after a failure, build a new
+  /// Starts the fragment's run on a thread of the engine and returns: it waits neither for
+  /// admission nor for rows. Every input must be closed first (relay_from and close_input close
+  /// their sender), except one read from the exchange. Starts once; after a failure, build a new
   /// fragment.
-  /// @throws before build(), while an input is open (the fragment stays runnable), on a second
-  /// call, or on execution failure.
+  /// @throws before build(), while an input is open (the fragment stays startable), on a second
+  /// call, or when the fragment's query group refuses it (the fragment has then failed).
+  void start();
+
+  /// Blocks until the run that start() began is over. It returns no rows: a result fragment's
+  /// are read with result_to_arrow().
+  /// @return true when the run completed; false when it was stopped because the host ended its
+  /// query normally (Context::cancel_query() with `normal_end`).
+  /// @throws before start(); on execution failure; or with the cause that stopped the
+  /// fragment's query group.
+  bool wait();
+
+  /// start(), then wait(), which throws when the run did not complete.
   void run();
 
   /// Write this result fragment's rows into the caller-owned ArrowArrayStream at
