@@ -505,6 +505,7 @@ TEST_CASE("task_creator creates the boundary task of a distributed SORT_SAMPLE w
     sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
     std::move(orders),
     /*estimated_cardinality=*/1000,
+    sirius::op::split_equal_keys::no,
     /*sort_sample_bytes=*/1 << 20,
     /*max_partition_bytes=*/0);
   sample.set_cross_worker_boundaries(std::make_shared<one_partition>());
