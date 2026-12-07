@@ -8,7 +8,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use prost::Message;
-use sirius_ffi::{Fragment, SiriusContext, SubstraitResult, stream_view_name};
+use sirius_ffi::{Fragment, SiriusContext, SiriusError, SubstraitResult, stream_view_name};
 use substrait::proto::{NamedStruct, Plan, PlanRel, ReadRel, Rel, RelRoot, Type, plan_rel, rel};
 
 static GPU_CONTEXT_LOCK: Mutex<()> = Mutex::new(());
@@ -437,4 +437,43 @@ fn fragment_is_send_and_context_is_send_and_sync() {
     fn assert_send_and_sync<T: Send + Sync>() {}
     assert_send::<Fragment>();
     assert_send_and_sync::<SiriusContext>();
+}
+
+#[test]
+fn fragment_calls_return_sirius_error() {
+    fn takes<T>(_: Result<T, SiriusError>) {}
+
+    // Type-check the calls without running them or requiring a particular fragment state.
+    let _ = |ctx: &SiriusContext, fragment: &mut Fragment, source: &mut Fragment| {
+        takes(ctx.fragment());
+        takes(fragment.declare_input_column(1, "id", "BIGINT"));
+        takes(fragment.declare_input_sender(1, 0));
+        takes(fragment.declare_input_cardinality(1, 3));
+        takes(fragment.declare_output(2));
+        takes(fragment.declare_output_broadcast());
+        takes(fragment.declare_output_hash_key(0));
+        takes(fragment.build(&[]));
+        takes(fragment.relay_from(source, 2, 1, 0));
+        takes(fragment.close_input(1, 0));
+        takes(fragment.run());
+        takes(fragment.output_batch_count(2));
+        takes(fragment.output_row_count(2));
+        takes(fragment.output_types());
+        takes(fragment.result_to_arrow());
+    };
+    let _: fn() -> Result<SiriusContext, cxx::Exception> = SiriusContext::new;
+    let _: fn(&Path) -> Result<SiriusContext, cxx::Exception> = SiriusContext::from_config_file;
+}
+
+#[test]
+fn unbuilt_run_preserves_the_engine_exception() {
+    let _guard = gpu_lock();
+    let ctx = SiriusContext::new().expect("bring up sirius context");
+    let mut fragment = ctx.fragment().expect("create fragment");
+    match fragment.run().expect_err("run before build") {
+        SiriusError::Engine(error) => {
+            assert_eq!(error.what(), "Fragment: build() must run before run()")
+        }
+        other => panic!("expected the original engine exception, got {other:?}"),
+    }
 }

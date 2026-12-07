@@ -91,7 +91,8 @@ impl Drop for Engine {
 /// its context counts as a live context.
 ///
 /// A context can be shared between threads. Calls into one engine, from the context or
-/// from its fragments, run one at a time: a call waits while another is in progress.
+/// from its fragments, currently run one at a time: a call waits while another is in progress.
+/// That is a limitation of this version of the binding, not a guarantee of its API.
 pub struct SiriusContext {
     engine: Arc<Engine>,
 }
@@ -164,11 +165,12 @@ impl SiriusContext {
     }
 
     /// Create a [`Fragment`] on this context's engine.
-    pub fn fragment(&self) -> Result<Fragment, Exception> {
+    pub fn fragment(&self) -> Result<Fragment, SiriusError> {
         let mut context = self.engine.lock();
         // SAFETY: the fragment below holds a share of the engine, so the C++ context outlives
         // the C++ fragment.
-        let inner = unsafe { bridge::make_fragment(context.0.pin_mut()) }?;
+        let inner =
+            unsafe { bridge::make_fragment(context.0.pin_mut()) }.map_err(SiriusError::Engine)?;
         drop(context);
         Ok(Fragment {
             inner: FragmentPtr(inner),
@@ -207,8 +209,9 @@ pub fn stream_view_name(stream_id: u64) -> String {
 /// C++ exception is returned as an error.
 ///
 /// A fragment keeps its engine alive, so it may outlive its [`SiriusContext`], and it can be
-/// moved to another thread. Calls into one engine run one at a time: a call, or the drop of
-/// a fragment, waits while another fragment of that engine runs.
+/// moved to another thread. Calls into one engine currently run one at a time: a call, or the
+/// drop of a fragment, waits while another fragment of that engine runs. That is a limitation of
+/// this version of the binding, not a guarantee of its API.
 pub struct Fragment {
     inner: FragmentPtr,
     engine: Arc<Engine>,
@@ -222,7 +225,7 @@ impl Fragment {
         stream_id: u64,
         name: &str,
         ty: &str,
-    ) -> Result<(), Exception> {
+    ) -> Result<(), SiriusError> {
         let_cxx_string!(name = name);
         let_cxx_string!(ty = ty);
         let _engine = self.engine.lock();
@@ -230,6 +233,7 @@ impl Fragment {
             .0
             .pin_mut()
             .declare_input_column(stream_id, &name, &ty)
+            .map_err(SiriusError::Engine)
     }
 
     /// Declare a sender that must close input stream `stream_id` before it ends. With none
@@ -238,12 +242,13 @@ impl Fragment {
         &mut self,
         stream_id: u64,
         sender_id: u32,
-    ) -> Result<(), Exception> {
+    ) -> Result<(), SiriusError> {
         let _engine = self.engine.lock();
         self.inner
             .0
             .pin_mut()
             .declare_input_sender(stream_id, sender_id)
+            .map_err(SiriusError::Engine)
     }
 
     /// Declare the row count of input stream `stream_id`, summed over its senders, so the
@@ -252,40 +257,57 @@ impl Fragment {
         &mut self,
         stream_id: u64,
         rows: u64,
-    ) -> Result<(), Exception> {
+    ) -> Result<(), SiriusError> {
         let _engine = self.engine.lock();
         self.inner
             .0
             .pin_mut()
             .declare_input_cardinality(stream_id, rows)
+            .map_err(SiriusError::Engine)
     }
 
     /// Declare an output stream. A fragment with no output stream is a result fragment; two
     /// or more need a partitioning. Fails after `build` or on a duplicate id.
-    pub fn declare_output(&mut self, stream_id: u64) -> Result<(), Exception> {
+    pub fn declare_output(&mut self, stream_id: u64) -> Result<(), SiriusError> {
         let _engine = self.engine.lock();
-        self.inner.0.pin_mut().declare_output(stream_id)
+        self.inner
+            .0
+            .pin_mut()
+            .declare_output(stream_id)
+            .map_err(SiriusError::Engine)
     }
 
     /// Every declared output receives the full fragment output.
-    pub fn declare_output_broadcast(&mut self) -> Result<(), Exception> {
+    pub fn declare_output_broadcast(&mut self) -> Result<(), SiriusError> {
         let _engine = self.engine.lock();
-        self.inner.0.pin_mut().declare_output_broadcast()
+        self.inner
+            .0
+            .pin_mut()
+            .declare_output_broadcast()
+            .map_err(SiriusError::Engine)
     }
 
     /// Declare one hash-partition key column of a multi-output fragment. Call once per key,
     /// in partition-expression order.
-    pub fn declare_output_hash_key(&mut self, column_index: u32) -> Result<(), Exception> {
+    pub fn declare_output_hash_key(&mut self, column_index: u32) -> Result<(), SiriusError> {
         let _engine = self.engine.lock();
-        self.inner.0.pin_mut().declare_output_hash_key(column_index)
+        self.inner
+            .0
+            .pin_mut()
+            .declare_output_hash_key(column_index)
+            .map_err(SiriusError::Engine)
     }
 
     /// Lower and plan the protobuf-encoded `substrait::Plan` against the declared streams. A
     /// failed build leaves the fragment unbuilt, so it may be called again.
-    pub fn build(&mut self, substrait_plan: &[u8]) -> Result<(), Exception> {
+    pub fn build(&mut self, substrait_plan: &[u8]) -> Result<(), SiriusError> {
         let_cxx_string!(plan = substrait_plan);
         let _engine = self.engine.lock();
-        self.inner.0.pin_mut().build(&plan)
+        self.inner
+            .0
+            .pin_mut()
+            .build(&plan)
+            .map_err(SiriusError::Engine)
     }
 
     /// Move every batch parked on `source`'s output stream `source_stream_id` into this
@@ -321,16 +343,20 @@ impl Fragment {
 
     /// Close sender `sender_id` on input stream `stream_id`: the end-of-stream of a sender
     /// that is not relayed from a local fragment.
-    pub fn close_input(&mut self, stream_id: u64, sender_id: u32) -> Result<(), Exception> {
+    pub fn close_input(&mut self, stream_id: u64, sender_id: u32) -> Result<(), SiriusError> {
         let _engine = self.engine.lock();
-        self.inner.0.pin_mut().close_input(stream_id, sender_id)
+        self.inner
+            .0
+            .pin_mut()
+            .close_input(stream_id, sender_id)
+            .map_err(SiriusError::Engine)
     }
 
     /// Execute the fragment and block until its pipelines finish. Every input must be closed
     /// first. Runs once; after a failure, build a new fragment.
-    pub fn run(&mut self) -> Result<(), Exception> {
+    pub fn run(&mut self) -> Result<(), SiriusError> {
         let _engine = self.engine.lock();
-        self.inner.0.pin_mut().run()
+        self.inner.0.pin_mut().run().map_err(SiriusError::Engine)
     }
 
     /// The rows of a result fragment after a successful `run`, collected eagerly. Callable
@@ -353,22 +379,28 @@ impl Fragment {
     }
 
     /// Batches parked on output stream `stream_id`; 0 before `build`.
-    pub fn output_batch_count(&self, stream_id: u64) -> Result<usize, Exception> {
+    pub fn output_batch_count(&self, stream_id: u64) -> Result<usize, SiriusError> {
         let _engine = self.engine.lock();
-        self.inner.0.output_batch_count(stream_id)
+        self.inner
+            .0
+            .output_batch_count(stream_id)
+            .map_err(SiriusError::Engine)
     }
 
     /// Rows parked on output stream `stream_id`, without draining it.
-    pub fn output_row_count(&self, stream_id: u64) -> Result<u64, Exception> {
+    pub fn output_row_count(&self, stream_id: u64) -> Result<u64, SiriusError> {
         let _engine = self.engine.lock();
-        self.inner.0.output_row_count(stream_id)
+        self.inner
+            .0
+            .output_row_count(stream_id)
+            .map_err(SiriusError::Engine)
     }
 
     /// DuckDB type names of the output columns of an intermediate fragment, in the form
     /// `declare_input_column` accepts.
-    pub fn output_types(&self) -> Result<Vec<String>, Exception> {
+    pub fn output_types(&self) -> Result<Vec<String>, SiriusError> {
         let _engine = self.engine.lock();
-        let types = self.inner.0.output_types()?;
+        let types = self.inner.0.output_types().map_err(SiriusError::Engine)?;
         Ok(types
             .iter()
             .map(|ty| ty.to_string_lossy().into_owned())
