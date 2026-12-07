@@ -459,6 +459,32 @@ TEST_CASE_METHOD(scan_sharing_fixture,
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing pairs conditions on a column the subquery filters further",
+                 "[scan_sharing][plan]")
+{
+  // DuckDB pushes both subquery conditions on c_acctbal into one AND filter; flattening splits it.
+  auto const query =
+    shared("c_acctbal > 0", "avg(c_acctbal)", "c_acctbal > 0 AND c_acctbal < 1000");
+  CHECK(rewrites(query) == 1);
+  CHECK(scans(query, "c_acctbal") == std::pair<std::size_t, std::size_t>{1, 1});
+  CHECK(filtered(query));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
+                 "scan sharing declines a throwing added condition guarded on the same column",
+                 "[scan_sharing][plan]")
+{
+  // DuckDB pushes both added conditions on c_acctbal into one AND filter; flattening splits it,
+  // so they count as two added conditions, one of which can throw.
+  auto const query =
+    shared(country,
+           "avg(c_acctbal)",
+           std::string{country} + " AND c_acctbal < 100 AND CAST(c_acctbal AS TINYINT) > 0");
+  CHECK(rewrites(query) == 0);
+  CHECK(printed(query, true) == printed(query, false));
+}
+
+TEST_CASE_METHOD(scan_sharing_fixture,
                  "scan sharing shares with a lone added condition that can throw",
                  "[scan_sharing][plan]")
 {
