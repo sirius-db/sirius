@@ -31,6 +31,7 @@
 #include <duckdb/main/query_result.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -156,7 +157,15 @@ streaming_fragment::streaming_fragment(duckdb::ClientContext& context, fragment_
   }
 }
 
-streaming_fragment::~streaming_fragment() = default;
+streaming_fragment::~streaming_fragment()
+{
+  if (_driver.joinable()) {
+    request_stop(query_group_stop{std::make_exception_ptr(sirius::invalid_input_exception(
+                                    "streaming_fragment: destroyed while it ran")),
+                                  false});
+    _driver.join();
+  }
+}
 
 void streaming_fragment::require_built(const char* what) const
 {
@@ -321,9 +330,9 @@ void streaming_fragment::build()
   _phase = phase::built;
 }
 
-void streaming_fragment::run()
+void streaming_fragment::start(run_scope scope)
 {
-  require_built("run()");
+  require_built("start()");
   switch (_phase.load()) {
     case phase::built: break;
     case phase::run_failed:
@@ -343,15 +352,62 @@ void streaming_fragment::run()
     }
   }
 
-  auto& sirius_ctx = sirius_context_of(_context);
-  // The switch above reports the state; the CAS catches a concurrent run().
+  // The switch above reports the state; the CAS catches a concurrent start().
   auto expected = phase::built;
   if (!_phase.compare_exchange_strong(expected, phase::running)) {
     throw sirius::invalid_input_exception("streaming_fragment: already running");
   }
+  try {
+    if (_spec.group) {
+      _member =
+        sirius_context_of(_context).query_groups().join(_spec.group->id, _spec.group->options);
+    }
+    _driver = std::thread([this, scope = std::move(scope)] {
+      try {
+        if (scope) {
+          // The scope sees a run that did not complete as an exception, as it did when the run
+          // was the caller's own call.
+          scope([this] {
+            drive();
+            if (_run_error) { std::rethrow_exception(_run_error); }
+            if (_run_cancelled) {
+              throw sirius::invalid_input_exception("streaming_fragment: the run was cancelled");
+            }
+          });
+        } else {
+          drive();
+        }
+      } catch (...) {
+        // What the scope raised around a run that did not fail.
+        if (!_run_error && !_run_cancelled) { end_failed(fail_outputs(std::current_exception())); }
+      }
+    });
+  } catch (...) {
+    end_failed(fail_outputs(std::current_exception()));
+    throw;
+  }
+}
+
+void streaming_fragment::drive()
+{
+  auto& sirius_ctx = sirius_context_of(_context);
   std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
   try {
-    window.emplace(sirius_ctx, _context, kFragmentQueryLabel);
+    std::optional<std::uint64_t> member_ticket;
+    if (_member) {
+      _member->on_stop([this](const query_group_stop& stop) { request_stop(stop); });
+      member_ticket = _member->await_admission();
+    }
+    // A stop that came before this thread's first statement: that statement cleared the
+    // connection's interrupt.
+    if (auto const stop = stop_requested()) {
+      throw sirius::invalid_input_exception("streaming_fragment: stopped before it ran");
+    }
+    window.emplace(sirius_ctx,
+                   _context,
+                   kFragmentQueryLabel,
+                   sirius::exec::query_admission::access::query,
+                   member_ticket);
     if (sirius_ctx.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
       throw sirius::invalid_input_exception(
         "streaming_fragment: a table was pinned or unpinned between build() and run(); "
@@ -364,23 +420,94 @@ void streaming_fragment::run()
     if (is_result()) { _result = _engine->get_result(); }
     exchange::settle_fragment_sends(_spec);
     window->finish();
+    if (_result && _result->HasError()) { _result->ThrowError(); }
   } catch (...) {
     // Fail every output before the window closes. Otherwise a peer in wait() blocks forever.
-    poison_outputs(std::current_exception());
-    exchange::abort_fragment_query(_spec, std::current_exception());
-    _result.reset();
-    _phase = phase::run_failed;
+    auto const error = fail_outputs(std::current_exception());
+    // Close the window before the member retires: the group may release its permit then.
     window.reset();
-    throw;
+    end_failed(error);
+    return;
   }
-  if (_result && _result->HasError()) {
-    _phase      = phase::run_failed;
-    auto failed = std::move(_result);
-    exchange::abort_fragment_query(
-      _spec, std::make_exception_ptr(sirius::internal_exception(failed->GetError())));
-    failed->ThrowError();
-  }
+  window.reset();
   _phase = phase::ran;
+  if (_member) { _member->retire(nullptr); }
+}
+
+std::exception_ptr streaming_fragment::fail_outputs(std::exception_ptr error) noexcept
+{
+  // A stop is why the run failed, whatever the engine raised when it was interrupted.
+  auto const stop = stop_requested();
+  if (stop && stop->cause) { error = stop->cause; }
+  poison_outputs(error);
+  exchange::abort_fragment_query(_spec, error);
+  _result.reset();
+  return error;
+}
+
+void streaming_fragment::end_failed(std::exception_ptr error) noexcept
+{
+  auto const stop = stop_requested();
+  _run_cancelled  = stop && stop->normal_end;
+  if (!_run_cancelled) { _run_error = std::move(error); }
+  _phase = phase::run_failed;
+  if (_member) { _member->retire(_run_error); }
+}
+
+void streaming_fragment::request_stop(const query_group_stop& stop) noexcept
+{
+  try {
+    {
+      std::lock_guard lock(_stop_mutex);
+      if (!_stop) { _stop = stop; }
+    }
+    _context.Interrupt();
+    exchange::abort_fragment_query(
+      _spec,
+      stop.cause
+        ? stop.cause
+        : std::make_exception_ptr(sirius::invalid_input_exception("streaming_fragment: stopped")));
+  } catch (...) {  // NOLINT(bugprone-empty-catch) best effort: the run ends at its next check
+  }
+}
+
+std::optional<query_group_stop> streaming_fragment::stop_requested() const
+{
+  std::lock_guard lock(_stop_mutex);
+  return _stop;
+}
+
+fragment_outcome streaming_fragment::wait()
+{
+  auto const current = _phase.load();
+  if (current == phase::declared || current == phase::build_failed || current == phase::built) {
+    throw sirius::invalid_input_exception("streaming_fragment: wait() requires start()");
+  }
+  std::lock_guard lock(_wait_mutex);
+  if (_driver.joinable()) { _driver.join(); }
+  if (_run_error) { std::rethrow_exception(_run_error); }
+  return _run_cancelled ? fragment_outcome::cancelled : fragment_outcome::completed;
+}
+
+void streaming_fragment::cancel(const std::string& reason)
+{
+  if (_phase.load() != phase::running) { return; }
+  auto cause = std::make_exception_ptr(
+    sirius::invalid_input_exception("streaming_fragment: cancelled: " + reason));
+  if (_spec.group) {
+    sirius_context_of(_context).query_groups().cancel(_spec.group->id, std::move(cause), false);
+  } else {
+    request_stop(query_group_stop{std::move(cause), false});
+  }
+}
+
+void streaming_fragment::run()
+{
+  start();
+  if (wait() == fragment_outcome::cancelled) {
+    throw sirius::invalid_input_exception(
+      "streaming_fragment: the run was cancelled at the end of its query");
+  }
 }
 
 std::size_t streaming_fragment::relay_from(streaming_fragment& source,

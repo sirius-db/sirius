@@ -21,6 +21,7 @@
 #include "downgrade/downgrade_executor.hpp"
 #include "event/query_event_publisher.hpp"
 #include "exec/query_admission.hpp"
+#include "exec/query_group.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "log/sink.hpp"
 #include "memory/resource_ref_utils.hpp"
@@ -731,11 +732,15 @@ class SiriusContext : public ClientContextState {
       std::size_t keys_released = 0;
     };
 
+    /// @p member_ticket set: the window of a query group's member (see
+    /// sirius::exec::query_group_member::await_admission()). It takes no permit: the group holds
+    /// the one its members run under, and must hold it until this window has closed.
     StandaloneQueryScope(
       SiriusContext& ctx,
       ClientContext& context,
       std::string_view window_label,
-      sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query);
+      sirius::exec::query_admission::access kind = sirius::exec::query_admission::access::query,
+      std::optional<std::uint64_t> member_ticket = std::nullopt);
     ~StandaloneQueryScope() noexcept;
     StandaloneQueryScope(const StandaloneQueryScope&)            = delete;
     StandaloneQueryScope& operator=(const StandaloneQueryScope&) = delete;
@@ -950,6 +955,13 @@ class SiriusContext : public ClientContextState {
   {
     return admission_.snapshot();
   }
+
+  /// \brief The query groups of this engine: the members of one host query that share one
+  /// admission permit, one cancel, one deadline and one first failure.
+  [[nodiscard]] sirius::exec::query_group_registry& query_groups() noexcept
+  {
+    return query_groups_;
+  }
   [[nodiscard]] bool is_query_lifecycle_active() const noexcept;
 
   /// \brief Snapshot counters for transparent execution observability.
@@ -1073,6 +1085,20 @@ class SiriusContext : public ClientContextState {
 
   mutable std::mutex mutex_;
   sirius::exec::query_admission admission_;
+  /// A group that ends: the exchange forgets the query of that number, if it is connected.
+  void end_query_group(std::uint64_t id) noexcept;
+  // After admission_, whose permits its groups hold.
+  sirius::exec::query_group_registry query_groups_{
+    [this](const std::function<void()>& check) {
+      return admission_.acquire(sirius::exec::query_admission::access::query, [&] {
+        if (get_runtime_health() == runtime_health::UNAVAILABLE) throw_runtime_unavailable();
+        check();
+      });
+    },
+    [this](const sirius::exec::query_admission::permit& held) {
+      return admission_.member_ticket(held);
+    },
+    [this](std::uint64_t id) { end_query_group(id); }};
   // See runtime_health: latched when a mandatory cleanup step fails.
   std::atomic<bool> runtime_unavailable_{false};
   void release_resources() noexcept;

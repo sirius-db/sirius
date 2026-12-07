@@ -30,6 +30,7 @@
 #include "exchange/distributed_session.hpp"
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/exchange_service.hpp"
+#include "exchange/fragment_edges.hpp"
 #include "exchange/worker_control.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/thread_util.hpp"
@@ -809,7 +810,8 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   SiriusContext& ctx,
   ClientContext& context,
   std::string_view window_label,
-  sirius::exec::query_admission::access kind)
+  sirius::exec::query_admission::access kind,
+  std::optional<std::uint64_t> member_ticket)
   : ctx_(ctx), window_id_(sirius::make_query_id(0)), connection_id_(0), query_ordinal_(0)
 {
   Value inject;
@@ -832,8 +834,23 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   }
   // The arrival ticket establishes FIFO priority. The member permit releases on
   // constructor failure, including failures before the explicit begin rollback.
-  permit_     = ctx_.acquire_query_lifecycle_slot(&context, kind);
-  window_id_  = sirius::make_query_id(static_cast<std::uint32_t>(permit_.ticket()));
+  if (member_ticket) {
+    // The group's permit admits this window; the checks are those of taking one.
+    auto const state = get_sirius_connection_state(context);
+    if (state && state->execution_window_active) {
+      throw InvalidInputException(
+        "Nested Sirius execution windows are unsupported; concurrent FFI fragments require "
+        "separate execution contexts");
+    }
+    if (ctx_.get_runtime_health() == runtime_health::UNAVAILABLE) {
+      ctx_.throw_runtime_unavailable();
+    }
+    if (context.IsInterrupted()) { throw InterruptException(); }
+    window_id_ = sirius::make_query_id(static_cast<std::uint32_t>(*member_ticket));
+  } else {
+    permit_    = ctx_.acquire_query_lifecycle_slot(&context, kind);
+    window_id_ = sirius::make_query_id(static_cast<std::uint32_t>(permit_.ticket()));
+  }
   completion_ = std::make_shared<sirius::pipeline::completion_handler>(
     ctx.window_task_counter(),
     [registry = &ctx_.query_lifecycle_, id = window_id_, owner = &ctx_](std::exception_ptr error) {
@@ -2519,6 +2536,19 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
       if (context && context->IsInterrupted()) throw InterruptException();
     },
     writer);
+}
+
+void SiriusContext::end_query_group(std::uint64_t id) noexcept
+{
+  try {
+    auto* session = distributed();
+    if (auto const service = session != nullptr ? session->service() : nullptr) {
+      sirius::exchange::end_query(*service, id);
+    }
+  } catch (std::exception const& e) {
+    SIRIUS_LOG_WARN("Ending exchange query {} of a query group failed: {}", id, e.what());
+  } catch (...) {  // NOLINT(bugprone-empty-catch)
+  }
 }
 
 // ================= Free Functions ================= //
