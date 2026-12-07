@@ -258,6 +258,10 @@ impl QueryEngineModel for SiriusModelQueryView<'_> {
         Ok(self.engine)
     }
 
+    fn query_epoch(&self, query_id: Uuid) -> AnalyzerResult<quent_time::TimeUnixNanoSec> {
+        Ok(self.query(query_id)?.earliest_timestamp())
+    }
+
     fn query(&self, query_id: Uuid) -> AnalyzerResult<&Query> {
         (self.query.id() == query_id)
             .then_some(self.query)

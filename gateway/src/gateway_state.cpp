@@ -1,6 +1,8 @@
 #include "gateway_state.hpp"
 
+#include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -455,6 +457,11 @@ void run_canceller(duckdb::DatabaseInstance& db, std::shared_ptr<canceller> self
 
 }  // namespace
 
+gateway_state::gateway_state(duckdb::DatabaseInstance& db)
+  : db_(db), telemetry_uuid_(duckdb::UUID::ToString(duckdb::UUID::GenerateRandomUUID()))
+{
+}
+
 char const* to_string(cluster_state state)
 {
   switch (state) {
@@ -906,6 +913,11 @@ void gateway_state::connect_worker(worker& r,
     auto attached = admin.Query(attach);
     auto result =
       attached->HasError() ? std::move(attached) : channel->Query("CONNECT " + r.catalog);
+    if (!result->HasError() && join && !options.sirius_extension.empty()) {
+      // Set the shared identity before any readiness query can emit telemetry.
+      result = channel->Query("SET sirius_telemetry_gateway_uuid = " +
+                              duckdb::SQLString::ToString(telemetry_uuid_));
+    }
     if (!result->HasError()) { result = channel->Query("SELECT 1"); }
     // A registered worker's exchange peers are fixed once it joins. While it still runs the
     // process the gateway last saw, and that process has joined, ask it to exit; its launcher

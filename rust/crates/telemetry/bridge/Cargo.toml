@@ -10,8 +10,8 @@ name = "telemetry_bridge"
 cxx = "1"
 instrumentation-model = { path = "../model" }
 quent-dynamic-attributes = { workspace = true }
-quent-instrumentation = { workspace = true, features = ["io-ndjson"] }
-quent-io = { workspace = true, features = ["ndjson"] }
+quent-instrumentation = { workspace = true, features = ["io-collector", "io-ndjson"] }
+quent-io = { workspace = true, features = ["collector", "ndjson"] }
 nvtx-injection = { workspace = true, features = ["static-injection"] }
 quent-nvtx-bridge = { workspace = true }
 quent-nvtx-events = { workspace = true }

@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         instrumentation_path: "instrumentation_model".to_owned(),
         exporters: quent_schema_codegen_cpp::Exporters {
             ndjson: true,
+            collector: true,
             ..Default::default()
         },
         nvtx: quent_schema_codegen_cpp::NvtxSupport::Enabled,

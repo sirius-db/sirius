@@ -13,6 +13,7 @@ pub(crate) type QueryBuilder = AnalyzedFsmBuilder<schema::QueryEvent>;
 pub struct Query {
     fsm: AnalyzedFsm<schema::QueryEvent>,
     group_label: Option<String>,
+    worker_span: Option<(TimeUnixNanoSec, TimeUnixNanoSec)>,
 }
 
 impl Query {
@@ -20,6 +21,7 @@ impl Query {
         Ok(Self {
             fsm: builder.try_build()?,
             group_label: None,
+            worker_span: None,
         })
     }
 
@@ -37,6 +39,20 @@ impl Query {
             _ => None,
         }
     }
+
+    pub(crate) fn distributed_id(&self) -> Option<u64> {
+        match &self.fsm.transition(0)?.data {
+            schema::QueryEvent::Init {
+                distributed_query_id,
+                ..
+            } => *distributed_query_id,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_worker_span(&mut self, start: TimeUnixNanoSec, end: TimeUnixNanoSec) {
+        self.worker_span = Some((start, end));
+    }
 }
 
 impl Entity for Query {
@@ -49,11 +65,13 @@ impl Entity for Query {
     }
 
     fn earliest_timestamp(&self) -> TimeUnixNanoSec {
-        self.fsm.earliest_timestamp()
+        self.worker_span
+            .map_or_else(|| self.fsm.earliest_timestamp(), |(start, _)| start)
     }
 
     fn latest_timestamp(&self) -> TimeUnixNanoSec {
-        self.fsm.latest_timestamp()
+        self.worker_span
+            .map_or_else(|| self.fsm.latest_timestamp(), |(_, end)| end)
     }
 }
 
@@ -90,7 +108,7 @@ impl RefTreeEntity for Query {
 impl QueryEntity for Query {
     fn to_ui(&self) -> AnalyzerResult<query_engine_ui::Query> {
         let transitions = self.transitions();
-        let epoch = transitions.first().map(Timestamp::timestamp);
+        let epoch = transitions.first().map(|_| self.earliest_timestamp());
         let mut planning_s = None;
         let mut executing_s = None;
         let mut completed_s = None;
@@ -104,7 +122,10 @@ impl QueryEntity for Query {
                     schema::QueryEvent::Executing { .. } => {
                         executing_s = Some(try_to_secs_relative(transition.timestamp(), epoch)?);
                         if let Some(next) = transitions.get(index + 1) {
-                            completed_s = Some(try_to_secs_relative(next.timestamp(), epoch)?);
+                            let end = self
+                                .worker_span
+                                .map_or_else(|| next.timestamp(), |(_, end)| end);
+                            completed_s = Some(try_to_secs_relative(end, epoch)?);
                         }
                     }
                     _ => {}

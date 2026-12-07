@@ -370,11 +370,27 @@ impl QuentViewer for Viewer {
         let (context_id, root) = context_location(dir)?;
         // Load only this context; neighboring contexts may belong to other runs.
         let loader = Loader::<Sirius>::new(root, ContextSet::one(context_id));
-        let engine_ids = EventLoader::<schema::Engine>::events(&loader)
+        let mut engine_ids = HashSet::default();
+        let mut gateway = None;
+        for event in EventLoader::<schema::Engine>::events(&loader)
             .map_err(quent_io::ImporterError::other)?
-            .map(|event| event.map(|event| event.id))
-            .collect::<Result<HashSet<_>, _>>()
-            .map_err(quent_io::ImporterError::other)?;
+        {
+            let event = event.map_err(quent_io::ImporterError::other)?;
+            match event.data {
+                schema::EngineEvent::Init { .. } => {
+                    engine_ids.insert(event.id);
+                }
+                schema::EngineEvent::GatewayJoined { gateway_id } => {
+                    // The most recent association supersedes a startup query's standalone root.
+                    gateway = gateway.max(Some((event.timestamp, gateway_id.target)));
+                }
+            }
+        }
+        if let Some((_, gateway_id)) = gateway {
+            return Ok(ContextInventory {
+                analysis_target_ids: [gateway_id].into(),
+            });
+        }
         let worker_analysis_target_ids = EventLoader::<schema::Worker>::events(&loader)
             .map_err(quent_io::ImporterError::other)?
             .map(|event| {
@@ -493,7 +509,20 @@ impl UiAnalyzer for SiriusUiAnalyzer {
         events: impl Iterator<Item = Event<SiriusEvent>>,
     ) -> AnalyzerResult<quent_query_engine_ui::Engine> {
         for event in events {
-            if let SiriusEvent::Engine(schema::EngineEvent::Init { label }) = event.data {
+            let label = match event.data {
+                SiriusEvent::Gateway(schema::GatewayEvent::Init { label })
+                    if event.id == engine_id =>
+                {
+                    Some(Some(label))
+                }
+                SiriusEvent::Engine(schema::EngineEvent::Init { label })
+                    if event.id == engine_id =>
+                {
+                    Some(label)
+                }
+                _ => None,
+            };
+            if let Some(label) = label {
                 return Ok(quent_query_engine_ui::Engine {
                     id: engine_id,
                     start_time_unix_ns: Some(event.timestamp),

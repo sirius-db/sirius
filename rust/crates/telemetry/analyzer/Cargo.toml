@@ -16,7 +16,7 @@ quent-time = { workspace = true }
 quent-ui = { workspace = true }
 rustc-hash = "2"
 tracing = "0.1"
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v5"] }
 
 [dev-dependencies]
 sirius-telemetry-instrumentation = { package = "instrumentation-model", path = "../model" }

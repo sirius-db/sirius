@@ -107,8 +107,18 @@ pixi run quent                          # serves Quent UI, reading data from /te
 pixi run quent /path/to/telemetry_data  # if you used a different output_directory
 ```
 
-Then open Quent UI at `http://localhost:8080` and select the captured Sirius engine/query to explore its
-timeline.
+Open Quent UI at `http://localhost:8080` and select a gateway and query. Standalone
+runs appear as `standalone`. For a local gateway, point every worker's
+`output_directory` at the same absolute directory. Quent keeps a subdirectory
+per process and groups worker plans by the gateway UUID and query number.
+
+For workers on different hosts, gather those context subdirectories under one
+root or stream Sirius events to a shared collector. Start `pixi run quent
+/path/to/telemetry_data` on the collector host, then set
+`SIRIUS_TELEMETRY_COLLECTOR=http://collector-host:7836` before starting each worker
+with `enable_quent: true`. The server writes the streams to its output directory.
+NVTX capture uses the file exporter. Synchronize worker clocks for comparable
+timeline timestamps.
 
 ## Example Screenshots
 
