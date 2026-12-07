@@ -506,6 +506,35 @@ std::vector<sort_range_rows> partition_received(sirius_physical_sort_sample& sam
   return ranges;
 }
 
+/// A hook that asks another for @p parts partitions, whatever its SORT_SAMPLE asks for: one with no
+/// input of its own asks for one partition.
+class asking_for_parts final : public sirius::op::cross_worker_sort_boundaries {
+ public:
+  asking_for_parts(std::shared_ptr<sirius::op::cross_worker_sort_boundaries> hook,
+                   std::size_t parts)
+    : _hook(std::move(hook)), _parts(parts)
+  {
+  }
+  void share(request const& asked, ::cuda::stream_ref stream) override
+  {
+    auto mine      = asked;
+    mine.num_parts = _parts;
+    _hook->share(mine, stream);
+  }
+  [[nodiscard]] bool ready() const override { return _hook->ready(); }
+  void on_ready(std::function<void()> wake) override { _hook->on_ready(std::move(wake)); }
+  void throw_if_failed() const override { _hook->throw_if_failed(); }
+  [[nodiscard]] std::size_t make_peak_bytes() const override { return _hook->make_peak_bytes(); }
+  sirius::op::sort_boundaries make(::cuda::stream_ref stream) override
+  {
+    return _hook->make(stream);
+  }
+
+ private:
+  std::shared_ptr<sirius::op::cross_worker_sort_boundaries> _hook;
+  std::size_t _parts;
+};
+
 }  // namespace
 
 TEST_CASE("a merged Bloom's size keeps every worker's copy within one GPU's Bloom budget",
@@ -1943,9 +1972,10 @@ TEST_CASE("a distributed sort cuts a key that spans both exchange boundaries of 
     auto const step = upto - previous;
     CHECK(step * static_cast<double>(middle.size()) > 0.5);
     CHECK(step * static_cast<double>(middle.size()) < 1.5);
-    // Worker 1 receives 4,800, 9,600 and 4,800 rows from the three workers. Each is a multiple
-    // of its range's 150 sample rows, so each cut is again a whole number.
-    CHECK(middle[p].rows == static_cast<std::size_t>(std::llround(step * rows)));
+    // The range holds its step of the worker's rows. Worker 1 receives one batch from each of
+    // the three workers, and each batch rounds a cut by less than a row.
+    CHECK(std::abs(static_cast<double>(middle[p].rows) - step * rows) <=
+          static_cast<double>(world));
     previous = upto;
   }
 }
@@ -2034,5 +2064,171 @@ TEST_CASE("a range exchange cuts a key evenly when the sample has fewer rows tha
       }
     });
     CHECK(received == static_cast<std::size_t>(rows) / world);
+  }
+}
+
+TEST_CASE("a worker whose range starts inside a sample row cuts its ranges from its part of it",
+          "[exchange][collectives]")
+{
+  worker_t const world = 4;
+  workers c(world);
+  // Worker 0 holds 32,000 rows of key a and 8,000 of key b; the others hold none. The global
+  // sample is five rows, a a a a b, so one sample row stands for 8,000 rows.
+  constexpr std::int64_t a = 1;
+  constexpr std::int64_t b = 2;
+  constexpr int rows_a     = 32'000;
+  constexpr int rows_b     = 8'000;
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_source>> sources;
+  for (worker_t r = 0; r < world; ++r) {
+    sources.push_back(std::make_unique<sirius::op::sirius_physical_exchange_source>(
+      key_types(), 0, c.all[r].service, 41, std::set<worker_t>{0, 1, 2, 3}, false));
+  }
+  exchange_spec spec;
+  spec.routing         = exchange_spec::mode::range;
+  spec.key_columns     = {0};
+  spec.column_order    = {cudf::order::ASCENDING};
+  spec.null_precedence = {cudf::null_order::BEFORE};
+
+  // The sinks and what the hooks hand them before the hooks, which call into them.
+  std::vector<std::vector<std::int64_t>> boundaries(world);
+  std::vector<std::vector<double>> fractions(world);
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks;
+  for (worker_t r = 0; r < world; ++r) {
+    sinks.push_back(std::make_unique<sirius::op::sirius_physical_exchange_sink>(
+      key_types(), 0, c.all[r].service, 41, spec));
+  }
+  std::vector<std::shared_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_shared<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      42,
+      *env().gpu,
+      spec.column_order,
+      spec.null_precedence,
+      [&, r](std::shared_ptr<cudf::table const> made, std::vector<double> cut) {
+        boundaries[r] = keys_of(*made);
+        fractions[r]  = cut;
+        sinks[r]->set_range_boundaries(std::move(made), std::move(cut));
+      }));
+  }
+  // Workers 0 to 2 take part through their hooks alone. Worker 3 has a SORT_SAMPLE, so that a
+  // SORT_PARTITION can cut what it receives, and its hook asks for two partitions.
+  auto last = make_local_sample();
+  last->set_split_equal_keys(true);
+  last->set_cross_worker_boundaries(std::make_shared<asking_for_parts>(hooks[3], 2));
+  hand_over(*last, {});
+
+  // Worker 0 shares all five rows of its sample, which is as large as its target.
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                     std::vector<std::int64_t>{a, a, a, a, b}));
+    cudf::table const sample{std::move(columns)};
+    hooks[0]->share({sample.view(), 1 << 20, 1 << 20, 1, {}, true}, utils::default_stream());
+  }
+  for (worker_t r = 1; r + 1 < world; ++r) {
+    hooks[r]->share({{}, 0, 1 << 20, 1, {}, true}, utils::default_stream());
+  }
+  make_boundaries(*last);
+  for (worker_t r = 0; r + 1 < world; ++r) {
+    static_cast<void>(hooks[r]->make(utils::default_stream()));
+  }
+
+  // The exchange cuts at ranks 1.25, 2.5 and 3.75 of the sample, all inside key a's four rows.
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    CHECK(boundaries[r] == std::vector<std::int64_t>{a, a, a});
+    CHECK(fractions[r] == std::vector<double>{0.3125, 0.625, 0.9375});
+  }
+  // Worker 3's range is ranks 3.75 to 5 of the sample: the last quarter of key a's fourth row, and
+  // key b's row. Its boundary is halfway, at rank 4.375, which is 0.375 of the way through key b.
+  // A range of whole rows, 3 and 4, would put the boundary at the start of key b.
+  REQUIRE(last->get_num_partitions() == 2);
+  CHECK(keys_of(last->get_partition_boundaries()) == std::vector<std::int64_t>{b});
+  CHECK(last->get_equal_key_fractions() == std::vector<double>{0.375});
+
+  // Worker 0 routes its batch, and every worker ends its stream.
+  {
+    std::vector<std::int64_t> keys(rows_a, a);
+    keys.insert(keys.end(), rows_b, b);
+    std::vector<std::shared_ptr<cucascade::data_batch>> const input{batch_of(keys)};
+    pipelineable_operator_data data{input};
+    auto routed = sinks[0]->execute(data, utils::default_stream());
+    sinks[0]->sink(*routed, utils::default_stream());
+  }
+  for (auto& sink : sinks) {
+    sink->finalize_operator();
+  }
+
+  // Every worker receives a quarter of the 40,000 rows.
+  for (worker_t r = 0; r + 1 < world; ++r) {
+    CAPTURE(r);
+    std::size_t received = 0;
+    drain(*sources[r], r, [&](auto& data) {
+      for (auto const& batch : dynamic_cast<pipelineable_operator_data&>(data).get_data_batches()) {
+        received += keys_of(*batch).size();
+      }
+    });
+    CHECK(received == 10'000);
+  }
+  // Worker 3 receives 2,000 rows of key a and all 8,000 of key b, and cuts them into two equal
+  // ranges: 2,000 of a and 3,000 of b, then 5,000 of b. A cut at the start of key b would leave
+  // 2,000 and 8,000 rows.
+  auto const ranges = partition_received(*last, *sources[3], 3);
+  REQUIRE(ranges.size() == 2);
+  CHECK(ranges[0].rows == 5'000);
+  CHECK(ranges[0].low == a);
+  CHECK(ranges[0].top == b);
+  CHECK(ranges[1].rows == 5'000);
+  CHECK(ranges[1].low == b);
+  CHECK(ranges[1].top == b);
+}
+
+TEST_CASE("keys the sample holds once get no equal-key fraction when it has many rows",
+          "[exchange][collectives]")
+{
+  worker_t const world = 4;
+  workers c(world);
+  // What the hooks' callbacks fill before the hooks, which call them.
+  std::vector<std::vector<double>> fractions(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      43,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::ASCENDING},
+      std::vector<cudf::null_order>{cudf::null_order::BEFORE},
+      [&fractions, r](std::shared_ptr<cudf::table const>, std::vector<double> cut) {
+        fractions[r] = std::move(cut);
+      }));
+  }
+  // 3,073 distinct keys in the global sample: 1,024 from each of three workers, which keep six
+  // partitions, and one from the fourth. 3,073 is not a multiple of four, so no exchange boundary
+  // lies at the start of a row.
+  constexpr std::size_t parts = 6;
+  for (worker_t r = 0; r + 1 < world; ++r) {
+    auto const keys = keys_table(std::int64_t{r} * 10'000, 1, 1'024);
+    hooks[r]->share({keys->view(), 1 << 20, 1 << 20, parts, {}, true}, utils::default_stream());
+  }
+  {
+    auto const key = keys_table(30'000, 1, 1);
+    hooks[3]->share({key->view(), sizeof(std::int64_t), 1 << 20, 1, {}, true},
+                    utils::default_stream());
+  }
+  wait_until([&] {
+    return std::all_of(hooks.begin(), hooks.end(), [](auto const& hook) { return hook->ready(); });
+  });
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    auto const made = hooks[r]->make(utils::default_stream());
+    // A worker's range holds 768 rows of the sample, and each boundary's key is one of them: the
+    // cut goes before the key, as without the split, and no batch is searched a second time for
+    // the rows equal to it. Their ranks alone would give the fractions 1/4, 1/2 and 3/4.
+    CHECK(fractions[r] == std::vector<double>{0.0, 0.0, 0.0});
+    if (r + 1 == world) { continue; }
+    // The same for the worker's own five boundaries, with 128 sample rows for each of six ranges.
+    REQUIRE(made.num_partitions == parts);
+    CHECK(made.equal_key_fractions == std::vector<double>(parts - 1, 0.0));
   }
 }
