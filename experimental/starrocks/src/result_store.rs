@@ -73,10 +73,11 @@ struct Slot {
 enum FragmentState {
     /// A result fragment accepted before its exchange inputs arrived.
     Waiting,
-    /// Rows produced, not yet delivered.
-    Pending(TResultBatch),
-    /// Rows delivered, at the given time; the next poll reports end-of-stream.
-    Drained(Instant),
+    /// Rows produced, in the packets not yet delivered.
+    Pending(VecDeque<TResultBatch>),
+    /// Rows delivered, at the given time; the next poll reports end-of-stream with the given
+    /// packet sequence.
+    Drained(Instant, i64),
     /// The query failed, at the given time; every poll reports the cause.
     Failed(String, Instant),
 }
@@ -85,7 +86,7 @@ impl FragmentState {
     /// When the slot ended, rows delivered or failed; `None` while it still has work.
     fn ended_at(&self) -> Option<Instant> {
         match self {
-            Self::Drained(at) | Self::Failed(_, at) => Some(*at),
+            Self::Drained(at, _) | Self::Failed(_, at) => Some(*at),
             Self::Waiting | Self::Pending(_) => None,
         }
     }
@@ -179,18 +180,19 @@ impl ResultStore {
         self.lock().by_id.entry(id).or_insert(Slot { query, state });
     }
 
-    /// Buffers the result of `query`'s executed fragment `id` for later `fetch_data` collection.
-    /// A failure is sticky: a fragment that finishes after its query failed delivers no rows.
+    /// Buffers the result of `query`'s executed fragment `id` for later `fetch_data` collection:
+    /// `packets` in delivery order, one per poll. A failure is sticky: a fragment that finishes
+    /// after its query failed delivers no rows.
     pub(crate) fn insert(
         &self,
         id: FragmentInstanceId,
         query: FragmentInstanceId,
-        batch: TResultBatch,
+        packets: Vec<TResultBatch>,
     ) {
         let mut results = self.lock();
         let failed = |slot: &Slot| matches!(slot.state, FragmentState::Failed(..));
         if !results.by_id.get(&id).is_some_and(failed) {
-            results.set(id, query, FragmentState::Pending(batch));
+            results.set(id, query, FragmentState::Pending(packets.into()));
         }
         drop(results);
         self.ready.notify_all();
@@ -213,7 +215,7 @@ impl ResultStore {
     /// polls no more.
     pub(crate) fn forget_delivered(&self, query: FragmentInstanceId) {
         self.lock().by_id.retain(|_, slot| {
-            slot.query != query || !matches!(slot.state, FragmentState::Drained(_))
+            slot.query != query || !matches!(slot.state, FragmentState::Drained(..))
         });
     }
 
@@ -262,10 +264,10 @@ impl ResultStore {
     /// as are a failed query and a timed-out wait. A drained fragment stays in the map, for the
     /// window, so a repeat poll still reports EOS rather than reading as unknown.
     ///
-    /// TODO(starrocks-execute): this is a single-batch, single-poller model. The real executor
-    /// needs (a) chunked/streamed delivery of many batches and (b) safety against duplicate or
-    /// concurrent polls (advance state only after the response is written; keep a per-fragment
-    /// in-flight guard).
+    /// TODO(starrocks-execute): this is a single-poller model over a result that is whole before
+    /// its first packet leaves. The real executor needs (a) packets streamed while the fragment
+    /// runs and (b) safety against duplicate or concurrent polls (advance state only after the
+    /// response is written; keep a per-fragment in-flight guard).
     pub(crate) fn take_next(
         &self,
         id: FragmentInstanceId,
@@ -293,24 +295,25 @@ impl ResultStore {
                         .unwrap_or_else(PoisonError::into_inner)
                         .0;
                 }
-                FragmentState::Pending(_) => {
-                    let drained = FragmentState::Drained(Instant::now());
-                    let Some(FragmentState::Pending(batch)) =
-                        guard.by_id.remove(&id).map(|slot| slot.state)
-                    else {
-                        unreachable!("state matched Pending")
-                    };
-                    guard.set(id, query, drained);
+                FragmentState::Pending(packets) => {
+                    let batch = packets.pop_front();
+                    let last = packets.is_empty();
+                    // The FE counts the packets it takes, the end-of-stream one included.
+                    let packet_seq = batch.as_ref().map_or(0, |batch| batch.packet_seq);
+                    if last {
+                        let drained = FragmentState::Drained(Instant::now(), packet_seq + 1);
+                        guard.set(id, query, drained);
+                    }
                     return Ok(FetchOutcome {
-                        batch: Some(batch),
-                        packet_seq: 0,
+                        batch,
+                        packet_seq,
                         eos: false,
                     });
                 }
-                FragmentState::Drained(_) => {
+                FragmentState::Drained(_, packet_seq) => {
                     return Ok(FetchOutcome {
                         batch: None,
-                        packet_seq: 1,
+                        packet_seq: *packet_seq,
                         eos: true,
                     });
                 }
@@ -339,11 +342,16 @@ impl ResultStore {
 mod tests {
     use super::*;
 
-    fn batch(rows: &[&str]) -> TResultBatch {
+    /// A result of one packet.
+    fn batch(rows: &[&str]) -> Vec<TResultBatch> {
+        vec![packet(rows, 0)]
+    }
+
+    fn packet(rows: &[&str], packet_seq: i64) -> TResultBatch {
         TResultBatch::new(
             rows.iter().map(|row| row.as_bytes().to_vec()).collect(),
             false,
-            0,
+            packet_seq,
             None,
         )
     }
@@ -373,6 +381,29 @@ mod tests {
             .take_next(id, Duration::ZERO)
             .expect("drained fragment still known");
         assert!(third.eos);
+    }
+
+    #[test]
+    fn delivers_one_packet_per_poll_in_order_then_eos() {
+        let store = ResultStore::default();
+        let id = FragmentInstanceId::from_halves(1, 2);
+        let packets = vec![packet(&["a", "b"], 0), packet(&["c"], 1), packet(&["d"], 2)];
+        store.insert(id, FragmentInstanceId::from_halves(1, 0), packets);
+
+        for (seq, rows) in [(0, vec!["a", "b"]), (1, vec!["c"]), (2, vec!["d"])] {
+            let poll = store.take_next(id, Duration::ZERO).expect("known fragment");
+            assert!(!poll.eos);
+            assert_eq!(poll.packet_seq, seq);
+            let rows: Vec<Vec<u8>> = rows.iter().map(|row| row.as_bytes().to_vec()).collect();
+            assert_eq!(poll.batch.unwrap().rows, rows);
+        }
+        // The end-of-stream packet takes the next sequence, on every repeat poll.
+        for _ in 0..2 {
+            let end = store.take_next(id, Duration::ZERO).expect("drained fragment");
+            assert!(end.eos);
+            assert!(end.batch.is_none());
+            assert_eq!(end.packet_seq, 3);
+        }
     }
 
     #[test]

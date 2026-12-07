@@ -690,8 +690,11 @@ impl SiriusComputeNodeService {
             return Err("RESULT_SINK fragment is missing a fragment_instance_id".to_string());
         };
         let result = result.ok_or_else(|| "result fragment returned no rows".to_string())?;
-        let batch = result_encoder::MysqlResultEncoder::encode(&result.batches, 0)?;
-        self.results.insert(id, query, batch);
+        let packets = result_encoder::MysqlResultEncoder::encode(
+            &result.batches,
+            result_encoder::MAX_PACKET_BYTES,
+        )?;
+        self.results.insert(id, query, packets);
         Ok(())
     }
 
