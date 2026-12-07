@@ -328,6 +328,25 @@ TEST_CASE_METHOD(MeldUnitsFixture,
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld does not cast where an earlier operand of AND or OR settles the filter",
+                 "[meld_units][integration]")
+{
+  sirius::test::disabled_optimizers_guard no_pushdown(*con, "filter_pushdown");
+  run_ok(
+    "CREATE TABLE narrowed AS SELECT CASE WHEN i % 2 = 0 THEN 128 ELSE 1 END::INTEGER AS x "
+    "FROM range(1000) t(i);");
+  run_ok("CHECKPOINT;");
+  // 128 does not fit a TINYINT, and only the earlier operand keeps the cast from it.
+  compare_in_meld("SELECT count(*) FROM narrowed WHERE x > 127 OR CAST(x AS TINYINT) = 1");
+  compare_in_meld("SELECT count(*) FROM narrowed WHERE x <= 127 AND CAST(x AS TINYINT) = 1");
+
+  // Nothing settles the filter before the cast here, so it is cast, and fails, as in DuckDB.
+  auto result = con->Query("SELECT count(*) FROM narrowed WHERE x < 0 OR CAST(x AS TINYINT) = 1");
+  REQUIRE(result->HasError());
+  CHECK_THAT(result->GetError(), Catch::Matchers::ContainsSubstring("out of range"));
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
                  "Meld is not used when meld_units is off",
                  "[meld_units][integration]")
 {
