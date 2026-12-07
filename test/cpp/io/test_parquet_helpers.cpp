@@ -7,6 +7,7 @@
 
 #include "catch.hpp"
 #include "cudf/ast_compat.hpp"
+#include "cudf/parquet_metadata_compat.hpp"
 #include "io/parquet_helpers.hpp"
 #include "op/scan/parquet_materialize.hpp"
 #include "transparent/replay_admission.hpp"
@@ -40,7 +41,9 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -110,7 +113,7 @@ cudf::io::parquet::FileMetaData read_metadata(fs::path const& path)
   auto opts   = cudf::io::parquet_reader_options::builder().build();
   cudf::io::parquet::experimental::hybrid_scan_reader reader{
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), opts};
-  return reader.parquet_metadata();
+  return sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
 }
 
 std::vector<duckdb::LogicalType> expected_flat_types()
@@ -134,6 +137,68 @@ void require_struct_child(duckdb::LogicalType const& type,
 }
 
 }  // namespace
+
+TEST_CASE("Parquet metadata adapter preserves shared ownership", "[parquet_helpers][metadata]")
+{
+  using sirius::cudf_compat::share_parquet_metadata;
+  auto from_value = [] {
+    cudf::io::parquet::FileMetaData metadata;
+    metadata.num_rows = 42;
+    return share_parquet_metadata(std::move(metadata));
+  }();
+  REQUIRE(from_value->num_rows == 42);
+
+  auto from_shared = share_parquet_metadata(from_value);
+  REQUIRE(from_shared.get() == from_value.get());
+  from_value.reset();
+  REQUIRE(from_shared->num_rows == 42);
+}
+
+TEST_CASE("Parquet metadata value adapter moves values and copies shared metadata",
+          "[parquet_helpers][metadata]")
+{
+  using sirius::cudf_compat::parquet_metadata_value;
+  cudf::io::parquet::FileMetaData metadata;
+  metadata.schema.resize(1);
+  metadata.schema.front().name = "original";
+  metadata.row_groups.resize(1);
+  auto const* schema     = metadata.schema.data();
+  auto const* row_groups = metadata.row_groups.data();
+
+  auto value = parquet_metadata_value(std::move(metadata));
+  REQUIRE(value.schema.data() == schema);
+  REQUIRE(value.row_groups.data() == row_groups);
+
+  auto shared = sirius::cudf_compat::share_parquet_metadata(std::move(value));
+  auto copied = parquet_metadata_value(shared);
+  REQUIRE(copied.schema.data() != shared->schema.data());
+  REQUIRE(copied.row_groups.data() != shared->row_groups.data());
+  REQUIRE(copied.schema.front().name == "original");
+  copied.schema.front().name = "copied";
+  REQUIRE(shared->schema.front().name == "original");
+}
+
+TEST_CASE("Parquet metadata survives hybrid reader destruction", "[parquet_helpers][metadata]")
+{
+  auto metadata = [] {
+    std::ifstream file(parquet_fixture("region.parquet"), std::ios::binary);
+    REQUIRE(file);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+    auto constexpr tail_size = sizeof(cudf::io::parquet::file_ender_s);
+    REQUIRE(bytes.size() >= tail_size);
+    std::uint32_t footer_size = 0;
+    std::memcpy(&footer_size, bytes.data() + bytes.size() - tail_size, sizeof(footer_size));
+    REQUIRE(footer_size <= bytes.size() - tail_size);
+    cudf::io::parquet::experimental::hybrid_scan_reader reader{
+      cudf::host_span<std::uint8_t const>(bytes.data() + bytes.size() - tail_size - footer_size,
+                                          footer_size),
+      cudf::io::parquet_reader_options{}};
+    return sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata());
+  }();
+  REQUIRE(metadata->num_rows == 5);
+  REQUIRE_FALSE(metadata->schema.empty());
+  REQUIRE_FALSE(metadata->row_groups.empty());
+}
 
 TEST_CASE("parquet_helpers extract_schema maps flat parquet leaves", "[parquet_helpers][schema]")
 {
@@ -413,7 +478,7 @@ TEST_CASE("filtered options still take the bulk materialize route", "[scan][parq
   std::vector<sirius::op::scan::parquet_source> sources;
   sources.push_back(sirius::op::scan::parquet_source{
     std::make_shared<cucascade::io::datasource>(ioctx, std::make_shared<bulk_object>()),
-    std::make_shared<cudf::io::parquet::FileMetaData const>(reader.parquet_metadata()),
+    sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata()),
     reader.all_row_groups(options)});
 
   CHECK(sirius::op::scan::prefers_bulk_materialize(sources, options));
