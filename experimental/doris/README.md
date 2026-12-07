@@ -65,6 +65,11 @@ the dispatch translated into one plan (`all N fragments translated into one plan
 [...]`) or why not, and `run-tpch.sh` prints that verdict per query. Inspect a capture with
 `cargo run --no-default-features --bin dump-fragments -- --stitch tests/fixtures/tpch/q01/batch-00-request.tcompact`.
 
+The FE splits large parquet files into byte ranges (`file_split_size_on_fe`); this backend gets
+every range of a file and reads adjacent ranges that cover it as the whole file, so the plan is
+the same as for an unsplit file. `tests/fixtures/tpch-split/` holds three dispatches captured with
+32 MB splits, and `tests/corpus.rs` checks they translate like their whole-file captures.
+
 After a translator change, regenerate the snapshots and review the diff before committing:
 
 ```bash

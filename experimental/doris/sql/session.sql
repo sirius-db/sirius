@@ -19,9 +19,6 @@ SET GLOBAL runtime_filter_mode = 'OFF';
 SET GLOBAL enable_cte_materialize = false;
 SET GLOBAL topn_lazy_materialization_threshold = -1;
 
--- One split per parquet file: the engine reads whole files, byte ranges are ignored.
-SET GLOBAL file_split_size = 1099511627776;
-
 -- Keep the FE from asking the backend to fold constants or collect profiles.
 SET GLOBAL enable_fold_constant_by_be = false;
 SET GLOBAL enable_profile = false;
@@ -29,14 +26,11 @@ SET GLOBAL enable_profile = false;
 -- Generous timeout for large scale factors.
 SET GLOBAL query_timeout = 3600;
 
--- Doris 4.1.4 splits files in two places: enable_file_scanner_v2 + file_split_size_on_be
--- (default 64 MB) make the FE ignore file_split_size and ship file_split_size_on_fe
--- (default 512 MB) byte ranges for the BE to cut further — a 2.4 GB SF10 lineitem arrives
--- as five ranges, which the translator rejects (it reads whole files). BE-side splitting
--- off + both FE sizes at 1 TB = one whole-file range per parquet file at any scale.
--- GLOBAL values persist, so each run reapplies the session defaults below.
-SET GLOBAL file_split_size_on_be = 0;
-SET GLOBAL file_split_size_on_fe = 1099511627776;
+-- File splitting stays at the FE's defaults (file_split_size, file_split_size_on_fe,
+-- file_split_size_on_be): this backend gets every split of a file, and the translator reads
+-- adjacent splits that cover the file as the whole file (doris-plan-translator's
+-- scan_ranges.rs). An FE bootstrapped by an older version of this file keeps its 1 TB split
+-- sizes, as GLOBAL values persist, until `pixi run fe-clean`; the plans are the same either way.
 
 -- No FE result cache (GLOBAL values persist between runs).
 SET GLOBAL enable_sql_cache = false;
