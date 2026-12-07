@@ -681,6 +681,7 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
   }
   auto const s       = stream.get();
   bool const aligned = cfg.string_aligned;
+  rmm::device_buffer padded_offsets;
   if (aligned) {
     auto const id = string_offsets.type().id();
     if (string_offsets.size() < 1 || string_offsets.has_nulls() ||
@@ -701,8 +702,31 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
       ends[0] = v[0];
       ends[1] = v[1];
     });
-    if (ends[0] != 0 || ends[1] != static_cast<std::int64_t>(n_chars)) {
+    // str_split widens chars past 2 GiB to 4- or 8-byte elements, so up to 7 zero bytes of
+    // padding may follow the last string; they are parsed as one more string, so no token
+    // straddles the last row's end.
+    auto const tail = static_cast<std::int64_t>(n_chars) - ends[1];
+    if (ends[0] != 0 || tail < 0 || tail >= 8) {
       throw std::invalid_argument("onpair encode: string offsets do not span the characters");
+    }
+    if (tail > 0) {
+      with_offsets(string_offsets, [&](auto const* offsets) {
+        using Offset   = std::remove_cv_t<std::remove_pointer_t<decltype(offsets)>>;
+        auto const n   = static_cast<std::size_t>(string_offsets.size());
+        padded_offsets = rmm::device_buffer((n + 1) * sizeof(Offset), stream, mr);
+        auto* dst      = static_cast<Offset*>(padded_offsets.data());
+        auto const end = static_cast<Offset>(n_chars);
+        check_cuda(cudaMemcpyAsync(dst, offsets, n * sizeof(Offset), cudaMemcpyDeviceToDevice, s),
+                   "pad offsets");
+        check_cuda(cudaMemcpyAsync(dst + n, &end, sizeof(Offset), cudaMemcpyHostToDevice, s),
+                   "pad offsets");
+        stream.sync();
+        string_offsets = cudf::column_view(string_offsets.type(),
+                                           static_cast<cudf::size_type>(n + 1),
+                                           padded_offsets.data(),
+                                           nullptr,
+                                           0);
+      });
     }
   }
   auto rep                = std::make_unique<onpair_compressed_representation>(type, n_rows);

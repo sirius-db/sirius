@@ -1316,6 +1316,72 @@ void test_onpair_corrupt_metadata()
   }
 }
 
+// str_split widens chars past 2 GiB to UINT32 and zero-pads them to a multiple of 4, so
+// onpair_strings sees padding after the last string. Shown here on a small column: the padding
+// encodes and decodes, and equality over the unpadded offsets still answers from the codes.
+void test_onpair_strings_padded_chars()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  std::vector<std::string> values;
+  for (int i = 0; i < 20001; ++i)
+    values.push_back(i % 3 ? "carefully final deposits " + std::to_string(i % 50) : "x");
+  std::vector<std::uint8_t> chars;
+  std::vector<std::int32_t> offsets{0};
+  for (auto const& v : values) {
+    chars.insert(chars.end(), v.begin(), v.end());
+    offsets.push_back(static_cast<std::int32_t>(chars.size()));
+  }
+  for (std::size_t pad = 1; pad <= 3; ++pad) {
+    std::vector<std::uint8_t> padded = chars;
+    padded.resize(chars.size() + pad, 0);
+    rmm::device_buffer d_chars(padded.data(), padded.size(), stream, mr);
+    rmm::device_buffer d_offsets(offsets.data(), offsets.size() * sizeof(offsets[0]), stream, mr);
+    cudf::column_view const offsets_view(cudf::data_type{cudf::type_id::INT32},
+                                         static_cast<cudf::size_type>(offsets.size()),
+                                         d_offsets.data(),
+                                         nullptr,
+                                         0);
+    simpatico::onpair_encoder_config cfg;
+    cfg.string_aligned = true;
+    auto rep           = simpatico::onpair_compressed_representation::encode(
+      static_cast<std::uint8_t const*>(d_chars.data()),
+      padded.size(),
+      cudf::data_type{cudf::type_id::UINT8},
+      static_cast<cudf::size_type>(padded.size()),
+      cfg,
+      stream,
+      mr,
+      offsets_view);
+
+    std::int64_t const src[1] = {0};
+    std::int32_t const dst[2] = {0, static_cast<std::int32_t>(padded.size())};
+    rmm::device_buffer d_src(src, sizeof(src), stream, mr);
+    rmm::device_buffer d_dst(dst, sizeof(dst), stream, mr);
+    rmm::device_buffer out(padded.size(), stream, mr);
+    rep->copy_ranges(static_cast<std::int64_t const*>(d_src.data()),
+                     static_cast<std::int32_t const*>(d_dst.data()),
+                     1,
+                     static_cast<std::uint8_t*>(out.data()),
+                     stream);
+    std::vector<std::uint8_t> got(padded.size());
+    cuda_check(
+      cudaMemcpyAsync(got.data(), out.data(), got.size(), cudaMemcpyDeviceToHost, stream.get()));
+
+    auto hits = rep->equal_any(offsets_view, {"x", "carefully final deposits 7"}, stream, mr);
+    std::vector<std::uint8_t> h(values.size());
+    cuda_check(cudaMemcpyAsync(
+      h.data(), hits->view().data<std::uint8_t>(), h.size(), cudaMemcpyDeviceToHost, stream.get()));
+    stream.sync();
+    expect(got == padded, ("padded chars decode exactly, pad " + std::to_string(pad)).c_str());
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      bool const want = values[i] == "x" || values[i] == "carefully final deposits 7";
+      expect((h[i] != 0) == want,
+             ("equality over padded chars, pad " + std::to_string(pad)).c_str());
+    }
+  }
+}
+
 // A cached dictionary trained on near-random bytes fits any later data at about a byte per
 // code, so it must not be reused for text it compresses far worse than a fresh one.
 void test_onpair_reuse_after_random_bytes()
@@ -1625,6 +1691,7 @@ int main()
     {"terminal_outputs_unnamed", test_terminal_outputs_unnamed},
     {"onpair_corrupt_metadata", test_onpair_corrupt_metadata},
     {"onpair_reuse_after_random_bytes", test_onpair_reuse_after_random_bytes},
+    {"onpair_strings_padded_chars", test_onpair_strings_padded_chars},
     {"validity_sidecar", test_validity_sidecar_roundtrip},
     {"validity_header_integrity", test_validity_header_integrity},
     {"decimal128_bitpack", test_decimal128_bitpack_roundtrip},

@@ -175,10 +175,10 @@ jobs:
           grep -E '(FAILED:|: error:|: fatal error:)' /tmp/build.log | head -60 >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build Simpatico cache GPU regression workers
+      - name: Build Simpatico cache GPU regression workers and codec tests
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} cmake --build build/release \
-            --target simpatico_cache_gpu_tests
+            --target simpatico_cache_gpu_tests test_compressed_table_io test_masked_decode_variants
 
       - name: Package build artifacts
         run: tar -cf build.tar build/release/ sirius-duckdb/build/release/
@@ -277,6 +277,13 @@ jobs:
             --project-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_project \
             --cccl-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_cccl \
             --version-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_version
+
+      - name: Test Simpatico serialization and selected decode
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_compressed_table_io
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_masked_decode_variants
 
       - name: Run C++ unit tests
         env:
