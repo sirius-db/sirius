@@ -176,8 +176,10 @@ variable-width data, child columns, null masks, and alignment. The collector sta
 a time and sizes the reservation for the largest copy, rounded to the chosen HOST pool's block
 size. Batches already in the readable HOST representation need no copy. The collector builds a
 task-local DuckDB collection and publishes it with its logical position after staging succeeds.
+An empty positioned result records its position without allocating DuckDB row storage.
 
-If a HOST reservation cannot be obtained, the collector attempts staging from the shared pool.
+If a HOST reservation cannot be obtained, the collector selects the usable HOST pool with the
+most available memory before each batch copy. Pools with a zero block size are skipped.
 
 ## Downgrade Executor
 

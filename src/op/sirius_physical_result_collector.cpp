@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <cassert>
 #include <utility>
+#include <vector>
 
 namespace sirius {
 namespace op {
@@ -168,8 +169,8 @@ void sirius_physical_materialized_collector::sink_with_reservation(
     }
   }
 
-  const cucascade::memory::memory_space* unreserved_host_space = nullptr;
-  std::size_t copy_chunk_bytes                                 = 0;
+  std::vector<cucascade::memory::memory_space*> host_spaces;
+  std::size_t copy_chunk_bytes = 0;
   if (staging_bytes) {
     const auto ctx   = _client_ctx.registered_state->Get<duckdb::SiriusContext>("sirius_state");
     copy_chunk_bytes = ctx->get_config().get_downgrade_executor_config().copy_chunk_bytes;
@@ -179,20 +180,17 @@ void sirius_physical_materialized_collector::sink_with_reservation(
       if (!required || reservation->size() < *required) { reservation.reset(); }
     }
     if (!reservation) {
-      auto host_spaces = cucascade::memory::any_memory_space_in_tier{Tier::HOST}.get_candidates(
+      host_spaces = cucascade::memory::any_memory_space_in_tier{Tier::HOST}.get_candidates(
         ctx->get_memory_manager());
+      std::erase_if(host_spaces,
+                    [](const auto* space) { return memory::host_staging_block_size(*space) == 0; });
       if (host_spaces.empty()) {
         throw internal_exception(
-          "[GPUPhysicalMaterializedCollector] No HOST memory space available for result "
+          "[GPUPhysicalMaterializedCollector] No usable HOST memory space available for result "
           "collection");
       }
       reservation = memory::try_reserve_host(host_spaces, *staging_bytes);
       if (!reservation) {
-        // Prefer the pool with the most available memory for the unreserved copy.
-        unreserved_host_space =
-          *std::max_element(host_spaces.begin(), host_spaces.end(), [](auto* a, auto* b) {
-            return a->get_available_memory() < b->get_available_memory();
-          });
         SIRIUS_LOG_WARN(
           "sirius_physical_materialized_collector: HOST reservation failed for {} staging bytes. "
           "Proceeding without a reservation.",
@@ -204,7 +202,7 @@ void sirius_physical_materialized_collector::sink_with_reservation(
   auto local_collection =
     duckdb::make_uniq<duckdb::ColumnDataCollection>(_client_ctx, result_column_types);
   duckdb::ColumnDataAppendState append_state;
-  local_collection->InitializeAppend(append_state);
+  bool append_initialized = false;
 
   for (const auto& ro : inputs) {
     auto const* data = ro.get_data();
@@ -214,20 +212,29 @@ void sirius_physical_materialized_collector::sink_with_reservation(
     if (data->get_current_tier() == Tier::GPU) {
       auto next_batch_id = sirius::get_next_batch_id();
       auto probe = telemetry::quent_data_batch_probe::create(batch_telemetry(), next_batch_id);
-      auto result_batch =
-        reservation
-          ? cucascade::data_batch::make(
-              next_batch_id,
-              spill::copy_gpu_to_host(data->cast<cucascade::gpu_table_representation>(),
-                                      *reservation,
-                                      stream,
-                                      copy_chunk_bytes),
-              std::move(probe))
-          : ro.clone_to<cucascade::host_data_representation>(sirius::converter_registry::get(),
-                                                             next_batch_id,
-                                                             unreserved_host_space,
-                                                             stream,
-                                                             std::move(probe));
+      std::shared_ptr<cucascade::data_batch> result_batch;
+      if (reservation) {
+        result_batch = cucascade::data_batch::make(
+          next_batch_id,
+          spill::copy_gpu_to_host(data->cast<cucascade::gpu_table_representation>(),
+                                  *reservation,
+                                  stream,
+                                  copy_chunk_bytes),
+          std::move(probe));
+      } else {
+        // Unreserved capacity can change between copies.
+        const auto* host_space     = host_spaces.front();
+        std::size_t most_available = 0;
+        for (const auto* candidate : host_spaces) {
+          const auto available = candidate->get_available_memory();
+          if (available > most_available) {
+            host_space     = candidate;
+            most_available = available;
+          }
+        }
+        result_batch = ro.clone_to<cucascade::host_data_representation>(
+          sirius::converter_registry::get(), next_batch_id, host_space, stream, std::move(probe));
+      }
       result_ro = result_batch->to_read_only();
       data      = result_ro->get_data();
     } else if (data->get_current_tier() != cucascade::memory::Tier::HOST) {
@@ -257,6 +264,10 @@ void sirius_physical_materialized_collector::sink_with_reservation(
     while (true) {
       duckdb::DataChunk chunk;
       if (!chunk_reader.get_next_chunk(chunk)) { break; }
+      if (!append_initialized) {
+        local_collection->InitializeAppend(append_state);
+        append_initialized = true;
+      }
       local_collection->Append(append_state, chunk);
     }
   }

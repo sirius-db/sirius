@@ -27,6 +27,19 @@
 namespace sirius::memory {
 
 /**
+ * @brief Get a HOST space's block size for result staging.
+ *
+ * @param space Candidate memory space
+ * @return Block size, or zero if the space has no usable HOST resource
+ */
+[[nodiscard]] inline std::size_t host_staging_block_size(
+  const cucascade::memory::memory_space& space)
+{
+  const auto* resource = space.get_memory_resource_of<cucascade::memory::Tier::HOST>();
+  return resource ? resource->get_block_size() : 0;
+}
+
+/**
  * @brief Round a HOST staging size to the memory space's reservation granularity.
  *
  * @param space Candidate memory space
@@ -36,9 +49,8 @@ namespace sirius::memory {
 [[nodiscard]] inline std::optional<std::size_t> host_reservation_size(
   const cucascade::memory::memory_space& space, std::size_t bytes)
 {
-  const auto* resource = space.get_memory_resource_of<cucascade::memory::Tier::HOST>();
-  if (!resource) { return std::nullopt; }
-  const auto block  = resource->get_block_size();
+  const auto block = host_staging_block_size(space);
+  if (block == 0) { return std::nullopt; }
   const auto blocks = bytes / block + static_cast<std::size_t>(bytes % block != 0);
   if (blocks > space.get_max_memory() / block) { return std::nullopt; }
   return blocks * block;
