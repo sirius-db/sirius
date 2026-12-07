@@ -38,7 +38,6 @@
 #include <cuda_runtime_api.h>
 
 #include <catch.hpp>
-#include <helper/bitmask_buffer.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -63,10 +62,10 @@ inline void upload_column_buffer(void* device,
 }
 
 // Build the column buffers on the host and copy each buffer to the device once.
-inline sirius::bitmask_buffer make_mask_from_valids(std::vector<bool> const& valids,
-                                                    cudf::size_type& null_count,
-                                                    ::cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+inline auto make_mask_from_valids(std::vector<bool> const& valids,
+                                  cudf::size_type& null_count,
+                                  ::cuda::stream_ref stream,
+                                  rmm::device_async_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(valids.size());
   // cuDF reads masks in 64-byte padded units, so the buffer must have the padded allocation size.

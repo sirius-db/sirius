@@ -115,7 +115,6 @@
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <expression_evaluator/expression_evaluator_strategy.hpp>
 #include <expression_evaluator/nvrtc/supportability.hpp>
-#include <helper/bitmask_buffer.hpp>
 #include <helper/logical_type.hpp>
 
 #include <algorithm>
@@ -307,10 +306,10 @@ struct bench_input {
   std::vector<std::size_t> column_bytes;
 };
 
-sirius::bitmask_buffer upload_mask(std::vector<bool> const& valids,
-                                   ::cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr,
-                                   cudf::size_type& null_count)
+auto upload_mask(std::vector<bool> const& valids,
+                 ::cuda::stream_ref stream,
+                 rmm::device_async_resource_ref mr,
+                 cudf::size_type& null_count)
 {
   auto const n = static_cast<cudf::size_type>(valids.size());
   // cuDF requires null masks padded to a 64-byte multiple, not just to whole words.
