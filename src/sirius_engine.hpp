@@ -71,11 +71,10 @@ class sirius_engine {
   struct execution_inputs {
     duckdb::SiriusContext& runtime;
     std::shared_ptr<const operator_params> operator_options;
-    std::function<bool()> interrupted;
     bool fuse_merges = true;
     bool meld_units  = false;
   };
-  /// runtime and captured host state must outlive the engine and its scan callbacks.
+  /// Execute on the named window, using its interruption source. The runtime outlives the engine.
   sirius_engine(query_id_t query_id,
                 execution_inputs inputs,
                 const std::optional<std::string>& query_label   = std::nullopt,

@@ -87,13 +87,19 @@ sirius_engine::execution_inputs inputs_for(duckdb::ClientContext& context)
   sirius_engine::execution_inputs inputs{
     runtime_for(context),
     duckdb::query_operator_options(context),
-    [&context] { return context.IsInterrupted(); },
     planner::sirius_physical_plan_generator::merge_fusion_enabled(context)};
 #ifdef SIRIUS_WITH_MELD_UNITS
   duckdb::Value meld;
   inputs.meld_units =
     context.TryGetCurrentSetting("meld_units", meld) && !meld.IsNull() && meld.GetValue<bool>();
 #endif
+  return inputs;
+}
+
+sirius_engine::execution_inputs validated_inputs(sirius_engine::execution_inputs inputs)
+{
+  if (!inputs.operator_options)
+    throw invalid_input_exception("execution requires operator options");
   return inputs;
 }
 
@@ -111,7 +117,7 @@ sirius_engine::sirius_engine(query_id_t query_id,
                              execution_inputs inputs,
                              const std::optional<std::string>& query_label,
                              const std::optional<std::string>& session_label)
-  : inputs_(std::move(inputs)),
+  : inputs_(validated_inputs(std::move(inputs))),
     query_id_(query_id),
     telemetry_context_(inputs_.runtime.get_telemetry_context()),
     query_handle_(telemetry_context_->context()
@@ -124,8 +130,6 @@ sirius_engine::sirius_engine(query_id_t query_id,
                     })
                     .into_dynamic())
 {
-  if (!inputs_.operator_options)
-    throw invalid_input_exception("execution requires operator options");
 }
 
 sirius_engine::~sirius_engine()
@@ -265,7 +269,7 @@ void sirius_engine::execute()
                                               .worker_id = telemetry_context_->worker_id().raw(),
                                               .query_id  = query_id_,
                                             },
-                                            inputs_.interrupted);
+                                            completion_handler_->interrupted);
       // create_query stamped the scheduler priorities the spill order reads, and no task has
       // been dispatched yet.
       if (auto repo_manager = inputs_.runtime.get_data_repository_manager(query_id_)) {
@@ -284,7 +288,7 @@ void sirius_engine::execute()
   }
   try {
     inputs_.runtime.get_scan_manager().await_query_completion(query_id_, future, [this] {
-      if (inputs_.interrupted && inputs_.interrupted()) return true;
+      if (completion_handler_->interrupted && completion_handler_->interrupted()) return true;
       if (inputs_.runtime.get_runtime_health() ==
           duckdb::SiriusContext::runtime_health::UNAVAILABLE)
         inputs_.runtime.throw_runtime_unavailable();

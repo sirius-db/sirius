@@ -719,26 +719,21 @@ class SiriusContext : public ClientContextState {
    * runtime UNAVAILABLE if that fails, and always releases the slot.
    *
    * Permit ownership is transferable; release is exactly-once by construction.
-   * DuckDB's QueryEnd delivery
-   * (unreliable for abandoned results) plays no part in slot ownership.
    */
   class ExecutionWindow {
    public:
-    enum class lease_release_state : uint8_t {
-      not_entered,
-      released,
-      begin_failed,
-      cleanup_failed
-    };
+    enum class lease_release_state : uint8_t { not_entered, released, cleanup_failed };
     struct lease_release_result {
       lease_release_state state = lease_release_state::not_entered;
       std::size_t keys_released = 0;
     };
 
-    /// Opens one synchronous query on an initialized runtime. The owner must outlive the window.
+    /// Opens one independently admitted query. The runtime and callback captures must outlive
+    /// retirement. Admission, execution and scan workers can poll the callback on different
+    /// threads, including concurrently. Use a thread-safe, nonblocking, nonthrowing predicate.
     ExecutionWindow(SiriusContext& runtime,
                     std::string_view label,
-                    const std::function<bool()>& interrupted = {});
+                    std::function<bool()> interrupted = {});
     ~ExecutionWindow() noexcept;
     ExecutionWindow(const ExecutionWindow&)            = delete;
     ExecutionWindow& operator=(const ExecutionWindow&) = delete;
@@ -775,7 +770,7 @@ class SiriusContext : public ClientContextState {
     friend class StandaloneQueryScope;
     ExecutionWindow(SiriusContext& ctx, sirius::exec::query_admission::permit permit);
     template <class BindHost>
-    void open(std::string_view label, BindHost bind_host);
+    void open(std::string_view label, uint64_t planned_distributed_query, BindHost bind_host);
     enum class scope_state : uint8_t { OPENING, ACTIVE, FINISHED, FAILED };
     /// Best-effort window begin/end log line — never throws.
     void log_window_event(char const* event, char const* outcome) const noexcept;
@@ -797,7 +792,8 @@ class SiriusContext : public ClientContextState {
     std::shared_ptr<sirius::pipeline::completion_handler> completion_;
   };
 
-  /// DuckDB adapter for a single execution window. Existing callers keep their lease verdicts.
+  /// DuckDB adapter for a single execution window. The scope owns admission independently of
+  /// DuckDB QueryEnd delivery, including when a result is abandoned.
   class StandaloneQueryScope : private ExecutionWindow {
    public:
     StandaloneQueryScope(
@@ -1078,8 +1074,8 @@ class SiriusContext : public ClientContextState {
   /// Release creator state, plan, repositories and scan providers after work retirement.
   /// A failure stops release; remaining owners stay registered for the shutdown backstop.
   std::size_t release_query_state(sirius::query_id_t query_id, bool inject_failure);
-  /// noexcept variant for the StandaloneQueryScope destructor backstop: one
-  /// attempt; on failure marks the runtime UNAVAILABLE.
+  /// Roll back a partially opened lifecycle gate or retire an unfinished active window.
+  /// Attempts mandatory cleanup once and marks the runtime unavailable on failure.
   void run_mandatory_cleanup_backstop(sirius::query_id_t query_id,
                                       std::string_view end_tag) noexcept;
 

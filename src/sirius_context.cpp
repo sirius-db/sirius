@@ -776,13 +776,15 @@ SiriusContext::ExecutionWindow::ExecutionWindow(SiriusContext& ctx,
 
 SiriusContext::ExecutionWindow::ExecutionWindow(SiriusContext& runtime,
                                                 std::string_view label,
-                                                const std::function<bool()>& interrupted)
-  : ExecutionWindow(
-      runtime,
-      runtime.acquire_window_permit(sirius::exec::query_admission::access::query, interrupted))
+                                                std::function<bool()> interrupted)
+  : ExecutionWindow(runtime, [&] {
+      runtime.throw_if_not_initialized();
+      return runtime.acquire_window_permit(sirius::exec::query_admission::access::query,
+                                           interrupted);
+    }())
 {
-  runtime.throw_if_not_initialized();
-  open(label, [] {});
+  completion_->interrupted = std::move(interrupted);
+  open(label, 0, [] {});
 }
 
 SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
@@ -815,7 +817,9 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   if (completion_->injections) ctx.record_certification_budget(false, false, 10);
   completion_->non_rollbackable_state =
     completion_->injections && completion_->injections->non_rollbackable_state;
-  open(window_label, [&] {
+  completion_->interrupted = [&context] { return context.IsInterrupted(); };
+  auto const planned = connection ? std::exchange(connection->planned_distributed_query, 0) : 0;
+  open(window_label, planned, [&] {
     auto const id      = sirius::value_of(window_id_);
     detach_connection_ = [&ctx, id, connection]() noexcept {
       {
@@ -831,9 +835,6 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
     if (connection) {
       connection->execution_window_active = true;
       connection->active_window           = id;
-      if (auto planned = std::exchange(connection->planned_distributed_query, 0)) {
-        if (auto* session = ctx.distributed()) session->tie(id, planned);
-      }
     }
     {
       std::lock_guard lock(ctx.window_completions_mutex_);
@@ -848,7 +849,9 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
 }
 
 template <class BindHost>
-void SiriusContext::ExecutionWindow::open(std::string_view label, BindHost bind_host)
+void SiriusContext::ExecutionWindow::open(std::string_view label,
+                                          uint64_t planned_distributed_query,
+                                          BindHost bind_host)
 {
   std::snprintf(begin_tag_,
                 sizeof(begin_tag_),
@@ -868,16 +871,32 @@ void SiriusContext::ExecutionWindow::open(std::string_view label, BindHost bind_
   log_window_event("begin", "-");
   bool gate_open = false;
   try {
-    bind_host();
+    // Preserve peer notification even if this window refuses to start.
+    if (planned_distributed_query) {
+      if (auto* session = ctx_.distributed())
+        session->tie(sirius::value_of(window_id_), planned_distributed_query);
+    }
+    auto check_health = [&] {
+      if (ctx_.get_runtime_health() == runtime_health::UNAVAILABLE)
+        ctx_.throw_runtime_unavailable();
+    };
+    check_health();
+    try {
+      bind_host();
+    } catch (...) {
+      // A concurrent health failure before engine registration must reach DuckDB's fallback.
+      check_health();
+      throw;
+    }
     {
       std::lock_guard lock(ctx_.window_completions_mutex_);
       ctx_.window_completions_.emplace(sirius::value_of(window_id_), completion_);
     }
-    if (ctx_.get_runtime_health() == runtime_health::UNAVAILABLE) ctx_.throw_runtime_unavailable();
     sirius::log::log_noexcept([&] {
       ctx_.log_pool_stats(begin_tag_);
       SIRIUS_LOG_INFO("QueryBegin: {}", label);
     });
+    check_health();
     // A refusal while opening the gate owns no per-query resources.
     try {
       ctx_.query_lifecycle_.open_query(window_id_);
@@ -958,7 +977,7 @@ SiriusContext::ExecutionWindow::~ExecutionWindow() noexcept
     release();
     state_ = scope_state::FAILED;
   }
-  // A delegating constructor may have attached the host before begin failed.
+  // The DuckDB adapter may have attached its connection before open() threw.
   if (state_ == scope_state::OPENING) release();
   if (auto* session = ctx_.distributed()) { session->forget_window(sirius::value_of(window_id_)); }
   std::lock_guard lock(ctx_.window_completions_mutex_);
