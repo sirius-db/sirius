@@ -87,6 +87,7 @@ std::optional<OpId> op_id_from_name(std::string const& name)
   }
 
   if (name == kBitpackGcdName) return OpId::Bitpack;
+  if (name == kDictionaryLowcardName) return OpId::Dictionary;
 
   // Parameterised suffix families sharing a bare-name entry above.
   if (after_prefix(name, "bitcomp")) return OpId::Bitcomp;
@@ -160,7 +161,9 @@ std::unique_ptr<compressor> make_compressor(std::string const& name)
   switch (*id) {
     case OpId::Unknown: return nullptr;
     case OpId::Identity: return std::make_unique<identity_compressor>();
-    case OpId::Dictionary: return std::make_unique<dictionary_compressor>();
+    case OpId::Dictionary:
+      return std::make_unique<dictionary_compressor>(
+        /*assume_low_cardinality=*/name == kDictionaryLowcardName);
     case OpId::StrSplit: return std::make_unique<str_split_compressor>();
     case OpId::Alp: return std::make_unique<alp_compressor>();
     case OpId::AlpRd: return std::make_unique<alp_rd_compressor>();
