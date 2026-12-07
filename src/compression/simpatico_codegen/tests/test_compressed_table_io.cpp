@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Tests for write_compressed_table / read_compressed_table (.hpln v14).
+// Tests for write_compressed_table / read_compressed_table (.hpln).
 //
 // Each test_* function throws std::runtime_error on failure; main() catches and
 // reports.  Tests are intentionally independent so a failure in one does not
