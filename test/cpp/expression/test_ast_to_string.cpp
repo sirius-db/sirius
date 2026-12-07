@@ -470,6 +470,15 @@ TEST_CASE("ast to_string - aggregates", "[ast][to_string]")
     {sirius::ast::sort_direction::ascending, sirius::ast::null_placement::last}};
   CHECK(node{aggregate{sirius::aggregate_id::list, refs(3), bigint, false, std::move(order), false}}
           .to_string() == "list(#0 ORDER BY #1 DESC NULLS FIRST, #2 ASC NULLS LAST)");
+
+  CHECK(
+    node{aggregate{sirius::aggregate_id::first, refs(2), bigint, false, {}, true}}.to_string() ==
+    "\"first\"(#0) FILTER (WHERE #1)");
+  std::vector<order_modifier> first_order{
+    {sirius::ast::sort_direction::ascending, sirius::ast::null_placement::last}};
+  CHECK(node{aggregate{
+               sirius::aggregate_id::first, refs(3), bigint, false, std::move(first_order), true}}
+          .to_string() == "\"first\"(#0 ORDER BY #1 ASC NULLS LAST) FILTER (WHERE #2)");
 }
 
 TEST_CASE("ast to_string - deep nesting", "[ast][to_string]")
