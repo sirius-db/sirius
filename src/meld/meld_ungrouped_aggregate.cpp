@@ -43,6 +43,11 @@ meld_ungrouped_aggregate::meld_ungrouped_aggregate(
 
 std::string meld_ungrouped_aggregate::get_name() const { return "MELD_UNGROUPED_AGGREGATE"; }
 
+std::optional<quent::DynamicAttributes> meld_ungrouped_aggregate::telemetry_attributes() const
+{
+  return _unit->telemetry_attributes();
+}
+
 std::unique_ptr<op::operator_data> meld_ungrouped_aggregate::execute(
   const op::operator_data& input_data, ::cuda::stream_ref stream)
 {

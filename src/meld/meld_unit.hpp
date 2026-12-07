@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "telemetry-bridge/gen/quent.hpp"
+
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -24,6 +26,7 @@
 
 #include <cuda/stream>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -51,18 +54,27 @@ class meld_unit {
                                           std::vector<std::string> column_names,
                                           std::string& why);
 
-  /// The types of the answer's columns, one row of them per batch for an ungrouped aggregate.
+  /// The types of the answer's columns: per batch, a row per group, or one for an ungrouped
+  /// aggregate.
   [[nodiscard]] std::vector<cudf::data_type> const& answer_types() const { return _answer_types; }
 
   [[nodiscard]] std::string const& plan() const { return _plan; }
+
+  /// How long check() took to compile the plan and run it over no rows.
+  [[nodiscard]] std::chrono::nanoseconds check_time() const { return _check_time; }
+
+  /// The plan and check_time(), for the Quent declaration of the pipeline the unit runs in.
+  [[nodiscard]] quent::DynamicAttributes telemetry_attributes() const;
 
   /**
    * @brief Runs the plan over @p batch, which Meld reads where it is, on the current device.
    *
    * Synchronizes @p stream first, since Meld runs on a stream of its own. The device memory Meld
-   * takes for the run comes from @p mr, and is given back by the time the call returns. The answer
-   * comes back from Meld on the host and is copied to a table allocated from @p mr too. Throws
-   * sirius::internal_exception when Meld fails.
+   * takes for the run comes from @p mr, and is given back by the time the call returns. Meld
+   * leaves a grouped answer on the GPU, its groups packed there, and copies over the one row an
+   * ungrouped aggregate folds to on the host; either is copied into a table allocated from @p mr.
+   * Throws the rmm::out_of_memory @p mr threw when Meld runs out of memory, and
+   * sirius::internal_exception otherwise.
    */
   [[nodiscard]] std::unique_ptr<cudf::table> run(cudf::table_view const& batch,
                                                  ::cuda::stream_ref stream,
@@ -71,19 +83,29 @@ class meld_unit {
   /// How many batches every unit in this process has run over.
   static std::uint64_t batches_run();
 
+  /// How many batches' answers Meld left on the GPU, rather than working them out on the host
+  /// and copying them there, for every unit in this process.
+  static std::uint64_t answers_left_on_device();
+
+  /// How many rows every unit in this process has answered with, over every batch.
+  static std::uint64_t rows_answered();
+
  private:
   meld_unit(std::string plan,
             std::vector<std::string> column_names,
-            std::vector<cudf::data_type> answer_types)
+            std::vector<cudf::data_type> answer_types,
+            std::chrono::nanoseconds check_time)
     : _plan(std::move(plan)),
       _column_names(std::move(column_names)),
-      _answer_types(std::move(answer_types))
+      _answer_types(std::move(answer_types)),
+      _check_time(check_time)
   {
   }
 
   std::string _plan;
   std::vector<std::string> _column_names;
   std::vector<cudf::data_type> _answer_types;
+  std::chrono::nanoseconds _check_time;
 };
 
 }  // namespace sirius::meld

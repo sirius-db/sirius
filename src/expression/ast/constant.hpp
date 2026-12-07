@@ -21,6 +21,7 @@
 #include "helper/logical_type.hpp"  // sirius::logical_type
 
 // standard library
+#include <string>
 #include <utility>
 
 namespace sirius::ast {
@@ -44,6 +45,8 @@ struct constant {
   [[nodiscard]] sirius::logical_type const& return_type() const noexcept { return return_type_; }
 
   std::size_t cudf_ast_op_count() const;
+  /// Display text shaped like DuckDB's Expression::ToString.
+  [[nodiscard]] std::string to_string() const;
 
  private:
   sirius::logical_type return_type_;

@@ -191,6 +191,13 @@ std::unique_ptr<node> translate_cast(duckdb::BoundFunctionExpression const& expr
     return nullptr;
   }
 
+  // DuckDB has no cast from TIMESTAMP_NS to TIMESTAMP_S: CAST raises and TRY_CAST returns NULL
+  // for every row.
+  if (source_type.id() == duckdb::LogicalTypeId::TIMESTAMP_NS &&
+      target_type.id() == duckdb::LogicalTypeId::TIMESTAMP_SEC) {
+    return nullptr;
+  }
+
   // cuDF casts can wrap where DuckDB CAST throws or TRY_CAST returns NULL. Reject
   // unsigned integer casts unless the target carrier fits the full source domain.
   // HUGEINT is DECIMAL128 on the GPU (127 value bits); UHUGEINT still uses UINT64.
@@ -250,14 +257,6 @@ std::unique_ptr<node> translate_cast(duckdb::BoundFunctionExpression const& expr
     /*target_type=*/sirius::from_duckdb(target_type),
     /*try_cast=*/duckdb::BoundCastExpression::IsTryCast(expr),
   });
-}
-
-std::optional<int64_t> bigint_constant(duckdb::Expression const& expr)
-{
-  if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) { return std::nullopt; }
-  auto const& value = expr.Cast<duckdb::BoundConstantExpression>().GetValue();
-  if (value.IsNull() || value.type().id() != duckdb::LogicalTypeId::BIGINT) { return std::nullopt; }
-  return value.GetValue<int64_t>();
 }
 
 std::optional<int64_t> integer_index_constant(duckdb::Expression const& expr)
@@ -655,6 +654,14 @@ std::optional<order_modifier> order_modifier_from_duckdb(duckdb::BoundOrderByNod
     default: return std::nullopt;
   }
   return modifier;
+}
+
+std::optional<int64_t> bigint_constant(duckdb::Expression const& expr)
+{
+  if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) { return std::nullopt; }
+  auto const& value = expr.Cast<duckdb::BoundConstantExpression>().GetValue();
+  if (value.IsNull() || value.type().id() != duckdb::LogicalTypeId::BIGINT) { return std::nullopt; }
+  return value.GetValue<int64_t>();
 }
 
 }  // namespace sirius::ast

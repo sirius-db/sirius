@@ -24,6 +24,7 @@
 // standard library
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace sirius::ast {
@@ -79,6 +80,8 @@ class function_call {
 
   [[nodiscard]] std::optional<date_arithmetic_operation> date_operation() const;
   [[nodiscard]] std::size_t cudf_ast_op_count() const;
+  /// Display text shaped like DuckDB's Expression::ToString.
+  [[nodiscard]] std::string to_string() const;
 
  private:
   sirius::function_id function_;
