@@ -47,6 +47,12 @@ struct layout {
   std::vector<std::vector<key_row>> keys;
 };
 
+struct layout_options {
+  bool upstream_finished          = true;
+  bool split_equal_keys           = false;
+  std::size_t max_sample_key_rows = 0;
+};
+
 class mock_pipeline : public pipeline::sirius_pipeline {
  public:
   explicit mock_pipeline(bool finished)
@@ -130,15 +136,14 @@ inline void keep_key_rows(op::sirius_physical_sort_sample& sample,
 
 //! Runs @p batches through SORT_KEY_SAMPLE, SORT_SAMPLE, SORT_PARTITION and MERGE_SORT as the
 //! pipelines do: each batch gives its key rows and is pushed in turn, and every task that is ready
-//! runs before the next batch arrives. The input ends, if @p upstream_finished, only after the
-//! last batch. @p max_sample_key_rows of 0 keeps the operator's cap.
+//! runs before the next batch arrives. With options.upstream_finished, the input ends only after
+//! the last batch. options.max_sample_key_rows of 0 keeps the operator's cap.
 inline layout run_layout(std::vector<std::shared_ptr<cucascade::data_batch>> const& batches,
                          duckdb::vector<duckdb::BoundOrderByNode> const& orders,
                          std::uint64_t sort_sample_bytes,
                          std::uint64_t max_partition_bytes,
                          std::size_t estimated_cardinality,
-                         bool upstream_finished,
-                         std::size_t max_sample_key_rows = 0)
+                         layout_options options = {})
 {
   if (batches.empty()) { throw std::runtime_error("Sort-range test needs input"); }
   auto table = sirius::get_cudf_table_view(*batches.front());
@@ -148,8 +153,15 @@ inline layout run_layout(std::vector<std::shared_ptr<cucascade::data_batch>> con
   }
   auto types = sirius::from_duckdb_vec(duck_types);
   op::sirius_physical_sort_sample sample(
-    types, op::copy_orders(orders), estimated_cardinality, sort_sample_bytes, max_partition_bytes);
-  if (max_sample_key_rows != 0) { sample.set_max_sample_key_rows(max_sample_key_rows); }
+    types,
+    op::copy_orders(orders),
+    estimated_cardinality,
+    options.split_equal_keys ? op::split_equal_keys::yes : op::split_equal_keys::no,
+    sort_sample_bytes,
+    max_partition_bytes);
+  if (options.max_sample_key_rows != 0) {
+    sample.set_max_sample_key_rows(options.max_sample_key_rows);
+  }
   op::sirius_physical_sort_key_sample key_sample(
     types, op::copy_orders(orders), estimated_cardinality, sample.key_sample());
   op::sirius_physical_sort_partition partition(
@@ -182,7 +194,7 @@ inline layout run_layout(std::vector<std::shared_ptr<cucascade::data_batch>> con
     input_repo.add_data_batch(batch, 0);
     run_ready_tasks();
   }
-  source->set_finished(upstream_finished);
+  source->set_finished(options.upstream_finished);
   run_ready_tasks();
   layout result;
   result.input_batches = sample.get_input_batch_count();

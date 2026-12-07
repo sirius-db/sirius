@@ -676,7 +676,7 @@ TEST_CASE("dynamic-filter Bloom budget always follows resolved scan size",
                     Catch::Matchers::ContainsSubstring("always 4x scan_task_batch_size"));
 }
 
-TEST_CASE("resolved startup CPUs preserve the rank boundary across pinned callers",
+TEST_CASE("resolved startup CPUs preserve the process boundary across pinned callers",
           "[context_config][startup_affinity]")
 {
   auto baseline = cucascade::memory::discover_cpu_constraints().allowed_cpus;
@@ -736,5 +736,5 @@ TEST_CASE("explicit pool CPUs may narrow but never expand the startup boundary",
   root["sirius"]["executor"]["scan_manager"]["cpu_affinity"] = YAML::Node(YAML::NodeType::Sequence);
   root["sirius"]["executor"]["scan_manager"]["cpu_affinity"].push_back(outside);
   CHECK_THROWS_WITH(sirius::parsed_sirius_config::from_node(root).resolve({}, probe),
-                    Catch::Matchers::ContainsSubstring("rank boundary"));
+                    Catch::Matchers::ContainsSubstring("process boundary"));
 }

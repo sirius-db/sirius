@@ -183,6 +183,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     test/cpp/scan/test_arrow_discard_fault.cpp
     test/cpp/compression/test_compressed_cross_gpu_fault.cpp
     test/cpp/scan_manager/test_memory_prefetcher_health.cpp
+    test/cpp/expression_evaluator/test_nvrtc_lifetime_fault.cpp
     test/cpp/operator/test_dynamic_filter_accumulation_fault.cpp
     test/cpp/utils/cuda_status_fault.cpp
     src/sirius_extension_entry.cpp
@@ -211,6 +212,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "LINKER:--wrap=cudaMemcpyAsync"
     "LINKER:--wrap=cudaMemcpyBatchAsync"
     "LINKER:--wrap=cudaStreamSynchronize"
+    "LINKER:--wrap=cuLaunchKernel"
     "LINKER:--wrap=_ZN9cucascade6memory21exclusive_stream_pool14acquire_streamENS1_21stream_acquire_policyE"
     "LINKER:--wrap=cudaMemcpyPeerAsync"
     "LINKER:--wrap=_ZNK6sirius4cuda17device_copy_batch7enqueueEN4cuda3__410stream_refE"
@@ -259,6 +261,59 @@ target_compile_definitions(
     $<BUILD_INTERFACE:SIRIUS_DEFAULT_LOG_DIR="${CMAKE_BINARY_DIR}/log">
     $<BUILD_INTERFACE:SIRIUS_UNITTEST_LOG_DIR="${CMAKE_CURRENT_BINARY_DIR}/test/cpp/log">
     $<BUILD_INTERFACE:SIRIUS_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}">)
+
+# -----------------------------------------------------------------------------
+# sirius_distributed_unittest — the tests a change to distributed execution is
+# checked with, as a binary of their own: a header edit then compiles about 60
+# test objects and not all of sirius_unittest. A test file joins when one of its
+# cases carries one of the tags below; the first five files are what they share.
+# -----------------------------------------------------------------------------
+set(_distributed_test_sources
+    test/cpp/unittest.cpp test/cpp/utils/pipeline_conversion_test_utils.cpp
+    test/cpp/utils/s3_backend.cpp test/cpp/utils/sirius_test_env.cpp
+    test/cpp/utils/utils.cpp)
+foreach(_source IN LISTS TEST_SOURCES)
+  file(
+    STRINGS ${PROJECT_SOURCE_DIR}/${_source} _tagged
+    LIMIT_COUNT 1
+    REGEX "\\[(topology_config|config|exchange|planner)\\]")
+  if(_tagged)
+    list(APPEND _distributed_test_sources ${_source})
+  endif()
+endforeach()
+list(REMOVE_DUPLICATES _distributed_test_sources)
+add_executable(
+  sirius_distributed_unittest EXCLUDE_FROM_ALL
+  ${_distributed_test_sources}
+  src/sirius_extension_entry.cpp
+  test/cpp/utils/sirius_extension_loader.cpp
+  $<TARGET_OBJECTS:sirius_public_api_test>
+  $<TARGET_OBJECTS:sirius_connector_registry_test>
+  $<TARGET_OBJECTS:sirius_pin_table_test>)
+target_include_directories(
+  sirius_distributed_unittest
+  PRIVATE $<TARGET_PROPERTY:sirius_unittest,INCLUDE_DIRECTORIES>)
+target_compile_definitions(
+  sirius_distributed_unittest
+  PRIVATE $<TARGET_PROPERTY:sirius_unittest,COMPILE_DEFINITIONS>)
+target_link_libraries(
+  sirius_distributed_unittest
+  PRIVATE sirius_core duckdb_static ZLIB::ZLIB Catch2::Catch2
+          ${SIRIUS_CURL_TARGET} ${CMAKE_DL_LIBS})
+sirius_link_duckdb_extensions(sirius_distributed_unittest PRIVATE)
+target_link_options(sirius_distributed_unittest PRIVATE
+                    $<TARGET_PROPERTY:sirius_unittest,LINK_OPTIONS>)
+set_target_properties(
+  sirius_distributed_unittest
+  PROPERTIES ENABLE_EXPORTS ON
+             CXX_SCAN_FOR_MODULES OFF
+             CXX_STANDARD 20
+             CXX_STANDARD_REQUIRED ON
+             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
+if(VCPKG_BUILD)
+  set_target_properties(sirius_distributed_unittest
+                        PROPERTIES NO_SYSTEM_FROM_IMPORTED ON)
+endif()
 
 # -----------------------------------------------------------------------------
 # test/io/parquet_benchmark — standalone benchmark binary for
@@ -592,14 +647,13 @@ set_target_properties(sirius_cpp_plan_test PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_include_directories(sirius_cpp_plan_test PRIVATE include)
 target_link_libraries(sirius_cpp_plan_test PRIVATE Catch2::Catch2)
 
-add_executable(sirius_plan_unittest test/cpp/plan/test_c_api_plan.cpp
-                                    src/c_api/plan.cpp src/c_api/error.cpp)
+add_executable(sirius_plan_unittest test/cpp/plan/test_c_api_plan.cpp)
 target_sources(sirius_plan_unittest
                PRIVATE $<TARGET_OBJECTS:sirius_cpp_plan_test>)
 target_include_directories(sirius_plan_unittest PRIVATE include src)
 target_link_libraries(
   sirius_plan_unittest PRIVATE Catch2::Catch2WithMain Threads::Threads
-                               absl::strings utf8proc::utf8proc)
+                               sirius_plan_builder)
 set_target_properties(
   sirius_plan_unittest
   PROPERTIES CXX_STANDARD 20
@@ -609,11 +663,9 @@ set_target_properties(
 
 # Cargo links by library name. Isolate the host-only plan ABI from the engine.
 add_library(sirius_rust_plan_test_library SHARED EXCLUDE_FROM_ALL
-            src/c_api/plan.cpp src/c_api/error.cpp)
-target_compile_features(sirius_rust_plan_test_library PRIVATE cxx_std_20)
-target_include_directories(sirius_rust_plan_test_library PRIVATE include src)
-target_link_libraries(sirius_rust_plan_test_library PRIVATE absl::strings
-                                                            utf8proc::utf8proc)
+            $<TARGET_OBJECTS:sirius_plan_builder>)
+target_link_libraries(sirius_rust_plan_test_library
+                      PRIVATE ${SIRIUS_PLAN_BUILDER_LIBRARIES})
 set_target_properties(
   sirius_rust_plan_test_library
   PROPERTIES CXX_SCAN_FOR_MODULES OFF
@@ -633,3 +685,40 @@ target_include_directories(
                                       ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp)
 target_link_libraries(sirius_parquet_session_test PRIVATE Catch2::Catch2WithMain
                                                           pthread)
+
+# Compiles the embedded NVRTC device runtime with NVRTC and the generated
+# kernels' options. NVRTC needs no CUDA driver.
+set(_nvrtc_optional_fragment_names)
+foreach(_fragment IN LISTS _nvrtc_device_runtime_optional_fragments)
+  get_filename_component(_name "${_fragment}" NAME_WE)
+  list(APPEND _nvrtc_optional_fragment_names "${_name}")
+endforeach()
+list(JOIN _nvrtc_optional_fragment_names "," _nvrtc_optional_fragment_names)
+add_executable(
+  sirius_nvrtc_device_runtime_test
+  "${_nvrtc_device_runtime_out}"
+  test/cpp/expression_evaluator/test_nvrtc_device_runtime_compile.cpp)
+add_dependencies(sirius_nvrtc_device_runtime_test
+                 sirius_nvrtc_device_runtime_source)
+# Built with the unit tests, which is what `make` builds.
+add_dependencies(sirius_unittest sirius_nvrtc_device_runtime_test)
+target_compile_features(sirius_nvrtc_device_runtime_test PRIVATE cxx_std_20)
+set_target_properties(
+  sirius_nvrtc_device_runtime_test
+  PROPERTIES CXX_SCAN_FOR_MODULES OFF RUNTIME_OUTPUT_DIRECTORY
+                                      "${CMAKE_CURRENT_BINARY_DIR}/test/cpp")
+target_compile_definitions(
+  sirius_nvrtc_device_runtime_test
+  PRIVATE "SIRIUS_NVRTC_OPTIONAL_FRAGMENTS=${_nvrtc_optional_fragment_names}")
+target_include_directories(
+  sirius_nvrtc_device_runtime_test
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/compression/simpatico_codegen/src)
+if(TARGET nvrtc::nvrtc_static)
+  target_link_libraries(sirius_nvrtc_device_runtime_test
+                        PRIVATE nvrtc::nvrtc_static)
+else()
+  target_link_libraries(sirius_nvrtc_device_runtime_test PRIVATE CUDA::nvrtc)
+endif()
+target_link_libraries(sirius_nvrtc_device_runtime_test
+                      PRIVATE Catch2::Catch2WithMain)

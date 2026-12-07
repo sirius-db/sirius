@@ -23,6 +23,7 @@
 // scan: what a scan task reads and asks read-ahead for on each read route, and which scans ask a
 // join for a range at all.
 
+#include "cudf/parquet_metadata_compat.hpp"
 #include "sirius_context.hpp"
 
 #include <cudf/io/datasource.hpp>
@@ -142,7 +143,7 @@ cudf::io::parquet::FileMetaData footer_of_bytes(std::vector<std::uint8_t> const&
   cudf::io::parquet::experimental::hybrid_scan_reader reader(
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()),
     cudf::io::parquet_reader_options{});
-  return reader.parquet_metadata();
+  return sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
 }
 
 /// A key range on the column a read names @p name.

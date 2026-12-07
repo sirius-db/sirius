@@ -20,6 +20,7 @@ target_sources(
           scan/gpu_decode_rle.cu
           scan/gpu_decode_strings.cu
           scan/gpu_native_decode.cu
+          scan/validity_overlay.cu
           scan/strings/dict_fsst.cu
           scan/strings/dictionary.cu
           scan/strings/fsst.cu

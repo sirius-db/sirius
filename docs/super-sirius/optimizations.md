@@ -51,7 +51,7 @@ num_partitions = max(1, ceil(total_bytes / hash_partition_bytes))
 
 **Code path:** `src/op/sort_key_sample.cpp` — the kept key rows; `src/op/sirius_physical_sort_key_sample.cpp` — `execute()` keeps the key rows of each sorted batch; `src/op/sirius_physical_sort_sample.cpp` — `get_next_task_input_data()`, `get_next_task_hint()`, `execute()`; `src/planner/sirius_physical_plan_generator.cpp` — wiring `sort_sample_bytes` into SORT_SAMPLE
 
-**Config:** `sort_sample_bytes` (default: 0, all input; in a distributed plan a sort whose rows are exchanged between ranks and that is left at 0 takes one scan batch), settable via YAML and the `sort_sample_bytes` SET option
+**Config:** `sort_sample_bytes` (default: 0, all input; in a distributed plan a sort whose rows are exchanged between workers and that is left at 0 takes one scan batch), settable via YAML and the `sort_sample_bytes` SET option
 
 ### Merge Pipeline Fusion (PR #1190)
 
@@ -147,7 +147,7 @@ Two fast paths live inside the dense path. When every slot in the domain is occu
 
 **Mechanism:** a logical rewrite on the transparent path's copy of DuckDB's optimized plan, before Sirius plans it. DuckDB has made `O` a CTE and restricts `I` by a SEMI join against `SELECT DISTINCT key FROM CTE_SCAN`; the aggregate's input becomes a scan of that CTE instead, grouped by the key. The aggregate keeps its table indexes, so nothing above it changes.
 
-**When it applies:** both sides are flattened into a product of leaves filtered by the conjunction of their predicates. `I` must be the subquery's rows `S` restricted by one `S.a = key` equality, and `O` must be `S' x P` where every leaf of `S` maps to exactly one scan of the same table view (or of the same CTE) in `S'`, the predicates over `S'` alone are exactly `S`'s, and every predicate across `S'` and `P` reads `S'` only through `a`. The join key must be `a` or a column of `P` equated with it. Then the outer rows with key `k` are `S`'s rows with `a = k`, each repeated the same number of times, which leaves MIN and MAX unchanged, and AVG too when its input is an INTEGER, a BIGINT, or a DECIMAL of width 5 to 18 (a DOUBLE sum depends on the order rows are added in). Repetition also scales AVG's sum: DuckDB sums those inputs in 128 bits, which no row count can overflow, while SMALLINT and DECIMAL(1-4) sum in 64 bits and HUGEINT and DECIMAL(19-38) in 128 bits, either of which can overflow on repeated rows where the original aggregate does not. A `key IS NOT NULL` filter replaces the subquery's `=` when no join already rejects NULL keys. Anything else declines: SUM, COUNT, DISTINCT or filtered aggregates, extra filters on either side, correlation on another column, an aggregate argument the outer rows do not output, or more than one correlation key column.
+**When it applies:** both sides are flattened into a product of leaves filtered by the conjunction of their predicates. `I` must be the subquery's rows `S` restricted by one `S.a = key` equality, and `O` must be `S' x P` where every leaf of `S` maps to exactly one scan of the same table view (or of the same CTE) in `S'`, the predicates over `S'` alone are exactly `S`'s, and every predicate across `S'` and `P` reads `S'` only through `a`. The join key must be `a` or a column of `P` equated with it. Then the outer rows with key `k` are `S`'s rows with `a = k`, each repeated the same number of times, which leaves MIN and MAX unchanged, and AVG too when its input is an INTEGER, a BIGINT, or a DECIMAL of width 5 to 18 (a DOUBLE sum depends on the order rows are added in). Repetition also scales AVG's sum: DuckDB sums those inputs in 128 bits, which no row count can overflow, while SMALLINT and DECIMAL(1-4) sum in 64 bits and HUGEINT and DECIMAL(19-38) in 128 bits, either of which can overflow on repeated rows where the original aggregate does not. A `key IS NOT NULL` filter replaces the subquery's `=` when no join already rejects NULL keys. An outer-row scan may carry no optional filter (a filter DuckDB adds only to prune, TRUE for every row its query branch needs) that its subquery scan lacks: it may have removed rows the subquery needs. One only the subquery's scan carries is harmless. Anything else declines: SUM, COUNT, DISTINCT or filtered aggregates, extra filters on either side, correlation on another column, an aggregate argument the outer rows do not output, or more than one correlation key column.
 
 **Code path:**
 - `src/planner/sirius_plan_delim_aggregate_reuse.cpp` — matcher (`match_aggregate`) and the rewrite
@@ -155,6 +155,46 @@ Two fast paths live inside the dense path. When every slot in the domain is occu
 - `src/transparent/read_view_registry.cpp` — read-view validation accepts a plan that reads an identical view fewer times
 
 **Config:** `enable_delim_aggregate_reuse` (default: `true`, see [Configuration](configuration.md)).
+
+### Equal Joins Computed Once
+
+**Motivation:** TPC-H q11's `HAVING` threshold, `sum(ps_supplycost * ps_availqty) * fraction`, sums the same `partsupp ⋈ supplier ⋈ nation` join that its `GROUP BY` reads. DuckDB's common-subplan optimizer shares such a join over native tables, but not over Parquet scans, so the plan Sirius receives computes the join twice.
+
+**Mechanism:** `share_equal_joins` runs on the transparent path's copy of DuckDB's optimized plan (`sirius_optimizer_hook`), before column bindings are resolved. It runs last there, after the subquery rewrites and the partial aggregate pushdown, preceded by `convert_mark_joins`: the sharing reads the SEMI and ANTI joins MARK joins become, and converting them in the hook gives the plan `create_plan` would have converted only while no other rewrite follows. The pushdown therefore decides as it would with the sharing off, and a region it rewrote has an aggregate among its leaves, which the sharing declines. If it throws, the plan is copied again without it. Plans that do not pass the hook (`gpu_execution(...)`, external plan fragments, SQL re-planned after a fallback) are not rewritten. Under an operator with two children (SLOT), it looks below each child, through operators with one child, for the first operator with any other number of children (the join region A or B):
+
+```
+SLOT                                   CTE c
+ ├─ ...single-child operators... ─ A    ├─ A                                (the definition)
+ └─ ...single-child operators... ─ B    └─ SLOT
+                                            ├─ ...single-child operators... ─ CTE_SCAN c
+                                            └─ ...single-child operators... ─ PROJECTION
+                                                                              └─ CTE_SCAN c
+```
+
+The region that outputs every column of the other becomes the definition of a new materialized CTE around SLOT, and a read of the CTE takes its place. The other region is replaced by a read of the CTE under a projection that rebuilds its output columns in their order, so every operator above it, positional projection maps included, reads what it read before. In q11 SLOT is the join on `sum(...) > (subquery)`, the `GROUP BY` side is kept, and the subquery's side reads two of its three columns. Each removed scan reads the same view as a scan the plan keeps, which read-view validation accepts as a plan that reads an identical view fewer times.
+
+**When it applies:**
+- SLOT has two children and is not a CTE, a recursive CTE (whose parts are not searched), a delim join, or a positional join.
+- Each region is an inner join or a cross product of at least two scans, under inner joins, cross products, filters and projections only. Each scan's pushed-down filters count as predicates, except DuckDB's optional filters (such as a sparse `OR`/`IN` filter or a Top-N's dynamic filter), which it adds only to prune: an optional filter is TRUE for every row its query branch needs, so it may remove other rows. They are not compared. In the shared CTE definition, each scan keeps only the optional filters that the paired scan of the removed region also has, so a dynamic filter on one side only, or different ones on the two sides, are removed. A scan that DuckDB samples (`TABLESAMPLE`) is not a repeatable read (`flat::same_source`), so it declines.
+- The two regions hold the same rows (`flat::same_relation` in `src/planner/sirius_plan_flat_tree.cpp`): each scan of one reads the same view of the same source (`capture_bound_read_view`, selector included) as exactly one scan of the other, so a region that reads one table twice declines. Their `=` predicates between two columns put the same columns into the same equality classes, whichever equalities state them (`a = b AND b = c` matches `a = c AND b = a`), and their other predicates are the same, each matched once. A volatile predicate or column declines, and so does one that reads a floating-point zero constant other than as an operand of a comparison, since DuckDB's expression equality holds `-0.0` equal to `0.0`.
+- No predicate or column of either region can throw (`Expression::CanThrow`, such as a cast or a division). The shared definition evaluates each expression where the kept region did, while the removed region may have evaluated it at another point relative to a join that removes rows, such as after it, where a row that makes it throw never reaches it. DuckDB's projection pullup keeps such projections in place for the same reason.
+- The kept region and every leaf scan in it have cardinality estimates, and the kept region's estimated cardinality does not exceed its largest leaf scan's estimated cardinality (`estimated_cardinality <= max_leaf_scan_cardinality`), rejecting multi-row cross products and many-to-many blowups.
+- One region outputs every column of the other, the same value of the same type, and at least one column.
+
+**Limits:**
+- Pairs only: three equal joins under nested operators share one pair.
+- Regions read scans only; a region over a CTE read, an aggregate or an outer join declines. Over native tables DuckDB has usually shared the join already, as a CTE the rule then sees as such a read.
+- A COUNT over an outer join whose input holds a shared CTE read no longer becomes a fused dense count join (`DENSE_COUNT_JOIN`), which rejects inputs containing a CTE (`can_feed_dense_count_join` in `src/planner/sirius_plan_aggregate.cpp`).
+- A column of the removed region must be output by the kept one as the same column: a removed `s_suppkey` is not served by a kept `ps_suppkey`, although the join makes them equal.
+- The CTE holds the whole join output until both readers have read it, where the two joins streamed before. Memory pressure on it is handled by the downgrade executor like any other materialized CTE.
+- New table indexes are allocated from the statement's `Binder` (`binder.GenerateTableIndex()`), strictly above every index already bound in the plan (including any pre-optimizer CTE reads recorded in `delim_cte_proofs`) and leaving the binder past them for subsequent passes. The reads have no proven role, so no runtime filter is pushed through them into the shared definition.
+
+**Code path:**
+- `src/planner/equal_join_sharing.cpp` — matching (`region_root`, `region_at`, `match`) and the edit (`apply`)
+- `src/planner/sirius_plan_flat_tree.cpp` — `same_relation`, `remap_leaves`, `can_throw`
+- `src/transparent/sirius_optimizer_extension.cpp` — calls it in `sirius_optimizer_hook`; `transparent_execution_stats::equal_join_shares` counts the pairs
+
+**Config:** `enable_equal_join_sharing` (default `true`, see [Configuration](configuration.md)).
 
 ### Correlated EXISTS MIN/MAX Rewrite
 
@@ -286,7 +326,7 @@ The aggregate has a group for a key exactly when `S` has a row for it, which is 
 **When it applies:** all of the following, each of which a counterexample forced:
 - The join-back is LEFT or INNER, with one condition per key, onto an aggregate grouped exactly by the keys and reached through projections only. A `HAVING` puts a filter there, and `COUNT` keeps a SINGLE join; neither matches.
 - The delim CTE's rows are a projection of `FILTER(mark)` over the MARK join, the filter has no other predicate, and the two joins pair their keys column by column.
-- Both sides read the same rows: flattened into leaves and predicates, their scans are the same sources in the same order (`capture_bound_read_view`, selector included), their predicates are the same set, and the key is the same column.
+- Both sides read the same rows: flattened into leaves and predicates, their scans are the same sources in the same order (`capture_bound_read_view`, selector included), their predicates are the same set, and the key is the same column. Optional filters (which DuckDB adds only to prune) are not compared, but the aggregate's scan may carry none that the `EXISTS`'s paired scan lacks: it may have removed rows the `EXISTS` needs.
 - NULL keys are handled alike: the subquery matches keys with `=`, so a null-safe `EXISTS` qualifies only when its side carries `IS NOT NULL` on the key column.
 - Only the join-back and the key read see the CTE's rows, and DuckDB's own conditions for restricting them hold.
 - The outer side `X` still selects rows without the `EXISTS` (a predicate that is not a column equality or a NULL check, DuckDB's test for keeping a delim CTE), and can produce at most a quarter of the subquery's largest scan. Without the `EXISTS`, the CTE holds all of `X`. The bound on `X` is the product of its scans' rows, not their sum: nothing proves a join key unique, so a join may pair every row of one table with every row of another. `X` must be table scans under inner joins, cross products, filters and projections; any other operator declines. Every scan of `X` must also have a row estimate: DuckDB reports a scan whose table function gives none (CSV, Arrow and most extension scans) as one row, which would pass for a tiny table. A subquery scan without an estimate is left out of "largest".

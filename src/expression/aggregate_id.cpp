@@ -16,6 +16,9 @@
 
 #include "expression/aggregate_id.hpp"
 
+// sirius
+#include "sirius/exception.hpp"  // sirius::internal_exception
+
 // standard library
 #include <algorithm>
 #include <array>
@@ -98,7 +101,11 @@ std::optional<aggregate_id> from_duckdb_aggregate_name(std::string_view name)
 
 std::string_view to_duckdb_aggregate_name(aggregate_id id)
 {
-  return kReverseTable[static_cast<std::size_t>(id)];
+  auto const idx = static_cast<std::size_t>(id);
+  if (idx >= kReverseTable.size()) {
+    throw internal_exception("[aggregate_id] aggregate id {} is out of range", idx);
+  }
+  return kReverseTable[idx];
 }
 
 }  // namespace sirius
