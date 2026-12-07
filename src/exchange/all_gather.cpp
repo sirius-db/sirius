@@ -71,6 +71,20 @@ struct pending_all_gather::collector : inbound {
   /// Under mutex.
   [[nodiscard]] bool complete() const { return error || ended.size() == tables.size(); }
 
+  /// Under mutex. Fails the gather if @p now is past its deadline with a worker missing.
+  /// @return whether it failed here.
+  bool expire(std::chrono::steady_clock::time_point now)
+  {
+    if (!deadline || now < *deadline || complete()) { return false; }
+    error = std::make_exception_ptr(
+      sirius::internal_exception("exchange all-gather on stream {}: {} of {} workers in {} ms",
+                                 stream,
+                                 ended.size(),
+                                 tables.size(),
+                                 timeout.count()));
+    return true;
+  }
+
   void on_batch(worker_t from,
                 std::uint64_t /*batch*/,
                 std::shared_ptr<cucascade::data_batch> data) override
@@ -83,7 +97,8 @@ struct pending_all_gather::collector : inbound {
     bool done = false;
     {
       std::lock_guard lock{mutex};
-      ended.insert(from);
+      // An end past the deadline is too late, whether or not a tick has seen the deadline pass.
+      if (!expire(std::chrono::steady_clock::now())) { ended.insert(from); }
       done = complete();
       changed.notify_all();
     }
@@ -102,13 +117,7 @@ struct pending_all_gather::collector : inbound {
   {
     {
       std::lock_guard lock{mutex};
-      if (!deadline || now < *deadline || complete()) { return; }
-      error = std::make_exception_ptr(
-        sirius::internal_exception("exchange all-gather on stream {}: {} of {} workers in {} ms",
-                                   stream,
-                                   ended.size(),
-                                   tables.size(),
-                                   timeout.count()));
+      if (!expire(now)) { return; }
       changed.notify_all();
     }
     if (on_complete) { on_complete(); }
@@ -158,6 +167,24 @@ std::size_t pending_all_gather::arrived() const
 {
   std::lock_guard lock{_collector->mutex};
   return _collector->ended.size();
+}
+
+pending_all_gather::held_bytes pending_all_gather::held() const
+{
+  std::vector<std::shared_ptr<cucascade::data_batch>> tables;
+  {
+    std::lock_guard lock{_collector->mutex};
+    tables = _collector->tables;
+  }
+  held_bytes bytes;
+  for (auto const& table : tables) {
+    if (!table) { continue; }
+    auto const ro   = table->to_read_only();
+    auto const size = ro.get_data()->get_size_in_bytes();
+    bytes.all += size;
+    if (ro.get_current_tier() != cucascade::memory::Tier::GPU) { bytes.off_gpu += size; }
+  }
+  return bytes;
 }
 
 std::vector<std::shared_ptr<cucascade::data_batch>> pending_all_gather::tables(

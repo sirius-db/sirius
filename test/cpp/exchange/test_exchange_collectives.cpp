@@ -55,6 +55,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -81,7 +82,8 @@ struct workers {
   loopback_hub hub;
   std::vector<one> all;
 
-  explicit workers(worker_t world) : hub(world), all(world)
+  explicit workers(worker_t world, sirius::exchange::transport::options const& opts = {})
+    : hub(world), all(world)
   {
     for (worker_t r = 0; r < world; ++r) {
       auto& o = all[r];
@@ -89,7 +91,7 @@ struct workers {
       o.recv  = std::make_unique<frame_ring>(8, 64 * KiB);
       o.fab   = hub.attach(r, *o.send, *o.recv);
       o.service =
-        std::make_shared<exchange_service>(*o.fab, *o.send, *o.recv, *env().gpu, env().host);
+        std::make_shared<exchange_service>(*o.fab, *o.send, *o.recv, *env().gpu, env().host, opts);
     }
   }
   ~workers()
@@ -719,6 +721,7 @@ TEST_CASE("sharing a sample does not wait, and the last sample in wakes every wo
     keys->view(), 1 << 20, 1 << 20, 4, {}};
 
   // Worker 0 shares while worker 1 has not: it returns, and its boundaries cannot be made yet.
+  CHECK(hooks[0]->make_peak_bytes() == 0);
   hooks[0]->share(mine, utils::default_stream());
   CHECK(hooks[0]->holds_gathered_samples());
   CHECK_FALSE(hooks[0]->ready());
@@ -733,8 +736,11 @@ TEST_CASE("sharing a sample does not wait, and the last sample in wakes every wo
   // A retry of the sharing task sends nothing again.
   CHECK_NOTHROW(hooks[0]->share(mine, utils::default_stream()));
   for (worker_t r = 0; r < world; ++r) {
+    // The task that makes the boundaries is sized for both summaries of 1,000 keys, twice over.
+    CHECK(hooks[r]->make_peak_bytes() >= 2 * world * 1'000 * sizeof(std::int64_t));
     static_cast<void>(hooks[r]->make(utils::default_stream()));
     CHECK_FALSE(hooks[r]->holds_gathered_samples());
+    CHECK(hooks[r]->make_peak_bytes() == 0);
     CHECK(hooks[r]->ready());
   }
   // The summaries went with the boundaries.
@@ -831,6 +837,135 @@ TEST_CASE("a pending all-gather that every worker joined in time stays good past
   REQUIRE(tables.size() == world);
   REQUIRE(tables[1]);
   CHECK(keys_of(*tables[1]).front() == 100);
+}
+
+TEST_CASE("a pending all-gather's last worker in after its limit does not make it good",
+          "[exchange][collectives]")
+{
+  // Before the workers, whose engine threads call into it.
+  std::atomic<int> calls{0};
+  // No tick within the test: only the late worker can end the gather.
+  workers c(2, sirius::exchange::transport::options{.tick_interval = std::chrono::hours{1}});
+  auto const stream = sirius::exchange::make_stream_id(16, 1);
+  auto const limit  = std::chrono::milliseconds{50};
+  sirius::exchange::pending_all_gather first(
+    *c.all[0].service, stream, keys_batch(0, 1, 10), [&calls] { ++calls; }, limit);
+  std::this_thread::sleep_for(4 * limit);
+  CHECK_FALSE(first.complete());
+  sirius::exchange::pending_all_gather second(*c.all[1].service, stream, keys_batch(100, 1, 10));
+  wait_until([&] { return calls.load() > 0; });
+  CHECK(first.complete());
+  CHECK_THROWS_WITH(first.tables(*env().gpu, utils::default_stream()),
+                    Catch::Matchers::ContainsSubstring("1 of 2 workers in 50 ms"));
+}
+
+TEST_CASE("a pending all-gather counts the bytes it holds, and those that landed off the GPU",
+          "[exchange][collectives]")
+{
+  workers c(2);
+  auto const stream = sirius::exchange::make_stream_id(17, 1);
+  std::vector<std::shared_ptr<cucascade::data_batch>> const mine{keys_batch(0, 1, 1'000),
+                                                                 keys_batch(5'000, 1, 1'000)};
+  auto const key_bytes = 1'000 * sizeof(std::int64_t);
+
+  SECTION("with room on the GPU")
+  {
+    sirius::exchange::pending_all_gather first(*c.all[0].service, stream, mine[0]);
+    sirius::exchange::pending_all_gather second(*c.all[1].service, stream, mine[1]);
+    REQUIRE(first.wait(std::chrono::seconds{30}));
+    auto const held = first.held();
+    CHECK(held.all >= 2 * key_bytes);
+    CHECK(held.off_gpu == 0);
+  }
+
+  SECTION("with none: the peer's table lands on host")
+  {
+    auto const hold = hold_gpu();
+    sirius::exchange::pending_all_gather first(*c.all[0].service, stream, mine[0]);
+    sirius::exchange::pending_all_gather second(*c.all[1].service, stream, mine[1]);
+    REQUIRE(first.wait(std::chrono::seconds{30}));
+    auto const held = first.held();
+    CHECK(held.all >= 2 * key_bytes);
+    CHECK(held.off_gpu >= key_bytes);
+    // This worker's own table never left the GPU.
+    CHECK(held.off_gpu < held.all);
+  }
+}
+
+TEST_CASE("a receiver that throws on a tick fails its query, and the exchange carries on",
+          "[exchange][collectives]")
+{
+  struct throwing : sirius::exchange::inbound {
+    std::mutex mutex;
+    std::exception_ptr error;
+    void on_batch(worker_t, std::uint64_t, std::shared_ptr<cucascade::data_batch>) override {}
+    void on_end(worker_t) override {}
+    void on_error(std::exception_ptr e) override
+    {
+      std::lock_guard lock{mutex};
+      error = std::move(e);
+    }
+    void on_tick(std::chrono::steady_clock::time_point) override
+    {
+      throw std::runtime_error("injected tick failure");
+    }
+    [[nodiscard]] std::exception_ptr failed()
+    {
+      std::lock_guard lock{mutex};
+      return error;
+    }
+  };
+  workers c(2);
+  auto const failing  = sirius::exchange::make_stream_id(18, 1);
+  auto const receiver = std::make_shared<throwing>();
+  c.all[0].service->attach(failing, receiver);
+  wait_until([&] { return receiver->failed() != nullptr; });
+  CHECK_THROWS_WITH(std::rethrow_exception(receiver->failed()),
+                    Catch::Matchers::ContainsSubstring("injected tick failure"));
+  // Worker 1 hears of it, as of any query that failed on a peer.
+  CHECK_THROWS_WITH(sirius::exchange::all_gather(*c.all[1].service,
+                                                 failing,
+                                                 nullptr,
+                                                 *env().gpu,
+                                                 utils::default_stream(),
+                                                 std::chrono::seconds{30}),
+                    Catch::Matchers::ContainsSubstring("injected tick failure"));
+
+  // The transport did not fail: another query's all-gather goes through on both workers.
+  std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> got(2);
+  on_every_worker(2, [&](worker_t r) {
+    got[r] = sirius::exchange::all_gather(*c.all[r].service,
+                                          sirius::exchange::make_stream_id(19, 1),
+                                          keys_batch(r * 1000, 1, 10),
+                                          *env().gpu,
+                                          utils::default_stream(),
+                                          std::chrono::seconds{30});
+  });
+  for (worker_t r = 0; r < 2; ++r) {
+    REQUIRE(got[r].size() == 2);
+    REQUIRE(got[r][1] != nullptr);
+    CHECK(keys_of(*got[r][1]).front() == 1000);
+  }
+}
+
+TEST_CASE("an exchange service keeps the tick callback it is given", "[exchange][collectives]")
+{
+  // Before the workers, whose engine threads call into them.
+  std::atomic<int> ticks{0};
+  std::atomic<int> calls{0};
+  sirius::exchange::transport::options opts;
+  opts.on_tick = [&ticks](std::chrono::steady_clock::time_point) { ++ticks; };
+  workers c(2, opts);
+  // The receivers are still told the time: worker 1 never takes part.
+  sirius::exchange::pending_all_gather pending(
+    *c.all[0].service,
+    sirius::exchange::make_stream_id(20, 1),
+    keys_batch(0, 1, 10),
+    [&calls] { ++calls; },
+    std::chrono::milliseconds{300});
+  wait_until([&] { return ticks.load() > 0 && calls.load() > 0; });
+  CHECK_THROWS_WITH(pending.tables(*env().gpu, utils::default_stream()),
+                    Catch::Matchers::ContainsSubstring("1 of 2 workers in 300 ms"));
 }
 
 TEST_CASE("a worker that never shares its sample fails the others at the gather's limit",

@@ -78,6 +78,10 @@ class cross_worker_sort_boundaries {
   //! returned. Set while planning.
   virtual void on_ready(std::function<void()> wake) = 0;
 
+  //! GPU bytes make() allocates at its peak, at most, from the samples shared so far: what sizes
+  //! the task that calls it. 0 before share() and once make() has returned.
+  [[nodiscard]] virtual std::size_t make_peak_bytes() const = 0;
+
   /**
    * @brief This process's boundaries, from every process's sample. Asked once ready().
    *

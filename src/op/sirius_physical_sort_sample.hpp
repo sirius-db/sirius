@@ -255,9 +255,10 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   [[nodiscard]] bool all_ports_empty() override;
 
   //! A boundary task is sized from the key rows it copies to the GPU and merges, and from its
-  //! batch if it takes one. It leaves no record in the pipeline's memory history, which sizes the
-  //! tasks that pass batches through: one without a batch has no input bytes, and the input of one
-  //! with a batch excludes it.
+  //! batch if it takes one. With a cross-worker hook, the task that makes the boundaries is sized
+  //! from what the hook's make() holds (make_peak_bytes()). A boundary task leaves no record in the
+  //! pipeline's memory history, which sizes the tasks that pass batches through: one without a
+  //! batch has no input bytes, and the input of one with a batch excludes it.
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     const input_stats& stats) const override;
 

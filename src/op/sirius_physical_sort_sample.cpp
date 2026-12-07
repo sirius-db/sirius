@@ -83,8 +83,8 @@ struct sirius_physical_sort_sample::pipeline_wake {
 
 namespace {
 
-//! What a boundary task that takes no batch reserves beyond the key rows it reads: the summaries
-//! of the other processes are a few thousand key rows each.
+//! What a boundary task that takes no batch reserves beyond the rows it is sized from: the summary
+//! it shares, or the boundaries it makes.
 constexpr std::size_t boundary_task_bytes = std::size_t{8} << 20;
 
 //! @p key_tables, each sorted, as one sorted table; null when there is only one.
@@ -369,10 +369,11 @@ std::size_t sirius_physical_sort_sample::no_history_peak_memory_estimate(
   input_stats const& stats) const
 {
   auto const ordinary = sirius_physical_operator::no_history_peak_memory_estimate(stats);
-  // A boundary task that takes no batch: the key rows on the GPU and their merged copy. None are
-  // left for the second one.
+  // A boundary task that takes no batch. The first holds the key rows on the GPU and their merged
+  // copy. None are left for the second, which holds what the hook makes of every process's sample.
   if (stats.type == operator_data_type::INPUT_FREE) {
-    return std::max(ordinary, 2 * _key_sample->host_key_bytes() + boundary_task_bytes);
+    auto const shared = _cross_worker_boundaries ? _cross_worker_boundaries->make_peak_bytes() : 0;
+    return std::max(ordinary, 2 * _key_sample->host_key_bytes() + shared + boundary_task_bytes);
   }
   if (boundary_state() != BoundaryState::SCHEDULED) { return ordinary; }
   // The boundary task that takes one batch also holds the kept key rows on the GPU twice, copied

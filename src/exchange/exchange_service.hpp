@@ -45,7 +45,8 @@ class inbound {
   /// concurrently or afterward.
   virtual void on_error(std::exception_ptr error) = 0;
   /// The time, from the transport's engine thread, about every transport::options::tick_interval
-  /// while attached: for a receiver that gives up at a deadline.
+  /// while attached: for a receiver that gives up at a deadline. A throw fails the stream's query
+  /// on every worker, as one from on_batch() or on_end() does.
   virtual void on_tick(std::chrono::steady_clock::time_point /*now*/) {}
 };
 
@@ -60,6 +61,7 @@ class inbound {
  */
 class exchange_service {
  public:
+  /// @param opts Its on_tick, if set, still runs, before the receivers are told the time.
   exchange_service(fabric& fabric,
                    frame_ring& send,
                    frame_ring& recv,

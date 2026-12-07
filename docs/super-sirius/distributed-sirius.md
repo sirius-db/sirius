@@ -276,9 +276,11 @@ has two forms:
 - `pending_all_gather` sends this worker's table when it is made and keeps the others' as they
   arrive. It never waits. A callback tells the caller when every table is in, or when the
   exchange has failed, and the tables stay held until it is destroyed, so a retried task can
-  take them again. Given a time limit, it fails once a worker has missed it. No thread waits for
-  that either: the transport's engine thread passes the time to every attached receiver about
-  every 100 ms (`transport::options::on_tick`, `inbound::on_tick`).
+  take them again. Given a time limit, it fails once a worker has missed it, and a worker that
+  answers later does not make it good. No thread waits for that either: the transport's engine
+  thread passes the time to every attached receiver about every 100 ms
+  (`transport::options::on_tick`, `inbound::on_tick`). A receiver that throws there fails its own
+  query on every worker, as one that throws on a batch does, and the transport carries on.
 - `all_gather()` is the same with a wait, for a caller that may block: it returns once every
   worker's table has arrived.
 

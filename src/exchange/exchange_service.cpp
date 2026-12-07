@@ -105,18 +105,22 @@ exchange_service::exchange_service(fabric& fabric,
                               std::make_exception_ptr(sirius::internal_exception(
                                 "exchange: query {} failed on worker {}: {}", query, from, what)));
                           }};
-  opts.on_tick = [this](std::chrono::steady_clock::time_point now) {
-    std::vector<std::shared_ptr<inbound>> receivers;
+  auto given   = std::move(opts.on_tick);
+  opts.on_tick = [this, given = std::move(given)](std::chrono::steady_clock::time_point now) {
+    if (given) { given(now); }
+    std::vector<std::pair<stream_id, std::shared_ptr<inbound>>> receivers;
     {
       std::lock_guard lock{_mutex};
-      receivers.reserve(_receivers.size());
-      for (auto const& [stream, r] : _receivers) {
-        receivers.push_back(r);
-      }
+      receivers.assign(_receivers.begin(), _receivers.end());
     }
     // Outside the lock: a receiver that gives up calls its owner.
-    for (auto const& r : receivers) {
-      r->on_tick(now);
+    for (auto const& [stream, r] : receivers) {
+      try {
+        r->on_tick(now);
+      } catch (...) {
+        // As a throw from on_batch() or on_end(): it fails the stream's query, not the transport.
+        this->abort(query_of(stream), what_of(std::current_exception()));
+      }
     }
   };
   auto started = std::make_unique<transport>(fabric, send, recv, gpu, host, std::move(cb), opts);

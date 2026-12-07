@@ -96,6 +96,10 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
 
   void on_ready(std::function<void()> wake) override;
 
+  //! The summaries that landed off the GPU, which make() copies to it, and every summary twice:
+  //! what the merge holds at its peak.
+  [[nodiscard]] std::size_t make_peak_bytes() const override;
+
   //! Sets the range exchange's boundaries and returns this worker's, from the global sample.
   sort_boundaries make(::cuda::stream_ref stream) override;
 

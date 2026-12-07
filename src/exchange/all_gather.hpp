@@ -55,8 +55,9 @@ class pending_all_gather {
    * @param on_complete Called each time complete() may have turned true, from any thread and
    * possibly before this constructor returns. It must not call into exchange_service.
    * @param timeout How long the other workers have to send theirs. Once it has passed with a worker
-   * missing, the gather is complete() with all_gather()'s timeout error. No thread waits for
-   * that: the transport's engine thread watches the clock.
+   * missing, the gather is complete() with all_gather()'s timeout error, and a worker that ends
+   * later does not make it good. No thread waits for that: the transport's engine thread watches
+   * the clock.
    * @throws the exchange's error; the stream is then left detached.
    */
   pending_all_gather(exchange_service& service,
@@ -77,6 +78,14 @@ class pending_all_gather {
 
   /// Workers that have sent all they will.
   [[nodiscard]] std::size_t arrived() const;
+
+  /// Bytes of the tables kept so far: all of them, and those that landed off the GPU, which
+  /// tables() copies to it.
+  struct held_bytes {
+    std::size_t all     = 0;
+    std::size_t off_gpu = 0;
+  };
+  [[nodiscard]] held_bytes held() const;
 
   /**
    * @brief One entry per worker, in worker order, on the GPU; null for a worker that contributed

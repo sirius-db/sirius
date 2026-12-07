@@ -67,6 +67,15 @@ bool sample_all_gather_boundaries::holds_gathered_samples() const
   return _gather != nullptr;
 }
 
+std::size_t sample_all_gather_boundaries::make_peak_bytes() const
+{
+  std::lock_guard lock{_mutex};
+  if (!_gather) { return 0; }
+  auto const held = _gather->held();
+  // cudf::merge holds its last two inputs beside its output.
+  return held.off_gpu + 2 * held.all;
+}
+
 void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_ref stream)
 {
   auto const& sample_keys = request.sample_keys;
