@@ -31,6 +31,7 @@
 #include <duckdb/planner/expression/bound_cast_expression.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
+#include <duckdb/planner/expression/bound_lambda_expression.hpp>
 #include <duckdb/planner/expression/bound_operator_expression.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
@@ -859,8 +860,24 @@ struct partial {
   return partial{.kind = *kind, .argument = std::move(argument)};
 }
 
+[[nodiscard]] bool contains_cast(Expression const& expression)
+{
+  if (duckdb::BoundCastExpression::IsCast(expression)) { return true; }
+  // DuckDB's expression iterator skips lambda bodies and captures.
+  if (expression.GetExpressionClass() == duckdb::ExpressionClass::BOUND_LAMBDA) {
+    auto const& lambda = expression.Cast<duckdb::BoundLambdaExpression>();
+    return (lambda.LambdaExpr() && contains_cast(*lambda.LambdaExpr())) ||
+           std::ranges::any_of(lambda.Captures(),
+                               [](auto const& capture) { return contains_cast(*capture); });
+  }
+  bool found = false;
+  duckdb::ExpressionIterator::EnumerateChildren(
+    expression, [&](Expression const& child) { found = found || contains_cast(child); });
+  return found;
+}
+
 /// Finds each partial A needs among S's aggregates, or binds it to append to S. A missing partial
-/// must be safe on all of T's rows and read only columns T emits.
+/// must be safe on all of T's rows, contain no casts and read only columns T emits.
 [[nodiscard]] std::optional<partial_plan> plan_partials(duckdb::ClientContext& context,
                                                         reuse_match const& match)
 {
@@ -888,7 +905,10 @@ struct partial {
       if (!argument) { return std::nullopt; }
       arguments.push_back(std::move(argument));
     }
-    plan.appended.push_back(bind_builtin_aggregate(context, name_of(kind), std::move(arguments)));
+    auto appended = bind_builtin_aggregate(context, name_of(kind), std::move(arguments));
+    // GPU casts, including some TRY_CASTs, can fail on rows HAVING would discard.
+    if (contains_cast(*appended)) { return std::nullopt; }
+    plan.appended.push_back(std::move(appended));
     partials.push_back(partial{.kind = kind, .argument = wanted ? wanted->Copy() : nullptr});
     return static_cast<idx_t>(partials.size() - 1);
   };

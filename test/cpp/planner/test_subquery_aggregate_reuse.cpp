@@ -730,10 +730,14 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
       "l_orderkey from lineitem group by l_orderkey having sum(l_quantity) > 150) and o_orderkey = "
       "l_orderkey"));
   }
-  SECTION("MIN and MAX over DOUBLE")
+  SECTION("MIN and MAX over cast inputs can be reused when the subquery already computes them")
   {
-    require_reused(rewrite(
-      q18_query{.outer_aggregates = "min(l_quantity::DOUBLE), max(l_quantity::DOUBLE)"}.sql()));
+    auto query = q18_query{.outer_aggregates = "min(l_quantity::DOUBLE), max(l_quantity::DOUBLE)"};
+    require_unchanged(rewrite(query.sql()));
+    query.having =
+      "having sum(l_quantity) > 150 and min(l_quantity::DOUBLE) > 0 and "
+      "max(l_quantity::DOUBLE) > 0";
+    require_reused(rewrite(query.sql()));
   }
 }
 

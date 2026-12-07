@@ -428,8 +428,7 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
                  "[integration][gpu_execution][subquery_aggregate_reuse]")
 {
   compare_reused_and_not(
-    q18_query{.outer_aggregates =
-                "count(l_quantity), count(*), min(l_quantity::DOUBLE), max(l_quantity)"}
+    q18_query{.outer_aggregates = "count(l_quantity), count(*), min(l_quantity), max(l_quantity)"}
       .sql(),
     reuse::FIRES);
   // INTEGER sums, whose partials are 128-bit.
@@ -471,6 +470,31 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
   compare_reused_and_not(
     q18_query{.having = "having sum(l_quantity) filter (where l_linenumber = 1) > 10"}.sql(),
     reuse::FIRES);
+}
+
+TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
+                 "gpu_execution subquery aggregate reuse declines appending casts before HAVING",
+                 "[integration][gpu_execution][subquery_aggregate_reuse]")
+{
+  parquet_view("lineitem_timestamps",
+               "SELECT * FROM (VALUES (1::BIGINT, TIMESTAMP '2020-01-01', 10::INTEGER), "
+               "(1, TIMESTAMP '2020-01-02', 10), (2, TIMESTAMP '2300-01-01', 0)) t(k, ts, qty)");
+  parquet_view("orders_timestamps", "SELECT * FROM (VALUES (1::BIGINT), (2)) t(k)");
+
+  // The subquery reads ts for MAX. The year-2300 row is discarded by HAVING, but converting it
+  // to nanoseconds would fail if Sirius appends a MIN that evaluates the cast before HAVING.
+  sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", false};
+  for (std::string const argument : {"try_cast(l.ts AS TIMESTAMP_NS)",
+                                     "coalesce(try_cast(l.ts AS TIMESTAMP_NS), "
+                                     "TIMESTAMP_NS '2019-01-01')"}) {
+    compare_reused_and_not(
+      "SELECT min(" + argument +
+        ") "
+        "FROM syn.orders_timestamps o JOIN syn.lineitem_timestamps l USING (k) "
+        "WHERE o.k IN (SELECT k FROM syn.lineitem_timestamps GROUP BY k "
+        "HAVING sum(qty) > 5 AND max(ts) > TIMESTAMP '2000-01-01')",
+      reuse::DECLINES);
+  }
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
