@@ -545,7 +545,7 @@ TEST_CASE("cuFile lanes read every column chunk of one vectored request", "[cufi
   cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
   auto const metadata =
-    *sirius::cudf_compat::share_parquet_metadata(footer_reader.parquet_metadata());
+    sirius::cudf_compat::parquet_metadata_value(footer_reader.parquet_metadata());
   std::vector<cudf::size_type> groups(metadata.row_groups.size());
   std::iota(groups.begin(), groups.end(), 0);
   auto const ranges = sirius::op::scan::column_chunk_ranges(metadata, options, groups);

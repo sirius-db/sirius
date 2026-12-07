@@ -143,7 +143,7 @@ cudf::io::parquet::FileMetaData footer_of_bytes(std::vector<std::uint8_t> const&
   cudf::io::parquet::experimental::hybrid_scan_reader reader(
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()),
     cudf::io::parquet_reader_options{});
-  return *sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata());
+  return sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
 }
 
 /// A key range on the column a read names @p name.

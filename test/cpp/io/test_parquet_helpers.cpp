@@ -113,7 +113,7 @@ cudf::io::parquet::FileMetaData read_metadata(fs::path const& path)
   auto opts   = cudf::io::parquet_reader_options::builder().build();
   cudf::io::parquet::experimental::hybrid_scan_reader reader{
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), opts};
-  return *sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata());
+  return sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
 }
 
 std::vector<duckdb::LogicalType> expected_flat_types()
@@ -152,6 +152,30 @@ TEST_CASE("Parquet metadata adapter preserves shared ownership", "[parquet_helpe
   REQUIRE(from_shared.get() == from_value.get());
   from_value.reset();
   REQUIRE(from_shared->num_rows == 42);
+}
+
+TEST_CASE("Parquet metadata value adapter moves values and copies shared metadata",
+          "[parquet_helpers][metadata]")
+{
+  using sirius::cudf_compat::parquet_metadata_value;
+  cudf::io::parquet::FileMetaData metadata;
+  metadata.schema.resize(1);
+  metadata.schema.front().name = "original";
+  metadata.row_groups.resize(1);
+  auto const* schema     = metadata.schema.data();
+  auto const* row_groups = metadata.row_groups.data();
+
+  auto value = parquet_metadata_value(std::move(metadata));
+  REQUIRE(value.schema.data() == schema);
+  REQUIRE(value.row_groups.data() == row_groups);
+
+  auto shared = sirius::cudf_compat::share_parquet_metadata(std::move(value));
+  auto copied = parquet_metadata_value(shared);
+  REQUIRE(copied.schema.data() != shared->schema.data());
+  REQUIRE(copied.row_groups.data() != shared->row_groups.data());
+  REQUIRE(copied.schema.front().name == "original");
+  copied.schema.front().name = "copied";
+  REQUIRE(shared->schema.front().name == "original");
 }
 
 TEST_CASE("Parquet metadata survives hybrid reader destruction", "[parquet_helpers][metadata]")

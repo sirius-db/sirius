@@ -36,4 +36,16 @@ inline std::shared_ptr<cudf::io::parquet::FileMetaData const> share_parquet_meta
   return metadata;
 }
 
+inline cudf::io::parquet::FileMetaData parquet_metadata_value(
+  cudf::io::parquet::FileMetaData metadata)
+{
+  return metadata;
+}
+
+inline cudf::io::parquet::FileMetaData parquet_metadata_value(
+  std::shared_ptr<cudf::io::parquet::FileMetaData const> const& metadata)
+{
+  return *metadata;
+}
+
 }  // namespace sirius::cudf_compat
