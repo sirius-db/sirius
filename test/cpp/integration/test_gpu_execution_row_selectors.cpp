@@ -32,7 +32,7 @@
 namespace {
 
 /// Every group holds distinct `t` and distinct `u`. Group 1's first row under `t` has a NULL `v`
-/// and a FALSE `p`; group 2 has no row with `p` TRUE, one FALSE and one NULL; group 3 is a lone row
+/// and a FALSE `p`. Group 2 has no row with `p` TRUE, one FALSE and one NULL. Group 3 is a lone row
 /// with a NULL `t`. `o` has at most one non-NULL value per group, and none in group 2.
 class RowSelectorFixture : public sirius::test::GpuExecutionFixture {
  public:
@@ -113,8 +113,8 @@ TEST_CASE_METHOD(RowSelectorFixture,
                  "gpu_execution FIRST with a FILTER runs on the GPU",
                  "[integration][gpu_execution][aggregate][row_selector]")
 {
-  // Ignoring the filter keeps w = 100 for group 1; masking the value instead keeps NULL. Group 2
-  // has no eligible row, so it is NULL. The SUM beside it shares the predicate.
+  // Ignoring the filter keeps w = 100 for group 1, and masking the value instead keeps NULL. Group
+  // 2 has no eligible row, so it is NULL. The SUM beside it shares the predicate.
   SECTION("beside a filtered SUM")
   {
     compare_gpu_vs_cpu(
@@ -191,7 +191,7 @@ TEST_CASE_METHOD(RowSelectorFixture,
 }
 
 // DuckDB's answer on tied counts depends on its hash aggregate's output order, so every group here
-// has one most frequent value; NULLs are the most frequent in group 3 and are skipped.
+// has one most frequent value. NULLs are the most frequent in group 3 and are skipped.
 TEST_CASE_METHOD(RowSelectorFixture,
                  "gpu_execution mode runs on the GPU",
                  "[integration][gpu_execution][aggregate][row_selector]")
@@ -214,7 +214,7 @@ TEST_CASE_METHOD(RowSelectorFixture,
     compare_gpu_vs_cpu("SELECT k, any_value(v ORDER BY t) FROM sel GROUP BY k");
   }
 
-  // Unordered, any non-NULL value is correct; `o` has at most one per group, and NOT p drops it.
+  // Unordered, any non-NULL value is correct. `o` has at most one per group, and NOT p drops it.
   SECTION("unordered")
   {
     compare_gpu_vs_cpu(
@@ -222,7 +222,7 @@ TEST_CASE_METHOD(RowSelectorFixture,
       "FROM sel GROUP BY k");
   }
 
-  // MIN would rank a collated value by lower(s); any_value takes any non-NULL one. Each (k, w)
+  // MIN would rank a collated value by lower(s), but any_value takes any non-NULL one. Each (k, w)
   // group is one row.
   SECTION("unordered over a collated VARCHAR")
   {
@@ -299,8 +299,8 @@ TEST_CASE_METHOD(RowSelectorFixture,
     expect_plan_fallback_matches_cpu("SELECT k, first(v ORDER BY t) FROM sel GROUP BY ROLLUP (k)");
   }
 
-  // The GPU has no MIN over a nested value, so the any_value is left alone. Each (k, w) group is
-  // one row.
+  // The decode leaves an unordered any_value over a nested value alone, so it falls back. Each
+  // (k, w) group is one row.
   SECTION("an unordered any_value over a STRUCT")
   {
     expect_plan_fallback_matches_cpu("SELECT k, w, any_value({'v': v}) FROM sel GROUP BY k, w");

@@ -163,7 +163,7 @@ std::vector<std::unique_ptr<cudf::column>> gather_carried_columns(
     selected = rows->view();
   }
   if (selector_request.permutation) {
-    // MIN of a rank is a sorted position, not a row; the permutation maps it to its row.
+    // MIN of a rank is a sorted position, not a row. The permutation maps it to its row.
     rows = std::move(
       cudf::gather(
         cudf::table_view{{selector_request.permutation->view()}}, selected, policy, stream, mr)

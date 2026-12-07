@@ -24,7 +24,7 @@
  * A carried column is the input of a FIRST: each group's output row copies it from one input row of
  * that group, and every carried column of one `carried_selector` comes from the same input row.
  * Each kernel decides which of its columns are carried and where they land in its output. Under the
- * selector's `carried_row_order` that row is the group's first eligible row in that order; without
+ * selector's `carried_row_order` that row is the group's first eligible row in that order. Without
  * one it is any eligible row. A group with no eligible row gets NULL in every column of that
  * selector.
  */
@@ -74,9 +74,9 @@ struct carried_row_order {
  */
 struct carried_selector {
   std::vector<cudf::size_type> positions;  ///< Carried positions filled from its row
-  carried_row_order order;                 ///< Row order; empty: any row
+  carried_row_order order;                 ///< Row order, empty for any row
   std::optional<cudf::size_type>
-    eligibility_position;  ///< BOOL8 position a winner holds true in; none: any
+    eligibility_position;  ///< BOOL8 position a winner holds true in, none when every row may win
 
   [[nodiscard]] bool any_row() const noexcept { return order.empty() && !eligibility_position; }
   bool operator==(carried_selector const&) const = default;
@@ -130,7 +130,7 @@ void require_valid_selectors(std::span<carried_selector const> selectors,
  */
 struct carried_selector_request {
   std::unique_ptr<cudf::column> values;       ///< Row positions, or each row's rank under the order
-  std::unique_ptr<cudf::column> permutation;  ///< Row at each sorted position; null when unordered
+  std::unique_ptr<cudf::column> permutation;  ///< Row at each sorted position, null when unordered
   std::size_t request_idx;                    ///< Index of the appended request
 };
 
@@ -149,7 +149,7 @@ struct carried_selector_request {
  *
  * @param requests The groupby's requests
  * @param carried The carried columns, in the row order of the groupby input
- * @param selector The row choice; its positions index @p carried
+ * @param selector The row choice, whose positions index @p carried
  * @param stream CUDA stream used for device operations
  * @param mr Device memory resource used for the returned columns
  * @return The owned request values, the sort permutation under the order, and the appended request
@@ -198,11 +198,11 @@ struct carried_selector_request {
 [[nodiscard]] bool keeps_any_row(std::span<carried_selector const> selectors) noexcept;
 
 /**
- * @brief Appends one `append_carried_selector_request` per selector to @p requests
+ * @brief Appends one request per selector to @p requests, through `append_carried_selector_request`
  *
  * @param requests The groupby's requests
  * @param carried The carried columns, in the row order of the groupby input
- * @param selectors The row choices; their positions index @p carried
+ * @param selectors The row choices, whose positions index @p carried
  * @param stream CUDA stream used for device operations
  * @param mr Device memory resource used for the returned columns
  * @return One request per selector, in selector order

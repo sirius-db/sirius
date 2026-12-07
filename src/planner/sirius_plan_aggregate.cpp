@@ -265,10 +265,10 @@ duckdb::AggregateFunctionSet const& builtin_overloads()
 // decodes to an ordered FIRST. DuckDB names each alias's binding after the alias.
 struct selector_function {
   std::string_view name;
-  bool reverse;           // The max forms: t is ranked descending
+  bool reverse;           // True for the max forms, which rank t descending
   bool skips_null_value;  // A row whose v is NULL is never chosen
   builtin_set overloads;  // DuckDB's own overloads of the function
-  builtin_set collated;   // min or max, bound as this function over a collation key; or null
+  builtin_set collated;   // min or max when DuckDB binds it as this function over a collation key
 };
 
 constexpr std::array<selector_function, 8> selector_functions{{
@@ -410,7 +410,7 @@ duckdb::unique_ptr<duckdb::Expression> is_not_null(duckdb::unique_ptr<duckdb::Ex
   return test;
 }
 
-// The ORDER BY and FILTER of the first(v) an aggregate decodes to; the terms are AND-ed.
+// The ORDER BY and FILTER of the first(v) an aggregate decodes to. The FILTER terms are AND-ed.
 struct decoded_first {
   duckdb::unique_ptr<duckdb::BoundOrderModifier> order_by;
   duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> filter_terms;
@@ -422,9 +422,9 @@ bool has_order_by(duckdb::BoundAggregateExpression const& aggregate)
   return aggregate.GetOrderBys() && !aggregate.GetOrderBys()->orders.empty();
 }
 
-// Decodes f(v, t) [ORDER BY o]: ORDER BY t, or a create_sort_key's terms, reversed for the max
-// forms, then o; FILTER terms t IS NOT NULL unless t is a sort key, and v IS NOT NULL unless f
-// is a _null form. Moves t, or its terms, and o out of @p aggregate.
+// Decodes f(v, t) [ORDER BY o]. It orders by t, or by a create_sort_key's terms, reversed for the
+// max forms, then by o. Its FILTER terms are t IS NOT NULL unless t is a sort key, and v IS NOT
+// NULL unless f is a _null form. Moves t, or its terms, and o out of @p aggregate.
 decoded_first decode_selector_function(selector_function const& function,
                                        duckdb::BoundAggregateExpression& aggregate)
 {
@@ -478,8 +478,9 @@ decoded_first decode_any_value(duckdb::BoundAggregateExpression& aggregate)
   return decoded;
 }
 
-// any_value(v) [FILTER p] as min(v) [FILTER p], since min returns one of the non-NULL values
-// any_value may return. Null for a collated v, whose min orders by a collation key.
+// Binds min(v) [FILTER p] in place of any_value(v) [FILTER p]. Both return a non-NULL v of the
+// group, so either answer is right. Returns null when min would order v by a collation key, as it
+// does for a collated VARCHAR.
 duckdb::unique_ptr<duckdb::Expression> any_value_as_min(
   duckdb::ClientContext& context, duckdb::BoundAggregateExpression const& aggregate)
 {
@@ -523,10 +524,10 @@ duckdb::unique_ptr<duckdb::Expression> bind_first(duckdb::ClientContext& context
 }
 
 // Rebuilds a selector function f(v, t) [ORDER BY o] [FILTER p] as first(v ORDER BY t, o) FILTER
-// (eligible), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any other
-// any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND p]).
-// Other expressions, an exported state, an unordered any_value over a nested v, and f over a
-// volatile input that the eligibility mask would evaluate a second time, are left alone.
+// (its NULL checks [AND p]), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any
+// other any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND
+// p]). Other expressions, an exported state, an unordered any_value over a nested v, and f over a
+// volatile input that the FILTER would evaluate a second time, are left alone.
 void decode_row_selector(duckdb::ClientContext& context,
                          duckdb::unique_ptr<duckdb::Expression>& expression)
 {
@@ -642,7 +643,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> extract_aggregate_expre
     auto& bound_aggr = aggr->Cast<duckdb::BoundAggregateExpression>();
     if (bound_aggr.GetFilterMutable()) { throw_if_aggregate_filter_unsupported(bound_aggr); }
     auto filter = std::move(bound_aggr.GetFilterMutable());  // consumes the filter
-    // A FIRST keeps every row's value; its row selector skips the rows the mask leaves NULL.
+    // A FIRST keeps every row's value. Its row selector skips the rows the mask leaves NULL.
     duckdb::unique_ptr<duckdb::Expression> eligibility;
     if (is_first(bound_aggr)) { eligibility = std::move(filter); }
 

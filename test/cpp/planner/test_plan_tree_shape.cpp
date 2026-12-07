@@ -3110,8 +3110,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                      "first() with an ORDER BY clause and no GROUP BY");
   }
 
-  // The GPU has no MIN over a nested value, so the any_value stays and nothing translates it. The
-  // STRUCT literal translates, so the refusal names the aggregate.
+  // The decode leaves an unordered any_value over a nested value alone, and nothing translates
+  // any_value. The STRUCT literal translates, so the refusal names the aggregate.
   SECTION("an unordered any_value over a nested value is not decoded")
   {
     require_rejected("SELECT id % 2 AS g, any_value({'v': val}) FROM big_left GROUP BY id % 2",
@@ -3141,7 +3141,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   using sirius::op::order_key;
   constexpr auto ascending  = cudf::order::ASCENDING;
   constexpr auto descending = cudf::order::DESCENDING;
-  // DuckDB sorts NULLs last by default; cuDF's frame reverses a descending key's null order.
+  // DuckDB sorts NULLs last by default, and cuDF's frame reverses a descending key's null order.
   constexpr auto nulls_last_ascending  = cudf::null_order::AFTER;
   constexpr auto nulls_last_descending = cudf::null_order::BEFORE;
 
@@ -3193,8 +3193,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("equal volatile FIRST values get a column each")
   {
-    // Two calls to a volatile expression can differ, so they must not share a column. The GPU
-    // cannot translate random(), so this plan would never be built; error() is volatile too.
+    // Two calls to a volatile expression can differ, so they must not share a column. error() is a
+    // volatile function the GPU translates.
     auto plan = generate_sirius_plan(
       *con,
       "SELECT id % 2 AS g, "
@@ -3245,7 +3245,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("with both aggregate rewriters off a FIRST ordered by its group key is unordered")
   {
-    // Only the hoist's own Simplify removes the key here; without it the list loses the shortcut.
+    // Only the aggregate hoist's own Simplify removes the key here. Without it the list loses the
+    // shortcut.
     auto plan = generate_sirius_plan(
       *con,
       "SELECT id, first(val ORDER BY id) FROM big_left GROUP BY id",
@@ -3310,8 +3311,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
             std::vector<order_key>{
               {.input_idx = 1, .column_order = column_order, .null_precedence = null_precedence}});
     };
-    // ASC NULLS LAST -> DESC NULLS FIRST, and so on; cuDF's AFTER is DuckDB's NULLS FIRST under
-    // DESC.
+    // ASC NULLS LAST becomes DESC NULLS FIRST, and so on. cuDF's AFTER is DuckDB's NULLS FIRST
+    // under DESC.
     require_last("", descending, cudf::null_order::AFTER);
     require_last("DESC", ascending, cudf::null_order::BEFORE);
     require_last("NULLS FIRST", descending, nulls_last_descending);
@@ -3431,7 +3432,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   SECTION("FIRSTs sharing an ORDER BY get the key DuckDB moved below the aggregate")
   {
     // The common-subexpression pass projects the one create_sort_key both rewrites share, so the
-    // planner must inline it; the logical check fails if DuckDB stops producing that shape.
+    // planner must inline it. The logical check fails if DuckDB stops producing that shape.
     bool key_below_aggregate = false;
     auto const inspect       = [&](LogicalOperator const& root) {
       auto const* node = &root;
@@ -3559,7 +3560,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   SECTION("FIRSTs under different ORDER BYs get one selector each")
   {
     // Columns: id 0, val 1, the first value and the shared key, the second value 2. The first
-    // selector ranks its own value; the second gathers its own copy of the key.
+    // selector ranks its own value, and the second gathers its own copy of the key.
     auto plan = generate_sirius_plan(
       *con,
       "SELECT id, first(val ORDER BY val), first(id ORDER BY val DESC) FROM big_left GROUP BY id");
@@ -3610,7 +3611,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(chain.firsts[0].eligibility == chain.firsts[1].eligibility);
     REQUIRE(chain.block.selectors.size() == 1);
     CHECK(chain.block.selectors[0].eligibility_position.has_value());
-    // The two values and the mask; the key is the first value.
+    // The two values and the mask. The key is the first value.
     CHECK(chain.block.source_columns.size() == 3);
   }
 

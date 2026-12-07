@@ -366,6 +366,7 @@ template <typename Kind>
   return std::ranges::any_of(
     aggregate_slots, [](aggregate_slot const& slot) { return std::holds_alternative<Kind>(slot); });
 }
+
 /// Whether @p keys is in ascending order with nulls last, i.e. valid input for
 /// `cudf::sorted::YES` with `cudf::null_order::AFTER`. Null-free fixed-width integer, boolean,
 /// timestamp, duration and fixed-point columns take one typed pass that stops at the first
