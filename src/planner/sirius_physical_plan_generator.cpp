@@ -1284,7 +1284,7 @@ plan_lineage collect_semantic_lineage(op::sirius_physical_operator& node,
       if (index >= 0) mark_semantic(lineage_at(children[0], index));
     // FIRST carries its inputs, order keys and eligibility masks through cuDF gathers and
     // concatenation.
-    for (auto index : op::make_carried_block_layout(aggregate.aggregate_slots).inputs)
+    for (auto index : op::make_carried_block_layout(aggregate.aggregate_slots).source_columns)
       mark_semantic(lineage_at(children[0], index));
     result.columns.resize(node.types.size());
   } else if (node.type == type::UNGROUPED_AGGREGATE && children.size() == 1) {

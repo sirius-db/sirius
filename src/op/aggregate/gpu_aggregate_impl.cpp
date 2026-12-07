@@ -173,7 +173,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
   const std::vector<cudf::aggregation::Kind>& aggregates,
   const std::vector<int>& aggregate_idx,
   const std::vector<std::vector<int>>& aggregate_struct_col_indices,
-  const std::vector<int>& carried_idx,
+  const std::vector<int>& carried_source_columns,
   std::span<carried_selector const> selectors,
   ::cuda::stream_ref stream,
   cucascade::memory::memory_space& memory_space,
@@ -207,7 +207,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
     input_table = cudf::table_view(columns);
   }
 
-  if (!carried_idx.empty()) {
+  if (!carried_source_columns.empty()) {
     // Nothing checks these plan-time indices against a batch's width before this point.
     auto const require_in_range = [&](int idx) {
       if (idx < 0 || idx >= input_table.num_columns()) {
@@ -217,14 +217,15 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
       }
     };
     std::ranges::for_each(group_idx, require_in_range);
-    std::ranges::for_each(carried_idx, require_in_range);
+    std::ranges::for_each(carried_source_columns, require_in_range);
   }
-  detail::require_valid_selectors(selectors, carried_idx.size(), "local_grouped_aggregate");
+  detail::require_valid_selectors(
+    selectors, carried_source_columns.size(), "local_grouped_aggregate");
 
   // cudf::distinct keeps an arbitrary row, which only a lone any-row selector may take.
   if (aggregates.empty() && !group_idx.empty() && detail::keeps_any_row(selectors)) {
     std::vector<cudf::size_type> selected(group_idx.begin(), group_idx.end());
-    selected.insert(selected.end(), carried_idx.begin(), carried_idx.end());
+    selected.insert(selected.end(), carried_source_columns.begin(), carried_source_columns.end());
     auto deduped = detail::aggregate_carried_columns_only(
       input_table.select(selected), static_cast<cudf::size_type>(group_idx.size()), stream, mr);
     SIRIUS_LOG_DEBUG(
@@ -241,7 +242,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
     std::any_of(aggregate_struct_col_indices.begin(),
                 aggregate_struct_col_indices.end(),
                 [](std::vector<int> const& struct_cols) { return !struct_cols.empty(); });
-  if (carried_idx.empty() && enable_low_cardinality_groupby && !any_struct_aggregate) {
+  if (carried_source_columns.empty() && enable_low_cardinality_groupby && !any_struct_aggregate) {
     if (auto result = try_low_cardinality_groupby(
           input_table, group_idx, aggregates, aggregate_idx, stream, mr)) {
       SIRIUS_LOG_DEBUG("local_grouped_agg: low-cardinality path rows={} groups={}",
@@ -599,9 +600,10 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
 
   // The selectors are outside input_col_order, so the result loop skips them.
   // They survive the M2 path below, which sorts every request's values.
-  std::vector<cudf::size_type> const carried(carried_idx.begin(), carried_idx.end());
+  std::vector<cudf::size_type> const carried(carried_source_columns.begin(),
+                                             carried_source_columns.end());
   auto const carried_input = input_table.select(carried);
-  auto const row_selectors =
+  auto const selector_requests =
     detail::append_carried_selector_requests(requests, carried_input, selectors, stream, mr);
 
   // cuDF's hash M2 computes sum(x*x) - sum(x)*sum(x)/n, which can catastrophically
@@ -685,7 +687,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
   }
 
   auto const layout =
-    grouped_aggregate_layout{group_idx.size(), aggregate_idx.size(), carried_idx.size()};
+    grouped_aggregate_layout{group_idx.size(), aggregate_idx.size(), carried_source_columns.size()};
   output_cols.resize(layout.carried_column(0));
   for (size_t i = 0; i < input_col_order.size(); ++i) {
     int aggregate_col_id     = input_col_order[i];
@@ -743,7 +745,7 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
 
   std::ranges::move(detail::gather_carried_block(carried_input,
                                                  selectors,
-                                                 row_selectors,
+                                                 selector_requests,
                                                  groupby_result.second,
                                                  "local_grouped_agg",
                                                  stream,
@@ -991,7 +993,7 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
   const std::vector<cudf::aggregation::Kind>& aggregates,
   const std::vector<int>& aggregate_idx,
   const std::vector<std::vector<int>>& aggregate_struct_col_indices,
-  const std::vector<int>& carried_idx,
+  const std::vector<int>& carried_source_columns,
   std::span<carried_selector const> selectors,
   ::cuda::stream_ref stream,
   cucascade::memory::memory_space& memory_space,
@@ -1007,7 +1009,7 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
                                               aggregates,
                                               aggregate_idx,
                                               aggregate_struct_col_indices,
-                                              carried_idx,
+                                              carried_source_columns,
                                               selectors,
                                               stream,
                                               memory_space,

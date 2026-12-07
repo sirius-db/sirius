@@ -154,7 +154,7 @@ std::set<std::size_t> sirius_physical_grouped_aggregate::value_read_inputs() con
       }
     }
   }
-  for (auto const idx : make_carried_block_layout(aggregate_slots).inputs) {
+  for (auto const idx : make_carried_block_layout(aggregate_slots).source_columns) {
     read(idx);
   }
   return inputs;
@@ -227,7 +227,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute(
       cudf_aggregates,
       cudf_aggregate_idx,
       cudf_aggregate_struct_col_indices,
-      carried.inputs,
+      carried.source_columns,
       carried.selectors,
       stream,
       *space,

@@ -93,7 +93,8 @@ bool is_wide_integer_sum(sirius::aggregate_id id, sirius::logical_type const& in
 grouped_aggregate_layout::grouped_aggregate_layout(std::size_t num_keys,
                                                    std::size_t num_partials,
                                                    std::span<aggregate_slot const> slots)
-  : grouped_aggregate_layout(num_keys, num_partials, make_carried_block_layout(slots).inputs.size())
+  : grouped_aggregate_layout(
+      num_keys, num_partials, make_carried_block_layout(slots).source_columns.size())
 {
 }
 
@@ -296,9 +297,9 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
   }
   auto const block  = make_carried_block_layout(result.aggregate_slots);
   auto const layout = grouped_aggregate_layout{
-    result.group_idx.size(), result.cudf_aggregates.size(), block.inputs.size()};
+    result.group_idx.size(), result.cudf_aggregates.size(), block.source_columns.size()};
   D_ASSERT(result.local_types.size() == layout.carried_column(0));
-  for (auto const column : block.inputs) {
+  for (auto const column : block.source_columns) {
     result.local_types.push_back(carried_types.at(column));
   }
   D_ASSERT(result.local_types.size() == layout.num_columns());
@@ -312,8 +313,8 @@ carried_block_layout make_carried_block_layout(std::span<aggregate_slot const> a
   std::vector<first_slot const*> firsts;
   for (auto const& slot : aggregate_slots) {
     if (auto const* first = std::get_if<first_slot>(&slot)) {
-      D_ASSERT(first->carried_idx == block.inputs.size());
-      block.inputs.push_back(first->input_idx);
+      D_ASSERT(first->carried_idx == block.source_columns.size());
+      block.source_columns.push_back(first->input_idx);
       firsts.push_back(first);
     }
   }
@@ -352,21 +353,21 @@ carried_block_layout make_carried_block_layout(std::span<aggregate_slot const> a
     // Only this selector's gather moves its row's values, so only its own positions are reused.
     auto const position_of = [&](cudf::size_type column) {
       auto const reused = std::ranges::find_if(selector.positions, [&](cudf::size_type position) {
-        return block.inputs[static_cast<std::size_t>(position)] == column;
+        return block.source_columns[static_cast<std::size_t>(position)] == column;
       });
       if (reused != selector.positions.end()) { return *reused; }
-      auto const appended = static_cast<cudf::size_type>(block.inputs.size());
-      block.inputs.push_back(column);
+      auto const appended = static_cast<cudf::size_type>(block.source_columns.size());
+      block.source_columns.push_back(column);
       selector.positions.push_back(appended);
       return appended;
     };
     auto const& rule = *rules[index];
     for (auto const& key : rule.order) {
-      selector.order.positions.push_back(position_of(key.input_idx));
+      selector.order.key_positions.push_back(position_of(key.input_idx));
       selector.order.column_order.push_back(key.column_order);
       selector.order.null_precedence.push_back(key.null_precedence);
     }
-    if (rule.eligibility) { selector.eligibility = position_of(*rule.eligibility); }
+    if (rule.eligibility) { selector.eligibility_position = position_of(*rule.eligibility); }
   }
   return block;
 }

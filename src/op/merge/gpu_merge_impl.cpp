@@ -464,7 +464,7 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
   std::vector<cudf::size_type> carried(static_cast<std::size_t>(num_carried));
   std::iota(carried.begin(), carried.end(), static_cast<cudf::size_type>(layout.carried_column(0)));
   auto const carried_partials = concatenated->view().select(carried);
-  auto const row_selectors =
+  auto const selector_requests =
     detail::append_carried_selector_requests(requests, carried_partials, selectors, stream, mr);
 
   // Call cudf groupby and populate output columns
@@ -487,7 +487,7 @@ std::shared_ptr<cucascade::data_batch> gpu_merge_impl::merge_grouped_aggregate(
   // them all by that selector keeps them from one row.
   std::ranges::move(detail::gather_carried_block(carried_partials,
                                                  selectors,
-                                                 row_selectors,
+                                                 selector_requests,
                                                  groupby_result.second,
                                                  "merge_grouped_agg",
                                                  stream,

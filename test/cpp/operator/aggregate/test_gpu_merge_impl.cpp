@@ -957,9 +957,9 @@ std::vector<carried_selector> one_selector(cudf::size_type num_carried,
                                            carried_row_order order,
                                            std::optional<cudf::size_type> eligibility = {})
 {
-  auto selectors           = any_row(num_carried);
-  selectors[0].order       = std::move(order);
-  selectors[0].eligibility = eligibility;
+  auto selectors                    = any_row(num_carried);
+  selectors[0].order                = std::move(order);
+  selectors[0].eligibility_position = eligibility;
   return selectors;
 }
 
@@ -1059,7 +1059,7 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
   std::vector<int> const group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> const aggregates = {cudf::aggregation::Kind::SUM};
   std::vector<int> const aggregate_idx                  = {1};
-  std::vector<int> const carried_idx                    = {2, 3};
+  std::vector<int> const carried_source_columns         = {2, 3};
   constexpr int num_batches                             = 3;
   constexpr int rows_per_batch                          = 20;
 
@@ -1080,7 +1080,7 @@ TEST_CASE("Grouped aggregate carries columns from one row of each group",
                                                                  aggregates,
                                                                  aggregate_idx,
                                                                  {},
-                                                                 carried_idx,
+                                                                 carried_source_columns,
                                                                  any_row(2),
                                                                  cudf::get_default_stream(),
                                                                  *mem_space));
@@ -1153,7 +1153,7 @@ TEST_CASE("Grouped aggregate carries columns beside an M2 state",
   std::vector<int> const group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> const aggregates = {cudf::aggregation::Kind::M2};
   std::vector<int> const aggregate_idx                  = {1};
-  std::vector<int> const carried_idx                    = {2, 3};
+  std::vector<int> const carried_source_columns         = {2, 3};
   constexpr int num_batches                             = 3;
   constexpr int rows_per_batch                          = 24;
   constexpr int num_groups                              = 3;
@@ -1188,7 +1188,7 @@ TEST_CASE("Grouped aggregate carries columns beside an M2 state",
                                                                  aggregates,
                                                                  aggregate_idx,
                                                                  {},
-                                                                 carried_idx,
+                                                                 carried_source_columns,
                                                                  any_row(2),
                                                                  cudf::get_default_stream(),
                                                                  *mem_space));
@@ -1312,7 +1312,7 @@ namespace {
 /// A single-key ascending row order over carried position @p position, NULLs last.
 carried_row_order ascending_order(cudf::size_type position)
 {
-  return {.positions       = {position},
+  return {.key_positions   = {position},
           .column_order    = {cudf::order::ASCENDING},
           .null_precedence = {cudf::null_order::AFTER}};
 }
@@ -1481,7 +1481,7 @@ TEST_CASE("Ordered grouped aggregate honors NULL placement, direction and every 
       to_cudf_sort_order({sort_direction::descending, null_placement::first});
     auto const [t2_order, t2_nulls] =
       to_cudf_sort_order({sort_direction::ascending, null_placement::last});
-    carried_row_order const order{.positions       = {1, 2},
+    carried_row_order const order{.key_positions   = {1, 2},
                                   .column_order    = {t1_order, t2_order},
                                   .null_precedence = {t1_nulls, t2_nulls}};
     auto ro_batch = input->to_read_only();
@@ -1515,7 +1515,7 @@ TEST_CASE("Ordered grouped aggregate honors NULL placement, direction and every 
     auto const [d_order, d_nulls] = to_cudf_sort_order(
       {desc ? sort_direction::descending : sort_direction::ascending, null_placement::last});
     carried_row_order const order{
-      .positions = {1}, .column_order = {d_order}, .null_precedence = {d_nulls}};
+      .key_positions = {1}, .column_order = {d_order}, .null_precedence = {d_nulls}};
     auto ro_batch = input->to_read_only();
     auto output   = gpu_aggregate_impl::local_grouped_aggregate(
       ro_batch, {0}, {}, {}, {}, {1, 2}, one_selector(2, order), stream, *mem_space);
@@ -1679,7 +1679,7 @@ TEST_CASE("Eligible selector tells FALSE and NULL eligibility apart from NULL an
     {sirius::ast::sort_direction::ascending,
      nulls_first ? sirius::ast::null_placement::first : sirius::ast::null_placement::last});
   carried_row_order const key{
-    .positions = {1}, .column_order = {order}, .null_precedence = {nulls}};
+    .key_positions = {1}, .column_order = {order}, .null_precedence = {nulls}};
   auto ro_batch = input->to_read_only();
   auto output   = gpu_aggregate_impl::local_grouped_aggregate(ro_batch,
                                                               {0},
@@ -1741,7 +1741,7 @@ TEST_CASE("Eligible merge ranks only partial rows whose eligibility is TRUE",
   auto const [order, nulls] = to_cudf_sort_order(
     {sirius::ast::sort_direction::ascending, sirius::ast::null_placement::first});
   carried_row_order const key{
-    .positions = {1}, .column_order = {order}, .null_precedence = {nulls}};
+    .key_positions = {1}, .column_order = {order}, .null_precedence = {nulls}};
   auto output = gpu_merge_impl::merge_grouped_aggregate(ro_batches,
                                                         1,
                                                         {},
@@ -1776,7 +1776,7 @@ TEST_CASE("Two selectors pick their own rows through the merge",
     {.positions = {0, 2}, .order = ascending_order(2)},
     {.positions = {1, 3},
      .order     = {
-           .positions = {3}, .column_order = {descending}, .null_precedence = {descending_nulls}}}};
+           .key_positions = {3}, .column_order = {descending}, .null_precedence = {descending_nulls}}}};
   auto output = gpu_merge_impl::merge_grouped_aggregate(ro_batches,
                                                         1,
                                                         {},
@@ -1811,12 +1811,13 @@ TEST_CASE("Grouped aggregate refuses selectors that do not partition the carried
   }
   SECTION("an eligibility position another selector fills")
   {
-    check({{.positions = {0}, .eligibility = 1}, {.positions = {1}}}, 2);
+    check({{.positions = {0}, .eligibility_position = 1}, {.positions = {1}}}, 2);
   }
   SECTION("a valid partition passes")
   {
     REQUIRE_NOTHROW(require_valid_selectors(
-      std::vector<carried_selector>{{.positions = {1}}, {.positions = {0, 2}, .eligibility = 2}},
+      std::vector<carried_selector>{{.positions = {1}},
+                                    {.positions = {0, 2}, .eligibility_position = 2}},
       3,
       "test"));
   }

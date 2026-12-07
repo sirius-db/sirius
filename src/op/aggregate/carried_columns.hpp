@@ -53,15 +53,15 @@ namespace sirius::op {
  *
  * Keys are positions in the carried block, so one value serves both kernels:
  * `gpu_aggregate_impl::local_grouped_aggregate` reads position `p` as input column
- * `carried_idx[p]`, and `gpu_merge_impl::merge_grouped_aggregate` reads it as the partial's
- * carried column `p`. The three vectors are parallel.
+ * `carried_source_columns[p]`, and `gpu_merge_impl::merge_grouped_aggregate` reads it as the
+ * partial's carried column `p`. The three vectors are parallel.
  */
 struct carried_row_order {
-  std::vector<cudf::size_type> positions;         ///< Key columns, as carried-block positions
+  std::vector<cudf::size_type> key_positions;     ///< Key columns, as carried-block positions
   std::vector<cudf::order> column_order;          ///< Direction of each key
   std::vector<cudf::null_order> null_precedence;  ///< cuDF null order of each key
 
-  [[nodiscard]] bool empty() const noexcept { return positions.empty(); }
+  [[nodiscard]] bool empty() const noexcept { return key_positions.empty(); }
   bool operator==(carried_row_order const&) const = default;
 };
 
@@ -73,11 +73,12 @@ struct carried_row_order {
  * gathered from the selector's own row.
  */
 struct carried_selector {
-  std::vector<cudf::size_type> positions;      ///< Carried positions filled from its row
-  carried_row_order order;                     ///< Row order; empty: any row
-  std::optional<cudf::size_type> eligibility;  ///< BOOL8 position a winner holds true in; none: any
+  std::vector<cudf::size_type> positions;  ///< Carried positions filled from its row
+  carried_row_order order;                 ///< Row order; empty: any row
+  std::optional<cudf::size_type>
+    eligibility_position;  ///< BOOL8 position a winner holds true in; none: any
 
-  [[nodiscard]] bool any_row() const noexcept { return order.empty() && !eligibility; }
+  [[nodiscard]] bool any_row() const noexcept { return order.empty() && !eligibility_position; }
   bool operator==(carried_selector const&) const = default;
 };
 
@@ -169,8 +170,8 @@ struct carried_selector_request {
  *
  * @param carried The carried columns, in the row order of the groupby input
  * @param selector The row choice whose positions are gathered
- * @param row_selector The `append_carried_selector_request` result for @p selector, whose request
- * produced @p selected
+ * @param selector_request The `append_carried_selector_request` result for @p selector, whose
+ * request produced @p selected
  * @param selected Result of the request identified by `carried_selector_request::request_idx`
  * @param stream CUDA stream used for device operations
  * @param mr Device memory resource used for the returned columns
@@ -180,7 +181,7 @@ struct carried_selector_request {
 [[nodiscard]] std::vector<std::unique_ptr<cudf::column>> gather_carried_columns(
   cudf::table_view carried,
   carried_selector const& selector,
-  carried_selector_request const& row_selector,
+  carried_selector_request const& selector_request,
   cudf::column_view selected,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr);
@@ -220,7 +221,7 @@ struct carried_selector_request {
  *
  * @param carried The carried columns, in the row order of the groupby input
  * @param selectors The row choices, which `require_valid_selectors` accepts for @p carried
- * @param row_selectors The `append_carried_selector_requests` result for @p selectors
+ * @param selector_requests The `append_carried_selector_requests` result for @p selectors
  * @param results The groupby's results, indexed by `carried_selector_request::request_idx`
  * @param caller Kernel name for the debug log
  * @param stream CUDA stream used for device operations
@@ -231,7 +232,7 @@ struct carried_selector_request {
 [[nodiscard]] std::vector<std::unique_ptr<cudf::column>> gather_carried_block(
   cudf::table_view carried,
   std::span<carried_selector const> selectors,
-  std::span<carried_selector_request const> row_selectors,
+  std::span<carried_selector_request const> selector_requests,
   std::span<cudf::groupby::aggregation_result const> results,
   std::string_view caller,
   ::cuda::stream_ref stream,

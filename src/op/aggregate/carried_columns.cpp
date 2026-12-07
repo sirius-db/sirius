@@ -74,15 +74,15 @@ void require_valid_selectors(std::span<carried_selector const> selectors,
       slot = true;
     }
     auto const& order = selector.order;
-    if (order.column_order.size() != order.positions.size() ||
-        order.null_precedence.size() != order.positions.size()) {
+    if (order.column_order.size() != order.key_positions.size() ||
+        order.null_precedence.size() != order.key_positions.size()) {
       fail("include an order whose directions or NULL placements do not match its keys");
     }
     auto const owns = [&](cudf::size_type position) {
       return std::ranges::find(selector.positions, position) != selector.positions.end();
     };
-    if (!std::ranges::all_of(order.positions, owns) ||
-        (selector.eligibility && !owns(*selector.eligibility))) {
+    if (!std::ranges::all_of(order.key_positions, owns) ||
+        (selector.eligibility_position && !owns(*selector.eligibility_position))) {
       fail("read a key or eligibility position another selector fills");
     }
   }
@@ -99,35 +99,35 @@ carried_selector_request append_carried_selector_request(
   auto const& order  = selector.order;
   auto row_positions = cudf::sequence(
     carried.num_rows(), cudf::numeric_scalar<cudf::size_type>(0, true, stream), stream, mr);
-  carried_selector_request row_selector{};
+  carried_selector_request selector_request{};
   if (order.empty()) {
-    row_selector.values = std::move(row_positions);
+    selector_request.values = std::move(row_positions);
   } else {
-    row_selector.permutation = cudf::sorted_order(
-      carried.select(order.positions), order.column_order, order.null_precedence, stream, mr);
+    selector_request.permutation = cudf::sorted_order(
+      carried.select(order.key_positions), order.column_order, order.null_precedence, stream, mr);
     // rank[permutation[i]] = i: every row's sorted position, a permutation of the row positions.
     cudf::table_view const positions{{row_positions->view()}};
-    row_selector.values =
-      std::move(cudf::scatter(positions, row_selector.permutation->view(), positions, stream, mr)
-                  ->release()[0]);
+    selector_request.values = std::move(
+      cudf::scatter(positions, selector_request.permutation->view(), positions, stream, mr)
+        ->release()[0]);
   }
-  if (selector.eligibility) {
-    auto const eligible = carried.column(*selector.eligibility);
+  if (selector.eligibility_position) {
+    auto const eligible = carried.column(*selector.eligibility_position);
     if (eligible.type().id() != cudf::type_id::BOOL8) {
       throw std::runtime_error(
         std::format("append_carried_selector_request: eligibility position {} is not BOOL8",
-                    *selector.eligibility));
+                    *selector.eligibility_position));
     }
     // FALSE and NULL both clear the bit, so MIN passes over every row FILTER would drop.
     auto [mask, null_count] = cudf::bools_to_mask(eligible, stream, mr);
-    row_selector.values->set_null_mask(std::move(*mask), null_count);
+    selector_request.values->set_null_mask(std::move(*mask), null_count);
   }
   cudf::groupby::aggregation_request request;
-  request.values = row_selector.values->view();
+  request.values = selector_request.values->view();
   request.aggregations.push_back(cudf::make_min_aggregation<cudf::groupby_aggregation>());
-  row_selector.request_idx = requests.size();
+  selector_request.request_idx = requests.size();
   requests.push_back(std::move(request));
-  return row_selector;
+  return selector_request;
 }
 
 namespace {
@@ -148,27 +148,29 @@ std::unique_ptr<cudf::column> nulls_past_end(cudf::column_view rows,
 std::vector<std::unique_ptr<cudf::column>> gather_carried_columns(
   cudf::table_view carried,
   carried_selector const& selector,
-  carried_selector_request const& row_selector,
+  carried_selector_request const& selector_request,
   cudf::column_view selected,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   // Without eligibility `selected` has no nulls, so every gathered row is in range.
-  auto const policy   = selector.eligibility ? cudf::out_of_bounds_policy::NULLIFY
-                                             : cudf::out_of_bounds_policy::DONT_CHECK;
+  auto const policy   = selector.eligibility_position ? cudf::out_of_bounds_policy::NULLIFY
+                                                      : cudf::out_of_bounds_policy::DONT_CHECK;
   auto const num_rows = carried.num_rows();
   std::unique_ptr<cudf::column> rows;
-  if (selector.eligibility) {
+  if (selector.eligibility_position) {
     rows     = nulls_past_end(selected, num_rows, stream, mr);
     selected = rows->view();
   }
-  if (row_selector.permutation) {
+  if (selector_request.permutation) {
     // MIN of a rank is a sorted position, not a row; the permutation maps it to its row.
     rows = std::move(
       cudf::gather(
-        cudf::table_view{{row_selector.permutation->view()}}, selected, policy, stream, mr)
+        cudf::table_view{{selector_request.permutation->view()}}, selected, policy, stream, mr)
         ->release()[0]);
-    if (selector.eligibility) { rows = nulls_past_end(rows->view(), num_rows, stream, mr); }
+    if (selector.eligibility_position) {
+      rows = nulls_past_end(rows->view(), num_rows, stream, mr);
+    }
     selected = rows->view();
   }
   return cudf::gather(carried.select(selector.positions), selected, policy, stream, mr)->release();
@@ -186,19 +188,19 @@ std::vector<carried_selector_request> append_carried_selector_requests(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
-  std::vector<carried_selector_request> row_selectors;
-  row_selectors.reserve(selectors.size());
+  std::vector<carried_selector_request> selector_requests;
+  selector_requests.reserve(selectors.size());
   for (auto const& selector : selectors) {
-    row_selectors.push_back(
+    selector_requests.push_back(
       append_carried_selector_request(requests, carried, selector, stream, mr));
   }
-  return row_selectors;
+  return selector_requests;
 }
 
 std::vector<std::unique_ptr<cudf::column>> gather_carried_block(
   cudf::table_view carried,
   std::span<carried_selector const> selectors,
-  std::span<carried_selector_request const> row_selectors,
+  std::span<carried_selector_request const> selector_requests,
   std::span<cudf::groupby::aggregation_result const> results,
   [[maybe_unused]] std::string_view caller,
   ::cuda::stream_ref stream,
@@ -206,14 +208,15 @@ std::vector<std::unique_ptr<cudf::column>> gather_carried_block(
 {
   std::vector<std::unique_ptr<cudf::column>> block(static_cast<std::size_t>(carried.num_columns()));
   for (std::size_t selector_idx = 0; selector_idx < selectors.size(); ++selector_idx) {
-    auto const& selector     = selectors[selector_idx];
-    auto const& row_selector = row_selectors[selector_idx];
-    auto columns             = gather_carried_columns(carried,
-                                          selector,
-                                          row_selector,
-                                          results[row_selector.request_idx].results.front()->view(),
-                                          stream,
-                                          mr);
+    auto const& selector         = selectors[selector_idx];
+    auto const& selector_request = selector_requests[selector_idx];
+    auto columns =
+      gather_carried_columns(carried,
+                             selector,
+                             selector_request,
+                             results[selector_request.request_idx].results.front()->view(),
+                             stream,
+                             mr);
     SIRIUS_LOG_DEBUG(
       "{}: carried selector {} gathered {} column(s) by {}{} ({} rows in, {} groups)",
       caller,
@@ -221,8 +224,8 @@ std::vector<std::unique_ptr<cudf::column>> gather_carried_block(
       columns.size(),
       selector.order.empty()
         ? std::string{"MIN row position"}
-        : std::format("MIN rank under {} order key(s)", selector.order.positions.size()),
-      selector.eligibility ? " over eligible rows" : "",
+        : std::format("MIN rank under {} order key(s)", selector.order.key_positions.size()),
+      selector.eligibility_position ? " over eligible rows" : "",
       carried.num_rows(),
       columns.front()->size());
     for (std::size_t i = 0; i < columns.size(); ++i) {

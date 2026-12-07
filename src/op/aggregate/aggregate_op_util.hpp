@@ -329,8 +329,8 @@ CudfAggregateDefinitions convert_duckdb_aggregates_to_cudf(
 struct carried_block_layout {
   /// Child column at each carried position: each FIRST input at its `carried_idx`, then the order
   /// keys and eligibility columns that a selector does not already carry
-  std::vector<int> inputs;
-  /// The row choices; their positions partition the positions of `inputs`
+  std::vector<int> source_columns;
+  /// The row choices; their positions partition the positions of `source_columns`
   std::vector<carried_selector> selectors;
 };
 

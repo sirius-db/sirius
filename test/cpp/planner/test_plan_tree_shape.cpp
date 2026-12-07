@@ -2663,7 +2663,8 @@ TEST_CASE_METHOD(
       actual_inputs.push_back(first->input_idx);
     }
     CHECK(actual_inputs == first_inputs);
-    CHECK(sirius::op::make_carried_block_layout(aggregate.aggregate_slots).inputs == first_inputs);
+    CHECK(sirius::op::make_carried_block_layout(aggregate.aggregate_slots).source_columns ==
+          first_inputs);
     return &aggregate;
   };
 
@@ -2778,7 +2779,7 @@ TEST_CASE_METHOD(
     auto const* sum = std::get_if<sirius::op::plain_slot>(&aggregate.aggregate_slots[1]);
     REQUIRE(sum != nullptr);
     CHECK(sum->partial_idx == 0);
-    CHECK(sirius::op::make_carried_block_layout(aggregate.aggregate_slots).inputs ==
+    CHECK(sirius::op::make_carried_block_layout(aggregate.aggregate_slots).source_columns ==
           std::vector<int>{1});
     // The local and PARTITION schemas are the partial layout, not the declared one.
     CHECK(hgb->get_types() == aggregate.local_types);
@@ -3155,9 +3156,10 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
         chain.firsts.push_back(*first);
       }
     }
-    CHECK(merge_op.partial_layout().num_carried() == chain.block.inputs.size());
+    CHECK(merge_op.partial_layout().num_carried() == chain.block.source_columns.size());
     // Order keys or masks after the FIRST columns must be dropped by the merge.
-    CHECK(merge_op.partials_are_output() == (chain.block.inputs.size() == chain.firsts.size()));
+    CHECK(merge_op.partials_are_output() ==
+          (chain.block.source_columns.size() == chain.firsts.size()));
     CHECK(hgb->get_types() == local.local_types);
     CHECK(local.local_types.size() == local.partial_layout().num_columns());
     return chain;
@@ -3177,8 +3179,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
       chain.firsts[0].order ==
       std::vector<order_key>{
         {.input_idx = 1, .column_order = descending, .null_precedence = nulls_last_descending}});
-    CHECK(chain.block.inputs == std::vector<int>{1});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.source_columns == std::vector<int>{1});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
   }
 
   SECTION("a FIRST ordered by its own value carries that column once")
@@ -3189,9 +3191,9 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 1);
-    CHECK(chain.block.inputs.size() == 1);
+    CHECK(chain.block.source_columns.size() == 1);
     REQUIRE(chain.block.selectors.size() == 1);
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
     auto* merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_GROUP_BY);
     REQUIRE(merge != nullptr);
     CHECK(merge->Cast<sirius::op::sirius_physical_grouped_aggregate_merge>().partials_are_output());
@@ -3259,8 +3261,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 2);
     CHECK(chain.firsts[0].order == chain.firsts[1].order);
-    CHECK(chain.block.inputs == std::vector<int>{1, 2});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.source_columns == std::vector<int>{1, 2});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
   }
 
   SECTION("a user-written arg_min_null over create_sort_key is decoded")
@@ -3407,8 +3409,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto const chain = require_ordered_chain(plan.get());
     CHECK(chain.local->cudf_aggregates ==
           std::vector<cudf::aggregation::Kind>{cudf::aggregation::Kind::SUM});
-    CHECK(chain.block.inputs == std::vector<int>{1});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.source_columns == std::vector<int>{1});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
     CHECK(chain.block.selectors[0].order.column_order == std::vector<cudf::order>{ascending});
     CHECK(chain.block.selectors[0].order.null_precedence ==
           std::vector<cudf::null_order>{nulls_last_ascending});
@@ -3455,7 +3457,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(chain.firsts[0].order.size() == 1);
     CHECK(chain.firsts[0].order == chain.firsts[1].order);
     CHECK(chain.firsts[0].order[0].column_order == ascending);
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
   }
 
   SECTION("FIRSTs sharing a two-key ORDER BY keep both keys")
@@ -3473,8 +3475,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(chain.firsts[0].order[1].column_order == descending);
     CHECK(chain.firsts[0].order[1].null_precedence == nulls_last_descending);
     // Each key is also one of the two FIRSTs' values, so the selector ranks those positions.
-    CHECK(chain.block.inputs == std::vector<int>{1, 2});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0, 1});
+    CHECK(chain.block.source_columns == std::vector<int>{1, 2});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0, 1});
   }
 
   SECTION("an unordered FIRST rides the ordered FIRST's row")
@@ -3486,8 +3488,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 2);
     CHECK(chain.firsts[1].order.empty());
-    CHECK(chain.block.inputs == std::vector<int>{1, 2});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.source_columns == std::vector<int>{1, 2});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
   }
 
   SECTION("a GROUP BY FIRST ordered by its key is unordered")
@@ -3523,9 +3525,9 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
           std::vector<order_key>{
             {.input_idx = 1, .column_order = ascending, .null_precedence = nulls_last_ascending}});
     // The key is the carried column itself, so the selector ranks that position.
-    CHECK(chain.block.inputs == std::vector<int>{1});
+    CHECK(chain.block.source_columns == std::vector<int>{1});
     REQUIRE(chain.block.selectors.size() == 1);
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
   }
 
   SECTION("DISTINCT ON carries a hidden ORDER BY key as its own FIRST")
@@ -3538,8 +3540,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 2);
     REQUIRE(chain.block.selectors.size() == 1);
-    REQUIRE(chain.block.inputs.size() == 2);
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{1, 0});
+    REQUIRE(chain.block.source_columns.size() == 2);
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{1, 0});
   }
 
   SECTION("FIRSTs under different ORDER BYs get one selector each")
@@ -3552,12 +3554,12 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.firsts.size() == 2);
-    CHECK(chain.block.inputs == std::vector<int>{1, 2, 1});
+    CHECK(chain.block.source_columns == std::vector<int>{1, 2, 1});
     REQUIRE(chain.block.selectors.size() == 2);
     CHECK(chain.block.selectors[0].positions == std::vector<cudf::size_type>{0});
-    CHECK(chain.block.selectors[0].order.positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
     CHECK(chain.block.selectors[1].positions == std::vector<cudf::size_type>{1, 2});
-    CHECK(chain.block.selectors[1].order.positions == std::vector<cudf::size_type>{2});
+    CHECK(chain.block.selectors[1].order.key_positions == std::vector<cudf::size_type>{2});
   }
 
   SECTION("a FIRST and a LAST over one ORDER BY get one selector each")
@@ -3578,7 +3580,7 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
       *con, "SELECT id, first(id), first(val ORDER BY val) FROM big_left GROUP BY id");
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
-    CHECK(chain.block.inputs == std::vector<int>{1, 2});
+    CHECK(chain.block.source_columns == std::vector<int>{1, 2});
     REQUIRE(chain.block.selectors.size() == 1);
     CHECK(chain.block.selectors[0].positions == std::vector<cudf::size_type>{0, 1});
   }
@@ -3595,9 +3597,9 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     REQUIRE(chain.firsts[0].eligibility.has_value());
     CHECK(chain.firsts[0].eligibility == chain.firsts[1].eligibility);
     REQUIRE(chain.block.selectors.size() == 1);
-    CHECK(chain.block.selectors[0].eligibility.has_value());
+    CHECK(chain.block.selectors[0].eligibility_position.has_value());
     // The two values and the mask; the key is the first value.
-    CHECK(chain.block.inputs.size() == 3);
+    CHECK(chain.block.source_columns.size() == 3);
   }
 
   SECTION("an unordered FIRST with a FILTER does not ride a selector without one")
@@ -3609,8 +3611,8 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
     REQUIRE(chain.block.selectors.size() == 2);
-    CHECK_FALSE(chain.block.selectors[0].eligibility.has_value());
-    CHECK(chain.block.selectors[1].eligibility.has_value());
+    CHECK_FALSE(chain.block.selectors[0].eligibility_position.has_value());
+    CHECK(chain.block.selectors[1].eligibility_position.has_value());
     CHECK(chain.block.selectors[1].order.empty());
   }
 
@@ -3706,7 +3708,7 @@ TEST_CASE_METHOD(
   auto const block = sirius::op::make_carried_block_layout(local.aggregate_slots);
   REQUIRE(block.selectors.size() == 1);
   CHECK(block.selectors[0].order.empty());
-  CHECK(block.selectors[0].eligibility.has_value());
+  CHECK(block.selectors[0].eligibility_position.has_value());
 }
 
 TEST_CASE_METHOD(plan_tree_shape_fixture,
