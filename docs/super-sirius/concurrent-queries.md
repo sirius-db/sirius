@@ -30,7 +30,9 @@ fragments of one Context are built and run at the same time, up to the admission
 [Concurrent fragments](streaming-fragments.md#concurrent-fragments)). Building a fragment takes
 shared planning access and does not retain a query admission permit. Running one holds a permit
 through execution and retirement, also while it waits for the senders of an exchange input, and
-nested execution windows on one connection fail explicitly.
+nested execution windows on one connection fail explicitly. The fragments of one
+[query group](streaming-fragments.md#query-groups) share one permit instead, which the group
+holds from its first member's admission until it ends.
 Independent DatabaseInstances sharing the process GPU allocator require a separate ownership
 contract. Multiple connections to one DatabaseInstance use the shared runtime described here.
 
