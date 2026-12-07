@@ -79,6 +79,9 @@ struct op_attrs {
   // A Dictionary from `dictionary_lowcard`: the caller asserts few distinct values, so the
   // encoder skips its cardinality check. Encode-only, like bitpack_gcd.
   bool dictionary_lowcard = false;
+  // A Dictionary from `(keys=<token>)`: its STRING encoder starts from the keys cached under the
+  // token and caches the keys it encodes with. Encode-only, like bitpack_gcd.
+  std::optional<std::uint64_t> dictionary_keys;
 };
 
 struct PlanNode {

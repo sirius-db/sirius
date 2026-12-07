@@ -78,6 +78,17 @@ inline constexpr std::string_view kBitpackGcdName = "bitpack_gcd";
 // with op_attrs::dictionary_lowcard set; persisted trees and the decoder see a Dictionary.
 inline constexpr std::string_view kDictionaryLowcardName = "dictionary_lowcard";
 
+// A Dictionary's DSL name: `dictionary` or `dictionary_lowcard`, optionally followed by
+// `(keys=<token>)`. A token names the cached keys a STRING column's encoder starts from, and
+// under which it caches the keys it encodes with; like lowcard, it is encode-only.
+struct dictionary_name {
+  bool lowcard = false;
+  std::optional<std::uint64_t> keys;
+};
+
+// The Dictionary that @p name spells, or nullopt if it spells none.
+std::optional<dictionary_name> parse_dictionary_name(std::string_view name);
+
 // Resolve a DSL compressor name (including parameterised suffix forms) to its
 // OpId, or nullopt if unrecognised.
 std::optional<OpId> op_id_from_name(std::string const& name);

@@ -60,9 +60,10 @@ std::optional<PlanTree> plan_tree_from_steps(std::vector<plan_step> const& steps
     if (step.compressor == kBitpackGcdName) {
       node.op                = "bitpack";
       node.attrs.bitpack_gcd = true;
-    } else if (step.compressor == kDictionaryLowcardName) {
+    } else if (auto const dictionary = parse_dictionary_name(step.compressor)) {
       node.op                       = "dictionary";
-      node.attrs.dictionary_lowcard = true;
+      node.attrs.dictionary_lowcard = dictionary->lowcard;
+      node.attrs.dictionary_keys    = dictionary->keys;
     }
 
     if (is_bitextract_compressor(step.compressor)) {

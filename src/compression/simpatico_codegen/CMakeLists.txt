@@ -140,6 +140,7 @@ add_library(
   src/operators/deflate_compressor.cu
   src/operators/bitjoin_bitextract.cu
   src/operators/dictionary_compressor.cu
+  src/operators/dictionary_keys_cache.cu
   src/operators/str_split_compressor.cu
   src/operators/nvcomp_batched_codec.cu
   # Plain-CUDA JIT host
