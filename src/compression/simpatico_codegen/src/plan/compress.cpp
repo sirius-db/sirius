@@ -146,7 +146,7 @@ std::unordered_map<std::string, cudf::column_view> borrow_str_split_channels(
           {"chars",
            cudf::column_view(cudf::data_type{cudf::type_id::UINT8},
                              static_cast<cudf::size_type>(chars_bytes),
-                             scv.chars_begin(stream),
+                             column.head<char>(),
                              nullptr,
                              0)}};
 }
@@ -572,9 +572,6 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
     }
 
     repr = compressor->compress(col_to_compress, stream, mr);
-    // Single-stream mode: sync so async compressors complete before we read
-    // output column views/sizes.
-    cudaStreamSynchronize(stream.get());
     if (!repr) {
       set_error("compressor '" + node.op + "' returned null representation");
       return;
@@ -643,10 +640,10 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
     reprs_by_input.emplace(repr_key, std::move(repr));
     repr_pending[repr_key] = pending;
   }
-  // The input column is fully consumed (compress already ran + synced and all
+  // The input column is fully consumed (compress is queued on `stream` and all
   // output views derive from `repr`, or from the walk's input, which outlives
-  // the walk); release it now so an upstream rep it backed can be freed before
-  // we descend.
+  // the walk); release it now, in stream order, so an upstream rep it backed can
+  // be freed before we descend.
   release_column(input_val);
   for (auto const& output_val : to_recurse) {
     if (failed) return;
@@ -666,6 +663,12 @@ std::unique_ptr<PlanTree> compress_column(cudf::column_view input,
   // Single-stream per column: all work runs on `stream`. Cross-column
   // parallelism is the caller's job (one column per worker thread, each on its
   // own stream). Intermediate device buffers are freed eagerly by the walk.
+  // Operators wait only to read device values; the column waits once here, on
+  // every exit, so the caller may free `input` (on any stream) once this returns.
+  struct stream_wait {
+    ::cuda::stream_ref stream;
+    ~stream_wait() { (void)cudaStreamSynchronize(stream.get()); }
+  } const wait_on_exit{stream};
 
   auto plan_tree = std::make_unique<PlanTree>();
   {
