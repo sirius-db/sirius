@@ -1146,7 +1146,8 @@ compressed_table read_compressed_table_subset_from_memory(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr,
   std::string* error_out,
-  payload_flush_fn const& flush)
+  payload_flush_fn const& flush,
+  std::optional<rmm::device_async_resource_ref> leaf_mr)
 {
   nvtx_scoped_range nvtx_range{"simpatico::io::read_table[memory,subset]"};
   Reader r{header.data(), header.size()};
@@ -1180,7 +1181,8 @@ compressed_table read_compressed_table_subset_from_memory(
     if (!parse_hpln_header(duplicate_reader, duplicate_records, error_out)) return {};
     selected.push_back(std::move(duplicate_records[idx]));
   }
-  return reconstruct_from_records(selected, fetch, flush, stream, mr, /*leaf_mr=*/mr, error_out);
+  return reconstruct_from_records(
+    selected, fetch, flush, stream, mr, leaf_mr.value_or(mr), error_out);
 }
 
 }  // namespace simpatico
