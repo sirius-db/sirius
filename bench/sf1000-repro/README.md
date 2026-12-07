@@ -55,7 +55,7 @@ are forwarded to `tpch_power_throughput.py` verbatim (e.g. `--scratch-db`, `--up
 | `PROBE_TRIES` | `20` | Attempts (60 s apart) of the GPU-pool probe before giving up. On a shared box the pool reservation fails for minutes after another workload exits (lazy driver reclaim) — the failing LOAD itself is the only reliable gate; nvidia-smi lies. |
 | `SF`, `DB`, `REFRESH` | SF1000 paths | Scale factor, native `.duckdb` input, refresh-set directory. |
 | `CUDF_SO`, `LAYOUT`, `CFG` | repro-kit paths | Optional patched libcudf to `LD_PRELOAD` (unset = pixi-provided, like `run.sh`), pin-layout JSON, Sirius config YAML. |
-| `SIRIUS_PRE_SQL` | pin compression, `ast_jit`, dictionary carrier SETs (as `run.sh`) | SQL run after `LOAD`, before any pin; override for diagnosis runs (e.g. append a log-level SET). Pin compression is the engine default, so replacing it keeps compression on unless the replacement sets `pin_table_compression = false`. |
+| `SIRIUS_PRE_SQL` | pin compression, `nvrtc_jit`, dictionary carrier SETs (as `run.sh`) | SQL run after `LOAD`, before any pin; override for diagnosis runs (e.g. append a log-level SET). Pin compression is the engine default, so replacing it keeps compression on unless the replacement sets `pin_table_compression = false`. |
 
 ### Diagnostics: sanitizer sweeps and concurrency gates
 
@@ -152,6 +152,14 @@ The JIT kernel cache persists to disk (`$HOME/.cudf/$VERSION/$ARCH`, override wi
 `(expression, sm arch, nvrtc version)` and survives process restart — measured: suite-wide
 first-iteration cost fell 28.99 s → 10.50 s on a warm cache.
 
+`run.sh` and `run-power.sh` now set `nvrtc_jit` instead, which compiles each projection list or
+filter predicate into one fused kernel (see
+[expression-executor.md](../../docs/super-sirius/expression-executor.md)). On the GB300 nightly
+it takes another 6–10% off the hot suite at SF100–SF1000 and raises QphH@Size from 12,074,831 to
+12,923,357. Its kernels are cached on disk in `$SIMPATICO_JIT_CACHE_DIR` (default
+`${XDG_CACHE_HOME:-$HOME/.cache}/simpatico/jit`); a cold cache adds about 0.1–0.2 s per query on the
+first run.
+
 ---
 
 ## Prerequisites
@@ -245,8 +253,9 @@ not that the behaviour is correct. The DuckDB-CPU comparison is the real oracle.
 Reproduction branch, not merge-ready. Specifically:
 
 - The three cuDF patches live on a fork and are not proposed upstream.
-- `ast_jit` is set per-run rather than as a default; two queries (q19, q22) regressed under it in
-  isolation, though both recovered in combination — that interaction is unresolved.
+- `nvrtc_jit` is set per-run rather than as a default. Under the earlier `ast_jit`, two queries
+  (q19, q22) regressed in isolation, though both recovered in combination; under `nvrtc_jit` both
+  are faster than under `ast_jit`.
 - The project's own unit and SQLLogic suites have **not** been run against this stack.
 - Nothing in the repo's tests crosses the 1M-row gate that the q16 change depends on, so that path
   is covered only by an ad-hoc GPU-vs-CPU harness.
