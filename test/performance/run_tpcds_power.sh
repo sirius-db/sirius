@@ -5,7 +5,7 @@
 #
 # A DATA directory with base/ and refresh/ runs the load and data maintenance tests too
 # (--flat-data). Otherwise, if <dataset>_duckdb_results/ exists next to DATA and
-# --duckdb-results is not given, every stream is validated against those saved results, and
+# none of --duckdb-results, --reference or --save-reference is given, every stream is validated against those saved results, and
 # without them a DuckDB CPU pass runs after the timed tests. Override with REF=<dir>.
 # Relative paths are relative to the caller's working directory.
 set -euo pipefail
@@ -24,7 +24,8 @@ source_args=(--input "$DATA")
 [[ -d "$DATA/base" && -d "$DATA/refresh" ]] && source_args=(--flat-data "$DATA")
 
 ref_args=()
-if [[ "${source_args[0]}" == --input && -d "$REF" && " $* " != *" --duckdb-results"* ]]; then
+if [[ "${source_args[0]}" == --input && -d "$REF" && " $* " != *" --duckdb-results"* &&
+      " $* " != *" --reference"* && " $* " != *" --save-reference"* ]]; then
   echo "run_tpcds_power.sh: validating against saved DuckDB results in $REF"
   ref_args=(--duckdb-results "$REF")
 fi

@@ -164,6 +164,50 @@ class KitEndToEndTest(unittest.TestCase):
         self.assertEqual(sorted(metrics["data_maintenance2"]["rows"]), ["2"])
         self.assertFalse(os.path.exists(os.path.join(output, run_dir, "tpcds.duckdb")))
 
+    def test_stored_reference_replaces_the_replay_and_fixes_the_seed(self):
+        output = tempfile.mkdtemp(prefix="tpcds-kit-out-")
+        self.addCleanup(shutil.rmtree, output)
+        reference = os.path.join(output, "reference")
+        os.makedirs(os.path.join(output, "runs"))
+        argv = [
+            "--sf", os.environ.get("TPCDS_FLAT_SF", "1"),
+            "--flat-data", os.environ["TPCDS_FLAT_DATA"],
+            "--engine", "cpu",
+            "--streams", "2",
+            "--queries", QUERIES,
+            "--output-root", os.path.join(output, "runs"),
+        ]  # fmt: skip
+
+        def run(*extra):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = runner.main(argv + list(extra))
+            runs = os.path.join(output, "runs")
+            (run_dir,) = os.listdir(runs)
+            with open(os.path.join(runs, run_dir, "metrics.json")) as f:
+                metrics = json.load(f)
+            shutil.rmtree(os.path.join(runs, run_dir))
+            return code, metrics
+
+        code, saved = run("--save-reference", reference)
+        self.assertEqual(code, 0)
+        with open(os.path.join(reference, "manifest.json")) as f:
+            manifest = json.load(f)
+        self.assertEqual(manifest["fingerprint"]["rngseed"], saved["rngseed"])
+        self.assertEqual(
+            manifest["labels"],
+            ["power", "throughput1_s1", "throughput1_s2"]
+            + ["throughput2_s3", "throughput2_s4"],
+        )
+
+        code, reused = run("--reference", reference)
+        self.assertEqual(code, 0)
+        self.assertEqual(reused["validation_status"], "passed")
+        self.assertEqual(reused["rngseed"], saved["rngseed"])
+
+        code, reseeded = run("--reference", reference, "--rngseed", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("rngseed", reseeded["validation_error"])
+
 
 class EndToEndTest(unittest.TestCase):
     @classmethod
@@ -238,6 +282,82 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(metrics["validation_status"], "failed")
         self.assertTrue(metrics["validation"]["power"]["q42"].startswith("validation"))
         self.assertEqual(metrics["validation"]["power"]["q3"], "success")
+
+    def _saved_reference(self):
+        reference = os.path.join(tempfile.mkdtemp(prefix="tpcds-power-ref-"), "ref")
+        self.addCleanup(shutil.rmtree, os.path.dirname(reference))
+        code, run_dir, metrics = self.run_main("--save-reference", reference)
+        self.assertEqual(code, 0)
+        self.assertEqual(metrics["validation_status"], "passed")
+        shutil.rmtree(run_dir)
+        return reference
+
+    def test_stored_reference_replaces_the_cpu_pass(self):
+        reference = self._saved_reference()
+        with open(os.path.join(reference, "manifest.json")) as f:
+            manifest = json.load(f)
+        self.assertEqual(manifest["labels"], ["queries"])
+        self.assertEqual(manifest["fingerprint"]["mode"], "fixed")
+        self.assertTrue(
+            os.path.isfile(os.path.join(reference, "queries", "q42", "result.txt"))
+        )
+
+        code, run_dir, metrics = self.run_main("--reference", reference)
+        self.assertEqual(code, 0)
+        self.assertEqual(metrics["validation_status"], "passed")
+        self.assertEqual(len(metrics["validation"]), 5)
+        self.assertFalse(os.path.exists(os.path.join(run_dir, "results", "duckdb")))
+
+    def test_stored_reference_mismatch_fails_the_run(self):
+        reference = self._saved_reference()
+        with open(os.path.join(reference, "queries", "q42", "result.txt"), "a") as f:
+            f.write("(1, 2, 3)\n")
+        code, run_dir, metrics = self.run_main("--reference", reference)
+        self.assertEqual(code, 1)
+        self.assertTrue(
+            metrics["validation"]["throughput2_s4"]["q42"].startswith("validation")
+        )
+        shutil.rmtree(run_dir)
+
+        # A reference for other queries fails validation but still reports the score.
+        code, _, metrics = self.run_main("--reference", reference, "--queries", "3,7")
+        self.assertEqual(code, 1)
+        self.assertEqual(metrics["validation_status"], "failed")
+        self.assertIn("queries_sha256", metrics["validation_error"])
+        self.assertGreater(metrics["qphds_power_throughput"], 0)
+
+    def test_incomplete_reference_is_rejected_before_the_run(self):
+        reference = self._saved_reference()
+        shutil.rmtree(os.path.join(reference, "queries"))
+        with self.assertRaises(SystemExit) as raised:
+            self.run_main("--reference", reference)
+        self.assertIn("missing states ['queries']", str(raised.exception))
+
+    def test_fixed_reference_is_saved_when_the_timed_run_fails(self):
+        reference = os.path.join(tempfile.mkdtemp(prefix="tpcds-power-ref-"), "ref")
+        self.addCleanup(shutil.rmtree, os.path.dirname(reference))
+        original = runner.run_stream
+
+        def failing(cur, plan, *rest):
+            return original(cur, [(3, ["SELECT * FROM no_such_table"])], *rest)
+
+        runner.run_stream = failing
+        try:
+            code, run_dir, metrics = self.run_main("--save-reference", reference)
+        finally:
+            runner.run_stream = original
+        self.assertEqual(code, 1)
+        self.assertEqual(metrics["validation_status"], "not run")
+        shutil.rmtree(run_dir)
+
+        code, _, metrics = self.run_main("--reference", reference)
+        self.assertEqual(code, 0)
+        self.assertEqual(metrics["validation_status"], "passed")
+
+    def test_save_reference_needs_a_new_directory(self):
+        argv = ["--sf", "1", "--input", "x", "--save-reference", self.output]
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            runner.parse_args(argv)
 
     def test_failing_query_stops_the_run_without_a_score(self):
         original = runner.run_stream

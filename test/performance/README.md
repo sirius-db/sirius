@@ -240,6 +240,18 @@ fetched rather than committed. Point `--kit-dir` (and the runner's `--kit`) at a
 official DSGen download to use that version instead. SF1 takes about a minute and
 1.3 GB.
 
+**Stored references.** The CPU results a run validates against depend only on its
+inputs, so they can be computed once and reused, as `tpch_power_throughput.py`
+does. `--save-reference DIR` stores them (`DIR/<state>/q<N>/result.txt`, then
+`manifest.json` with a fingerprint of the data, query texts, SF and, in kit mode,
+stream count and dsqgen seed). `--reference DIR` validates against them without
+the CPU pass or replay. A fingerprint mismatch fails validation
+(`validation_error` in `metrics.json`) but keeps the scores; a reference missing
+states is rejected before the run. A kit-mode reference holds one set of query
+streams, so runs that use it take its seed instead of the Load End Time. The
+fingerprint identifies the data by file sizes and mtimes; rebuild the reference
+after regenerating or copying it.
+
 `run_tpcds_power.sh` adds `run_tpcds.sh`'s engine settings and its saved-results
 lookup, and picks `--flat-data` when `DATA` has `base/` and `refresh/`:
 

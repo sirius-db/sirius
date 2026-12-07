@@ -32,6 +32,11 @@ runs after the timed tests. In kit mode the parameters change every run, so afte
 the timed tests a CPU-only replay loads a second database from the same flat files
 and runs the same streams and refresh runs in the same order.
 
+Both modes can store those CPU results (--save-reference DIR) and validate later runs
+against them (--reference DIR) without running them again, as tpch_power_throughput.py
+does. A kit-mode reference holds one stream set, so runs that use it take its dsqgen seed
+instead of the Load End Time.
+
 Examples:
     pixi run python test/performance/tpcds_power_throughput.py --sf 1 \
         --input test_datasets/tpcds_parquet_sf1 \
@@ -45,10 +50,12 @@ run_tpcds_power.sh wraps both with run_tpcds.sh's engine settings.
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
 import random
+import shutil
 import sys
 import threading
 import time
@@ -435,6 +442,137 @@ def validate_all(run_dir, reference_for, args, phases):
     return report
 
 
+# ---------------------------------------------------------------------------
+# Stored CPU references
+# ---------------------------------------------------------------------------
+#
+# The CPU results a run is validated against depend only on its inputs: with
+# fixed parameters, on the data and the query texts (every stream expects stream
+# 0's results); in kit mode, also on the stream count and the dsqgen seed, which
+# fix the query streams and the order of the refresh runs. So they can be
+# computed once (--save-reference) and reused (--reference). A reference
+# directory holds <label>/q<N>/result.txt per validated state plus
+# manifest.json, written last, carrying the fingerprint of the inputs.
+
+REFERENCE_FORMAT = 1
+REFERENCE_MANIFEST = "manifest.json"
+FIXED_LABEL = "queries"
+
+
+def expected_phases(args):
+    """The query phases a complete run validates, in run order."""
+    return ["power"] + [
+        f"throughput{test}_s{s}"
+        for test in (1, 2)
+        for s in throughput_streams(test, args.streams)
+    ]
+
+
+def reference_labels(args):
+    return expected_phases(args) if args.flat_data else [FIXED_LABEL]
+
+
+def _path_identity(path):
+    """Size and mtime of a file, or of every file under a directory.
+
+    Hashing hundreds of GB per run would cost more than the replay a reference
+    replaces; any rewrite of a file moves its mtime.
+    """
+    if os.path.isfile(path):
+        st = os.stat(path)
+        return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    digest, files, size = hashlib.sha256(), 0, 0
+    for root, dirs, names in os.walk(path):
+        dirs.sort()
+        for name in sorted(names):
+            full = os.path.join(root, name)
+            st = os.stat(full)
+            rel = os.path.relpath(full, path)
+            digest.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+            files += 1
+            size += st.st_size
+    return {"files": files, "size": size, "sha256": digest.hexdigest()}
+
+
+def reference_fingerprint(args, plans):
+    streams = sorted(plans) if args.flat_data else [0]
+    queries = json.dumps([[s, plans[s]] for s in streams])
+    fingerprint = {
+        "format": REFERENCE_FORMAT,
+        "mode": "kit" if args.flat_data else "fixed",
+        "sf": args.sf,
+        "queries_sha256": hashlib.sha256(queries.encode()).hexdigest(),
+        "input": _path_identity(args.flat_data or os.path.abspath(args.input)),
+    }
+    if args.flat_data:
+        fingerprint["streams"] = args.streams
+        fingerprint["rngseed"] = args.rngseed
+    return fingerprint
+
+
+def _label_dir(ref_dir, label):
+    return os.path.join(ref_dir, label)
+
+
+def load_reference_manifest(args):
+    """Read --reference's manifest and check that it has every state the run needs.
+
+    Runs before the timed tests, so an incomplete reference is rejected before any
+    timing. In kit mode without --rngseed the run takes the reference's seed, the
+    only one whose query streams it can validate.
+    """
+    path = os.path.join(args.reference, REFERENCE_MANIFEST)
+    try:
+        with open(path) as f:
+            manifest = json.load(f)
+        fingerprint = manifest["fingerprint"]
+        listed = set(manifest["labels"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"--reference: unreadable {path}: {e}") from None
+    if args.flat_data and args.rngseed is None:
+        args.rngseed = fingerprint.get("rngseed")
+    missing = [
+        label
+        for label in reference_labels(args)
+        if label not in listed or not os.path.isdir(_label_dir(args.reference, label))
+    ]
+    if missing:
+        raise SystemExit(f"--reference: {args.reference} is missing states {missing}")
+    return manifest
+
+
+def reference_mismatch(args, plans):
+    """Why --reference cannot validate this run, or None if it can."""
+    stored = args.reference_manifest["fingerprint"]
+    current = reference_fingerprint(args, plans)
+    if current == stored:
+        return None
+    diff = sorted(
+        k for k in stored.keys() | current.keys() if stored.get(k) != current.get(k)
+    )
+    return f"reference fingerprint mismatch in {diff}; rebuild with --save-reference"
+
+
+def save_reference(args, plans, phases, reference_for, metrics):
+    """Store the reference results this run validated against in --save-reference."""
+    if args.flat_data and phases != expected_phases(args):
+        log(f"Not saving a reference: the run stopped after {phases[-1]}")
+        return
+    labels = reference_labels(args)
+    manifest = {"fingerprint": reference_fingerprint(args, plans), "labels": labels}
+    if args.flat_data:
+        manifest["data_maintenance1_rows"] = metrics["data_maintenance1"]["rows"]
+    os.makedirs(args.save_reference)
+    for label in labels:
+        shutil.copytree(reference_for(label), _label_dir(args.save_reference, label))
+    tmp = os.path.join(args.save_reference, REFERENCE_MANIFEST + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, os.path.join(args.save_reference, REFERENCE_MANIFEST))
+    log(f"Reference written to {args.save_reference} ({len(labels)} states)")
+
+
 def _remove_database(path):
     for p in (path, path + ".wal"):
         if os.path.exists(p):
@@ -518,10 +656,27 @@ def parse_args(argv=None):
         help="Pin tier (default none; host with --flat-data on the GPU, where the load "
         "test pins every table so scans see the data maintenance changes)",
     )
-    p.add_argument(
+    reference = p.add_mutually_exclusive_group()
+    reference.add_argument(
         "--duckdb-results",
         default=None,
         help="Saved DuckDB results (q<N>/result.txt, or a directory with duckdb/)",
+    )
+    reference.add_argument(
+        "--save-reference",
+        metavar="DIR",
+        default=None,
+        help="Store the CPU results this run validates against in DIR (must not "
+        "exist yet), for reuse by --reference",
+    )
+    reference.add_argument(
+        "--reference",
+        metavar="DIR",
+        default=None,
+        help="Validate against CPU results stored by --save-reference instead of "
+        "running them; a reference built from other data, queries, streams or seed "
+        "fails validation. In kit mode the run takes the reference's dsqgen seed "
+        "unless --rngseed is given",
     )
     p.add_argument(
         "--no-validation", dest="validation", action="store_false", default=True
@@ -536,6 +691,14 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if args.streams < 1:
         p.error("--streams must be at least 1")
+    if (args.save_reference or args.reference) and not args.validation:
+        p.error("--save-reference and --reference need validation")
+    if args.save_reference:
+        args.save_reference = os.path.abspath(args.save_reference)
+        if os.path.exists(args.save_reference):
+            p.error(f"--save-reference: {args.save_reference} already exists")
+    if args.reference:
+        args.reference = os.path.abspath(args.reference)
     if args.flat_data:
         if args.streams % 2:
             p.error(
@@ -572,6 +735,8 @@ def open_database(path, engine):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.reference:
+        args.reference_manifest = load_reference_manifest(args)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     sf_label = f"{args.sf:g}"
     run_dir = os.path.join(
@@ -613,6 +778,8 @@ def main(argv=None):
         "git_branch": branch,
         "timestamp": ts,
         "duckdb_results": reference_dir,
+        "reference": args.reference,
+        "save_reference": args.save_reference,
         "qphds": None,
         "qphds_power_throughput": None,
         "validation_status": "skipped" if not args.validation else "not run",
@@ -643,14 +810,14 @@ def main(argv=None):
         try:
             if args.flat_data:
                 metrics["load"] = load_test(con, args, db_path)
-                seed = args.rngseed or tpcds_kit.rng_seed(datetime.now())
-                metrics["rngseed"] = seed
+                args.rngseed = args.rngseed or tpcds_kit.rng_seed(datetime.now())
+                metrics["rngseed"] = args.rngseed
                 plans = kit_plans(
                     tpcds_kit.generate_streams(
                         args.kit,
                         args.sf,
                         2 * args.streams,
-                        seed,
+                        args.rngseed,
                         os.path.join(run_dir, "queries"),
                     ),
                     args.query_list,
@@ -666,18 +833,46 @@ def main(argv=None):
             tpcds_kit.unpin_tables(
                 con, tpcds_kit.queried_tables(metrics["load"]["rows"])
             )
-        if args.validation and phases:
-            mismatches = []
+        # A fixed-parameter reference does not depend on the timed run, so it is
+        # saved even when that run fails.
+        save_fixed = args.save_reference and not args.flat_data
+        if args.validation and (phases or save_fixed):
+            mismatches, reference_for, rejected = [], None, None
             if args.flat_data:
                 con.close()
                 _remove_database(db_path)
+            if args.reference:
+                rejected = reference_mismatch(args, plans)
+                if rejected:
+                    metrics["validation_error"] = rejected
+                    log(f"Validation failed: {rejected}")
+                else:
+                    labelled = args.flat_data is not None
+                    reference_for = lambda phase: _label_dir(  # noqa: E731
+                        args.reference, phase if labelled else FIXED_LABEL
+                    )
+                    expected = args.reference_manifest.get("data_maintenance1_rows")
+                    got = metrics.get("data_maintenance1", {}).get("rows")
+                    if labelled and got is not None and got != expected:
+                        mismatches.append(f"data maintenance 1: {got} != {expected}")
+            elif args.flat_data:
                 dirs, mismatches = kit_reference(args, plans, run_dir, phases, metrics)
                 reference_for = dirs.get
             else:
                 if reference_dir is None:
                     reference_dir = reference_pass(con, args, plans, run_dir)
                 reference_for = lambda _phase: reference_dir  # noqa: E731
-            report = validate_all(run_dir, reference_for, args, phases)
+            if args.save_reference:
+                if mismatches:
+                    log("Not saving a reference: data maintenance mismatched")
+                else:
+                    save_reference(args, plans, phases, reference_for, metrics)
+        if args.validation and phases:
+            report = (
+                validate_all(run_dir, reference_for, args, phases)
+                if reference_for
+                else {}
+            )
             failures = {
                 phase: {q: s for q, s in statuses.items() if s != "success"}
                 for phase, statuses in report.items()
@@ -687,9 +882,9 @@ def main(argv=None):
             if mismatches:
                 metrics["validation_data_maintenance"] = mismatches
             metrics["validation_status"] = (
-                "failed" if failures or mismatches else "passed"
+                "failed" if failures or mismatches or rejected else "passed"
             )
-            if failures or mismatches:
+            if failures or mismatches or rejected:
                 exit_code = 1
                 for phase, f in failures.items():
                     log(f"Validation failed in {phase}: {f}")
