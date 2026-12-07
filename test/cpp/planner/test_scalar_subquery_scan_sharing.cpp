@@ -485,13 +485,14 @@ TEST_CASE_METHOD(scan_sharing_fixture,
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,
-                 "scan sharing shares with a lone added condition that can throw",
+                 "scan sharing declines a lone added condition that can throw",
                  "[scan_sharing][plan]")
 {
   auto const query = shared(country,
                             "avg(c_acctbal)",
                             std::string{country} + " AND CAST(c_acctbal AS TINYINT) > c_nationkey");
-  CHECK(rewrites(query) == 1);
+  CHECK(rewrites(query) == 0);
+  CHECK(printed(query, true) == printed(query, false));
 }
 
 TEST_CASE_METHOD(scan_sharing_fixture,

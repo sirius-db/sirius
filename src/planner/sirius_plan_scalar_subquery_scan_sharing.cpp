@@ -253,17 +253,11 @@ std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext
     for (std::size_t i = 0; i < sub->predicates.size(); ++i) {
       if (!(*paired)[i]) { result.added_conditions.push_back(std::move(sub->predicates[i])); }
     }
-    // The `FILTER` evaluates every added condition on every shared row. With at most one added
-    // condition, it may throw: the original plan evaluated it on at least every row meeting the
-    // subquery's other conditions, which are all paired, and so on every shared row. Among two or
-    // more, one the subquery checked first, such as a pushed-down scan filter, no longer guards the
-    // others.
-    bool const at_most_one_added_condition = result.added_conditions.size() < 2;
-    if (std::ranges::any_of(result.added_conditions,
-                            [at_most_one_added_condition](auto const& added_condition) {
-                              return reads_runtime_filter(*added_condition) ||
-                                     (!at_most_one_added_condition && added_condition->CanThrow());
-                            })) {
+    // The aggregate FILTER can evaluate operands that the original WHERE short-circuited,
+    // even when there is only one added condition.
+    if (std::ranges::any_of(result.added_conditions, [](auto const& added_condition) {
+          return reads_runtime_filter(*added_condition) || added_condition->CanThrow();
+        })) {
       continue;
     }
     bool readable = true;

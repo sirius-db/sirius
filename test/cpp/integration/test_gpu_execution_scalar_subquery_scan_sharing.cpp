@@ -306,8 +306,13 @@ TEST_CASE_METHOD(ScanSharingFixture,
   std::string const subquery = "(SELECT sum(k) FROM p WHERE keep = 1 AND CAST(d AS TINYINT) > k)";
   // Two added conditions: the rewrite declines.
   compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p", false);
-  // One added condition, since the outer rows meet `keep = 1` too: the rewrite shares.
-  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p WHERE keep = 1");
+  // One added condition, since the outer rows meet `keep = 1` too: the rewrite still declines.
+  compare_shared_and_not("SELECT k, " + subquery + " AS s FROM p WHERE keep = 1", false);
+  // The OR is one added condition, with an AND that guards the cast in the original WHERE.
+  compare_shared_and_not(
+    "SELECT k, (SELECT sum(k) FROM p WHERE (keep = 1 AND CAST(d AS TINYINT) > k) OR k > 100) "
+    "FROM p ORDER BY k",
+    false);
   // Two added conditions, neither of which can throw: the rewrite shares.
   std::string const safe_subquery = "(SELECT sum(k) FROM p WHERE keep = 1 AND d < 100)";
   compare_shared_and_not("SELECT k, " + safe_subquery + " AS s FROM p");
