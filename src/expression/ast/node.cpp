@@ -24,6 +24,7 @@
 #include "sirius/exception.hpp"
 
 #include <cstddef>
+#include <string>
 #include <string_view>
 #include <variant>
 
@@ -76,6 +77,11 @@ std::size_t node::cudf_ast_op_count() const
 logical_type node::return_type() const
 {
   return std::visit([](auto const& alt) -> logical_type { return alt.return_type(); }, v);
+}
+
+std::string node::to_string() const
+{
+  return std::visit([](auto const& alt) { return alt.to_string(); }, v);
 }
 
 reference const& require_reference(node const* n, std::string_view context)

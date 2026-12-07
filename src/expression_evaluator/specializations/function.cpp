@@ -394,7 +394,7 @@ like_multiliteral_cache::entry_ptr const& expression_evaluator::get_or_classify_
     return found->second;
   }
 
-  auto classification = _like_cache->get_or_classify(pattern);
+  auto classification = _expression_caches->like_patterns.get_or_classify(pattern);
   ++_like_shared_cache_lookup_count;
   return _like_classifications.emplace(std::string(pattern), std::move(classification))
     .first->second;
@@ -410,8 +410,7 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::function_call const&
 
   auto const ast_op_count = alt.cudf_ast_op_count();
 
-  if (ast_supported && _policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
-      (mode == evaluation_mode::AST || ast_op_count >= _min_ast_size)) {
+  if (ast_supported && is_cudf_ast_strategy(_policy.strategy) && joins_ast(ast_op_count, mode)) {
     // Only numeric binary functions are supported in AST currently.
     D_ASSERT(args.size() == 2);
 
@@ -577,11 +576,20 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
         empty_fields.push_back(cudf::empty_like(list.parent().child(1)));
       }
       auto empty_struct = cudf::make_structs_column(
-        0, std::move(empty_fields), 0, rmm::device_buffer{}, _stream, _mr);
+        0,
+        std::move(empty_fields),
+        0,
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr),
+        _stream,
+        _mr);
       auto const zero = cudf::numeric_scalar<cudf::size_type>{0, true, _stream, _mr};
       auto offsets    = cudf::make_column_from_scalar(zero, 1, _stream, _mr);
       return evaluate_result(cudf::make_lists_column(
-        0, std::move(offsets), std::move(empty_struct), 0, rmm::device_buffer{}));
+        0,
+        std::move(offsets),
+        std::move(empty_struct),
+        0,
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr)));
     }
     auto const zero = cudf::numeric_scalar<cudf::size_type>{0, true, _stream, _mr};
     auto const one  = cudf::numeric_scalar<cudf::size_type>{1, true, _stream, _mr};
@@ -655,10 +663,19 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       auto gathered_columns = gathered->release();
       fields.push_back(std::move(gathered_columns.front()));
     }
-    auto struct_values =
-      cudf::make_structs_column(elements, std::move(fields), 0, rmm::device_buffer{}, _stream, _mr);
+    auto struct_values = cudf::make_structs_column(
+      elements,
+      std::move(fields),
+      0,
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr),
+      _stream,
+      _mr);
     return evaluate_result(cudf::make_lists_column(
-      rows, std::move(offsets), std::move(struct_values), 0, rmm::device_buffer{}));
+      rows,
+      std::move(offsets),
+      std::move(struct_values),
+      0,
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, _stream, _mr)));
   }
   auto const output_type = sirius::require_cudf_type(alt.return_type());
 
@@ -1000,12 +1017,11 @@ evaluate_result expression_evaluator::evaluate_function_kernel(
       input = evaluate_result(
         cudf::make_column_from_scalar(input.get_scalar(), _input_table.num_rows(), _stream, _mr));
     }
-    // cuDF wraps abs of a signed minimum; fall back so DuckDB raises its overflow error.
+    // cuDF wraps abs of a signed minimum, where DuckDB raises an overflow error.
     auto const column = input.get_column_view();
     if (holds_signed_minimum(column, _stream, _mr)) {
-      throw not_implemented_exception(
-        "[expression_evaluator:function] abs overflows for the smallest value of a signed "
-        "integer type, expected to fall back to CPU execution");
+      throw invalid_input_exception("Overflow on abs of signed integer minimum ({})",
+                                    cudf::type_to_name(column.type()));
     }
     return evaluate_result(cudf::unary_operation(column, cudf::unary_operator::ABS, _stream, _mr));
   }

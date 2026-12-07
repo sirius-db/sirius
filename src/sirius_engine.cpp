@@ -20,6 +20,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/thread_context.hpp"
+#include "expression_evaluator/query_caches.hpp"
 #include "log/logging.hpp"
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
@@ -155,6 +156,7 @@ void sirius_engine::reset()
   total_pipelines   = 0;
   sirius_pipelines.clear();
   new_scheduled.clear();
+  repository_wirings.clear();
 }
 
 void sirius_engine::cancel_tasks()
@@ -250,6 +252,15 @@ void sirius_engine::execute()
                                           .query_id  = query_id_,
                                         },
                                         [&client = context] { return client.IsInterrupted(); });
+      // create_query stamped the scheduler priorities the spill order reads, and no task has
+      // been dispatched yet.
+      if (auto repo_manager = sirius_ctx->get_data_repository_manager(query_id_)) {
+        sirius_ctx->get_data_repository_registry().set_spill_order(
+          query_id_,
+          std::make_shared<const sirius::data::data_repository_manager_registry::spill_order_fn>(
+            pipeline::make_spill_order(repository_wirings, *repo_manager)));
+      }
+      repository_wirings.clear();
       sirius_ctx->get_task_scheduler().start_query(*query_);
       sirius_ctx->get_scan_manager().start_preparation(query_id_);
     });
@@ -318,6 +329,12 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
 
   sirius_physical_plan = &plan;
 
+  std::vector<cucascade::memory::memory_space const*> gpu_spaces;
+  for (auto const* space : sirius_ctx_ptr->get_memory_manager().get_memory_spaces_for_tier(
+         cucascade::memory::Tier::GPU)) {
+    if (space != nullptr) { gpu_spaces.push_back(space); }
+  }
+
   // Admit the query here, before anything downstream is built, so that the build context,
   // partition->GPU routing and the scan round-robin all derive from this one list. Order
   // matters: task_creator holds it, and create_query later reads it back for scan_manager.
@@ -342,9 +359,11 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   }
 
   // Create the plan-time context with one immutable snapshot of query policy.
-  const pipeline::pipeline_build_context build_ctx{sirius_ctx_ptr->get_telemetry_context(),
-                                                   std::move(active_gpu_ids),
-                                                   std::move(query_operator_params)};
+  const pipeline::pipeline_build_context build_ctx{
+    sirius_ctx_ptr->get_telemetry_context(),
+    std::move(active_gpu_ids),
+    std::move(query_operator_params),
+    std::make_shared<expression_query_caches>(std::move(gpu_spaces))};
 
 #ifdef SIRIUS_WITH_MELD_UNITS
   if (duckdb::Value meld_units; context.TryGetCurrentSetting("meld_units", meld_units) &&
@@ -380,8 +399,9 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   // Materialize plan-time wiring descriptors into runtime repositories and ports.
   pipeline::materialize_repository_wiring(result.repository_wirings, *repo_manager);
 
-  new_scheduled   = std::move(result.scheduled_pipelines);
-  total_pipelines = result.meta_pipeline_count;
+  new_scheduled      = std::move(result.scheduled_pipelines);
+  repository_wirings = std::move(result.repository_wirings);
+  total_pipelines    = result.meta_pipeline_count;
 
   // Collect all pipelines for progress tracking
   root_pipeline->get_pipelines(sirius_pipelines, true);

@@ -239,7 +239,7 @@ void with_initialized_engine(duckdb::Connection& con,
 
   // Only mint a synthetic query id (and its stand-in repository-manager registration) when the
   // caller did not already open a real execution window: reusing that window's id here, instead,
-  // is what lets execute() find the set_client_context registration begin_execution_window made.
+  // is what lets execute() find the register_query registration begin_execution_window made.
   std::optional<scoped_test_query> test_query;
   if (!query_id) {
     test_query.emplace(context);
@@ -374,10 +374,10 @@ std::string convert_query_to_raw_schedule(duckdb::Connection& con, const std::st
 std::filesystem::path tpch_queries_dir()
 {
 #ifdef SIRIUS_PROJECT_ROOT
-  return std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/tpch_performance/tpch_queries/orig";
+  return std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/performance/tpch_queries/orig";
 #else
   return std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
-         "test/tpch_performance/tpch_queries/orig";
+         "test/performance/tpch_queries/orig";
 #endif
 }
 

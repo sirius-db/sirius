@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <functional>
 
 namespace cucascade::memory {
 class fixed_size_host_memory_resource;
@@ -34,10 +35,12 @@ namespace sirius::test {
 // Until it is destroyed, a calling-thread fault also records each stream that receives a peer copy,
 // a `sirius::cuda::device_copy_batch::enqueue`, an event record, or a synchronize_stream_unjoined
 // failure on that thread, and whether a later synchronization of that stream succeeded.
+// A launch_kernel fault also records successful launches.
 class scoped_cuda_status_fault {
  public:
   // acquire_stream targets the next pool acquisition on any thread, allowing
   // a prefetch worker to observe a typed failure without poisoning the device.
+  // launch_kernel fails cuLaunchKernel with the driver result of the same value as the status.
   // synchronize_stream reports its failure after the stream's work retires, while
   // synchronize_stream_unjoined fails without waiting and leaves that work pending. copy_batch
   // targets `cudaMemcpyBatchAsync` calls made by Sirius and submits a real one-entry prefix before
@@ -56,18 +59,22 @@ class scoped_cuda_status_fault {
     record_event                = 10,
     create_event                = 11,
     synchronize_stream_unjoined = 12,
-    synchronize_event           = 13
+    synchronize_event           = 13,
+    launch_kernel               = 14
   };
   // When the faulting call has a non-null stream, @p delay queues a host callback that sleeps for
   // that duration, holding up later work on the stream. Most wrappers queue the callback before
   // calling CUDA; synchronize_stream queues it after the real wait. create_event and
   // synchronize_device ignore @p delay, and acquire_stream requires it to be zero. Passing
-  // cudaSuccess as @p status injects no error and requires a nonzero @p delay.
+  // cudaSuccess as @p status injects no error. @p on_match runs on the faulting thread immediately
+  // after matching the selected call, before returning a fault or invoking the real CUDA call.
+  // The callback must not throw.
   scoped_cuda_status_fault(operation op,
                            cudaError_t status,
                            std::size_t skip                = 0,
                            cudaStream_t matching_stream    = nullptr,
-                           std::chrono::milliseconds delay = {});
+                           std::chrono::milliseconds delay = {},
+                           std::function<void()> on_match  = {});
   ~scoped_cuda_status_fault();
   scoped_cuda_status_fault(scoped_cuda_status_fault const&)            = delete;
   scoped_cuda_status_fault& operator=(scoped_cuda_status_fault const&) = delete;

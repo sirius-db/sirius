@@ -20,6 +20,7 @@
 #include "log/logging.hpp"
 #include "op/scan/duckdb_native_metadata_cache.hpp"
 #include "op/scan/metadata_walk_parallel.hpp"
+#include "planner/gpu_admission.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <duckdb/common/column_index.hpp>
@@ -415,11 +416,12 @@ std::size_t estimate_decoded_bytes_budget(duckdb::idx_t row_count,
       // time we can only account for offsets; this counter is diagnostic.
       budget += static_cast<std::size_t>(row_count) * sizeof(std::uint32_t);
     } else if (projected_types[ci].is_array()) {
-      // ARRAY: offsets (int32) + child values (array_size × child_width × row_count).
-      auto const array_size  = projected_types[ci].array_size();
-      auto const child_width = projected_types[ci].array_child().fixed_width_byte_size();
-      budget +=
-        static_cast<std::size_t>(row_count) * (sizeof(std::int32_t) + array_size * child_width);
+      // ARRAY: offsets (int32) + child values (array_size × child_width × row_count), by the
+      // rule GPU admission sizes the column with. The decoder accepts fixed-width elements
+      // only (is_supported_logical_type), so the variable-width figure is not read for a
+      // column it decodes.
+      budget += static_cast<std::size_t>(row_count) *
+                sirius::planner::column_bytes_per_row(projected_types[ci], sizeof(std::uint32_t));
     } else {
       budget += static_cast<std::size_t>(row_count) * projected_types[ci].fixed_width_byte_size();
     }
@@ -1238,11 +1240,10 @@ duckdb_native_row_group_range walk_duckdb_native_row_group_range(
         rg_md.varchar_bytes_per_col[ci] = chars;
         budget += chars + static_cast<std::size_t>(rg_md.row_count) * sizeof(std::uint32_t);
       } else if (projected_types[ci].is_array()) {
-        // ARRAY: offsets (int32) + child values (array_size × child_width × row_count)
-        auto const array_size  = projected_types[ci].array_size();
-        auto const child_width = projected_types[ci].array_child().fixed_width_byte_size();
+        // ARRAY: offsets (int32) + child values (array_size × child_width × row_count), as in
+        // estimate_decoded_bytes_budget.
         budget += static_cast<std::size_t>(rg_md.row_count) *
-                  (sizeof(std::int32_t) + array_size * child_width);
+                  sirius::planner::column_bytes_per_row(projected_types[ci], sizeof(std::uint32_t));
       } else {
         budget +=
           static_cast<std::size_t>(rg_md.row_count) * projected_types[ci].fixed_width_byte_size();

@@ -18,7 +18,6 @@
 
 #include "cudf/ast_compat.hpp"
 #include "cudf/hugeint_carrier.hpp"
-#include "helper/hugeint.hpp"
 #include "helper/logical_type.hpp"
 
 #include <cudf/aggregation.hpp>
@@ -26,7 +25,6 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
@@ -43,7 +41,6 @@
 
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/types.hpp>
-#include <duckdb/common/types/value.hpp>
 #include <duckdb/common/vector.hpp>
 
 #include <algorithm>
@@ -52,7 +49,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -262,64 +258,6 @@ inline std::size_t estimate_referenced_column_bytes(
     throw duckdb::InvalidInputException("Type %s cannot be mapped to cuDF", t.to_string());
   }
   return *type;
-}
-
-/**
- * @brief Convert a non-null DuckDB value to a cuDF scalar.
- *
- * The value must have type @p t. Nested types return STRING using `val.ToString()`; unmappable
- * types throw `InvalidInputException`.
- */
-[[nodiscard]] inline std::unique_ptr<cudf::scalar> value_to_cudf_scalar(duckdb::Value const& val,
-                                                                        logical_type const& t,
-                                                                        ::cuda::stream_ref stream)
-{
-  auto const cudf_type = require_cudf_type(t);
-
-  auto make_numeric = [&](auto value) {
-    return std::make_unique<cudf::numeric_scalar<decltype(value)>>(value, true, stream);
-  };
-  switch (cudf_type.id()) {
-    case cudf::type_id::INT8: return make_numeric(val.GetValue<int8_t>());
-    case cudf::type_id::INT16: return make_numeric(val.GetValue<int16_t>());
-    case cudf::type_id::INT32:
-    case cudf::type_id::TIMESTAMP_DAYS: return make_numeric(val.GetValue<int32_t>());
-    case cudf::type_id::INT64:
-    case cudf::type_id::TIMESTAMP_SECONDS:
-    case cudf::type_id::TIMESTAMP_MILLISECONDS:
-    case cudf::type_id::TIMESTAMP_MICROSECONDS:
-    case cudf::type_id::TIMESTAMP_NANOSECONDS: return make_numeric(val.GetValue<int64_t>());
-    case cudf::type_id::UINT8: return make_numeric(val.GetValue<uint8_t>());
-    case cudf::type_id::UINT16: return make_numeric(val.GetValue<uint16_t>());
-    case cudf::type_id::UINT32: return make_numeric(val.GetValue<uint32_t>());
-    case cudf::type_id::UINT64: return make_numeric(val.GetValue<uint64_t>());
-    case cudf::type_id::FLOAT32: return make_numeric(val.GetValue<float>());
-    case cudf::type_id::FLOAT64: return make_numeric(val.GetValue<double>());
-    case cudf::type_id::BOOL8: return make_numeric(val.GetValue<bool>());
-    case cudf::type_id::STRING:
-      return std::make_unique<cudf::string_scalar>(val.GetValue<std::string>(), true, stream);
-    case cudf::type_id::DECIMAL32:
-      return std::make_unique<cudf::fixed_point_scalar<numeric::decimal32>>(
-        val.GetValueUnsafe<typename numeric::decimal32::rep>(),
-        numeric::scale_type{-static_cast<int32_t>(t.decimal_scale())},
-        true,
-        stream);
-    case cudf::type_id::DECIMAL64:
-      return std::make_unique<cudf::fixed_point_scalar<numeric::decimal64>>(
-        val.GetValueUnsafe<typename numeric::decimal64::rep>(),
-        numeric::scale_type{-static_cast<int32_t>(t.decimal_scale())},
-        true,
-        stream);
-    case cudf::type_id::DECIMAL128: {
-      // HUGEINT and DECIMAL(19..38) both store a duckdb::hugeint_t.
-      return std::make_unique<cudf::fixed_point_scalar<numeric::decimal128>>(
-        to_int128(val.GetValueUnsafe<duckdb::hugeint_t>()),
-        numeric::scale_type{cudf_type.scale()},
-        true,
-        stream);
-    }
-    default: return std::make_unique<cudf::string_scalar>(val.ToString(), true, stream);
-  }
 }
 
 /** @brief Assemble an owned table from column pointers; `cudf::table` has no variadic constructor.

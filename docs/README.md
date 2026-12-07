@@ -110,6 +110,15 @@ SET GLOBAL gpu_execution = false;
 
 Execution is out-of-core with tiered memory management (GPU/host/disk), automatic data partitioning, and spilling, and works with both **Parquet** and **DuckDB-native** storage. See [`gpu_execution`](gpu_execution.md) for build, configuration, and testing details.
 
+### Which mode do I need?
+
+| You have | Run | Notes |
+|---|---|---|
+| One machine with one or more GPUs | `pixi run duckdb` | Sirius uses every visible GPU in one process (`topology.num_gpus: all` is the default) |
+| Several machines with GPUs | The distributed gateway: see the [distributed quick start](super-sirius/distributed-quickstart.md) | One SQL endpoint; each statement runs on one process per GPU across the machines. The gateway forwards statements and plans nothing |
+
+Through the gateway, a query that Sirius cannot run fails; it does not fall back to the CPU.
+
 ## Python API
 
 Use Sirius through DuckDB's Python API: load the extension, execute SQL, and fetch results.
@@ -160,10 +169,10 @@ pixi run python example.py
 ```
 
 For an example using TPC-H data from Parquet files or a DuckDB database, see the
-[Python benchmark script](../test/tpch_performance/performance_test.py).
+[Python benchmark script](../test/performance/performance_test.py).
 The same runner supports `--benchmark scale_bench` for named workloads over
 existing local Parquet datasets. See the
-[scale_bench guide](../test/tpch_performance/README.md#scale_bench) for examples,
+[scale_bench guide](../test/performance/README.md#scale_bench) for examples,
 the prepared table-C path and cleanup, result formats, and validation limits.
 
 The Python benchmark and power/throughput runners require a Python DuckDB client
@@ -375,7 +384,7 @@ own (DuckDB's) notices only when no CUDA backend is loaded, since a loaded backe
 </p>
 
 ## Future Roadmap
-Sirius is still under major development and we are working on adding more features to Sirius, such as multi-node, more operators, data types, accelerating more engines, and many more.
+Sirius is still under major development and we are working on adding more features to Sirius, such as more operators, data types, accelerating more engines, and many more.
 
 Sirius always welcomes new contributors! If you are interested, check our [website](https://www.sirius-db.com/), reach out to our [email](mailto:siriusdb@cs.wisc.edu), or join our [slack channel](https://join.slack.com/t/sirius-db/shared_invite/zt-33tuwt1sk-aa2dk0EU_dNjklSjIGW3vg).
 

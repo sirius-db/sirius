@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include "cudf/parquet_metadata_compat.hpp"
+
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
 
@@ -75,7 +77,7 @@ struct footer_fixture {
     auto options = cudf::io::parquet_reader_options::builder().build();
     pq::experimental::hybrid_scan_reader reader(
       cudf::host_span<uint8_t const>(bytes->data(), bytes->size()), options);
-    metadata    = reader.parquet_metadata();
+    metadata    = sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
     auto schema = sirius::io::parquet_helpers::extract_schema(metadata);
     projection.names.assign(schema.names.begin(), schema.names.end());
     projection.bound_types.assign(schema.types.begin(), schema.types.end());
@@ -847,6 +849,8 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   REQUIRE(result->RowCount() == 1);
   CHECK(result->Collection().GetValue(0, 0).ToString() == "16773120");
   auto after = sirius::test::get_transparent_execution_stats(*con);
+  CHECK(after.executions == before.executions + 1);
+  CHECK(after.fallbacks == before.fallbacks);
   CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
   CHECK(observed);
   run_ok("SET scan_task_batch_size=" + previous_batch);

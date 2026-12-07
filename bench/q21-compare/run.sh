@@ -131,7 +131,10 @@ run_suite() {
   local tag="${name}_cte${cte}_${label}_pin${PIN}${GPU_LIMIT:+_gpu$GPU_LIMIT}"
   log "run $tag"
   export SIRIUS_PRE_SQL="${EXTRA_PRE_SQL:-} SET delim_join_as_cte = $cte;"
-  (cd "$dir" && pixi run python test/tpch_performance/performance_test.py \
+  # Checkouts from before the test/tpch_performance -> test/performance rename.
+  local harness=test/performance/performance_test.py
+  [[ -f $dir/$harness ]] || harness=test/tpch_performance/performance_test.py
+  (cd "$dir" && pixi run python "$harness" \
       --input "$DATA" --scale-factor "$SF" --iterations "$ITERATIONS" --engine gpu \
       --pin "$PIN" --queries "$queries" --config "$cfg" \
       --output "$WORK/results" --name "$tag") >"$WORK/results/$tag.log" 2>&1 ||

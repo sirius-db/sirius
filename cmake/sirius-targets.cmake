@@ -1,12 +1,45 @@
 set_target_properties(sirius_objects PROPERTIES POSITION_INDEPENDENT_CODE ON
                                                 CXX_VISIBILITY_PRESET hidden)
+# Only the sources that include this header recompile when the option changes.
 if(SIRIUS_DISTRIBUTION_DEFAULTS)
-  target_compile_definitions(sirius_objects
-                             PRIVATE SIRIUS_DISTRIBUTION_DEFAULTS)
+  set(SIRIUS_DISTRIBUTION_DEFAULTS_VALUE true)
+else()
+  set(SIRIUS_DISTRIBUTION_DEFAULTS_VALUE false)
 endif()
+file(
+  CONFIGURE
+  OUTPUT
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/distribution_defaults.hpp"
+  CONTENT
+  [=[
+#pragma once
+
+namespace sirius {
+
+/// Whether this is a released extension build (SIRIUS_DISTRIBUTION_DEFAULTS).
+inline constexpr bool distribution_defaults = @SIRIUS_DISTRIBUTION_DEFAULTS_VALUE@;
+
+}  // namespace sirius
+]=]
+  @ONLY)
+target_include_directories(sirius_objects
+                           PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(SIRIUS_DEVELOPER_MODE)
   target_compile_definitions(sirius_objects PRIVATE SIRIUS_DEVELOPER_MODE)
 endif()
+
+set(SIRIUS_PLAN_BUILDER_LIBRARIES absl::strings utf8proc::utf8proc)
+add_library(sirius_plan_builder OBJECT src/c_api/plan.cpp src/c_api/error.cpp)
+set_target_properties(
+  sirius_plan_builder
+  PROPERTIES POSITION_INDEPENDENT_CODE ON
+             CXX_VISIBILITY_PRESET hidden
+             CXX_SCAN_FOR_MODULES OFF)
+target_compile_features(sirius_plan_builder PRIVATE cxx_std_20)
+target_include_directories(sirius_plan_builder PRIVATE include src)
+target_link_libraries(sirius_plan_builder
+                      PUBLIC ${SIRIUS_PLAN_BUILDER_LIBRARIES})
+
 add_library(sirius_core STATIC $<TARGET_OBJECTS:sirius_objects>)
 set_target_properties(sirius_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -14,7 +47,8 @@ add_library(sirius_shared SHARED src/sirius_library_anchor.cpp
                                  $<TARGET_OBJECTS:sirius_objects>)
 # Link the isolated implementations into both Sirius libraries.
 foreach(_target sirius_core sirius_shared)
-  target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>)
+  target_sources(${_target} PRIVATE $<TARGET_OBJECTS:sirius_spdlog_sink>
+                                    $<TARGET_OBJECTS:sirius_plan_builder>)
 endforeach()
 
 if(VCPKG_BUILD AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -42,6 +76,11 @@ endif()
 # Shared configuration for the engine targets
 set(SIRIUS_CLANG_CXX_WARNING_OPTIONS -Wunreachable-code -Wimplicit-fallthrough
                                      -Wrange-loop-analysis -Wnull-dereference)
+target_compile_options(
+  sirius_plan_builder
+  PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:${SIRIUS_CLANG_CXX_WARNING_OPTIONS}>"
+)
 
 set(SIRIUS_LINK_LIBRARIES
     cudf::cudf
@@ -56,14 +95,13 @@ set(SIRIUS_LINK_LIBRARIES
     yaml-cpp::yaml-cpp
     roaring::roaring
     nixl::nixl
-    telemetry_bridge
+    sirius_engine
     $<BUILD_INTERFACE:sirius::duckdb_dependency>
     simpatico
     PkgConfig::LIBURING
     OpenSSL::Crypto
     absl::any_invocable
-    absl::strings
-    utf8proc::utf8proc
+    ${SIRIUS_PLAN_BUILDER_LIBRARIES}
     # NVML: the NIXL fabric checks peer access between GPUs other processes own.
     CUDA::nvml)
 if(SIRIUS_ENABLE_MELD_UNITS)
@@ -155,12 +193,12 @@ foreach(_target sirius_objects sirius_core sirius_shared)
 
   target_link_libraries(${_target} PRIVATE ${SIRIUS_LINK_LIBRARIES})
 
-  # Corrosion exposes telemetry_bridge as an INTERFACE target whose concrete
-  # Rust archive is telemetry_bridge-static. Apply WHOLE_ARCHIVE to that real
-  # archive so the unreferenced NVTX static-injection shim reaches the final
-  # loadable extension instead of being dropped at the nested archive boundary.
+  # Corrosion exposes sirius_engine as an INTERFACE target whose concrete Rust
+  # archive is sirius_engine-static. Apply WHOLE_ARCHIVE to that real archive so
+  # the unreferenced NVTX static-injection shim reaches the final loadable
+  # extension instead of being dropped at the nested archive boundary.
   set_property(
-    TARGET ${_target} PROPERTY "LINK_LIBRARY_OVERRIDE_telemetry_bridge-static"
+    TARGET ${_target} PROPERTY "LINK_LIBRARY_OVERRIDE_sirius_engine-static"
                                WHOLE_ARCHIVE)
 
 endforeach()
@@ -174,7 +212,7 @@ target_link_libraries(sirius_core
 # WHOLE_ARCHIVE item instead; DuckDB and every other final consumer then retain
 # the static NVTX pointer shim as well.
 target_link_libraries(
-  sirius_core PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,telemetry_bridge-static>")
+  sirius_core PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,sirius_engine-static>")
 
 # A statically embedded Sirius cannot give NVTX a DSO path. Its private dlopen
 # interposer maps one sentinel path to the running executable instead. Carry
@@ -210,7 +248,7 @@ endforeach()
 target_link_options(sirius_shared PRIVATE "LINKER:--gc-sections"
                     "LINKER:--allow-multiple-definition")
 
-# Cargo builds the Rust API crates separately from the telemetry bridge above.
+# Cargo builds the Rust API crates separately from the embedded Rust crates.
 # sirius-sys links libsirius from build/<preset>; sirius-ffi additionally
 # compiles its C++ bridge against include/. See rust/README.md.
 

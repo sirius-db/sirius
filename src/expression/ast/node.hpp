@@ -23,6 +23,7 @@
 #include <concepts>
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -75,6 +76,13 @@ concept has_return_type = requires(T const& t) {
   { t.return_type() } -> std::convertible_to<sirius::logical_type>;
 };
 
+/// Compile-time contract: every alternative must render itself as display text so
+/// node::to_string() covers every kind.
+template <class T>
+concept has_to_string = requires(T const& t) {
+  { t.to_string() } -> std::same_as<std::string>;
+};
+
 namespace detail {
 
 template <class Variant>
@@ -91,6 +99,14 @@ struct all_have_return_type;
 template <class... Ts>
 struct all_have_return_type<std::variant<Ts...>> {
   static constexpr bool value = (has_return_type<Ts> && ...);
+};
+
+template <class Variant>
+struct all_have_to_string;
+
+template <class... Ts>
+struct all_have_to_string<std::variant<Ts...>> {
+  static constexpr bool value = (has_to_string<Ts> && ...);
 };
 
 }  // namespace detail
@@ -135,6 +151,11 @@ struct node {
                 "Every alternative in sirius::ast::node::variant_t must implement "
                 "sirius::logical_type return_type() const. Add the method to the "
                 "missing alternative struct.");
+
+  static_assert(detail::all_have_to_string<variant_t>::value,
+                "Every alternative in sirius::ast::node::variant_t must implement "
+                "std::string to_string() const. Add the method to the missing "
+                "alternative struct.");
 
   variant_t v;
 
@@ -192,7 +213,27 @@ struct node {
   /// The SQL result type of this expression node, recovered natively (no DuckDB
   /// round-trip). Dispatches via std::visit to each alternative's return_type().
   [[nodiscard]] sirius::logical_type return_type() const;
+
+  /// Display text structurally matching DuckDB's Expression::ToString for the same expression
+  /// with alias-free references: references render as `#<column>`, constants as SQL literals.
+  /// Not parseable SQL; null children, unrenderable constants and out-of-range ids show as `?`.
+  /// Sirius keeps no `is_operator` flag, so binary operator functions print infix: `add(#0, 3)`
+  /// prints as `(#0 + 3)`.
+  [[nodiscard]] std::string to_string() const;
 };
+
+inline sirius::logical_type unary_op::return_type() const
+{
+  switch (op) {
+    case kind::op_not:
+    case kind::op_is_null:
+    case kind::op_is_not_null: return sirius::logical_type::make(sirius::type_id::BOOLEAN);
+    case kind::op_try: return child ? child->return_type() : sirius::logical_type{};
+    default:
+      throw internal_exception("[ast::unary_op::return_type] unknown kind: {}",
+                               static_cast<int>(op));
+  }
+}
 
 // Match the already-bound signature.
 inline std::optional<date_arithmetic_operation> function_call::date_operation() const

@@ -96,10 +96,11 @@ TEST_CASE_METHOD(HugeintFixture,
   auto result = con->Query("SELECT s::BIGINT FROM " + std::string{sums} + ";");
   REQUIRE(result->HasError());
   CHECK_THAT(result->GetError(), Catch::Matchers::ContainsSubstring("out of range"));
-  expect_runtime_fallback_matches_cpu("SELECT k, TRY_CAST(s AS BIGINT) b FROM " +
-                                      std::string{sums} + ";");
-  expect_runtime_fallback_matches_cpu("SELECT k, TRY_CAST(s AS DECIMAL(18, 2)) b FROM " +
-                                      std::string{sums} + ";");
+  expect_result_matches_cpu("SELECT k, TRY_CAST(s AS BIGINT) b FROM " + std::string{sums} + ";",
+                            sirius::test::execution_path::cpu_replay);
+  expect_result_matches_cpu(
+    "SELECT k, TRY_CAST(s AS DECIMAL(18, 2)) b FROM " + std::string{sums} + ";",
+    sirius::test::execution_path::cpu_replay);
 }
 
 TEST_CASE_METHOD(HugeintFixture,
@@ -121,10 +122,11 @@ TEST_CASE_METHOD(HugeintFixture,
     CHECK_THAT(result->GetError(), Catch::Matchers::ContainsSubstring("Overflow"));
   }
   // 1.2e38 fits HUGEINT but not DECIMAL(38, 0).
-  expect_runtime_fallback_matches_cpu(
+  expect_result_matches_cpu(
     "SELECT k, TRY_CAST(s * 3000000000000000000 AS DECIMAL(38, 0)) "
     "c FROM " +
-    std::string{sums} + ";");
+      std::string{sums} + ";",
+    sirius::test::execution_path::cpu_replay);
   // These sums are not HUGEINT_MIN, so dividing by -1 is safe on the GPU.
   compare_gpu_vs_cpu("SELECT k, s // -1 q, s % -1 r FROM " + std::string{sums} + ";");
 }

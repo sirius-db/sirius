@@ -17,7 +17,7 @@
 #pragma once
 
 #include "op/dynamic_filter/config.hpp"
-#include "op/dynamic_filter/cross_rank_filter_merge.hpp"
+#include "op/dynamic_filter/cross_worker_filter_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_replica_space.hpp"
 #include "op/dynamic_filter/dynamic_filter_source_policy.hpp"
 
@@ -198,19 +198,19 @@ class dynamic_filter_publish_plan final {
    * @brief Merges this join's filters with the same join's in other processes, under @p policy,
    * which must make every process build filters that @p merge can combine.
    *
-   * Only before the plan runs: dynamic_filter_publication_session::set_cross_rank_merge() refuses
+   * Only before the plan runs: dynamic_filter_publication_session::set_cross_worker_merge() refuses
    * a sealed plan. Tests that build a plan directly call this one.
    */
-  void set_cross_rank_merge(std::shared_ptr<cross_rank_filter_merge> merge,
-                            dynamic_filter_publication_policy policy)
+  void set_cross_worker_merge(std::shared_ptr<cross_worker_filter_merge> merge,
+                              dynamic_filter_publication_policy policy)
   {
-    _cross_rank_merge = std::move(merge);
-    _policy           = policy;
+    _cross_worker_merge = std::move(merge);
+    _policy             = policy;
   }
-  //! The merge set by set_cross_rank_merge(), or null when this process's filters stand alone.
-  [[nodiscard]] cross_rank_filter_merge* cross_rank_merge() const noexcept
+  //! The merge set by set_cross_worker_merge(), or null when this process's filters stand alone.
+  [[nodiscard]] cross_worker_filter_merge* cross_worker_merge() const noexcept
   {
-    return _cross_rank_merge.get();
+    return _cross_worker_merge.get();
   }
 
  private:
@@ -218,7 +218,7 @@ class dynamic_filter_publish_plan final {
   std::vector<probe_target> _probe_targets;
   dynamic_filter_publication_policy _policy{};
   std::vector<dynamic_filter_replica_space> _replica_spaces;
-  std::shared_ptr<cross_rank_filter_merge> _cross_rank_merge;
+  std::shared_ptr<cross_worker_filter_merge> _cross_worker_merge;
 };
 
 }  // namespace sirius::op
