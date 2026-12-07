@@ -86,7 +86,8 @@ struct site_fixture {
 };
 
 /** Returns the device bitmask of @p bits, padded as cuDF pads a null mask. */
-[[nodiscard]] rmm::device_buffer make_bitmask(std::vector<bool> const& bits, device_fixture& gpu)
+[[nodiscard]] sirius::bitmask_buffer make_bitmask(std::vector<bool> const& bits,
+                                                  device_fixture& gpu)
 {
   auto const rows = static_cast<cudf::size_type>(bits.size());
   std::vector<cudf::bitmask_type> host(
@@ -94,8 +95,11 @@ struct site_fixture {
   for (std::size_t i = 0; i < bits.size(); ++i) {
     if (bits[i]) { host[i / 32] |= 1U << (i % 32); }
   }
-  rmm::device_buffer mask(host.size() * sizeof(cudf::bitmask_type), gpu.stream, gpu.mr);
-  REQUIRE(cudaMemcpy(mask.data(), host.data(), mask.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+  auto mask = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED, gpu.stream, gpu.mr);
+  REQUIRE(cudaMemcpy(mask.data(),
+                     host.data(),
+                     host.size() * sizeof(cudf::bitmask_type),
+                     cudaMemcpyHostToDevice) == cudaSuccess);
   return mask;
 }
 
@@ -142,13 +146,14 @@ struct site_fixture {
     payload[i] = values[i].value_or(true) ? 1 : 0;
   }
   auto const null_count = static_cast<cudf::size_type>(std::ranges::count(valid, false));
-  auto column =
-    cudf::make_numeric_column(cudf::data_type{cudf::type_id::BOOL8},
-                              rows,
-                              null_count == 0 ? rmm::device_buffer{} : make_bitmask(valid, gpu),
-                              null_count,
-                              gpu.stream,
-                              gpu.mr);
+  auto column           = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::BOOL8},
+    rows,
+    null_count == 0 ? cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, gpu.stream, gpu.mr)
+                              : make_bitmask(valid, gpu),
+    null_count,
+    gpu.stream,
+    gpu.mr);
   REQUIRE(cudaMemcpy(column->mutable_view().head<std::uint8_t>(),
                      payload.data(),
                      payload.size(),

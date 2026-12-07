@@ -115,6 +115,7 @@
 #include <expression_evaluator/expression_evaluator.hpp>
 #include <expression_evaluator/expression_evaluator_strategy.hpp>
 #include <expression_evaluator/nvrtc/supportability.hpp>
+#include <helper/bitmask_buffer.hpp>
 #include <helper/logical_type.hpp>
 
 #include <algorithm>
@@ -306,10 +307,10 @@ struct bench_input {
   std::vector<std::size_t> column_bytes;
 };
 
-rmm::device_buffer upload_mask(std::vector<bool> const& valids,
-                               rmm::cuda_stream_view stream,
-                               rmm::device_async_resource_ref mr,
-                               cudf::size_type& null_count)
+sirius::bitmask_buffer upload_mask(std::vector<bool> const& valids,
+                                   ::cuda::stream_ref stream,
+                                   rmm::device_async_resource_ref mr,
+                                   cudf::size_type& null_count)
 {
   auto const n = static_cast<cudf::size_type>(valids.size());
   // cuDF requires null masks padded to a 64-byte multiple, not just to whole words.
@@ -323,9 +324,11 @@ rmm::device_buffer upload_mask(std::vector<bool> const& valids,
       ++null_count;
     }
   }
-  rmm::device_buffer mask(host.data(), bytes, stream, mr);
+  auto mask = cudf::create_null_mask(n, cudf::mask_state::UNINITIALIZED, stream, mr);
+  CUDF_CUDA_TRY(
+    cudaMemcpyAsync(mask.data(), host.data(), bytes, cudaMemcpyHostToDevice, stream.get()));
   // Pageable sources may be read asynchronously (HMM/ATS); the local buffer must outlive the copy.
-  stream.synchronize();
+  stream.sync();
   return mask;
 }
 
@@ -333,19 +336,19 @@ template <typename T>
 std::unique_ptr<cudf::column> upload_fixed(cudf::data_type type,
                                            std::vector<T> const& values,
                                            std::vector<bool> const* valids,
-                                           rmm::cuda_stream_view stream,
+                                           ::cuda::stream_ref stream,
                                            rmm::device_async_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(values.size());
   rmm::device_buffer data(values.data(), sizeof(T) * values.size(), stream, mr);
-  rmm::device_buffer mask(0, stream, mr);
+  auto mask                  = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   cudf::size_type null_count = 0;
   if (valids != nullptr) { mask = upload_mask(*valids, stream, mr, null_count); }
   return std::make_unique<cudf::column>(type, n, std::move(data), std::move(mask), null_count);
 }
 
 std::unique_ptr<cudf::column> upload_strings(std::vector<std::string> const& strs,
-                                             rmm::cuda_stream_view stream,
+                                             ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr)
 {
   auto const n = static_cast<cudf::size_type>(strs.size());
@@ -367,15 +370,19 @@ std::unique_ptr<cudf::column> upload_strings(std::vector<std::string> const& str
                   offsets.data(),
                   offsets.size() * sizeof(cudf::size_type),
                   cudaMemcpyHostToDevice,
-                  stream.value());
+                  stream.get());
   rmm::device_buffer chars_buf(chars.data(), chars.size(), stream, mr);
   // Pageable sources may be read asynchronously (HMM/ATS); the local buffers must outlive the copy.
-  stream.synchronize();
+  stream.sync();
   return cudf::make_strings_column(
-    n, std::move(offsets_col), std::move(chars_buf), 0, rmm::device_buffer{0, stream, mr});
+    n,
+    std::move(offsets_col),
+    std::move(chars_buf),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }
 
-std::size_t column_bytes(cudf::column_view const& col, rmm::cuda_stream_view stream)
+std::size_t column_bytes(cudf::column_view const& col, ::cuda::stream_ref stream)
 {
   std::size_t bytes = 0;
   if (col.type().id() == cudf::type_id::STRING) {
@@ -399,10 +406,10 @@ struct host_column {
 
 std::unique_ptr<cudf::column> upload_host_column(host_column const& host,
                                                  cudf::size_type rows,
-                                                 rmm::cuda_stream_view stream,
+                                                 ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
 {
-  rmm::device_buffer mask(0, stream, mr);
+  auto mask                  = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);
   cudf::size_type null_count = 0;
   if (!host.valids.empty()) { mask = upload_mask(host.valids, stream, mr, null_count); }
   rmm::device_buffer data(host.data.data(), host.data.size(), stream, mr);
@@ -412,11 +419,12 @@ std::unique_ptr<cudf::column> upload_host_column(host_column const& host,
   }
   rmm::device_buffer offsets(
     host.offsets.data(), host.offsets.size() * sizeof(cudf::size_type), stream, mr);
-  auto offsets_col = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
-                                                    rows + 1,
-                                                    std::move(offsets),
-                                                    rmm::device_buffer{0, stream, mr},
-                                                    0);
+  auto offsets_col = std::make_unique<cudf::column>(
+    cudf::data_type{cudf::type_id::INT32},
+    rows + 1,
+    std::move(offsets),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+    0);
   return cudf::make_strings_column(
     rows, std::move(offsets_col), std::move(data), null_count, std::move(mask));
 }
@@ -871,7 +879,7 @@ cudf::column_view placeholder_view(cudf::data_type type,
 // memory beyond what those cases read.
 bench_input make_bench_input(cudf::size_type rows,
                              std::vector<bool> const& used,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
   std::mt19937_64 rng(0x5EED5EEDULL);
@@ -971,10 +979,10 @@ bench_input make_bench_input(cudf::size_type rows,
   }
   in.placeholder = rmm::device_buffer(placeholder_bytes, stream, mr);
   if (placeholder_bytes > 0) {
-    CUDF_CUDA_TRY(cudaMemsetAsync(in.placeholder.data(), 0, placeholder_bytes, stream.value()));
+    CUDF_CUDA_TRY(cudaMemsetAsync(in.placeholder.data(), 0, placeholder_bytes, stream.get()));
   }
   // The host vectors above die with this frame; wait for every upload to finish reading them.
-  stream.synchronize();
+  stream.sync();
 
   std::vector<cudf::column_view> views;
   for (std::uint32_t c = 0; c < col::count; ++c) {
@@ -2254,7 +2262,7 @@ std::vector<bool> select_cases(std::vector<bench_case> const& cases,
 // Result verification: a host checksum over valid payload bytes of each output column.
 //===----------------------------------------------------------------------===//
 
-std::uint64_t checksum_table(cudf::table_view const& tv, rmm::cuda_stream_view stream)
+std::uint64_t checksum_table(cudf::table_view const& tv, ::cuda::stream_ref stream)
 {
   std::uint64_t h = 1469598103934665603ULL;
   auto mix        = [&](std::uint64_t v) {
@@ -2296,9 +2304,9 @@ std::uint64_t checksum_table(cudf::table_view const& tv, rmm::cuda_stream_view s
       static_cast<std::uint8_t const*>(col.head()) + static_cast<std::size_t>(col.offset()) * width,
       host.size(),
       cudaMemcpyDeviceToHost,
-      stream.value());
+      stream.get());
     auto const valids = copy_valids_to_host(col);
-    stream.synchronize();
+    stream.sync();
     for (cudf::size_type i = 0; i < col.size(); ++i) {
       if (!valids[i]) {
         mix(0xFFULL);
@@ -2392,7 +2400,7 @@ cold_call cold_call_between(codegen::jit::CompileStats const& before,
 measurement run_case(bench_case const& bc,
                      bench_input const& in,
                      strategy_t strategy,
-                     rmm::cuda_stream_view stream,
+                     ::cuda::stream_ref stream,
                      rmm::device_async_resource_ref mr,
                      bench_config const& config)
 {
@@ -2406,7 +2414,7 @@ measurement run_case(bench_case const& bc,
       return std::make_unique<sirius::expression_evaluator>(
         expressions,
         mr,
-        ::cuda::stream_ref{stream.value()},
+        stream,
         sirius::expression_query_policy{.strategy                    = strategy,
                                         .nvrtc_jit_fuse_multiply_add = config.fuse_multiply_add},
         sirius::expression_evaluator::default_min_ast_size,
@@ -2437,7 +2445,7 @@ measurement run_case(bench_case const& bc,
     auto const before = codegen::jit::compile_stats();
     double const t0   = now_ms();
     auto out          = evaluate(*exec);
-    stream.synchronize();
+    stream.sync();
     cold_calls.push_back(cold_call_between(before, codegen::jit::compile_stats(), now_ms() - t0));
     m.rows_out = out->num_rows();
     if (config.verify && rep + 1 == m.cold_reps) {
@@ -2456,7 +2464,7 @@ measurement run_case(bench_case const& bc,
     double const warm_start = now_ms();
     for (int i = 0; i < config.warmup || now_ms() - warm_start < config.warmup_min_ms; ++i) {
       auto out = evaluate(*exec);
-      stream.synchronize();
+      stream.sync();
     }
   }
   // A call of tens of microseconds needs thousands of samples for a stable median, so the loop
@@ -2471,7 +2479,7 @@ measurement run_case(bench_case const& bc,
     double const t0 = now_ms();
     auto out        = evaluate(*exec);
     double const t1 = now_ms();
-    stream.synchronize();
+    stream.sync();
     total_ms.push_back(now_ms() - t0);
     return_ms.push_back(t1 - t0);
   }
