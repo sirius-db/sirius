@@ -74,6 +74,7 @@ struct deflate {
 struct onpair {
   std::uint64_t uncompressed_size = 0;
   std::int32_t original_type_id   = 0;
+  std::int32_t original_scale     = 0;  ///< The decimal scale; 0 for other types.
   std::uint64_t n_tokens          = 0;
   std::uint8_t code_bits          = 0;
   std::uint8_t w                  = 0;

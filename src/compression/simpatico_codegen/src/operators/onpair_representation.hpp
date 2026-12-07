@@ -53,11 +53,13 @@ struct onpair_byte_ranges {
 /// threads parse independently, so tokens may span rows but never a segment.
 ///
 /// Training runs on the host and dominates the encode, so trained dictionaries are kept in
-/// a process-wide cache and reused for later data they still fit: before training, each
-/// cached dictionary parses a strided probe of the new data on the GPU, and the first one
-/// reaching reuse_min_fit of the bytes per code it reached on the data it was trained for
-/// is taken. Every dictionary holds all 256 single bytes, so reuse never loses data; a
-/// reused dictionary only compresses less than a fresh one would.
+/// a process-wide cache and reused for later data they still fit: before training, the
+/// cached dictionaries parse a strided probe of the new data on the GPU, and of those
+/// reaching both reuse_min_fit of the bytes per code they reached on the data they were
+/// trained for and reuse_min_bytes_per_code, the best is taken. A dictionary below
+/// reuse_min_bytes_per_code on its own training data is not cached. Every dictionary holds
+/// all 256 single bytes, so reuse never loses data; a reused dictionary only compresses
+/// less than a fresh one would.
 struct onpair_encoder_config {
   int bits                  = 12;    ///< Dictionary capacity 2^bits, 9..16.
   std::size_t segment_bytes = 1024;  ///< Largest run of characters one GPU thread parses.
@@ -67,17 +69,22 @@ struct onpair_encoder_config {
   std::size_t min_segments_per_sm = 1024;
   /// Characters copied to the host to train on. 16 MB trains ~3x slower (~290 ms on
   /// l_comment) for ~2% ratio; only an encode no cached dictionary fits trains.
-  std::size_t sample_bytes       = 4u << 20;
-  std::size_t sample_slice_bytes = 4096;  ///< Contiguous run per training sample.
-  std::uint64_t seed             = 0x0f5eedull;
-  bool reuse_dictionaries        = true;
-  double reuse_min_fit           = 0.9;       ///< Probe bytes per code vs. at training, 0..1.
-  std::size_t probe_bytes        = 1u << 20;  ///< Characters each reuse probe parses.
+  std::size_t sample_bytes        = 4u << 20;
+  std::size_t sample_slice_bytes  = 4096;  ///< Contiguous run per training sample.
+  std::uint64_t seed              = 0x0f5eedull;
+  bool reuse_dictionaries         = true;
+  double reuse_min_fit            = 0.9;       ///< Probe bytes per code vs. at training, 0..1.
+  double reuse_min_bytes_per_code = 2.0;       ///< Probe bytes per code a reuse needs at least.
+  std::size_t probe_bytes         = 1u << 20;  ///< Characters each reuse probe parses.
   /// Parse each string on its own ("onpair_strings" in the plan DSL): segments start on
   /// string starts and no token spans two strings, so equal strings get equal codes and a
   /// string's codes start where it does. Needs the strings' offsets.
   bool string_aligned = false;
 };
+
+/// Decodes, whole or of byte ranges, launched by every OnPair representation in the
+/// process; lets tests check that a predicate was answered from the codes.
+std::uint64_t onpair_decode_launches();
 
 struct onpair_compressed_representation : standalone_compressed_representation {
   std::size_t dict_size          = 0;  ///< Tokens after pruning.

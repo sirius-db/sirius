@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
@@ -87,12 +88,17 @@ void launch_fastpair(onpair_compressed_representation const& rep,
     <<<blocks, dd::kThreads, 0, stream>>>(planes, sidecar, out, rep.n_tokens, num_batches);
 }
 
+std::atomic<std::uint64_t> decode_launches{0};
+
 }  // namespace
+
+std::uint64_t onpair_decode_launches() { return decode_launches.load(); }
 
 void onpair_compressed_representation::launch(std::uint8_t* out,
                                               cudaStream_t stream,
                                               onpair_byte_ranges const* ranges) const
 {
+  decode_launches.fetch_add(1, std::memory_order_relaxed);
   if (w == 16) {
     launch_fastpair<16>(*this, out, stream, ranges);
   } else {
@@ -316,6 +322,7 @@ leaf_meta_v onpair_compressed_representation::describe_meta() const
 {
   return leaf_meta::onpair{uncompressed_bytes,
                            static_cast<std::int32_t>(original_type.id()),
+                           original_type.scale(),
                            n_tokens,
                            static_cast<std::uint8_t>(code_bits),
                            static_cast<std::uint8_t>(w),
@@ -332,7 +339,17 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
   if ((meta.w != 8 && meta.w != 16) || meta.code_bits == 0 || meta.code_bits > 16) {
     throw std::invalid_argument("onpair: unsupported stored configuration");
   }
-  auto const type = cudf::data_type{static_cast<cudf::type_id>(meta.original_type_id)};
+  if (meta.original_type_id < 0 ||
+      meta.original_type_id >= static_cast<std::int32_t>(cudf::type_id::NUM_TYPE_IDS)) {
+    throw std::invalid_argument("onpair: stored original type is unknown");
+  }
+  auto const id = static_cast<cudf::type_id>(meta.original_type_id);
+  if (!cudf::is_fixed_point(cudf::data_type{id}) && meta.original_scale != 0) {
+    throw std::invalid_argument("onpair: stored scale on a type without one");
+  }
+  auto const type = cudf::is_fixed_point(cudf::data_type{id})
+                      ? cudf::data_type{id, meta.original_scale}
+                      : cudf::data_type{id};
   if (!cudf::is_fixed_width(type) || meta.uncompressed_size % cudf::size_of(type) != 0) {
     throw std::invalid_argument("onpair: stored original type does not fit its size");
   }

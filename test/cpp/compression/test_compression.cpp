@@ -1606,6 +1606,17 @@ TEST_CASE("pin_table compression - single-op sweep over string operators",
     REQUIRE(res->Collection().GetValue(0, 0) == duckdb::Value::BIGINT(5000LL));
     REQUIRE(res->Collection().GetValue(1, 0).ToString() == "0000004999");
 
+    // Equality and IN, which onpair_strings answers from its codes.
+    for (auto const& [where, want] : {std::pair<char const*, std::int64_t>{"s = '0000000042'", 1},
+                                      {"s IN ('0000000001', '0000004998', 'absent')", 2},
+                                      {"s = 'absent'", 0}}) {
+      CAPTURE(where);
+      auto filtered = con.Query("CALL gpu_execution(\"SELECT COUNT(*) FROM read_parquet('" + glob +
+                                "') WHERE " + where + "\");");
+      require_ok(filtered, std::string("filter:") + tc.tag);
+      REQUIRE(filtered->Collection().GetValue(0, 0) == duckdb::Value::BIGINT(want));
+    }
+
     run_ok(con, "CALL unpin_table('" + tname + "');", std::string("unpin:") + tc.tag);
   }
 

@@ -89,6 +89,26 @@ sirius_third_party_component(
   "Portions of cuCascade's HTTP parser derive from Boost.Beast. Copyright (c) 2016-2019 Vinnie Falco."
 )
 
+get_property(onpair_cpp_source_dir GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_SOURCE_DIR)
+get_property(onpair_cpp_ref GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_REF)
+if(onpair_cpp_source_dir)
+  sirius_third_party_component(
+    "${SIRIUS_THIRD_PARTY_BINARY_DIR}/onpair_cpp"
+    NAME
+    "onpair_cpp"
+    VERSION
+    "${onpair_cpp_ref}"
+    LICENSE
+    "MIT"
+    HOMEPAGE
+    "https://github.com/gargiulofrancesco/onpair_cpp"
+    FILES
+    "${onpair_cpp_source_dir}/LICENSE"
+    NOTE
+    "Sirius compiles its dictionary trainer, with Boost's flat map replaced by std::unordered_map."
+  )
+endif()
+
 sirius_git_revision(substrait_revision "${PROJECT_SOURCE_DIR}/substrait")
 sirius_third_party_component(
   "${SIRIUS_THIRD_PARTY_BINARY_DIR}/duckdb-substrait"

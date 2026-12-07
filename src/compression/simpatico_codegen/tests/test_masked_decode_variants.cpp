@@ -35,6 +35,7 @@
 // GPU required (encode/decode kernels + NVRTC). Same standalone-main harness
 // as the other tests in this directory.
 
+#include "api/compressed_table_io.hpp"
 #include "api/simpatico_codegen.hpp"
 #include "codegen/codegen_bridge.hpp"
 #include "codegen/decode/jit/renderer.hpp"
@@ -1597,9 +1598,44 @@ bool decimal128_range_ballot_refused()
   return true;
 }
 
+// The table read back from its serialized form, through the in-memory pin path.
+simpatico::compressed_table reload(simpatico::compressed_table const& ct, ::cuda::stream_ref stream)
+{
+  std::vector<std::uint8_t> header;
+  std::vector<simpatico::payload_buffer_ref> buffers;
+  std::uint64_t payload_bytes = 0;
+  auto const herr =
+    simpatico::build_compressed_table_header(ct, header, buffers, payload_bytes, stream);
+  if (!herr.empty()) throw std::runtime_error("reload: header error: " + herr);
+  std::vector<std::uint8_t> payload(payload_bytes);
+  stream.sync();
+  for (auto const& b : buffers) {
+    if (b.size_bytes == 0 || b.device_ptr == nullptr) continue;
+    if (cudaMemcpy(payload.data() + b.offset,
+                   b.device_ptr,
+                   static_cast<std::size_t>(b.size_bytes),
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+      throw std::runtime_error("reload: payload staging copy failed");
+  }
+  std::string error;
+  auto out = simpatico::read_compressed_table_from_memory(
+    header,
+    [&payload](std::uint64_t off, std::size_t sz, void* dst, ::cuda::stream_ref s) {
+      if (cudaMemcpyAsync(dst, payload.data() + off, sz, cudaMemcpyHostToDevice, s.get()) !=
+          cudaSuccess)
+        throw std::runtime_error("reload: fetch copy failed");
+    },
+    stream,
+    rmm::mr::get_current_device_resource_ref(),
+    &error);
+  if (!error.empty()) throw std::runtime_error("reload: read error: " + error);
+  return out;
+}
+
 // Selected decode of str_split with OnPair chars: the survivors' byte ranges decode only the
-// OnPair batches they reach into. Covers empty strings, strings longer than a batch, masks from
-// one row to every row, and survivors at both ends of the column.
+// OnPair batches they reach into. Covers onpair and onpair_strings, in memory and reloaded,
+// empty strings, strings longer than a batch, masks from one row to every row, and survivors
+// at both ends of the column.
 bool run_str_split_onpair_selected()
 {
   rmm::cuda_stream owner;
@@ -1625,45 +1661,59 @@ bool run_str_split_onpair_selected()
     }
   }
   auto strings = make_strings_table(values, {}, stream);
-  auto split =
-    simpatico::compress_with_plan(strings->view(),
-                                  "input -> str_split -> offsets, chars\nstr_split.offsets -> "
-                                  "bitpack\nstr_split.chars -> onpair\n",
-                                  stream,
-                                  mr);
-  REQUIRE_MSG(simpatico::probe_column(*split.columns[0].plan_tree).compact_route ==
-                sirius::codegen::decode_route::str_split,
-              "onpair chars did not take the str_split selected route");
+  for (std::string const op : {"onpair", "onpair_strings"}) {
+    auto in_memory = simpatico::compress_with_plan(strings->view(),
+                                                   "input -> str_split -> offsets, chars\n"
+                                                   "str_split.offsets -> bitpack\n"
+                                                   "str_split.chars -> " +
+                                                     op + "\n",
+                                                   stream,
+                                                   mr);
+    auto reloaded  = reload(in_memory, stream);
+    for (auto const* split : {&in_memory, &reloaded}) {
+      char const* where = split == &in_memory ? "in memory" : "reloaded";
+      REQUIRE_MSG(simpatico::probe_column(*split->columns[0].plan_tree).compact_route ==
+                    sirius::codegen::decode_route::str_split,
+                  "%s chars (%s) did not take the str_split selected route",
+                  op.c_str(),
+                  where);
 
-  auto const nc = selection_mask::ChunksFor(kRows);
-  for (std::uint64_t const one_in : std::initializer_list<std::uint64_t>{kRows, 1000, 20, 3, 1}) {
-    std::vector<std::uint32_t> words(static_cast<std::size_t>(selection_mask::WordsFor(kRows)), 0u);
-    std::vector<std::string> expected;
-    for (std::int64_t r = 0; r < kRows; ++r) {
-      bool const keep = r == 0 || r == kRows - 1 || next() % one_in == 0;
-      if (!keep) continue;
-      words[static_cast<std::size_t>(r / 32)] |= 1u << (r % 32);
-      expected.push_back(values[static_cast<std::size_t>(r)]);
+      auto const nc = selection_mask::ChunksFor(kRows);
+      for (std::uint64_t const one_in :
+           std::initializer_list<std::uint64_t>{kRows, 1000, 20, 3, 1}) {
+        std::vector<std::uint32_t> words(static_cast<std::size_t>(selection_mask::WordsFor(kRows)),
+                                         0u);
+        std::vector<std::string> expected;
+        for (std::int64_t r = 0; r < kRows; ++r) {
+          bool const keep = r == 0 || r == kRows - 1 || next() % one_in == 0;
+          if (!keep) continue;
+          words[static_cast<std::size_t>(r / 32)] |= 1u << (r % 32);
+          expected.push_back(values[static_cast<std::size_t>(r)]);
+        }
+        std::vector<std::uint32_t> chunk_offsets;
+        auto const survivors = host_cnt(words, nc, chunk_offsets);
+        rmm::device_buffer device_words(words.data(), words.size() * sizeof(words[0]), stream, mr);
+        rmm::device_buffer device_offsets(
+          chunk_offsets.data(), chunk_offsets.size() * sizeof(chunk_offsets[0]), stream, mr);
+        selection_mask mask{static_cast<std::uint32_t*>(device_words.data()),
+                            kRows,
+                            survivors,
+                            static_cast<std::uint32_t*>(device_offsets.data())};
+        std::string error;
+        auto selected = simpatico::decompress_column_compacted(*split, 0, mask, stream, mr, &error);
+        auto expected_column = make_strings_column(expected, {}, stream);
+        bool const equal =
+          selected && strings_equal(selected->view(), expected_column->view(), stream);
+        stream.sync();
+        REQUIRE_MSG(equal,
+                    "%s (%s) selected decode mismatch at 1 in %llu (%lld survivors, error: %s)",
+                    op.c_str(),
+                    where,
+                    static_cast<unsigned long long>(one_in),
+                    static_cast<long long>(survivors),
+                    error.c_str());
+      }
     }
-    std::vector<std::uint32_t> chunk_offsets;
-    auto const survivors = host_cnt(words, nc, chunk_offsets);
-    rmm::device_buffer device_words(words.data(), words.size() * sizeof(words[0]), stream, mr);
-    rmm::device_buffer device_offsets(
-      chunk_offsets.data(), chunk_offsets.size() * sizeof(chunk_offsets[0]), stream, mr);
-    selection_mask mask{static_cast<std::uint32_t*>(device_words.data()),
-                        kRows,
-                        survivors,
-                        static_cast<std::uint32_t*>(device_offsets.data())};
-    std::string error;
-    auto selected = simpatico::decompress_column_compacted(split, 0, mask, stream, mr, &error);
-    auto expected_column = make_strings_column(expected, {}, stream);
-    bool const equal = selected && strings_equal(selected->view(), expected_column->view(), stream);
-    stream.sync();
-    REQUIRE_MSG(equal,
-                "onpair selected decode mismatch at 1 in %llu (%lld survivors, error: %s)",
-                static_cast<unsigned long long>(one_in),
-                static_cast<long long>(survivors),
-                error.c_str());
   }
   std::printf("PASS: str_split onpair selected decode\n");
   return true;

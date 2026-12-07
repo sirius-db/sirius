@@ -9,13 +9,19 @@
 #include "api/compressed_table_io.hpp"
 #include "api/simpatico_codegen.hpp"
 #include "codegen/plan/leaf_desc.hpp"
+#include "codegen/plan/plan_dsl.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
 #include "codegen/plan/representation.hpp"
 #include "codegen/plan/validity.hpp"
+#include "operators/onpair_representation.hpp"
 #include "test_utils.hpp"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/default_stream.hpp>
 
 #include <cuda/stream>
@@ -1047,9 +1053,27 @@ void test_str_split_onpair_roundtrip()
   }
 }
 
-// onpair_strings answers equality / IN from its codes: compared with a host reference over
-// repeated values, empty strings, prefixes of other values, values longer than a token or a
-// segment, literals absent from the column (one needing a byte no row has) and nulls.
+// The same strings with INT64 offsets, as cuDF stores columns past its large-strings threshold.
+std::unique_ptr<cudf::table> with_int64_offsets(cudf::table_view t, ::cuda::stream_ref stream)
+{
+  auto mr = rmm::mr::get_current_device_resource_ref();
+  cudf::strings_column_view const sv(t.column(0));
+  auto offsets       = cudf::cast(sv.offsets(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+  auto const n_chars = static_cast<std::size_t>(sv.chars_size(stream));
+  rmm::device_buffer chars(sv.chars_begin(stream), n_chars, stream, mr);
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(cudf::make_strings_column(sv.size(),
+                                           std::move(offsets),
+                                           std::move(chars),
+                                           sv.null_count(),
+                                           cudf::copy_bitmask(t.column(0), stream, mr)));
+  return std::make_unique<cudf::table>(std::move(cols));
+}
+
+// onpair_strings answers equality / IN from its codes, decoding nothing: compared with a host
+// reference over repeated values, empty strings, prefixes of other values, values longer than a
+// token or a segment, literals absent from the column (one needing a byte no row has) and
+// nulls, with INT32 and INT64 offsets, compressed and stored offsets, and after a reload.
 void test_onpair_strings_equality()
 {
   ::cuda::stream_ref stream            = cudf::get_default_stream();
@@ -1089,25 +1113,21 @@ void test_onpair_strings_equality()
     {"DELIVER IN PERSON", "TAKE BACK RETURN", "COLLECT COD", "missing value"},
     {"furiously regular deposits sleep carefully"},
   };
-  std::string const plan =
-    "input -> str_split -> offsets, chars\n"
-    "str_split.offsets -> delta -> differences\n"
-    "str_split.offsets.differences -> bitpack\n"
-    "str_split.chars -> onpair_strings\n";
-  for (bool const nullable : {false, true}) {
-    auto tbl         = make_strings_table(values, nullable ? valid : std::vector<bool>{}, stream);
-    auto ct          = simpatico::compress_with_plan(tbl->view(), plan, stream, mr);
-    auto const& tree = *ct.columns[0].plan_tree;
+
+  auto check = [&](simpatico::PlanTree const& tree, bool nullable, std::string const& label) {
     expect(simpatico::probe_column(tree).can_answer_equality,
-           "onpair_strings reports that it answers equality");
+           (label + ": onpair_strings reports that it answers equality").c_str());
     for (auto const& query : queries) {
       simpatico::decode_predicate pred;
       pred.equals_any = query;
       std::string error;
-      auto hits = simpatico::decompress_column(tree, stream, mr, &error, &pred);
+      auto const decodes = simpatico::onpair_decode_launches();
+      auto hits          = simpatico::decompress_column(tree, stream, mr, &error, &pred);
+      expect(simpatico::onpair_decode_launches() == decodes,
+             (label + ": equality is answered from the codes, decoding no characters").c_str());
       expect(hits && hits->type().id() == cudf::type_id::BOOL8 &&
                hits->size() == static_cast<cudf::size_type>(values.size()),
-             "onpair_strings equality returns BOOL8 per row");
+             (label + ": onpair_strings equality returns BOOL8 per row").c_str());
       std::vector<std::uint8_t> got(values.size());
       cuda_check(cudaMemcpyAsync(got.data(),
                                  hits->view().data<std::uint8_t>(),
@@ -1124,17 +1144,47 @@ void test_onpair_strings_equality()
                                    stream.get()));
       }
       stream.sync();
-      expect(hits->nullable() == nullable, "onpair_strings equality propagates nulls");
+      expect(hits->nullable() == nullable,
+             (label + ": onpair_strings equality propagates nulls").c_str());
       for (std::size_t i = 0; i < values.size(); ++i) {
         bool const is_valid = !nullable || ((mask[i / 32] >> (i % 32)) & 1u);
         if (nullable && is_valid != valid[i])
-          throw std::runtime_error("equality null mask differs");
+          throw std::runtime_error(label + ": equality null mask differs");
         if (!is_valid) continue;
         bool const want = std::find(query.begin(), query.end(), values[i]) != query.end();
         if ((got[i] != 0) != want) {
-          throw std::runtime_error("onpair_strings equality differs at row " + std::to_string(i) +
-                                   " for '" + query.front().substr(0, 40) + "'");
+          throw std::runtime_error(label + ": onpair_strings equality differs at row " +
+                                   std::to_string(i) + " for '" + query.front().substr(0, 40) +
+                                   "'");
         }
+      }
+    }
+  };
+
+  std::pair<char const*, std::string> const plans[] = {
+    {"compressed offsets",
+     "input -> str_split -> offsets, chars\n"
+     "str_split.offsets -> delta -> differences\n"
+     "str_split.offsets.differences -> bitpack\n"
+     "str_split.chars -> onpair_strings\n"},
+    {"stored offsets",
+     "input -> str_split -> offsets, chars\n"
+     "str_split.chars -> onpair_strings\n"},
+  };
+  for (bool const nullable : {false, true}) {
+    auto tbl32 = make_strings_table(values, nullable ? valid : std::vector<bool>{}, stream);
+    auto tbl64 = with_int64_offsets(tbl32->view(), stream);
+    for (auto const* tbl : {tbl32.get(), tbl64.get()}) {
+      for (auto const& [plan_name, plan] : plans) {
+        std::string const label = std::string(plan_name) +
+                                  (tbl == tbl64.get() ? ", INT64 offsets" : ", INT32 offsets") +
+                                  (nullable ? ", nullable" : "");
+        auto ct = simpatico::compress_with_plan(tbl->view(), plan, stream, mr);
+        check(*ct.columns[0].plan_tree, nullable, label);
+        std::string rerr;
+        auto reloaded = memory_reread(label.c_str(), ct, rerr);
+        expect(rerr.empty(), (label + ": read error: " + rerr).c_str());
+        check(*reloaded.columns[0].plan_tree, nullable, label + ", reloaded");
       }
     }
   }
@@ -1146,6 +1196,172 @@ void test_onpair_strings_equality()
                                   mr);
   expect(!simpatico::probe_column(*plain.columns[0].plan_tree).can_answer_equality,
          "plain onpair, whose tokens span rows, does not answer equality");
+}
+
+// A DECIMAL column under OnPair keeps its scale through both serialization paths.
+void test_onpair_decimal_scale()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  std::vector<std::int64_t> host(5000);
+  for (std::size_t i = 0; i < host.size(); ++i)
+    host[i] = static_cast<std::int64_t>(i % 97) * 125;
+  auto col = cudf::make_fixed_width_column(cudf::data_type{cudf::type_id::DECIMAL64, -2},
+                                           static_cast<cudf::size_type>(host.size()),
+                                           cudf::mask_state::UNALLOCATED);
+  cuda_check(cudaMemcpy(col->mutable_view().head<std::int64_t>(),
+                        host.data(),
+                        host.size() * sizeof(host[0]),
+                        cudaMemcpyHostToDevice));
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(std::move(col));
+  cudf::table const tbl(std::move(cols));
+  io_roundtrip("onpair_decimal_scale", tbl.view(), "input -> onpair\n");
+  memory_roundtrip("onpair_decimal_scale_mem", tbl.view(), "input -> onpair\n");
+}
+
+// A terminal codec's outputs cannot be named: its metadata lives on its leaf, so named
+// outputs would decode in memory but not after a reload.
+void test_terminal_outputs_unnamed()
+{
+  for (std::string const step : {"str_split.chars -> onpair -> codes, sidecar, dict, lens",
+                                 "str_split.chars -> onpair_strings -> codes, sidecar, dict, lens",
+                                 "str_split.chars -> deflate -> output"}) {
+    std::vector<simpatico::plan_step> steps;
+    std::string error;
+    bool const parsed = simpatico::parse_plan_dsl(
+      "input -> str_split -> offsets, chars\n" + step + "\n", &steps, &error);
+    expect(!parsed && error.find("cannot be named") != std::string::npos,
+           ("named terminal outputs rejected: " + step).c_str());
+  }
+}
+
+// Stored OnPair metadata that does not describe its channels is rejected, not decoded.
+void test_onpair_corrupt_metadata()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  auto tbl                  = make_strings_table({"carefully final deposits", "sleep"}, {}, stream);
+  auto const dsl            = std::string(
+    "input -> str_split -> offsets, chars\nstr_split.offsets -> bitpack\n"
+               "str_split.chars -> onpair_strings\n");
+  auto ct = simpatico::compress_with_plan(tbl->view(), dsl, stream, mr);
+  simpatico::leaf_meta::onpair good;
+  std::vector<std::pair<std::string, std::size_t>> channels;
+  auto const descriptions = ct.describe(stream);
+  for (auto const& ld : descriptions[0]) {
+    if (ld.kind != simpatico::OpId::OnPair) continue;
+    good = std::get<simpatico::leaf_meta::onpair>(ld.meta);
+    for (auto const& bd : ld.buffers)
+      channels.emplace_back(bd.name, static_cast<std::size_t>(bd.size_bytes));
+  }
+  expect(channels.size() == 4, "onpair leaf found");
+  auto column = [&](cudf::type_id id, std::size_t bytes) {
+    auto const width = static_cast<std::size_t>(cudf::size_of(cudf::data_type{id}));
+    return cudf::make_fixed_width_column(cudf::data_type{id},
+                                         static_cast<cudf::size_type>(bytes / width),
+                                         cudf::mask_state::UNALLOCATED,
+                                         stream,
+                                         mr);
+  };
+  auto rebuild = [&](simpatico::leaf_meta::onpair const& meta, std::size_t sidecar_bytes) {
+    return simpatico::onpair_compressed_representation::from_channels(
+      meta,
+      column(cudf::type_id::UINT32, channels[0].second),
+      column(cudf::type_id::UINT32, sidecar_bytes),
+      column(cudf::type_id::UINT8, channels[2].second),
+      column(cudf::type_id::UINT8, channels[3].second));
+  };
+  expect(rebuild(good, channels[1].second) != nullptr, "the stored metadata rebuilds");
+  auto with = [&](auto change) {
+    auto m = good;
+    change(m);
+    return m;
+  };
+  std::pair<char const*, simpatico::leaf_meta::onpair> const bad[] = {
+    {"plane width", with([](auto& m) { m.w = 7; })},
+    {"code width 0", with([](auto& m) { m.code_bits = 0; })},
+    {"code width 17", with([](auto& m) { m.code_bits = 17; })},
+    {"unknown type", with([](auto& m) { m.original_type_id = 9999; })},
+    {"negative type", with([](auto& m) { m.original_type_id = -1; })},
+    {"scale on a byte type", with([](auto& m) { m.original_scale = -2; })},
+    {"string type",
+     with([](auto& m) { m.original_type_id = static_cast<std::int32_t>(cudf::type_id::STRING); })},
+    {"size not a multiple of the type", with([](auto& m) {
+       m.original_type_id  = static_cast<std::int32_t>(cudf::type_id::INT32);
+       m.uncompressed_size = 3;
+     })},
+    {"more codes than stored", with([](auto& m) { m.n_tokens += 100000; })},
+  };
+  for (auto const& [what, meta] : bad) {
+    expect(throws<std::invalid_argument>([&] { rebuild(meta, channels[1].second); }),
+           (std::string("corrupt onpair metadata rejected: ") + what).c_str());
+  }
+  expect(throws<std::invalid_argument>([&] { rebuild(good, channels[1].second + 4); }),
+         "an onpair sidecar of the wrong size is rejected");
+
+  // Every truncation of the header fails to read, before fetching a payload it cannot place.
+  std::vector<std::uint8_t> header;
+  std::vector<simpatico::payload_buffer_ref> buffers;
+  std::uint64_t payload_bytes = 0;
+  expect(
+    simpatico::build_compressed_table_header(ct, header, buffers, payload_bytes, stream).empty(),
+    "onpair header builds");
+  for (std::size_t n = 0; n < header.size(); ++n) {
+    std::vector<std::uint8_t> const cut(header.begin(), header.begin() + n);
+    std::string error;
+    auto result = simpatico::read_compressed_table_from_memory(
+      cut, [](std::uint64_t, std::size_t, void*, ::cuda::stream_ref) {}, stream, mr, &error);
+    expect(result.columns.empty() && !error.empty(),
+           ("a header cut to " + std::to_string(n) + " bytes is rejected").c_str());
+  }
+}
+
+// A cached dictionary trained on near-random bytes fits any later data at about a byte per
+// code, so it must not be reused for text it compresses far worse than a fresh one.
+void test_onpair_reuse_after_random_bytes()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  std::mt19937 rng(3);
+  std::vector<std::uint8_t> noise(1u << 20);
+  for (auto& b : noise)
+    b = static_cast<std::uint8_t>(rng());
+  char const* words[] = {"carefully ",
+                         "final ",
+                         "deposits ",
+                         "sleep ",
+                         "furiously ",
+                         "pending ",
+                         "ironic ",
+                         "requests ",
+                         "boost ",
+                         "quickly "};
+  std::string text;
+  while (text.size() < (8u << 20))
+    text += words[rng() % 10];
+  auto encoded_bytes = [&](std::vector<std::uint8_t> const& host, bool reuse) {
+    rmm::device_buffer chars(host.data(), host.size(), stream, mr);
+    simpatico::onpair_encoder_config cfg;
+    cfg.reuse_dictionaries = reuse;
+    auto rep               = simpatico::onpair_compressed_representation::encode(
+      static_cast<std::uint8_t const*>(chars.data()),
+      host.size(),
+      cudf::data_type{cudf::type_id::UINT8},
+      static_cast<cudf::size_type>(host.size()),
+      cfg,
+      stream,
+      mr);
+    return rep->codes_buf.size() + rep->sidecar_buf.size() + rep->dict_buf.size() +
+           rep->lens_nib_buf.size();
+  };
+  std::vector<std::uint8_t> const text_bytes(text.begin(), text.end());
+  auto const cold = encoded_bytes(text_bytes, false);
+  encoded_bytes(noise, true);
+  auto const warm = encoded_bytes(text_bytes, true);
+  expect(static_cast<double>(warm) <= 1.1 * static_cast<double>(cold),
+         ("text after random bytes compresses within 10% of a cold encode (" +
+          std::to_string(warm) + " vs " + std::to_string(cold) + " bytes)")
+           .c_str());
 }
 
 // Validity survives both serialization paths. The sidecar is not a leaf, so it
@@ -1405,6 +1621,10 @@ int main()
     {"str_split_plan_shapes", test_str_split_plan_shapes_roundtrip},
     {"str_split_onpair", test_str_split_onpair_roundtrip},
     {"onpair_strings_equality", test_onpair_strings_equality},
+    {"onpair_decimal_scale", test_onpair_decimal_scale},
+    {"terminal_outputs_unnamed", test_terminal_outputs_unnamed},
+    {"onpair_corrupt_metadata", test_onpair_corrupt_metadata},
+    {"onpair_reuse_after_random_bytes", test_onpair_reuse_after_random_bytes},
     {"validity_sidecar", test_validity_sidecar_roundtrip},
     {"validity_header_integrity", test_validity_header_integrity},
     {"decimal128_bitpack", test_decimal128_bitpack_roundtrip},

@@ -160,6 +160,7 @@ static void push_meta(std::vector<std::uint8_t>& v, leaf_meta_v const& m)
       push_le(v, META_ONPAIR);
       push_le(v, o.uncompressed_size);
       push_le(v, o.original_type_id);
+      push_le(v, o.original_scale);
       push_le(v, o.n_tokens);
       push_le(v, o.code_bits);
       push_le(v, o.w);
@@ -231,8 +232,8 @@ static bool read_meta(Reader& r, leaf_meta_v& out)
     case META_ONPAIR: {
       leaf_meta::onpair o;
       if (!r.read_le(o.uncompressed_size) || !r.read_le(o.original_type_id) ||
-          !r.read_le(o.n_tokens) || !r.read_le(o.code_bits) || !r.read_le(o.w) ||
-          !r.read_le(o.string_aligned))
+          !r.read_le(o.original_scale) || !r.read_le(o.n_tokens) || !r.read_le(o.code_bits) ||
+          !r.read_le(o.w) || !r.read_le(o.string_aligned))
         return false;
       out = o;
       return true;
@@ -370,8 +371,9 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 //     v15 reader would load the channel, never apply it, and silently decode wrong
 //     values; the exact version match is what makes it reject the payload instead.
 //
-// 17: an OnPair leaf (META_ONPAIR) records its uncompressed size, original type, code
-//     count and width, dictionary plane layout and whether it is string-aligned.
+// 17: an OnPair leaf (META_ONPAIR) records its uncompressed size, original type and
+//     decimal scale, code count and width, dictionary plane layout and whether it is
+//     string-aligned.
 static constexpr std::uint8_t kVersion = 17;
 
 // Per-column validity record, written right after num_rows:

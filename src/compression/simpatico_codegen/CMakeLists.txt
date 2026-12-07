@@ -75,27 +75,41 @@ add_custom_command(
 # its longest-prefix matcher are compiled, with Boost's flat map patched out.
 # vcpkg builds pass the same commit as FETCHCONTENT_SOURCE_DIR_ONPAIR_CPP_SRC.
 include(FetchContent)
+set(onpair_cpp_ref ae590713515c7bb7893e14a757b484545e5339c3)
 FetchContent_Declare(
   onpair_cpp_src
-  URL https://github.com/gargiulofrancesco/onpair_cpp/archive/ae590713515c7bb7893e14a757b484545e5339c3.tar.gz
+  URL https://github.com/gargiulofrancesco/onpair_cpp/archive/${onpair_cpp_ref}.tar.gz
   URL_HASH
     SHA256=175ba51d5d10f77aa67aaa872a1408a7e470fa182d7c156dc5bc135d5ba947ff
   SOURCE_SUBDIR do-not-build)
 FetchContent_MakeAvailable(onpair_cpp_src)
+set(onpair_cpp_patched_dir "${CMAKE_CURRENT_BINARY_DIR}/onpair_cpp_patched")
 set(SRC_DIR "${onpair_cpp_src_SOURCE_DIR}")
+set(DEST_DIR "${onpair_cpp_patched_dir}")
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/onpair_std_unordered.cmake)
 unset(SRC_DIR)
+unset(DEST_DIR)
 add_library(
   onpair_train STATIC
-  ${onpair_cpp_src_SOURCE_DIR}/src/onpair/encoding/training/trainer.cpp
+  ${onpair_cpp_patched_dir}/src/onpair/encoding/training/trainer.cpp
   ${onpair_cpp_src_SOURCE_DIR}/src/onpair/core/dictionary_view.cpp)
 set_target_properties(
   onpair_train
   PROPERTIES POSITION_INDEPENDENT_CODE ON
              CXX_STANDARD 20
              CXX_STANDARD_REQUIRED ON)
+# The patched copies come first so they shadow the originals.
 target_include_directories(
-  onpair_train PUBLIC $<BUILD_INTERFACE:${onpair_cpp_src_SOURCE_DIR}/include>)
+  onpair_train PUBLIC $<BUILD_INTERFACE:${onpair_cpp_patched_dir}/include>
+                      $<BUILD_INTERFACE:${onpair_cpp_src_SOURCE_DIR}/include>)
+set_property(
+  DIRECTORY
+  APPEND
+  PROPERTY CMAKE_CONFIGURE_DEPENDS
+           "${CMAKE_CURRENT_SOURCE_DIR}/cmake/onpair_std_unordered.cmake")
+set_property(GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_SOURCE_DIR
+                             "${onpair_cpp_src_SOURCE_DIR}")
+set_property(GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_REF "${onpair_cpp_ref}")
 
 add_library(
   simpatico STATIC
@@ -209,14 +223,9 @@ else()
 endif()
 target_link_libraries(
   simpatico
-  PUBLIC cudf::cudf
-         rmm::rmm
-         nvcomp::nvcomp
-         ${SIMPATICO_CUDART_LIB}
-         ${SIMPATICO_NVRTC_LIB}
-         CUDA::cuda_driver
-         onpair_train
-  PRIVATE simpatico_cache_identity)
+  PUBLIC cudf::cudf rmm::rmm nvcomp::nvcomp ${SIMPATICO_CUDART_LIB}
+         ${SIMPATICO_NVRTC_LIB} CUDA::cuda_driver
+  PRIVATE simpatico_cache_identity onpair_train)
 
 # Sirius already provides cuCascade. Standalone Simpatico keeps its CUDA-only
 # backend and does not acquire a dependency on the rest of the engine.

@@ -288,17 +288,26 @@ __global__ void compact_codes(std::uint16_t const* scratch,
     dst[i] = src[i];
 }
 
-/// Counts the codes of n_probe segments of probe_len bytes, one every @p stride bytes.
+/// Most dictionaries one probe launch scores.
+constexpr std::size_t kMaxProbeTables = 16;
+
+struct probe_tables {
+  parse_table t[kMaxProbeTables];
+};
+
+/// Counts the codes of n_probe segments of probe_len bytes, one every @p stride bytes, under
+/// the table of grid row blockIdx.y into n_codes[blockIdx.y].
 __global__ void __launch_bounds__(kParseThreads) probe_segments(std::uint8_t const* chars,
                                                                 std::uint64_t n_chars,
                                                                 std::uint64_t stride,
                                                                 std::uint32_t probe_len,
                                                                 std::uint64_t n_probe,
-                                                                parse_table table,
+                                                                probe_tables tables,
                                                                 unsigned long long* n_codes)
 {
   extern __shared__ uint4 fps_storage[];
-  auto const* fps = stage_table(table, reinterpret_cast<std::uint32_t*>(fps_storage));
+  parse_table const& table = tables.t[blockIdx.y];
+  auto const* fps          = stage_table(table, reinterpret_cast<std::uint32_t*>(fps_storage));
 
   std::uint64_t const seg = std::uint64_t{blockIdx.x} * blockDim.x + threadIdx.x;
   std::uint32_t n         = 0;
@@ -309,7 +318,8 @@ __global__ void __launch_bounds__(kParseThreads) probe_segments(std::uint8_t con
   }
   for (int o = 16; o > 0; o >>= 1)
     n += __shfl_down_sync(0xffffffffu, n, o);
-  if ((threadIdx.x & 31) == 0 && n) atomicAdd(n_codes, static_cast<unsigned long long>(n));
+  if ((threadIdx.x & 31) == 0 && n)
+    atomicAdd(n_codes + blockIdx.y, static_cast<unsigned long long>(n));
 }
 
 __global__ void mark_used(std::uint16_t const* codes, std::uint64_t n, std::uint32_t* used)
@@ -504,44 +514,71 @@ struct device_dictionary {
   }
 };
 
-/// The dynamic shared memory a parse kernel stages @p table in; raises @p kernel's limit to it.
+/// The dynamic shared memory a parse kernel stages @p table in. The kernel attribute is
+/// shared by every encode in the process, so a table above the 48 KiB default raises it to
+/// the largest table there is, never to this one's size: a concurrent encode with a larger
+/// table could otherwise see it lowered under its launch.
 template <typename Kernel>
 int parse_shared_bytes(Kernel kernel, parse_table const& table)
 {
   if (!table.shared) return 0;
   auto const smem = static_cast<int>((table.slot_mask + 1) * sizeof(std::uint32_t));
-  check_cuda(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem),
-             "set shared memory");
+  if (smem > 48 * 1024) {
+    check_cuda(cudaFuncSetAttribute(kernel,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(kMaxSharedSlots * sizeof(std::uint32_t))),
+               "set shared memory");
+  }
   return smem;
 }
 
-constexpr std::uint32_t kProbeSegment = 256;
+/// Short, so a 1 MB probe runs enough threads to spread over the GPU.
+constexpr std::uint32_t kProbeSegment = 64;
 
-/// Bytes per code of @p table over the strided probe of the characters.
-double probe_bytes_per_code(std::uint8_t const* chars,
-                            std::uint64_t n_chars,
-                            std::size_t probe_bytes,
-                            parse_table const& table,
-                            unsigned long long* d_count,
-                            ::cuda::stream_ref stream)
+/// Bytes per code of each of @p tables over the same strided probe of the characters,
+/// scored in one launch (one grid row per table) and one sync.
+std::vector<double> probe_bytes_per_code(std::uint8_t const* chars,
+                                         std::uint64_t n_chars,
+                                         std::size_t probe_bytes,
+                                         std::vector<parse_table> const& tables,
+                                         unsigned long long* d_counts,
+                                         ::cuda::stream_ref stream)
 {
+  if (tables.empty() || tables.size() > kMaxProbeTables) {
+    throw std::invalid_argument("onpair encode: bad probe table count");
+  }
   std::uint64_t const segs    = (n_chars + kProbeSegment - 1) / kProbeSegment;
   std::uint64_t const n_probe = std::clamp<std::uint64_t>(probe_bytes / kProbeSegment, 1, segs);
   std::uint64_t const stride =
     n_probe == segs ? kProbeSegment : n_chars / n_probe / kProbeSegment * kProbeSegment;
   std::uint64_t const probed = std::min<std::uint64_t>(n_chars, n_probe * kProbeSegment);
   auto const s               = stream.get();
-  check_cuda(cudaMemsetAsync(d_count, 0, sizeof(unsigned long long), s), "memset");
-  probe_segments<<<grid_for(n_probe, kParseThreads),
-                   kParseThreads,
-                   parse_shared_bytes(probe_segments, table),
-                   s>>>(chars, n_chars, stride, kProbeSegment, n_probe, table, d_count);
+  // One table stages its slots in shared memory; several read them from global memory, as
+  // their sizes differ and the probe is short.
+  probe_tables p{};
+  int smem = 0;
+  for (std::size_t i = 0; i < tables.size(); ++i) {
+    p.t[i] = tables[i];
+    if (tables.size() > 1) p.t[i].shared = false;
+  }
+  if (tables.size() == 1) smem = parse_shared_bytes(probe_segments, p.t[0]);
+  check_cuda(cudaMemsetAsync(d_counts, 0, tables.size() * sizeof(unsigned long long), s), "memset");
+  dim3 const grid(grid_for(n_probe, kParseThreads), static_cast<unsigned>(tables.size()));
+  probe_segments<<<grid, kParseThreads, smem, s>>>(
+    chars, n_chars, stride, kProbeSegment, n_probe, p, d_counts);
   check_cuda(cudaGetLastError(), "probe");
-  unsigned long long n_codes = 0;
-  check_cuda(cudaMemcpyAsync(&n_codes, d_count, sizeof(n_codes), cudaMemcpyDeviceToHost, s),
+  std::vector<unsigned long long> n_codes(tables.size());
+  check_cuda(cudaMemcpyAsync(n_codes.data(),
+                             d_counts,
+                             tables.size() * sizeof(unsigned long long),
+                             cudaMemcpyDeviceToHost,
+                             s),
              "read probe");
   stream.sync();
-  return n_codes ? static_cast<double>(probed) / static_cast<double>(n_codes) : 0.0;
+  std::vector<double> fits(tables.size());
+  for (std::size_t i = 0; i < tables.size(); ++i)
+    fits[i] = n_codes[i] ? static_cast<double>(probed) / static_cast<double>(n_codes[i]) : 0.0;
+  return fits;
 }
 
 /// Most recently used first; bounded, as each entry probes on every cache miss.
@@ -573,7 +610,7 @@ class dictionary_cache {
   }
 
  private:
-  static constexpr std::size_t kCapacity = 16;
+  static constexpr std::size_t kCapacity = kMaxProbeTables;
   struct entry {
     int bits;
     std::shared_ptr<host_dictionary const> dict;
@@ -682,20 +719,39 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
 
   // ── Reuse a cached dictionary that still fits, or train one ───────────────────────────
   auto& cache = dictionary_cache::instance();
-  rmm::device_uvector<unsigned long long> probe_count(1, stream, mr);
+  rmm::device_uvector<unsigned long long> probe_counts(kMaxProbeTables, stream, mr);
   std::shared_ptr<host_dictionary const> hdict;
   std::optional<device_dictionary> ddict;
+  bool cacheable = false;
   if (cfg.reuse_dictionaries) {
-    for (auto const& candidate : cache.snapshot(cfg.bits)) {
-      ddict.emplace(*candidate, stream, mr);
-      double const fit = probe_bytes_per_code(
-        chars, n_chars, cfg.probe_bytes, ddict->table, probe_count.data(), stream);
-      if (fit >= cfg.reuse_min_fit * candidate->fit_bytes_per_code) {
-        hdict = candidate;
-        break;
+    auto const candidates = cache.snapshot(cfg.bits);
+    // The most recently used first on its own, as the column encoded last is the likeliest
+    // to fit; then the rest in one launch, keeping the best fit.
+    auto pick = [&](std::size_t first, std::size_t last) {
+      std::vector<device_dictionary> uploaded;
+      std::vector<parse_table> tables;
+      uploaded.reserve(last - first);
+      for (std::size_t i = first; i < last; ++i) {
+        uploaded.emplace_back(*candidates[i], stream, mr);
+        tables.push_back(uploaded.back().table);
       }
-      ddict.reset();
-    }
+      auto const fits =
+        probe_bytes_per_code(chars, n_chars, cfg.probe_bytes, tables, probe_counts.data(), stream);
+      std::optional<std::size_t> best;
+      for (std::size_t i = 0; i < fits.size(); ++i) {
+        auto const& candidate = *candidates[first + i];
+        bool const fits_well  = fits[i] >= cfg.reuse_min_fit * candidate.fit_bytes_per_code &&
+                               fits[i] >= cfg.reuse_min_bytes_per_code;
+        if (fits_well && (!best || fits[i] > fits[*best])) best = i;
+      }
+      if (best) {
+        hdict = candidates[first + *best];
+        ddict.emplace(std::move(uploaded[*best]));
+      }
+    };
+    if (!candidates.empty()) pick(0, 1);
+    if (!hdict && candidates.size() > 1) pick(1, candidates.size());
+    cacheable = hdict != nullptr;
   }
   if (!hdict) {
     auto fresh =
@@ -703,11 +759,14 @@ std::unique_ptr<onpair_compressed_representation> onpair_compressed_representati
     ddict.emplace(*fresh, stream, mr);
     if (cfg.reuse_dictionaries) {
       fresh->fit_bytes_per_code = probe_bytes_per_code(
-        chars, n_chars, cfg.probe_bytes, ddict->table, probe_count.data(), stream);
+        chars, n_chars, cfg.probe_bytes, {ddict->table}, probe_counts.data(), stream)[0];
+      // Every code covers at least a byte, so a dictionary near 1 byte per code would pass
+      // the relative test on any later data.
+      cacheable = fresh->fit_bytes_per_code >= cfg.reuse_min_bytes_per_code;
     }
     hdict = std::move(fresh);
   }
-  if (cfg.reuse_dictionaries) { cache.touch(hdict, cfg.bits); }
+  if (cacheable) { cache.touch(hdict, cfg.bits); }
   parse_table const table         = ddict->table;
   std::uint32_t const source_size = hdict->source_size;
   auto const& d_dict16            = ddict->dict16;
