@@ -240,26 +240,19 @@ sort_boundaries sirius_physical_sort_sample::local_boundaries(
   return {num_parts, std::move(boundaries), std::move(fractions)};
 }
 
-std::vector<double> sirius_physical_sort_sample::equal_key_fractions(
+std::vector<sirius_physical_sort_sample::equal_key_run> sirius_physical_sort_sample::equal_key_runs(
   cudf::table_view sorted,
-  cudf::size_type first,
-  cudf::size_type rows,
-  std::size_t parts,
-  cudf::table_view boundaries,
+  cudf::table_view keys,
   std::vector<cudf::order> const& column_order,
   std::vector<cudf::null_order> const& null_precedence,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  boundary_rank rank)
+  rmm::device_async_resource_ref mr)
 {
-  if (parts <= 1) { return {}; }
-  if (static_cast<std::size_t>(boundaries.num_rows()) != parts - 1) {
-    throw internal_exception("Sort sample boundary count does not match its partitions");
-  }
-  // The rows of `sorted` equal to each boundary: [run_first, run_past).
-  auto lo = cudf::lower_bound(sorted, boundaries, column_order, null_precedence, stream, mr);
-  auto hi = cudf::upper_bound(sorted, boundaries, column_order, null_precedence, stream, mr);
-  std::vector<int32_t> run_first(parts - 1), run_past(parts - 1);
+  auto const count = static_cast<std::size_t>(keys.num_rows());
+  if (count == 0) { return {}; }
+  auto lo = cudf::lower_bound(sorted, keys, column_order, null_precedence, stream, mr);
+  auto hi = cudf::upper_bound(sorted, keys, column_order, null_precedence, stream, mr);
+  std::vector<int32_t> run_first(count), run_past(count);
   CUDF_CUDA_TRY(cudaMemcpyAsync(run_first.data(),
                                 lo->view().data<int32_t>(),
                                 run_first.size() * sizeof(int32_t),
@@ -271,24 +264,40 @@ std::vector<double> sirius_physical_sort_sample::equal_key_fractions(
                                 cudaMemcpyDeviceToHost,
                                 stream.get()));
   CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  std::vector<equal_key_run> runs(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    runs[i] = {run_first[i], run_past[i]};
+  }
+  return runs;
+}
+
+std::vector<double> sirius_physical_sort_sample::equal_key_fractions(
+  cudf::table_view sorted,
+  cudf::size_type first,
+  cudf::size_type rows,
+  std::size_t parts,
+  cudf::table_view boundaries,
+  std::vector<cudf::order> const& column_order,
+  std::vector<cudf::null_order> const& null_precedence,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  if (parts <= 1) { return {}; }
+  if (static_cast<std::size_t>(boundaries.num_rows()) != parts - 1) {
+    throw internal_exception("Sort sample boundary count does not match its partitions");
+  }
+  auto const runs = equal_key_runs(sorted, boundaries, column_order, null_precedence, stream, mr);
   std::vector<double> fractions(parts - 1);
   auto const begin = static_cast<std::size_t>(first);
   auto const end   = begin + static_cast<std::size_t>(rows);
   for (std::size_t i = 1; i < parts; ++i) {
     auto const q = evenly_spaced_row(begin, static_cast<std::size_t>(rows), i, parts);
-    auto const a = std::max(begin, static_cast<std::size_t>(run_first[i - 1]));
-    auto const b = std::min(end, static_cast<std::size_t>(run_past[i - 1]));
+    auto const a = std::max(begin, static_cast<std::size_t>(runs[i - 1].first));
+    auto const b = std::min(end, static_cast<std::size_t>(runs[i - 1].past));
     if (a > q || q >= b) {
       throw internal_exception("Sort sample boundary is outside its equal-key run");
     }
-    // How far into the picked row the exact rank lies: what the division that picked it dropped.
-    auto const scaled = static_cast<std::size_t>(rows) * i;
-    auto const within = rank == boundary_rank::exact && q == begin + scaled / parts
-                          ? static_cast<double>(scaled % parts) / static_cast<double>(parts)
-                          : 0.0;
-    // The rank is below b, so the fraction is below 1; rounding must not make it 1.
-    fractions[i - 1] = std::min((static_cast<double>(q - a) + within) / static_cast<double>(b - a),
-                                std::nextafter(1.0, 0.0));
+    fractions[i - 1] = static_cast<double>(q - a) / static_cast<double>(b - a);
   }
   return fractions;
 }

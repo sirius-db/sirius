@@ -289,20 +289,24 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
 
-  //! Where equal_key_fractions() takes a boundary to sit among the rows equal to it.
-  enum class boundary_rank {
-    //! At the row evenly_spaced() picked it from: rank i * rows / parts, rounded down.
-    picked_row,
-    //! At rank i * rows / parts itself, which may lie inside the picked row. Boundaries picked
-    //! from one row, as when there are fewer rows than parts, then still differ.
-    exact,
+  //! The rows of a sorted table equal to one key: [first, past).
+  struct equal_key_run {
+    cudf::size_type first = 0;
+    cudf::size_type past  = 0;
   };
 
+  //! For each row of @p keys, the rows of @p sorted equal to it.
+  static std::vector<equal_key_run> equal_key_runs(
+    cudf::table_view sorted,
+    cudf::table_view keys,
+    std::vector<cudf::order> const& column_order,
+    std::vector<cudf::null_order> const& null_precedence,
+    ::cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
+
   //! For each of the @p boundaries evenly_spaced() picks with the same @p first, @p rows and
-  //! @p parts: how far through the rows equal to it the boundary sits, by @p rank. 0 at the first
-  //! of them, and always below 1.
-  //! Only the rows of @p sorted in [first, first + rows) count: the rest belong to another
-  //! process.
+  //! @p parts: how far through the rows equal to it the picked row sits, 0 for the first of them.
+  //! Only the rows of @p sorted in [first, first + rows) count.
   static std::vector<double> equal_key_fractions(
     cudf::table_view sorted,
     cudf::size_type first,
@@ -312,8 +316,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     std::vector<cudf::order> const& column_order,
     std::vector<cudf::null_order> const& null_precedence,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr,
-    boundary_rank rank = boundary_rank::picked_row);
+    rmm::device_async_resource_ref mr);
 
  private:
   //! Evenly spaced boundaries for @p num_parts partitions from this operator's own sorted

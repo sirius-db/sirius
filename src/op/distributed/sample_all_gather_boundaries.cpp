@@ -29,6 +29,7 @@
 #include <cudf/search.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <numeric>
 #include <utility>
@@ -45,6 +46,41 @@ bool reserves_per_stream(cucascade::memory::memory_space const& gpu)
   using manager = sirius::memory::sirius_memory_reservation_manager;
   return manager::gpu_allocation_tracking_scope(gpu) ==
          manager::allocation_tracking_scope::PER_STREAM;
+}
+
+//! Where a cut of the global sample falls.
+struct sample_cut {
+  //! Of the rows equal to the cut's key that lie in its range, the fraction below the cut.
+  double fraction = 0;
+  //! The cut, in rows of the sample: it may lie inside a row.
+  double rank = 0;
+};
+
+/**
+ * @brief Places a cut that is wanted at @p rank of the sorted global sample.
+ *
+ * @param rank The rank, in rows: it lies in row floor(rank), whose key the cut's boundary is.
+ * @param run The rows of the sample equal to that key.
+ * @param first The start of the range the cut divides, in rows; it may lie inside a row.
+ * @param past The end of that range.
+ * @param fine Whether each part of the range holds at least fine_rows_per_range sample rows.
+ */
+sample_cut place_cut(
+  double rank, sirius_physical_sort_sample::equal_key_run run, double first, double past, bool fine)
+{
+  // The rows equal to the key that lie in the range.
+  auto const begin = std::max(static_cast<double>(run.first), first);
+  auto const end   = std::min(static_cast<double>(run.past), past);
+  if (!(begin < end)) {
+    throw sirius::internal_exception(
+      "[sort_sample] a boundary's key has no row in its range of the global sample");
+  }
+  // A key the sample holds once, in a range with many sample rows: the cut goes before the key,
+  // as it does without the split, and no batch is searched for the rows equal to it.
+  if (fine && run.past - run.first == 1) { return {0.0, begin}; }
+  // Below 1: the rank is below the range's end, and rounding must not make the fraction 1.
+  auto const fraction = std::clamp((rank - begin) / (end - begin), 0.0, std::nextafter(1.0, 0.0));
+  return {fraction, begin + fraction * (end - begin)};
 }
 
 }  // namespace
@@ -253,31 +289,37 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   // The range exchange's world - 1 boundaries, evenly spaced over the global sample.
   cudf::size_type lo = 0;
   cudf::size_type hi = total;
+  // With the split, this worker's range of the global sample in rows: either end may lie inside
+  // a row.
+  double first = 0;
+  auto past    = static_cast<double>(total);
   if (world > 1) {
     std::shared_ptr<cudf::table const> exchange_boundaries =
       sirius_physical_sort_sample::evenly_spaced(global, 0, total, world, stream, mr);
     std::vector<double> exchange_fractions;
     std::vector<cudf::size_type> at(world - 1);
     if (split_equal_keys) {
-      // The exchange cuts inside the rows equal to a boundary, at the boundary's exact rank in the
-      // global sample: a sample with fewer rows than workers gives several boundaries one row, and
-      // only their ranks tell them apart. This worker's range of the global sample is then its
-      // equal share of it, to within a row.
-      exchange_fractions = sirius_physical_sort_sample::equal_key_fractions(
-        global,
-        0,
-        total,
-        world,
-        exchange_boundaries->view(),
-        column_order,
-        null_precedence,
-        stream,
-        mr,
-        sirius_physical_sort_sample::boundary_rank::exact);
+      // The exchange cuts at each boundary's rank in the global sample, i * total / world, which
+      // may lie inside the rows equal to the boundary and inside one row of them. With fewer
+      // sample rows than workers several boundaries are one row, and their ranks tell them apart.
+      // Each worker's range of the global sample is then its equal share of it.
+      auto const runs = sirius_physical_sort_sample::equal_key_runs(
+        global, exchange_boundaries->view(), column_order, null_precedence, stream, mr);
+      auto const rows = static_cast<std::size_t>(total);
+      bool const fine = rows >= fine_rows_per_range * world;
+      std::vector<double> cuts(world - 1);
+      exchange_fractions.resize(world - 1);
       for (std::size_t i = 1; i < world; ++i) {
-        at[i - 1] = static_cast<cudf::size_type>(sirius_physical_sort_sample::evenly_spaced_row(
-          0, static_cast<std::size_t>(total), i, world));
+        // i * total / world: the row it lies in, and how far into that row.
+        auto const rank = static_cast<double>(rows * i / world) +
+                          static_cast<double>(rows * i % world) / static_cast<double>(world);
+        auto const cut = place_cut(rank, runs[i - 1], 0.0, static_cast<double>(total), fine);
+        exchange_fractions[i - 1] = cut.fraction;
+        cuts[i - 1]               = cut.rank;
+        at[i - 1]                 = static_cast<cudf::size_type>(cut.rank);
       }
+      if (worker > 0) { first = cuts[worker - 1]; }
+      if (worker + 1 < world) { past = cuts[worker]; }
     } else {
       // This worker's range of the global sample: from the first row not below its lower boundary
       // to the first not below its upper one, as the exchange routes rows.
@@ -298,13 +340,31 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
   // This worker's partition boundaries, from the part of the global sample inside its range.
   auto const parts_here = std::min<std::size_t>(num_parts, std::max<cudf::size_type>(1, hi - lo));
   if (parts_here <= 1) { return {}; }
+  if (!split_equal_keys) {
+    return {parts_here,
+            sirius_physical_sort_sample::evenly_spaced(global, lo, hi - lo, parts_here, stream, mr),
+            {}};
+  }
+  // With the split the range may start and end inside a row, of which only that part stands for
+  // rows the exchange sends here. So the boundaries are evenly spaced by rank between the range's
+  // two ends, and each one's fraction counts the rows equal to it inside the range.
+  std::vector<double> ranks(parts_here - 1);
+  std::vector<int32_t> picked(parts_here - 1);
+  for (std::size_t j = 1; j < parts_here; ++j) {
+    ranks[j - 1] =
+      first + (past - first) * static_cast<double>(j) / static_cast<double>(parts_here);
+    picked[j - 1] = std::min(static_cast<int32_t>(ranks[j - 1]), total - 1);
+  }
+  auto const rows = sirius_physical_sort_sample::index_column(picked, stream, mr);
   auto boundaries =
-    sirius_physical_sort_sample::evenly_spaced(global, lo, hi - lo, parts_here, stream, mr);
-  if (!split_equal_keys) { return {parts_here, std::move(boundaries), {}}; }
-  // Of the rows of the global sample equal to a boundary, those inside this worker's range stand
-  // for the rows the exchange sends it.
-  auto fractions = sirius_physical_sort_sample::equal_key_fractions(
-    global, lo, hi - lo, parts_here, boundaries->view(), column_order, null_precedence, stream, mr);
+    cudf::gather(global, rows->view(), cudf::out_of_bounds_policy::DONT_CHECK, stream, mr);
+  auto const runs = sirius_physical_sort_sample::equal_key_runs(
+    global, boundaries->view(), column_order, null_precedence, stream, mr);
+  bool const fine = past - first >= static_cast<double>(fine_rows_per_range * parts_here);
+  std::vector<double> fractions(parts_here - 1);
+  for (std::size_t j = 1; j < parts_here; ++j) {
+    fractions[j - 1] = place_cut(ranks[j - 1], runs[j - 1], first, past, fine).fraction;
+  }
   return {parts_here, std::move(boundaries), std::move(fractions)};
 }
 

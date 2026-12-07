@@ -55,9 +55,12 @@ namespace sirius::op {
  * When the request asks to split equal keys, every boundary comes with the fraction of the rows
  * equal to it that precede it, so a key with many rows is cut across the workers and across each
  * worker's partitions. A worker's range of the global sample is then its equal share of it, which
- * may start or end inside the rows of one key. The exchange's fractions are taken at each
- * boundary's exact rank in the global sample, so a sample with fewer rows than workers, whose
- * boundaries are then one row several times over, still gives every worker an equal share.
+ * may start or end inside the rows of one key, and inside one sample row. Every cut is placed by
+ * its rank in the global sample: an exchange boundary at i / workers of it, a worker's own
+ * boundaries evenly between the two ends of its range. So a sample with fewer rows than workers,
+ * whose boundaries are then one row several times over, still gives every worker an equal share,
+ * and a worker whose range starts inside a row counts only its part of that row. A key the sample
+ * holds once gets no fraction when the range has fine_rows_per_range sample rows for each part.
  *
  * No thread waits for another worker: share() sends this worker's summary and returns, and the
  * summaries of the others are kept as they arrive. A query that fails on any worker fails the
@@ -73,6 +76,12 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   static constexpr std::size_t distributed_summary_rows = 1024;
   //! Sample rows each of a worker's partitions gets from the global sample.
   static constexpr std::size_t summary_rows_per_partition = 32;
+  //! A range whose parts each hold at least this many rows of the global sample is cut before a
+  //! key the sample holds once, with no fraction: the rows equal to such a key are a small part of
+  //! a range, and a cut with no fraction needs no second search of each batch. Half of
+  //! summary_rows_per_partition, since a worker that keeps more partitions than the others gets
+  //! fewer rows for each.
+  static constexpr std::size_t fine_rows_per_range = summary_rows_per_partition / 2;
   //! Receives the range exchange's boundaries and, for each, the fraction of the rows equal to it
   //! that go to the lower worker; no fractions when every such row goes to the higher one.
   using set_exchange_boundaries_fn =
