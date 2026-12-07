@@ -45,19 +45,20 @@ namespace sirius {
 namespace op {
 
 sirius_physical_result_collector::sirius_physical_result_collector(
-  ::sirius::sirius_prepared_statement_data& data)
+  duckdb::shared_ptr<::sirius::sirius_prepared_statement_data> data)
   : sirius_physical_operator(SiriusPhysicalOperatorType::RESULT_COLLECTOR,
                              {sirius::logical_type::make(sirius::type_id::BOOLEAN)},
                              0),
-    statement_type(data.prepared->statement_type),
-    properties(data.prepared->properties),
-    plan(*data.sirius_physical_plan),
-    names(data.prepared->names)
+    statement(std::move(data)),
+    statement_type(statement->prepared->statement_type),
+    properties(statement->prepared->properties),
+    plan(*statement->sirius_physical_plan),
+    names(statement->prepared->names)
 {
-  this->types = sirius::from_duckdb_vec(data.prepared->types);
+  this->types = sirius::from_duckdb_vec(statement->prepared->types);
   // Full DuckDB types incl. nested children — sirius::logical_type cannot
   // represent them.
-  this->result_column_types = data.prepared->types;
+  this->result_column_types = statement->prepared->types;
 }
 
 std::unique_ptr<operator_data> sirius_physical_result_collector::execute(
@@ -93,8 +94,9 @@ void sirius_physical_result_collector::build_pipelines(
 }
 
 sirius_physical_materialized_collector::sirius_physical_materialized_collector(
-  ::sirius::sirius_prepared_statement_data& data, duckdb::ClientContext& client_ctx)
-  : sirius_physical_result_collector(data),
+  duckdb::shared_ptr<::sirius::sirius_prepared_statement_data> data,
+  duckdb::ClientContext& client_ctx)
+  : sirius_physical_result_collector(std::move(data)),
     result_collection(
       duckdb::make_uniq<duckdb::ColumnDataCollection>(client_ctx, result_column_types)),
     _client_ctx(client_ctx)

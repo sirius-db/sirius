@@ -1423,16 +1423,15 @@ void SiriusContext::release_resources() noexcept
                        query_lifecycle_.runtime_failure_message());
     });
   }
-  // Synchronize every managed GPU, then the caller's device. A checked pass is a completion
-  // check: it records and logs each failed step and continues with the remaining devices.
+  // Synchronize every managed GPU, then the caller's device, as a completion check: record and
+  // log each failed step and continue with the remaining devices.
   // rmm::cuda_set_device_raii discards CUDA statuses in Release builds, so selection and
   // restoration are explicit and a wait on the previous device is never credited to the
   // requested one.
-  auto synchronize_gpus = [&](bool checked) {
+  auto synchronize_gpus = [&] {
     if (!memory_manager_) return;
     int current = -1;
     auto failed = [&](sirius::unjoined_gpu_work const& error, int device, char const* step) {
-      if (!checked) return;
       query_lifecycle_.report_failure(std::make_exception_ptr(error));
       sirius::log::log_noexcept([&] {
         SIRIUS_LOG_ERROR(
@@ -1449,7 +1448,6 @@ void SiriusContext::release_resources() noexcept
     };
     auto wait_for_current_device = [&](int device) {
       auto const status = cudaDeviceSynchronize();
-      if (!checked) return;
       auto completion =
         sirius::observe_gpu_completion(status, sirius::gpu_completion_point::shutdown);
       if (!completion) failed(completion.error, device, "wait");
@@ -1482,7 +1480,7 @@ void SiriusContext::release_resources() noexcept
   };
   // An earlier failure on one GPU does not finish work already submitted to the others, so
   // every wait still runs. The registry keeps the first recorded cause.
-  synchronize_gpus(true);
+  synchronize_gpus();
   if (scan_manager_) { scan_manager_->reset_all(); }
   // Drop any per-query state a window failed to clean up (e.g. a latched-unavailable path whose
   // best-effort reset threw). Doing it here, rather than letting ~task_creator do it, keeps the
@@ -1512,9 +1510,8 @@ void SiriusContext::release_resources() noexcept
   task_scheduler_.reset();
   telemetry_context_.reset();
 
-  // As before this change, wait for the asynchronous frees the destructors above submitted
-  // before the allocators go. This pass is not a completion check: its status is not recorded.
-  synchronize_gpus(false);
+  // The asynchronous frees the destructors above submitted are joined when memory_manager_ is
+  // destroyed: it synchronizes each managed GPU before releasing its pools, as on main.
 
   // Restore the previous cuDF pinned memory resource and threshold before destroying the
   // slab allocator — cuDF holds a non-owning reference and would dangle after reset().

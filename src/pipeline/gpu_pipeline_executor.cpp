@@ -261,7 +261,11 @@ void gpu_pipeline_executor::process_task(
     // outcome, so its remaining tasks are dropped without an ERROR line each.
     auto cancelled_before_dispatch = [&] {
       if (_running && _query_lifecycle.accepts_work(query_id)) return false;
-      if (iteration_completion)
+      // After a runtime failure the query thread reports the typed runtime-unavailable error
+      // from its health check. A string here would win the completion first and hide it, so an
+      // S3 query would report an unsupported fallback instead of the device failure. Failed
+      // health is published before queries quiesce, so it is visible here.
+      if (iteration_completion && !_query_lifecycle.runtime_failed())
         iteration_completion->report_error("GPU task cancelled before dispatch");
       return true;
     };

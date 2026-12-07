@@ -297,23 +297,24 @@ class query_lifecycle_registry {
         }
       }
       std::lock_guard lock(mutex_);
+      // Record the retain-all decision before failed health becomes visible: a query that sees
+      // the failure and starts its cleanup must already find it.
+      if (unjoined && !attributed && !unattributed_unconfirmed_) {
+        unattributed_unconfirmed_ = unjoined;
+      }
       if (!runtime_failed()) {
         runtime_failure_status_  = status.value_or(cudaSuccess);
         runtime_failure_message_ = std::move(message);
         // Publish only after the originating diagnostic is available to health polls.
         runtime_failed_.store(true, std::memory_order_release);
       }
-      if (unjoined && !attributed && !unattributed_unconfirmed_) {
-        unattributed_unconfirmed_ = unjoined;
-      }
     } catch (...) {
+      // Recording the cause failed; retain every query rather than none.
+      if (unjoined && !attributed) unattributed_.store(true, std::memory_order_release);
       runtime_failed_.store(true, std::memory_order_release);
     }
-    if (unjoined) {
-      // Published after the cause, so an observer of the flag never records a weaker one first.
-      if (!attributed) unattributed_.store(true, std::memory_order_release);
-      unsafe_completion_.store(true, std::memory_order_release);
-    }
+    // Diagnostic only: cleanup decisions read the per-query and unattributed causes above.
+    if (unjoined) unsafe_completion_.store(true, std::memory_order_release);
     try {
       quiesce_all();
     } catch (...) {
@@ -335,10 +336,13 @@ class query_lifecycle_registry {
       std::lock_guard lock(control->mutex);
       if (control->unconfirmed) return control->unconfirmed;
     }
-    if (!unattributed_.load(std::memory_order_acquire)) return std::nullopt;
+    // Read under the lock that published failed health, so a cleanup that observed the failure
+    // also observes an unattributed cause recorded with it.
     std::lock_guard lock(mutex_);
-    // The flag alone is set if recording the cause failed.
-    return unattributed_unconfirmed_ ? *unattributed_unconfirmed_ : unjoined_gpu_work{};
+    if (unattributed_unconfirmed_) return unattributed_unconfirmed_;
+    // Set without a cause only if recording it failed.
+    if (unattributed_.load(std::memory_order_acquire)) return unjoined_gpu_work{};
+    return std::nullopt;
   }
   void require_gpu_completion(query_id_t query_id) const
   {
@@ -657,7 +661,7 @@ class query_lifecycle_registry {
   // runs under either mutex. Waiters release the registry lock before waiting on a query's CV.
   std::atomic<bool> runtime_failed_{false};
   std::atomic<bool> unsafe_completion_{false};
-  std::atomic<bool> unattributed_{false};
+  std::atomic<bool> unattributed_{false};  // fallback when the unattributed cause is not recorded
   cudaError_t runtime_failure_status_{cudaSuccess};            // protected by mutex_
   std::string runtime_failure_message_;                        // protected by mutex_
   std::optional<unjoined_gpu_work> unattributed_unconfirmed_;  // protected by mutex_

@@ -813,6 +813,7 @@ TEST_CASE("unjoined execution retains task and stream but releases the host work
   REQUIRE(executor.schedule(std::move(task)));
   bool waiting     = false;
   auto other_query = sirius::make_query_id(8);
+  std::shared_ptr<sirius::pipeline::completion_handler> other_completion;
   if (mode >= 3) {
     auto waiting_global = global;
     if (mode == 4) {
@@ -825,8 +826,8 @@ TEST_CASE("unjoined execution retains task and stream but releases the host work
       build_state.set_pipeline_sink(*pipe, &terminal, 1);
       pipe->set_query_id(other_query);
       waiting_global->set_pipeline(pipe);
-      waiting_global->set_completion_handler(
-        std::make_shared<sirius::pipeline::completion_handler>());
+      other_completion = std::make_shared<sirius::pipeline::completion_handler>();
+      waiting_global->set_completion_handler(other_completion);
     }
     REQUIRE(executor.schedule(std::make_unique<unsafe_task>(waiting_global, nullptr, mode)));
     auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -864,6 +865,9 @@ TEST_CASE("unjoined execution retains task and stream but releases the host work
   // Only the query whose work is unconfirmed stays registered; the waiter's query retires.
   CHECK_THROWS_AS(lifecycle.close(query), sirius::unjoined_gpu_work);
   if (mode == 4) {
+    // The dropped waiter leaves the other query's outcome to its query thread, which reports the
+    // typed runtime-unavailable error from its health check.
+    CHECK_FALSE(other_completion->has_error());
     CHECK_NOTHROW(lifecycle.release_resources(other_query));
     CHECK_NOTHROW(lifecycle.close(other_query));
   }
