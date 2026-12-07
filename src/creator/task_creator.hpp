@@ -158,7 +158,8 @@ class task_creator {
   /// @p policy picks the members (planner::select_gpus). A GPU's load is the number of other
   /// queries admitted to it whose state is still registered here, so a query stops counting when
   /// reset() drops it. The choice and the record are one step: two queries admitted at once see
-  /// each other.
+  /// each other. The load and the NUMA nodes are read only when the set depends on them
+  /// (planner::placement_reads_load): not under `prefix` placement, nor for the whole fleet.
   ///
   /// Records nothing when @p query_id has no state yet: sirius_engine::initialize() is a
   /// standalone entry point some tests use to build/inspect a plan without opening a real

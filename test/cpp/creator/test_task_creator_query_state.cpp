@@ -206,6 +206,36 @@ TEST_CASE("task_creator admits a query to the GPUs the other queries do not hold
   f.creator.reset(query_c);
 }
 
+TEST_CASE("task_creator admits a query to the whole fleet whatever the other queries hold",
+          "[task_creator][query_state][gpu_selection]")
+{
+  using ids         = std::vector<int>;
+  auto const policy = GENERATE(sirius::planner::gpu_placement_policy::prefix,
+                               sirius::planner::gpu_placement_policy::least_loaded);
+  query_state_fixture f;
+  // Device ids need not start at 0 or be contiguous.
+  ids const fleet{2, 5, 7};
+  f.creator.register_query(kQueryA, f.telemetry);
+  f.creator.register_query(kQueryB, f.telemetry);
+  REQUIRE(f.creator.admit_gpus(kQueryA, fleet, 1, policy) == ids{2});
+
+  // These sets are taken without counting what the first query holds.
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 3, policy) == fleet);
+  CHECK(f.creator.get_active_gpu_ids(kQueryB) == fleet);
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 9, policy) == fleet);
+  CHECK(f.creator.get_active_gpu_ids(kQueryB) == fleet);
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 0, policy).empty());
+  CHECK(f.creator.get_active_gpu_ids(kQueryB).empty());
+  CHECK(f.creator.admit_gpus(kQueryB, ids{}, 2, policy).empty());
+
+  // The next one is not: only `least_loaded` steps past the GPU the first query holds.
+  bool const least_loaded = policy == sirius::planner::gpu_placement_policy::least_loaded;
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 1, policy) == (least_loaded ? ids{5} : ids{2}));
+
+  f.creator.reset(kQueryA);
+  f.creator.reset(kQueryB);
+}
+
 TEST_CASE("task_creator admits every query to the same GPUs under prefix placement",
           "[task_creator][query_state][gpu_selection]")
 {

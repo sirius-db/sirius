@@ -23,6 +23,7 @@
 
 using sirius::planner::gpu_candidate;
 using sirius::planner::gpu_placement_policy;
+using sirius::planner::placement_reads_load;
 using sirius::planner::queries_holding;
 using sirius::planner::select_gpus;
 
@@ -58,6 +59,21 @@ TEST_CASE("select_gpus takes every GPU when the count covers the fleet", "[gpu_s
     CHECK(select_gpus(policy, fleet_of({3, 0, 0, 0}), 9) == ids{0, 1, 2, 3});
     CHECK(select_gpus(policy, fleet_of({3, 0, 0, 0}), 0).empty());
     CHECK(select_gpus(policy, {}, 2).empty());
+  }
+}
+
+TEST_CASE("placement reads the load only when least_loaded has GPUs to choose between",
+          "[gpu_selection]")
+{
+  CHECK(placement_reads_load(least_loaded, 1, 4));
+  CHECK(placement_reads_load(least_loaded, 3, 4));
+  // Nothing to choose: no GPU, every GPU, or more than there are.
+  CHECK_FALSE(placement_reads_load(least_loaded, 0, 4));
+  CHECK_FALSE(placement_reads_load(least_loaded, 4, 4));
+  CHECK_FALSE(placement_reads_load(least_loaded, 9, 4));
+  CHECK_FALSE(placement_reads_load(least_loaded, 1, 0));
+  for (std::size_t count = 0; count <= 5; ++count) {
+    CHECK_FALSE(placement_reads_load(prefix, count, 4));
   }
 }
 

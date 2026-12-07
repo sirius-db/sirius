@@ -43,6 +43,16 @@ struct gpu_candidate {
     held, [gpu](auto const& set) { return std::ranges::find(set, gpu) != set.end(); }));
 }
 
+/// Whether taking @p count of @p fleet_size GPUs under @p policy depends on their load and NUMA
+/// nodes. It does not under `prefix`, nor when the set is empty or the whole fleet: select_gpus
+/// then returns the first @p count ids whatever the candidates carry.
+[[nodiscard]] constexpr bool placement_reads_load(gpu_placement_policy policy,
+                                                  std::size_t count,
+                                                  std::size_t fleet_size) noexcept
+{
+  return policy == gpu_placement_policy::least_loaded && count != 0 && count < fleet_size;
+}
+
 /**
  * @brief The GPUs a query is admitted to: @p count of @p fleet, or all of them when @p count is
  * the fleet size or more. Ascending ids.
@@ -59,7 +69,7 @@ struct gpu_candidate {
                                                   std::size_t count)
 {
   count = std::min(count, fleet.size());
-  if (policy == gpu_placement_policy::least_loaded && count != 0 && count < fleet.size()) {
+  if (placement_reads_load(policy, count, fleet.size())) {
     std::ranges::sort(fleet, [](gpu_candidate const& a, gpu_candidate const& b) {
       return a.load != b.load ? a.load < b.load : a.id < b.id;
     });

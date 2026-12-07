@@ -81,20 +81,28 @@ std::vector<int> task_creator::admit_gpus(sirius::query_id_t query_id,
                                           std::size_t count,
                                           sirius::planner::gpu_placement_policy policy)
 {
+  // One lock for the choice and the record, so two queries admitted at once see each other.
   std::lock_guard<std::mutex> lock(_global_state_mutex);
-  std::vector<std::vector<int>> held;
-  held.reserve(_query_task_global_states.size());
-  for (auto const& [id, state] : _query_task_global_states) {
-    if (id != query_id && state) { held.push_back(state->active_gpu_ids); }
+  std::vector<int> ids;
+  if (sirius::planner::placement_reads_load(policy, count, fleet.size())) {
+    std::vector<std::vector<int>> held;
+    held.reserve(_query_task_global_states.size());
+    for (auto const& [id, state] : _query_task_global_states) {
+      if (id != query_id && state) { held.push_back(state->active_gpu_ids); }
+    }
+    std::vector<sirius::planner::gpu_candidate> candidates;
+    candidates.reserve(fleet.size());
+    for (int const gpu : fleet) {
+      candidates.push_back({gpu,
+                            sirius::planner::queries_holding(gpu, held),
+                            _topology_index ? _topology_index->numa_node_of(gpu) : -1});
+    }
+    ids = sirius::planner::select_gpus(policy, std::move(candidates), count);
+  } else {
+    // `prefix` placement, or every GPU: the set is the same whatever the other queries hold.
+    auto const taken = fleet.first(std::min(count, fleet.size()));
+    ids.assign(taken.begin(), taken.end());
   }
-  std::vector<sirius::planner::gpu_candidate> candidates;
-  candidates.reserve(fleet.size());
-  for (int const gpu : fleet) {
-    candidates.push_back({gpu,
-                          sirius::planner::queries_holding(gpu, held),
-                          _topology_index ? _topology_index->numa_node_of(gpu) : -1});
-  }
-  auto ids = sirius::planner::select_gpus(policy, std::move(candidates), count);
 
   auto it = _query_task_global_states.find(query_id);
   if (it == _query_task_global_states.end()) {
