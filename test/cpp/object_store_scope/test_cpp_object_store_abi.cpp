@@ -23,7 +23,6 @@ struct trace {
   mode action{};
   unsigned calls{};
   std::size_t bytes{};
-  void* storage{};
   bool fired{};
   void const* diagnostic{};
   unsigned reads{}, reads_at_allocation{};
@@ -52,10 +51,7 @@ void* operator new(std::size_t size)
       throw std::bad_alloc{};
     }
   }
-  if (auto* p = std::malloc(size ? size : 1)) {
-    if (t.action == allocation::mode::observe) t.storage = p;
-    return p;
-  }
+  if (auto* p = std::malloc(size ? size : 1)) return p;
   throw std::bad_alloc{};
 }
 void* operator new(std::size_t size, std::nothrow_t const&) noexcept
@@ -708,7 +704,7 @@ TEST_CASE("Object-store message-copy allocation failure preserves the refusal",
 }
 
 TEST_CASE("Context and plan failures preserve categories when diagnostic copying fails",
-          "[object_store_cpp_abi]")
+          "[object_store_cpp_abi][cpp_error_abi]")
 {
   fixture f;
   std::string text(4096, 'q');
@@ -753,7 +749,7 @@ TEST_CASE("Context and plan failures preserve categories when diagnostic copying
 }
 
 TEST_CASE("Throwing wrappers distinguish native allocation failure from diagnostic copy failure",
-          "[object_store_cpp_abi]")
+          "[object_store_cpp_abi][cpp_error_abi]")
 {
   fixture f;
   std::string text(4096, 'q');
