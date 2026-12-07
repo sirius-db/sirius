@@ -3,9 +3,9 @@
 The shared lifecycle registry has one control block per query. Its gate decides whether new
 work can be published or resources borrowed. Unknown IDs refuse both operations.
 
-## Opening a member window
+## Opening an independently admitted query
 
-An internal synchronous caller can open a member on an initialized runtime directly:
+An internal synchronous caller can open one query on an initialized runtime.
 
 ```cpp
 duckdb::SiriusContext::ExecutionWindow window(runtime, "fragment", interrupted);
@@ -13,8 +13,18 @@ duckdb::SiriusContext::ExecutionWindow window(runtime, "fragment", interrupted);
 window.finish();
 ```
 
-The runtime outlives the window and its workers. Admission checks the supplied interruption
-predicate while waiting for a slot. Opening creates the member's completion handler, enqueue
+Each window acquires one query admission permit. With a single slot, a downstream fragment
+waiting for an upstream fragment can hold the only permit the upstream fragment needs to
+start. Fragments that depend on each other need a group admission permit shared by all
+members. Use this standalone window for independent executions.
+
+The runtime outlives the window and its workers. The caller supplies one interruption predicate.
+The admission thread polls it while waiting, and the execution owner and scan-preparation
+workers can poll it concurrently. Its captures must stay valid through retirement. The predicate
+must be thread-safe, nonblocking and nonthrowing. Internal cancellation currently raises
+`duckdb::InterruptException`.
+
+Opening creates the query's completion handler, enqueue
 gate, repositories and task-creator entry. A failed open rolls back the registrations for that
 ID. Explicit finish retires work, checks mandatory cleanup and releases the permit. Completion
 remains discoverable until window destruction. An unfinished window performs backstop cleanup

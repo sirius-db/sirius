@@ -51,6 +51,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -65,6 +66,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -2931,6 +2933,17 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
 {
   using window = duckdb::SiriusContext::ExecutionWindow;
   duckdb::SiriusContext runtime;
+  bool polled = false;
+  REQUIRE_THROWS_WITH(window(runtime,
+                             "uninitialized",
+                             [&] {
+                               polled = true;
+                               return true;
+                             }),
+                      Catch::Matchers::ContainsSubstring("not initialized"));
+  CHECK_FALSE(polled);
+  CHECK(runtime.admission_counts().queued_queries == 0);
+  CHECK(runtime.admission_counts().active_queries == 0);
   runtime.initialize(sirius::parsed_sirius_config::from_file(config_fixture("minimal.yaml")));
   auto& registry = runtime.get_query_lifecycle_registry();
 
@@ -2964,8 +2977,14 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
     CHECK_FALSE(registry.accepts_work(*first_id));
     CHECK(runtime.window_completion(*first_id) == completion);
     REQUIRE(runtime.admission_counts().active_queries == 0);
+    std::optional<sirius::query_id_t> second_id;
     {
-      window second(runtime, "second");
+      std::atomic<unsigned> interrupt_polls{0};
+      window second(runtime, "second", [&] {
+        ++interrupt_polls;
+        return false;
+      });
+      second_id = second.query_id();
       REQUIRE(second.query_id() != first.query_id());
       CHECK(runtime.window_completion(second.query_id()) != completion);
       // Drive an already-closed input to EOS with no connection or DuckDB result collector.
@@ -2982,16 +3001,108 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
       sink->children.push_back(std::move(source));
       auto options =
         std::make_shared<const sirius::operator_params>(runtime.get_config().get_operator_params());
-      sirius::sirius_engine engine(second.query_id(), {runtime, options, {}});
-      engine.initialize_internal(*sink);
+      REQUIRE_THROWS_WITH(sirius::sirius_engine(second.query_id(), {runtime, nullptr}),
+                          Catch::Matchers::ContainsSubstring("requires operator options"));
+      sirius::sirius_engine engine(second.query_id(), {runtime, options});
+      auto* observed_sink = sink.get();
+      engine.initialize(std::move(sink));
+      auto const polls_before_execute = interrupt_polls.load();
       engine.execute();
-      CHECK(sink->drained());
+      CHECK(interrupt_polls.load() > polls_before_execute);
+      CHECK(observed_sink->drained());
       // Destructor-only retirement must also release the sole slot.
     }
+    CHECK_FALSE(runtime.get_data_repository_manager(*second_id));
+    CHECK_FALSE(runtime.window_completion(*second_id));
+    CHECK_FALSE(registry.state(*second_id).has_value());
     CHECK(runtime.admission_counts().active_queries == 0);
     first.finish();
   }
   CHECK_FALSE(runtime.window_completion(*first_id));
+
+  // Flip health after admission's health check, before the window registers any resources.
+  REQUIRE_THROWS_AS(window(runtime,
+                           "unavailable",
+                           [&] {
+                             runtime.mark_runtime_unavailable();
+                             return false;
+                           }),
+                    duckdb::SiriusRuntimeUnavailableException);
+  CHECK(runtime.admission_counts().active_queries == 0);
+  CHECK(registry.size() == 0);
+}
+
+TEST_CASE("Interrupt a queued native window while its predecessor still holds admission",
+          "[sirius][query_lifecycle][native_window][isolated_context]")
+{
+  using window = duckdb::SiriusContext::ExecutionWindow;
+  duckdb::SiriusContext runtime;
+  runtime.initialize(sirius::parsed_sirius_config::from_file(config_fixture("minimal.yaml")));
+  window holder(runtime, "holder");
+  // Hold the only permit until the waiter observes cancellation. Release it even on timeout.
+  using namespace std::chrono_literals;
+  std::atomic<bool> stop{false};
+  auto waiter   = std::async(std::launch::async,
+                           [&] { window queued(runtime, "queued", [&] { return stop.load(); }); });
+  auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (runtime.admission_counts().queued_queries == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  CHECK(runtime.admission_counts().queued_queries == 1);
+  stop.store(true);
+  CHECK(waiter.wait_for(5s) == std::future_status::ready);
+  CHECK(runtime.admission_counts().active_queries == 1);
+  holder.finish();
+  CHECK_THROWS_AS(waiter.get(), duckdb::InterruptException);
+  CHECK(runtime.admission_counts().queued_queries == 0);
+  window next(runtime, "next");
+  next.finish();
+  CHECK(runtime.admission_counts().active_queries == 0);
+}
+
+TEST_CASE("DuckDB connection can execute on the GPU after window setup fails",
+          "[sirius][query_lifecycle][native_window][isolated_context]")
+{
+  sirius::util::env_guard enabled("SIRIUS_DISABLE", std::nullopt);
+  sirius::util::env_guard config("SIRIUS_CONFIG_FILE", config_fixture("minimal.yaml").string());
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto runtime = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(runtime);
+  REQUIRE_FALSE(con.Query("SET enable_duckdb_fallback = false")->HasError());
+
+  std::optional<sirius::query_id_t> failed_id;
+  finally clear_hook{[&] { runtime->window_repository_hook_for_testing = {}; }};
+  runtime->window_repository_hook_for_testing = [&](sirius::query_id_t id) {
+    failed_id = id;
+    throw std::runtime_error("partial DuckDB window begin");
+  };
+  auto failure = con.Query("SELECT 42");
+  REQUIRE(failure->HasError());
+  REQUIRE_THAT(failure->GetError(),
+               Catch::Matchers::ContainsSubstring("partial DuckDB window begin"));
+  REQUIRE(failed_id);
+  auto connection = duckdb::get_sirius_connection_state(*con.context);
+  REQUIRE(connection);
+  CHECK_FALSE(connection->execution_window_active);
+  CHECK(connection->active_window == 0);
+  CHECK_FALSE(connection->execution_options);
+  CHECK_FALSE(runtime->get_query_lifecycle_registry().state(*failed_id));
+  CHECK_FALSE(runtime->get_data_repository_manager(*failed_id));
+  CHECK_FALSE(runtime->window_completion(*failed_id));
+  CHECK(runtime->admission_counts().active_queries == 0);
+
+  std::optional<sirius::query_id_t> next_id;
+  runtime->window_repository_hook_for_testing = [&](sirius::query_id_t id) { next_id = id; };
+  auto before                                 = runtime->get_transparent_execution_stats();
+  auto result                                 = con.Query("SELECT 42");
+  REQUIRE_FALSE(result->HasError());
+  CHECK(result->Collection().GetValue(0, 0).GetValue<int32_t>() == 42);
+  REQUIRE(next_id);
+  CHECK(*next_id != *failed_id);
+  CHECK(runtime->get_transparent_execution_stats().executions == before.executions + 1);
+  CHECK(runtime->admission_counts().active_queries == 0);
 }
 
 TEST_CASE("Sirius query options stay local and snapshots remain immutable",
