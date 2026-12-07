@@ -42,7 +42,8 @@ class inbound {
   /// Worker @p from will send no more.
   virtual void on_end(worker_t from) = 0;
   /// The exchange failed. A batch callback already selected for delivery may still run
-  /// concurrently or afterward.
+  /// concurrently or afterward. A throw is logged and goes no further, so the other receivers and
+  /// the peers are still told; on attach() replay it goes to the caller instead.
   virtual void on_error(std::exception_ptr error) = 0;
   /// The time, from the transport's engine thread, about every transport::options::tick_interval
   /// while attached: for a receiver that gives up at a deadline. A throw fails the stream's query

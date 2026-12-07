@@ -708,7 +708,8 @@ With a cross-worker hook (a distributed sort) the boundary work is two tasks, so
 - In `SHARED` no task exists. `all_ports_empty()` stays false, so the pipeline stays open, and `get_next_task_hint()` signals READY once the hook is `ready()`. The hook's wake-up schedules the pipeline when the last worker's sample arrives.
 - The second task (`SCHEDULED`) takes the boundaries the hook makes from every worker's sample (`make()`) and moves to `DONE`.
 - Neither task takes a batch: their input is an `input_free_operator_data`. The sorted batches stay in the port, where they can be spilled, and pass through once the state is `DONE`. A worker with no input runs both tasks too, since the other workers wait for its part.
-- `no_history_peak_memory_estimate()` sizes the first task from the kept key rows, and the second from the summaries the hook holds (`make_peak_bytes()`): each one twice for the merge, and once more if it landed in host memory and is copied back to the GPU.
+- `no_history_peak_memory_estimate()` sizes the first task from the kept key rows, and the second from the summaries the hook holds (`make_peak_bytes()`): the summaries that landed in host memory, which are copied back to the GPU, then the merged sample, the range exchange's boundaries and this worker's own, each at most the size of the summaries. The exchange takes one row fewer than there are workers, so a sample with fewer rows gives a row more than once, and the estimate counts the copies.
+- A sharing that failed (a peer's error, the time limit) fails the query when the task creator asks for the second task: `get_next_task_input_data()` throws the hook's error (`throw_if_failed()`), so no task is made and the error waits for no GPU memory.
 
 ### `sirius_physical_sort_partition` — `SORT_PARTITION`
 **File:** `src/op/sirius_physical_sort_partition.hpp`

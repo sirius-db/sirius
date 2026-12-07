@@ -169,22 +169,29 @@ std::size_t pending_all_gather::arrived() const
   return _collector->ended.size();
 }
 
-pending_all_gather::held_bytes pending_all_gather::held() const
+std::exception_ptr pending_all_gather::error() const
+{
+  std::lock_guard lock{_collector->mutex};
+  return _collector->error;
+}
+
+pending_all_gather::held_tables pending_all_gather::held() const
 {
   std::vector<std::shared_ptr<cucascade::data_batch>> tables;
   {
     std::lock_guard lock{_collector->mutex};
     tables = _collector->tables;
   }
-  held_bytes bytes;
+  held_tables held;
   for (auto const& table : tables) {
     if (!table) { continue; }
     auto const ro   = table->to_read_only();
     auto const size = ro.get_data()->get_size_in_bytes();
-    bytes.all += size;
-    if (ro.get_current_tier() != cucascade::memory::Tier::GPU) { bytes.off_gpu += size; }
+    held.bytes += size;
+    if (ro.get_current_tier() != cucascade::memory::Tier::GPU) { held.off_gpu_bytes += size; }
+    held.rows += representation_num_rows(ro.get_data()).value_or(0);
   }
-  return bytes;
+  return held;
 }
 
 std::vector<std::shared_ptr<cucascade::data_batch>> pending_all_gather::tables(

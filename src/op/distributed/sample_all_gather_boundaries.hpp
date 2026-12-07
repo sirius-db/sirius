@@ -96,8 +96,12 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
 
   void on_ready(std::function<void()> wake) override;
 
-  //! The summaries that landed off the GPU, which make() copies to it, and every summary twice:
-  //! what the merge holds at its peak.
+  void throw_if_failed() const override;
+
+  //! The summaries that landed off the GPU, which make() copies to it, then the larger of what
+  //! the merge holds (its last two inputs and its output) and what stays after it: the merged
+  //! sample, the range exchange's boundaries and this worker's own. The exchange takes world - 1
+  //! rows, so a sample with fewer rows gives a row more than once.
   [[nodiscard]] std::size_t make_peak_bytes() const override;
 
   //! Sets the range exchange's boundaries and returns this worker's, from the global sample.

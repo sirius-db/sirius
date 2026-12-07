@@ -197,6 +197,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! (input_free_operator_data), so the batches stay in the port until the boundaries are made.
   //! A boundary task stays out of the pipeline's memory history: see
   //! no_history_peak_memory_estimate().
+  //! @throws what made the hook's sharing fail, in place of the task that makes the boundaries.
   std::unique_ptr<operator_data> get_next_task_input_data() override;
 
   //! Get the computed partition boundaries: P-1 rows, each holding the first

@@ -439,6 +439,8 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::get_next_task_input_
   // batch.
   if (state == BoundaryState::SHARED) {
     if (!_cross_worker_boundaries->ready()) { return nullptr; }
+    // A sharing that failed fails the query from here, where no GPU memory is waited for.
+    _cross_worker_boundaries->throw_if_failed();
     _boundary_state.store(BoundaryState::SCHEDULED, std::memory_order_release);
     return std::make_unique<input_free_operator_data>(0);
   }

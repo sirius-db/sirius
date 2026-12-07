@@ -28,6 +28,7 @@
 #include <cudf/search.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <numeric>
 #include <utility>
 
@@ -67,13 +68,27 @@ bool sample_all_gather_boundaries::holds_gathered_samples() const
   return _gather != nullptr;
 }
 
+void sample_all_gather_boundaries::throw_if_failed() const
+{
+  std::exception_ptr error;
+  {
+    std::lock_guard lock{_mutex};
+    if (_gather) { error = _gather->error(); }
+  }
+  if (error) { std::rethrow_exception(error); }
+}
+
 std::size_t sample_all_gather_boundaries::make_peak_bytes() const
 {
   std::lock_guard lock{_mutex};
-  if (!_gather) { return 0; }
+  // A failed gather allocates nothing: make() rethrows its error.
+  if (!_gather || _gather->error()) { return 0; }
   auto const held = _gather->held();
-  // cudf::merge holds its last two inputs beside its output.
-  return held.off_gpu + 2 * held.all;
+  // How often the exchange's world - 1 boundaries take the same row of the merged sample, at most.
+  auto const boundaries = static_cast<std::size_t>(_service->world_size()) - 1;
+  auto const repeats    = held.rows == 0 ? boundaries : (boundaries + held.rows - 1) / held.rows;
+  // The merged sample and this worker's boundaries are at most the summaries' size each.
+  return held.off_gpu_bytes + held.bytes * (2 + repeats);
 }
 
 void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_ref stream)

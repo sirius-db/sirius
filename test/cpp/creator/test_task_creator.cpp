@@ -505,6 +505,7 @@ TEST_CASE("task_creator creates the first boundary task of a distributed SORT_SA
     void share(request const&, ::cuda::stream_ref) override {}
     [[nodiscard]] bool ready() const override { return false; }
     void on_ready(std::function<void()>) override {}
+    void throw_if_failed() const override {}
     [[nodiscard]] std::size_t make_peak_bytes() const override { return 0; }
     sirius::op::sort_boundaries make(::cuda::stream_ref) override { return {}; }
   };
@@ -576,6 +577,7 @@ TEST_CASE(
     void share(request const&, ::cuda::stream_ref) override { shared = true; }
     [[nodiscard]] bool ready() const override { return shared && others_shared; }
     void on_ready(std::function<void()> wake_up) override { wake = std::move(wake_up); }
+    void throw_if_failed() const override {}
     [[nodiscard]] std::size_t make_peak_bytes() const override { return 0; }
     sirius::op::sort_boundaries make(::cuda::stream_ref) override { return {}; }
     std::atomic<bool> shared{false};

@@ -280,7 +280,9 @@ has two forms:
   answers later does not make it good. No thread waits for that either: the transport's engine
   thread passes the time to every attached receiver about every 100 ms
   (`transport::options::on_tick`, `inbound::on_tick`). A receiver that throws there fails its own
-  query on every worker, as one that throws on a batch does, and the transport carries on.
+  query on every worker, as one that throws on a batch does, and the transport carries on. One
+  that throws when it is told of a failure is logged and passed over, so the query's other
+  receivers and the peers are still told.
 - `all_gather()` is the same with a wait, for a caller that may block: it returns once every
   worker's table has arrived.
 

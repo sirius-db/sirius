@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -79,13 +80,18 @@ class pending_all_gather {
   /// Workers that have sent all they will.
   [[nodiscard]] std::size_t arrived() const;
 
-  /// Bytes of the tables kept so far: all of them, and those that landed off the GPU, which
-  /// tables() copies to it.
-  struct held_bytes {
-    std::size_t all     = 0;
-    std::size_t off_gpu = 0;
+  /// What made the gather fail; null while it has not.
+  [[nodiscard]] std::exception_ptr error() const;
+
+  /// The tables kept so far.
+  struct held_tables {
+    std::size_t bytes = 0;
+    /// Bytes of the tables that landed off the GPU, which tables() copies to it.
+    std::size_t off_gpu_bytes = 0;
+    /// Rows, of the tables whose representation records them.
+    std::size_t rows = 0;
   };
-  [[nodiscard]] held_bytes held() const;
+  [[nodiscard]] held_tables held() const;
 
   /**
    * @brief One entry per worker, in worker order, on the GPU; null for a worker that contributed

@@ -50,6 +50,19 @@ std::uint64_t bytes_of(cucascade::data_batch& batch)
   return batch.to_read_only().get_data()->get_size_in_bytes();
 }
 
+/// Tells @p receiver of @p error. One that throws does not keep the error from the receivers
+/// after it, or from the peers.
+void notify_error(inbound& receiver, stream_id stream, std::exception_ptr const& error)
+{
+  try {
+    receiver.on_error(error);
+  } catch (...) {
+    SIRIUS_LOG_WARN("exchange: the receiver of stream {} threw when told of an error: {}",
+                    stream,
+                    what_of(std::current_exception()));
+  }
+}
+
 }  // namespace
 
 exchange_service::exchange_service(fabric& fabric,
@@ -96,7 +109,7 @@ exchange_service::exchange_service(fabric& fabric,
                               receivers = _receivers;
                             }
                             for (auto& [stream, r] : receivers) {
-                              r->on_error(error);
+                              notify_error(*r, stream, error);
                             }
                           },
                           [this](distributed_query_id query, worker_t from, std::string what) {
@@ -145,19 +158,19 @@ std::shared_ptr<inbound> exchange_service::receiver_of(stream_id stream, held ev
 
 bool exchange_service::end_query(distributed_query_id query, std::exception_ptr error)
 {
-  std::vector<std::shared_ptr<inbound>> receivers;
+  std::vector<std::pair<stream_id, std::shared_ptr<inbound>>> receivers;
   {
     std::lock_guard lock{_mutex};
     if (retired(query) || !_aborted.emplace(query, error).second) { return false; }
     // Senders of this query waiting for room in the transport stop waiting: cleanup waits for them.
     if (_transport) { _transport->cancel(query); }
     for (auto const& [stream, r] : _receivers) {
-      if (query_of(stream) == query) { receivers.push_back(r); }
+      if (query_of(stream) == query) { receivers.emplace_back(stream, r); }
     }
     std::erase_if(_held, [query](auto const& h) { return query_of(h.first) == query; });
   }
-  for (auto const& r : receivers) {
-    r->on_error(error);
+  for (auto const& [stream, r] : receivers) {
+    notify_error(*r, stream, error);
   }
   return true;
 }
