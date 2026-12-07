@@ -128,7 +128,8 @@ fixture or on a path that ends in another keep local paths, and are not for that
       The same with a column that was promoted after the data file and its manifest were
       written and before the delete manifest was: `weight` 7 from int to long, 1.5 from float
       to double, 7.50 from decimal(9, 2) to decimal(12, 2). Tuples of one spec then hold the
-      value in two types. The two are one value: 4 rows.
+      value in two types. The two are one value: 4 rows. The decimals are not compared: the
+      scan does not read a data file whose decimal column was promoted.
 
   partition_names (V2)
       The same with a second data manifest of the spec, holding e.parquet, whose tuple names

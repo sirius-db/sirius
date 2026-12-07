@@ -1459,14 +1459,12 @@ class delete_partitions {
   static duckdb::Value promoted(duckdb::Value const& tuple)
   {
     return with_fields(tuple, [](duckdb::Value const& value) {
-      auto const& type = value.type();
-      switch (type.id()) {
+      switch (value.type().id()) {
         case duckdb::LogicalTypeId::INTEGER:
           return value.DefaultCastAs(duckdb::LogicalType::BIGINT);
         case duckdb::LogicalTypeId::FLOAT: return value.DefaultCastAs(duckdb::LogicalType::DOUBLE);
-        case duckdb::LogicalTypeId::DECIMAL:
-          return value.DefaultCastAs(duckdb::LogicalType::DECIMAL(
-            duckdb::DecimalType::MaxWidth(), duckdb::DecimalType::GetScale(type)));
+        // A decimal keeps its precision. The scan does not read a data file whose decimal column
+        // was promoted, so tuples that differ by it decline the scan here, while it is planned.
         case duckdb::LogicalTypeId::DATE:
           return value.IsNull() ? duckdb::Value(duckdb::LogicalType::BIGINT)
                                 : duckdb::Value::BIGINT(duckdb::DateValue::Get(value).days);

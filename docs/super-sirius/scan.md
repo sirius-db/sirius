@@ -169,8 +169,9 @@ names when that file is a data file of the snapshot, its data sequence number is
 delete's, and it is stored in the delete's partition: the same spec ID and the same partition
 tuple. Floating-point partition values compare by their bits, so `-0.0` and `0.0` are two
 partitions. A value compares across the types a promoted column leaves in older and newer
-manifests: an int as a long, a float as a double, a decimal as one of more digits and the same
-scale. The value of a `day` transform compares as its number of days since 1970-01-01,
+manifests: an int as a long, a float as a double. A decimal promoted to more digits is not
+compared, and the scan declines at plan time: it does not read a data file whose decimal column
+was promoted. The value of a `day` transform compares as its number of days since 1970-01-01,
 whether a manifest writes it as a date or as an int: the specification has readers accept both.
 An unpartitioned spec is one partition, so its deletes apply to its own data files only.
 A name that is no data file of the snapshot is ignored, whatever scanned path it fits by suffix,

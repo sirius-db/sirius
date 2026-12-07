@@ -3503,19 +3503,20 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   expect_iceberg_rows(
     counts(sequence_lineage_fixture("position_pattern")), gpu_route::gpu, {{"1"}, {"3"}, {"5"}});
 
-  // A column is promoted without a change of value: an int to a long, a float to a double, a
-  // decimal to one of more digits. The data manifest wrote the weight before that and the
-  // delete manifest after, and the two are one value. Compared by their types the scan declines.
+  // A column is promoted without a change of value: an int to a long, a float to a double.
+  // The data manifest wrote the weight before that and the delete manifest after, and the two
+  // are one value. Compared by their types the scan declines.
   for (auto const* promoted : {"partition_types", "partition_float"})
     expect_iceberg_rows(
       counts(sequence_lineage_fixture(promoted)), gpu_route::gpu, {{"1"}, {"3"}, {"4"}, {"5"}});
-  // The scan does not read a data file whose decimal column was promoted, so the partitions
-  // are asked for: the delete's and the data file's are one.
-  auto const digits = discover(sequence_lineage_fixture("partition_decimal"), [](entries&) {});
-  REQUIRE(digits.position_order);
-  CHECK(digits.position_order->delete_partitions == std::vector<uint32_t>{1});
-  REQUIRE(digits.position_order->data_files.size() == 1);
-  CHECK(digits.position_order->data_files.begin()->second == 1);
+  // A decimal promoted to more digits is not compared. The scan does not read a data file
+  // whose decimal column was promoted, so the tuples decline it while it is planned; compared,
+  // it would start on the GPU and fail there.
+  auto const undecided = declines(reason::iceberg_position_order);
+  expect_iceberg_rows(counts(sequence_lineage_fixture("partition_decimal")),
+                      gpu_route::plan_fallback,
+                      {{"1"}, {"3"}, {"4"}, {"5"}});
+  CHECK(declines(reason::iceberg_position_order) == undecided + 1);
 
   // So is the manifest that is asked whether a data file has partition values. f.parquet has
   // no `count`, which is the 42 that m[1].avro stores it under; m1.avro lists it under a spec
