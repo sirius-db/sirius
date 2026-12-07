@@ -234,6 +234,13 @@ struct identity_compressor : compressor {
                                                       rmm::device_async_resource_ref mr) override;
 };
 
+/// The key metadata dictionary_compressed_representation publishes; -1 marks a value unknown.
+struct dictionary_key_metadata {
+  std::int64_t constant_width = -1;
+  std::int64_t max_key_bytes  = -1;
+  std::int64_t total_chars    = -1;
+};
+
 /// Dictionary format: stores the encoded dictionary column and a copy of keys chars.
 /// In modern cuDF, chars are not accessible as a column_view, so we copy them into a UINT8 column.
 struct dictionary_compressed_representation : standalone_compressed_representation {
@@ -248,12 +255,16 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   // Set before publication: positive uniform key byte-width, 0 for variable/empty keys, or -1 when
   // unknown. Decode observes unknown widths locally without modifying the representation.
   std::int64_t constant_key_width = -1;
+  // Set with it: the longest key's bytes and the decoded column's total chars, -1 when unknown.
+  // Decode sizes its output from them; positive values must describe the keys and codes exactly.
+  std::int64_t max_key_bytes = -1;
+  std::int64_t total_chars   = -1;
 
   /**
-   * @brief Take ownership of an encoded dictionary and prepare its key-width metadata.
+   * @brief Take ownership of an encoded dictionary and measure its key metadata.
    *
-   * Waits for @p stream before returning. Decode can then read the prepared width without modifying
-   * the representation.
+   * Waits for @p stream before returning. Decode can then read the prepared metadata without
+   * modifying the representation.
    *
    * @throw std::invalid_argument if @p dict_col is null
    */

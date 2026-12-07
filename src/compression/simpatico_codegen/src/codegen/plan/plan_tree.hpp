@@ -121,17 +121,20 @@ struct PlanNode {
   leaf_meta_v meta{leaf_meta::none{}};
 
   // Byte width of a `dictionary` node's keys: > 0 when every key has that uniform width, 0 when the
-  // keys are variable-width or empty, -1 when unknown. Written only before the tree is published
-  // and never serialized: the compress walk (plan/compress.cpp) copies the representation's
-  // prepared width, and the reader (api/compressed_table_io.cpp) derives it from the self-stored
-  // representation or a supported identity `keys_offsets` leaf. Loading leaves the hint unknown for
-  // offsets it cannot inspect, including large arrays and INT64 offsets. A `keys_offsets` output
-  // consumed by another node stays -1 on both. Consumed by reconstruct_decode_representation
+  // keys are variable-width or empty, -1 when unknown. Written only before the tree is published:
+  // the compress walk (plan/compress.cpp) copies the representation's prepared width, and the
+  // header (api/compressed_table_io.cpp) stores it. Consumed by reconstruct_decode_representation
   // (plan/representation_factory.cpp), which publishes it on the decode-local representation and
   // checks that a positive width matches the total key character size, and by the dict_codes gather
   // specialization (plan/decompress.cpp), which declines a value <= 0. A positive hint must
   // describe every key; decode does not recheck each offset.
   std::int64_t dictionary_key_width_hint = -1;
+
+  // A `dictionary` node's longest key in bytes and its decoded column's total chars, -1 when
+  // unknown. Recorded and stored like dictionary_key_width_hint, and published on the decode-local
+  // representation, whose decode sizes its output from them without reading the keys back.
+  std::int64_t dictionary_max_key_bytes = -1;
+  std::int64_t dictionary_total_chars   = -1;
 
   // Bytes allocated to a `dictionary` node's keys, -1 when unknown. Written by the
   // compress walk (plan/compress.cpp) before the tree is published and never serialized, so a
