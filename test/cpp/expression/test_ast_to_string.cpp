@@ -447,25 +447,28 @@ TEST_CASE("ast to_string - list_transform renders its lambda", "[ast][to_string]
 TEST_CASE("ast to_string - an aggregate id outside the enum renders as ?", "[ast][to_string]")
 {
   auto const out_of_range = static_cast<sirius::aggregate_id>(1000);
-  CHECK(node{aggregate{out_of_range, refs(1), logical_type::make(type_id::BIGINT), false, {}}}
-          .to_string() == "?(#0)");
+  CHECK(
+    node{aggregate{out_of_range, refs(1), logical_type::make(type_id::BIGINT), false, {}, false}}
+      .to_string() == "?(#0)");
 }
 
 TEST_CASE("ast to_string - aggregates", "[ast][to_string]")
 {
   auto const bigint = logical_type::make(type_id::BIGINT);
 
-  CHECK(node{aggregate{sirius::aggregate_id::sum, refs(1), bigint, false, {}}}.to_string() ==
+  CHECK(node{aggregate{sirius::aggregate_id::sum, refs(1), bigint, false, {}, false}}.to_string() ==
         "sum(#0)");
-  CHECK(node{aggregate{sirius::aggregate_id::count_star, {}, bigint, false, {}}}.to_string() ==
-        "count_star()");
-  CHECK(node{aggregate{sirius::aggregate_id::count, refs(1), bigint, true, {}}}.to_string() ==
-        "count(DISTINCT #0)");
+  CHECK(
+    node{aggregate{sirius::aggregate_id::count_star, {}, bigint, false, {}, false}}.to_string() ==
+    "count_star()");
+  CHECK(
+    node{aggregate{sirius::aggregate_id::count, refs(1), bigint, true, {}, false}}.to_string() ==
+    "count(DISTINCT #0)");
 
   std::vector<order_modifier> order{
     {sirius::ast::sort_direction::descending, sirius::ast::null_placement::first},
     {sirius::ast::sort_direction::ascending, sirius::ast::null_placement::last}};
-  CHECK(node{aggregate{sirius::aggregate_id::list, refs(3), bigint, false, std::move(order)}}
+  CHECK(node{aggregate{sirius::aggregate_id::list, refs(3), bigint, false, std::move(order), false}}
           .to_string() == "list(#0 ORDER BY #1 DESC NULLS FIRST, #2 ASC NULLS LAST)");
 }
 
@@ -578,7 +581,8 @@ TEST_CASE("ast to_string - aggregate names round-trip through from_duckdb_aggreg
     auto const id          = static_cast<sirius::aggregate_id>(raw);
     std::size_t const args = id == sirius::aggregate_id::count_star ? 0 : 1;
     auto const text =
-      node{aggregate{id, refs(args), logical_type::make(type_id::BIGINT), false, {}}}.to_string();
+      node{aggregate{id, refs(args), logical_type::make(type_id::BIGINT), false, {}, false}}
+        .to_string();
     INFO("aggregate renders as " << text);
     CHECK(sirius::from_duckdb_aggregate_name(printed_name(text)) == id);
   }
