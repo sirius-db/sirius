@@ -97,21 +97,4 @@ enum class sum_grouping : std::uint8_t {
  */
 [[nodiscard]] char const* sum_blocker(duckdb::LogicalType const& argument, sum_grouping grouping);
 
-/**
- * @brief Whether @p expression is non-throwing or can fail only through allowed arithmetic.
- *
- * Partial-aggregate pushdown accepts possible overflow from `+`, `-`, and `*` so it can move
- * computed inputs below a join. The check also accepts these operations inside `CASE`, `AND`, `OR`,
- * and scalar functions that cannot themselves throw. It rejects other potential failures, such as a
- * cast that can fail on invalid input.
- *
- * So NOTE: An accepted expression can still overflow on a row the join would have discarded.
- * Rewrites that require non-throwing arguments, such as appending a new partial before `HAVING`,
- * check `Expression::CanThrow()` directly.
- *
- * @param expression The aggregate argument to check
- * @return Whether the argument passes the pushdown rule for potential runtime errors
- */
-[[nodiscard]] bool fails_only_through_arithmetic(duckdb::Expression const& expression);
-
 }  // namespace sirius::planner

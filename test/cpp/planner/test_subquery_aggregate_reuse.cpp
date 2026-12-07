@@ -555,6 +555,7 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
                                    "avg(l_quantity::DOUBLE)",
                                    "sum(l_quantity::DECIMAL(19, 2))",
                                    "sum(l_quantity::HUGEINT)",
+                                   "count(*) EXPORT_STATE",
                                    "sum(l_quantity), string_agg(l_orderkey::VARCHAR)"}) {
       INFO(aggregates);
       require_unchanged(rewrite(q18_query{.outer_aggregates = aggregates}.sql()));

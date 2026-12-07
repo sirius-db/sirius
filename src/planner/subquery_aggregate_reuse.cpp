@@ -22,6 +22,7 @@
 #include "planner/sirius_plan_flat_tree.hpp"
 
 #include <duckdb/common/exception.hpp>
+#include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/optimizer/column_binding_replacer.hpp>
 #include <duckdb/planner/binder.hpp>
@@ -588,14 +589,15 @@ constexpr std::array all_partial_kinds{partial_kind::SUM,
   return *found;
 }
 
-/// A plain aggregate: no DISTINCT, FILTER or ORDER BY.
+/// A plain aggregate: no DISTINCT, FILTER, ORDER BY or exported state.
 [[nodiscard]] duckdb::BoundAggregateExpression const* plain_aggregate(Expression const& expression)
 {
   if (expression.GetExpressionClass() != duckdb::ExpressionClass::BOUND_AGGREGATE) {
     return nullptr;
   }
   auto const& aggregate = expression.Cast<duckdb::BoundAggregateExpression>();
-  if (aggregate.IsDistinct() || aggregate.GetFilter() || aggregate.GetOrderBys()) {
+  if (aggregate.IsDistinct() || aggregate.GetFilter() || aggregate.GetOrderBys() ||
+      aggregate.StateExportMode() != duckdb::AggregateStateExportMode::NONE) {
     return nullptr;
   }
   return &aggregate;
@@ -605,8 +607,7 @@ constexpr std::array all_partial_kinds{partial_kind::SUM,
 {
   auto const name  = std::string(aggregate.Function().GetName());
   auto const& args = aggregate.GetChildren();
-  // AVG needs the engine's finalizer to divide before rounding the sum to DOUBLE.
-  auto const kind = partial_named(name);
+  auto const kind  = partial_named(name);
   if (!kind || args.size() != arity_of(*kind)) { return std::nullopt; }
   if (*kind == partial_kind::SUM &&
       sum_blocker(args[0]->GetReturnType(), sum_grouping::MULTIPLE_KEYS_PER_GROUP)) {
@@ -1131,6 +1132,8 @@ void apply_step(projection_map_extension& step)
   auto& map = projection_map_of(*step.op, step.child);
   if (map.empty()) { return; }
   auto const after = step.op->children[step.child]->GetColumnBindings();
+  // DuckDB's RemapProjectionMap clears the entire map when a binding disappears.
+  // Keep the surviving entries and append the carried columns.
   duckdb::vector<ProjectionIndex> kept;
   for (auto const entry : map) {
     auto const found = std::ranges::find(after, step.child_bindings_before[entry.GetIndex()]);
@@ -1282,6 +1285,10 @@ std::size_t reuse_subquery_aggregates(duckdb::ClientContext& context,
   if (!plan) { return 0; }
   auto const removed = reuse_in_subtree(context, binder, plan, plan);
   if (!removed.empty()) {
+    // Verify the full plan because COUNT finalization can also replace bindings above a rewrite.
+    plan->ResolveOperatorTypes();
+    duckdb::ColumnBindingResolver verifier(true);
+    verifier.VisitOperator(*plan);
     SIRIUS_LOG_INFO(
       "[subquery aggregate reuse] reused {} IN-subquery aggregate(s) instead of reading their "
       "rows again",

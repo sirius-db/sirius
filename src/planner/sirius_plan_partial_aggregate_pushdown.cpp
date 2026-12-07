@@ -220,6 +220,47 @@ char const* combining_aggregate(std::string const& name)
   return nullptr;
 }
 
+bool is_arithmetic(duckdb::BoundFunctionExpression const& function)
+{
+  auto const& name = function.Function().GetName().GetIdentifierName();
+  return name == "+" || name == "-" || name == "*" || name == "add" || name == "subtract" ||
+         name == "multiply";
+}
+
+/// Whether @p expression is safe to evaluate on rows a join above would have removed: it cannot
+/// throw, or what can throw in it is only `+`, `-` and `*`, under CASE, AND, OR and functions that
+/// cannot fail themselves, such as comparisons. Accepting that arithmetic is Sirius's own rule:
+/// it can still overflow on a row the unrewritten plan never evaluates it on, and DuckDB's partial
+/// aggregate pushdown declines it unless column statistics rule the overflow out.
+bool fails_only_through_arithmetic(Expression const& expression)
+{
+  if (!expression.CanThrow()) { return true; }
+  switch (expression.GetExpressionClass()) {
+    case ExpressionClass::BOUND_FUNCTION: {
+      auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
+      if (!is_arithmetic(function) &&
+          function.Function().GetErrorMode() == duckdb::FunctionErrors::CAN_THROW_RUNTIME_ERROR) {
+        return false;
+      }
+      // A lambda's body is not among the children that are checked below.
+      if (std::ranges::any_of(function.GetChildren(), [](auto const& child) {
+            return child->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA;
+          })) {
+        return false;
+      }
+      break;
+    }
+    case ExpressionClass::BOUND_CASE:
+    case ExpressionClass::BOUND_CONJUNCTION: break;
+    default: return false;
+  }
+  bool safe = true;
+  duckdb::ExpressionIterator::EnumerateChildren(expression, [&](Expression const& child) {
+    safe = safe && fails_only_through_arithmetic(child);
+  });
+  return safe;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Whether the push pays off
 // ---------------------------------------------------------------------------------------------

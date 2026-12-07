@@ -20,10 +20,7 @@
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 
-#include <algorithm>
 #include <utility>
 
 namespace sirius::planner {
@@ -39,13 +36,6 @@ duckdb::shared_ptr<duckdb::AggregateFunction const> builtin_aggregate(
   auto& entry   = catalog.GetEntry<duckdb::AggregateFunctionCatalogEntry>(
     context, duckdb::QualifiedName(catalog.GetName(), DEFAULT_SCHEMA, name));
   return entry.functions.GetFunctionByArguments(context, types);
-}
-
-bool is_arithmetic(duckdb::BoundFunctionExpression const& function)
-{
-  auto const& name = function.Function().GetName().GetIdentifierName();
-  return name == "+" || name == "-" || name == "*" || name == "add" || name == "subtract" ||
-         name == "multiply";
 }
 
 }  // namespace
@@ -94,35 +84,6 @@ char const* sum_blocker(duckdb::LogicalType const& argument, sum_grouping groupi
     case duckdb::LogicalTypeId::HUGEINT: return "sum:hugeint";
     default: return "sum:other";
   }
-}
-
-bool fails_only_through_arithmetic(duckdb::Expression const& expression)
-{
-  if (!expression.CanThrow()) { return true; }
-  switch (expression.GetExpressionClass()) {
-    case duckdb::ExpressionClass::BOUND_FUNCTION: {
-      auto const& function = expression.Cast<duckdb::BoundFunctionExpression>();
-      if (!is_arithmetic(function) &&
-          function.Function().GetErrorMode() == duckdb::FunctionErrors::CAN_THROW_RUNTIME_ERROR) {
-        return false;
-      }
-      // A lambda's body is not among the children that are checked below.
-      if (std::ranges::any_of(function.GetChildren(), [](auto const& child) {
-            return child->GetExpressionClass() == duckdb::ExpressionClass::BOUND_LAMBDA;
-          })) {
-        return false;
-      }
-      break;
-    }
-    case duckdb::ExpressionClass::BOUND_CASE:
-    case duckdb::ExpressionClass::BOUND_CONJUNCTION: break;
-    default: return false;
-  }
-  bool safe = true;
-  duckdb::ExpressionIterator::EnumerateChildren(expression, [&](duckdb::Expression const& child) {
-    safe = safe && fails_only_through_arithmetic(child);
-  });
-  return safe;
 }
 
 }  // namespace sirius::planner

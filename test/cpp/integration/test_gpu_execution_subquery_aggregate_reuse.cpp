@@ -29,7 +29,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 
@@ -177,27 +176,16 @@ class SubqueryAggregateReuseFixture : public sirius::test::GpuExecutionFixture {
 
   /// The GPU plans with and without the rewrite against the CPU. The rewrite must fire exactly
   /// @p times times, or not, as @p expected says when enabled, and never when disabled.
-  /// Columns in @p approximate, such as an AVG's, match within a relative tolerance.
-  void compare_reused_and_not(std::string const& query,
-                              reuse expected,
-                              std::uint64_t times                      = 1,
-                              std::set<std::size_t> const& approximate = {})
+  void compare_reused_and_not(std::string const& query, reuse expected, std::uint64_t times = 1)
   {
     INFO(query);
-    auto const compare = [&] {
-      if (approximate.empty()) {
-        compare_gpu_vs_cpu(query);
-      } else {
-        compare_gpu_vs_cpu_approx(query, approximate);
-      }
-    };
     auto const before = rewrites();
-    compare();
+    compare_gpu_vs_cpu(query);
     auto const after = rewrites();
     if (expected == reuse::FIRES) { CHECK(after - before == times); }
     if (expected == reuse::DECLINES) { CHECK(after == before); }
     sirius::test::scoped_sirius_setting off{*con, "enable_subquery_aggregate_reuse", false};
-    compare();
+    compare_gpu_vs_cpu(query);
     CHECK(rewrites() == after);
   }
 
@@ -460,12 +448,15 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
-                 "gpu_execution subquery aggregate reuse declines AVG",
+                 "gpu_execution subquery aggregate reuse sees AVG lowered by DuckDB",
                  "[integration][gpu_execution][subquery_aggregate_reuse]")
 {
-  // A matching SUM lets DuckDB lower AVG to SUM / COUNT before Sirius sees the plan.
-  compare_reused_and_not(
-    q18_query{.outer_aggregates = "avg(l_quantity)"}.sql(), reuse::DECLINES, 1, {5});
+  compare_reused_and_not(q18_query{.outer_aggregates = "avg(l_quantity)"}.sql(), reuse::DECLINES);
+  // DuckDB lowers an ungrouped AVG or a grouped AVG with a matching SUM before Sirius sees it.
+  compare_reused_and_not(q18_query{.outer_aggregates = "sum(l_quantity), avg(l_quantity)"}.sql(),
+                         reuse::FIRES);
+  compare_reused_and_not(q18_query{.outer_aggregates = "avg(l_quantity)", .groups = ""}.sql(),
+                         reuse::FIRES);
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
