@@ -28,14 +28,11 @@ SESSION=("SET query_timeout = $QUERY_TIMEOUT_S" "SET pipeline_dop = 1" "SET para
 # One more session statement, for queries written with join hints:
 #   TPCH_SESSION="SET disable_join_reorder = true"
 [[ -n ${TPCH_SESSION:-} ]] && SESSION+=("$TPCH_SESSION")
-# A fragment holds an admission permit from its start to its end, also while it waits for its
-# senders, so a CN needs a permit for every fragment of a query it runs: with fewer, a receiver
-# waits forever for a sender that is never admitted. A CN runs at most one instance of a
-# fragment, and the FE cuts these queries into up to 12 fragments (q02 at SF10, where a CN ran up
-# to 8 at once). The memory limits keep four engines on one host from each claiming a whole GPU
-# and 90% of a NUMA node's RAM, the engine's defaults.
+# The fragments of one query on a CN are one query group in its engine, which holds one admission
+# permit however many they are, so the engine's default of one query at a time is enough. The
+# memory limits keep four engines on one host from each claiming a whole GPU and 90% of a NUMA
+# node's RAM, the engine's defaults.
 ENGINE_CONFIG=${ENGINE_CONFIG:-'sirius:
-  max_concurrent_queries: 16
   memory:
     gpu: { usage_limit_bytes: 16Gi }
     host: { capacity_bytes: 16Gi }'}

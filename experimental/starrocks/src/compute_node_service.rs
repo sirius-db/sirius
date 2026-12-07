@@ -10,7 +10,7 @@ use crate::exchange_mode::{
 #[cfg(test)]
 use crate::fragment_executor::StubExecutor;
 use crate::fragment_executor::{
-    ExchangeEdges, ExchangeOutput, ExchangeRouting, FragmentExecutor, FragmentRun,
+    ExchangeEdges, ExchangeOutput, ExchangeRouting, FragmentExecutor, FragmentRun, QueryGroup,
 };
 use crate::proto::starrocks::{
     PCancelPlanFragmentRequest, PCancelPlanFragmentResult, PExecBatchPlanFragmentsRequest,
@@ -528,6 +528,11 @@ impl SiriusComputeNodeService {
             inputs,
             output,
         });
+        if edges.is_some() {
+            // Refused in the dispatch reply: without the count the engine's group of the query
+            // would not know when it is complete.
+            Self::query_group(&params)?;
+        }
         if let Some(edges) = &edges {
             exchange.queries.accept(query, edges)?;
             // A purge since the check at dispatch already ended the query on the exchange, where
@@ -677,10 +682,15 @@ impl SiriusComputeNodeService {
         translated: &TranslatedPlan,
         edges: Option<ExchangeEdges>,
     ) -> std::result::Result<(), String> {
+        let group = match &edges {
+            Some(_) => Some(Self::query_group(params)?),
+            None => None,
+        };
         let result = self.executor.run_fragment(FragmentRun {
             plan: translated,
             query: Self::query_id(params),
             exchange: edges,
+            group,
         })?;
         if !Self::is_mysql_result_sink(params)? {
             return Ok(());
@@ -696,6 +706,34 @@ impl SiriusComputeNodeService {
         )?;
         self.results.insert(id, query, packets);
         Ok(())
+    }
+
+    /// Exchange mode: the engine's query group of `params`' fragment. Its fragments on this CN
+    /// are the FE's `instances_number`, and it stops at the FE's query timeout.
+    fn query_group(params: &TExecPlanFragmentParams) -> std::result::Result<QueryGroup, String> {
+        let instances = params
+            .params
+            .as_ref()
+            .and_then(|exec| exec.instances_number);
+        let expected_members = instances
+            .and_then(|count| u32::try_from(count).ok())
+            .filter(|count| *count > 0)
+            .ok_or_else(|| {
+                format!(
+                    "the FE sent instances_number {instances:?} with a fragment on the exchange; \
+                     it must say how many fragments of the query this CN gets"
+                )
+            })?;
+        let timeout = deadlines::query_timeout(
+            params
+                .query_options
+                .as_ref()
+                .and_then(|options| options.query_timeout),
+        );
+        Ok(QueryGroup {
+            expected_members,
+            timeout_ms: timeout.map_or(0, |timeout| timeout.as_millis() as u64),
+        })
     }
 
     /// Exchange mode: `query` is over on this CN, so it fails on every worker when `failure` says
@@ -861,6 +899,11 @@ impl SiriusComputeNodeService {
             info!(%query, error, "failed a query on this CN");
         } else {
             info!(%query, reason = error, "ended a finished query on this CN");
+        }
+        if self.exchange.is_some() {
+            // Stops the query's fragments that still run in the engine, whatever they wait for.
+            self.executor
+                .cancel_query(exchange_query_number(query), error, !failed);
         }
         self.end_exchange_query(query, failed.then_some(error));
     }
@@ -2107,6 +2150,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct ExchangeRecorder {
         runs: Mutex<Vec<ExchangeRun>>,
+        /// The query groups stopped: number, reason, and whether the query ended normally.
+        cancelled: Mutex<Vec<(u64, String, bool)>>,
         aborted: Mutex<Vec<(u64, String)>>,
         ended: Mutex<Vec<u64>>,
         /// Holds a fragment that reads an exchange until the test lets go, as rows that have
@@ -2119,6 +2164,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct ExchangeRun {
         edges: Option<ExchangeEdges>,
+        group: Option<QueryGroup>,
         /// The columns of each stream the plan reads, by exchange node id.
         streams: Vec<(i32, Vec<String>)>,
     }
@@ -2131,6 +2177,7 @@ mod tests {
         fn run_fragment(&self, run: FragmentRun<'_>) -> Result<Option<FragmentResult>, String> {
             self.runs.lock().unwrap().push(ExchangeRun {
                 edges: run.exchange.clone(),
+                group: run.group,
                 streams: run
                     .plan
                     .stream_inputs
@@ -2159,6 +2206,13 @@ mod tests {
             if self.panics_refusing == Some(query) {
                 panic!("refusing query {query} failed");
             }
+        }
+
+        fn cancel_query(&self, query: u64, reason: &str, normal_end: bool) {
+            self.cancelled
+                .lock()
+                .unwrap()
+                .push((query, reason.to_string(), normal_end));
         }
 
         fn abort_exchange_query(&self, query: u64, reason: &str) {
@@ -2277,6 +2331,14 @@ mod tests {
         assert_eq!(merge.streams, positional(2));
         assert_eq!(gather.edges, Some(weather_edges(&[(4, 2)], None)));
         assert_eq!(gather.streams, positional(4));
+        // The three are one query group in the engine: the FE's count of the query's fragments on
+        // this CN, and its query timeout.
+        let group = gather
+            .group
+            .expect("a fragment on the exchange has a group");
+        assert_eq!(group.expected_members, 3);
+        assert_eq!(merge.group, Some(group));
+        assert_eq!(leaf.group, Some(group));
 
         assert!(
             executor.ended.lock().unwrap().is_empty(),
@@ -2312,6 +2374,18 @@ mod tests {
         fragments_done(&service);
         assert_eq!(*executor.ended.lock().unwrap(), [WEATHER_QUERY]);
         assert!(executor.aborted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_fragment_on_the_exchange_without_the_fes_instance_count_is_refused() {
+        let (service, executor) = weather_cn1(&WEATHER_CNS, ExchangeRecorder::default());
+        let mut leaf = weather("leaf-1");
+        leaf.params.as_mut().unwrap().instances_number = None;
+        let status = exec(&service, &leaf);
+        assert_eq!(status.status_code, TStatusCode::INTERNAL_ERROR.0);
+        let message = status.error_msgs.join(" ");
+        assert!(message.contains("instances_number"), "{message}");
+        assert!(executor.runs.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -2390,6 +2464,32 @@ mod tests {
                 WEATHER_QUERY,
                 "query cancelled: a scan failed on cn3".to_string()
             )]
+        );
+    }
+
+    #[test]
+    fn a_cancel_stops_the_querys_group_in_the_engine() {
+        use crate::proto::starrocks::PPlanFragmentCancelReason as Reason;
+        let cancelled_after = |reason, message| {
+            let (service, executor) = weather_cn1(&WEATHER_CNS, ExchangeRecorder::default());
+            exec_ok(&service, &weather("leaf-1"));
+            cancel_query(&service, WEATHER_QUERY_ID, Some(reason), message);
+            eventually("the cancel to reach the engine's query group", || {
+                !executor.cancelled.lock().unwrap().is_empty()
+            });
+            executor.cancelled.lock().unwrap().clone()
+        };
+        // A normal end cancels what still runs without failing it.
+        let finished = cancelled_after(Reason::QueryFinished, None);
+        assert!(
+            matches!(finished.as_slice(), [(WEATHER_QUERY, _, true)]),
+            "{finished:?}"
+        );
+        let failed = cancelled_after(Reason::InternalError, Some("a scan failed on cn3"));
+        assert!(
+            matches!(failed.as_slice(), [(WEATHER_QUERY, reason, false)]
+                if reason.contains("a scan failed on cn3")),
+            "{failed:?}"
         );
     }
 

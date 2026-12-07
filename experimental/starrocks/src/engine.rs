@@ -26,7 +26,7 @@ use starrocks_plan_translator::{StreamInputSchema, TranslatedPlan};
 use tracing::{info, warn};
 
 use crate::fragment_executor::{
-    ExchangeEdges, ExchangeRouting, FragmentExecutor, FragmentResult, FragmentRun,
+    ExchangeEdges, ExchangeRouting, FragmentExecutor, FragmentResult, FragmentRun, QueryGroup,
 };
 use crate::result_store::FragmentInstanceId;
 use crate::running_query::RunningQuery;
@@ -41,6 +41,8 @@ struct ExecuteRequest {
     query: Option<FragmentInstanceId>,
     /// Exchange mode: the fragment's edges on the engine's exchange.
     exchange: Option<ExchangeEdges>,
+    /// Exchange mode: the engine's query group the run joins.
+    group: Option<QueryGroup>,
     /// Channel the result (or a flattened error) is sent back on.
     respond: Sender<Result<Option<FragmentResult>, String>>,
 }
@@ -48,6 +50,12 @@ struct ExecuteRequest {
 /// One request to the engine thread, the only one that touches the context.
 enum EngineRequest {
     Run(ExecuteRequest),
+    /// Stop the engine's query group `query`. Nobody waits for it.
+    CancelQuery {
+        query: u64,
+        reason: String,
+        normal_end: bool,
+    },
     /// Fail exchange query `query` on every worker. Nobody waits for it.
     AbortExchangeQuery {
         query: u64,
@@ -133,6 +141,7 @@ fn engine_thread(
     ready: Sender<Result<(), String>>,
     running: Arc<RunningQuery>,
 ) {
+    let on_exchange = matches!(transport, EngineTransport::Exchange { .. });
     let context = match build_context(config, transport) {
         Ok(context) => {
             // A send error means the caller is already gone; nothing to serve.
@@ -148,23 +157,26 @@ fn engine_thread(
     };
     info!("sirius-engine thread ready");
     // The scope joins the runs still on worker threads before the context drops.
-    std::thread::scope(|workers| serve(&context, workers, &requests, &running));
+    std::thread::scope(|workers| serve(&context, workers, &requests, &running, on_exchange));
     info!("sirius-engine thread shutting down");
 }
 
-/// Serves `requests` until the handle (and its sender) is dropped. A fragment with edges on the
-/// engine's exchange is built here and run on a thread of `workers`; everything else runs here,
-/// one request at a time.
+/// Serves `requests` until the handle (and its sender) is dropped. `on_exchange` (exchange mode):
+/// every fragment is built and started here and waited for on a thread of `workers`, so this
+/// thread never waits for admission behind a query group whose next fragment it has yet to
+/// build. Otherwise a fragment runs here, one request at a time.
 fn serve<'scope, 'ctx: 'scope>(
     context: &'ctx SiriusContext,
     workers: &'scope std::thread::Scope<'scope, '_>,
     requests: &Receiver<EngineRequest>,
     running: &'scope RunningQuery,
+    on_exchange: bool,
 ) {
     while let Ok(request) = requests.recv() {
         match request {
             EngineRequest::Run(mut request) => {
-                if let Some(edges) = request.exchange.take() {
+                let edges = request.exchange.take();
+                if on_exchange || edges.is_some() {
                     run_on_worker(context, workers, running, request, edges);
                     continue;
                 }
@@ -183,6 +195,15 @@ fn serve<'scope, 'ctx: 'scope>(
                 // Ignore a send error: the waiting fragment may have been dropped/cancelled.
                 let _ = request.respond.send(result);
             }
+            EngineRequest::CancelQuery {
+                query,
+                reason,
+                normal_end,
+            } => {
+                if let Err(err) = context.cancel_query(query, &reason, normal_end) {
+                    warn!(query, error = %err, "failed to cancel a query group");
+                }
+            }
             EngineRequest::AbortExchangeQuery { query, reason } => {
                 if let Err(err) = context.abort_exchange_query(query, &reason) {
                     warn!(query, error = %err, "failed to abort a query on the exchange");
@@ -200,21 +221,29 @@ fn serve<'scope, 'ctx: 'scope>(
 /// What a run of a query purged before it started fails with.
 const PURGED: &str = "the fragment's query was purged before it ran";
 
-/// Builds `request`'s fragment on the engine thread and runs it on a thread of `workers`, which
-/// answers the request. Its edges are all on the exchange, so the run touches nothing of the
-/// engine thread's.
+/// Builds and starts `request`'s fragment on the engine thread and waits for it on a thread of
+/// `workers`, which answers the request. Its edges, if any, are all on the exchange, so the run
+/// touches nothing of the engine thread's.
 fn run_on_worker<'scope, 'ctx: 'scope>(
     context: &'ctx SiriusContext,
     workers: &'scope std::thread::Scope<'scope, '_>,
     running: &'scope RunningQuery,
     request: ExecuteRequest,
-    edges: ExchangeEdges,
+    edges: Option<ExchangeEdges>,
 ) {
     let Some(run) = running.begin(request.query) else {
         let _ = request.respond.send(Err(PURGED.to_string()));
         return;
     };
-    let fragment = match build_fragment(context, &request, &edges) {
+    // Started here, so the engine has the fragment in its query group before the next request:
+    // the start waits neither for admission nor for rows.
+    let started = build_fragment(context, &request, edges.as_ref()).and_then(|mut fragment| {
+        fragment
+            .start()
+            .map_err(|err| format!("failed to start fragment: {err}"))?;
+        Ok(fragment)
+    });
+    let fragment = match started {
         Ok(fragment) => fragment,
         Err(err) => {
             let _ = request.respond.send(Err(err));
@@ -222,12 +251,12 @@ fn run_on_worker<'scope, 'ctx: 'scope>(
         }
     };
     let respond = request.respond.clone();
-    let sends = edges.output.is_some();
+    let sends = edges.is_some_and(|edges| edges.output.is_some());
     let spawned = std::thread::Builder::new()
         .name("sirius-fragment".to_string())
         .spawn_scoped(workers, move || {
             let _run = run;
-            let _ = request.respond.send(run_built(fragment, sends));
+            let _ = request.respond.send(wait_started(fragment, sends));
         });
     if let Err(err) = spawned {
         let _ = respond.send(Err(format!("failed to spawn a fragment thread: {err}")));
@@ -239,14 +268,31 @@ fn run_on_worker<'scope, 'ctx: 'scope>(
 fn build_fragment<'ctx>(
     context: &'ctx SiriusContext,
     request: &ExecuteRequest,
-    edges: &ExchangeEdges,
+    edges: Option<&ExchangeEdges>,
 ) -> Result<sirius_ffi::Fragment<'ctx>, String> {
     let mut fragment = context
         .fragment()
         .map_err(|err| format!("failed to create fragment: {err}"))?;
+    let Some(edges) = edges else {
+        if let Some(schema) = request.stream_inputs.first() {
+            return Err(format!(
+                "stream {} is not an input on the exchange",
+                schema.node_id
+            ));
+        }
+        fragment
+            .build(&request.plan)
+            .map_err(|err| format!("failed to plan fragment: {err}"))?;
+        return Ok(fragment);
+    };
     fragment
         .set_exchange_query(edges.query)
         .map_err(|err| format!("failed to set exchange query {}: {err}", edges.query))?;
+    if let Some(group) = request.group {
+        fragment
+            .set_query_group(group.expected_members, group.timeout_ms)
+            .map_err(|err| format!("failed to set the query group {}: {err}", edges.query))?;
+    }
 
     for schema in &request.stream_inputs {
         let stream_id = u64::try_from(schema.node_id)
@@ -304,17 +350,21 @@ fn build_fragment<'ctx>(
     Ok(fragment)
 }
 
-/// Runs a built fragment and takes its rows unless it `sends` them. It touches nothing of the
-/// engine thread's but the fragment, so a worker thread can run it.
-fn run_built(
+/// Waits for a started fragment and takes its rows unless it `sends` them. It touches nothing of
+/// the engine thread's but the fragment, so a worker thread can wait for it.
+fn wait_started(
     mut fragment: sirius_ffi::Fragment<'_>,
     sends: bool,
 ) -> Result<Option<FragmentResult>, String> {
-    fragment
-        .run()
+    let completed = fragment
+        .wait()
         .map_err(|err| format!("failed to execute fragment: {err}"))?;
     if sends {
+        // Cancelled at a normal end of its query: nobody waits for what it had left to send.
         return Ok(None);
+    }
+    if !completed {
+        return Err("the fragment was cancelled when its query ended".to_string());
     }
     // `result_to_arrow` drains the Arrow stream here, returning owned batches that are safe to
     // send to, and drop on, the caller's thread.
@@ -360,6 +410,7 @@ impl FragmentExecutor for SiriusEngine {
             plan: translated,
             query: None,
             exchange: None,
+            group: None,
         })?
         .ok_or_else(|| "result fragment returned no rows".to_string())
     }
@@ -371,6 +422,7 @@ impl FragmentExecutor for SiriusEngine {
             stream_inputs: run.plan.stream_inputs.clone(),
             query: run.query,
             exchange: run.exchange,
+            group: run.group,
             respond,
         }))?;
         answer
@@ -380,6 +432,18 @@ impl FragmentExecutor for SiriusEngine {
 
     fn refuse_query(&self, query: FragmentInstanceId) {
         self.running.purge(query);
+    }
+
+    fn cancel_query(&self, query: u64, reason: &str, normal_end: bool) {
+        let reason = reason.to_string();
+        let request = EngineRequest::CancelQuery {
+            query,
+            reason,
+            normal_end,
+        };
+        if let Err(err) = self.send(request) {
+            warn!(query, error = %err, "failed to queue a query group's cancel");
+        }
     }
 
     fn abort_exchange_query(&self, query: u64, reason: &str) {
@@ -619,6 +683,7 @@ mod tests {
                 plan: &plan,
                 query: Some(query),
                 exchange: None,
+                group: None,
             })
         };
         let purged = FragmentInstanceId::from_halves(90, 0);
@@ -707,11 +772,11 @@ mod tests {
             writer.write(&batch).unwrap();
             writer.close().unwrap();
         }
-        // The receiver holds an admission permit while it waits for its sender, which needs one
-        // too. Small spaces, so the engine fits beside whatever else uses the GPU.
+        // One query at a time, the engine's default: the receiver and its sender are one query
+        // group, which holds one admission permit, so the sender runs while the receiver waits
+        // for it. Small spaces, so the engine fits beside whatever else uses the GPU.
         let config = dir.path().join("engine.yaml");
         let yaml = "sirius:
-  max_concurrent_queries: 2
   topology:
     num_gpus: 1
   space:
@@ -745,6 +810,10 @@ mod tests {
                         query: QUERY,
                         inputs,
                         output,
+                    }),
+                    group: Some(QueryGroup {
+                        expected_members: 2,
+                        timeout_ms: 60_000,
                     }),
                     respond,
                 }))

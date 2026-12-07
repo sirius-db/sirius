@@ -399,7 +399,9 @@ mod tests {
         }
         // The end-of-stream packet takes the next sequence, on every repeat poll.
         for _ in 0..2 {
-            let end = store.take_next(id, Duration::ZERO).expect("drained fragment");
+            let end = store
+                .take_next(id, Duration::ZERO)
+                .expect("drained fragment");
             assert!(end.eos);
             assert!(end.batch.is_none());
             assert_eq!(end.packet_seq, 3);
