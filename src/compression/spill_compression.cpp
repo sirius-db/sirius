@@ -25,6 +25,7 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/reduction/distinct_count.hpp>
@@ -198,6 +199,11 @@ constexpr char const* kBitpackPlan =
   "input -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kDictionaryPlan =
   "input -> dictionary -> keys_offsets, keys_chars, indices\n"
+  "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+/// kDictionaryPlan for a column known to hold few distinct values, whose encode skips the
+/// distinct-count check that guards a dictionary against high-cardinality input.
+constexpr char const* kDictionaryLowcardPlan =
+  "input -> dictionary_lowcard -> keys_offsets, keys_chars, indices\n"
   "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
 constexpr char const* kStringSplitPlan =
   "input -> str_split -> offsets, chars\n"
@@ -444,10 +450,18 @@ std::int64_t string_bytes(cudf::column_view const& column, ::cuda::stream_ref st
                                                      : span(offsets.head<std::int32_t>());
 }
 
+/// Whether @p column is dictionary-encoded strings, which a dictionary plan takes as they are.
+bool is_string_dictionary(cudf::column_view const& column)
+{
+  return column.type().id() == cudf::type_id::DICTIONARY32 &&
+         cudf::dictionary_column_view(column).keys().type().id() == cudf::type_id::STRING;
+}
+
 /// Whether default_plan stores @p column as is, which its type and size alone decide.
 bool always_stored(cudf::column_view const& column)
 {
   if (column.type().id() == cudf::type_id::STRING) { return column.size() < kMinDictionaryRows; }
+  if (is_string_dictionary(column)) { return false; }
   return !cudf::is_fixed_width(column.type()) ||
          static_cast<std::size_t>(column.size()) * cudf::size_of(column.type()) >
            kMaxBitpackColumnBytes;
@@ -456,6 +470,7 @@ bool always_stored(cudf::column_view const& column)
 std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref stream, plan_use use)
 {
   if (always_stored(column)) { return kStoredPlan; }
+  if (is_string_dictionary(column)) { return kDictionaryPlan; }
   if (column.type().id() == cudf::type_id::STRING) {
     // A prefix is a cheap and, for batches built from scans and joins, representative
     // sample; a wrong guess costs ratio, never correctness.
@@ -485,6 +500,18 @@ std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref str
   return kBitpackPlan;
 }
 
+/// The plan the cache keeps for a column @p plan encoded to @p encoded.
+std::string plan_to_reuse(std::string const& plan, simpatico::compressed_column const& encoded)
+{
+  if (plan != kDictionaryPlan || encoded.plan_tree == nullptr) { return plan; }
+  // The keys are exact where the plan's sample was not, so they decide whether the same
+  // column of the next batches may skip the dictionary's distinct-count check.
+  auto const keys = simpatico::probe_column(*encoded.plan_tree).dictionary_key_count;
+  return keys.has_value() && static_cast<double>(*keys) <= kMaxDictionaryDistinctFraction *
+                                                             static_cast<double>(encoded.num_rows)
+           ? kDictionaryLowcardPlan
+           : plan;
+}
 }  // namespace
 
 std::string default_spill_plan(cudf::column_view const& column, ::cuda::stream_ref stream)
@@ -554,7 +581,7 @@ exec::static_thread_pool& column_encode_pool()
   return stream.view();
 }
 
-/// Device bytes @p column holds. Synchronizes @p stream for a string column.
+/// Device bytes @p column holds. Synchronizes @p stream for a column of strings.
 std::size_t column_device_bytes(cudf::column_view const& column, ::cuda::stream_ref stream)
 {
   auto const rows = static_cast<std::size_t>(column.size());
@@ -567,6 +594,11 @@ std::size_t column_device_bytes(cudf::column_view const& column, ::cuda::stream_
            static_cast<std::size_t>(compression::string_bytes(column, stream));
   }
   if (cudf::is_fixed_width(column.type())) { return bytes + rows * cudf::size_of(column.type()); }
+  if (column.type().id() == cudf::type_id::DICTIONARY32) {
+    cudf::dictionary_column_view const dictionary(column);
+    return bytes + rows * cudf::size_of(dictionary.indices().type()) +
+           column_device_bytes(dictionary.keys(), stream);
+  }
   return bytes;
 }
 
@@ -669,7 +701,8 @@ std::vector<simpatico::compressed_column> encode_columns_on_workers(
             if (reused) {
               compression::plan_cache().reused(*schema, i, ratio);
             } else {
-              compression::plan_cache().chosen(*schema, i, plans[i], ratio);
+              compression::plan_cache().chosen(
+                *schema, i, compression::plan_to_reuse(plans[i], encoded[i]), ratio);
             }
           }
           if (stage != nullptr) {

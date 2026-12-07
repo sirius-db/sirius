@@ -23,6 +23,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/hashing.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
@@ -1100,4 +1101,60 @@ TEST_CASE("spill compression: a reused plan that compresses poorly is chosen afr
   auto const reused = spill(noise);
   auto const chosen = spill(noise);
   CHECK(chosen < reused);
+}
+
+TEST_CASE("spill compression: dictionary columns spill as dictionaries", "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto stream = utils::default_stream();
+  auto mr     = utils::get_resource_ref(*env().gpu);
+
+  constexpr std::size_t rows = 200'000;
+  std::vector<std::string> modes(rows), flags(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    modes[i] = "MODE_" + std::to_string(i * 7 % 53);
+    flags[i] = (i % 3 == 0) ? "RETURNED" : (i % 3 == 1 ? "NONE" : "DELIVER IN PERSON");
+  }
+  auto make_batch = [&] {
+    auto strings = utils::make_string_column(modes, stream, mr);
+    null_every_seventh(*strings, stream);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(
+      cudf::dictionary::encode(strings->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr));
+    columns.push_back(utils::make_string_column(flags, stream, mr));
+    return gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+  };
+  auto decoded_digest = [&](cucascade::data_batch& batch) {
+    auto ro    = batch.to_read_only();
+    auto view  = ro.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
+    auto modes = cudf::dictionary::decode(view.column(0), stream, mr);
+    CHECK(view.column(0).type().id() == cudf::type_id::DICTIONARY32);
+    return digest(cudf::table_view{{modes->view(), view.column(1)}});
+  };
+
+  {
+    auto batch = make_batch();
+    auto plan =
+      sirius::compression::default_spill_plan(batch->to_read_only()
+                                                .get_data()
+                                                ->cast<cucascade::gpu_table_representation>()
+                                                .get_table_view()
+                                                .column(0),
+                                              stream);
+    CHECK(plan.find("input -> dictionary ->") != std::string::npos);
+  }
+  // The first batch's flags take the dictionary with its cardinality check; with only three
+  // keys, the second takes the cached dictionary_lowcard plan.
+  for (int round = 0; round < 2; ++round) {
+    auto batch                     = make_batch();
+    auto const expected            = decoded_digest(*batch);
+    std::size_t const device_bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+    move_to(batch, env().host);
+    REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+    CHECK(batch->to_read_only().get_data()->get_size_in_bytes() < device_bytes);
+    move_to(batch, env().gpu);
+    REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
+    CHECK(decoded_digest(*batch) == expected);
+  }
 }
