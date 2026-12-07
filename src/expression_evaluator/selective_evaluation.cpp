@@ -132,8 +132,9 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_on_selected_rows(
   // A child evaluator keeps this evaluator's AST tree, temporaries and caches, which describe the
   // full input, intact. Its evaluate() also restores the declared type of @p expr.
   expression_evaluator child(
-    &expr, _mr, _stream, _policy, _min_ast_size, _like_swar_fastpath, _like_cache);
+    &expr, _mr, _stream, _policy, _min_ast_size, _like_swar_fastpath, _expression_caches);
   child._in_selective_pass = true;
+  child._short_circuit     = predicate;
   // Fold the child's counters even when it raises, so tests also see the work of failed passes.
   struct fold_counters {
     expression_evaluator& parent;
@@ -145,9 +146,14 @@ std::unique_ptr<cudf::column> expression_evaluator::evaluate_on_selected_rows(
       parent._selective_evaluation_count += child._selective_evaluation_count;
       parent._restored_reference_cast_count += child._restored_reference_cast_count;
       parent._narrow_domain_comparison_count += child._narrow_domain_comparison_count;
+      parent._materialization_boundary_count += child._materialization_boundary_count;
     }
   } const fold{*this, child};
-  return cast_to_type(std::move(child.evaluate_roots(input, predicate)->release()[0]), type);
+  // The child has no Poison Scope: every row it sees is one DuckDB evaluates, so Overflow Poison
+  // raises there.
+  auto const position =
+    predicate ? nvrtc::operand_position::condition : nvrtc::operand_position::value;
+  return cast_to_type(std::move(child.evaluate_roots(input, position)->release()[0]), type);
 }
 
 std::unique_ptr<cudf::column> expression_evaluator::evaluate_mask_on_selected_rows(

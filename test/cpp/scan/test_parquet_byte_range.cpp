@@ -15,6 +15,8 @@
  */
 
 // test
+#include "cudf/parquet_metadata_compat.hpp"
+
 #include <catch.hpp>
 
 // sirius
@@ -249,7 +251,7 @@ TEST_CASE("real footer: rule agrees with cudf's byte-range filter on the test li
   cudf::io::parquet_reader_options options;
   cudf::io::parquet::experimental::hybrid_scan_reader reader(
     cudf::host_span<uint8_t const>(footer->data(), footer->size()), options);
-  auto const metadata = reader.parquet_metadata();
+  auto const metadata = sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
   REQUIRE(!metadata.row_groups.empty());
   auto const file_size = std::uint64_t(fs::file_size(path));
 

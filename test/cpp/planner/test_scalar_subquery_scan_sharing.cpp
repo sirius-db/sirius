@@ -555,6 +555,8 @@ TEST_CASE_METHOD(scan_sharing_fixture,
                  "[scan_sharing][plan]")
 {
   std::string const query{sirius::test::kTpchQ22};
+  // Equal join sharing rewrites Q22's MARK join, so it would change the plan with this rewrite off.
+  sirius::test::scoped_sirius_setting no_equal_joins{*con, "enable_equal_join_sharing", false};
   auto const shares = [&] {
     return sirius::test::get_transparent_execution_stats(*con).scalar_subquery_scan_shares;
   };

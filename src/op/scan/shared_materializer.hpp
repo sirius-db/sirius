@@ -132,7 +132,7 @@ struct materializer_inputs {
   bool needs_lineage = false;
   expression_query_policy expression_policy;
   bool like_swar_fastpath = false;
-  std::shared_ptr<like_multiliteral_cache const> like_cache;
+  std::shared_ptr<expression_query_caches const> expression_caches;
   // The pipeline may defer residual/projection for late materialization. Both
   // entries still validate the same decode facts and immutable bindings.
   materialization_phase phase = materialization_phase::complete;
@@ -143,7 +143,7 @@ struct materializer_inputs {
 struct semantic_options {
   expression_query_policy policy;
   bool like_swar_fastpath = false;
-  std::shared_ptr<like_multiliteral_cache const> like_cache;
+  std::shared_ptr<expression_query_caches const> expression_caches;
   std::vector<cudf::size_type> filter_projection;
   std::unique_ptr<cudf::column>* survivors = nullptr;
   std::span<std::size_t const> elided;

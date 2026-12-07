@@ -1,9 +1,29 @@
 set_target_properties(sirius_objects PROPERTIES POSITION_INDEPENDENT_CODE ON
                                                 CXX_VISIBILITY_PRESET hidden)
+# Only the sources that include this header recompile when the option changes.
 if(SIRIUS_DISTRIBUTION_DEFAULTS)
-  target_compile_definitions(sirius_objects
-                             PRIVATE SIRIUS_DISTRIBUTION_DEFAULTS)
+  set(SIRIUS_DISTRIBUTION_DEFAULTS_VALUE true)
+else()
+  set(SIRIUS_DISTRIBUTION_DEFAULTS_VALUE false)
 endif()
+file(
+  CONFIGURE
+  OUTPUT
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/distribution_defaults.hpp"
+  CONTENT
+  [=[
+#pragma once
+
+namespace sirius {
+
+/// Whether this is a released extension build (SIRIUS_DISTRIBUTION_DEFAULTS).
+inline constexpr bool distribution_defaults = @SIRIUS_DISTRIBUTION_DEFAULTS_VALUE@;
+
+}  // namespace sirius
+]=]
+  @ONLY)
+target_include_directories(sirius_objects
+                           PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(SIRIUS_DEVELOPER_MODE)
   target_compile_definitions(sirius_objects PRIVATE SIRIUS_DEVELOPER_MODE)
 endif()

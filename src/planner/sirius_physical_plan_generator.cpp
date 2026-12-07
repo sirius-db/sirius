@@ -85,6 +85,7 @@
 #include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
+#include "planner/sirius_plan_sort_exchange.hpp"
 #include "planner/sirius_plan_window.hpp"
 #include "planner/substrait_scan_ranges.hpp"
 #include "scan_manager/preparation_ledger.hpp"
@@ -336,6 +337,27 @@ void populate_parquet_schema(sirius::op::scan::parquet_ingestible_table_info& ou
   }
 }
 
+//! The size the bound file list holds for each of @p paths: a glob lists a file with the size
+//! its directory entry had. Empty when the list is not @p paths, file by file; nullopt for a
+//! file listed without a size.
+std::vector<std::optional<std::uint64_t>> listed_file_bytes(duckdb::FunctionData const* bind_data,
+                                                            std::vector<std::string> const& paths)
+{
+  auto const* multi_file_bind = dynamic_cast<duckdb::MultiFileBindData const*>(bind_data);
+  if (multi_file_bind == nullptr || !multi_file_bind->file_list) { return {}; }
+  auto const files = multi_file_bind->file_list->GetAllFiles();
+  if (files.size() != paths.size()) { return {}; }
+  std::vector<std::optional<std::uint64_t>> bytes(files.size());
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    if (files[i].path != paths[i]) { return {}; }
+    duckdb::idx_t size = 0;
+    if (files[i].extended_info && files[i].extended_info->TryGetOption("file_size", size)) {
+      bytes[i] = size;
+    }
+  }
+  return bytes;
+}
+
 void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info& out,
                                  sirius::op::sirius_physical_table_scan& scan_op,
                                  const sirius::operator_params& op_params,
@@ -362,7 +384,10 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       throw std::runtime_error(
         "[sirius_physical_plan_generator::build_parquet_table_info] No input files to scan");
     }
-    assign_files_to_rank(*info, std::move(resolved_file_paths), op_params);
+    auto const listed_bytes = op_params.distributed()
+                                ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
+                                : std::vector<std::optional<std::uint64_t>>{};
+    assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
   }
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
@@ -1670,72 +1695,21 @@ void wrap_top_n(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot)
 }
 
 //! Replace an ORDER_BY slot with `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE →
-//! ORDER_BY → original_input`. Destructive: ORDER_BY's
-//! `projections`/`types` are overwritten with the identity over the input's types so every
-//! column stays visible to SORT_SAMPLE / SORT_PARTITION; a non-identity original projection is
-//! restored on MERGE_SORT via `set_final_projections`. SORT_KEY_SAMPLE is a sink and ORDER_BY
-//! under it is not, so both run in one pipeline; SORT_SAMPLE is a non-sink, so it lands in
-//! `operators[]` of the SORT_PARTITION pipeline (3 pipelines). SORT_KEY_SAMPLE keeps key rows of
-//! each sorted batch in a store that SORT_SAMPLE picks the range boundaries from.
+//! ORDER_BY → original_input`, built by `build_sort_exchange` with every sort key used for the
+//! range boundaries.
 void wrap_order_by(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot,
                    const sirius::operator_params& op_params)
 {
   wrap_above(slot, [&](duckdb::unique_ptr<sirius::op::sirius_physical_operator> order_op) {
-    auto* order_ptr = &order_op->Cast<sirius::op::sirius_physical_order>();
-    if (order_ptr->children.empty()) {
+    if (order_op->children.empty()) {
       throw std::runtime_error(
         "[sirius_physical_plan_generator::wrap_order_by] ORDER_BY has no child input");
     }
-
-    auto original_projections = order_ptr->projections;
-    auto const& child_types   = order_ptr->children[0]->types;
-
-    duckdb::vector<std::size_t> identity_proj;
-    identity_proj.reserve(child_types.size());
-    for (std::size_t col_idx = 0; col_idx < child_types.size(); col_idx++) {
-      identity_proj.push_back(col_idx);
-    }
-    order_ptr->projections = std::move(identity_proj);
-    order_ptr->types       = child_types;
-
-    auto sample = duckdb::make_uniq<sirius::op::sirius_physical_sort_sample>(
-      order_ptr,
-      op_params.sort_sample_bytes,
-      op_params.max_sort_partition_bytes,
-      op_params.max_sort_partition_memory_fraction);
-    sample->set_split_equal_keys(true);
-    auto* sample_ptr = sample.get();
-    auto key_sample  = duckdb::make_uniq<sirius::op::sirius_physical_sort_key_sample>(
-      order_ptr, sample_ptr->key_sample());
-    key_sample->children.push_back(std::move(order_op));
-    sample->children.push_back(std::move(key_sample));
-
-    auto partition = duckdb::make_uniq<sirius::op::sirius_physical_sort_partition>(order_ptr);
-    partition->set_sample_op(sample_ptr);
-    partition->children.push_back(std::move(sample));
-
-    auto merge = duckdb::make_uniq<sirius::op::sirius_physical_merge_sort>(order_ptr);
-
-    bool is_identity = (original_projections.size() == order_ptr->types.size());
-    if (is_identity) {
-      for (std::size_t i = 0; i < original_projections.size(); i++) {
-        if (original_projections[i] != i) {
-          is_identity = false;
-          break;
-        }
-      }
-    }
-    if (!is_identity) {
-      duckdb::vector<sirius::logical_type> output_types;
-      output_types.reserve(original_projections.size());
-      for (auto idx : original_projections) {
-        output_types.push_back(order_ptr->types[idx]);
-      }
-      merge->set_final_projections(std::move(original_projections), std::move(output_types));
-    }
-
-    merge->children.push_back(std::move(partition));
-    return merge;
+    // Rows equal on the full sort key are interchangeable, so they may be split across ranges.
+    return sirius::planner::build_sort_exchange(
+      duckdb::unique_ptr_cast<sirius::op::sirius_physical_operator,
+                              sirius::op::sirius_physical_order>(std::move(order_op)),
+      sirius::planner::sort_exchange_options::from(op_params, sirius::op::split_equal_keys::yes));
   });
 }
 
@@ -2002,10 +1976,21 @@ void insert_gpu_pipeline_operators_recursive(
       auto const& window = slot->Cast<sirius::op::sirius_physical_window>();
       std::vector<duckdb::idx_t> keys(window.partition_columns().begin(),
                                       window.partition_columns().end());
-      slot->children[0] = build_window_exchange(std::move(slot->children[0]),
-                                                keys,
-                                                slot->estimated_cardinality,
-                                                op_params.hash_partition_bytes);
+      if (window.input_exchange() == sirius::op::window_exchange::sorted) {
+        slot->children[0] = sirius::planner::build_window_sort_exchange(
+          std::move(slot->children[0]),
+          keys,
+          window.order(),
+          slot->estimated_cardinality,
+          // A window partition must stay whole in one range.
+          sirius::planner::sort_exchange_options::from(op_params,
+                                                       sirius::op::split_equal_keys::no));
+      } else {
+        slot->children[0] = build_window_exchange(std::move(slot->children[0]),
+                                                  keys,
+                                                  slot->estimated_cardinality,
+                                                  op_params.hash_partition_bytes);
+      }
       break;
     }
     case sirius::op::SiriusPhysicalOperatorType::HASH_GROUP_BY:
@@ -2448,18 +2433,20 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       sirius_ctx->physical_counters()->after_lowering_for_testing)
     sirius_ctx->physical_counters()->after_lowering_for_testing();
   if (op_params.distributed()) {
-    // The scans above took this rank's share; without the exchanges each rank's answer is partial.
+    // The scans above took this worker's share; without the exchanges each worker's answer is
+    // partial.
     if (!sirius_ctx) {
       throw sirius::internal_exception(
         "distributed execution: sirius_exchange_peers set on a connection without Sirius state");
     }
     auto* gpu = sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
-    sirius::planner::distribute_plan(plan,
-                                     sirius_ctx->get_exchange_service(op_params),
-                                     *gpu,
-                                     sirius_ctx->next_distributed_query(context),
-                                     sirius_ctx->get_query_lifecycle_registry(),
-                                     op_params.distributed_sort_sample_bytes());
+    sirius::planner::distribute_plan(
+      plan,
+      sirius_ctx->get_exchange_service(op_params),
+      *gpu,
+      sirius_ctx->next_distributed_query(context, op_params.distributed_query_id),
+      sirius_ctx->get_query_lifecycle_registry(),
+      op_params.distributed_sort_sample_bytes());
   }
 }
 

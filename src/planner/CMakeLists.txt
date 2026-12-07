@@ -5,6 +5,7 @@ target_sources(
           decimal_sum_input_bounds.cpp
           delim_cte_proof.cpp
           delim_cte_rewrites.cpp
+          equal_join_sharing.cpp
           late_mat_plan_pass.cpp
           dynamic_filter/build_filter_evidence.cpp
           dynamic_filter/build_key_domain.cpp
@@ -46,5 +47,6 @@ target_sources(
           sirius_plan_scalar_subquery_scan_sharing.cpp
           sirius_plan_cte_ref.cpp
           sirius_plan_set_operation.cpp
+          sirius_plan_sort_exchange.cpp
           sirius_plan_top_n.cpp
           sirius_plan_window.cpp)

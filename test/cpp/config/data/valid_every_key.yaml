@@ -191,6 +191,7 @@ sirius:
     enable_dictionary_carrier: true
     enable_dense_count_join: false
     enable_delim_aggregate_reuse: false
+    enable_equal_join_sharing: false
     pin_table_prove_unique_keys: false
     pin_table_unique_exact_max_bytes: 256MiB
     enable_exists_minmax_rewrite: false

@@ -19,6 +19,7 @@
 #include "config/user_config.hpp"
 #include "config/yaml.hpp"
 #include "config/yaml_cpp.hpp"
+#include "distribution_defaults.hpp"
 #include "exec/config.hpp"
 #include "exec/thread_defaults.hpp"
 #include "exec/thread_util.hpp"
@@ -88,11 +89,8 @@ uint64_t derived_default_batch_size()
 
 }  // namespace config
 
-#ifdef SIRIUS_DISTRIBUTION_DEFAULTS
-bool const telemetry_config::default_enable_quent = false;
-#else
-bool const telemetry_config::default_enable_quent = true;
-#endif
+bool const telemetry_config::default_enable_quent       = !distribution_defaults;
+bool const distributed_config::default_register_options = !distribution_defaults;
 
 namespace {
 
@@ -192,7 +190,8 @@ static std::optional<std::string> rest_fan_out_error(scan_manager::scan_manager_
 namespace {
 
 struct topology {
-  /// 0 = auto: use every GPU visible to topology discovery (CUDA_VISIBLE_DEVICES-aware).
+  /// 0 (`num_gpus: all`, the default): every GPU visible to topology discovery
+  /// (CUDA_VISIBLE_DEVICES-aware).
   std::variant<size_t, std::vector<int>> num_gpus_or_gpu_ids{size_t{0}};
   /// 0 = all active GPUs per query (default). Positive value limits each query to the first
   /// N entries of the sorted active-GPU list, reserving the rest for future concurrent queries.
@@ -706,6 +705,7 @@ try {
   ops.enable_dictionary_carrier                = op.enable_dictionary_carrier.get();
   ops.enable_dense_count_join                  = op.enable_dense_count_join.get();
   ops.enable_delim_aggregate_reuse             = op.enable_delim_aggregate_reuse.get();
+  ops.enable_equal_join_sharing                = op.enable_equal_join_sharing.get();
   ops.prove_unique_keys                        = op.pin_table_prove_unique_keys.get();
   ops.unique_exact_max_bytes                   = op.pin_table_unique_exact_max_bytes.get().count();
   ops.iceberg_equality_key_bounds_max_bytes =
@@ -1255,13 +1255,14 @@ void sirius_config::reserve_rest_reactor_cpus()
   if (_scan_manager_config.startup_cpus.empty())
     _scan_manager_config.startup_cpus = cucascade::memory::discover_cpu_constraints().allowed_cpus;
   auto const& allowed = _scan_manager_config.startup_cpus;
-  // Explicit pool affinity may narrow the rank boundary, never expand it.
+  // Explicit pool affinity may narrow the process boundary, never expand it.
   for (auto* pool : pools) {
     auto cpus = pool->cpu_affinity_list.empty()
                   ? allowed
                   : cucascade::memory::intersect_cpu_affinity(pool->cpu_affinity_list, allowed);
     if (cpus.empty())
-      throw configuration_input_error("thread pool affinity has no CPUs within the rank boundary");
+      throw configuration_input_error(
+        "thread pool affinity has no CPUs within the process boundary");
     pool->cpu_affinity_list = std::move(cpus);
   }
   if (!_scan_manager_config.reserve_rest_reactor_cpus) {

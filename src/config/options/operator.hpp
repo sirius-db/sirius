@@ -137,7 +137,7 @@ struct operator_options : block_base<operator_options> {
       .mark_production()
       .describe("target output size of each cross product task")
       .build();
-  /// 0 = all the sorted input; one scan batch for a sort whose rows are exchanged between ranks.
+  /// 0 = all the sorted input; one scan batch for a sort whose rows are exchanged between workers.
   config_option<ubytes> sort_sample_bytes =
     option<ubytes>("sort_sample_bytes")
       .fallback(ubytes(defaults().sort_sample_bytes))
@@ -240,6 +240,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_delim_aggregate_reuse)
       .describe("compute decorrelated subquery aggregates from delim CTE rows")
       .build();
+  config_option<bool> enable_equal_join_sharing =
+    option<bool>("enable_equal_join_sharing")
+      .fallback(defaults().enable_equal_join_sharing)
+      .describe("compute two equal joins under one operator once")
+      .build();
   config_option<bool> pin_table_prove_unique_keys =
     option<bool>("pin_table_prove_unique_keys")
       .fallback(defaults().prove_unique_keys)
@@ -310,7 +315,7 @@ struct operator_options : block_base<operator_options> {
   config_option<ubytes> admission_bytes_per_gpu =
     option<ubytes>("admission_bytes_per_gpu")
       .fallback(ubytes(defaults().admission_bytes_per_gpu))
-      .describe("target projected scan bytes per GPU at admission")
+      .describe("target projected input bytes per GPU at admission")
       .build();
   config_option<ubytes> avg_variable_column_bytes =
     option<ubytes>("avg_variable_column_bytes")
@@ -378,6 +383,7 @@ struct operator_options : block_base<operator_options> {
       enable_dictionary_carrier,
       enable_dense_count_join,
       enable_delim_aggregate_reuse,
+      enable_equal_join_sharing,
       pin_table_prove_unique_keys,
       pin_table_unique_exact_max_bytes,
       iceberg_equality_key_bounds_max_bytes,

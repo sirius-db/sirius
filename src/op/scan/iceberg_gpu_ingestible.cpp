@@ -615,7 +615,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
   const cucascade::memory::memory_space& mem_space,
   ::cuda::stream_ref stream,
   bool like_swar_fastpath,
-  std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+  std::shared_ptr<const sirius::expression_query_caches> expression_caches,
   expression_query_policy policy,
   scan_execution_context execution)
 {
@@ -688,7 +688,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
                                                   mem_space,
                                                   stream,
                                                   like_swar_fastpath,
-                                                  std::move(like_cache),
+                                                  std::move(expression_caches),
                                                   policy,
                                                   requirements,
                                                   std::move(visibility_owners),

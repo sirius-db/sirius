@@ -135,6 +135,7 @@ struct reuse {
 /// outer rows must flatten into S' x P with
 ///  - every leaf of S matching exactly one scan of the same source (a view, or a CTE) in S', and
 ///    no others in S',
+///  - no leaf of S' carrying an optional filter its leaf of S lacks (`optional_filters_covered`),
 ///  - the predicates over S' alone equal to S's (so S' and S hold the same rows),
 ///  - every predicate across S' and P reading S' only through a' (the image of a),
 ///  - the key column a', or a column of P that a predicate equates with a'.
@@ -164,6 +165,12 @@ std::optional<reuse> match_aggregate(duckdb::ClientContext& context,
   // Each subquery scan to the one scan of its source among the outer rows.
   auto const map = image_of(context, sub, rows, *keys.leaf);
   if (!map) { return std::nullopt; }
+  // The outer rows supply the aggregate's rows, so they may lack none the subquery needs.
+  for (std::size_t i = 0; i < sub.leaves.size(); ++i) {
+    if (i != *keys.leaf && !optional_filters_covered(rows, *map->image[i], sub, i)) {
+      return std::nullopt;
+    }
+  }
   auto const& in_image = map->in_image;
   auto const onto_rows = [&](unique_ptr<Expression> expression) {
     return onto_image(std::move(expression), *map);

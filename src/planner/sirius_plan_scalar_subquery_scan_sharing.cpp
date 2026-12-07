@@ -239,11 +239,13 @@ std::optional<shareable_subquery> match_shareable_subquery(duckdb::ClientContext
                         *aggregate->children[0]) != 1) {
       continue;
     }
-    // A hint on the outer scan is an outer-side condition like any other, so it must pair with an
-    // equal hint on the subquery's scan or the rewrite declines: the scan of the shared rows
-    // carries only hints the subquery's scan carries too.
+    // A hint on the outer scan may skip rows the subquery needs, so it must be one of the
+    // subquery scan's hints or the rewrite declines: the scan of the shared rows carries only hints
+    // the subquery's scan carries too. A hint only the subquery's scan carries skips only rows it
+    // does not need, so the shared rows may keep them.
     // The shared rows ignore `LogicalGet::dynamic_filters` from DuckDB's join filter pushdown: safe
     // while Sirius never reads them and its runtime filters enter only `__duckdb_delim_N` CTEs.
+    if (!optional_filters_covered(*outer, 0, *sub, 0)) { continue; }
     auto const paired = match_predicates(outer->predicates, sub->predicates);
     if (!paired) { continue; }
 

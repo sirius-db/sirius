@@ -17,7 +17,7 @@
 #pragma once
 
 #include "exchange/transport.hpp"
-#include "op/cross_rank_sort_boundaries.hpp"
+#include "op/cross_worker_sort_boundaries.hpp"
 
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -43,30 +43,31 @@ class exchange_service;
 namespace sirius::op {
 
 /**
- * @brief A SORT_SAMPLE's boundaries on one rank of a range exchange, from every rank's sample.
+ * @brief A SORT_SAMPLE's boundaries on one worker of a range exchange, from every worker's sample.
  *
- * Every rank shares an evenly spaced summary of its sample, and merges all of them in rank order,
- * so every rank holds the same global sample. From it each derives the same world size minus one
- * boundaries for the range exchange after the SORT_SAMPLE, and its own partition boundaries from
- * the part of the sample inside its range. Every rank takes part, one with no input included.
+ * Every worker shares an evenly spaced summary of its sample, and merges all of them in worker
+ * order, so every worker holds the same global sample. From it each derives the same world size
+ * minus one boundaries for the range exchange after the SORT_SAMPLE, and its own partition
+ * boundaries from the part of the sample inside its range. Every worker takes part, one with no
+ * input included.
  *
  * distribute_plan() sets it on the plan's SORT_SAMPLE.
  */
-class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
+class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
  public:
-  //! Rows of each rank's sample summary, at most, unless its partitions need more.
+  //! Rows of each worker's sample summary, at most, unless its partitions need more.
   static constexpr std::size_t distributed_summary_rows = 1024;
-  //! Sample rows each of a rank's partitions gets from the global sample.
+  //! Sample rows each of a worker's partitions gets from the global sample.
   static constexpr std::size_t summary_rows_per_partition = 32;
-  //! all_gather's default: the sort cannot go on without every rank's sample.
+  //! all_gather's default: the sort cannot go on without every worker's sample.
   static constexpr std::chrono::milliseconds default_timeout{std::chrono::minutes{10}};
 
   /**
-   * @param stream The all-gather's stream id, the same on every rank.
+   * @param stream The all-gather's stream id, the same on every worker.
    * @param gpu Where gathered summaries are merged.
    * @param column_order The order of each sort key column.
    * @param set_exchange_boundaries Receives the range exchange's boundaries.
-   * @param timeout The query fails when a rank has not sent its sample by then.
+   * @param timeout The query fails when a worker has not sent its sample by then.
    */
   sample_all_gather_boundaries(
     std::shared_ptr<exchange::exchange_service> service,
@@ -78,7 +79,7 @@ class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
     std::chrono::milliseconds timeout = default_timeout);
 
   //! Shares the request's sample (sorted, possibly empty), then sets the range exchange's
-  //! boundaries and returns this rank's, from the global sample; this rank keeps up to
+  //! boundaries and returns this worker's, from the global sample; this worker keeps up to
   //! request.num_parts partitions.
   sort_boundaries make(request const& request, ::cuda::stream_ref stream) override;
 
@@ -88,7 +89,7 @@ class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
 
  private:
   //! What make() does after its gather: sets the range exchange's boundaries and returns this
-  //! rank's, from @p gathered.
+  //! worker's, from @p gathered.
   sort_boundaries boundaries_from(
     std::vector<std::shared_ptr<::cucascade::data_batch>> const& gathered,
     std::size_t num_parts,
@@ -106,7 +107,7 @@ class sample_all_gather_boundaries final : public cross_rank_sort_boundaries {
   //! boundary task needs it, since the peers will not gather on that stream again. Released
   //! then, since this hook lives as long as the plan. Only one boundary task runs at a time.
   std::optional<std::vector<std::shared_ptr<::cucascade::data_batch>>> _gathered;
-  //! This rank has entered the all-gather.
+  //! This worker has entered the all-gather.
   bool _gather_entered = false;
 };
 

@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "op/cross_rank_sort_boundaries.hpp"
+#include "op/cross_worker_sort_boundaries.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sort_key_sample.hpp"
@@ -38,6 +38,13 @@
 
 namespace sirius {
 namespace op {
+
+//! Whether SORT_PARTITION may split rows that equal a range boundary across ranges.
+//!
+//! A plain ORDER BY passes `yes`: a run of equal keys larger than a range is then spread over
+//! several ranges, and any split of rows equal on the full sort key is still sorted. A sort that
+//! assembles window partitions passes `no`: every row of a partition must reach one range.
+enum class split_equal_keys : uint8_t { no, yes };
 
 class sirius_physical_sort_sample : public sirius_physical_operator {
  public:
@@ -75,8 +82,10 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
 
   static constexpr const SiriusPhysicalOperatorType TYPE = SiriusPhysicalOperatorType::SORT_SAMPLE;
 
+  //! @p split has no default: every caller chooses whether equal keys may be split.
   sirius_physical_sort_sample(
     sirius_physical_order* order_by,
+    op::split_equal_keys split,
     uint64_t sort_sample_bytes           = config::DEFAULT_SORT_SAMPLE_BYTES,
     uint64_t max_partition_bytes         = 0,
     double max_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION);
@@ -85,6 +94,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     duckdb::vector<sirius::logical_type> types,
     duckdb::vector<duckdb::BoundOrderByNode> orders,
     std::size_t estimated_cardinality,
+    op::split_equal_keys split,
     uint64_t sort_sample_bytes           = config::DEFAULT_SORT_SAMPLE_BYTES,
     uint64_t max_partition_bytes         = 0,
     double max_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION);
@@ -104,6 +114,25 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   [[nodiscard]] double max_partition_memory_fraction() const noexcept
   {
     return _max_partition_memory_fraction;
+  }
+
+  /// Set the number of leading sort keys that range boundaries are sampled and compared on.
+  ///
+  /// By default all keys are used. A boundary row holds only these keys, and SORT_PARTITION
+  /// compares only these keys when it cuts a batch. The count does not change how ties are
+  /// treated: see get_partition_boundaries().
+  ///
+  /// Splitting equal keys needs boundaries on every sort key, so a shorter prefix is only valid
+  /// with split_equal_keys::no.
+  ///
+  /// @throws std::invalid_argument if @p count is zero or larger than the number of sort keys, or
+  /// smaller than it while equal keys are split.
+  void set_boundary_key_count(std::size_t count);
+
+  /// Number of leading sort keys the range boundaries are computed and compared on.
+  [[nodiscard]] std::size_t boundary_key_count() const
+  {
+    return _boundary_key_count.value_or(orders.size());
   }
 
  public:
@@ -161,8 +190,18 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   [[nodiscard]] std::size_t no_history_peak_memory_estimate(
     input_stats const& stats) const override;
 
-  //! Get the computed partition boundaries (P-1 rows, all sort keys). When splitting equal keys,
-  //! get_equal_key_fractions() gives the fraction of matching rows preceding each boundary.
+  //! Get the computed partition boundaries: P-1 rows, each holding the first
+  //! boundary_key_count() sort key columns.
+  //!
+  //! Without equal-key splitting, SORT_PARTITION cuts a batch before the first row not less than
+  //! each boundary, so rows that are equal on the boundary keys always land in the same range. A
+  //! repeated boundary could then only yield an empty range, so repeats are removed and P counts
+  //! distinct boundaries (unless removing them hits an error the task would retry on, or there
+  //! was no local sample: then the repeats stay). The first range can still be empty, when the
+  //! first boundary is the smallest key in the input.
+  //!
+  //! When splitting equal keys, get_equal_key_fractions() gives the fraction of matching rows
+  //! preceding each boundary. Repeated boundaries are then different cuts and all of them stay.
   const cudf::table& get_partition_boundaries() const { return *_partition_boundaries; }
   [[nodiscard]] std::vector<double> const& get_equal_key_fractions() const noexcept
   {
@@ -185,32 +224,24 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! The processes weight their samples by sort_sample_bytes(), so a sort left at 0 takes
   //! @p sample_bytes of input instead, unless that is 0 too.
   //! @throws std::logic_error once the boundary task has been claimed.
-  void set_cross_rank_boundaries(std::shared_ptr<cross_rank_sort_boundaries> hook,
-                                 uint64_t sample_bytes = 0)
+  void set_cross_worker_boundaries(std::shared_ptr<cross_worker_sort_boundaries> hook,
+                                   uint64_t sample_bytes = 0)
   {
     if (boundary_state() != BoundaryState::NOT_DONE) {
       throw std::logic_error(
-        "[sirius_physical_sort_sample::set_cross_rank_boundaries] the plan cannot change during "
+        "[sirius_physical_sort_sample::set_cross_worker_boundaries] the plan cannot change during "
         "execution");
     }
-    _cross_rank_boundaries = std::move(hook);
+    _cross_worker_boundaries = std::move(hook);
     if (_sort_sample_bytes == 0) { _sort_sample_bytes = sample_bytes; }
   }
-  //! Enable splitting rows equal to a boundary. Set while planning, before input is claimed.
-  void set_split_equal_keys(bool enabled)
+  //! Whether rows equal to a boundary may be split across ranges. Fixed at construction.
+  [[nodiscard]] op::split_equal_keys split_equal_keys() const noexcept { return _split_equal_keys; }
+  //! The hook set by set_cross_worker_boundaries(), or null when this operator's sample stands
+  //! alone.
+  [[nodiscard]] cross_worker_sort_boundaries* cross_worker_boundaries() const noexcept
   {
-    if (boundary_state() != BoundaryState::NOT_DONE) {
-      throw std::logic_error(
-        "[sirius_physical_sort_sample::set_split_equal_keys] the plan cannot change during "
-        "execution");
-    }
-    _split_equal_keys = enabled;
-  }
-  [[nodiscard]] bool split_equal_keys() const noexcept { return _split_equal_keys; }
-  //! The hook set by set_cross_rank_boundaries(), or null when this operator's sample stands alone.
-  [[nodiscard]] cross_rank_sort_boundaries* cross_rank_boundaries() const noexcept
-  {
-    return _cross_rank_boundaries.get();
+    return _cross_worker_boundaries.get();
   }
 
   //! With a hook the boundary task is still owed, input or not, until it has been claimed.
@@ -219,7 +250,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! get_next_task_input_data() has already claimed it (SCHEDULED) when the task creator asks.
   [[nodiscard]] bool runs_without_input() const override
   {
-    return _cross_rank_boundaries != nullptr && boundary_state() != BoundaryState::DONE;
+    return _cross_worker_boundaries != nullptr && boundary_state() != BoundaryState::DONE;
   }
 
   //! A device INT32 column holding @p indices.
@@ -293,7 +324,7 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Whether this operator's boundaries may carry equal-key fractions. A hook's never do.
   [[nodiscard]] bool equal_key_fractions_enabled() const noexcept
   {
-    return _split_equal_keys && _cross_rank_boundaries == nullptr;
+    return _split_equal_keys == op::split_equal_keys::yes && _cross_worker_boundaries == nullptr;
   }
 
   [[nodiscard]] BoundaryState boundary_state() const noexcept
@@ -307,12 +338,15 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Partition boundary rows (P-1 rows containing sort key column values)
   std::unique_ptr<cudf::table> _partition_boundaries;
   std::vector<double> _equal_key_fractions;
-  bool _split_equal_keys = false;
+  op::split_equal_keys _split_equal_keys;
 
   //! Number of partitions computed from the sample
   size_t _num_partitions = 1;
   range_sample_stats _range_stats;
   std::atomic<std::uint64_t> _input_batches{0};
+
+  //! Number of leading sort keys used for range boundaries; unset means all keys.
+  std::optional<std::size_t> _boundary_key_count;
 
   //! Boundary computation lifecycle: NOT_DONE → SCHEDULED (input claimed) → DONE.
   //! get_next_task_input_data() transitions to SCHEDULED under the task-creation lock;
@@ -329,8 +363,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! Fraction of available GPU memory per partition (from sirius_config operator_params)
   double _max_partition_memory_fraction = config::DEFAULT_MAX_SORT_PARTITION_MEMORY_FRACTION;
 
-  //! See set_cross_rank_boundaries().
-  std::shared_ptr<cross_rank_sort_boundaries> _cross_rank_boundaries;
+  //! See set_cross_worker_boundaries().
+  std::shared_ptr<cross_worker_sort_boundaries> _cross_worker_boundaries;
 };
 
 }  // namespace op

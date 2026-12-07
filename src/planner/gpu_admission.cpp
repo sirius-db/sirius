@@ -21,6 +21,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "op/sirius_physical_operator_type.hpp"
 #include "op/sirius_physical_result_collector.hpp"
+#include "op/sirius_physical_streaming_source.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
@@ -43,19 +44,37 @@
 
 namespace sirius::planner {
 
-void for_each_gpu_scan(const op::sirius_physical_operator& node,
-                       absl::FunctionRef<void(const op::sirius_physical_operator&)> visit)
+namespace {
+
+/// Visit every operator reachable from @p node whose type @p wanted accepts. The descent is
+/// the one for_each_gpu_scan documents.
+void for_each_operator_of(const op::sirius_physical_operator& node,
+                          absl::FunctionRef<bool(op::SiriusPhysicalOperatorType)> wanted,
+                          absl::FunctionRef<void(const op::sirius_physical_operator&)> visit)
 {
-  if (node.type == op::SiriusPhysicalOperatorType::GPU_SCAN) { visit(node); }
+  if (wanted(node.type)) { visit(node); }
 
   for (auto& child : node.children) {
-    if (child) { for_each_gpu_scan(*child, visit); }
+    if (child) { for_each_operator_of(*child, wanted, visit); }
   }
 
   if (node.type == op::SiriusPhysicalOperatorType::RESULT_COLLECTOR) {
     auto& rc = node.Cast<op::sirius_physical_result_collector>();
-    for_each_gpu_scan(rc.plan, visit);
+    for_each_operator_of(rc.plan, wanted, visit);
   }
+}
+
+}  // namespace
+
+void for_each_gpu_scan(const op::sirius_physical_operator& node,
+                       absl::FunctionRef<void(const op::sirius_physical_operator&)> visit)
+{
+  for_each_operator_of(
+    node,
+    [](op::SiriusPhysicalOperatorType type) {
+      return type == op::SiriusPhysicalOperatorType::GPU_SCAN;
+    },
+    visit);
 }
 
 void collect_gpu_scans(const op::sirius_physical_operator& node,
@@ -63,6 +82,18 @@ void collect_gpu_scans(const op::sirius_physical_operator& node,
 {
   for_each_gpu_scan(node,
                     [&out](const op::sirius_physical_operator& scan) { out.push_back(&scan); });
+}
+
+void collect_admission_inputs(const op::sirius_physical_operator& node,
+                              std::vector<const op::sirius_physical_operator*>& out)
+{
+  for_each_operator_of(
+    node,
+    [](op::SiriusPhysicalOperatorType type) {
+      return type == op::SiriusPhysicalOperatorType::GPU_SCAN ||
+             type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE;
+    },
+    [&out](const op::sirius_physical_operator& input) { out.push_back(&input); });
 }
 
 namespace {
@@ -293,20 +324,45 @@ std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
     return gpu_ids;
   }
 
-  std::vector<const op::sirius_physical_operator*> scans;
-  collect_gpu_scans(plan, scans);
+  std::vector<const op::sirius_physical_operator*> inputs;
+  collect_admission_inputs(plan, inputs);
   std::vector<scan_estimate> estimates;
-  estimates.reserve(scans.size());
+  estimates.reserve(inputs.size());
+  std::size_t scans                   = 0;
   std::size_t scans_with_table_rows   = 0;
   std::size_t scans_with_known_widths = 0;
+  std::size_t streams                 = 0;
+  std::size_t streams_measured        = 0;
+  std::size_t streams_with_rows       = 0;
   op::scan::scan_admission_hint const no_hint{};
-  for (auto const* scan : scans) {
+  for (auto const* input : inputs) {
+    if (input->type == op::SiriusPhysicalOperatorType::STREAMING_SOURCE) {
+      auto const& stream = input->Cast<op::sirius_physical_streaming_source>();
+      ++streams;
+      // A closed stream already holds every batch it will deliver, and each batch states its
+      // size: count those bytes instead of estimating them. That is every stream of a fragment,
+      // which runs only once its inputs are closed.
+      if (auto const held = stream.closed_input_bytes()) {
+        ++streams_measured;
+        estimates.push_back({.measured_bytes = *held});
+        continue;
+      }
+      // Still open: the declared count is all there is. A stream read has no projection or
+      // filter pushdown, so every declared column arrives.
+      if (stream.declared_rows().has_value()) { ++streams_with_rows; }
+      estimates.push_back(
+        {stream_admission_row_count(static_cast<uint64_t>(input->estimated_cardinality),
+                                    stream.declared_rows()),
+         estimate_bytes_per_row(input->types, op_params.avg_variable_column_bytes)});
+      continue;
+    }
     // The plan generator stamped each GPU scan with the table function's unfiltered row count
     // and any column widths its source could state (see scan_admission_hint). Rows never drop
     // below the planner estimate; widths only replace the configured variable-width average.
     // The hint also lists the columns the scan reads only for pushed-down filters, which it
     // decodes but does not output.
-    auto const* gpu_scan = dynamic_cast<const op::scan::sirius_gpu_scan_operator*>(scan);
+    ++scans;
+    auto const* gpu_scan = dynamic_cast<const op::scan::sirius_gpu_scan_operator*>(input);
     auto const& hint     = gpu_scan != nullptr ? gpu_scan->admission_hint() : no_hint;
     if (hint.unfiltered_rows.has_value()) { ++scans_with_table_rows; }
     if (std::ranges::any_of(hint.column_widths,
@@ -316,39 +372,58 @@ std::vector<int> admitted_gpu_ids(const op::sirius_physical_operator& plan,
       ++scans_with_known_widths;
     }
 
-    auto const rows =
-      admission_row_count(static_cast<uint64_t>(scan->estimated_cardinality), hint.unfiltered_rows);
+    auto const rows = admission_row_count(static_cast<uint64_t>(input->estimated_cardinality),
+                                          hint.unfiltered_rows);
     auto const bytes_per_row =
-      scan_bytes_per_row(scan->types, hint, op_params.avg_variable_column_bytes);
+      scan_bytes_per_row(input->types, hint, op_params.avg_variable_column_bytes);
     estimates.push_back({rows, bytes_per_row});
   }
 
-  // nullopt means at least one scan carried no usable row estimate; admit the full capped
+  // nullopt means at least one input carried no usable row estimate; admit the full capped
   // fleet rather than size the query from what is left.
   auto const total_bytes = total_scan_bytes(estimates);
-  if (!total_bytes.has_value()) { return gpu_ids; }
+  if (!total_bytes.has_value()) {
+    SIRIUS_LOG_DEBUG(
+      "[gpu_alloc] not estimated: no input, or an input without a row count, among {} scan(s) "
+      "and {} streaming source(s), {} of them closed and {} open with a declared row count -> "
+      "all {} GPU(s)",
+      scans,
+      streams,
+      streams_measured,
+      streams_with_rows,
+      n_gpus);
+    return gpu_ids;
+  }
 
   auto const k = gpu_count_for_bytes(*total_bytes, bpg, n_gpus);
+  // Named only when present, so the line keeps one format for plans without streams.
+  auto const stream_note =
+    streams == 0 ? std::string{} : " and " + std::to_string(streams) + " streaming source(s)";
   if (n_gpus > 1) {
-    SIRIUS_LOG_INFO("[gpu_alloc] estimated {} MiB over {} scan(s) -> {} of {} GPU(s)",
+    SIRIUS_LOG_INFO("[gpu_alloc] estimated {} MiB over {} scan(s){} -> {} of {} GPU(s)",
                     *total_bytes / (1024 * 1024),
-                    scans.size(),
+                    scans,
+                    stream_note,
                     k,
                     n_gpus);
   } else {
     // Nothing was decided: the same line, as a diagnostic.
-    SIRIUS_LOG_DEBUG("[gpu_alloc] estimated {} MiB over {} scan(s) -> {} of {} GPU(s)",
+    SIRIUS_LOG_DEBUG("[gpu_alloc] estimated {} MiB over {} scan(s){} -> {} of {} GPU(s)",
                      *total_bytes / (1024 * 1024),
-                     scans.size(),
+                     scans,
+                     stream_note,
                      k,
                      n_gpus);
   }
   SIRIUS_LOG_DEBUG(
     "[gpu_alloc] estimate sources: {} of {} scan(s) sized from the table's unfiltered row count, "
-    "{} with column widths from Parquet footers or table statistics",
+    "{} with column widths from Parquet footers or table statistics; {} of {} streaming "
+    "source(s) sized from the bytes they hold, the rest from their declared row count",
     scans_with_table_rows,
-    scans.size(),
-    scans_with_known_widths);
+    scans,
+    scans_with_known_widths,
+    streams_measured,
+    streams);
   if (static_cast<int>(gpu_ids.size()) > k) { gpu_ids.resize(static_cast<size_t>(k)); }
   return gpu_ids;
 }

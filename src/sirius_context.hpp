@@ -459,6 +459,8 @@ class SiriusContext : public ClientContextState {
     uint64_t partial_aggregate_pushdowns = 0;
     // Scalar aggregate subqueries computed from the outer query's scan, in captured plans.
     uint64_t scalar_subquery_scan_shares = 0;
+    // Pairs of equal joins computed once as a materialized CTE, in captured plans.
+    uint64_t equal_join_shares = 0;
     // One count per declined planning attempt, including when gpu_execution is off.
     uint64_t provider_internal_skips          = 0;
     uint64_t hidden_catalog_skips             = 0;
@@ -900,11 +902,20 @@ class SiriusContext : public ClientContextState {
     sirius::operator_params const& params);
 
   /// \brief Numbers a distributed query planned on @p context, from 1, and ties it to the
-  /// connection's execution window. Every rank runs the same statements, so the same query gets
+  /// connection's execution window. Every worker runs the same statements, so the same query gets
   /// the same number, and its exchanges the same stream ids. That holds for one statement stream
   /// only, so one connection per process runs distributed queries.
-  /// @throws sirius::invalid_input_exception when another connection already runs them.
-  [[nodiscard]] uint64_t next_distributed_query(ClientContext& context);
+  /// @param assigned Nonzero: the number to use, chosen by whoever sends every worker its
+  /// statements (`sirius_distributed_query_id`). Gaps are fine: the numbers skipped here are
+  /// retired at once, since this worker never hands them out.
+  /// @throws sirius::invalid_input_exception when another connection already runs them, or
+  /// when @p assigned does not exceed the last number used (a plan rebuilt within the statement
+  /// that numbered it).
+  [[nodiscard]] uint64_t next_distributed_query(ClientContext& context, uint64_t assigned = 0);
+
+  /// \brief Shuts the exchange down, freeing its listener port and shared-memory mirrors. For a
+  /// process about to exit; release_resources() does the same on teardown.
+  void shutdown_exchange();
 
   /// \brief @p context is closing: if it runs distributed queries, the next connection to plan
   /// one takes over, and numbering continues where it stopped.
@@ -918,7 +929,7 @@ class SiriusContext : public ClientContextState {
     std::shared_ptr<sirius::exchange::exchange_service> service);
 
   /// \brief This process's distributed session, or null until its first distributed use (a
-  /// distributed plan, or SET sirius_exchange_rank with the peers set). Once set, it stays until
+  /// distributed plan, or SET sirius_exchange_worker with the peers set). Once set, it stays until
   /// this context is destroyed.
   [[nodiscard]] sirius::exchange::distributed_session* distributed() const noexcept
   {
@@ -930,7 +941,7 @@ class SiriusContext : public ClientContextState {
   void adopt_distributed_query(ClientContext& context, uint64_t query);
 
   /// \brief Window @p window's query failed with @p error: if it is a distributed query, every
-  /// peer's run of it fails too, rather than waiting for this rank's batches.
+  /// peer's run of it fails too, rather than waiting for this worker's batches.
   void abort_distributed_query(sirius::query_id_t window, std::exception_ptr const& error) noexcept;
 
   /// \brief Whether the Sirius context has been initialized (config loaded, GPU ready).
@@ -981,6 +992,8 @@ class SiriusContext : public ClientContextState {
 
   /// \brief Record @p count scalar aggregate subqueries computed from the outer query's scan.
   void record_scalar_subquery_scan_shares(uint64_t count) noexcept;
+  /// \brief Record @p count pairs of equal joins computed once, as a materialized CTE.
+  void record_equal_join_shares(uint64_t count) noexcept;
 
   /// \brief Record a fresh split rejected because it belongs to another scan contract.
   void record_transparent_certificate_mismatch() noexcept;
@@ -1135,6 +1148,7 @@ class SiriusContext : public ClientContextState {
   std::atomic<uint64_t> exists_minmax_rewrite_count_{0};
   std::atomic<uint64_t> partial_aggregate_pushdown_count_{0};
   std::atomic<uint64_t> scalar_subquery_scan_share_count_{0};
+  std::atomic<uint64_t> equal_join_share_count_{0};
   std::atomic<uint64_t> transparent_provider_internal_skip_count_{0};
   std::atomic<uint64_t> transparent_hidden_catalog_skip_count_{0};
   std::shared_ptr<sirius::op::scan::physical_check_counters> physical_counters_ =
