@@ -423,6 +423,8 @@ struct same_rows_proof {
   if (!flat::flatten(l, proof.l, nullptr) || !flat::flatten(t, proof.t, nullptr)) {
     return std::nullopt;
   }
+  // Removing L must preserve errors from its projections and predicates.
+  if (flat::can_throw(proof.l)) { return std::nullopt; }
   auto leaf_of = flat::same_relation(context, proof.t, proof.l);
   if (!leaf_of) { return std::nullopt; }
   proof.t_leaf_of = std::move(*leaf_of);
@@ -517,6 +519,8 @@ struct path_reads {
     for (idx_t i = 0; i < projection.expressions.size(); ++i) {
       auto definition = inlined(*projection.expressions[i], reads.definitions);
       if (reads_any(*definition, other_columns)) {
+        // Replacing this slot with NULL would suppress errors raised by the projection.
+        if (projection.expressions[i]->CanThrow()) { return std::nullopt; }
         reads.dead.push_back({.projection = &projection, .slot = i});
       } else {
         reads_keys(*projection.expressions[i]);

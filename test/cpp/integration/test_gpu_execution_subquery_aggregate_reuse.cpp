@@ -474,6 +474,35 @@ TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
 }
 
 TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
+                 "gpu_execution subquery aggregate reuse preserves errors in removed projections",
+                 "[integration][gpu_execution][subquery_aggregate_reuse]")
+{
+  parquet_view("lineitem_overflow",
+               "SELECT * FROM (VALUES (1::BIGINT, true, 7::INTEGER), "
+               "(1, false, '-2147483648'::INTEGER), (2, false, 3)) t(k, take_v, v)");
+  parquet_view("orders_overflow", "SELECT * FROM (VALUES (1::BIGINT), (2)) t(k)");
+
+  // The outer projection evaluates ABS before CASE, while the subquery's CASE skips it.
+  auto const* query = R"SQL(
+    SELECT sum(CASE WHEN take_v THEN magnitude ELSE 0 END)
+    FROM syn.orders_overflow o
+    JOIN (SELECT k, take_v, abs(v) AS magnitude FROM syn.lineitem_overflow) p USING (k)
+    WHERE o.k IN (
+      SELECT k FROM syn.lineitem_overflow GROUP BY k
+      HAVING sum(CASE WHEN take_v THEN abs(v) ELSE 0 END) > 5
+    )
+  )SQL";
+  sirius::test::scoped_sirius_setting gpu{*con, "gpu_execution", true};
+  sirius::test::scoped_sirius_setting fallback{*con, "enable_duckdb_fallback", false};
+  auto const before = rewrites();
+  auto const error  = query_error(query);
+  CHECK(error.find("abs") != std::string::npos);
+  CHECK(
+    (error.find("Overflow") != std::string::npos || error.find("overflow") != std::string::npos));
+  CHECK(rewrites() == before);
+}
+
+TEST_CASE_METHOD(SubqueryAggregateReuseFixture,
                  "gpu_execution subquery aggregate reuse groups on the join key",
                  "[integration][gpu_execution][subquery_aggregate_reuse]")
 {
