@@ -15,6 +15,7 @@
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
 
 #include <rmm/device_buffer.hpp>
 
@@ -30,6 +31,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace simpatico {
 
@@ -215,6 +217,14 @@ class dictionary_keys_cache {
   std::unordered_map<std::uint64_t, std::list<entry>::iterator> index_;
   std::size_t bytes_ = 0;
 };
+
+std::int64_t longest_key(std::vector<std::int32_t> const& offsets)
+{
+  std::int32_t longest = 0;
+  for (std::size_t k = 1; k < offsets.size(); ++k)
+    longest = std::max(longest, offsets[k] - offsets[k - 1]);
+  return longest;
+}
 
 dictionary_keys_cache& keys_cache()
 {
@@ -409,11 +419,23 @@ std::unique_ptr<dictionary_compressed_representation> encode_with_cached_diction
           codes->mutable_view().data<std::int32_t>());
         throw_if_cuda_error(cudaGetLastError(), "dictionary keys: lookup");
       }
+      // The column's first and last offsets give its chars, which every hit decodes back to. An
+      // INT32 offset fills the low bytes of its zeroed little-endian slot; offsets are never
+      // negative.
       std::array<std::uint32_t, 2> counters{};
-      read_device_bytes_completed(counters.data(),
-                                  reinterpret_cast<std::uint32_t const*>(table) + kCounterWordsAt,
-                                  sizeof counters,
-                                  stream);
+      std::array<std::int64_t, 2> chars_span{};
+      auto const offset_bytes = cudf::size_of(strings.offsets().type());
+      auto const* const first_offset =
+        strings.offsets().head<char>() + static_cast<std::size_t>(strings.offset()) * offset_bytes;
+      std::array<device_read, 3> const reads{
+        device_read{counters.data(),
+                    reinterpret_cast<std::uint32_t const*>(table) + kCounterWordsAt,
+                    sizeof counters},
+        device_read{&chars_span[0], first_offset, offset_bytes},
+        device_read{&chars_span[1],
+                    first_offset + static_cast<std::size_t>(rows) * offset_bytes,
+                    offset_bytes}};
+      read_device_bytes_completed(reads, stream);
       if (counters[kOverflowWord] != 0) return nullptr;
       auto const misses = counters[kMissCountWord];
       if (misses == 0) {
@@ -423,6 +445,8 @@ std::unique_ptr<dictionary_compressed_representation> encode_with_cached_diction
           std::move(keys_column), std::move(codes), rmm::device_buffer{0, stream, mr}, 0);
         auto result = std::make_unique<dictionary_compressed_representation>(std::move(dictionary));
         result->constant_key_width = keys->constant_width();
+        result->max_key_bytes      = longest_key(key_offsets);
+        result->total_chars        = chars_span[1] - chars_span[0];
         result->keys_chars_copy    = std::move(keys_chars_copy);
         return result;
       }
