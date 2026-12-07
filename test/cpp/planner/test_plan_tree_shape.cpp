@@ -3110,6 +3110,14 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
                      "first() with an ORDER BY clause and no GROUP BY");
   }
 
+  // The GPU has no MIN over a nested value, so the any_value stays and nothing translates it. The
+  // STRUCT literal translates, so the refusal names the aggregate.
+  SECTION("an unordered any_value over a nested value is not decoded")
+  {
+    require_rejected("SELECT id % 2 AS g, any_value({'v': val}) FROM big_left GROUP BY id % 2",
+                     "any_value(");
+  }
+
   SECTION("an exported row selector state is not decoded")
   {
     auto const* query =
@@ -3183,20 +3191,24 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
   }
 
-  SECTION("a FIRST ordered by its own value carries that column once")
+  SECTION("equal volatile FIRST values get a column each")
   {
-    // Columns: g 0, val 1, both the value and the key, so the selector ranks the value's position.
+    // Two calls to a volatile expression can differ, so they must not share a column. The GPU
+    // cannot translate random(), so this plan would never be built; error() is volatile too.
     auto plan = generate_sirius_plan(
-      *con, "SELECT id % 2 AS g, first(val ORDER BY val) FROM big_left GROUP BY id % 2");
+      *con,
+      "SELECT id % 2 AS g, "
+      "first(CASE WHEN val < id THEN error('val below id') ELSE val END ORDER BY id), "
+      "first(CASE WHEN val < id THEN error('val below id') ELSE val END ORDER BY id DESC) "
+      "FROM big_left GROUP BY id % 2");
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
-    REQUIRE(chain.firsts.size() == 1);
-    CHECK(chain.block.source_columns.size() == 1);
-    REQUIRE(chain.block.selectors.size() == 1);
-    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
-    auto* merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_GROUP_BY);
-    REQUIRE(merge != nullptr);
-    CHECK(merge->Cast<sirius::op::sirius_physical_grouped_aggregate_merge>().partials_are_output());
+    REQUIRE(chain.firsts.size() == 2);
+    CHECK(chain.firsts[0].input_idx != chain.firsts[1].input_idx);
+    // The key id still shares, so only the value's volatility keeps the values apart.
+    REQUIRE(chain.firsts[0].order.size() == 1);
+    REQUIRE(chain.firsts[1].order.size() == 1);
+    CHECK(chain.firsts[0].order[0].input_idx == chain.firsts[1].order[0].input_idx);
   }
 
   SECTION("with both aggregate rewriters off the ORDER BY arrives on the FIRST")
@@ -3402,15 +3414,15 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
 
   SECTION("an ordered FIRST beside a SUM carries its key after the FIRST")
   {
-    // Columns: id 0, val 1, the FIRST's value and its key, the SUM's input 2.
+    // Columns: g 0, the FIRST's value val 1, its key id 2, the SUM's input 3.
     auto plan = generate_sirius_plan(
-      *con, "SELECT id, first(val ORDER BY val), sum(val) FROM big_left GROUP BY id");
+      *con, "SELECT id % 2 AS g, first(val ORDER BY id), sum(val) FROM big_left GROUP BY id % 2");
     INFO(tree_to_string(plan.get()));
     auto const chain = require_ordered_chain(plan.get());
     CHECK(chain.local->cudf_aggregates ==
           std::vector<cudf::aggregation::Kind>{cudf::aggregation::Kind::SUM});
-    CHECK(chain.block.source_columns == std::vector<int>{1});
-    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{0});
+    CHECK(chain.block.source_columns == std::vector<int>{1, 2});
+    CHECK(chain.block.selectors[0].order.key_positions == std::vector<cudf::size_type>{1});
     CHECK(chain.block.selectors[0].order.column_order == std::vector<cudf::order>{ascending});
     CHECK(chain.block.selectors[0].order.null_precedence ==
           std::vector<cudf::null_order>{nulls_last_ascending});

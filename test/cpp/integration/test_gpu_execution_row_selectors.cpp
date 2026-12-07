@@ -258,6 +258,11 @@ TEST_CASE_METHOD(RowSelectorBulkFixture,
   compare_gpu_vs_cpu(
     "SELECT k, last(s ORDER BY t) FILTER (WHERE p), arg_min(d, t), max_by(dt, u) FROM sel_typed "
     "GROUP BY k");
+  // Each value is its own key, so the partials are the output: a partition's lone batch passes
+  // through the merge as is, and several merge with no projection after.
+  compare_gpu_vs_cpu(
+    "SELECT k, first(t ORDER BY t), last(u ORDER BY u), first(v ORDER BY v DESC) FROM sel_big "
+    "GROUP BY k");
 }
 
 TEST_CASE_METHOD(RowSelectorFixture,
@@ -292,5 +297,12 @@ TEST_CASE_METHOD(RowSelectorFixture,
   SECTION("an ordered FIRST over grouping sets")
   {
     expect_plan_fallback_matches_cpu("SELECT k, first(v ORDER BY t) FROM sel GROUP BY ROLLUP (k)");
+  }
+
+  // The GPU has no MIN over a nested value, so the any_value is left alone. Each (k, w) group is
+  // one row.
+  SECTION("an unordered any_value over a STRUCT")
+  {
+    expect_plan_fallback_matches_cpu("SELECT k, w, any_value({'v': v}) FROM sel GROUP BY k, w");
   }
 }
