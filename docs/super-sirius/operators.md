@@ -661,6 +661,20 @@ limit is rejected. Execution checks the actual prepared tables, including repres
 without row-count metadata. Input preparation and allocation failures use the standard
 partitioned task and executor OOM path.
 
+CONCAT copies one column at a time when a multi-batch group owns every input buffer, the
+types match across batches, and the columns are fixed-width without null masks. It checks
+that the buffers use the reservation allocator before requesting credit for their release.
+It waits for the copies, then frees that column's source buffers on the task stream. For
+resident inputs the extra reservation is the largest destination column, rounded to the GPU
+allocator's alignment. Groups involving shared batches, column views, nullable columns,
+strings, or dictionaries use the whole-table concatenate path.
+
+After an allocation failure, the retry carries the completed output columns and the remaining
+source columns in ordinary spillable batches. The executor budgets input materialization
+separately from the largest remaining column. With per-stream tracking, a host converter that
+uploads on its own stream charges the upload to the GPU space outside the task's tracker.
+Only the complete output is published.
+
 ### `sirius_physical_passthrough_sink` — `PASSTHROUGH_SINK`
 **File:** `src/op/sirius_physical_passthrough_sink.hpp`
 

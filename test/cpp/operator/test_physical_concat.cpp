@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "data/sirius_converter_registry.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
 #include "operator/partition_test_utils.hpp"
@@ -22,12 +23,16 @@
 #include "utils/sirius_test_env.hpp"
 #include "utils/test_physical_operator.hpp"
 
+#include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
+#include <rmm/error.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
 #include <cucascade/cudf/host_table_packed.hpp>
 #include <cucascade/data/data_repository.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <op/sirius_physical_concat.hpp>
@@ -290,6 +295,26 @@ std::shared_ptr<data_batch> make_int32_batch(memory_space& space, std::size_t nu
   return make_numeric_batch<int32_t>(space, values, cudf::type_id::INT32);
 }
 
+constexpr std::size_t concat_test_rows  = rmm::CUDA_ALLOCATION_ALIGNMENT;
+constexpr std::size_t concat_test_width = 10;
+
+std::shared_ptr<data_batch> make_wide_concat_batch(memory_space& space,
+                                                   std::int8_t value,
+                                                   bool skewed)
+{
+  std::vector<std::shared_ptr<data_batch>> columns;
+  for (std::size_t i = 0; i < concat_test_width; ++i) {
+    if (skewed && i == concat_test_width - 1) {
+      columns.push_back(make_numeric_batch<std::int64_t>(
+        space, std::vector<std::int64_t>(concat_test_rows, value), cudf::type_id::INT64));
+    } else {
+      columns.push_back(make_numeric_batch<std::int8_t>(
+        space, std::vector<std::int8_t>(concat_test_rows, value), cudf::type_id::INT8));
+    }
+  }
+  return concatenate_batches_horizontal(columns, space);
+}
+
 // Metadata-only host input for planning tests. It must never be uploaded or executed.
 std::shared_ptr<data_batch> make_host_metadata_batch(cudf::size_type rows)
 {
@@ -305,6 +330,93 @@ std::shared_ptr<data_batch> make_host_metadata_batch(cudf::size_type rows)
 }
 
 }  // namespace
+
+TEST_CASE("Owned fixed-width CONCAT fits a largest-column reservation across retries",
+          "[physical_concat][concat_memory]")
+{
+  auto const per_stream = GENERATE(false, true);
+  auto const skewed     = GENERATE(false, true);
+  auto const fail       = skewed && GENERATE(false, true);
+  auto manager          = initialize_memory_manager(1, {.per_stream_tracking = per_stream});
+  auto& space           = *manager->get_memory_space(Tier::GPU, 0);
+  auto* allocator       = space.get_memory_resource_of<Tier::GPU>();
+  auto const stream     = space.acquire_stream();
+
+  duckdb::vector<duckdb::LogicalType> logical_types(concat_test_width,
+                                                    duckdb::LogicalType::TINYINT);
+  if (skewed) { logical_types.back() = duckdb::LogicalType::BIGINT; }
+  auto const types = sirius::from_duckdb_vec(logical_types);
+  sirius_physical_concat concat(types, 0, true);
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  cucascade::shared_data_repository repo;
+  auto input = claim_concat_input(
+    concat,
+    repo,
+    {make_wide_concat_batch(space, 7, skewed), make_wide_concat_batch(space, 2, skewed)},
+    0);
+
+  constexpr auto narrow_bytes = 2 * concat_test_rows * sizeof(std::int8_t);
+  auto const last_bytes       = skewed ? 2 * concat_test_rows * sizeof(std::int64_t) : narrow_bytes;
+  auto const prefix_bytes     = (concat_test_width - 1) * narrow_bytes;
+  auto const resident_bytes   = prefix_bytes + last_bytes;
+  REQUIRE(input->processing_peak_memory_estimate() == last_bytes);
+  CHECK(allocator->get_total_allocated_bytes() == resident_bytes);
+
+  auto run = [&](std::size_t bytes) {
+    auto reservation = space.make_reservation_or_null(bytes);
+    REQUIRE(reservation);
+    REQUIRE(allocator->attach_reservation_to_tracker(
+      stream, std::move(reservation), std::make_unique<fail_reservation_limit_policy>()));
+    auto const reset = absl::Cleanup([&] { allocator->reset_stream_reservation(stream); });
+    input->prepare_for_processing(&space, stream);
+    auto output = concat.execute(*input, stream);
+    stream.sync();
+    // The fast host converter allocates on a separate stream. Per-stream tracking
+    // counts that restored prefix in the space total, outside this task's tracker.
+    auto const expected_task_peak = bytes - (fail && per_stream ? prefix_bytes : 0);
+    CHECK(allocator->get_peak_allocated_bytes(stream) == expected_task_peak);
+    return output;
+  };
+
+  if (fail) {
+    REQUIRE_THROWS_AS(run(narrow_bytes), rmm::out_of_memory);
+    auto const& batches = dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches();
+    REQUIRE(batches.size() == 3);
+    CHECK(sirius::get_cudf_table_view(*batches[0]).num_columns() == 1);
+    CHECK(sirius::get_cudf_table_view(*batches[1]).num_columns() == 1);
+    CHECK(sirius::get_cudf_table_view(*batches[2]).num_columns() == concat_test_width - 1);
+    CHECK(allocator->get_total_allocated_bytes() == resident_bytes);
+    REQUIRE(input->processing_peak_memory_estimate() == last_bytes);
+
+    // The retry stores completed columns in a regular batch, so the same converter used
+    // by queued-task downgrade can evict them while the unconsumed inputs stay on the GPU.
+    auto* host      = manager->get_memory_spaces_for_tier(Tier::HOST).front();
+    auto checkpoint = batches.back()->to_mutable();
+    checkpoint.convert_to<cucascade::host_data_representation>(
+      sirius::converter_registry::get(), host, stream);
+    CHECK(checkpoint.get_current_tier() == Tier::HOST);
+    CHECK(allocator->get_total_allocated_bytes() == last_bytes);
+  }
+
+  auto output       = run(last_bytes + (fail ? prefix_bytes : 0));
+  auto const tables = dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
+  REQUIRE(tables.size() == 1);
+  auto const view = sirius::get_cudf_table_view(tables.front());
+  REQUIRE(view.num_columns() == concat_test_width);
+  REQUIRE(view.num_rows() == 2 * concat_test_rows);
+  std::vector<std::int8_t> expected(2 * concat_test_rows, 2);
+  std::fill_n(expected.begin(), concat_test_rows, 7);
+  for (std::size_t c = 0; c < concat_test_width; ++c) {
+    if (skewed && c == concat_test_width - 1) {
+      CHECK(copy_column_to_host<std::int64_t>(view.column(c)) ==
+            std::vector<std::int64_t>(expected.begin(), expected.end()));
+    } else {
+      CHECK(copy_column_to_host<std::int8_t>(view.column(c)) == expected);
+    }
+  }
+  CHECK(allocator->get_total_allocated_bytes() == resident_bytes);
+}
 
 //===----------------------------------------------------------------------===//
 // 1. Execute tests

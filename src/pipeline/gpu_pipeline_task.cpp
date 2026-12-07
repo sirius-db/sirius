@@ -1021,7 +1021,11 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   info.had_history                = peak_opt.has_value();
   info.exclude_from_history       = exclude_from_history;
 
-  if (peak_opt.has_value()) {
+  auto const processing_peak =
+    ls._input_data ? ls._input_data->processing_peak_memory_estimate() : std::nullopt;
+  if (processing_peak.has_value()) {
+    info.peak_memory_estimate = *processing_peak;
+  } else if (peak_opt.has_value()) {
     info.peak_memory_estimate = *peak_opt;
     // pipeline_memory_history may estimate below the current fresh batch's known decode working
     // set.

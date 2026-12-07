@@ -239,6 +239,11 @@ class operator_data {
    */
   [[nodiscard]] virtual bool exclude_from_memory_history() const noexcept { return false; }
 
+  /// Additional GPU bytes needed by an input with a deterministic allocation schedule.
+  /// Input materialization is estimated and added separately by the executor.
+  [[nodiscard]] virtual std::optional<std::size_t> processing_peak_memory_estimate() const
+  { return std::nullopt; }
+
   /**
    * @brief Record the GPU this data should be processed on.
    *
@@ -358,7 +363,7 @@ class pipelineable_operator_data : public operator_data {
   /**
    * @brief Release all read-only locks by resetting _read_only_data_batches.
    */
-  void remove_read_only_lock()
+  void remove_read_only_lock() const
   {
     // Releasing the lock means getting rid of any _read_only_data_batches that we may have cached.
     _read_only_data_batches = std::nullopt;
@@ -403,6 +408,11 @@ class pipelineable_operator_data : public operator_data {
   }
 
  protected:
+  /// Add spillable state for an operator retry. Only the running task may call this, after
+  /// releasing all prepared locks. The next attempt acquires locks for the new batch as usual.
+  void append_retry_batch(std::shared_ptr<::cucascade::data_batch> batch) const
+  { _data_batches.push_back(std::move(batch)); }
+
   /**
    * @brief Takes the row identity of @p source, whose batches this payload's batches replace
    * position by position.
@@ -420,12 +430,12 @@ class pipelineable_operator_data : public operator_data {
   /// The original ID of the batch at @p position, which must hold a non-null batch.
   [[nodiscard]] std::uint64_t original_batch_id_at(std::size_t position) const;
 
-  std::vector<std::shared_ptr<::cucascade::data_batch>> _data_batches;
+  mutable std::vector<std::shared_ptr<::cucascade::data_batch>> _data_batches;
   std::optional<std::size_t> _position;
   /// (position, original ID) of each batch that a row-preserving replacement swapped for a batch
   /// with another ID; usually empty.
   std::vector<std::pair<std::size_t, std::uint64_t>> _replaced_batch_ids;
-  std::optional<std::vector<::cucascade::read_only_data_batch>> _read_only_data_batches;
+  mutable std::optional<std::vector<::cucascade::read_only_data_batch>> _read_only_data_batches;
 };
 
 /// Output of a row router. Each batch has its own destination; omitted empty slices retain IDs.
