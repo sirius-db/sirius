@@ -1613,6 +1613,8 @@ TEST_CASE(
     }
     [[nodiscard]] bool ready() const override { return shares != 0; }
     void on_ready(std::function<void()>) override {}
+    void throw_if_failed() const override {}
+    [[nodiscard]] std::size_t make_peak_bytes() const override { return 0; }
     sort_boundaries make(::cuda::stream_ref) override
     {
       return {

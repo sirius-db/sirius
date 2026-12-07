@@ -1057,7 +1057,7 @@ TEST_CASE("the boundary task is sized for a sample with fewer rows than the exch
         *env().gpu,
         std::vector<cudf::order>{cudf::order::ASCENDING},
         std::vector<cudf::null_order>{cudf::null_order::BEFORE},
-        [](std::shared_ptr<cudf::table const>) {}));
+        [](std::shared_ptr<cudf::table const>, std::vector<double>) {}));
     }
     auto const key = keys_table(7, 1, 1);
     hooks[0]->share({key->view(), 1 << 20, 1 << 20, 4, {}}, utils::default_stream());
