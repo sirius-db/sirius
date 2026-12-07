@@ -25,6 +25,7 @@
 #include "operators/onpair_representation.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
 #include <cuda_runtime.h>
@@ -253,6 +254,10 @@ void CompressWalk::publish_dictionary_key_width_hint(NodeId n,
   if (dictionary->dict_column) {
     node.dictionary_keys_bytes =
       static_cast<std::int64_t>(dictionary_keys_bytes(*dictionary->dict_column));
+    node.dictionary_key_count =
+      dictionary->dict_column->num_children() > cudf::dictionary_column_view::keys_column_index
+        ? dictionary->dict_column->child(cudf::dictionary_column_view::keys_column_index).size()
+        : 0;
   }
   for (size_t idx = 0; idx < node.output_names.size(); ++idx) {
     if (node.output_names[idx] == "keys_offsets" &&
@@ -514,7 +519,8 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
   PlanNode const& node    = tree.nodes[n];
   ValueId const input_val = node.input_sources[0];
   std::string const path  = path_for_value(tree, input_val);
-  auto compressor         = make_compressor(node.op);
+  auto compressor =
+    make_compressor(node.attrs.dictionary_lowcard ? std::string(kDictionaryLowcardName) : node.op);
   if (!compressor) {
     set_error("unknown compressor '" + node.op + "'");
     return;
