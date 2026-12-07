@@ -181,6 +181,7 @@ std::vector<std::size_t> keep_bitpack_word_offsets(
 /// order the caller wants them). Only those columns' payload buffers are fetched,
 /// so serving a projection of a wide pin does not pull every column to the GPU.
 /// Out-of-range indices write an error to @p error_out and return an empty table.
+/// @p leaf_mr places the fetched leaf buffers as in @ref read_compressed_table_from_memory.
 compressed_table read_compressed_table_subset_from_memory(
   std::span<const std::uint8_t> header,
   payload_fetch_fn const& fetch,
@@ -188,6 +189,7 @@ compressed_table read_compressed_table_subset_from_memory(
   ::cuda::stream_ref stream         = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = rmm::mr::get_current_device_resource_ref(),
   std::string* error_out            = nullptr,
-  payload_flush_fn const& flush     = {});
+  payload_flush_fn const& flush     = {},
+  std::optional<rmm::device_async_resource_ref> leaf_mr = std::nullopt);
 
 }  // namespace simpatico
