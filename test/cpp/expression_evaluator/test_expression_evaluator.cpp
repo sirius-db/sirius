@@ -18,9 +18,12 @@
 #include "ast_test_support.hpp"
 
 #include <catch.hpp>
+#include <utils/expression_evaluator_test_utils.hpp>
 #include <utils/utils.hpp>
 
 // sirius
+#include "cudf/compute_column_compat.hpp"
+
 #include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 #include <data/data_batch_utils.hpp>
@@ -51,6 +54,7 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/dictionary/encode.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/unary.hpp>
@@ -62,289 +66,21 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace cucascade;
 using namespace cucascade::memory;
 using namespace sirius::expr_test;
-using memory_mgr = ::sirius::memory::sirius_memory_reservation_manager;
 
 namespace {
-
-std::unique_ptr<memory_mgr> initialize_memory_manager()
-{
-  ::sirius::converter_registry::reset_for_testing();
-  reservation_manager_configurator builder;
-  auto constexpr gpu_capacity  = 256ull << 20;  // 256MB
-  auto constexpr host_capacity = 512ull << 20;  // 512MB
-  auto constexpr limit_ratio   = 0.75;
-  builder.set_number_of_gpus(1)
-    .set_gpu_usage_limit(gpu_capacity)
-    .set_reservation_fraction_per_gpu(limit_ratio)
-    .set_per_numa_region_capacity(host_capacity)
-    .use_gpu_id_as_host_id()
-    .set_reservation_fraction_per_numa_region(limit_ratio);
-  auto configs = builder.build();
-  auto manager = std::make_unique<memory_mgr>(std::move(configs));
-  ::sirius::converter_registry::initialize();
-  return manager;
-}
-
-memory_space* get_default_gpu_space()
-{
-  static auto manager = initialize_memory_manager();
-  return const_cast<memory_space*>(manager->get_memory_space(Tier::GPU, 0));
-}
-
-rmm::device_async_resource_ref get_resource_ref(memory_space& space)
-{
-  return space.get_default_allocator();
-}
-
-std::shared_ptr<data_batch> make_input_batch(
-  memory_space& space,
-  const std::vector<cudf::data_type>& column_types,
-  const std::vector<std::optional<std::pair<int, int>>>& ranges)
-{
-  auto mr    = get_resource_ref(space);
-  auto table = ::sirius::create_cudf_table_with_random_data(
-    128, column_types, ranges, cudf::get_default_stream(), mr);
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_int32_batch_with_nulls(memory_space& space,
-                                                        const std::vector<int32_t>& values,
-                                                        const std::vector<bool>& valids)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values.size());
-
-  auto null_mask = cudf::create_null_mask(size, cudf::mask_state::ALL_VALID, stream, mr);
-  auto* mask_ptr = reinterpret_cast<cudf::bitmask_type*>(null_mask.data());
-
-  cudf::size_type null_count = 0;
-  for (cudf::size_type i = 0; i < size; ++i) {
-    if (!valids[i]) {
-      cudf::set_null_mask(mask_ptr, i, i + 1, false, stream);
-      ++null_count;
-    }
-  }
-
-  auto col = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, size, std::move(null_mask), null_count, stream, mr);
-  cudaMemcpy(col->mutable_view().data<int32_t>(),
-             values.data(),
-             sizeof(int32_t) * values.size(),
-             cudaMemcpyHostToDevice);
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(col));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_two_int32_batch_with_nulls(memory_space& space,
-                                                            const std::vector<int32_t>& values_a,
-                                                            const std::vector<bool>& valids_a,
-                                                            const std::vector<int32_t>& values_b,
-                                                            const std::vector<bool>& valids_b)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values_a.size());
-
-  auto make_col = [&](const std::vector<int32_t>& values, const std::vector<bool>& valids) {
-    auto null_mask = cudf::create_null_mask(size, cudf::mask_state::ALL_VALID, stream, mr);
-    auto* mask_ptr = reinterpret_cast<cudf::bitmask_type*>(null_mask.data());
-    cudf::size_type null_count = 0;
-    for (cudf::size_type i = 0; i < size; ++i) {
-      if (!valids[i]) {
-        cudf::set_null_mask(mask_ptr, i, i + 1, false, stream);
-        ++null_count;
-      }
-    }
-    auto col = cudf::make_numeric_column(
-      cudf::data_type{cudf::type_id::INT32}, size, std::move(null_mask), null_count, stream, mr);
-    cudaMemcpy(col->mutable_view().data<int32_t>(),
-               values.data(),
-               sizeof(int32_t) * values.size(),
-               cudaMemcpyHostToDevice);
-    return col;
-  };
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(make_col(values_a, valids_a));
-  cols.push_back(make_col(values_b, valids_b));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_decimal64_batch(memory_space& space,
-                                                 int8_t scale,
-                                                 const std::vector<int64_t>& values)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values.size());
-
-  auto col = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -scale},
-                                           size,
-                                           cudf::mask_state::UNALLOCATED,
-                                           stream,
-                                           mr);
-  cudaMemcpy(col->mutable_view().data<int64_t>(),
-             values.data(),
-             sizeof(int64_t) * values.size(),
-             cudaMemcpyHostToDevice);
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(col));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_decimal64_two_col_batch(memory_space& space,
-                                                         int8_t scale,
-                                                         const std::vector<int64_t>& values_a,
-                                                         const std::vector<int64_t>& values_b)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values_a.size());
-
-  auto make_col = [&](const std::vector<int64_t>& values) {
-    auto col = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL64, -scale},
-                                             size,
-                                             cudf::mask_state::UNALLOCATED,
-                                             stream,
-                                             mr);
-    cudaMemcpy(col->mutable_view().data<int64_t>(),
-               values.data(),
-               sizeof(int64_t) * values.size(),
-               cudaMemcpyHostToDevice);
-    return col;
-  };
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(make_col(values_a));
-  cols.push_back(make_col(values_b));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_decimal32_batch(memory_space& space,
-                                                 int8_t scale,
-                                                 const std::vector<int32_t>& values)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values.size());
-
-  auto col = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL32, -scale},
-                                           size,
-                                           cudf::mask_state::UNALLOCATED,
-                                           stream,
-                                           mr);
-  cudaMemcpy(col->mutable_view().data<int32_t>(),
-             values.data(),
-             sizeof(int32_t) * values.size(),
-             cudaMemcpyHostToDevice);
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(col));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-std::shared_ptr<data_batch> make_decimal128_batch(memory_space& space,
-                                                  int8_t scale,
-                                                  const std::vector<__int128_t>& values)
-{
-  auto mr     = get_resource_ref(space);
-  auto stream = cudf::get_default_stream();
-  auto size   = static_cast<cudf::size_type>(values.size());
-
-  auto col = cudf::make_fixed_point_column(cudf::data_type{cudf::type_id::DECIMAL128, -scale},
-                                           size,
-                                           cudf::mask_state::UNALLOCATED,
-                                           stream,
-                                           mr);
-  cudaMemcpy(col->mutable_view().data<__int128_t>(),
-             values.data(),
-             sizeof(__int128_t) * values.size(),
-             cudaMemcpyHostToDevice);
-
-  std::vector<std::unique_ptr<cudf::column>> cols;
-  cols.push_back(std::move(col));
-  auto table = std::make_unique<cudf::table>(std::move(cols));
-
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  auto batch_id = ::sirius::get_next_batch_id();
-  return data_batch::make(batch_id, std::move(gpu_repr));
-}
-
-// A column of type `carrier` holding `values`. make_input_batch's generator stops at
-// INT32, INT64, and STRING; the narrow-domain paths need carriers strictly narrower than the
-// reference's declared type, and a reference pair needs two of them side by side.
-template <typename T>
-std::unique_ptr<cudf::column> make_carrier_column(memory_space& space,
-                                                  cudf::data_type carrier,
-                                                  const std::vector<T>& values)
-{
-  auto stream = cudf::get_default_stream();
-  auto col    = cudf::make_numeric_column(carrier,
-                                       static_cast<cudf::size_type>(values.size()),
-                                       cudf::mask_state::UNALLOCATED,
-                                       stream,
-                                       get_resource_ref(space));
-  cudaMemcpy(col->mutable_view().data<T>(),
-             values.data(),
-             sizeof(T) * values.size(),
-             cudaMemcpyHostToDevice);
-  return col;
-}
-
-std::shared_ptr<data_batch> make_batch_from_columns(
-  memory_space& space, std::vector<std::unique_ptr<cudf::column>> columns)
-{
-  auto table = std::make_unique<cudf::table>(std::move(columns));
-  auto gpu_repr =
-    std::make_unique<gpu_table_representation>(std::move(table), space, cudf::get_default_stream());
-  return data_batch::make(::sirius::get_next_batch_id(), std::move(gpu_repr));
-}
-
-using exp_executor      = ::sirius::expression_evaluator;
-using exp_strategy_enum = ::sirius::expression_evaluator_strategy;
-auto constexpr MAT      = exp_strategy_enum::MATERIALIZE;
 
 // Strategy tag types for TEMPLATE_TEST_CASE: each test instantiates against all three strategies
 // so MATERIALIZE, AST_INTERPRET, and AST_JIT all get coverage from the same assertions.
@@ -356,6 +92,9 @@ struct ast_interpret_strategy {
 };
 struct ast_jit_strategy {
   static constexpr auto value = exp_strategy_enum::AST_JIT;
+};
+struct nvrtc_jit_strategy {
+  static constexpr auto value = exp_strategy_enum::NVRTC_JIT;
 };
 
 // Native sirius::ast::node construction helpers (make_ref / make_int_const / ...)
@@ -424,26 +163,6 @@ exec_result run_select(memory_space& space,
   return {input_batch, output_batch, in_repr.get_table_view(), out_repr.get_table_view()};
 }
 
-// Convenience: pack a single node into the projection driver's vector.
-std::vector<std::unique_ptr<ast_node>> one(std::unique_ptr<ast_node> n)
-{
-  std::vector<std::unique_ptr<ast_node>> v;
-  v.push_back(std::move(n));
-  return v;
-}
-
-// DATE literals. The shared builders in ast_test_support.hpp stop at the literal kinds its GPU
-// suites materialize; only the narrow-domain eligibility tests below need a date.
-sirius::ast::constant date_literal(int32_t days)
-{
-  return sirius::ast::constant{sirius::value{sirius::date_value{days}},
-                               logical_type::make(type_id::DATE)};
-}
-
-std::unique_ptr<ast_node> make_date_const(int32_t days)
-{
-  return std::make_unique<ast_node>(date_literal(days));
-}
 }  // namespace
 
 TEST_CASE("restored numeric references are memoized per evaluate call",
@@ -1044,7 +763,8 @@ TEMPLATE_TEST_CASE("evaluate projects references, constants, and comparisons",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1140,7 +860,8 @@ TEMPLATE_TEST_CASE("evaluate casts scalar constants including HUGEINT and NULL",
                    "[expression_evaluator][scalar_cast]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
@@ -1205,7 +926,8 @@ TEMPLATE_TEST_CASE("select filters rows and handles edge cases",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1282,7 +1004,8 @@ TEMPLATE_TEST_CASE("evaluate arithmetic functions",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1353,7 +1076,8 @@ TEMPLATE_TEST_CASE("evaluate decimal arithmetic (DECIMAL64)",
                    "[expression_evaluator][decimal]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1442,7 +1166,8 @@ TEMPLATE_TEST_CASE("evaluate decimal arithmetic (DECIMAL32)",
                    "[expression_evaluator][decimal]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1512,7 +1237,8 @@ TEMPLATE_TEST_CASE("evaluate nested decimal arithmetic (col + 1.00) * 2",
                    "[expression_evaluator][decimal]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   // Nested DECIMAL64 functions also materialize under the AST strategies.
   constexpr auto strategy = TestType::value;
@@ -1557,7 +1283,8 @@ TEMPLATE_TEST_CASE("evaluate decimal arithmetic (DECIMAL128)",
                    "[expression_evaluator][decimal]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   // Width 38 → INT128 physical (DuckDB) → DECIMAL128 (cudf). Exercises the
   // hugeint_t → __int128_t conversion branch in constant.cpp for
@@ -1597,7 +1324,8 @@ TEMPLATE_TEST_CASE("evaluate decimal DIV (DECIMAL64)",
                    "[expression_evaluator][decimal]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   // DIV has a distinct output-scale rule from ADD/SUB/MUL:
   //   cudf fixed_point DIV output scale = lhs_scale - rhs_scale
@@ -1639,7 +1367,8 @@ TEMPLATE_TEST_CASE("evaluate decimal TPC-H Q1 shape price * (1 - discount)",
                    "[expression_evaluator][decimal]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   // Mirrors TPC-H Q1's `l_extendedprice * (1 - l_discount)`:
   //   inner SUB has a scalar on the LEFT (1.00) and a column on the RIGHT
@@ -1703,7 +1432,8 @@ TEMPLATE_TEST_CASE("select LIKE and NOT LIKE",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1796,23 +1526,23 @@ TEMPLATE_TEST_CASE("select LIKE and NOT LIKE",
     auto second_expr = make_like_expression();
     REQUIRE(first_expr.get() != second_expr.get());
 
-    auto input_ro   = input->to_read_only();
-    auto& repr      = input_ro.get_data()->cast<gpu_table_representation>();
-    auto like_cache = std::make_shared<sirius::like_multiliteral_cache>();
+    auto input_ro          = input->to_read_only();
+    auto& repr             = input_ro.get_data()->cast<gpu_table_representation>();
+    auto expression_caches = std::make_shared<sirius::expression_query_caches>();
     exp_executor first_executor(*first_expr,
                                 get_resource_ref(*space),
                                 cudf::get_default_stream(),
                                 sirius::expression_query_policy{strategy},
                                 exp_executor::default_min_ast_size,
                                 /*like_swar_fastpath=*/true,
-                                like_cache);
+                                expression_caches);
     exp_executor second_executor(*second_expr,
                                  get_resource_ref(*space),
                                  cudf::get_default_stream(),
                                  sirius::expression_query_policy{strategy},
                                  exp_executor::default_min_ast_size,
                                  /*like_swar_fastpath=*/true,
-                                 like_cache);
+                                 expression_caches);
 
     auto first       = first_executor.select(repr.get_table_view());
     auto first_again = first_executor.select(repr.get_table_view());
@@ -1823,7 +1553,7 @@ TEMPLATE_TEST_CASE("select LIKE and NOT LIKE",
             copy_string_column_to_host(second->view().column(0)));
     REQUIRE(first_executor.like_shared_cache_lookup_count_for_testing() == 1);
     REQUIRE(second_executor.like_shared_cache_lookup_count_for_testing() == 1);
-    REQUIRE(like_cache->classification_count_for_testing() == 1);
+    REQUIRE(expression_caches->like_patterns.classification_count_for_testing() == 1);
   }
 
   SECTION("NOT LIKE fallback classification is memoized across evaluator batches")
@@ -1834,16 +1564,16 @@ TEMPLATE_TEST_CASE("select LIKE and NOT LIKE",
     auto expr = make_func(
       sirius::function_id::not_like, std::move(children), logical_type::make(type_id::BOOLEAN));
 
-    auto input_ro   = input->to_read_only();
-    auto& repr      = input_ro.get_data()->cast<gpu_table_representation>();
-    auto like_cache = std::make_shared<sirius::like_multiliteral_cache>();
+    auto input_ro          = input->to_read_only();
+    auto& repr             = input_ro.get_data()->cast<gpu_table_representation>();
+    auto expression_caches = std::make_shared<sirius::expression_query_caches>();
     exp_executor executor(*expr,
                           get_resource_ref(*space),
                           cudf::get_default_stream(),
                           sirius::expression_query_policy{strategy},
                           exp_executor::default_min_ast_size,
                           /*like_swar_fastpath=*/true,
-                          like_cache);
+                          expression_caches);
 
     auto first               = executor.select(repr.get_table_view());
     auto second              = executor.select(repr.get_table_view());
@@ -1855,7 +1585,7 @@ TEMPLATE_TEST_CASE("select LIKE and NOT LIKE",
     REQUIRE(copy_string_column_to_host(first->view().column(0)) == expected);
     REQUIRE(copy_string_column_to_host(second->view().column(0)) == expected);
     REQUIRE(executor.like_shared_cache_lookup_count_for_testing() == 1);
-    REQUIRE(like_cache->classification_count_for_testing() == 1);
+    REQUIRE(expression_caches->like_patterns.classification_count_for_testing() == 1);
   }
 
   SECTION("NOT LIKE '%tr%1%' — fast path agrees with the cudf path (fast path disabled)")
@@ -1885,7 +1615,8 @@ TEMPLATE_TEST_CASE("evaluate CASE expression",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1916,7 +1647,8 @@ TEMPLATE_TEST_CASE("evaluate CASE with multiple WHEN branches",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1951,7 +1683,8 @@ TEMPLATE_TEST_CASE("select BETWEEN",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -1984,7 +1717,8 @@ TEMPLATE_TEST_CASE("select IN and NOT IN",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2037,7 +1771,8 @@ TEMPLATE_TEST_CASE("select IS NULL and IS NOT NULL",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2076,7 +1811,8 @@ TEMPLATE_TEST_CASE("evaluate COALESCE",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2229,7 +1965,8 @@ TEMPLATE_TEST_CASE("select COALESCE nested in predicate",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2258,7 +1995,8 @@ TEMPLATE_TEST_CASE("select COALESCE nested in predicate with a null-free first c
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2291,7 +2029,8 @@ TEMPLATE_TEST_CASE("select respects null mask under plain comparison",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2363,7 +2102,8 @@ TEMPLATE_TEST_CASE("select NOT operator",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2393,7 +2133,8 @@ TEMPLATE_TEST_CASE("select conjunction with AST breaker",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2436,7 +2177,8 @@ TEMPLATE_TEST_CASE("select OR conjunction",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2467,7 +2209,8 @@ TEMPLATE_TEST_CASE("evaluate conjunction with scalar children",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2543,7 +2286,8 @@ TEMPLATE_TEST_CASE("select with nested CASE in predicate",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2579,7 +2323,8 @@ TEMPLATE_TEST_CASE("select IN with conjunction multi-column",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2629,7 +2374,8 @@ TEMPLATE_TEST_CASE("evaluate mixed arithmetic and CASE projection",
                    "[expression_evaluator]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -2689,36 +2435,9 @@ TEMPLATE_TEST_CASE("evaluate mixed arithmetic and CASE projection",
 
 namespace {
 
-// Build a single-column INT32 input batch [0..127] and return its table view.
-struct int32_batch {
-  std::shared_ptr<data_batch> batch;
-  cudf::table_view view;
-};
-
-int32_batch make_int32_input(memory_space& space)
-{
-  auto batch =
-    make_input_batch(space, {cudf::data_type{cudf::type_id::INT32}}, {std::pair<int, int>{0, 100}});
-  auto ro       = batch->to_read_only();
-  auto& in_repr = ro.get_data()->cast<gpu_table_representation>();
-  return {batch, in_repr.get_table_view()};
-}
-
 std::unique_ptr<sirius::ast::node> ref_node_native(uint32_t idx) { return make_ref(idx); }
 
 std::unique_ptr<sirius::ast::node> int_const_node_native(int32_t v) { return make_int_const(v); }
-
-std::unique_ptr<cudf::table> run_native_ast(memory_space& space,
-                                            sirius::ast::node const* expr_ptr,
-                                            cudf::table_view tv,
-                                            exp_strategy_enum strategy = MAT)
-{
-  exp_executor executor(expr_ptr,
-                        get_resource_ref(space),
-                        cudf::get_default_stream(),
-                        sirius::expression_query_policy{strategy});
-  return executor.evaluate(tv);
-}
 
 }  // namespace
 
@@ -3133,7 +2852,8 @@ TEMPLATE_TEST_CASE("CASE accepts scalar WHEN conditions",
                    "[expression_evaluator][case_expr]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   auto* space          = get_default_gpu_space();
   auto input           = make_int32_input(*space);
@@ -3172,7 +2892,8 @@ TEMPLATE_TEST_CASE("operands that are all constants are broadcast",
                    "[expression_evaluator][unfolded_constants]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   auto* space         = get_default_gpu_space();
   auto input          = make_int32_input(*space);
@@ -3316,7 +3037,8 @@ TEMPLATE_TEST_CASE("evaluate string case conversion",
                    "[expression_evaluator][string_case]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -3396,7 +3118,8 @@ TEMPLATE_TEST_CASE("function results narrower than their SQL type compose inside
                    "[expression_evaluator][ast_operand_type]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   constexpr auto strategy = TestType::value;
   auto* space             = get_default_gpu_space();
@@ -3480,8 +3203,11 @@ TEMPLATE_TEST_CASE("function results narrower than their SQL type compose inside
 TEST_CASE("timestamp casts to a finer precision check overflow",
           "[expression_evaluator][timestamp_bounds]")
 {
-  auto* space         = get_default_gpu_space();
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto* space                        = get_default_gpu_space();
+  auto const strategy                = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   auto const [source, target, scale] = GENERATE(table<sirius::type_id, sirius::type_id, int64_t>({
     {sirius::type_id::TIMESTAMP_SEC, sirius::type_id::TIMESTAMP_MS, 1000},
     {sirius::type_id::TIMESTAMP_SEC, sirius::type_id::TIMESTAMP, 1000000},
@@ -3541,6 +3267,81 @@ TEST_CASE("timestamp casts to a finer precision check overflow",
   }
 }
 
+TEST_CASE("DATE to TIMESTAMP casts check overflow with invalid_input_exception",
+          "[expression_evaluator][timestamp_bounds]")
+{
+  auto* space            = get_default_gpu_space();
+  auto const strategy    = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
+  auto const target      = GENERATE(sirius::type_id::TIMESTAMP_SEC,
+                               sirius::type_id::TIMESTAMP_MS,
+                               sirius::type_id::TIMESTAMP,
+                               sirius::type_id::TIMESTAMP_NS);
+  auto const date_type   = sirius::logical_type::make(sirius::type_id::DATE);
+  auto const target_type = sirius::logical_type::make(target);
+  auto expr     = sirius::ast::node{sirius::ast::cast{make_ref_typed(0, date_type), target_type}};
+  auto try_expr = sirius::ast::node{
+    sirius::ast::cast{make_ref_typed(0, date_type), target_type, /*try_cast=*/true}};
+  auto stream = cudf::get_default_stream();
+  auto mr     = get_resource_ref(*space);
+
+  // Year ~300000 exceeds the microsecond-intermediate day limit (106751991 days) and the
+  // nanosecond day limit (106751 days).
+  int32_t const out_of_range_day = 110'000'000;
+  auto col                       = cudf::make_numeric_column(
+    cudf::data_type{cudf::type_id::INT32}, 2, cudf::mask_state::UNALLOCATED, stream, mr);
+  std::vector<int32_t> days = {0, out_of_range_day};
+  REQUIRE(cudaMemcpy(col->mutable_view().data<int32_t>(),
+                     days.data(),
+                     days.size() * sizeof(int32_t),
+                     cudaMemcpyHostToDevice) == cudaSuccess);
+  auto view = cudf::bit_cast(col->view(), cudf::data_type{cudf::type_id::TIMESTAMP_DAYS});
+
+  REQUIRE_THROWS_AS(run_native_ast(*space, &expr, cudf::table_view{{view}}, strategy),
+                    sirius::invalid_input_exception);
+
+  auto try_out = run_native_ast(*space, &try_expr, cudf::table_view{{view}}, strategy);
+  REQUIRE(try_out->view().column(0).null_count() == 1);
+}
+
+TEST_CASE("abs on signed integer minimum throws invalid_input_exception",
+          "[expression_evaluator][abs]")
+{
+  auto* space         = get_default_gpu_space();
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
+  auto stream         = cudf::get_default_stream();
+  auto mr             = get_resource_ref(*space);
+
+  auto check_signed_min = [&]<typename T>(sirius::type_id logical_id, cudf::type_id physical_id) {
+    auto const type = sirius::logical_type::make(logical_id);
+    std::vector<std::unique_ptr<sirius::ast::node>> args;
+    args.push_back(make_ref_typed(0, type));
+    auto expr = sirius::ast::node{
+      sirius::ast::function_call{sirius::function_id::abs, std::move(args), type}};
+
+    auto col = cudf::make_numeric_column(
+      cudf::data_type{physical_id}, 2, cudf::mask_state::UNALLOCATED, stream, mr);
+    std::vector<T> values = {T{-5}, std::numeric_limits<T>::lowest()};
+    REQUIRE(cudaMemcpy(col->mutable_view().data<T>(),
+                       values.data(),
+                       values.size() * sizeof(T),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+
+    REQUIRE_THROWS_AS(run_native_ast(*space, &expr, cudf::table_view{{col->view()}}, strategy),
+                      sirius::invalid_input_exception);
+  };
+
+  check_signed_min.template operator()<int8_t>(sirius::type_id::TINYINT, cudf::type_id::INT8);
+  check_signed_min.template operator()<int16_t>(sirius::type_id::SMALLINT, cudf::type_id::INT16);
+  check_signed_min.template operator()<int32_t>(sirius::type_id::INTEGER, cudf::type_id::INT32);
+  check_signed_min.template operator()<int64_t>(sirius::type_id::BIGINT, cudf::type_id::INT64);
+}
+
 TEST_CASE("TIMESTAMP_NS to TIMESTAMP casts round to the nearest microsecond",
           "[expression_evaluator][timestamp_bounds]")
 {
@@ -3582,7 +3383,10 @@ TEST_CASE("subsecond extraction preserves minimum finite ticks",
           "[expression_evaluator][timestamp_bounds]")
 {
   auto* space         = get_default_gpu_space();
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   auto const days     = GENERATE(true, false);
   auto const function =
     GENERATE(sirius::function_id::millisecond, sirius::function_id::microsecond);
@@ -3634,8 +3438,10 @@ TEST_CASE("DATE arithmetic restores narrow inputs before checked execution",
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const strategy = GENERATE(
-    exp_strategy_enum::MATERIALIZE, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy   = GENERATE(exp_strategy_enum::MATERIALIZE,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   auto const signature  = GENERATE(0, 1, 2, 3);
   auto const date       = logical_type::make(type_id::DATE);
   auto const integer    = logical_type::make(type_id::INTEGER);
@@ -3675,7 +3481,10 @@ TEST_CASE("DATE arithmetic broadcasts native scalar operands to the input row co
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   auto const rows     = GENERATE(0, 1, 3);
   // 0: scalar/column, 1: column/scalar, 2: scalar/scalar.
   auto const shape     = GENERATE(0, 1, 2);
@@ -3731,13 +3540,16 @@ TEST_CASE("DATE scalar broadcast preserves NULL and infinity semantics",
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
-  auto const date     = logical_type::make(type_id::DATE);
-  auto const integer  = logical_type::make(type_id::INTEGER);
-  auto const max      = std::numeric_limits<int32_t>::max();
-  auto const min      = std::numeric_limits<int32_t>::min();
-  auto stream         = cudf::get_default_stream();
-  auto input          = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+  auto const strategy         = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
+  auto const date             = logical_type::make(type_id::DATE);
+  auto const integer          = logical_type::make(type_id::INTEGER);
+  auto const max              = std::numeric_limits<int32_t>::max();
+  auto const min              = std::numeric_limits<int32_t>::min();
+  auto stream                 = cudf::get_default_stream();
+  auto input                  = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
                                          3,
                                          cudf::mask_state::ALL_VALID,
                                          stream,
@@ -3794,38 +3606,6 @@ TEST_CASE("DATE scalar broadcast preserves NULL and infinity semantics",
 
 namespace {
 
-// A fixed-width column of @p type whose rows are @p rows; std::nullopt is a NULL row whose payload
-// is @p null_payload, so a test can hide a value the evaluator must ignore beneath a NULL.
-template <typename Rep>
-std::unique_ptr<cudf::column> make_nullable_rep_column(memory_space& space,
-                                                       cudf::data_type type,
-                                                       std::vector<std::optional<Rep>> const& rows,
-                                                       Rep null_payload)
-{
-  auto stream = cudf::get_default_stream();
-  auto col    = cudf::make_fixed_width_column(type,
-                                           static_cast<cudf::size_type>(rows.size()),
-                                           cudf::mask_state::ALL_VALID,
-                                           stream,
-                                           get_resource_ref(space));
-  std::vector<Rep> payload;
-  cudf::size_type null_count = 0;
-  for (std::size_t i = 0; i < rows.size(); ++i) {
-    payload.push_back(rows[i].value_or(null_payload));
-    if (!rows[i]) {
-      auto const row = static_cast<cudf::size_type>(i);
-      cudf::set_null_mask(col->mutable_view().null_mask(), row, row + 1, false, stream);
-      ++null_count;
-    }
-  }
-  col->set_null_count(null_count);
-  REQUIRE(cudaMemcpy(col->mutable_view().head<Rep>(),
-                     payload.data(),
-                     payload.size() * sizeof(Rep),
-                     cudaMemcpyHostToDevice) == cudaSuccess);
-  return col;
-}
-
 std::unique_ptr<sirius::ast::node> make_negate(std::unique_ptr<sirius::ast::node> operand,
                                                sirius::logical_type type)
 {
@@ -3874,7 +3654,10 @@ TEST_CASE("negate matches DuckDB on signed integers and DECIMAL", "[expression_e
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   CAPTURE(strategy);
   SECTION("TINYINT")
   {
@@ -3952,7 +3735,10 @@ TEST_CASE("negate matches DuckDB on FLOAT and DOUBLE including signed zero",
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   CAPTURE(strategy);
   auto const type                         = logical_type::make(type_id::DOUBLE);
   std::vector<std::optional<double>> rows = {
@@ -3987,7 +3773,10 @@ TEST_CASE("negate composes inside arithmetic and with itself", "[expression_eval
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   CAPTURE(strategy);
   auto const integer = logical_type::make(type_id::INTEGER);
   auto col           = make_nullable_rep_column<int32_t>(
@@ -4028,7 +3817,10 @@ TEST_CASE("negate of a signed integer minimum raises like DuckDB", "[expression_
 {
   auto* space = get_default_gpu_space();
   REQUIRE(space != nullptr);
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   CAPTURE(strategy);
   auto const run = [&]<typename Rep>(type_id type, cudf::type_id carrier) {
     auto const logical = logical_type::make(type);
@@ -4040,7 +3832,8 @@ TEST_CASE("negate of a signed integer minimum raises like DuckDB", "[expression_
     auto expr = make_negate(make_ref_typed(0, logical), logical);
     REQUIRE_THROWS_WITH(
       run_native_ast(*space, expr.get(), cudf::table_view{{col->view()}}, strategy),
-      Catch::Matchers::ContainsSubstring("Overflow in negation of numeric value!"));
+      Catch::Matchers::ContainsSubstring("Overflow in negation of numeric value!") ||
+        Catch::Matchers::ContainsSubstring("Overflow in NVRTC evaluation"));
   };
   run.template operator()<int8_t>(type_id::TINYINT, cudf::type_id::INT8);
   run.template operator()<int16_t>(type_id::SMALLINT, cudf::type_id::INT16);
@@ -4062,7 +3855,10 @@ TEMPLATE_TEST_CASE("integer to VARCHAR preserves values and validity",
   auto* space         = get_default_gpu_space();
   auto mr             = get_resource_ref(*space);
   auto stream         = cudf::get_default_stream();
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   auto const try_cast = GENERATE(false, true);
   auto const type     = cudf::data_type{cudf::type_to_id<TestType>()};
   std::vector<TestType> const values{
@@ -4103,7 +3899,8 @@ TEMPLATE_TEST_CASE("integer to VARCHAR composes with OR and LIKE and broadcasts 
                    "[expression_evaluator][integer_varchar_cast]",
                    mat_strategy,
                    ast_interpret_strategy,
-                   ast_jit_strategy)
+                   ast_jit_strategy,
+                   nvrtc_jit_strategy)
 {
   auto* space        = get_default_gpu_space();
   auto const integer = logical_type::make(type_id::INTEGER);
@@ -4157,9 +3954,11 @@ TEMPLATE_TEST_CASE("integer to VARCHAR composes with OR and LIKE and broadcasts 
 TEST_CASE("Floating comparisons order NaN above infinity and preserve NULL",
           "[expression_evaluator][nan_comparison]")
 {
-  auto& space   = *get_default_gpu_space();
-  auto strategy = GENERATE(
-    exp_strategy_enum::MATERIALIZE, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto& space           = *get_default_gpu_space();
+  auto strategy         = GENERATE(exp_strategy_enum::MATERIALIZE,
+                           exp_strategy_enum::AST_INTERPRET,
+                           exp_strategy_enum::AST_JIT,
+                           exp_strategy_enum::NVRTC_JIT);
   auto single_precision = GENERATE(false, true);
   auto const inf        = std::numeric_limits<double>::infinity();
   std::vector<double> domain{-inf, -1, 0, inf, std::numeric_limits<double>::quiet_NaN(), 0};
@@ -4281,7 +4080,10 @@ TEMPLATE_TEST_CASE("BETWEEN and NOT BETWEEN preserve three-valued logic with col
                    double)
 {
   auto& space         = *get_default_gpu_space();
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const strategy = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
   auto const negated  = GENERATE(false, true);
   auto const type     = logical_type::make(std::is_same_v<TestType, int32_t> ? type_id::INTEGER
                                        : std::is_same_v<TestType, float> ? type_id::FLOAT
@@ -4348,9 +4150,12 @@ TEMPLATE_TEST_CASE("Floating IN and NOT IN distinguish NaN matches from NULL non
                    float,
                    double)
 {
-  auto& space         = *get_default_gpu_space();
-  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
-  auto const negated  = GENERATE(false, true);
+  auto& space             = *get_default_gpu_space();
+  auto const strategy     = GENERATE(MAT,
+                                 exp_strategy_enum::AST_INTERPRET,
+                                 exp_strategy_enum::AST_JIT,
+                                 exp_strategy_enum::NVRTC_JIT);
+  auto const negated      = GENERATE(false, true);
   auto const null_first   = GENERATE(false, true);
   auto const finite_match = GENERATE(false, true);
   auto const type =
@@ -4517,6 +4322,215 @@ TEMPLATE_TEST_CASE("MATERIALIZE floating IN with only NULL constants returns NUL
   auto output = evaluator.evaluate(cudf::table_view{{input->view()}});
   REQUIRE(output->num_rows() == 3);
   REQUIRE(copy_valids_to_host(output->view().column(0)) == std::vector<bool>{false, false, false});
+}
+
+TEST_CASE("list_transform only evaluates elements in the input slice",
+          "[expression_evaluator][list]")
+{
+  auto& space       = *get_default_gpu_space();
+  auto const mr     = get_resource_ref(space);
+  auto const stream = cudf::get_default_stream();
+  auto const i32    = cudf::data_type{cudf::type_id::INT32};
+  auto input =
+    cudf::make_lists_column(2,
+                            make_carrier_column<int32_t>(space, i32, {0, 2, 3}),
+                            make_carrier_column<int32_t>(space, i32, {10, 11, 20}),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
+
+  auto const list_type = sirius::logical_type::make(sirius::type_id::LIST);
+  auto const int_type  = sirius::logical_type::make(sirius::type_id::INTEGER);
+  std::vector<std::unique_ptr<sirius::ast::node>> args;
+  args.push_back(std::make_unique<sirius::ast::node>(sirius::ast::reference{0, list_type}));
+  args.push_back(std::make_unique<sirius::ast::node>(sirius::ast::reference{0, int_type}));
+  sirius::ast::node expr{
+    sirius::ast::function_call{sirius::function_id::list_transform, std::move(args), list_type}};
+  auto [begin, end, expected] =
+    GENERATE(table<int, int, std::vector<int32_t>>({{0, 0, {}}, {0, 1, {10, 11}}, {1, 2, {20}}}));
+  auto const slice = cudf::slice(input->view(), {begin, end}, stream).front();
+  sirius::expression_evaluator evaluator{expr, mr, stream};
+  auto const output = evaluator.evaluate(cudf::table_view{{slice}});
+  auto const lists  = cudf::lists_column_view{output->view().column(0)};
+  CHECK(lists.size() == end - begin);
+  CHECK(copy_column_to_host<int32_t>(lists.parent().child(1)) == expected);
+}
+
+// TPC-DS q8 filters on a 400-entry string IN list. Lowered to a comparison chain, every entry is a
+// separate input of the cuDF JIT kernel, which NVRTC fails to compile.
+TEMPLATE_TEST_CASE("Long constant IN lists preserve membership semantics under every strategy",
+                   "[expression_evaluator][in_list][constant_in][null_logic][large_in_list]",
+                   int32_t,
+                   double,
+                   std::string)
+{
+  auto& space         = *get_default_gpu_space();
+  auto mr             = get_resource_ref(space);
+  auto stream         = cudf::get_default_stream();
+  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const length   = GENERATE(
+    exp_executor::max_ast_in_list_size, exp_executor::max_ast_in_list_size + 1, std::size_t{400});
+  auto const include_null = GENERATE(false, true);
+  auto const negated      = GENERATE(false, true);
+  // Under NOT, the IN list is evaluated as an AST operand.
+  auto const wrapped = GENERATE(false, true);
+
+  constexpr bool is_string = std::is_same_v<TestType, std::string>;
+  auto const type          = logical_type::make(is_string ? type_id::VARCHAR
+                                       : std::is_same_v<TestType, int32_t> ? type_id::INTEGER
+                                                                           : type_id::DOUBLE);
+  auto to_value            = [](int key) -> TestType {
+    if constexpr (is_string)
+      return std::format("{:05d}", key);
+    else
+      return static_cast<TestType>(key);
+  };
+  auto constant = [&](int key) {
+    return std::make_unique<ast_node>(sirius::ast::constant{sirius::value{to_value(key)}, type});
+  };
+
+  // The list holds the keys 3 * i for i < length.
+  auto const last = 3 * static_cast<int>(length - 1);
+  std::vector<std::optional<int>> const probe_keys{0, 3, last, 1, -3, last + 3, std::nullopt};
+  std::vector<std::unique_ptr<ast_node>> list;
+  for (std::size_t i = 0; i < length; ++i)
+    list.push_back(constant(3 * static_cast<int>(i)));
+  if (include_null) list.push_back(make_null_const(type));
+  auto expr = make_in(make_ref_typed(0, type), std::move(list), negated);
+  if (wrapped) expr = make_unary(sirius::ast::unary_op::kind::op_not, std::move(expr));
+
+  std::unique_ptr<cudf::column> input;
+  if constexpr (is_string) {
+    std::vector<std::unique_ptr<cudf::column>> rows;
+    std::vector<cudf::column_view> row_views;
+    for (auto const& key : probe_keys) {
+      cudf::string_scalar scalar(key ? to_value(*key) : "", key.has_value(), stream, mr);
+      rows.push_back(cudf::make_column_from_scalar(scalar, 1, stream, mr));
+      row_views.push_back(rows.back()->view());
+    }
+    input = cudf::concatenate(row_views, stream, mr);
+  } else {
+    std::vector<std::optional<TestType>> rows;
+    for (auto const& key : probe_keys)
+      rows.push_back(key ? std::optional{to_value(*key)} : std::nullopt);
+    // -0.0 equals the list entry 0.0.
+    if constexpr (std::is_floating_point_v<TestType>) rows[0] = -TestType{0};
+    input =
+      make_nullable_rep_column<TestType>(space, sirius::require_cudf_type(type), rows, TestType{0});
+  }
+
+  exp_executor evaluator(*expr, mr, stream, sirius::expression_query_policy{strategy}, 1);
+  auto output       = evaluator.evaluate(cudf::table_view{{input->view()}});
+  auto const values = copy_column_to_host<int8_t>(output->view().column(0));
+  auto const valid  = copy_valids_to_host(output->view().column(0));
+  REQUIRE(values.size() == probe_keys.size());
+  for (std::size_t i = 0; i < probe_keys.size(); ++i) {
+    CAPTURE(strategy, length, include_null, negated, wrapped, i);
+    auto const key     = probe_keys[i];
+    bool const matches = key && *key >= 0 && *key <= last && *key % 3 == 0;
+    // A NULL entry turns every nonmatch into NULL, for NOT IN too.
+    bool const expected_valid = key.has_value() && (matches || !include_null);
+    REQUIRE(valid[i] == expected_valid);
+    if (expected_valid) CHECK(bool(values[i]) == (matches != negated != wrapped));
+  }
+}
+
+// Short IN lists stay fused into the enclosing AST, so an OR of many of them, or one long list
+// with a nonconstant entry, lowers to more inputs than NVRTC compiles into one JIT kernel.
+TEST_CASE("AST_JIT splits expressions with too many operators for one kernel",
+          "[expression_evaluator][in_list][large_in_list]")
+{
+  auto& space         = *get_default_gpu_space();
+  auto mr             = get_resource_ref(space);
+  auto stream         = cudf::get_default_stream();
+  auto const strategy = GENERATE(MAT, exp_strategy_enum::AST_INTERPRET, exp_strategy_enum::AST_JIT);
+  auto const many_lists = GENERATE(true, false);
+  auto const int_type   = logical_type::make(type_id::INTEGER);
+  auto constant         = [&](int v) {
+    return std::make_unique<ast_node>(sirius::ast::constant{sirius::value{v}, int_type});
+  };
+
+  // Many lists: 25 lists, list j holding 1000 * j + i for i < max_ast_in_list_size.
+  // One list: 3 * i for i < 400, plus the column y.
+  constexpr int lists     = 25;
+  constexpr int long_list = 400;
+  auto const short_list   = static_cast<int>(exp_executor::max_ast_in_list_size);
+  std::unique_ptr<ast_node> expr;
+  if (many_lists) {
+    std::vector<std::unique_ptr<ast_node>> disjuncts;
+    for (int j = 0; j < lists; ++j) {
+      std::vector<std::unique_ptr<ast_node>> list;
+      for (int i = 0; i < short_list; ++i)
+        list.push_back(constant(1000 * j + i));
+      disjuncts.push_back(make_in(make_ref_typed(0, int_type), std::move(list), false));
+    }
+    expr = make_conj(sirius::ast::conjunction::kind::op_or, std::move(disjuncts));
+  } else {
+    std::vector<std::unique_ptr<ast_node>> list;
+    for (int i = 0; i < long_list; ++i)
+      list.push_back(constant(3 * i));
+    list.push_back(make_ref_typed(1, int_type));
+    expr = make_in(make_ref_typed(0, int_type), std::move(list), false);
+  }
+  REQUIRE(expr->cudf_ast_op_count() > exp_executor::max_ast_jit_op_count);
+  auto const matches = [&](int x, int y) {
+    if (many_lists) return x >= 0 && x / 1000 < lists && x % 1000 < short_list;
+    return (x >= 0 && x % 3 == 0 && x / 3 < long_list) || x == y;
+  };
+
+  std::vector<std::optional<int32_t>> const xs{
+    0, 15, 16, 24015, 25000, 3, 1197, 1200, 7, std::nullopt};
+  std::vector<std::optional<int32_t>> const ys{1, 1, 1, 1, 1, 1, 1, 1, 7, 5};
+  auto const cudf_type = sirius::require_cudf_type(int_type);
+  auto x               = make_nullable_rep_column<int32_t>(space, cudf_type, xs, 0);
+  auto y               = make_nullable_rep_column<int32_t>(space, cudf_type, ys, 0);
+
+  exp_executor evaluator(*expr, mr, stream, sirius::expression_query_policy{strategy}, 1);
+  auto output       = evaluator.evaluate(cudf::table_view{{x->view(), y->view()}});
+  auto const values = copy_column_to_host<int8_t>(output->view().column(0));
+  auto const valid  = copy_valids_to_host(output->view().column(0));
+  REQUIRE(values.size() == xs.size());
+  for (std::size_t i = 0; i < xs.size(); ++i) {
+    CAPTURE(strategy, many_lists, i);
+    REQUIRE(valid[i] == xs[i].has_value());
+    if (xs[i]) CHECK(bool(values[i]) == matches(*xs[i], *ys[i]));
+  }
+  // Each short list is still fused into its own AST.
+  if (strategy == exp_strategy_enum::AST_JIT && many_lists) {
+    CHECK(evaluator.ast_jit_evaluation_count_for_testing() == lists);
+  }
+}
+
+// cuDF's JIT cache keeps a kernel whose compilation failed and reports the failure to every later
+// caller as std::future_error. The kernel's shape is unique to this test because the failure stays
+// in the process-wide cache.
+TEST_CASE("A cached JIT compilation failure is reported as an internal exception",
+          "[expression_evaluator][ast_jit][large_in_list]")
+{
+  auto& space = *get_default_gpu_space();
+  auto mr     = get_resource_ref(space);
+  auto stream = cudf::get_default_stream();
+  auto input  = make_nullable_rep_column<int64_t>(
+    space, cudf::data_type{cudf::type_id::INT64}, {std::optional<int64_t>{2}, std::nullopt}, 0);
+
+  // x = 2 OR x = 7 OR ... over 777 literals, far more kernel inputs than NVRTC compiles.
+  std::vector<std::unique_ptr<cudf::numeric_scalar<int64_t>>> literals;
+  cudf::ast::tree tree;
+  auto const& column                 = tree.emplace<cudf::ast::column_reference>(0);
+  cudf::ast::expression const* chain = nullptr;
+  for (int64_t i = 0; i < 777; ++i) {
+    literals.push_back(
+      std::make_unique<cudf::numeric_scalar<int64_t>>(5 * i + 2, true, stream, mr));
+    auto const& literal = tree.emplace<cudf::ast::literal>(*literals.back());
+    auto const& equal =
+      tree.emplace<cudf::ast::operation>(cudf::ast::ast_operator::EQUAL, column, literal);
+    chain = chain ? &tree.emplace<cudf::ast::operation>(
+                      cudf::ast::ast_operator::NULL_LOGICAL_OR, *chain, equal)
+                  : &equal;
+  }
+  cudf::table_view const table{{input->view()}};
+  REQUIRE_THROWS(sirius::cudf_compat::compute_column_jit(table, *chain, stream, mr));
+  REQUIRE_THROWS_AS(sirius::cudf_compat::compute_column_jit(table, *chain, stream, mr),
+                    sirius::internal_exception);
 }
 
 TEST_CASE("a constant of an unsupported scalar type names the type",

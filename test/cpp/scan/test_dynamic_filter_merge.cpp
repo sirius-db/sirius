@@ -22,6 +22,7 @@
  */
 
 #include "cudf/ast_compat.hpp"
+#include "expression_evaluator/ast_test_support.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "utils/host_allocation_fault.hpp"
 #include "utils/sirius_test_env.hpp"
@@ -3748,6 +3749,64 @@ TEST_CASE("cached residual uses original positions and residual denominator",
   REQUIRE(gate_test_access::filter_keep_ratio(gate, {filter.get(), 0}, 1) == Approx(0.75));
   REQUIRE_FALSE(gate_test_access::applicable(gate, channel->snapshot()));
   REQUIRE_FALSE(gate_test_access::needs_combined_sample(gate, channel->snapshot()));
+}
+
+TEST_CASE("cached residual raises under nvrtc_jit only for a row that none of its filters excludes",
+          "[dynamic_filter][scan_merge][cached_checkpoint][nvrtc_jit][sql_errors][filter_set]")
+{
+  using namespace sirius::expr_test;
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto const int32_type     = cudf::data_type{cudf::type_id::INT32};
+  auto const integer        = sirius::logical_type::make(sirius::type_id::INTEGER);
+  // Column 0 is the key, column 1 is `a` and column 2 is `g`. `a + a` overflows on row 1.
+  auto const excluded = GENERATE(true, false);
+  CAPTURE(excluded);
+  std::vector<int32_t> const a{7, std::numeric_limits<int32_t>::max(), 7, 7};
+  std::vector<int32_t> const g{1, excluded ? 0 : 1, 1, 1};
+  auto columns = make_sequence_table<int64_t>(4, stream)->release();
+  columns.push_back(std::move(make_values_table(a, int32_type, stream)->release().front()));
+  columns.push_back(std::move(make_values_table(g, int32_type, stream)->release().front()));
+  std::shared_ptr<cudf::table const> input = std::make_shared<cudf::table>(std::move(columns));
+
+  // The residual `a + a > 0 AND g = 1` of the scan's filters, with the filter that overflows first.
+  std::vector<std::unique_ptr<ast_node>> addends;
+  addends.push_back(make_ref_typed(1, integer));
+  addends.push_back(make_ref_typed(1, integer));
+  std::vector<std::unique_ptr<ast_node>> filters;
+  filters.push_back(make_cmp(sirius::comparison_type::gt,
+                             make_func(sirius::function_id::add, std::move(addends), integer),
+                             make_int_const(0)));
+  filters.push_back(
+    make_cmp(sirius::comparison_type::equal, make_ref_typed(2, integer), make_int_const(1)));
+  auto layout     = cached_layout();
+  layout.residual = make_conj(sirius::ast::conjunction::kind::op_and, std::move(filters));
+
+  auto channel  = std::make_shared<sirius_dynamic_filter_set>();
+  auto producer = channel->register_producer({0});
+  REQUIRE(producer.push_filter(0, make_in_list_prefix(3, stream)));
+  dynamic_filter_consumer consumer(channel, {}, {});
+  std::vector<binding> bindings{{0, 0}};
+  auto program =
+    consumer.prepare({.source = input->view(), .bindings = bindings, .cached_layout = &layout});
+  REQUIRE(program);
+  auto const apply = [&] {
+    return consumer.apply(std::move(*program),
+                          owning_table_view{input, input->view()},
+                          stream,
+                          cudf::get_current_device_resource_ref(),
+                          false,
+                          nullptr,
+                          {.strategy = sirius::expression_evaluator_strategy::NVRTC_JIT});
+  };
+
+  if (excluded) {
+    // Rows 0, 2 and 3 pass the residual, and the membership filter keeps keys 0 to 2.
+    auto result = apply();
+    REQUIRE(to_host_int64(result.take_output()->view().column(0), stream) ==
+            std::vector<int64_t>{0, 2});
+  } else {
+    REQUIRE_THROWS_WITH(apply(), Catch::Matchers::ContainsSubstring("INTEGER + INTEGER"));
+  }
 }
 
 TEST_CASE("cached masks preserve correlated prefixes across original-row probes",

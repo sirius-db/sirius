@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_operator.hpp"
 #include "planner/equal_join_sharing.hpp"
+#include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_flat_tree.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
@@ -605,24 +606,16 @@ TEST_CASE_METHOD(equal_join_fixture,
                  "equal join sharing tells a floating-point zero from its negation",
                  "[planner][equal_join_sharing]")
 {
-  // `-0.0` and `0.0` compare equal as values, but `atan2` and division see the sign: these sides
-  // keep different rows.
+  // `-0.0` and `0.0` compare equal as values, but `atan2` sees the sign: these sides keep different
+  // rows. Nothing here can throw, which would keep the joins apart by itself.
   auto const side = [](std::string const& zero) {
     return "SELECT ps_partkey FROM partsupp, supplier, nation WHERE " + q11_where + " AND atan2(" +
-           zero + ", -ps_availqty) < 0";
+           zero + ", -ps_supplycost) < 0";
   };
   SECTION("in a predicate")
   {
     check_declined(side("'-0.0'::DOUBLE") + " UNION ALL " + side("CAST(0 AS DOUBLE)"));
     check_declined(side("CAST(0 AS DOUBLE)") + " UNION ALL " + side("'-0.0'::DOUBLE"));
-  }
-  SECTION("in an output column computed below the join")
-  {
-    auto const output = [](std::string const& zero) {
-      return "SELECT ps_partkey, v FROM (SELECT ps_partkey, ps_suppkey, 1 / (" + zero +
-             " * ps_availqty) AS v FROM partsupp) p, supplier, nation WHERE " + q11_where;
-    };
-    check_declined(output("'-0.0'::DOUBLE") + " UNION ALL " + output("CAST(0 AS DOUBLE)"));
   }
   SECTION("but matches other floating-point constants, and a zero that is only compared")
   {
@@ -752,6 +745,78 @@ TEST_CASE_METHOD(equal_join_fixture,
     CHECK(result.removed == 1);
     CHECK(result.after.find("Dynamic Filter") == std::string::npos);
     CHECK(result.after.find("optional") != std::string::npos);
+  }
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal join sharing runs after partial aggregate pushdown, as the optimizer hook "
+                 "orders them",
+                 "[planner][equal_join_sharing]")
+{
+  // What `sirius_optimizer_hook` does to a copy of the optimized plan, with or without the
+  // pushdown before the sharing.
+  struct passes {
+    std::size_t pushed  = 0;
+    std::size_t removed = 0;
+  };
+  auto const run = [&](std::string const& query, bool push) {
+    INFO(query);
+    passes result;
+    with_optimized_plan(*con, query, [&](ClientContext& context, Binder& binder, auto& plan) {
+      auto copy = sirius::transparent::copy_logical_plan(*plan, context);
+      if (push) {
+        result.pushed =
+          sirius::planner::push_partial_aggregates_below_joins(context, binder, copy).pushed;
+      }
+      sirius::planner::convert_mark_joins(context, copy);
+      result.removed = sirius::planner::share_equal_joins(context, binder, copy);
+    });
+    return result;
+  };
+
+  SECTION("q11: the pushdown leaves its joins alone and the sharing still applies")
+  {
+    auto const result = run(q11_shape(), true);
+    CHECK(result.pushed == 0);
+    CHECK(result.removed == 1);
+  }
+  SECTION("a join the pushdown rewrote is not shared")
+  {
+    // The first side groups by the variable-width `n_name`, which `nation` adds, so the pushdown
+    // sums each nation's rows of `partsupp` and `supplier` below that join. The second side groups
+    // by a fixed-width key only and is left alone.
+    auto const side = [](std::string const& label, std::string const& groups) {
+      return "SELECT n_nationkey, " + label +
+             " AS label, sum(ps_supplycost) AS total FROM partsupp, supplier, nation WHERE "
+             "ps_suppkey = s_suppkey AND s_nationkey = n_nationkey GROUP BY " +
+             groups;
+    };
+    auto const query =
+      side("n_name", "n_nationkey, n_name") + " UNION ALL " + side("NULL::VARCHAR", "n_nationkey");
+    auto const pushed_first = run(query, true);
+    CHECK(pushed_first.pushed == 1);
+    CHECK(pushed_first.removed == 0);
+    // Control: without the pushdown both joins are the same and are shared.
+    CHECK(run(query, false).removed == 1);
+  }
+}
+
+TEST_CASE_METHOD(equal_join_fixture,
+                 "equal join sharing leaves joins with an expression that can throw alone",
+                 "[planner][equal_join_sharing]")
+{
+  // Both sides compute a column of `nation` below their joins. DuckDB keeps a cast that can throw
+  // (most names are not numbers) there, so the regions hold it.
+  auto const both_sides = [](std::string const& value) {
+    auto const side =
+      "SELECT ps_partkey, v FROM partsupp, supplier, (SELECT n_nationkey, n_name, " + value +
+      " AS v FROM nation) n WHERE " + q11_where;
+    return side + " UNION ALL " + side;
+  };
+  SECTION("a cast that can throw") { check_declined(both_sides("CAST(n_name AS INTEGER)")); }
+  SECTION("but shares the same joins with a cast that cannot throw")
+  {
+    CHECK(share(both_sides("TRY_CAST(n_name AS INTEGER)")).removed == 1);
   }
 }
 

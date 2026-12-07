@@ -113,6 +113,7 @@ TEST_CASE("Sirius settings are registered", "[sirius][config][isolated_context]"
 
   constexpr std::array settings{"expression_evaluator_strategy",
                                 "enable_regex_jit_impl",
+                                "nvrtc_jit_fuse_multiply_add",
                                 "enable_duckdb_fallback",
                                 "like_swar_fastpath"};
   for (auto const* name : settings) {
@@ -367,6 +368,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "enable_dynamic_filter_multi_partition") == 0);
     REQUIRE(setting_count(con, "max_dynamic_filter_bloom_bytes_per_gpu") == 0);
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 0);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 0);
     REQUIRE(setting_count(con, "scan_task_batch_size") == 0);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 0);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 0);
@@ -441,6 +443,8 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(con.Query("SET enable_dynamic_filter_multi_partition = true")->HasError());
     REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 1024")->HasError());
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 0);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 0);
+    REQUIRE(con.Query("SET enable_dynamic_filter_row_group_pruning = false")->HasError());
     REQUIRE(setting_count(con, "scan_task_batch_size") == 0);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 0);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 0);
@@ -468,6 +472,7 @@ TEST_CASE("Test-only settings require explicit process opt-in",
     REQUIRE(setting_count(con, "max_dynamic_filter_bloom_bytes_per_gpu") == 0);
     REQUIRE(con.Query("SET max_dynamic_filter_bloom_bytes_per_gpu = 1024")->HasError());
     REQUIRE(setting_count(con, "enable_dynamic_zone_map_filter") == 1);
+    REQUIRE(setting_count(con, "enable_dynamic_filter_row_group_pruning") == 1);
     REQUIRE(setting_count(con, "scan_task_batch_size") == 1);
     REQUIRE(setting_count(con, "fuse_merge_pipelines") == 1);
     REQUIRE(setting_count(con, "enable_runtime_distinct_build_probe") == 1);
@@ -1150,7 +1155,7 @@ void require_shared_operator_defaults(const sirius::operator_params& params, uin
   REQUIRE(params.hash_partition_bytes == batch);
   REQUIRE(params.concat_batch_bytes == batch);
   REQUIRE(params.cross_join_task_bytes == batch);
-  REQUIRE(params.sort_sample_bytes == batch);
+  REQUIRE(params.sort_sample_bytes == 0);
   REQUIRE(params.max_build_hash_table_bytes == 8 * batch);
   REQUIRE(params.max_build_probe_resident_bytes == 8 * batch);
   REQUIRE(params.max_dynamic_filter_bloom_bytes_per_gpu() == 4 * batch);
@@ -1451,7 +1456,7 @@ TEST_CASE("effective-capacity defaults seed DuckDB SET and RESET",
   REQUIRE(settings->Collection().GetValue(0, 0).GetValue<uint64_t>() == expected_batch);
   REQUIRE(settings->Collection().GetValue(1, 0).GetValue<uint64_t>() == expected_batch);
   REQUIRE(settings->Collection().GetValue(2, 0).GetValue<uint64_t>() == expected_batch);
-  REQUIRE(settings->Collection().GetValue(3, 0).GetValue<uint64_t>() == expected_batch);
+  REQUIRE(settings->Collection().GetValue(3, 0).GetValue<uint64_t>() == 0);
   REQUIRE(settings->Collection().GetValue(4, 0).GetValue<uint64_t>() == 8 * expected_batch);
   REQUIRE(settings->Collection().GetValue(5, 0).GetValue<uint64_t>() == 8 * expected_batch);
 
@@ -1777,10 +1782,12 @@ TEST_CASE("YAML-backed operator and compression settings are DuckDB defaults",
       current_setting('enable_dictionary_carrier')::BOOLEAN,
       current_setting('iceberg_equality_key_bounds_max_bytes')::UBIGINT,
       current_setting('iceberg_equality_key_bounds_max_comparisons')::UBIGINT,
-      current_setting('iceberg_equality_key_bound_max_length')::UBIGINT
+      current_setting('iceberg_equality_key_bound_max_length')::UBIGINT,
+      current_setting('enable_dynamic_filter_row_group_pruning')::BOOLEAN
   )");
   REQUIRE(settings != nullptr);
   REQUIRE_FALSE(settings->HasError());
+  REQUIRE_FALSE(settings->Collection().GetValue(29, 0).GetValue<bool>());
 
   constexpr uint64_t mib = 1024ULL * 1024;
   REQUIRE(settings->Collection().GetValue(0, 0).GetValue<uint64_t>() == 1 * mib);
@@ -2939,15 +2946,20 @@ TEST_CASE("Sirius query options stay local and snapshots remain immutable",
   execute(a, "SET scan_task_batch_size=12345");
   execute(a, "SET expression_evaluator_strategy='materialize'");
   execute(a, "SET enable_regex_jit_impl=false");
+  CHECK_FALSE(defaults.nvrtc_jit_fuse_multiply_add);
+  execute(a, "SET nvrtc_jit_fuse_multiply_add=true");
   execute(a, "SET pin_table_input_compression_plan_dir='/tmp/a-plans'");
   auto first = duckdb::query_operator_options(*a.context);
   CHECK(first->scan_task_batch_size == 12345);
   CHECK(first->expression_strategy == sirius::expression_evaluator_strategy::MATERIALIZE);
   CHECK_FALSE(first->enable_regex_jit);
+  CHECK(first->nvrtc_jit_fuse_multiply_add);
+  CHECK(first->expression_policy().nvrtc_jit_fuse_multiply_add);
   auto other = duckdb::query_operator_options(*b.context);
   CHECK(other->scan_task_batch_size == defaults.scan_task_batch_size);
   CHECK(other->expression_strategy == defaults.expression_strategy);
   CHECK(other->enable_regex_jit);
+  CHECK_FALSE(other->nvrtc_jit_fuse_multiply_add);
   CHECK(duckdb::session_compression_config(*b.context).input_plan_dir != "/tmp/a-plans");
   execute(a, "SET scan_task_batch_size=67890");
   CHECK(first->scan_task_batch_size == 12345);
@@ -2955,18 +2967,22 @@ TEST_CASE("Sirius query options stay local and snapshots remain immutable",
   CHECK(runtime->get_config().get_operator_params().scan_task_batch_size ==
         defaults.scan_task_batch_size);
   for (auto sql : {"SET GLOBAL expression_evaluator_strategy='ast_jit'",
-                   "SET GLOBAL enable_regex_jit_impl=true"}) {
+                   "SET GLOBAL enable_regex_jit_impl=true",
+                   "SET GLOBAL nvrtc_jit_fuse_multiply_add=true"}) {
     auto rejected = a.Query(sql);
     REQUIRE(rejected->HasError());
   }
   execute(a, "RESET expression_evaluator_strategy");
   execute(a, "RESET enable_regex_jit_impl");
+  execute(a, "RESET nvrtc_jit_fuse_multiply_add");
   auto reset_policy = duckdb::query_operator_options(*a.context)->expression_policy();
   CHECK(reset_policy.strategy == defaults.expression_strategy);
   CHECK(reset_policy.regex_jit == defaults.enable_regex_jit);
+  CHECK(reset_policy.nvrtc_jit_fuse_multiply_add == defaults.nvrtc_jit_fuse_multiply_add);
   // RESET affects future queries, not the snapshot already handed to an evaluator.
   CHECK(first->expression_strategy == sirius::expression_evaluator_strategy::MATERIALIZE);
   CHECK_FALSE(first->enable_regex_jit);
+  CHECK(first->nvrtc_jit_fuse_multiply_add);
   auto global = a.Query("SET GLOBAL scan_task_batch_size=1");
   REQUIRE(global->HasError());
   CHECK(duckdb::query_operator_options(*a.context)->scan_task_batch_size == 67890);

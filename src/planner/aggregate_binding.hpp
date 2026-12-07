@@ -70,7 +70,7 @@ namespace sirius::planner {
 /**
  * @brief Whether a final group can combine subtotals from different partial-aggregation keys.
  *
- * This dictinction is necessary for floating-point aggregates, where `MULTIPLE_KEYS_PER_GROUP` can
+ * This distinction is necessary for floating-point aggregates, where `MULTIPLE_KEYS_PER_GROUP` can
  * produce inconsistent results. See `sum_blocker` for more details.
  */
 enum class sum_grouping : std::uint8_t {

@@ -31,6 +31,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
+#include "sirius/exception.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -110,32 +111,34 @@ bool add_opaque(LogicalOperator& op, flat_tree& tree)
   auto const bindings = op.GetColumnBindings();
   if (bindings.size() != op.types.size()) { return false; }
   auto const id = tree.leaves.size();
-  tree.leaves.push_back({leaf_kind::opaque, &op});
+  tree.leaves.push_back({leaf_kind::opaque, &op, {}});
   for (std::size_t i = 0; i < bindings.size(); ++i) {
     tree.columns[bindings[i]] = column(op.types[i], canonical(id, i));
   }
   return true;
 }
 
-/// Append the terms of the conjunction @p predicate to @p out, leaving out DuckDB's optional
-/// filters. An optional filter is a pruning hint (sparse OR/IN zone-map hint or Top-N dynamic
-/// filter) that is TRUE for every row its branch needs; Sirius scan pruning may evaluate optional
-/// filters against chunk/row-group statistics, so callers that hoist one scan to serve multiple
-/// branches must strip optional filters not shared by every consumer.
-void add_required_terms(unique_ptr<Expression> predicate, std::vector<unique_ptr<Expression>>& out)
+/// Append each term of the conjunction @p filter to @p optional when it is an optional filter, and
+/// to @p required otherwise.
+void add_terms(unique_ptr<Expression> filter,
+               std::vector<unique_ptr<Expression>>& required,
+               std::vector<unique_ptr<Expression>>& optional)
 {
-  if (duckdb::ExpressionFilter::IsRootOptionalExpression(*predicate)) { return; }
-  if (predicate->GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
-    out.push_back(std::move(predicate));
+  if (duckdb::ExpressionFilter::IsRootOptionalExpression(*filter)) {
+    optional.push_back(std::move(filter));
     return;
   }
-  for (auto& term : predicate->Cast<duckdb::BoundConjunctionExpression>().GetChildrenMutable()) {
-    add_required_terms(std::move(term), out);
+  if (filter->GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
+    required.push_back(std::move(filter));
+    return;
+  }
+  for (auto& term : filter->Cast<duckdb::BoundConjunctionExpression>().GetChildrenMutable()) {
+    add_terms(std::move(term), required, optional);
   }
 }
 
-/// A scan as a leaf, its pushed-down filters other than optional ones as predicates. False when a
-/// column or filter is not a plain base column, leaving the scan to be an opaque leaf.
+/// A scan as a leaf, its pushed-down filters as predicates and its optional filters on the leaf.
+/// False when a column or filter is not a plain base column, leaving the scan to be an opaque leaf.
 bool add_scan(duckdb::LogicalGet& get, flat_tree& tree)
 {
   if (!get.children.empty() || get.table_filters.HasMultiColumnFilters()) { return false; }
@@ -148,13 +151,14 @@ bool add_scan(duckdb::LogicalGet& get, flat_tree& tree)
     columns.emplace_back(binding, column(get.returned_types[*base], canonical(id, *base)));
   }
   std::vector<unique_ptr<Expression>> filters;
+  std::vector<unique_ptr<Expression>> optional_filters;
   for (auto const& entry : get.table_filters) {
     auto const base = base_column(get, entry.GetIndex().GetIndex());
     if (!base) { return false; }
     auto const tested = column(get.returned_types[*base], canonical(id, *base));
-    add_required_terms(entry.Filter().ToExpression(*tested), filters);
+    add_terms(entry.Filter().ToExpression(*tested), filters, optional_filters);
   }
-  tree.leaves.push_back({leaf_kind::scan, &get});
+  tree.leaves.push_back({leaf_kind::scan, &get, std::move(optional_filters)});
   for (auto& [binding, value] : columns) {
     tree.columns[binding] = std::move(value);
   }
@@ -169,7 +173,7 @@ bool add_cte_ref(duckdb::LogicalCTERef& ref, flat_tree& tree)
 {
   if (ref.is_recurring || ref.correlated_columns != 0) { return false; }
   auto const id = tree.leaves.size();
-  tree.leaves.push_back({leaf_kind::cte_ref, &ref});
+  tree.leaves.push_back({leaf_kind::cte_ref, &ref, {}});
   for (std::size_t i = 0; i < ref.chunk_types.size(); ++i) {
     tree.columns[ColumnBinding(ref.table_index, ProjectionIndex(i))] =
       column(ref.chunk_types[i], canonical(id, i));
@@ -251,7 +255,7 @@ std::optional<distinct_cte_column> match_distinct_cte_column(LogicalOperator& op
 std::size_t add_keys(flat_tree& tree, key_source& keys, LogicalOperator& op)
 {
   auto const id = tree.leaves.size();
-  tree.leaves.push_back({leaf_kind::keys, &op});
+  tree.leaves.push_back({leaf_kind::keys, &op, {}});
   keys.leaf = id;
   return id;
 }
@@ -605,12 +609,43 @@ unique_ptr<Expression> remap_leaves(Expression const& expression,
       auto& column       = ref->Cast<duckdb::BoundColumnRefExpression>();
       auto const binding = column.Binding();
       if (binding.table_index.index >= leaf_of.size()) {
-        throw duckdb::InternalException("remap_leaves: leaf ordinal out of range");
+        throw sirius::internal_exception("remap_leaves: leaf ordinal out of range");
       }
       column.BindingMutable() =
         ColumnBinding(TableIndex(leaf_of[binding.table_index.index]), binding.column_index);
     });
   return copy;
+}
+
+bool optional_filters_covered(flat_tree const& supplier,
+                              std::size_t supplier_leaf,
+                              flat_tree const& user,
+                              std::size_t user_leaf)
+{
+  auto const& offered = user.leaves.at(user_leaf).optional_filters;
+  return std::ranges::all_of(
+    supplier.leaves.at(supplier_leaf).optional_filters, [&](unique_ptr<Expression> const& filter) {
+      // An optional filter reads only its own leaf's columns: name them as the user's leaf.
+      auto on_user_leaf = filter->Copy();
+      duckdb::ExpressionIterator::VisitExpressionClassMutable(
+        on_user_leaf, ExpressionClass::BOUND_COLUMN_REF, [&](unique_ptr<Expression>& ref) {
+          auto& column            = ref->Cast<duckdb::BoundColumnRefExpression>();
+          column.BindingMutable() = canonical(user_leaf, column.Binding().column_index);
+        });
+      return std::ranges::any_of(offered, [&](unique_ptr<Expression> const& other) {
+        return same_predicate(*on_user_leaf, *other);
+      });
+    });
+}
+
+bool can_throw(flat_tree const& tree)
+{
+  auto const throws = [](unique_ptr<Expression> const& expression) {
+    return expression->CanThrow();
+  };
+  return std::ranges::any_of(tree.predicates, throws) ||
+         std::ranges::any_of(tree.columns,
+                             [&](auto const& column) { return throws(column.second); });
 }
 
 namespace {

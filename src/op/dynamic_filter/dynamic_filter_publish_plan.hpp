@@ -17,7 +17,7 @@
 #pragma once
 
 #include "op/dynamic_filter/config.hpp"
-#include "op/dynamic_filter/cross_rank_filter_merge.hpp"
+#include "op/dynamic_filter/cross_worker_filter_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_replica_space.hpp"
 #include "op/dynamic_filter/dynamic_filter_source_policy.hpp"
 
@@ -60,7 +60,10 @@ enum class dynamic_filter_route_class : std::uint8_t { scan, direct };
 struct dynamic_filter_publication_policy {
   static constexpr double k_default_inlist_max_l2_fraction = 0.125;
 
-  bool emit_zone_map_filters            = false;
+  bool emit_zone_map_filters = false;
+  //! Give a whole-build membership filter its smallest and largest key, so a scan can skip the
+  //! row groups whose statistics rule every key out. Unlike a zone map it adds no row filter.
+  bool emit_key_ranges                  = false;
   double domain_coverage_threshold      = default_dynamic_filter_domain_coverage_threshold;
   double inlist_max_l2_fraction         = k_default_inlist_max_l2_fraction;
   bool enable_multi_partition           = false;
@@ -99,6 +102,11 @@ class dynamic_filter_publish_plan final {
     bool build_key_proven_unique = false;
     // NULL-safe equality: retain probe NULLs as conservative false positives.
     bool preserve_nulls = false;
+    /// Non-zero when the join's only evidence is a dynamic filter expected on the scan its build
+    /// consists of: that scan's row count (exact from a Parquet footer, an upper bound from the
+    /// catalog). The key is skipped when the build arrives about that large, since the expected
+    /// filter then removed nothing (`unreduced_build_gate_fires`).
+    std::size_t expected_reduced_scan_rows = 0;
 
     /// Whether the domain gate may judge this key: a uniqueness proof or a backed declaration
     [[nodiscard]] bool domain_gate_eligible() const noexcept
@@ -190,19 +198,19 @@ class dynamic_filter_publish_plan final {
    * @brief Merges this join's filters with the same join's in other processes, under @p policy,
    * which must make every process build filters that @p merge can combine.
    *
-   * Only before the plan runs: dynamic_filter_publication_session::set_cross_rank_merge() refuses
+   * Only before the plan runs: dynamic_filter_publication_session::set_cross_worker_merge() refuses
    * a sealed plan. Tests that build a plan directly call this one.
    */
-  void set_cross_rank_merge(std::shared_ptr<cross_rank_filter_merge> merge,
-                            dynamic_filter_publication_policy policy)
+  void set_cross_worker_merge(std::shared_ptr<cross_worker_filter_merge> merge,
+                              dynamic_filter_publication_policy policy)
   {
-    _cross_rank_merge = std::move(merge);
-    _policy           = policy;
+    _cross_worker_merge = std::move(merge);
+    _policy             = policy;
   }
-  //! The merge set by set_cross_rank_merge(), or null when this process's filters stand alone.
-  [[nodiscard]] cross_rank_filter_merge* cross_rank_merge() const noexcept
+  //! The merge set by set_cross_worker_merge(), or null when this process's filters stand alone.
+  [[nodiscard]] cross_worker_filter_merge* cross_worker_merge() const noexcept
   {
-    return _cross_rank_merge.get();
+    return _cross_worker_merge.get();
   }
 
  private:
@@ -210,7 +218,7 @@ class dynamic_filter_publish_plan final {
   std::vector<probe_target> _probe_targets;
   dynamic_filter_publication_policy _policy{};
   std::vector<dynamic_filter_replica_space> _replica_spaces;
-  std::shared_ptr<cross_rank_filter_merge> _cross_rank_merge;
+  std::shared_ptr<cross_worker_filter_merge> _cross_worker_merge;
 };
 
 }  // namespace sirius::op

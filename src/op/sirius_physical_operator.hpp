@@ -47,7 +47,7 @@
 
 namespace sirius {
 
-class like_multiliteral_cache;
+struct expression_query_caches;
 struct operator_params;
 
 namespace telemetry {
@@ -228,6 +228,16 @@ class operator_data {
   {
     return get_estimated_size_in_bytes();
   }
+
+  /**
+   * @brief Whether a task on this data stays out of the pipeline's memory history.
+   *
+   * The history predicts a task's peak memory from the size of its input. A task whose peak is
+   * set by something else says true: its operators size it with
+   * no_history_peak_memory_estimate() each time it runs, and its peak is not recorded for the
+   * tasks that follow. Its output still counts toward the pipeline's totals.
+   */
+  [[nodiscard]] virtual bool exclude_from_memory_history() const noexcept { return false; }
 
   /**
    * @brief Record the GPU this data should be processed on.
@@ -576,6 +586,13 @@ class sirius_physical_operator {
 
   virtual std::string params_to_string() const { return ""; }
 
+  //! What the operator adds to its pipeline's Quent declaration, under its name and id there;
+  //! nullopt for nothing.
+  [[nodiscard]] virtual std::optional<quent::DynamicAttributes> telemetry_attributes() const
+  {
+    return std::nullopt;
+  }
+
   virtual std::string to_string() const;
 
   void print() const;
@@ -609,7 +626,7 @@ class sirius_physical_operator {
 
   [[nodiscard]] bool like_swar_fastpath_enabled() const noexcept;
 
-  [[nodiscard]] std::shared_ptr<like_multiliteral_cache const> like_cache() const noexcept;
+  [[nodiscard]] std::shared_ptr<expression_query_caches const> expression_caches() const noexcept;
 
   //! Install a complete physical output schema. Callers must supply one entry per logical column;
   //! keeping this invariant local prevents a partial sidecar from silently shifting columns.
@@ -707,7 +724,10 @@ class sirius_physical_operator {
   [[nodiscard]] virtual std::string_view input_port_for(
     sirius_physical_operator const& producer) const;
 
-  /** @brief Return the input barrier; the default is FULL except for ORDER_BY producers. */
+  /**
+   * @brief Return the input barrier; the default is FULL except for ORDER_BY and SORT_KEY_SAMPLE
+   * producers.
+   */
   [[nodiscard]] virtual MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const;
 
@@ -786,8 +806,8 @@ class sirius_physical_operator {
   //! An operator is a pipeline sink iff its tree parent is a PARTITION, BUILD_FILTER, or
   //! DENSE_COUNT_JOIN — computed from `_parent_op` from the final tree. Those parents consume a
   //! child's output through a repository, so the child terminates its own pipeline. Unconditional
-  //! sinks (e.g. HGB, ORDER_BY, MERGE ops, CONCAT, PARTITION, DENSE_COUNT_JOIN) override to
-  //! `true`; SORT_SAMPLE overrides to `false`.
+  //! sinks (e.g. HGB, SORT_KEY_SAMPLE, MERGE ops, CONCAT, PARTITION, DENSE_COUNT_JOIN) override
+  //! to `true`; SORT_SAMPLE and an ORDER_BY under a SORT_KEY_SAMPLE override to `false`.
   virtual bool is_sink() const
   {
     return _parent_op != nullptr &&
@@ -947,7 +967,7 @@ class sirius_physical_operator {
   [[nodiscard]] virtual bool all_ports_empty();
 
   //! Whether the task creator may hand this operator a task with no input batches. A distributed
-  //! collective needs one on a rank whose input is empty, since the other ranks wait for it.
+  //! collective needs one on a worker whose input is empty, since the other workers wait for it.
   [[nodiscard]] virtual bool runs_without_input() const { return false; }
   //! Check if the pipeline is finished
   bool check_pipeline_finished();

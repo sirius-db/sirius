@@ -137,10 +137,12 @@ struct operator_options : block_base<operator_options> {
       .mark_production()
       .describe("target output size of each cross product task")
       .build();
+  /// 0 = all the sorted input; one scan batch for a sort whose rows are exchanged between workers.
   config_option<ubytes> sort_sample_bytes =
     option<ubytes>("sort_sample_bytes")
+      .fallback(ubytes(defaults().sort_sample_bytes))
       .mark_production()
-      .describe("bytes sampled to compute sort partition boundaries")
+      .describe("bytes of sorted input seen before choosing sort range boundaries")
       .build();
   /// 0 turns BUILD_PROBE off, MARK joins included.
   config_option<ubytes> max_build_hash_table_bytes =
@@ -182,6 +184,11 @@ struct operator_options : block_base<operator_options> {
     option<bool>("enable_dynamic_zone_map_filter")
       .fallback(defaults().enable_dynamic_zone_map_filter)
       .describe("build-key min/max runtime filters")
+      .build();
+  config_option<bool> enable_dynamic_filter_row_group_pruning =
+    option<bool>("enable_dynamic_filter_row_group_pruning")
+      .fallback(defaults().enable_dynamic_filter_row_group_pruning)
+      .describe("skip Parquet row groups outside a runtime filter's key range")
       .build();
   /// Above 1 turns the coverage gate off.
   config_option<double> dynamic_filter_domain_coverage_threshold =
@@ -308,7 +315,7 @@ struct operator_options : block_base<operator_options> {
   config_option<ubytes> admission_bytes_per_gpu =
     option<ubytes>("admission_bytes_per_gpu")
       .fallback(ubytes(defaults().admission_bytes_per_gpu))
-      .describe("target projected scan-output bytes per GPU at admission")
+      .describe("target projected input bytes per GPU at admission")
       .build();
   config_option<ubytes> avg_variable_column_bytes =
     option<ubytes>("avg_variable_column_bytes")
@@ -366,6 +373,7 @@ struct operator_options : block_base<operator_options> {
       enable_dynamic_filter,
       enable_dynamic_filter_multi_partition,
       enable_dynamic_zone_map_filter,
+      enable_dynamic_filter_row_group_pruning,
       dynamic_filter_domain_coverage_threshold,
       dynamic_filter_inlist_max_l2_fraction,
       dynamic_filter_keep_threshold,

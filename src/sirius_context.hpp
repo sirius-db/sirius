@@ -490,6 +490,8 @@ class SiriusContext : public ClientContextState {
     uint64_t discarded_speculative_work = 0;
     uint64_t window_tasks_started       = 0;
     std::map<std::string, uint64_t> parquet_reader_calls, native_decoder_calls;
+    uint64_t key_range_row_groups_tested  = 0;
+    uint64_t key_range_row_groups_skipped = 0;
     std::map<std::string, uint64_t> readahead_registrations;
     uint64_t prefetcher_conversions = 0;
     std::map<uint64_t, sirius::op::scan::scan_publication_observation> publications_by_query;
@@ -900,11 +902,20 @@ class SiriusContext : public ClientContextState {
     sirius::operator_params const& params);
 
   /// \brief Numbers a distributed query planned on @p context, from 1, and ties it to the
-  /// connection's execution window. Every rank runs the same statements, so the same query gets
+  /// connection's execution window. Every worker runs the same statements, so the same query gets
   /// the same number, and its exchanges the same stream ids. That holds for one statement stream
   /// only, so one connection per process runs distributed queries.
-  /// @throws sirius::invalid_input_exception when another connection already runs them.
-  [[nodiscard]] uint64_t next_distributed_query(ClientContext& context);
+  /// @param assigned Nonzero: the number to use, chosen by whoever sends every worker its
+  /// statements (`sirius_distributed_query_id`). Gaps are fine: the numbers skipped here are
+  /// retired at once, since this worker never hands them out.
+  /// @throws sirius::invalid_input_exception when another connection already runs them, or
+  /// when @p assigned does not exceed the last number used (a plan rebuilt within the statement
+  /// that numbered it).
+  [[nodiscard]] uint64_t next_distributed_query(ClientContext& context, uint64_t assigned = 0);
+
+  /// \brief Shuts the exchange down, freeing its listener port and shared-memory mirrors. For a
+  /// process about to exit; release_resources() does the same on teardown.
+  void shutdown_exchange();
 
   /// \brief @p context is closing: if it runs distributed queries, the next connection to plan
   /// one takes over, and numbering continues where it stopped.
@@ -918,7 +929,7 @@ class SiriusContext : public ClientContextState {
     std::shared_ptr<sirius::exchange::exchange_service> service);
 
   /// \brief This process's distributed session, or null until its first distributed use (a
-  /// distributed plan, or SET sirius_exchange_rank with the peers set). Once set, it stays until
+  /// distributed plan, or SET sirius_exchange_worker with the peers set). Once set, it stays until
   /// this context is destroyed.
   [[nodiscard]] sirius::exchange::distributed_session* distributed() const noexcept
   {
@@ -930,7 +941,7 @@ class SiriusContext : public ClientContextState {
   void adopt_distributed_query(ClientContext& context, uint64_t query);
 
   /// \brief Window @p window's query failed with @p error: if it is a distributed query, every
-  /// peer's run of it fails too, rather than waiting for this rank's batches.
+  /// peer's run of it fails too, rather than waiting for this worker's batches.
   void abort_distributed_query(sirius::query_id_t window, std::exception_ptr const& error) noexcept;
 
   /// \brief Whether the Sirius context has been initialized (config loaded, GPU ready).
@@ -1288,6 +1299,27 @@ bool compressed_materialization_enabled(ClientContext& context);
 /// \brief Read the per-session `enable_dictionary_carrier` setting, resolved per connection like
 /// `enable_compressed_materialization`. A distributed connection plans no dictionary carrier.
 bool dictionary_carrier_enabled(ClientContext& context);
+
+/// \brief One operator option as `query_operator_options` resolves it for \p context, read
+/// without creating the session's overrides.
+///
+/// The overrides snapshot the global configuration, so creating them stops the session from seeing
+/// later changes to it. Code that runs for every statement, such as the optimizer extension, reads
+/// its options through here. nullopt when Sirius has no runtime on the connection. Not for
+/// `like_swar_fastpath`, which `query_operator_options` takes from its own setting.
+template <typename T>
+[[nodiscard]] std::optional<T> current_operator_option(ClientContext& context,
+                                                       T sirius::operator_params::* option)
+{
+  auto const state = get_sirius_connection_state(context);
+  if (state && state->execution_options) { return (*state->execution_options).*option; }
+  if (state && state->operator_overrides) { return (*state->operator_overrides).*option; }
+  auto const runtime = context.registered_state
+                         ? context.registered_state->Get<SiriusContext>("sirius_state")
+                         : nullptr;
+  if (!runtime) { return std::nullopt; }
+  return runtime->get_config().get_operator_params().*option;
+}
 
 /// \brief Print the "GPU execution failed, falling back to DuckDB" banner with the GPU error.
 ///

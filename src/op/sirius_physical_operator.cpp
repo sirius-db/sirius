@@ -250,8 +250,12 @@ std::string_view sirius_physical_operator::input_port_for(
 MemoryBarrierType sirius_physical_operator::input_barrier_for(
   sirius_physical_operator const& producer) const
 {
-  return producer.type == SiriusPhysicalOperatorType::ORDER_BY ? MemoryBarrierType::PIPELINE
-                                                               : MemoryBarrierType::FULL;
+  // Sorted batches are read as they arrive: from ORDER_BY, or from the SORT_KEY_SAMPLE that ends
+  // its pipeline.
+  return producer.type == SiriusPhysicalOperatorType::ORDER_BY ||
+             producer.type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE
+           ? MemoryBarrierType::PIPELINE
+           : MemoryBarrierType::FULL;
 }
 
 //===--------------------------------------------------------------------===//
@@ -556,9 +560,10 @@ bool sirius_physical_operator::like_swar_fastpath_enabled() const noexcept
   return _pipeline != nullptr && _pipeline->get_operator_params().like_swar_fastpath;
 }
 
-std::shared_ptr<like_multiliteral_cache const> sirius_physical_operator::like_cache() const noexcept
+std::shared_ptr<expression_query_caches const> sirius_physical_operator::expression_caches()
+  const noexcept
 {
-  return _pipeline != nullptr ? _pipeline->get_like_multiliteral_cache() : nullptr;
+  return _pipeline != nullptr ? _pipeline->get_expression_query_caches() : nullptr;
 }
 
 telemetry::batch_telemetry_info sirius_physical_operator::batch_telemetry() const

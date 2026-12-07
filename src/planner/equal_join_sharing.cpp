@@ -45,10 +45,11 @@ using duckdb::LogicalOperatorType;
 using duckdb::TableIndex;
 using duckdb::unique_ptr;
 
-/// Whether a new CTE may wrap @p slot with both of its children as readers. A CTE's definition and
-/// consumer are scopes of their own, a recursive CTE runs its parts once per iteration, a delim
-/// join feeds duplicate-eliminated left keys into its right child, and a positional join pairs rows
-/// by an order a CTE does not keep.
+/// Whether a new CTE may wrap @p slot with both of its children as readers.
+///  - a CTE's definition and consumer are scopes of their own
+///  - a recursive CTE runs its parts once per iteration,
+///  - a delim join feeds duplicate-eliminated left keys into its right child
+///  - a positional join pairs rows by an order a CTE does not keep.
 bool can_hold_cte(LogicalOperator const& slot)
 {
   switch (slot.type) {
@@ -67,25 +68,37 @@ struct region {
   flat::flat_tree tree;
 };
 
-/// The region below @p child, when it is an inner join or cross product of at least two scans whose
-/// predicates and columns `flat::flatten` expresses over them.
-std::optional<region> region_below(unique_ptr<LogicalOperator>& child)
+/// The owner of the first operator with other than one child below @p child, when that operator is
+/// an inner join or cross product.
+unique_ptr<LogicalOperator>* region_root(unique_ptr<LogicalOperator>& child)
 {
   auto* owner = &child;
   while ((*owner)->children.size() == 1) {
     owner = &(*owner)->children[0];
   }
-  auto& root = **owner;
-  if (root.type != LogicalOperatorType::LOGICAL_CROSS_PRODUCT &&
-      !(root.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
-        root.Cast<duckdb::LogicalComparisonJoin>().join_type == duckdb::JoinType::INNER)) {
-    return std::nullopt;
+  auto const& root = **owner;
+  if (root.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+      (root.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+       root.Cast<duckdb::LogicalComparisonJoin>().join_type == duckdb::JoinType::INNER)) {
+    return owner;
   }
+  return nullptr;
+}
+
+/// The region owned by @p owner (a `region_root`), when it joins at least two scans whose
+/// predicates and columns `flat::flatten` expresses over them, none of which can throw.
+std::optional<region> region_at(unique_ptr<LogicalOperator>* owner)
+{
   region found{owner, {}};
-  if (!flat::flatten(root, found.tree, nullptr) || found.tree.leaves.size() < 2 ||
-      !std::ranges::all_of(found.tree.leaves, [](flat::leaf const& leaf) {
-        return leaf.kind == flat::leaf_kind::scan;
-      })) {
+  // Flattening forgets where in a region an expression is evaluated, and sharing keeps only the
+  // kept region's evaluation. The other region may evaluate the same expression at another point
+  // relative to a join that removes rows, such as after it, where a row that makes it throw (a
+  // cast, a division) never reaches it
+  if (!flat::flatten(**owner, found.tree, nullptr) || found.tree.leaves.size() < 2 ||
+      !std::ranges::all_of(
+        found.tree.leaves,
+        [](flat::leaf const& leaf) { return leaf.kind == flat::leaf_kind::scan; }) ||
+      flat::can_throw(found.tree)) {
     return std::nullopt;
   }
   return found;
@@ -174,18 +187,16 @@ std::optional<sharing> orient(region const& kept,
 std::optional<sharing> match(duckdb::ClientContext& context, LogicalOperator& slot)
 {
   if (!can_hold_cte(slot)) { return std::nullopt; }
-  auto left = region_below(slot.children[0]);
+  // Check both roots before flattening either.
+  auto* const left_root  = region_root(slot.children[0]);
+  auto* const right_root = region_root(slot.children[1]);
+  if (!left_root || !right_root) { return std::nullopt; }
+  auto left = region_at(left_root);
   if (!left) { return std::nullopt; }
-  auto right = region_below(slot.children[1]);
+  auto right = region_at(right_root);
   if (!right) { return std::nullopt; }
-  // From here on both children are join regions, which makes a refusal worth a debug line.
   auto const right_to_left = flat::same_relation(context, left->tree, right->tree);
-  if (!right_to_left) {
-    SIRIUS_LOG_DEBUG(
-      "[equal join sharing] not applied under {}: the two join regions do not hold the same rows",
-      slot.GetName());
-    return std::nullopt;
-  }
+  if (!right_to_left) { return std::nullopt; }
   if (!non_expanding(*left) && !non_expanding(*right)) {
     SIRIUS_LOG_DEBUG(
       "[equal join sharing] not applied under {}: join estimated cardinality exceeds its largest "
