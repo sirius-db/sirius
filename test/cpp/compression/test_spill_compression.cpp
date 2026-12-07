@@ -304,6 +304,8 @@ bool holds(cucascade::data_batch& batch)
 struct direct_spill_input {
   cucascade::representation_converter_registry registry;
   std::shared_ptr<cucascade::data_batch> batch = gpu_batch(compressible_table());
+  // Taken before any conversion: a spill frees the batch's columns as they encode.
+  table_digest const expected = digest(*batch);
   std::unique_ptr<sirius::compressed_host_representation> host;
 
   explicit direct_spill_input(bool via_host)
@@ -711,7 +713,7 @@ TEST_CASE("spill compression: batches spill uncompressed when it does not apply"
     move_to(batch, env().disk);
     CHECK(holds<cucascade::disk_data_representation>(*batch));
   }
-  SECTION("the compressed form saves too little")
+  SECTION("the compressed form saves too little, once its columns are released")
   {
     scoped_settings settings(enabled_settings());
     // Random 64-bit values: bitpacking cannot shrink them.
@@ -726,7 +728,8 @@ TEST_CASE("spill compression: batches spill uncompressed when it does not apply"
     auto batch          = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
     auto const expected = digest(*batch);
     move_to(batch, env().host);
-    CHECK(holds<cucascade::host_data_representation>(*batch));
+    // Freed as it encoded, the batch has no uncompressed form left to spill instead.
+    CHECK(holds<sirius::compressed_host_representation>(*batch));
     move_to(batch, env().gpu);
     CHECK(digest(*batch) == expected);
   }
@@ -757,7 +760,8 @@ TEST_CASE("spill IO: compressed disk conversion lazily adopts the shared default
   if (!has_gpu()) { return; }
   scoped_settings settings(enabled_settings());
   direct_spill_input input(false);
-  auto const expected = digest(*input.batch);
+  auto const expected           = input.expected;
+  auto const uncompressed_bytes = input.batch->to_read_only().get_data()->get_size_in_bytes();
   cucascade::memory::memory_space disk_space(cucascade::memory::disk_memory_space_config{
     .disk_id = 99, .memory_capacity = 4ull << 30, .mount_paths = env().dir.string()});
   // Do not use scoped_disk_context: only the compressed converter may install it.
@@ -768,7 +772,7 @@ TEST_CASE("spill IO: compressed disk conversion lazily adopts the shared default
     *ro.get_data(), &disk_space, env().stream);
   REQUIRE(disk != nullptr);
   CHECK(&disk->get_memory_space() == &disk_space);
-  CHECK(disk->get_size_in_bytes() < ro.get_data()->get_size_in_bytes());
+  CHECK(disk->get_size_in_bytes() < uncompressed_bytes);
   auto adopted = disk_space.get_io_context();
   REQUIRE(adopted != nullptr);
   // The shared context of the mount: what another space on it adopts.
@@ -794,7 +798,7 @@ TEST_CASE("spill IO: each disk conversion submits exactly one vectored request",
   auto context = std::make_shared<sirius::test::spill_io_test_context>();
   scoped_disk_context install(context);
   direct_spill_input input(via_host);
-  auto const expected = digest(*input.batch);
+  auto const expected = input.expected;
 
   auto disk           = input.to_disk();
   auto const observed = context->observed();
@@ -890,7 +894,7 @@ TEST_CASE("spill IO: delayed failed submission retains the file and encoded buff
   context->gate             = std::make_shared<sirius::test::spill_write_gate>();
   scoped_disk_context install(context);
   direct_spill_input input(false);
-  auto const expected           = digest(*input.batch);
+  auto const expected           = input.expected;
   auto const uncompressed_bytes = input.batch->to_read_only().get_data()->get_size_in_bytes();
 
   sirius::test::joined_spill_task<std::unique_ptr<sirius::compressed_disk_representation>>
@@ -1039,9 +1043,7 @@ TEST_CASE("spill IO: direct disk decode rejects a truncated header or payload",
 TEST_CASE("spill compression: columns released as they encode", "[compression][spill]")
 {
   if (!has_gpu()) { return; }
-  auto s                  = enabled_settings();
-  s.release_columns_early = true;
-  scoped_settings settings(s);
+  scoped_settings settings(enabled_settings());
   auto* gpu_mr                = env().gpu->get_memory_resource_of<cucascade::memory::Tier::GPU>();
   auto const allocated_before = gpu_mr->get_total_allocated_bytes();
   auto const reserved_before  = gpu_mr->get_total_reserved_bytes();
@@ -1063,9 +1065,7 @@ TEST_CASE("spill compression: a reused plan that compresses poorly is chosen afr
           "[compression][spill]")
 {
   if (!has_gpu()) { return; }
-  auto s                  = enabled_settings();
-  s.release_columns_early = true;
-  scoped_settings settings(s);
+  scoped_settings settings(enabled_settings());
   auto stream = utils::default_stream();
 
   constexpr std::size_t rows = 1 << 20;

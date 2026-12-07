@@ -32,9 +32,11 @@
  * to the GPU.
  *
  * Every column gets a plan chosen from its type and a prefix sample
- * (default_spill_plan). The compressed form is kept only when it saves enough
- * (spill_max_compressed_fraction); otherwise, and on any failure, the batch spills
- * uncompressed exactly as it would with the feature off. See
+ * (default_spill_plan). Under per-thread allocation tracking, a batch that owns its table
+ * frees each column as soon as it is encoded, so it stays compressed whatever its ratio and
+ * a column whose encode fails is stored as is. Any other batch keeps the compressed form only
+ * when it saves enough (spill_max_compressed_fraction); otherwise, and on any failure, it
+ * spills uncompressed exactly as it would with the feature off. See
  * convertible_data_batch::convert for the hook.
  */
 namespace sirius {
@@ -50,20 +52,14 @@ struct spill_compression_settings {
   /// worth paying for them (compression.spill_min_batch_bytes).
   std::size_t min_batch_bytes{64ULL * 1024 * 1024};
   /// Keep the compressed form only when header + payload is at most this fraction of
-  /// the batch's device size (compression.spill_max_compressed_fraction).
+  /// the batch's device size, for a batch whose columns are not released as they encode
+  /// (compression.spill_max_compressed_fraction).
   double max_compressed_fraction{0.75};
   /// Encode only when this fraction of the batch's size could be reserved in its GPU
   /// memory space -- the headroom the encoder needs beyond the batch. Not grantable
   /// means the batch spills uncompressed. 0 skips the check
   /// (compression.spill_encode_reserve_fraction).
   double encode_reserve_fraction{1.5};
-  /// Free each column of a spilled batch as soon as it is encoded, so the encode adds one
-  /// column's working set to the device rather than the batch's compressed form. The batch
-  /// then has no uncompressed form to fall back to: it is kept compressed whatever its
-  /// ratio, and a column whose encode fails is stored as is. Applies under per-thread
-  /// allocation tracking to batches that own their table
-  /// (compression.spill_release_columns_early).
-  bool release_columns_early{false};
 };
 
 /// Install the process-wide settings. The converters run on downgrade threads with no
@@ -114,8 +110,8 @@ class spill_compression_declined : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-/// Thrown by a spill converter that failed after it took the batch's columns
-/// (release_columns_early): the batch cannot be spilled uncompressed instead.
+/// Thrown by a spill converter that failed after it took the batch's columns to free each
+/// as soon as it encoded: the batch cannot be spilled uncompressed instead.
 class spill_source_released : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;

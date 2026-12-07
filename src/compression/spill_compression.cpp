@@ -177,7 +177,6 @@ void apply_spill_compression_config(compression_config const& config)
     .min_batch_bytes         = config.spill_min_batch_bytes,
     .max_compressed_fraction = config.spill_max_compressed_fraction,
     .encode_reserve_fraction = config.spill_encode_reserve_fraction,
-    .release_columns_early   = config.spill_release_columns_early,
   });
 }
 
@@ -714,8 +713,8 @@ std::vector<std::string> column_names(std::size_t num_columns)
 
 /// Encode @p source with its default plans. Throws spill_compression_declined when the
 /// encode cannot get its headroom or does not save enough; any other exception is a
-/// failure the caller treats the same way, except spill_source_released: with
-/// release_columns_early, @p source no longer holds the batch once its columns encode.
+/// failure the caller treats the same way, except spill_source_released: a batch whose columns
+/// are released early is no longer held by @p source once its columns encode.
 /// With @p stage, a released batch's columns go to it as they encode (see column_stager).
 encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
                                ::cuda::stream_ref stream,
@@ -806,7 +805,7 @@ encoded_batch encode_for_spill(cucascade::gpu_table_representation& source,
   // working set instead of the batch's compressed form, but leaves nothing to spill
   // uncompressed, so it runs only once nothing is left to decline. A batch viewing memory
   // it does not own would be copied by release_table.
-  bool const release_early = settings.release_columns_early && per_thread && source.owns_table();
+  bool const release_early = per_thread && source.owns_table();
   if (release_early) {
     // The workers' streams are not ordered after `stream`, which the batch and the plan
     // sampling ran on.
@@ -1033,11 +1032,12 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
   if (stream_device != source_device) {
     throw std::invalid_argument("compressed spill: stream belongs to a different GPU");
   }
-  auto encoded = encode_for_spill(gpu, stream);
-  auto ctx     = compression::detail::spill_context(*target_memory_space);
+  // Checked before encoding, which frees the source's columns.
+  auto ctx = compression::detail::spill_context(*target_memory_space);
   if (!ctx->supports_write() || !ctx->supports_device_write()) {
     throw std::logic_error("compressed spill: DISK context cannot write host and device memory");
   }
+  auto encoded      = encode_for_spill(gpu, stream);
   auto const header = encoded.header.size();
   auto const bytes  = header + static_cast<std::size_t>(encoded.payload_bytes);
   std::vector<cucascade::io::write_slice> host_slices{{0, header, encoded.header.data()}};
