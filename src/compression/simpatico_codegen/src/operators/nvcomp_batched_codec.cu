@@ -186,14 +186,13 @@ std::pair<std::unique_ptr<column_data_buffer>, std::size_t> batched_compress_byt
     static_cast<std::size_t const*>(d_comp_bytes),
     num_chunks);
   throw_if_cuda_error(cudaGetLastError(), "scatter kernel launch");
-  throw_if_cuda_error(cudaStreamSynchronize(s), "sync after scatter");
 
   return {std::move(frame), frame_size};
 }
 
 void batched_decompress_bytes(batched_codec_ops const& ops,
                               void const* frame,
-                              std::size_t /*frame_size*/,
+                              std::size_t frame_size,
                               void* dst,
                               std::size_t out_bytes,
                               decode_frame& owner)
@@ -203,11 +202,16 @@ void batched_decompress_bytes(batched_codec_ops const& ops,
 
   auto const* fbase = static_cast<std::uint8_t const*>(frame);
 
-  std::array<std::uint64_t, 2> hdr{};
-  owner.read_bytes(hdr.data(), fbase, sizeof(hdr));
-  std::size_t const num_chunks = static_cast<std::size_t>(hdr[0]);
-  std::size_t const chunk      = static_cast<std::size_t>(hdr[1]);
-  if (num_chunks == 0 || chunk == 0) {
+  // The header and the chunk sizes in one read, for the chunk count the encoder's chunk size
+  // gives; a frame written with another chunk size reads its sizes again.
+  std::size_t const expected_chunks = (out_bytes + ops.chunk_size - 1) / ops.chunk_size;
+  std::vector<std::uint64_t> head(2 + expected_chunks, 0);
+  owner.read_bytes(head.data(),
+                   fbase,
+                   std::min(head.size() * sizeof(std::uint64_t), frame_size & ~std::size_t{7}));
+  std::size_t const num_chunks = static_cast<std::size_t>(head[0]);
+  std::size_t const chunk      = static_cast<std::size_t>(head[1]);
+  if (num_chunks == 0 || chunk == 0 || 16 + num_chunks * sizeof(std::size_t) > frame_size) {
     throw std::runtime_error("nvcomp batched: corrupt frame header");
   }
 
@@ -235,7 +239,11 @@ void batched_decompress_bytes(batched_codec_ops const& ops,
   auto* const h_uncomp_bytes =
     std::launder(reinterpret_cast<std::size_t*>(host.data() + off_uncomp_bytes));
   auto* const h_uncomp_ptrs = std::launder(reinterpret_cast<void**>(host.data() + off_uncomp_ptrs));
-  owner.read_bytes(h_comp_bytes, fbase + 16, sz_size);
+  if (num_chunks == expected_chunks) {
+    std::memcpy(h_comp_bytes, head.data() + 2, sz_size);
+  } else {
+    owner.read_bytes(h_comp_bytes, fbase + 16, sz_size);
+  }
 
   std::size_t const header = align_up(16 + num_chunks * sizeof(std::size_t), kFrameAlign);
   auto* d                  = static_cast<std::uint8_t*>(dst);
