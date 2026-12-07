@@ -504,17 +504,36 @@ std::string default_plan(cudf::column_view const& column, ::cuda::stream_ref str
   return kBitpackPlan;
 }
 
-/// The plan the cache keeps for a column @p plan encoded to @p encoded.
-std::string plan_to_reuse(std::string const& plan, simpatico::compressed_column const& encoded)
+/// A token naming the dictionary keys simpatico caches for one entry of the plan cache.
+std::uint64_t next_dictionary_keys_token()
+{
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// Dictionary plan @p plan keyed by @p token: its encode caches the keys it encodes with under
+/// the token, and later encodes of the same plan start from them.
+std::string with_dictionary_keys(std::string plan, std::uint64_t token)
+{
+  plan.insert(plan.find(" -> keys_offsets"), "(keys=" + std::to_string(token) + ")");
+  return plan;
+}
+
+/// The plan the cache keeps for a column @p plan, keyed by @p keys when nonzero, encoded to
+/// @p encoded.
+std::string plan_to_reuse(std::string const& plan,
+                          std::uint64_t keys,
+                          simpatico::compressed_column const& encoded)
 {
   if (plan != kDictionaryPlan || encoded.plan_tree == nullptr) { return plan; }
   // The keys are exact where the plan's sample was not, so they decide whether the same
   // column of the next batches may skip the dictionary's distinct-count check.
-  auto const keys = simpatico::probe_column(*encoded.plan_tree).dictionary_key_count;
-  return keys.has_value() && static_cast<double>(*keys) <= kMaxDictionaryDistinctFraction *
-                                                             static_cast<double>(encoded.num_rows)
-           ? kDictionaryLowcardPlan
-           : plan;
+  auto const count = simpatico::probe_column(*encoded.plan_tree).dictionary_key_count;
+  if (!count.has_value() || static_cast<double>(*count) > kMaxDictionaryDistinctFraction *
+                                                            static_cast<double>(encoded.num_rows)) {
+    return plan;
+  }
+  return keys != 0 ? with_dictionary_keys(kDictionaryLowcardPlan, keys) : kDictionaryLowcardPlan;
 }
 }  // namespace
 
@@ -732,6 +751,8 @@ column_encodes encode_columns_on_workers(
       auto const column = cudf::table_view{{view.column(static_cast<cudf::size_type>(i))}};
       // Whether the column's plan came from the cache, or was chosen here and may go to it.
       bool reused = false, chosen = false;
+      // The token of the keys a chosen dictionary plan caches for the batches that reuse it.
+      std::uint64_t keys = 0;
       try {
         if (plans[i].empty()) {
           nvtx_scoped_range plan_range{"spill_encode::plan"};
@@ -744,10 +765,20 @@ column_encodes encode_columns_on_workers(
           if (!reused) {
             plans[i] = compression::default_spill_plan(column.column(0), stream);
             chosen   = schema != nullptr && plans[i] != compression::kStoredPlan;
+            if (chosen && plans[i] == compression::kDictionaryPlan &&
+                column.column(0).type().id() == cudf::type_id::STRING) {
+              keys = compression::next_dictionary_keys_token();
+            }
           }
         }
-        encoded[i] = std::move(
-          simpatico::compress_with_plan(column, plans[i], stream, mr, {}).columns.front());
+        encoded[i] = std::move(simpatico::compress_with_plan(
+                                 column,
+                                 keys != 0 ? compression::with_dictionary_keys(plans[i], keys)
+                                           : plans[i],
+                                 stream,
+                                 mr,
+                                 {})
+                                 .columns.front());
       } catch (std::exception const& e) {
         if (reused) { compression::plan_cache().reused(*schema, i, std::nullopt); }
         reused = chosen = false;
@@ -773,7 +804,7 @@ column_encodes encode_columns_on_workers(
           compression::plan_cache().reused(*schema, i, ratio);
         } else {
           compression::plan_cache().chosen(
-            *schema, i, compression::plan_to_reuse(plans[i], encoded[i]), ratio);
+            *schema, i, compression::plan_to_reuse(plans[i], keys, encoded[i]), ratio);
         }
       }
       if (stage != nullptr) {

@@ -1222,3 +1222,46 @@ TEST_CASE("spill compression: dictionary columns spill as dictionaries", "[compr
     CHECK(decoded_digest(*batch) == expected);
   }
 }
+
+TEST_CASE("spill compression: string dictionaries reuse the keys of earlier batches",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto stream = utils::default_stream();
+  auto mr     = utils::get_resource_ref(*env().gpu);
+
+  constexpr std::size_t rows = 200'000;
+  std::vector<std::int64_t> ids(rows);
+  std::iota(ids.begin(), ids.end(), std::int64_t{0});
+  auto spill = [&](auto&& value_of) {
+    std::vector<std::string> values(rows);
+    for (std::size_t i = 0; i < rows; ++i) {
+      values[i] = value_of(i);
+    }
+    auto strings = utils::make_string_column(values, stream, mr);
+    null_every_seventh(*strings, stream);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::move(strings));
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, ids, stream));
+    auto batch          = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    auto const expected = digest(*batch);
+    move_to(batch, env().host);
+    REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+    move_to(batch, env().gpu);
+    REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
+    CHECK(digest(*batch) == expected);
+  };
+  auto const flags = [](std::size_t i) {
+    return i % 3 == 0 ? "RETURNED" : (i % 3 == 1 ? "NONE" : "DELIVER IN PERSON");
+  };
+
+  // The first batch caches its keys, the second encodes against them, the third adds keys to
+  // them, the fourth has too many for them, and the fifth starts over.
+  spill(flags);
+  spill(flags);
+  spill(
+    [&](std::size_t i) { return i % 1000 == 0 ? "COLLECT" + std::to_string(i % 3) : flags(i); });
+  spill([](std::size_t i) { return "ROW_" + std::to_string(i % 50'000); });
+  spill(flags);
+}
