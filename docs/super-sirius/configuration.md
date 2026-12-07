@@ -1591,7 +1591,9 @@ The specialized path applies only to eligible batches and otherwise uses cuDF's 
 Only in a build with `SIRIUS_ENABLE_MELD_UNITS`, which needs Meld's source tree in
 `SIMPATICO_MELD_SOURCE_DIR` and turns on `SIMPATICO_ENABLE_MELD`, Simpatico's Meld decoders, with
 it; the `release-meld` preset sets both (`pixi run make release-meld`, with Meld checked out beside
-Sirius).
+Sirius). Sirius is pinned to the Meld commit `SIRIUS_MELD_COMMIT` in
+`cmake/sirius-dependencies.cmake`: configuring refuses a checkout that does not contain it, unless
+`SIRIUS_MELD_COMMIT_CHECK` is off, and warns about one past it.
 
 | Variable | Default | Description |
 |----------|---------|-------------|

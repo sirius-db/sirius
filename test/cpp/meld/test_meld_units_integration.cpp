@@ -286,6 +286,21 @@ TEST_CASE_METHOD(MeldUnitsFixture,
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Sirius shuts down with a table Meld read encoded still pinned",
+                 "[meld_units][integration]")
+{
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  pin_compressed_lineitem();
+  compare_in_meld_encoded(
+    "SELECT count(*), sum(l_extendedprice), avg(l_discount), min(l_quantity) FROM c_lineitem");
+  // The database shuts down, and the pin with it, before the next test case opens it again.
+  con.reset();
+  sirius::test::g_integration_env->pause();
+  sirius::test::g_integration_env->resume();
+  con = std::make_unique<duckdb::Connection>(sirius::test::g_integration_env->make_connection());
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
                  "Meld runs a grouped COUNT(*), SUM, AVG, MIN and MAX",
                  "[meld_units][integration]")
 {

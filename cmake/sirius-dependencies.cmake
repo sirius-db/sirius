@@ -166,12 +166,57 @@ set(SIRIUS_NVTX_DOMAIN_NAME "${PROJECT_NAME}")
 # MLIR and Arrow it needs.
 option(SIRIUS_ENABLE_MELD_UNITS "Run pipelines through Meld's execution units"
        OFF)
+# The Meld commit Sirius is built and tested against. A checkout that does not
+# contain it is refused; a later one is built with a warning.
+set(SIRIUS_MELD_COMMIT 69f6f0f4b571809717677fdb02590732671da44b)
+option(SIRIUS_MELD_COMMIT_CHECK
+       "Refuse a Meld checkout that does not contain SIRIUS_MELD_COMMIT" ON)
 if(SIRIUS_ENABLE_MELD_UNITS)
   if(NOT EXISTS "${SIMPATICO_MELD_SOURCE_DIR}/CMakeLists.txt")
     message(
       FATAL_ERROR
         "SIRIUS_ENABLE_MELD_UNITS needs SIMPATICO_MELD_SOURCE_DIR to name Meld's "
         "source tree; '${SIMPATICO_MELD_SOURCE_DIR}' is not one")
+  endif()
+  if(SIRIUS_MELD_COMMIT_CHECK)
+    find_package(Git QUIET)
+    set(_meld_head "")
+    if(Git_FOUND)
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${SIMPATICO_MELD_SOURCE_DIR}" rev-parse
+                HEAD
+        OUTPUT_VARIABLE _meld_head
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _meld_head_result
+        ERROR_QUIET)
+      if(NOT _meld_head_result EQUAL 0)
+        set(_meld_head "")
+      endif()
+    endif()
+    if(_meld_head STREQUAL "")
+      message(
+        WARNING
+          "Sirius: cannot tell which Meld commit ${SIMPATICO_MELD_SOURCE_DIR} "
+          "is; Sirius is pinned to ${SIRIUS_MELD_COMMIT}")
+    elseif(NOT _meld_head STREQUAL SIRIUS_MELD_COMMIT)
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${SIMPATICO_MELD_SOURCE_DIR}" merge-base
+                --is-ancestor "${SIRIUS_MELD_COMMIT}" HEAD
+        RESULT_VARIABLE _meld_contains_pin
+        ERROR_QUIET)
+      if(NOT _meld_contains_pin EQUAL 0)
+        message(
+          FATAL_ERROR
+            "Sirius is pinned to Meld ${SIRIUS_MELD_COMMIT}, which the checkout "
+            "in ${SIMPATICO_MELD_SOURCE_DIR}, at ${_meld_head}, does not contain. "
+            "Check it out there, or configure with -DSIRIUS_MELD_COMMIT_CHECK=OFF."
+        )
+      endif()
+      message(
+        WARNING
+          "Sirius: Meld in ${SIMPATICO_MELD_SOURCE_DIR} is at ${_meld_head}, "
+          "past the ${SIRIUS_MELD_COMMIT} Sirius is pinned to")
+    endif()
   endif()
   set(SIMPATICO_ENABLE_MELD
       ON

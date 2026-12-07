@@ -17,6 +17,7 @@
 #include "meld/meld_unit.hpp"
 
 #include "compression/compressed_representation.hpp"
+#include "compression/device_compressed_blob.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "log/logging.hpp"
 #include "sirius/exception.hpp"
@@ -57,6 +58,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <string_view>
 
 namespace sirius::meld {
 
@@ -66,6 +68,7 @@ std::atomic<std::uint64_t> batches_run_so_far{0};
 std::atomic<std::uint64_t> answers_left_on_device_so_far{0};
 std::atomic<std::uint64_t> rows_answered_so_far{0};
 std::atomic<std::uint64_t> columns_read_encoded_so_far{0};
+std::atomic<std::uint64_t> plans_parsed_so_far{0};
 
 void register_once()
 {
@@ -76,8 +79,8 @@ void register_once()
   });
 }
 
-/// A context per call: a context is not shared between threads, and Sirius runs a pipeline on as
-/// many as it has. Meld's caches of compiled code outlive it.
+/// A context of one call at a time: a context is not shared between threads, and Sirius runs a
+/// pipeline on as many as it has. Meld's caches of compiled code outlive it.
 class session {
  public:
   session() : _context(make_registry(), mlir::MLIRContext::Threading::DISABLED)
@@ -97,6 +100,9 @@ class session {
     return _diagnostics.empty() ? what : what + ": " + _diagnostics;
   }
 
+  /// Forgets what earlier calls in this session said, for the next one to say its own.
+  void clear() { _diagnostics.clear(); }
+
   mlir::MLIRContext& context() { return _context; }
 
  private:
@@ -114,6 +120,8 @@ class session {
 };
 
 struct parsed_plan {
+  /// The text the module was parsed from, which Meld keeps the code compiled for it by.
+  std::string_view text;
   mlir::OwningOpRef<mlir::ModuleOp> module;
   mlir::meld::PlanInputs inputs;
   mlir::meld::TableInput table;
@@ -122,7 +130,9 @@ struct parsed_plan {
 std::optional<parsed_plan> parse(session& session, std::string const& plan)
 {
   nvtx_scoped_range nvtx_range{"meld_unit::parse"};
+  plans_parsed_so_far.fetch_add(1, std::memory_order_relaxed);
   parsed_plan parsed;
+  parsed.text   = plan;
   parsed.module = mlir::parseSourceString<mlir::ModuleOp>(plan, &session.context());
   if (!parsed.module) { return std::nullopt; }
   auto inputs = mlir::meld::planInputs(*parsed.module);
@@ -308,16 +318,29 @@ mlir::meld::BoundTable bind_batch(cudf::table_view const& batch,
   return bound;
 }
 
-/// @p column as Simpatico stored it, read by Meld through its scheme, or nothing where Meld does
-/// not decode its plan or cannot read it as @p field.
-std::optional<mlir::meld::BoundColumn> encoded_column(session& session,
-                                                      std::shared_ptr<arrow::Field> const& field,
-                                                      simpatico::compressed_column const& column,
-                                                      ::cuda::stream_ref stream,
-                                                      rmm::device_async_resource_ref const& mr)
+/// A column of @p batch as Simpatico stored it, encoded as Meld reads it, or null where Meld does
+/// not decode its plan. Kept with @p blob, which holds @p batch, where there is one.
+std::shared_ptr<simpatico::fused_column_encoding const> fused_encoding(
+  simpatico::compressed_table const& batch,
+  compressed_device_blob const* blob,
+  std::size_t column,
+  ::cuda::stream_ref stream)
 {
-  if (!column.plan_tree) { return std::nullopt; }
-  auto encoding = simpatico::fused_encoding_of(*column.plan_tree, stream, mr);
+  if (blob != nullptr) { return blob->fused_encoding(column, stream); }
+  auto const& plan = batch.columns[column].plan_tree;
+  if (!plan) { return nullptr; }
+  auto encoding = simpatico::fused_encoding_of(*plan, stream);
+  if (!encoding) { return nullptr; }
+  return std::make_shared<simpatico::fused_column_encoding const>(std::move(*encoding));
+}
+
+/// A column Simpatico stored as @p encoding, read by Meld through its scheme, or nothing where
+/// Meld cannot read it as @p field.
+std::optional<mlir::meld::BoundColumn> encoded_column(
+  session& session,
+  std::shared_ptr<arrow::Field> const& field,
+  std::shared_ptr<simpatico::fused_column_encoding const> const& encoding)
+{
   if (!encoding) { return std::nullopt; }
   mlir::Block parsed;
   if (mlir::failed(mlir::parseSourceString(
@@ -327,17 +350,16 @@ std::optional<mlir::meld::BoundColumn> encoded_column(session& session,
   auto scheme = mlir::dyn_cast<mlir::meld::codec::SchemeOp>(parsed.front());
   if (!scheme) { throw internal_exception("Simpatico writes a scheme that is not a codec.scheme"); }
 
-  std::shared_ptr<void const> const owner = encoding->owner;
   std::vector<mlir::meld::DataBuffer> channels;
   channels.reserve(encoding->channels.size());
   for (auto const& channel : encoding->channels) {
     channels.push_back(mlir::meld::DataBuffer::device(
-      channel.data, static_cast<std::int64_t>(channel.bytes), owner));
+      channel.data, static_cast<std::int64_t>(channel.bytes), nullptr));
   }
   mlir::meld::DataBuffer validity;
   if (encoding->validity.data != nullptr) {
     validity = mlir::meld::DataBuffer::device(
-      encoding->validity.data, static_cast<std::int64_t>(encoding->validity.bytes), owner);
+      encoding->validity.data, static_cast<std::int64_t>(encoding->validity.bytes), nullptr);
   }
   auto bound = mlir::meld::makeEncodedColumn(
     scheme, field, encoding->num_rows, std::move(channels), validity, encoding->null_count);
@@ -352,6 +374,7 @@ std::optional<mlir::meld::BoundColumn> encoded_column(session& session,
 /// decoded by Simpatico into @p decoded otherwise, which has to outlive the run.
 mlir::meld::BoundTable bind_compressed_batch(session& session,
                                              simpatico::compressed_table const& batch,
+                                             compressed_device_blob const* blob,
                                              std::span<std::size_t const> columns,
                                              mlir::meld::TableInput const& table,
                                              std::vector<std::string> const& column_names,
@@ -366,8 +389,8 @@ mlir::meld::BoundTable bind_compressed_batch(session& session,
     if (index >= columns.size() || columns[index] >= batch.columns.size()) {
       throw internal_exception("the compressed batch has no column '{}'", field->name());
     }
-    auto const& column = batch.columns[columns[index]];
-    if (auto encoded = encoded_column(session, field, column, stream, mr)) {
+    if (auto encoded =
+          encoded_column(session, field, fused_encoding(batch, blob, columns[index], stream))) {
       bound.columns.push_back(std::move(*encoded));
       columns_read_encoded_so_far.fetch_add(1, std::memory_order_relaxed);
       continue;
@@ -434,6 +457,73 @@ std::unique_ptr<cudf::table> to_cudf(mlir::meld::BoundTable const& answer,
 
 }  // namespace
 
+struct meld_unit::parsed_copy {
+  /// The session the plan was parsed in, whose context its module is of.
+  session context;
+  parsed_plan parsed;
+};
+
+/// A copy of the unit's plan that a run has to itself, handed back to the unit when the run is
+/// over. The run consumes the module it is given, so it is given a clone of the copy's.
+class meld_unit::plan_lease {
+ public:
+  explicit plan_lease(meld_unit const& unit) : _unit(unit)
+  {
+    {
+      std::scoped_lock held(unit._parsed_mutex);
+      if (!unit._parsed.empty()) {
+        _copy = std::move(unit._parsed.back());
+        unit._parsed.pop_back();
+      }
+    }
+    if (!_copy) {
+      _copy       = std::make_unique<parsed_copy>();
+      auto parsed = parse(_copy->context, unit._plan);
+      if (!parsed) {
+        throw internal_exception(_copy->context.why("Meld cannot read a plan it checked"));
+      }
+      _copy->parsed = std::move(*parsed);
+    }
+    _copy->context.clear();
+    auto& kept = _copy->parsed;
+    _run       = {kept.text, kept.module->clone(), kept.inputs, kept.table};
+  }
+
+  plan_lease(plan_lease const&)            = delete;
+  plan_lease& operator=(plan_lease const&) = delete;
+  plan_lease(plan_lease&&)                 = delete;
+  plan_lease& operator=(plan_lease&&)      = delete;
+
+  ~plan_lease()
+  {
+    // The clone is of the copy's context, which the next run of the copy may be using.
+    _run.module = nullptr;
+    std::scoped_lock held(_unit._parsed_mutex);
+    _unit._parsed.push_back(std::move(_copy));
+  }
+
+  [[nodiscard]] session& run_session() { return _copy->context; }
+  [[nodiscard]] parsed_plan& plan() { return _run; }
+
+ private:
+  meld_unit const& _unit;
+  std::unique_ptr<parsed_copy> _copy;
+  parsed_plan _run;
+};
+
+meld_unit::meld_unit(std::string plan,
+                     std::vector<std::string> column_names,
+                     std::vector<cudf::data_type> answer_types,
+                     std::chrono::nanoseconds check_time)
+  : _plan(std::move(plan)),
+    _column_names(std::move(column_names)),
+    _answer_types(std::move(answer_types)),
+    _check_time(check_time)
+{
+}
+
+meld_unit::~meld_unit() = default;
+
 std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
                                             std::vector<std::string> column_names,
                                             std::string& why)
@@ -441,8 +531,10 @@ std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
   nvtx_scoped_range nvtx_range{"meld_unit::check"};
   auto const started = std::chrono::steady_clock::now();
   register_once();
-  session session;
-  auto parsed = parse(session, plan);
+  // Kept for the unit's first run, which would otherwise parse the plan again.
+  auto copy        = std::make_unique<parsed_copy>();
+  session& session = copy->context;
+  auto parsed      = parse(session, plan);
   if (!parsed) {
     why = session.why("Meld cannot read the plan");
     return nullptr;
@@ -462,11 +554,12 @@ std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
   resource_allocator memory(cudf::get_current_device_resource_ref());
   llvm::StringMap<std::shared_ptr<arrow::Table>> tables;
   tables[parsed->table.tableName] = *empty;
-  auto answers                    = mlir::meld::runPlan(*parsed->module,
-                                     parsed->inputs,
-                                     tables,
-                                     mlir::meld::DictionaryMap(),
-                                     gpu_options(rmm::get_current_cuda_device().value(), memory));
+  auto options                    = gpu_options(rmm::get_current_cuda_device().value(), memory);
+  options.planKey                 = parsed->text;
+  // The run consumes the module it is given, and the parsed one is kept.
+  mlir::OwningOpRef<mlir::ModuleOp> checked = parsed->module->clone();
+  auto answers =
+    mlir::meld::runPlan(*checked, parsed->inputs, tables, mlir::meld::DictionaryMap(), options);
   if (mlir::failed(answers)) {
     why = session.why("Meld cannot run the plan");
     return nullptr;
@@ -481,10 +574,14 @@ std::unique_ptr<meld_unit> meld_unit::check(std::string plan,
     }
     answer_types.push_back(*type);
   }
-  return std::unique_ptr<meld_unit>(new meld_unit(std::move(plan),
-                                                  std::move(column_names),
-                                                  std::move(answer_types),
-                                                  std::chrono::steady_clock::now() - started));
+  auto unit         = std::unique_ptr<meld_unit>(new meld_unit(std::move(plan),
+                                                       std::move(column_names),
+                                                       std::move(answer_types),
+                                                       std::chrono::steady_clock::now() - started));
+  copy->parsed      = std::move(*parsed);
+  copy->parsed.text = unit->_plan;
+  unit->_parsed.push_back(std::move(copy));
+  return unit;
 }
 
 quent::DynamicAttributes meld_unit::telemetry_attributes() const
@@ -506,15 +603,13 @@ std::unique_ptr<cudf::table> run_bound(session& session,
   resource_allocator memory(mr);
   llvm::StringMap<mlir::meld::BoundTable> tables;
   tables[parsed.table.tableName] = std::move(bound);
+  auto options                   = gpu_options(rmm::get_current_cuda_device().value(), memory);
+  options.planKey                = parsed.text;
   stream.sync();
   auto answers = [&] {
     nvtx_scoped_range run_plan_range{"meld_unit::run_plan"};
     return mlir::meld::runPlanForDeviceResult(
-      *parsed.module,
-      parsed.inputs,
-      tables,
-      mlir::meld::DictionaryMap(),
-      gpu_options(rmm::get_current_cuda_device().value(), memory));
+      *parsed.module, parsed.inputs, tables, mlir::meld::DictionaryMap(), options);
   }();
   if (mlir::failed(answers)) {
     memory.rethrow_out_of_memory();
@@ -546,11 +641,13 @@ std::unique_ptr<cudf::table> meld_unit::run(cudf::table_view const& batch,
                                             rmm::device_async_resource_ref const& mr) const
 {
   nvtx_scoped_range nvtx_range{"meld_unit::run"};
-  session session;
-  auto parsed = parse(session, _plan);
-  if (!parsed) { throw internal_exception(session.why("Meld cannot read a plan it checked")); }
-  return run_bound(
-    session, *parsed, bind_batch(batch, parsed->table, _column_names, stream), stream, mr);
+  plan_lease lease(*this);
+  auto& parsed = lease.plan();
+  return run_bound(lease.run_session(),
+                   parsed,
+                   bind_batch(batch, parsed.table, _column_names, stream),
+                   stream,
+                   mr);
 }
 
 std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& batch,
@@ -558,14 +655,23 @@ std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& b
                                             ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref const& mr) const
 {
+  return run(batch, nullptr, columns, stream, mr);
+}
+
+std::unique_ptr<cudf::table> meld_unit::run(simpatico::compressed_table const& batch,
+                                            compressed_device_blob const* blob,
+                                            std::span<std::size_t const> columns,
+                                            ::cuda::stream_ref stream,
+                                            rmm::device_async_resource_ref const& mr) const
+{
   nvtx_scoped_range nvtx_range{"meld_unit::run"};
-  session session;
-  auto parsed = parse(session, _plan);
-  if (!parsed) { throw internal_exception(session.why("Meld cannot read a plan it checked")); }
+  plan_lease lease(*this);
+  auto& session = lease.run_session();
+  auto& parsed  = lease.plan();
   std::vector<std::unique_ptr<cudf::column>> decoded;
   auto bound = bind_compressed_batch(
-    session, batch, columns, parsed->table, _column_names, decoded, stream, mr);
-  return run_bound(session, *parsed, std::move(bound), stream, mr);
+    session, batch, blob, columns, parsed.table, _column_names, decoded, stream, mr);
+  return run_bound(session, parsed, std::move(bound), stream, mr);
 }
 
 std::unique_ptr<cudf::table> meld_unit::run(cucascade::idata_representation const& batch,
@@ -579,7 +685,7 @@ std::unique_ptr<cudf::table> meld_unit::run(cucascade::idata_representation cons
       all.resize(compressed->column_names().size());
       std::iota(all.begin(), all.end(), std::size_t{0});
     }
-    return run(compressed->table(), selected ? *selected : all, stream, mr);
+    return run(compressed->table(), compressed->blob(), selected ? *selected : all, stream, mr);
   }
   return run(batch.cast<cucascade::gpu_table_representation>().get_table_view(), stream, mr);
 }
@@ -602,6 +708,11 @@ std::uint64_t meld_unit::rows_answered()
 std::uint64_t meld_unit::columns_read_encoded()
 {
   return columns_read_encoded_so_far.load(std::memory_order_relaxed);
+}
+
+std::uint64_t meld_unit::plans_parsed()
+{
+  return plans_parsed_so_far.load(std::memory_order_relaxed);
 }
 
 }  // namespace sirius::meld

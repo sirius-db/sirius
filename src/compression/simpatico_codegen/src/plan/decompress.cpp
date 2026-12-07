@@ -1524,8 +1524,7 @@ std::size_t dictionary_keys_bytes(cudf::column const& dictionary)
 }
 
 std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
-                                                       ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr)
+                                                       ::cuda::stream_ref stream)
 {
   if (tree.validity.kind == validity_kind::all_null) return std::nullopt;
   auto const root = root_value_producer(tree);
@@ -1574,18 +1573,23 @@ std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
   encoding.scheme   = std::move(*scheme);
   encoding.type     = type;
   encoding.num_rows = rep.num_rows;
-  auto synthesized  = std::make_shared<std::vector<rmm::device_buffer>>();
   for (auto const& channel : *layout) {
     if (channel.node < 0 || static_cast<std::size_t>(channel.node) >= built->preorder.size()) {
       return std::nullopt;
     }
     auto const& origin = built->preorder[channel.node];
     if (channel.field == "bp_offsets") {
+      // The offsets the rep kept, which a pin counts in its size; a rep without them is decoded
+      // by Simpatico, which derives them for each decode.
       auto const counts = stored(origin, "chunk_count");
-      auto const bits   = stored(origin, "chunk_bits");
-      if (!counts || !bits || bits->size() < counts->size()) return std::nullopt;
-      auto const& offsets = synthesized->emplace_back(
-        bitpack_word_offsets(counts->head<void>(), bits->head<void>(), counts->size(), stream, mr));
+      if (!counts || origin.is_raw_passthrough) return std::nullopt;
+      auto const* fused =
+        dynamic_cast<codegen_fused_representation const*>(node_rep(origin.plan_node, tree));
+      if (fused == nullptr) return std::nullopt;
+      auto const& offsets = fused->word_offsets;
+      if (offsets.size() != (static_cast<std::size_t>(counts->size()) + 1) * sizeof(std::int32_t)) {
+        return std::nullopt;
+      }
       encoding.channels.push_back({offsets.data(), offsets.size()});
       continue;
     }
@@ -1599,7 +1603,6 @@ std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
     encoding.validity   = {tree.validity.mask.data(), tree.validity.mask.size()};
     encoding.null_count = tree.validity.null_count;
   }
-  encoding.owner = std::move(synthesized);
   return encoding;
 }
 

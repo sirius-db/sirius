@@ -1025,32 +1025,6 @@ void launch_decode_fused_tree(codegen::jit::FusedTree const& tree,
     tree, labeled, dtype, num_rows, out, VariantLaunchArgs{}, nullptr, frame);
 }
 
-rmm::device_buffer bitpack_word_offsets(void const* chunk_count,
-                                        void const* chunk_bits,
-                                        std::int32_t num_chunks,
-                                        ::cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
-{
-  rmm::device_buffer offsets(
-    (static_cast<std::size_t>(num_chunks) + 1) * sizeof(std::int32_t), stream, mr);
-  rmm::device_buffer scratch;
-  if (int rc = compute_bp_offsets(
-        chunk_count,
-        chunk_bits,
-        num_chunks,
-        offsets.data(),
-        [&](std::size_t bytes) {
-          scratch = rmm::device_buffer(bytes, stream, mr);
-          return scratch.data();
-        },
-        stream.get());
-      rc != 0) {
-    throw std::runtime_error(
-      "simpatico decode: compute_bp_offsets failed (cudaError=" + std::to_string(rc) + ")");
-  }
-  return offsets;
-}
-
 namespace {
 
 CUdeviceptr dev(void const* p) { return reinterpret_cast<CUdeviceptr>(const_cast<void*>(p)); }

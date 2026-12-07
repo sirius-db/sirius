@@ -5,6 +5,7 @@
 #include "codegen/bridge/meld_backend.hpp"
 #include "codegen/jit/fused_tree.hpp"
 #include "codegen/jit/kernel_cache.hpp"
+#include "codegen/plan/representation.hpp"
 #include "gpu_encode.hpp"
 #include "jit_decode.hpp"
 
@@ -14,11 +15,13 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -406,9 +409,8 @@ void check_encoding(char const* what,
                     std::vector<bool> const& valid = {})
 {
   auto const table    = compress_values(values, type, plan, valid);
-  auto const encoding = simpatico::fused_encoding_of(*table.columns[0].plan_tree,
-                                                     cudf::get_default_stream(),
-                                                     rmm::mr::get_current_device_resource_ref());
+  auto const encoding =
+    simpatico::fused_encoding_of(*table.columns[0].plan_tree, cudf::get_default_stream());
   expect(encoding.has_value(), std::string(what) + ": no encoding");
   // Compression stores a 32- or 64-bit decimal as its integer storage type.
   auto const stored = type == cudf::type_id::DECIMAL32   ? cudf::type_id::INT32
@@ -417,6 +419,16 @@ void check_encoding(char const* what,
   expect(encoding->type.id() == stored, std::string(what) + ": decodes to another type");
   expect(encoding->num_rows == static_cast<std::int64_t>(values.size()),
          std::string(what) + ": wrong row count");
+  // Each bitpack's word offsets are the ones its rep keeps, not a copy.
+  for (auto const& node : table.columns[0].plan_tree->nodes) {
+    auto const* rep = dynamic_cast<simpatico::codegen_fused_representation const*>(node.rep.get());
+    if (rep == nullptr || node.op != "bitpack") continue;
+    expect(
+      std::any_of(encoding->channels.begin(),
+                  encoding->channels.end(),
+                  [&](auto const& channel) { return channel.data == rep->word_offsets.data(); }),
+      std::string(what) + ": a bitpack's word offsets are not its rep's");
+  }
   auto const decoded = meld_decode_encoding<T>(*encoding, *tree, cxx);
   for (std::size_t row = 0; row < values.size(); ++row) {
     if (!valid.empty() && !valid[row]) continue;
@@ -492,9 +504,7 @@ void test_fused_encoding()
 
   auto const declines = [&](char const* what, std::string const& plan) {
     auto const table = compress_values(ints, cudf::type_id::INT32, plan);
-    expect(!simpatico::fused_encoding_of(*table.columns[0].plan_tree,
-                                         cudf::get_default_stream(),
-                                         rmm::mr::get_current_device_resource_ref()),
+    expect(!simpatico::fused_encoding_of(*table.columns[0].plan_tree, cudf::get_default_stream()),
            std::string(what) + " has an encoding");
   };
   declines("delta", "input -> delta -> differences\ndelta.differences -> bitpack\n");
@@ -502,6 +512,16 @@ void test_fused_encoding()
            "input -> for -> deltas, references\n"
            "for.deltas -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n"
            "for.deltas.packed -> ans\n");
+  {
+    auto table = compress_values(ints, cudf::type_id::INT32, "input -> bitpack\n");
+    for (auto& node : table.columns[0].plan_tree->nodes) {
+      if (auto* rep = dynamic_cast<simpatico::codegen_fused_representation*>(node.rep.get())) {
+        rep->word_offsets = rmm::device_buffer{};
+      }
+    }
+    expect(!simpatico::fused_encoding_of(*table.columns[0].plan_tree, cudf::get_default_stream()),
+           "a bitpack without the word offsets it keeps has an encoding");
+  }
   std::printf("  [encoding] OK\n");
 }
 

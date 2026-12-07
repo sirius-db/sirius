@@ -265,17 +265,14 @@ struct fused_column_encoding {
   /// The rows' validity bitmask; absent when no row is NULL.
   buffer validity;
   std::int64_t null_count = 0;
-  /// What keeps the buffers synthesized for the reader alive. The plan tree keeps the rest, so it
-  /// must outlive every read.
-  std::shared_ptr<void const> owner;
 };
 
 /// The encoding of @p tree's column, or nothing unless its value is one fused region of the codecs
-/// Meld decodes (bitpack, FOR, zigzag, raw) with every channel stored as it is, of a signed integer
-/// or float type, and not all NULL. Buffers the plan does not store are written on @p stream.
+/// Meld decodes (bitpack, FOR, zigzag, raw) with every channel stored as it is, each bitpack with
+/// the word offsets its rep keeps, of a signed integer or float type, and not all NULL. Every
+/// buffer is the plan tree's, which must outlive every read.
 std::optional<fused_column_encoding> fused_encoding_of(PlanTree const& tree,
-                                                       ::cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr);
+                                                       ::cuda::stream_ref stream);
 
 /// Wave 1: decode @p tree's root bitpack region fused with the inclusive
 /// decoded-domain range @p pred, writing selection-mask words into

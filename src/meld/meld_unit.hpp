@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -41,6 +42,10 @@ class idata_representation;
 namespace simpatico {
 class compressed_table;
 }  // namespace simpatico
+
+namespace sirius {
+struct compressed_device_blob;
+}  // namespace sirius
 
 namespace sirius::meld {
 
@@ -103,7 +108,8 @@ class meld_unit {
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref const& mr) const;
 
-  /// Runs the plan over a batch's data: a table on the GPU, or a compressed one there.
+  /// Runs the plan over a batch's data: a table on the GPU, or a compressed one there, whose
+  /// encodings are kept with its chunk for the next batch of it.
   [[nodiscard]] std::unique_ptr<cudf::table> run(cucascade::idata_representation const& batch,
                                                  ::cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref const& mr) const;
@@ -121,22 +127,37 @@ class meld_unit {
   /// How many columns every unit in this process has read as they were compressed.
   static std::uint64_t columns_read_encoded();
 
+  /// How many times a unit in this process has parsed its plan: once at check(), and again only
+  /// for a run that starts while every copy parsed before is in use.
+  static std::uint64_t plans_parsed();
+
+  ~meld_unit();
+
  private:
   meld_unit(std::string plan,
             std::vector<std::string> column_names,
             std::vector<cudf::data_type> answer_types,
-            std::chrono::nanoseconds check_time)
-    : _plan(std::move(plan)),
-      _column_names(std::move(column_names)),
-      _answer_types(std::move(answer_types)),
-      _check_time(check_time)
-  {
-  }
+            std::chrono::nanoseconds check_time);
+
+  struct parsed_copy;
+  class plan_lease;
+
+  /// The compressed run, over @p batch kept in @p blob where it is not null.
+  [[nodiscard]] std::unique_ptr<cudf::table> run(simpatico::compressed_table const& batch,
+                                                 compressed_device_blob const* blob,
+                                                 std::span<std::size_t const> columns,
+                                                 ::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref const& mr) const;
 
   std::string _plan;
   std::vector<std::string> _column_names;
   std::vector<cudf::data_type> _answer_types;
   std::chrono::nanoseconds _check_time;
+
+  /// The plan as check() and earlier runs parsed it, each copy in a context of its own, for a run
+  /// to take one rather than parse the plan anew. A copy is one run's at a time.
+  mutable std::mutex _parsed_mutex;
+  mutable std::vector<std::unique_ptr<parsed_copy>> _parsed;
 };
 
 }  // namespace sirius::meld

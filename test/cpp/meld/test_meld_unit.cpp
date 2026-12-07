@@ -18,6 +18,7 @@
 // over columns Meld reads where cuDF holds them. The values are dyadic, so every sum is exact.
 
 #include "catch.hpp"
+#include "compression/device_compressed_blob.hpp"
 #include "meld/meld_unit.hpp"
 
 #include <cudf/column/column_factories.hpp>
@@ -242,6 +243,22 @@ TEST_CASE("meld_unit runs a plan over a batch on the GPU", "[meld_unit]")
   CHECK(scalar_at<std::int64_t>(answer->view().column(1)) == 3);
 }
 
+TEST_CASE("meld_unit parses its plan once for every batch it runs over", "[meld_unit]")
+{
+  auto const before = sirius::meld::meld_unit::plans_parsed();
+  auto unit         = checked(filtered_sum_plan);
+  auto x            = doubles({0.5, 1.25, 8.0});
+  auto y            = doubles({2.0, 4.0, 1.0});
+  cudf::table_view batch({x->view(), y->view()});
+
+  for (int run = 0; run < 3; ++run) {
+    auto answer =
+      unit->run(batch, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+    CHECK(scalar_at<double>(answer->view().column(0)) == 0.5 * 2.0 + 1.25 * 4.0);
+  }
+  CHECK(sirius::meld::meld_unit::plans_parsed() - before == 1);
+}
+
 TEST_CASE("meld_unit takes a grouped answer Meld leaves on the GPU", "[meld_unit]")
 {
   auto unit = checked(grouped_sum_plan);
@@ -398,6 +415,23 @@ TEST_CASE("meld_unit decodes the columns of a compressed batch as it runs", "[me
   CHECK(sirius::meld::meld_unit::columns_read_encoded() == encoded_before + 1);
   CHECK(scalar_at<double>(answer->view().column(0)) == total);
   CHECK(scalar_at<std::int64_t>(answer->view().column(1)) == rows_taken);
+}
+
+TEST_CASE("a pinned chunk works out how Meld reads a column once, for every batch of it",
+          "[meld_unit]")
+{
+  auto values = doubles({0.25, 0.5, 0.75, 1.0});
+  sirius::compressed_device_blob blob;
+  blob.table = simpatico::compress_with_plan(
+    cudf::table_view({values->view(), values->view()}),
+    "input -> identity\n---\ninput -> for -> deltas, references\nfor.deltas -> bitpack\n",
+    cudf::get_default_stream(),
+    cudf::get_current_device_resource_ref());
+  auto const stream = cudf::get_default_stream();
+  auto const first  = blob.fused_encoding(1, stream);
+  REQUIRE(first);
+  CHECK(blob.fused_encoding(1, stream) == first);
+  CHECK_FALSE(blob.fused_encoding(0, stream));
 }
 
 TEST_CASE("meld_unit refuses a plan that reads a column the batches do not have", "[meld_unit]")
