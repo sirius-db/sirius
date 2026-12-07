@@ -1944,10 +1944,11 @@ struct arrow_engine_fixture {
     scheduler->schedule(
       std::make_unique<observed_arrow_task>(1, std::move(local), global, retries));
     // A retried attempt counts as completed when it is destroyed, before its retry runs; the
-    // retry is created first, so all tasks are done only when the two counts meet.
+    // retry is created first, so all tasks are done only when the two counts meet. Read
+    // completed before created, or a retry created between the reads goes unnoticed.
     auto done = [&] {
-      return pipeline->get_tasks_completed() == pipeline->get_tasks_created() ||
-             completion->has_error();
+      auto const completed = pipeline->get_tasks_completed();
+      return completed == pipeline->get_tasks_created() || completion->has_error();
     };
     auto deadline = std::chrono::steady_clock::now() + 10s;
     while (!done() && std::chrono::steady_clock::now() < deadline)
