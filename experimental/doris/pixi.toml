@@ -81,9 +81,9 @@ curl = "*"
 mysql-client = "*"
 
 # DuckDB-side checks (scripts/validate_tpch_results.py): expected TPC-H results, the CPU
-# differential of the translator's plans through DuckDB's substrait consumer, and result
-# validation. python-duckdb must be the exact DuckDB version scripts/build-duckdb-substrait.sh
-# builds the substrait extension against (DUCKDB_TAG), or the extension refuses to load.
+# differential of the translator's plans through the Substrait reader Sirius embeds, and result
+# validation. scripts/build-duckdb-substrait.sh builds that reader as an extension for exactly
+# this python-duckdb version; a loadable extension refuses to load into any other.
 [feature.check.dependencies]
 python = "3.12.*"
 python-duckdb = "=2.0.1"
@@ -93,9 +93,9 @@ ninja = "1.*"
 ccache = "4.*"
 
 [feature.check.tasks]
-duckdb-substrait-build = {cmd = "bash scripts/build-duckdb-substrait.sh",description = "Build DuckDB v1.5.5 with the pinned pre-v2 substrait consumer as a loadable extension (+ shell) under .duckdb-substrait/"}
+duckdb-substrait-build = {cmd = "bash scripts/build-duckdb-substrait.sh",description = "Build the Substrait reader Sirius embeds as a loadable extension for this env's python-duckdb, under .duckdb-substrait/"}
 tpch-expected = {cmd = "python scripts/validate_tpch_results.py expected",description = "Generate tests/expected/tpch-sf1/ from the parquet dataset with DuckDB (pass --data DIR)"}
-tpch-cpu-diff = {cmd = "bash scripts/cpu-diff.sh",description = "CPU differential: export the corpus plans, run them through DuckDB's substrait consumer, validate against the expected results"}
+tpch-cpu-diff = {cmd = "bash scripts/cpu-diff.sh",description = "CPU differential: export the corpus plans, run them through the Substrait reader Sirius embeds, validate against the expected results"}
 
 [feature.fe.tasks]
 fe-fetch = {cmd = "bash scripts/fetch-fe.sh",description = "Download the pinned official Doris release and unpack only its fe/ directory into .doris-fe/"}
