@@ -42,7 +42,8 @@ struct bound_parquet_column {
 struct bound_parquet_file {
   std::string path;  ///< Absolute local path.
   /// Byte ranges `(start, length)`; empty reads the whole file. A row group belongs to the range
-  /// its start offset falls in.
+  /// its start offset falls in. A range that ends past the end of the file fails the scan when
+  /// the file is opened.
   std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 };
 

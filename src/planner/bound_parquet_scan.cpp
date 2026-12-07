@@ -69,9 +69,12 @@ void validate(bound_parquet_scan const& scan, bound_scan_planning const& plannin
   }
   if (scan.columns.empty()) { throw invalid_input_exception("bound scan declares no column"); }
   std::unordered_set<std::string> names;
-  for (auto const& column : scan.columns) {
-    if (column.name.empty() || !names.insert(column.name).second) {
-      throw invalid_input_exception("bound scan column name is empty or repeated");
+  for (std::size_t c = 0; c < scan.columns.size(); ++c) {
+    auto const& name = scan.columns[c].name;
+    auto const which = "bound scan column " + std::to_string(c);
+    if (name.empty()) { throw invalid_input_exception(which + " has an empty name"); }
+    if (!names.insert(name).second) {
+      throw invalid_input_exception(which + " repeats the name '" + name + "'");
     }
   }
   for (auto const& column : scan.columns) {
@@ -82,16 +85,27 @@ void validate(bound_parquet_scan const& scan, bound_scan_planning const& plannin
   }
   if (scan.output.empty()) { throw invalid_input_exception("bound scan outputs no column"); }
   std::unordered_set<std::size_t> outputs;
-  for (auto const position : scan.output) {
-    if (position >= scan.columns.size() || !outputs.insert(position).second) {
-      throw invalid_input_exception("bound scan output position is out of range or repeated");
+  for (std::size_t o = 0; o < scan.output.size(); ++o) {
+    auto const position = scan.output[o];
+    auto const which    = "bound scan output " + std::to_string(o);
+    if (position >= scan.columns.size()) {
+      throw invalid_input_exception(which + " names column " + std::to_string(position) +
+                                    ", which the description does not have");
+    }
+    if (!outputs.insert(position).second) {
+      throw invalid_input_exception(which + " repeats column " + std::to_string(position));
     }
   }
   std::unordered_set<std::string> paths;
-  for (auto const& file : scan.files) {
-    if (file.path.empty() || file.path.find('\0') != std::string::npos ||
-        !paths.insert(file.path).second) {
-      throw invalid_input_exception("bound scan path is empty, repeated or holds a NUL");
+  for (std::size_t f = 0; f < scan.files.size(); ++f) {
+    auto const& file = scan.files[f];
+    auto const which = "bound scan file " + std::to_string(f);
+    if (file.path.empty()) { throw invalid_input_exception(which + " has an empty path"); }
+    if (file.path.find('\0') != std::string::npos) {
+      throw invalid_input_exception(which + " has a path that holds a NUL");
+    }
+    if (!paths.insert(file.path).second) {
+      throw invalid_input_exception(which + " repeats the path of an earlier file");
     }
     if (file.path.front() != '/' || file.path.find("://") != std::string::npos) {
       throw not_implemented_exception("bound scan reads absolute local paths only");
@@ -100,9 +114,16 @@ void validate(bound_parquet_scan const& scan, bound_scan_planning const& plannin
     std::sort(ranges.begin(), ranges.end());
     std::uint64_t previous_end = 0;
     for (auto const& [start, length] : ranges) {
-      if (length == 0 || length > std::numeric_limits<std::uint64_t>::max() - start ||
-          start < previous_end) {
-        throw invalid_input_exception("bound scan byte range is empty, overflows or overlaps");
+      auto const range = " (" + std::to_string(start) + ", " + std::to_string(length) + ")";
+      if (length == 0) {
+        throw invalid_input_exception(which + " has an empty byte range" + range);
+      }
+      if (length > std::numeric_limits<std::uint64_t>::max() - start) {
+        throw invalid_input_exception(which + " has a byte range" + range + " that overflows");
+      }
+      if (start < previous_end) {
+        throw invalid_input_exception(which + " has a byte range" + range +
+                                      " that overlaps an earlier one");
       }
       previous_end = start + length;
     }

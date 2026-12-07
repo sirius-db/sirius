@@ -17,6 +17,7 @@
 #include "../operator/operator_test_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/scan/table_scan/parquet_physical_profile.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
 #include "planner/bound_parquet_scan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -31,9 +32,11 @@
 #include <catch.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <duckdb.hpp>
+#include <duckdb/common/string_util.hpp>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <limits>
@@ -42,6 +45,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <typeinfo>
 #include <utility>
 #include <variant>
@@ -52,6 +56,7 @@ namespace {
 namespace scan    = sirius::op::scan;
 namespace planner = sirius::planner;
 namespace utils   = sirius::test::operator_utils;
+namespace pq      = cudf::io::parquet;
 using sirius::logical_type;
 using sirius::type_id;
 using sirius::test::sql_literal;
@@ -344,7 +349,183 @@ rows id_rows(std::uint64_t begin, std::uint64_t end)
   return result;
 }
 
+pq::SchemaElement footer_field(std::string name, pq::Type physical)
+{
+  pq::SchemaElement field{};
+  field.name            = std::move(name);
+  field.type            = physical;
+  field.repetition_type = pq::FieldRepetitionType::OPTIONAL;
+  field.num_children    = 0;
+  return field;
+}
+
+pq::SchemaElement wide_decimal()
+{
+  auto field              = footer_field("wide", pq::Type::FIXED_LEN_BYTE_ARRAY);
+  field.type_length       = 17;
+  field.converted_type    = pq::ConvertedType::DECIMAL;
+  field.decimal_precision = 39;
+  field.decimal_scale     = 0;
+  return field;
+}
+
+pq::FileMetaData declared_footer(std::optional<pq::SchemaElement> extra = std::nullopt)
+{
+  pq::FileMetaData footer;
+  auto root         = footer_field("schema", pq::Type::UNDEFINED);
+  root.num_children = extra ? 3 : 2;
+  footer.schema.push_back(std::move(root));
+  footer.schema.push_back(footer_field("id", pq::Type::INT64));
+  if (extra) footer.schema.push_back(std::move(*extra));
+  footer.schema.push_back(footer_field("flag", pq::Type::BOOLEAN));
+  return footer;
+}
+
+scan::physical_profile_result check_id_and_flag(pq::FileMetaData const& footer)
+{
+  std::vector<std::string> names{"id", "flag"};
+  std::vector<duckdb::LogicalType> types{duckdb::LogicalType::BIGINT, duckdb::LogicalType::BOOLEAN};
+  return scan::check_declared_parquet_schema(footer, names, types);
+}
+
+bool has_number(std::string const& message, std::uint64_t value)
+{
+  auto number = std::to_string(value);
+  auto digit  = [](char c) { return c >= '0' && c <= '9'; };
+  for (auto p = message.find(number); p != std::string::npos; p = message.find(number, p + 1)) {
+    auto end = p + number.size();
+    if ((p == 0 || !digit(message[p - 1])) && (end == message.size() || !digit(message[end])))
+      return true;
+  }
+  return false;
+}
+
 }  // namespace
+
+TEST_CASE("bound scan: only declared footer fields need a type", "[bound_scan]")
+{
+  auto footer = declared_footer();
+  SECTION("matching fields without extras") {}
+  SECTION("unselected decimal beyond the supported precision")
+  {
+    footer = declared_footer(wide_decimal());
+  }
+  SECTION("unselected MAP whose child is not a key-value pair")
+  {
+    auto map           = footer_field("unused_map", pq::Type::UNDEFINED);
+    map.num_children   = 1;
+    map.converted_type = pq::ConvertedType::MAP;
+    footer             = declared_footer(map);
+    footer.schema.insert(footer.schema.begin() + 3, footer_field("not_a_pair", pq::Type::INT32));
+  }
+  auto result = check_id_and_flag(footer);
+  REQUIRE(result.approved);
+  CHECK(result.validation.test(static_cast<std::size_t>(scan::later_check::schema_per_file)));
+}
+
+TEST_CASE("bound scan: an untypable declared field is a classified refusal", "[bound_scan]")
+{
+  auto footer = declared_footer(wide_decimal());
+  std::vector<std::string> names{"wide"};
+  std::vector<duckdb::LogicalType> types{duckdb::LogicalType::BIGINT};
+  auto result = scan::check_declared_parquet_schema(footer, names, types);
+  CHECK_FALSE(result.approved);
+  CHECK(result.reason == scan::verdict_reason::parquet_type_unqualified);
+}
+
+TEST_CASE("bound scan: declared names and types must match uniquely", "[bound_scan]")
+{
+  auto footer = declared_footer();
+  SECTION("missing name") { footer.schema[1].name = "other"; }
+  SECTION("duplicate name") { footer = declared_footer(footer_field("id", pq::Type::INT64)); }
+  SECTION("wrong type") { footer.schema[1].type = pq::Type::INT32; }
+  auto result = check_id_and_flag(footer);
+  CHECK_FALSE(result.approved);
+  CHECK(result.reason == scan::verdict_reason::parquet_type_unqualified);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: an undeclared decimal256 does not hide declared rows",
+                 "[bound_scan]")
+{
+  auto path  = scratch.file("wide.parquet");
+  auto quote = [](std::string const& s) {
+    return "'" + duckdb::StringUtil::Replace(s, "'", "'\\''") + "'";
+  };
+  auto script =
+    std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/planner/write_bound_wide_decimal.py";
+  auto command = "python3 -B " + quote(script.string()) + " " + quote(path);
+  REQUIRE(std::system(command.c_str()) == 0);
+  matches(description(path), {{"17", "false"}, {"31", "true"}});
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: validation identifies each bad entry without leaking paths",
+                 "[bound_scan]")
+{
+  std::vector<std::string> messages;
+  for (auto condition : {"empty column",
+                         "duplicate column",
+                         "output outside schema",
+                         "duplicate output",
+                         "empty path",
+                         "NUL path",
+                         "duplicate path",
+                         "empty range",
+                         "overflowing range",
+                         "overlapping range"}) {
+    CAPTURE(condition);
+    std::string_view kind{condition};
+    auto desc = description(scratch.file("private_first.parquet"));
+    desc.files.push_back({scratch.file("private_second.parquet"), {}});
+    desc.columns[0].name = "declared_id";
+    std::size_t entry    = 1;
+    std::uint64_t start = 0, length = 0;
+    if (kind == "empty column")
+      desc.columns[1].name.clear();
+    else if (kind == "duplicate column")
+      desc.columns[1].name = desc.columns[0].name;
+    else if (kind == "output outside schema")
+      desc.output = {0, 47};
+    else if (kind == "duplicate output")
+      desc.output = {0, 0};
+    else if (kind == "empty path")
+      desc.files[1].path.clear();
+    else if (kind == "NUL path")
+      desc.files[1].path.append(1, '\0').append("private_suffix");
+    else if (kind == "duplicate path")
+      desc.files[1].path = desc.files[0].path;
+    else {
+      entry = 2;  // Distinguish the file position from the second range's position.
+      desc.files.push_back({scratch.file("private_ranged.parquet"), {}});
+      start  = kind == "overflowing range" ? std::numeric_limits<std::uint64_t>::max() - 3 : 104;
+      length = kind == "empty range" ? 0 : 7;
+      desc.files[entry].ranges = {{100, kind == "overlapping range" ? 8u : 2u}, {start, length}};
+    }
+    try {
+      build(desc);
+      FAIL("expected invalid_input_exception");
+    } catch (sirius::invalid_input_exception const& e) {
+      std::string message = e.what();
+      CAPTURE(message);
+      CHECK(has_number(message, entry));
+      if (kind == "duplicate column") CHECK(message.find("declared_id") != std::string::npos);
+      if (start != 0) {
+        CHECK(has_number(message, start));
+        CHECK(has_number(message, length));
+      }
+      CHECK(message.find("private_") == std::string::npos);
+      // Remove all entry-specific values before comparing causes: e.g. two bad ranges
+      // cannot pass merely because the same generic error prints different offsets.
+      auto cause = duckdb::StringUtil::Replace(message, "declared_id", "");
+      cause.erase(
+        std::remove_if(cause.begin(), cause.end(), [](char c) { return c >= '0' && c <= '9'; }),
+        cause.end());
+      CHECK(std::find(messages.begin(), messages.end(), cause) == messages.end());
+      messages.push_back(std::move(cause));
+    }
+  }
+}
 
 TEST_CASE_METHOD(bound_scan_fixture, "bound scan: contract without SQL binding", "[bound_scan]")
 {

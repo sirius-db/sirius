@@ -409,4 +409,17 @@ schema_info extract_schema(cudf::io::parquet::FileMetaData const& meta,
   return out;
 }
 
+std::vector<std::size_t> root_children(pq::FileMetaData const& meta)
+{
+  if (meta.schema.empty()) { throw std::runtime_error("[parquet_helpers] empty parquet schema"); }
+  return children(meta, 0);
+}
+
+duckdb::LogicalType root_child_decoded_type(pq::FileMetaData const& meta,
+                                            std::size_t schema_index,
+                                            std::span<uint8_t const> original_logical_annotations)
+{
+  return map_subtree(meta, schema_index, true, original_logical_annotations);
+}
+
 }  // namespace sirius::io::parquet_helpers

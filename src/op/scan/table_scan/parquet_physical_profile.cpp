@@ -25,8 +25,10 @@
 #include <cucascade/cudf/datasource.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -517,20 +519,45 @@ physical_profile_result check_parquet_split_profile(cudf::io::parquet::FileMetaD
     }
   }
   if (!retained.empty() && !decoded.empty()) {
-    auto schema = io::parquet_helpers::extract_schema(metadata, true, original_annotations);
-    std::unordered_map<std::string, std::size_t> type_by_name;
-    for (std::size_t index = 0; index < schema.names.size(); ++index)
-      type_by_name.emplace(schema.names[index], index);
+    // A root needs a type when this scan decodes it: every root for a natural read, and for a
+    // read by name every root of a decoded name. A root the scan does not read is not typed.
+    auto const roots = io::parquet_helpers::root_children(metadata);
+    std::unordered_map<std::string, std::vector<std::size_t>> roots_by_name;
+    for (auto const index : roots)
+      roots_by_name[metadata.schema[index].name].push_back(index);
+    std::unordered_map<std::size_t, duckdb::LogicalType> typed;
+    std::string untyped;
+    auto type_of = [&](std::size_t root) -> duckdb::LogicalType const* {
+      if (auto known = typed.find(root); known != typed.end()) return &known->second;
+      duckdb::LogicalType type;
+      try {
+        type = io::parquet_helpers::root_child_decoded_type(metadata, root, original_annotations);
+      } catch (std::bad_alloc const&) {
+        throw;
+      } catch (std::exception const& e) {
+        untyped = "Parquet column '" + metadata.schema[root].name +
+                  "' has a type this scan does not read: " + e.what();
+        return nullptr;
+      }
+      return &typed.emplace(root, std::move(type)).first->second;
+    };
+    if (projection.natural_read)
+      for (auto const root : roots)
+        if (!type_of(root)) return refuse(verdict_reason::parquet_type_unqualified, untyped);
     for (std::size_t d = 0; d < projection.names.size(); ++d) {
       auto const& leaves = leaves_by_column[d];
       if (std::none_of(
             leaves.begin(), leaves.end(), [&](auto leaf) { return decoded.contains(leaf); }))
         continue;
-      auto it = type_by_name.find(projection.names[d]);
-      if (it == type_by_name.end() || d >= projection.bound_types.size())
+      auto it = roots_by_name.find(projection.names[d]);
+      if (it == roots_by_name.end() || d >= projection.bound_types.size())
         return refuse(verdict_reason::parquet_type_unqualified,
                       "Parquet input has no bound type evidence");
-      auto const& actual   = schema.types[it->second];
+      // Every root of this name contributed leaves to the profile, so each needs a type. The
+      // bound type is compared with the first.
+      for (auto const root : it->second)
+        if (!type_of(root)) return refuse(verdict_reason::parquet_type_unqualified, untyped);
+      auto const& actual   = *type_of(it->second.front());
       auto const& expected = projection.bound_types[d];
       if (actual == expected) continue;
       ++result.type_mismatches;
@@ -573,17 +600,25 @@ physical_profile_result check_declared_parquet_schema(
   };
   if (declared_names.size() != declared_types.size())
     throw std::logic_error("declared Parquet schema has mismatched names and types");
-  auto const schema = io::parquet_helpers::extract_schema(metadata, true, original_annotations);
   std::unordered_map<std::string, std::vector<std::size_t>> fields_by_name;
-  for (std::size_t index = 0; index < schema.names.size(); ++index)
-    fields_by_name[schema.names[index]].push_back(index);
+  for (auto const index : io::parquet_helpers::root_children(metadata))
+    fields_by_name[metadata.schema[index].name].push_back(index);
   for (std::size_t d = 0; d < declared_names.size(); ++d) {
     auto const found = fields_by_name.find(declared_names[d]);
     if (found == fields_by_name.end())
       return refuse("Parquet file has no column '" + declared_names[d] + "'");
     if (found->second.size() != 1)
       return refuse("Parquet file has several columns named '" + declared_names[d] + "'");
-    auto const& actual = schema.types[found->second.front()];
+    duckdb::LogicalType actual;
+    try {
+      actual = io::parquet_helpers::root_child_decoded_type(
+        metadata, found->second.front(), original_annotations);
+    } catch (std::bad_alloc const&) {
+      throw;
+    } catch (std::exception const& e) {
+      return refuse("Parquet column '" + declared_names[d] +
+                    "' has a type this scan does not read: " + e.what());
+    }
     if (actual != declared_types[d])
       return refuse("Parquet column '" + declared_names[d] + "' is " + actual.ToString() +
                     ", declared " + declared_types[d].ToString());

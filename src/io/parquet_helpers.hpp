@@ -73,5 +73,13 @@ std::vector<std::size_t> top_level_schema_indices(cudf::io::parquet::FileMetaDat
 schema_info extract_top_level_scalar_schema(
   cudf::io::parquet::FileMetaData const&,
   std::span<uint8_t const> original_logical_annotations = {});
+// Root children in schema order, as extract_schema enumerates them. No type is mapped.
+std::vector<std::size_t> root_children(cudf::io::parquet::FileMetaData const&);
+// The decoded type of one root child, as extract_schema(meta, true, ...) maps it; throws as
+// extract_schema does for a subtree it cannot map.
+duckdb::LogicalType root_child_decoded_type(
+  cudf::io::parquet::FileMetaData const&,
+  std::size_t schema_index,
+  std::span<uint8_t const> original_logical_annotations = {});
 
 }  // namespace sirius::io::parquet_helpers

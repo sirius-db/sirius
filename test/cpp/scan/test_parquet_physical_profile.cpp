@@ -26,11 +26,15 @@
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <numeric>
+#include <set>
+#include <utility>
 
 namespace {
 using namespace sirius::op::scan;
@@ -92,6 +96,86 @@ struct footer_fixture {
       metadata, encryption, contract, projection, retained, semantic);
   }
 };
+
+pq::FileMetaData one_group_footer(std::initializer_list<std::pair<std::string, pq::Type>> leaves,
+                                  std::string const& struct_name = {})
+{
+  pq::FileMetaData meta{};
+  meta.num_rows     = 1;
+  auto& group       = meta.row_groups.emplace_back();
+  group.num_rows    = 1;
+  auto& root        = meta.schema.emplace_back();
+  root.name         = "schema";
+  root.type         = pq::Type::UNDEFINED;
+  root.num_children = struct_name.empty() ? leaves.size() : 1;
+  if (!struct_name.empty()) {
+    auto& node           = meta.schema.emplace_back();
+    node.name            = struct_name;
+    node.type            = pq::Type::UNDEFINED;
+    node.repetition_type = pq::FieldRepetitionType::OPTIONAL;
+    node.num_children    = leaves.size();
+  }
+  for (auto const& [name, type] : leaves) {
+    auto& field           = meta.schema.emplace_back();
+    field.name            = name;
+    field.type            = type;
+    field.num_children    = 0;
+    field.repetition_type = pq::FieldRepetitionType::OPTIONAL;
+    if (type == pq::Type::FIXED_LEN_BYTE_ARRAY) {
+      field.type_length       = 17;
+      field.converted_type    = pq::ConvertedType::DECIMAL;
+      field.decimal_precision = 39;
+      field.decimal_scale     = 0;
+    }
+    auto& chunk               = group.columns.emplace_back();
+    chunk.schema_idx          = static_cast<int>(meta.schema.size() - 1);
+    chunk.meta_data.type      = type;
+    chunk.meta_data.codec     = pq::Compression::UNCOMPRESSED;
+    chunk.meta_data.encodings = {pq::Encoding::PLAIN};
+    if (!struct_name.empty()) chunk.meta_data.path_in_schema.push_back(struct_name);
+    chunk.meta_data.path_in_schema.push_back(name);
+  }
+  return meta;
+}
+
+// These reads all retain one row group. An empty expected set denotes a type refusal,
+// never a successful empty read.
+void check_root_profile(pq::FileMetaData const& meta,
+                        std::string const& name,
+                        bool natural_read,
+                        std::initializer_list<pq::Type> expected,
+                        duckdb::LogicalType const& bound = duckdb::LogicalType::BIGINT)
+{
+  CAPTURE(name, natural_read);
+  bound_table_scan contract;
+  contract.contract_id = 73;
+  contract.profiles    = std::make_shared<physical_profile_table>();
+  effective_reader_projection projection;
+  projection.names        = {name};
+  projection.bound_types  = {bound};
+  projection.projected    = {0};
+  projection.natural_read = natural_read;
+  std::array<std::size_t, 1> retained{0};
+  auto result =
+    check_parquet_split_profile(meta, {.complete = true}, contract, projection, retained, {true});
+  if (expected.size() == 0) {
+    REQUIRE_FALSE(result.approved);
+    CHECK(result.reason == verdict_reason::parquet_type_unqualified);
+    CHECK(result.type_mismatches == 0);
+    CHECK(result.profile == 0);
+    CHECK_FALSE(contract.profiles->contains(1));
+    return;
+  }
+  REQUIRE(result.approved);
+  REQUIRE(contract.profiles->contains(result.profile));
+  CHECK(result.validation.test(static_cast<unsigned>(later_check::profile_per_file)));
+  std::multiset<pq::Type> actual;
+  for (auto const& column : contract.profiles->get(result.profile).columns) {
+    CHECK(column.checked_chunks == 1);
+    actual.insert(static_cast<pq::Type>(column.type));
+  }
+  CHECK(actual == std::multiset<pq::Type>(expected));
+}
 }  // namespace
 
 TEST_CASE("Parquet raw footer crypto evidence is complete and bounded", "[scan][parquet][profile]")
@@ -155,6 +239,48 @@ TEST_CASE("Parquet profiles inspect only retained decoded chunks", "[scan][parqu
   CHECK(f.check().reason == verdict_reason::parquet_codec_unsupported);
   f.retained.clear();
   CHECK(f.check().approved);
+}
+
+TEST_CASE("Parquet profiles type every root of a natural read but not an unselected root",
+          "[scan][parquet][profile]")
+{
+  using P = pq::Type;
+  auto wide =
+    one_group_footer({{"id", P::INT64}, {"wide", P::FIXED_LEN_BYTE_ARRAY}, {"flag", P::BOOLEAN}});
+  check_root_profile(wide, "id", false, {P::INT64});
+  check_root_profile(wide, "wide", false, {});
+  check_root_profile(wide, "id", true, {});
+  check_root_profile(wide, "absent", true, {});
+
+  auto readable = one_group_footer({{"id", P::INT64}, {"wide", P::INT32}, {"flag", P::BOOLEAN}});
+  check_root_profile(readable, "id", false, {P::INT64});
+  check_root_profile(readable, "id", true, {P::INT64, P::INT32, P::BOOLEAN});
+  check_root_profile(readable, "absent", true, {P::INT64, P::INT32, P::BOOLEAN});
+}
+
+TEST_CASE("Parquet profiles distinguish duplicate roots from the leaves of one STRUCT",
+          "[scan][parquet][profile]")
+{
+  using P = pq::Type;
+  using T = duckdb::LogicalType;
+  check_root_profile(
+    one_group_footer({{"id", P::INT64}, {"id", P::FIXED_LEN_BYTE_ARRAY}}), "id", false, {});
+  check_root_profile(
+    one_group_footer({{"id", P::FIXED_LEN_BYTE_ARRAY}, {"id", P::INT64}}), "id", false, {});
+  check_root_profile(
+    one_group_footer({{"other", P::BOOLEAN}, {"other", P::FIXED_LEN_BYTE_ARRAY}, {"id", P::INT64}}),
+    "id",
+    false,
+    {P::INT64});
+
+  // By-name SQL reads compare the bound type with the first root, as before.
+  check_root_profile(
+    one_group_footer({{"id", P::INT64}, {"id", P::BOOLEAN}}), "id", false, {P::INT64, P::BOOLEAN});
+  check_root_profile(one_group_footer({{"id", P::INT64}, {"flag", P::BOOLEAN}}, "record"),
+                     "record",
+                     false,
+                     {P::INT64, P::BOOLEAN},
+                     T::STRUCT({{"id", T::BIGINT}, {"flag", T::BOOLEAN}}));
 }
 
 TEST_CASE("Parquet wide schema indexes all leaves and retains one record per signature",

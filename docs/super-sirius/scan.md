@@ -172,6 +172,8 @@ The caller supplies the plan's read-view registry, a scan node id that is unique
 - **Columns are always resolved by name.** The scan never takes the file's own column order, so extra and reordered file columns do not change its output.
 - **No rows come from a pinned table.** A pin is matched by file set and column names; it knows neither the scan's byte ranges nor a declared type.
 
+A byte range must lie inside its file: one that ends past the end of the file fails the scan when the file is opened. For a malformed column name, output entry, file path, or byte range, validation reports the entry's position without printing the file path.
+
 The contract rules of a bound scan are in [Scan Contracts](scan-contracts-design.md#verdict-at-planning).
 
 ### DuckDB-native ingestible
