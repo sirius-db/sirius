@@ -141,6 +141,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
     test/cpp/helper/test_column_data_buffer.cpp
     test/cpp/helper/test_cudf_utils.cpp
+    test/cpp/helper/test_database_bound_collection.cpp
     test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
     test/cpp/helper/test_numeric_narrowing.cpp
