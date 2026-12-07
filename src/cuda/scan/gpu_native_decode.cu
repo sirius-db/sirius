@@ -45,8 +45,8 @@
 #include "cuda/scan/gpu_decode_rle.cuh"
 #include "cuda/scan/gpu_native_decode.cuh"
 #include "cuda/scan/validity_overlay.cuh"
+#include "cudf/bitmask_buffer.hpp"
 
-#include <cudf/bitmask_buffer.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/types.hpp>

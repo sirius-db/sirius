@@ -16,9 +16,9 @@
 
 #pragma once
 
+#include "cudf/bitmask_buffer.hpp"
 #include "exchange/wire.hpp"
 
-#include <cudf/bitmask_buffer.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
 
