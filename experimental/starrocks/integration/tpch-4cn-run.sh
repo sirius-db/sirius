@@ -5,13 +5,13 @@
 # $SCRATCH/results/summary.tsv, and exits 1 if a query failed. A CN that dies fails its query,
 # and the whole cluster starts again before the next one.
 #
-#   TPCH_QUERIES="q03 q05" TPCH_SOURCE=/scratch/sirius/datasets/tpch_sf10 tpch-4cn-run.sh
+#   SR_RELEASE=/opt/StarRocks-4.1.3-ubuntu-amd64 TPCH_QUERIES="q03 q05" \
+#       TPCH_SOURCE=/scratch/sirius/datasets/tpch_sf10 tpch-4cn-run.sh
 set -euo pipefail
 
-# A checkout with tests/tpch/qNN.sql, which read FILES() under __TPCH_DATA__, and
-# tests/tpch_files_compare.py.
-TOOLS_REPO=${TOOLS_REPO:-/tmp/aocsa-integ-tools/starrocks-setup-test-tools}
-SCRATCH=${SCRATCH:-/tmp/aocsa-integ-tools/tpch}
+# tpch/qNN.sql, which read FILES() under __TPCH_DATA__, and tpch/tpch_files_compare.py.
+TPCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/tpch" && pwd)
+SCRATCH=${SCRATCH:-${TMPDIR:-/tmp}/sirius-starrocks/tpch}
 # One directory of Parquet files per table. The queries read a copy of it on local disk, made on
 # the first run: a read from the shared file system under /scratch can stall for seconds, which
 # then shows up as a query that takes tens of seconds.
@@ -75,12 +75,12 @@ run_query() {
         run=$((run + 1)) dir=$RESULTS/$q.$run
     done
     mkdir -p "$dir"
-    sed "s|__TPCH_DATA__|$TPCH_DATA|g" "$TOOLS_REPO/tests/tpch/$q.sql" >"$dir/query.sql"
+    sed "s|__TPCH_DATA__|$TPCH_DATA|g" "$TPCH_DIR/$q.sql" >"$dir/query.sql"
     for log in "${logs[@]}"; do starts+=($(wc -l <"$log")); done
 
     if ms=$(fe_query "$dir/query.sql" "$dir/result.tsv" 2>"$dir/error"); then
-        if (cd "$REPO" && pixi run --locked python3 "$TOOLS_REPO/tests/tpch_files_compare.py" \
-            "$TOOLS_REPO/tests/tpch/$q.sql" "$TPCH_DATA" "$dir/result.tsv" \
+        if (cd "$REPO" && pixi run --locked python3 "$TPCH_DIR/tpch_files_compare.py" \
+            "$TPCH_DIR/$q.sql" "$TPCH_DATA" "$dir/result.tsv" \
             "$ORACLE/$q-$(sha1sum <"$dir/query.sql" | cut -c1-12).json") >"$dir/compare" 2>&1; then
             verdict="PASS $ms"
         else
