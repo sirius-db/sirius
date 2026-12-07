@@ -86,6 +86,7 @@ target_sources(
           sirius_physical_grouped_aggregate.cpp
           sirius_physical_grouped_aggregate_merge.cpp
           join_cross_schedule.cpp
+          join/probe_match_tracker.cpp
           plan_snapshot.cpp
           plan_walk.cpp
           sirius_physical_hash_join.cpp

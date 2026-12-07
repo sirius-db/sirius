@@ -1736,6 +1736,10 @@ bool join_concat_all(sirius::op::sirius_physical_operator const& join, bool is_b
     }
   }
   auto const& hash_join = join.Cast<sirius::op::sirius_physical_hash_join>();
+  // LEFT and ANTI: the join pairs a probe batch with each build batch of its partition and
+  // decides the unmatched rows itself, so the build may stay in batches. A join that keeps its
+  // hash table asks for the whole build again when it picks that mode.
+  if (hash_join.can_stream_build()) { return false; }
   switch (hash_join.join_type) {
     case duckdb::JoinType::LEFT:
     case duckdb::JoinType::SINGLE:

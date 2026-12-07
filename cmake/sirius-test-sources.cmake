@@ -190,6 +190,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_nested_loop_join_batches.cpp
     test/cpp/integration/test_gpu_execution_null_safe_join.cpp
     test/cpp/integration/test_gpu_execution_order_nulls.cpp
+    test/cpp/integration/test_gpu_execution_outer_join_partitions.cpp
     test/cpp/integration/test_gpu_execution_regexp_replace.cpp
     test/cpp/integration/test_gpu_execution_size_estimation.cpp
     test/cpp/integration/test_gpu_execution_parquet_nulls.cpp
@@ -299,6 +300,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_partition_exchange.cpp
     test/cpp/operator/test_nested_loop_join_schedule.cpp
     test/cpp/operator/test_cross_schedule.cpp
+    test/cpp/operator/test_probe_match_tracker.cpp
     test/cpp/operator/test_cross_join_slicing.cpp
     test/cpp/operator/test_join_gather_map.cpp
     test/cpp/operator/window/test_cumulative.cpp

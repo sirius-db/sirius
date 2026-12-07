@@ -1047,6 +1047,14 @@ class SiriusContext : public ClientContextState {
     return *event_publisher_;
   }
 
+  /// Event source of the execution stage: task creation and deployment, pipeline closure and
+  /// memory waits. Null until the runtime is initialized.
+  [[nodiscard]] std::shared_ptr<sirius::event::query_event_publisher> get_query_event_publisher()
+    const noexcept
+  {
+    return query_event_publisher_;
+  }
+
  private:
   void throw_if_not_initialized() const;
   void rebind_fs_cache_on_host_executors();

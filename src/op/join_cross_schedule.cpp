@@ -47,7 +47,7 @@ std::vector<cross_schedule_discard> collect_cross_schedule_discards(
     // A probe batch is done once no more build batches can arrive for its partition AND it has
     // been paired with every known build batch. Requires >= 1 build batch: the empty-opposite case
     // is skipped, matching the legacy grid (which likewise never popped a batch it could not pair).
-    if ((build_finished || c.build_complete) && !c.build_ids.empty()) {
+    if (!c.retain_probe && (build_finished || c.build_complete) && !c.build_ids.empty()) {
       for (std::size_t i = 0; i < c.probe_ids.size(); ++i) {
         uint64_t const id = c.probe_ids[i];
         if (c.probe_popped.count(id)) { continue; }
@@ -93,10 +93,12 @@ std::size_t pairing_weighted_probe_bytes(
 
 cross_schedule_pair next_cross_schedule_pair(std::vector<partition_cross_schedule>& cross,
                                              bool probe_finished,
-                                             bool build_finished)
+                                             bool build_finished,
+                                             bool complete_build_only)
 {
   for (std::size_t p = 0; p < cross.size(); ++p) {
-    auto& c                 = cross[p];
+    auto& c = cross[p];
+    if (complete_build_only && !build_finished && !c.build_complete) { continue; }
     std::size_t const total = c.probe_ids.size() * c.build_ids.size();
     if (c.scheduled_pairs.size() >= total) { continue; }  // fully scheduled (or a side is empty)
     for (std::size_t i = 0; i < c.probe_ids.size(); ++i) {
@@ -166,9 +168,11 @@ cross_schedule_orphan next_cross_schedule_orphan(std::vector<partition_cross_sch
 
 cross_schedule_kind peek_cross_schedule_kind(std::vector<partition_cross_schedule> const& cross,
                                              bool probe_finished,
-                                             bool build_finished)
+                                             bool build_finished,
+                                             bool complete_build_only)
 {
   for (auto const& c : cross) {
+    if (complete_build_only && !build_finished && !c.build_complete) { continue; }
     if (c.scheduled_pairs.size() < c.probe_ids.size() * c.build_ids.size()) {
       return cross_schedule_kind::emit_pair;
     }
