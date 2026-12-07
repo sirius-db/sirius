@@ -410,97 +410,105 @@ duckdb::unique_ptr<duckdb::Expression> is_not_null(duckdb::unique_ptr<duckdb::Ex
   return test;
 }
 
-// Rebuilds a selector function f(v, t) [ORDER BY o] [FILTER p] as first(v ORDER BY t, o) FILTER
-// (eligible), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any other
-// any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND p]). A t
-// that is create_sort_key(k1, 'm1', ...) orders by its terms and is never NULL; any other t orders
-// ASC NULLS LAST, and a NULL t is ineligible. The max forms reverse the order from t, never o.
-// Other expressions, an exported state, an unordered any_value over a nested v, and f over a
-// volatile input that the eligibility mask would evaluate a second time, are left alone.
-void decode_row_selector(duckdb::ClientContext& context,
-                         duckdb::unique_ptr<duckdb::Expression>& expression)
+// The ORDER BY and FILTER of the first(v) an aggregate decodes to; the terms are AND-ed.
+struct decoded_first {
+  duckdb::unique_ptr<duckdb::BoundOrderModifier> order_by;
+  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> filter_terms;
+};
+
+// An ORDER BY with no keys orders nothing, so it counts as none.
+bool has_order_by(duckdb::BoundAggregateExpression const& aggregate)
 {
-  auto& aggregate      = expression->Cast<duckdb::BoundAggregateExpression>();
-  auto& children       = aggregate.GetChildrenMutable();
-  auto const* function = find_selector_function(aggregate);
-  bool const any_value = is_any_value(aggregate) && children.size() == 1;
-  bool const ordered   = aggregate.GetOrderBys() && !aggregate.GetOrderBys()->orders.empty();
-  if ((function == nullptr && !any_value) ||
-      aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
-    return;
-  }
-  if (any_value && !ordered) {
-    if (children[0]->GetReturnType().IsNested()) { return; }
-    auto const& filter = aggregate.GetFilter();
-    auto min           = bind_builtin_aggregate(context,
-                                      "min",
-                                      children[0]->GetReturnType(),
-                                      children[0]->Copy(),
-                                      filter ? filter->Copy() : nullptr);
-    // any_value(v) may return any non-NULL value of its group, and min(v) returns one. A collated v
-    // stays a FIRST: MIN would order it by a collation key, which any_value never needs.
-    if (min->GetChildren().size() == 1) {
-      min->SetAlias(aggregate.GetAlias());
-      min->SetQueryLocation(aggregate.GetQueryLocation());
-      expression = std::move(min);
-      return;
-    }
-  }
-  bool const sort_key         = function != nullptr && is_decodable_sort_key(*children[1]);
-  bool const skips_null_value = function == nullptr || function->skips_null_value;
-  if ((skips_null_value && !can_share_expression(*children[0])) ||
-      (function != nullptr && !sort_key && !can_share_expression(*children[1]))) {
-    return;
-  }
+  return aggregate.GetOrderBys() && !aggregate.GetOrderBys()->orders.empty();
+}
 
-  auto order_bys = duckdb::make_uniq<duckdb::BoundOrderModifier>();
-  duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> eligible;
-  if (function != nullptr) {
-    auto const add_key = [&](duckdb::OrderModifiers modifiers,
-                             duckdb::unique_ptr<duckdb::Expression> key) {
-      if (function->reverse) {
-        modifiers.order_type = modifiers.order_type == duckdb::OrderType::ASCENDING
-                                 ? duckdb::OrderType::DESCENDING
-                                 : duckdb::OrderType::ASCENDING;
-        modifiers.null_type  = modifiers.null_type == duckdb::OrderByNullType::NULLS_FIRST
-                                 ? duckdb::OrderByNullType::NULLS_LAST
-                                 : duckdb::OrderByNullType::NULLS_FIRST;
-      }
-      order_bys->orders.emplace_back(modifiers.order_type, modifiers.null_type, std::move(key));
-    };
-    if (sort_key) {
-      auto& terms = children[1]->Cast<duckdb::BoundFunctionExpression>().GetChildrenMutable();
-      for (std::size_t i = 0; i < terms.size(); i += 2) {
-        add_key(duckdb::OrderModifiers::Parse(
-                  terms[i + 1]->Cast<duckdb::BoundConstantExpression>().GetValue().ToString()),
-                std::move(terms[i]));
-      }
-    } else {
-      eligible.push_back(is_not_null(children[1]->Copy()));
-      add_key({duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_LAST},
-              std::move(children[1]));
+// Decodes f(v, t) [ORDER BY o]: ORDER BY t, or a create_sort_key's terms, reversed for the max
+// forms, then o; FILTER terms t IS NOT NULL unless t is a sort key, and v IS NOT NULL unless f
+// is a _null form. Moves t, or its terms, and o out of @p aggregate.
+decoded_first decode_selector_function(selector_function const& function,
+                                       duckdb::BoundAggregateExpression& aggregate)
+{
+  auto& children = aggregate.GetChildrenMutable();
+  decoded_first decoded;
+  decoded.order_by   = duckdb::make_uniq<duckdb::BoundOrderModifier>();
+  auto const add_key = [&](duckdb::OrderModifiers modifiers,
+                           duckdb::unique_ptr<duckdb::Expression> key) {
+    if (function.reverse) {
+      modifiers.order_type = modifiers.order_type == duckdb::OrderType::ASCENDING
+                               ? duckdb::OrderType::DESCENDING
+                               : duckdb::OrderType::ASCENDING;
+      modifiers.null_type  = modifiers.null_type == duckdb::OrderByNullType::NULLS_FIRST
+                               ? duckdb::OrderByNullType::NULLS_LAST
+                               : duckdb::OrderByNullType::NULLS_FIRST;
     }
-    // The function's own ORDER BY breaks ties on t, in its own direction.
-    if (auto& own = aggregate.GetOrderBysMutable()) {
-      for (auto& key : own->orders) {
-        order_bys->orders.push_back(std::move(key));
-      }
+    decoded.order_by->orders.emplace_back(
+      modifiers.order_type, modifiers.null_type, std::move(key));
+  };
+  if (is_decodable_sort_key(*children[1])) {
+    auto& terms = children[1]->Cast<duckdb::BoundFunctionExpression>().GetChildrenMutable();
+    for (std::size_t i = 0; i < terms.size(); i += 2) {
+      add_key(duckdb::OrderModifiers::Parse(
+                terms[i + 1]->Cast<duckdb::BoundConstantExpression>().GetValue().ToString()),
+              std::move(terms[i]));
     }
-  } else if (ordered) {
-    order_bys = std::move(aggregate.GetOrderBysMutable());
   } else {
-    order_bys = nullptr;
+    decoded.filter_terms.push_back(is_not_null(children[1]->Copy()));
+    add_key({duckdb::OrderType::ASCENDING, duckdb::OrderByNullType::NULLS_LAST},
+            std::move(children[1]));
   }
-  if (skips_null_value) { eligible.push_back(is_not_null(children[0]->Copy())); }
-  if (auto& filter = aggregate.GetFilterMutable()) { eligible.push_back(std::move(filter)); }
+  // The function's own ORDER BY breaks ties on t, in its own direction.
+  if (auto& own = aggregate.GetOrderBysMutable()) {
+    for (auto& key : own->orders) {
+      decoded.order_by->orders.push_back(std::move(key));
+    }
+  }
+  if (function.skips_null_value) {
+    decoded.filter_terms.push_back(is_not_null(children[0]->Copy()));
+  }
+  return decoded;
+}
 
+// Decodes any_value(v [ORDER BY o]): ORDER BY o when o has keys, and the FILTER term
+// v IS NOT NULL. Moves o out of @p aggregate when it has keys.
+decoded_first decode_any_value(duckdb::BoundAggregateExpression& aggregate)
+{
+  decoded_first decoded;
+  if (has_order_by(aggregate)) { decoded.order_by = std::move(aggregate.GetOrderBysMutable()); }
+  decoded.filter_terms.push_back(is_not_null(aggregate.GetChildren()[0]->Copy()));
+  return decoded;
+}
+
+// any_value(v) [FILTER p] as min(v) [FILTER p], since min returns one of the non-NULL values
+// any_value may return. Null for a collated v, whose min orders by a collation key.
+duckdb::unique_ptr<duckdb::Expression> any_value_as_min(
+  duckdb::ClientContext& context, duckdb::BoundAggregateExpression const& aggregate)
+{
+  auto const& value  = *aggregate.GetChildren()[0];
+  auto const& filter = aggregate.GetFilter();
+  auto min           = bind_builtin_aggregate(
+    context, "min", value.GetReturnType(), value.Copy(), filter ? filter->Copy() : nullptr);
+  if (min->GetChildren().size() != 1) { return nullptr; }
+  min->SetAlias(aggregate.GetAlias());
+  min->SetQueryLocation(aggregate.GetQueryLocation());
+  return min;
+}
+
+// Binds first(v) with @p decoded's ORDER BY and its FILTER terms AND-ed with the aggregate's own
+// FILTER, keeping the aggregate's alias and query location. Moves v and that FILTER out.
+duckdb::unique_ptr<duckdb::Expression> bind_first(duckdb::ClientContext& context,
+                                                  duckdb::BoundAggregateExpression& aggregate,
+                                                  decoded_first decoded)
+{
+  if (auto& filter = aggregate.GetFilterMutable()) {
+    decoded.filter_terms.push_back(std::move(filter));
+  }
   duckdb::unique_ptr<duckdb::Expression> eligibility;
-  if (!eligible.empty()) {
+  if (!decoded.filter_terms.empty()) {
     eligibility = duckdb::BoundConjunctionExpression::Create(
-      duckdb::ExpressionType::CONJUNCTION_AND, std::move(eligible));
+      duckdb::ExpressionType::CONJUNCTION_AND, std::move(decoded.filter_terms));
   }
   duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> value;
-  value.push_back(std::move(children[0]));
+  value.push_back(std::move(aggregate.GetChildrenMutable()[0]));
   auto const value_type = value[0]->GetReturnType();
   duckdb::FunctionBinder binder(context);
   // DISTINCT never changes the row first picks, so the first is bound without it.
@@ -508,10 +516,45 @@ void decode_row_selector(duckdb::ClientContext& context,
                                             std::move(value),
                                             std::move(eligibility),
                                             duckdb::AggregateType::NON_DISTINCT);
-  first->GetOrderBysMutable() = std::move(order_bys);
+  first->GetOrderBysMutable() = std::move(decoded.order_by);
   first->SetAlias(aggregate.GetAlias());
   first->SetQueryLocation(aggregate.GetQueryLocation());
-  expression = std::move(first);
+  return first;
+}
+
+// Rebuilds a selector function f(v, t) [ORDER BY o] [FILTER p] as first(v ORDER BY t, o) FILTER
+// (eligible), an unordered any_value(v) [FILTER p] as min(v) [FILTER p], and any other
+// any_value(v [ORDER BY o]) [FILTER p] as first(v [ORDER BY o]) FILTER (v IS NOT NULL [AND p]).
+// Other expressions, an exported state, an unordered any_value over a nested v, and f over a
+// volatile input that the eligibility mask would evaluate a second time, are left alone.
+void decode_row_selector(duckdb::ClientContext& context,
+                         duckdb::unique_ptr<duckdb::Expression>& expression)
+{
+  auto& aggregate      = expression->Cast<duckdb::BoundAggregateExpression>();
+  auto const& children = aggregate.GetChildren();
+  auto const* function = find_selector_function(aggregate);
+  bool const any_value = is_any_value(aggregate) && children.size() == 1;
+  if ((function == nullptr && !any_value) ||
+      aggregate.StateExportMode() == duckdb::AggregateStateExportMode::STATE_EXPORT) {
+    return;
+  }
+  if (any_value && !has_order_by(aggregate)) {
+    if (children[0]->GetReturnType().IsNested()) { return; }
+    if (auto min = any_value_as_min(context, aggregate)) {
+      expression = std::move(min);
+      return;
+    }
+  }
+  bool const skips_null_value = function == nullptr || function->skips_null_value;
+  if ((skips_null_value && !can_share_expression(*children[0])) ||
+      (function != nullptr && !is_decodable_sort_key(*children[1]) &&
+       !can_share_expression(*children[1]))) {
+    return;
+  }
+  expression = bind_first(context,
+                          aggregate,
+                          function != nullptr ? decode_selector_function(*function, aggregate)
+                                              : decode_any_value(aggregate));
 }
 
 duckdb::AggregateFunctionCatalogEntry& builtin_count_entry(duckdb::ClientContext& context)
