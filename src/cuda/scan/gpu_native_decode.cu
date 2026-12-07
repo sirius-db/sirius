@@ -45,6 +45,7 @@
 #include "cuda/scan/gpu_decode_rle.cuh"
 #include "cuda/scan/gpu_native_decode.cuh"
 #include "cuda/scan/validity_overlay.cuh"
+#include "cudf/bitmask_buffer.hpp"
 
 #include <cudf/column/column.hpp>
 #include <cudf/null_mask.hpp>
@@ -487,7 +488,7 @@ std::unique_ptr<cudf::table> gpu_decode_table(std::vector<gpu_column_decode_inpu
   }
 
   std::vector<rmm::device_buffer> data_bufs;
-  std::vector<decltype(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED))> null_masks;
+  std::vector<sirius::bitmask_buffer> null_masks;
   data_bufs.reserve(num_cols);
   null_masks.reserve(num_cols);
   for (size_t ci = 0; ci < num_cols; ++ci) {
