@@ -1908,8 +1908,7 @@ TEST_CASE("a distributed sort cuts a key that spans both exchange boundaries of 
   on_every_worker(world, [&](worker_t r) {
     sinks[r] = std::make_unique<sirius::op::sirius_physical_exchange_sink>(
       key_types(), 0, c.all[r].service, 37, spec);
-    samples[r] = make_local_sample();
-    samples[r]->set_split_equal_keys(true);
+    samples[r] = make_local_sample(sirius::op::split_equal_keys::yes);
     sirius::planner::install_sort_boundaries(
       *samples[r], *sinks[r], c.all[r].service, 38, *env().gpu);
     hand_over(*samples[r], inputs[r]);
@@ -2113,8 +2112,7 @@ TEST_CASE("a worker whose range starts inside a sample row cuts its ranges from 
   }
   // Workers 0 to 2 take part through their hooks alone. Worker 3 has a SORT_SAMPLE, so that a
   // SORT_PARTITION can cut what it receives, and its hook asks for two partitions.
-  auto last = make_local_sample();
-  last->set_split_equal_keys(true);
+  auto last = make_local_sample(sirius::op::split_equal_keys::yes);
   last->set_cross_worker_boundaries(std::make_shared<asking_for_parts>(hooks[3], 2));
   hand_over(*last, {});
 
