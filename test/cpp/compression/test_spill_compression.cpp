@@ -504,6 +504,36 @@ TEST_CASE("spill compression: GPU -> compressed host -> GPU", "[compression][spi
   CHECK(digest(*batch) == expected);
 }
 
+TEST_CASE("spill compression: a restore draws on the restoring thread's reservation",
+          "[compression][spill]")
+{
+  if (!has_gpu()) { return; }
+  scoped_settings settings(enabled_settings());
+  auto batch                     = gpu_batch(compressible_table());
+  auto const expected            = digest(*batch);
+  std::size_t const device_bytes = batch->to_read_only().get_data()->get_size_in_bytes();
+  move_to(batch, env().host);
+  REQUIRE(holds<sirius::compressed_host_representation>(*batch));
+
+  // The columns decode on worker threads, whose allocations still belong to this one's.
+  auto* gpu_mr = env().gpu->get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  REQUIRE(gpu_mr->attach_reservation_to_tracker(
+    env().stream, env().gpu->make_reservation_or_null(2 * device_bytes)));
+  struct detach {
+    cucascade::memory::reservation_aware_resource_adaptor* mr;
+    ~detach() { mr->reset_stream_reservation(env().stream); }
+  };
+  std::size_t reserved_peak = 0;
+  {
+    detach const detach_reservation{gpu_mr};
+    move_to(batch, env().gpu);
+    reserved_peak = gpu_mr->get_peak_allocated_bytes(env().stream);
+  }
+  REQUIRE(holds<cucascade::gpu_table_representation>(*batch));
+  CHECK(reserved_peak >= device_bytes);
+  CHECK(digest(*batch) == expected);
+}
+
 TEST_CASE("spill compression: bitpack_gcd leaves round-trip", "[compression][spill]")
 {
   if (!has_gpu()) { return; }
