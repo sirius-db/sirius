@@ -319,6 +319,12 @@ void sirius_physical_exchange_sink::sink(const operator_data& input_data,
         "exchange sink: an ordered gather of batches with and without a position");
     }
     _positioned = number.has_value();
+    // Refused here, where it fails this query alone: a number the target is still receiving a
+    // batch under fails its transport, and every query with it.
+    if (number && !_sent_positions.insert(*number).second) {
+      throw sirius::internal_exception("exchange sink: position {} of an ordered gather sent twice",
+                                       *number);
+    }
   }
   // A broadcast or NULL-key batch is one data_batch for every worker. This worker's copy lands in a
   // spillable repository, and a spilled batch can no longer be sent, so the peers go first: each

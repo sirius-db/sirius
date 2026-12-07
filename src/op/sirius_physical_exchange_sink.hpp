@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 namespace sirius::exchange {
@@ -116,6 +117,7 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
 
   /// Sends each slice to its worker; an ordered gather's batch under its position, when it has
   /// one.
+  /// @throws sirius::internal_exception on a position this sink has already sent, before sending.
   void sink(const operator_data& input_data, ::cuda::stream_ref stream) override;
 
   /// An empty table shaped like the batches this sink's input produced, or null before the first
@@ -151,6 +153,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   std::mutex _positioned_mutex;
   /// ordered: whether the batches sent so far carried a position; none before the first.
   std::optional<bool> _positioned;
+  /// ordered: positions already sent; a repeat is refused.
+  std::unordered_set<std::uint64_t> _sent_positions;
 };
 
 }  // namespace sirius::op

@@ -434,18 +434,50 @@ TEST_CASE("an ordered gather refuses positions it cannot order by", "[exchange][
                       Catch::Matchers::ContainsSubstring("with and without a position"));
     sink.finalize_operator();
   }
-  SECTION("one position twice fails the source's next task")
+  SECTION("one number twice, past the sink, fails the source's next task")
   {
     // Worker 0 to itself: handed over on the sending thread, so the failure is there at once.
     sirius_physical_exchange_source source(
       key_value_types(), 0, c.all[0].service, 24, std::set<worker_t>{0}, true);
-    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[0].service, 24, spec);
-    sink_batch(sink, key_value_batch(0, 0), std::size_t{5});
-    sink_batch(sink, key_value_batch(0, 1), std::size_t{5});
-    sink.finalize_operator();
+    c.all[0].service->send(24, 0, key_value_batch(0, 0), true, std::uint64_t{5});
+    c.all[0].service->send(24, 0, key_value_batch(0, 1), true, std::uint64_t{5});
+    c.all[0].service->close(24, 0);
     CHECK_THROWS_WITH(source.get_next_task_input_data(),
                       Catch::Matchers::ContainsSubstring("two batches numbered 5"));
   }
+}
+
+TEST_CASE("an ordered gather refuses a position sent twice, and the exchange goes on",
+          "[exchange][operators]")
+{
+  // From worker 1 the batch crosses the transport: a number worker 0 is still receiving a batch
+  // under would fail that transport, and every later query with it.
+  auto const sender = GENERATE(worker_t{0}, worker_t{1});
+  workers c(2);
+  exchange_spec spec;
+  spec.routing = mode::gather;
+  spec.target  = 0;
+  spec.ordered = true;
+  {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[sender].service, 27, spec);
+    sink_batch(sink, key_value_batch(sender, 0), std::size_t{5});
+    CHECK_THROWS_WITH(
+      sink_batch(sink, key_value_batch(sender, 1), std::size_t{5}),
+      Catch::Matchers::ContainsSubstring("position 5 of an ordered gather sent twice"));
+    sink.finalize_operator();
+  }
+  // The transports still work: a later stream between the same workers arrives whole.
+  sirius_physical_exchange_source source(
+    key_value_types(), 0, c.all[0].service, 28, std::set<worker_t>{sender}, true);
+  sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[sender].service, 28, spec);
+  sink_batch(sink, key_value_batch(sender, 1), std::size_t{1});
+  sink_batch(sink, key_value_batch(sender, 0), std::size_t{0});
+  sink.finalize_operator();
+  auto tasks = drain(source);
+  REQUIRE(tasks.size() == 1);
+  std::vector<std::int64_t> want(2 * rows_per_batch);
+  std::iota(want.begin(), want.end(), std::int64_t{sender} * 1'000'000);
+  CHECK(tasks[0] == want);
 }
 
 TEST_CASE("an ordered gather of batches without positions keeps each worker's send order",
