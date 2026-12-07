@@ -119,17 +119,42 @@ fixture or on a path that ends in another keep local paths, and are not for that
       102 and 104: a row id counts the rows of the file, not the ones a delete leaves.
 
   partition_zero, partition_zeros (V2)
-      One data file of five rows stored under weight 0.0 and a delete of its row 1. Partition
-      values compare by their bits: stored under 0.0 the delete applies, 4 rows; stored under
-      -0.0 it is of another partition, 5 rows. A reader that compares the values returns 4.
+      The table has a column `weight double` and is partitioned by identity(weight). One data
+      file of five rows of weight 0.0 and a delete of its row 1. Partition values compare by
+      their bits: stored under 0.0 the delete applies, 4 rows; stored under -0.0 it is of
+      another partition, 5 rows. A reader that compares the values returns 4.
 
-  partition_types (V2)
-      The same, with a tuple the two manifests of one spec write in different types, which
-      cannot be compared.
+  partition_types, partition_float, partition_decimal (V2)
+      The same with a column that was promoted after the data file and its manifest were
+      written and before the delete manifest was: `weight` 7 from int to long, 1.5 from float
+      to double, 7.50 from decimal(9, 2) to decimal(12, 2). Tuples of one spec then hold the
+      value in two types. The two are one value: 4 rows.
 
   partition_names (V2)
       The same with a second data manifest of the spec, holding e.parquet, whose tuple names
       its field `mass`: the tuples of one spec name different fields and are not compared.
+
+  position_pattern (V2)
+      q.parquet (count 1..5) under fruit=q and a delete of its rows 1 and 3 stored under
+      fruit=q, in manifests named m[1].avro and d[1].avro: 3 rows. As patterns the names match
+      m1.avro and d1.avro, which no manifest list names and which store the same two files
+      under fruit=x and fruit=y. Read from either, the delete is of another partition: 5 rows.
+
+  missing_pattern (V2)
+      The table is partitioned by identity(count) and f.parquet holds `fruit` alone, so its
+      three rows read `count` 42, the partition value its manifest m[1].avro stores. As a
+      pattern that name matches m1.avro, which lists the file under a spec that does not
+      partition: read from it, the file has no partition value and `count` reads NULL.
+
+  partition_day, partition_day_mixed (V2)
+      The table has a column `sold date` and is partitioned by day(sold), a value a manifest
+      writes as a date or as an int of days since 1970-01-01. d.parquet (count 1..5) is of day
+      19723 and e.parquet (count 6..10) of day 19724. The deletes are stored under day 19723
+      and name rows 1 and 3 of d.parquet and row 2 of e.parquet, so they apply to d.parquet
+      alone: 8 rows, and 7 when every day compares equal. In the first table the data manifest
+      writes dates and the delete manifest ints. In the second each data file has a manifest of
+      its own and so has each of the two deletes, one writing dates and the other ints: DuckDB
+      reads neither pair in one query.
 
   equality_suffix (V2)
       The data file and equality delete of iceberg_v2_equality_delete, and a second data file
@@ -152,6 +177,7 @@ against it.
 
 import argparse
 import copy
+import decimal
 import json
 import pathlib
 import shutil
@@ -235,14 +261,15 @@ def under_spec(metadata, spec_id, fields):
 
 
 def write_table(
-    root, source, uuid, sequence, manifests, first_row_ids=False, specs=None
+    root, source, uuid, sequence, manifests, first_row_ids=False, specs=None, columns=()
 ):
     """Write the manifests, manifest list and metadata of the table at `root`.
 
     `manifests` is (file, content, sequence, schema, metadata, entries, first row id) per
     manifest; the last is the one the current snapshot added. `source` supplies the manifest
     list's schema and the table metadata. `specs` are the table's partition specs when it has
-    more than the one that does not partition.
+    more than the one that does not partition, and `columns` the columns it has beyond the
+    source's.
     """
     (root / "metadata").mkdir(parents=True, exist_ok=True)
     list_schema, list_meta, (list_row, _) = template(source, "snap-")
@@ -301,6 +328,8 @@ def write_table(
         "summary": {"added-data-files": "1", "operation": "append"},
         "timestamp-ms": 1700000000000,
     }
+    meta["schemas"][0]["fields"] += columns
+    meta["last-column-id"] += len(columns)
     if specs:
         meta["partition-specs"] = specs
         meta["default-spec-id"] = specs[-1]["spec-id"]
@@ -457,15 +486,27 @@ def position_scope_tables(out):
     data_schema = pq.read_schema(next((V2 / "data").glob("0*.parquet")))
     delete_schema = pq.read_schema(next((V2 / "data").glob("delete-*.parquet")))
 
-    def data_file(path, fruit, counts):
+    def data_file(path, fruit, counts, third=None):
+        """`third` is (name, Arrow type, value) of a column beyond the source's two."""
         path.parent.mkdir(parents=True, exist_ok=True)
+        columns, fields = {"fruit": [fruit] * len(counts), "count": counts}, []
+        if third:
+            name, kind, value = third
+            columns[name] = [value] * len(counts)
+            fields = [pa.field(name, kind, metadata={"PARQUET:field_id": "3"})]
         pq.write_table(
-            pa.table(
-                {"fruit": [fruit] * len(counts), "count": counts}, schema=data_schema
-            ),
-            path,
+            pa.table(columns, schema=pa.schema([*data_schema, *fields])), path
         )
         return path
+
+    def column(name, kind):
+        return {"id": 3, "name": name, "required": False, "type": kind}
+
+    def of_table(base, added, fields):
+        """`base` as the header of a manifest of spec 0 of a table with the column `added`."""
+        columns = json.loads(base["schema"])
+        columns["fields"].append(added)
+        return under_spec(dict(base, schema=json.dumps(columns)), 0, fields)
 
     def delete_file(path, rows):
         pq.write_table(
@@ -691,6 +732,23 @@ def position_scope_tables(out):
     )
 
     # One file and a delete of its row 1 under a partition, in manifests that write it apart.
+    # The table is partitioned by its column `weight`, of type `kind`, which was `data_kind`
+    # when the data files and their manifests were written.
+    def digits(precision, size):
+        name = f"decimal_{precision}_2"
+        avro = dict(type="fixed", name=name, size=size, logicalType="decimal")
+        return (pa.decimal128(precision, 2), dict(avro, precision=precision, scale=2))
+
+    # Of a type by its name: the Arrow type of a column and the Avro type of a partition value.
+    kinds = {
+        "int": (pa.int32(), "int"),
+        "long": (pa.int64(), "long"),
+        "float": (pa.float32(), "float"),
+        "double": (pa.float64(), "double"),
+        "decimal(9, 2)": digits(9, 4),
+        "decimal(12, 2)": digits(12, 6),
+    }
+
     def weighed(
         name,
         uuid,
@@ -702,15 +760,21 @@ def position_scope_tables(out):
         renamed=False,
     ):
         root = out / name
-        by_weight = spec("weight", "identity", 2)
-        file = data_file(root / "data" / "d.parquet", "d", [1, 2, 3, 4, 5])
+        was = data_kind or kind
+        by_weight = spec("weight", "identity", 3)
+
+        def of_weight(file, fruit, counts, weight):
+            third = ("weight", kinds[was][0], weight)
+            return data_file(root / "data" / file, fruit, counts, third)
+
+        file = of_weight("d.parquet", "d", [1, 2, 3, 4, 5], value)
         named = [(file, 1)]
         if v1_data or renamed:
-            other = data_file(root / "data" / "e.parquet", "e", [6, 7, 8, 9, 10])
+            other = of_weight("e.parquet", "e", [6, 7, 8, 9, 10], value + 1)
             named.append((other, 2))
         deleted = delete_file(root / "data" / "pos-delete.parquet", named)
-        tuples = partitioned(schema, [field("weight", data_kind or kind)])
-        data_header = under_spec(data_meta, 0, by_weight)
+        tuples = partitioned(schema, [field("weight", kinds[was][1])])
+        data_header = of_table(data_meta, column("weight", was), by_weight)
         data_schema, data = tuples, [stored(data_entry, file, 1, {"weight": value})]
         more = []
         if v1_data:
@@ -741,8 +805,8 @@ def position_scope_tables(out):
                     "more.avro",
                     0,
                     1,
-                    partitioned(schema, [field(field_name, data_kind or kind)]),
-                    under_spec(data_meta, 0, by_weight),
+                    partitioned(schema, [field(field_name, kinds[was][1])]),
+                    of_table(data_meta, column("weight", was), by_weight),
                     [stored(data_entry, other, 1, {field_name: value + 1})],
                     None,
                 )
@@ -759,8 +823,8 @@ def position_scope_tables(out):
                     "deletes.avro",
                     1,
                     2,
-                    partitioned(schema, [field("weight", kind)]),
-                    under_spec(delete_meta, 0, by_weight),
+                    partitioned(schema, [field("weight", kinds[kind][1])]),
+                    of_table(delete_meta, column("weight", kind), by_weight),
                     [
                         stored(
                             delete_entry,
@@ -774,6 +838,7 @@ def position_scope_tables(out):
                 ),
             ],
             specs=[{"spec-id": 0, "fields": by_weight}],
+            columns=[column("weight", kind)],
         )
 
     weighed("partition_zero", "9e3b7d5f-1a4c-4e62-8d0b-6f2a4c8e0b31", "double", 0.0)
@@ -784,7 +849,21 @@ def position_scope_tables(out):
         0.0,
         under=-0.0,
     )
-    weighed("partition_types", "1f5a9c3e-7b2d-4c84-9e6f-8a0d2b4c6e53", "int", 7, "long")
+    weighed("partition_types", "1f5a9c3e-7b2d-4c84-9e6f-8a0d2b4c6e53", "long", 7, "int")
+    weighed(
+        "partition_float",
+        "7a1c5e9b-3d6f-4a20-b8e4-0c2a4e6b8d13",
+        "double",
+        1.5,
+        "float",
+    )
+    weighed(
+        "partition_decimal",
+        "c4e8a2d6-0f3b-4c59-9a7e-5b1d3f7a9c24",
+        "decimal(12, 2)",
+        decimal.Decimal("7.50"),
+        "decimal(9, 2)",
+    )
     weighed(
         "partition_names",
         "4c8e2a6f-0b3d-4e17-9a5c-7f1b3d5e9a02",
@@ -799,6 +878,99 @@ def position_scope_tables(out):
         7,
         v1_data=True,
     )
+
+    # position_pattern
+    root = out / "position_pattern"
+    q = data_file(root / "data" / "q.parquet", "q", [1, 2, 3, 4, 5])
+    named = delete_file(root / "data" / "pos-delete.parquet", [(q, 1), (q, 3)])
+    manifests, unlisted = [], []
+    for content, letter, header, base, path in (
+        (0, "m", data_meta, data_entry, q),
+        (1, "d", delete_meta, delete_entry, named),
+    ):
+        header = under_spec(header, 0, by_fruit)
+        entries = [stored(base, path, content + 1, {"fruit": "q"})]
+        manifests.append(
+            (f"{letter}[1].avro", content, content + 1, fruits, header, entries, None)
+        )
+        # As a pattern that name matches this one, which stores the file elsewhere.
+        elsewhere = [stored(base, path, content + 1, {"fruit": "xy"[content]})]
+        unlisted.append((f"{letter}1.avro", header, elsewhere))
+    by_fruit_alone = [{"spec-id": 0, "fields": by_fruit}]
+    uuid = "b3e7a1c5-9d2f-4b68-8c0e-6a4d2f8b0e71"
+    write_table(root, V2, uuid, 2, manifests, specs=by_fruit_alone)
+    for file, header, entries in unlisted:
+        write_avro(root / "metadata" / file, fruits, header, entries)
+
+    # missing_pattern
+    root = out / "missing_pattern"
+    f = root / "data" / "f.parquet"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    fruit_alone = pa.schema([data_schema.field("fruit")])
+    pq.write_table(
+        pa.table({"fruit": ["apple", "banana", "cherry"]}, schema=fruit_alone), f
+    )
+    by_count = spec("count", "identity", 2)
+    header = under_spec(data_meta, 0, by_count)
+    counts = partitioned(schema, [field("count", "long")])
+    entries = [stored(data_entry, f, 1, {"count": 42})]
+    manifests = [("m[1].avro", 0, 1, counts, header, entries, None)]
+    uuid = "e6a0c4f8-2b5d-4e71-8c3a-9f1b5d7e3a46"
+    write_table(
+        root, V2, uuid, 1, manifests, specs=[{"spec-id": 0, "fields": by_count}]
+    )
+    # As a pattern that name matches this one, of a spec that does not partition.
+    header = under_spec(data_meta, 1, [])
+    write_avro(
+        root / "metadata" / "m1.avro", schema, header, [stored(data_entry, f, 1, {})]
+    )
+
+    # partition_day, partition_day_mixed
+    sold = column("sold", "date")
+    by_day = spec("sold_day", "day", 3)
+    as_date = {"type": "int", "logicalType": "date"}
+
+    def sold_on(path, fruit, counts, day):
+        data_file(path, fruit, counts, ("sold", pa.date32(), day))
+        return stored(data_entry, path, 1, {"sold_day": day})
+
+    def day_manifest(file, kind, *entries):
+        content = entries[0]["data_file"]["content"]
+        header = of_table(delete_meta if content else data_meta, sold, by_day)
+        tuples = partitioned(schema, [field("sold_day", kind)])
+        return (file, content, content + 1, tuples, header, list(entries), None)
+
+    for name, uuid, mixed in (
+        ("partition_day", "5d9f3b7a-1c6e-4a82-b0d4-8f2a6c0e4b15", False),
+        ("partition_day_mixed", "8f2b6d0a-4e9c-4f37-a1b5-3d7e9c1a5f48", True),
+    ):
+        data = out / name / "data"
+        d, e = data / "d.parquet", data / "e.parquet"
+        of_19723 = sold_on(d, "d", [1, 2, 3, 4, 5], 19723)
+        of_19724 = sold_on(e, "e", [6, 7, 8, 9, 10], 19724)
+
+        def deleted(file, rows):
+            path = delete_file(data / file, rows)
+            return stored(delete_entry, path, 2, {"sold_day": 19723}, ADDED)
+
+        first = deleted("pos-delete.parquet", [(d, 1)])
+        rest = deleted("more-deletes.parquet", [(d, 3), (e, 2)])
+        if mixed:
+            manifests = [
+                day_manifest("data.avro", as_date, of_19723),
+                day_manifest("more.avro", "int", of_19724),
+                day_manifest("deletes.avro", as_date, first),
+                day_manifest("more-deletes.avro", "int", rest),
+            ]
+        else:
+            manifests = [
+                day_manifest("data.avro", as_date, of_19723, of_19724),
+                day_manifest("deletes.avro", "int", first, rest),
+            ]
+        by_day_alone = [{"spec-id": 0, "fields": by_day}]
+        write_table(
+            out / name, V2, uuid, 2, manifests, specs=by_day_alone, columns=[sold]
+        )
 
 
 def vector_partition_tables(out):

@@ -3471,9 +3471,6 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                all.push_back(std::move(twin));
              }),
     Catch::Matchers::ContainsSubstring("is listed in two partitions"));
-  // Nor is a tuple the two manifests of one spec write in different types compared.
-  REQUIRE_THROWS_WITH(discover(sequence_lineage_fixture("partition_types"), [](entries&) {}),
-                      Catch::Matchers::ContainsSubstring("differ in type"));
   // Nor are tuples two data manifests of one spec name different fields in, though one query
   // reads both.
   REQUIRE_THROWS_WITH(discover(sequence_lineage_fixture("partition_names"), [](entries&) {}),
@@ -3499,6 +3496,48 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     REQUIRE_FALSE(con->Query("SET sirius_test_inject_iceberg_discovery=''")->HasError());
     CHECK(declines(reason::evidence_missing) == unconfirmed + 1);
   }
+
+  // A manifest is opened by its name. m[1].avro and d[1].avro are the table's manifests, and as
+  // patterns they match m1.avro and d1.avro, which store the same files under other
+  // partitions: read from either, the delete is of another partition and no row is removed.
+  expect_iceberg_rows(
+    counts(sequence_lineage_fixture("position_pattern")), gpu_route::gpu, {{"1"}, {"3"}, {"5"}});
+
+  // A column is promoted without a change of value: an int to a long, a float to a double, a
+  // decimal to one of more digits. The data manifest wrote the weight before that and the
+  // delete manifest after, and the two are one value. Compared by their types the scan declines.
+  for (auto const* promoted : {"partition_types", "partition_float"})
+    expect_iceberg_rows(
+      counts(sequence_lineage_fixture(promoted)), gpu_route::gpu, {{"1"}, {"3"}, {"4"}, {"5"}});
+  // The scan does not read a data file whose decimal column was promoted, so the partitions
+  // are asked for: the delete's and the data file's are one.
+  auto const digits = discover(sequence_lineage_fixture("partition_decimal"), [](entries&) {});
+  REQUIRE(digits.position_order);
+  CHECK(digits.position_order->delete_partitions == std::vector<uint32_t>{1});
+  REQUIRE(digits.position_order->data_files.size() == 1);
+  CHECK(digits.position_order->data_files.begin()->second == 1);
+
+  // So is the manifest that is asked whether a data file has partition values. f.parquet has
+  // no `count`, which is the 42 that m[1].avro stores it under; m1.avro lists it under a spec
+  // that does not partition, and read from that one `count` is NULL on the GPU.
+  expect_iceberg_schema_refusal("SELECT fruit, count FROM " +
+                                  pinned_scan(sequence_lineage_fixture("missing_pattern")) +
+                                  " ORDER BY fruit;",
+                                reason::iceberg_schema_missing_field,
+                                "does not carry the table's current schema (no match for count#2)",
+                                {{"apple", "42"}, {"banana", "42"}, {"cherry", "42"}});
+
+  // A `day` partition is written as a date or as the number of days since 1970-01-01, and the
+  // two are one value. The data manifest writes dates and the delete manifest ints: the delete
+  // applies to the file of its day and not to the file of the next. Compared by their types
+  // the scan declines, and with every day equal row 8 is removed too.
+  auto const day_rows =
+    std::vector<std::vector<std::string>>{{"1"}, {"3"}, {"5"}, {"6"}, {"7"}, {"8"}, {"9"}, {"10"}};
+  expect_iceberg_rows(counts(sequence_lineage_fixture("partition_day")), gpu_route::gpu, day_rows);
+  // Two data manifests of the spec write the day one way each, and so do two delete manifests.
+  // DuckDB reads neither pair in one query, so each manifest is read by a query of its own.
+  expect_iceberg_rows(
+    counts(sequence_lineage_fixture("partition_day_mixed")), gpu_route::gpu, day_rows);
 
   // Where the extension this build loads departs from the specification, the GPU returns the
   // specification's rows and DuckDB its own.

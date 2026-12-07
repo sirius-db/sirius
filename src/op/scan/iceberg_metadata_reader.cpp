@@ -105,53 +105,35 @@ struct stored_at {
   }
 };
 
-// Whether `read_avro` opens @p name as it is written: a name without pattern characters that
-// DuckDB's own path parser calls absolute, a path from the root or a URI. A pattern may be read
-// from another file than the inventory names. So may a name with a leading `~`, which is
-// replaced by the home directory before the name is looked at for a pattern, and one with a
-// backslash, which DuckDB's httpfs takes for a pattern in an S3 name. Any other name DuckDB
-// resolves against the working directory, the home directory or the directories of
-// `file_search_path`, where it opens a file in each that has one. In a list either shifts the
-// positions rows are attributed by.
-bool opens_as_named(std::string const& name)
-{
-  if (name.starts_with('~') || name.find('\\') != std::string::npos) return false;
-  try {
-    return !duckdb::FileSystem::HasGlob(name) && duckdb::Path::FromString(name).IsAbsolute();
-  } catch (std::exception const&) {
-    // The parser rejects a `file://` name of another host.
-    return false;
-  }
-}
-
 /// Hands @p row each row of @p columns that `read_avro` reads from @p manifests where @p where
-/// holds, with its manifest's index: in one query when each opens as named, else one query each.
-/// Returns the error of a failed read, which aborts the transaction, or an empty string.
+/// holds, with its manifest's index. One query reads them all. When it fails, @p again is
+/// called and each manifest is read by a query of its own, which hands @p row once more the
+/// rows it had before the failure. Returns the error of a read that failed again, or an empty
+/// string.
 std::string read_manifests(
-  duckdb::SiriusContext::internal_connection& conn,
+  duckdb::ClientContext& context,
+  iceberg_metadata_connection& connection,
   std::vector<std::string_view> const& manifests,
   std::vector<std::string> const& columns,
   std::string const& where,
-  std::function<void(duckdb::DataChunk&, duckdb::idx_t, std::size_t)> const& row)
+  std::function<void(duckdb::DataChunk&, duckdb::idx_t, std::size_t)> const& row,
+  std::function<void()> const& again)
 {
-  auto const together = std::all_of(manifests.begin(), manifests.end(), [](auto manifest) {
-    return opens_as_named(std::string(manifest));
-  });
-  auto const step     = together ? std::max<std::size_t>(manifests.size(), 1) : 1;
-  for (std::size_t first = 0; first < manifests.size(); first += step) {
-    auto const count = std::min(step, manifests.size() - first);
+  auto const read = [&](std::size_t first, std::size_t count) -> std::string {
     // The pattern selects `status` again and, with it, any column of the manifests themselves
     // named `file_index`, which is bound before read_avro's own.
     std::string sql = "SELECT file_index";
     for (auto const& column : columns)
       sql += ", " + column;
     sql += ", COLUMNS('(?i)^(status|file_index)$') FROM read_avro([";
+    // A file given as a struct is opened by its name. A name given as a string is a pattern.
     for (auto i = first; i < first + count; ++i)
-      sql += (i == first ? "'" : ", '") + escape_sql_string(std::string(manifests[i])) + "'";
+      sql += (i == first ? "{'filename': '" : ", {'filename': '") +
+             escape_sql_string(std::string(manifests[i])) + "'}";
     // The manifests bind by name to the union of their columns and a type each casts to, so
     // tuples of one spec that name different fields have another type than the spec's.
     sql += std::string(count > 1 ? "], union_by_name = true)" : "])") + " WHERE " + where;
-    auto result = conn.Submit(sql);
+    auto result = connection.get().Submit(sql);
     if (!result || result->HasError()) return result ? result->GetError() : "null result";
     if (result->ColumnCount() != columns.size() + 2) return "a manifest has a column file_index";
     duckdb::QueryResultStream<> stream(std::move(result));
@@ -163,8 +145,17 @@ std::string read_manifests(
         row(*chunk, i, first + index);
       }
     }
-    if (stream.HasError()) return stream.GetError();
-  }
+    return stream.HasError() ? stream.GetError() : std::string();
+  };
+  if (manifests.empty()) return {};
+  auto error = read(0, manifests.size());
+  if (error.empty() || manifests.size() == 1) return error;
+  // DuckDB has no common type for a field the manifests write in two, as a `day` value is a
+  // date or an int. The failed query aborted the transaction, so the repeat has a new one.
+  connection = iceberg_metadata_connection(context);
+  again();
+  for (std::size_t i = 0; i < manifests.size(); ++i)
+    if (error = read(i, 1); !error.empty()) return error;
   return {};
 }
 
@@ -189,7 +180,8 @@ struct manifest_deletes {
 /// spec. A manifest written before format version 3 has no deletion-vector fields, and they are
 /// read only when @p vectors: when the inventory lists a vector in each of these manifests.
 void read_deletion_vectors_from_manifests(
-  duckdb::SiriusContext::internal_connection& conn,
+  duckdb::ClientContext& context,
+  iceberg_metadata_connection& conn,
   std::vector<std::string_view> const& manifests,
   bool vectors,
   std::unordered_map<std::string_view, manifest_deletes>& out)
@@ -206,9 +198,13 @@ void read_deletion_vectors_from_manifests(
                  {"COALESCE(data_file.record_count, -1)",
                   "COALESCE(data_file.file_size_in_bytes, -1)",
                   "data_file.\"partition\""});
-  for (auto const manifest : manifests)
-    out[manifest];
+  auto const none_read = [&] {
+    for (auto const manifest : manifests)
+      out[manifest] = {};
+  };
+  none_read();
   auto const error = read_manifests(
+    context,
     conn,
     manifests,
     columns,
@@ -256,7 +252,8 @@ void read_deletion_vectors_from_manifests(
       auto& read = out[manifests[manifest]];
       read.entries.push_back(std::move(entry));
       read.stores.push_back({chunk.GetValue(8, i)});
-    });
+    },
+    none_read);
   if (!error.empty()) {
     // Never degrade to an empty list: that means "no deletion vectors" and returns deleted rows.
     throw std::runtime_error(
@@ -327,8 +324,9 @@ std::unordered_set<std::string> iceberg_files_without_partition_values(
     if (entry.content != "DATA") continue;
     auto [it, fresh] = manifests.emplace(entry.manifest_path, false);
     if (fresh) {
-      auto result = connection.Query("SELECT data_file.partition FROM read_avro('" +
-                                     escape_sql_string(entry.manifest_path) + "') LIMIT 0");
+      // The manifest is given as a file to open by its name: as a string it is a pattern.
+      auto result = connection.Query("SELECT data_file.partition FROM read_avro([{'filename': '" +
+                                     escape_sql_string(entry.manifest_path) + "'}]) LIMIT 0");
       // The pinned Avro reader represents an empty record as NULL (older builds
       // used INTEGER). Nonempty partition records are STRUCTs. Unknown/
       // unavailable schemas grant no proof.
@@ -876,12 +874,26 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
     bounds_bytes += bytes;
     return true;
   };
-  // Whether `read_avro` opens every manifest as its name is written (opens_as_named). Every read
-  // below passes the names as they are written, so all of them read the same files while this
-  // holds; the bounds of a table with another name are not used.
+  // Whether `read_avro` opens every manifest as its name is written: a name without pattern
+  // characters that DuckDB's own path parser calls absolute, a path from the root or a URI. A
+  // pattern may be read from another file than the inventory names. So may a name with a
+  // leading `~`, which is replaced by the home directory before the name is looked at for a
+  // pattern, and one with a backslash, which DuckDB's httpfs takes for a pattern in an S3 name.
+  // Any other name DuckDB resolves against the working directory, the home directory or the
+  // directories of `file_search_path`, where it opens a file in each that has one. In a list
+  // either shifts the positions rows are attributed by. Every read below passes the names as
+  // they are written, so all of them read the same files while this holds; the bounds of a
+  // table with another name are not used.
   auto const named_literally = [](std::unordered_map<std::string_view, listed> const& files) {
     return std::all_of(files.begin(), files.end(), [](auto const& file) {
-      return opens_as_named(std::string(file.second.manifest));
+      auto const name = std::string(file.second.manifest);
+      if (name.starts_with('~') || name.find('\\') != std::string::npos) return false;
+      try {
+        return !duckdb::FileSystem::HasGlob(name) && duckdb::Path::FromString(name).IsAbsolute();
+      } catch (std::exception const&) {
+        // The parser rejects a `file://` name of another host.
+        return false;
+      }
     });
   };
   // Bounds are read and compared while this holds. When it stops holding, for whatever reason,
@@ -1398,7 +1410,7 @@ class delete_partitions {
   /// partition seen for the first time takes the next one.
   uint32_t of_delete(stored_at const& at, int32_t spec_id, std::string const& manifest)
   {
-    auto const tuple = at.has_fields() ? at.tuple : duckdb::Value();
+    auto const tuple = at.has_fields() ? promoted(at.tuple) : duckdb::Value();
     same_type(_types.emplace(spec_id, tuple.type()).first->second, tuple, spec_id, manifest);
     auto const [number, fresh] = _numbers[spec_id].emplace(compared(tuple), _count + 1);
     if (fresh) ++_count;
@@ -1413,40 +1425,67 @@ class delete_partitions {
     return type != _types.end() && type->second.id() == duckdb::LogicalTypeId::STRUCT;
   }
 
-  /// The number of the partition a data file of spec @p spec_id is stored in under @p tuple, or
-  /// 0 when no position delete is stored there.
+  /// The number of the partition a data file of spec @p spec_id is stored in under @p stored,
+  /// or 0 when no position delete is stored there.
   [[nodiscard]] uint32_t of_data_file(int32_t spec_id,
-                                      duckdb::Value const& tuple  = duckdb::Value(),
+                                      duckdb::Value const& stored = duckdb::Value(),
                                       std::string const& manifest = {}) const
   {
     auto const numbers = _numbers.find(spec_id);
     if (numbers == _numbers.end()) return 0;
+    auto const tuple = promoted(stored);
     same_type(_types.at(spec_id), tuple, spec_id, manifest);
     auto const number = numbers->second.find(compared(tuple));
     return number == numbers->second.end() ? 0 : number->second;
   }
 
  private:
-  /// @p tuple as the specification compares it: a floating-point field by its bits, so that the
-  /// two zeros differ, with every NaN as one.
-  static duckdb::Value compared(duckdb::Value const& tuple)
+  /// @p tuple with @p changed applied to the value of each field.
+  template <typename Change>
+  static duckdb::Value with_fields(duckdb::Value const& tuple, Change const& changed)
   {
     if (tuple.IsNull() || tuple.type().id() != duckdb::LogicalTypeId::STRUCT) return tuple;
     auto const& fields = duckdb::StructType::GetChildTypes(tuple.type());
     auto const& values = duckdb::StructValue::GetChildren(tuple);
-    duckdb::child_list_t<duckdb::Value> bits;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-      auto value = values[i];
-      if (value.type().IsFloating()) {
-        auto const number = value.IsNull() ? 0.0 : value.GetValue<double>();
-        value             = value.IsNull()
-                              ? duckdb::Value(duckdb::LogicalType::BIGINT)
-                              : duckdb::Value::BIGINT(std::bit_cast<int64_t>(
-                      std::isnan(number) ? std::numeric_limits<double>::quiet_NaN() : number));
+    duckdb::child_list_t<duckdb::Value> result;
+    for (std::size_t i = 0; i < values.size(); ++i)
+      result.emplace_back(fields[i].first, changed(values[i]));
+    return duckdb::Value::STRUCT(std::move(result));
+  }
+
+  /// @p tuple with each field in the type its values compare in. A manifest keeps the type its
+  /// column had, so a value is widened as a promotion that keeps it does. A date is its number
+  /// of days since 1970-01-01, which a manifest also writes the value of a `day` transform as.
+  static duckdb::Value promoted(duckdb::Value const& tuple)
+  {
+    return with_fields(tuple, [](duckdb::Value const& value) {
+      auto const& type = value.type();
+      switch (type.id()) {
+        case duckdb::LogicalTypeId::INTEGER:
+          return value.DefaultCastAs(duckdb::LogicalType::BIGINT);
+        case duckdb::LogicalTypeId::FLOAT: return value.DefaultCastAs(duckdb::LogicalType::DOUBLE);
+        case duckdb::LogicalTypeId::DECIMAL:
+          return value.DefaultCastAs(duckdb::LogicalType::DECIMAL(
+            duckdb::DecimalType::MaxWidth(), duckdb::DecimalType::GetScale(type)));
+        case duckdb::LogicalTypeId::DATE:
+          return value.IsNull() ? duckdb::Value(duckdb::LogicalType::BIGINT)
+                                : duckdb::Value::BIGINT(duckdb::DateValue::Get(value).days);
+        default: return value;
       }
-      bits.emplace_back(fields[i].first, std::move(value));
-    }
-    return duckdb::Value::STRUCT(std::move(bits));
+    });
+  }
+
+  /// @p tuple as the specification compares it: a floating-point field by its bits, so that the
+  /// two zeros differ, with every NaN as one.
+  static duckdb::Value compared(duckdb::Value const& tuple)
+  {
+    return with_fields(tuple, [](duckdb::Value const& value) {
+      if (!value.type().IsFloating()) return value;
+      if (value.IsNull()) return duckdb::Value(duckdb::LogicalType::BIGINT);
+      auto const number = value.GetValue<double>();
+      return duckdb::Value::BIGINT(std::bit_cast<int64_t>(
+        std::isnan(number) ? std::numeric_limits<double>::quiet_NaN() : number));
+    });
   }
 
   /// Tuples of one spec are compared as values, which needs one type for all of them.
@@ -1479,7 +1518,6 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
   // See iceberg_metadata_connection for why this is a connection, why it cannot observe a
   // different snapshot than the bind did, and why it mirrors settings instead of forcing them.
   iceberg_metadata_connection metadata_conn(context);
-  auto& conn = metadata_conn.get();
 
   // Values of iceberg_metadata()'s `content` column -- what KIND of file an entry describes.
   static constexpr auto kPositionDeletes = "POSITION_DELETES";
@@ -1547,7 +1585,8 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
     for (auto const& [group, manifests] : by_spec) {
       if (auto counters = iceberg_counters(context))
         counters->iceberg_dv_manifest_reads += manifests.size();
-      read_deletion_vectors_from_manifests(conn, manifests, group.first, delete_manifests);
+      read_deletion_vectors_from_manifests(
+        context, metadata_conn, manifests, group.first, delete_manifests);
     }
   }
 
@@ -1663,6 +1702,7 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
     struct tuple_read {
       std::string_view manifest;
       std::size_t file;
+      bool read = false;
     };
     std::deque<std::string> stripped;
     std::unordered_map<std::string_view, tuple_read> listed;
@@ -1702,7 +1742,8 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
       if (auto counters = iceberg_counters(context))
         counters->iceberg_dv_manifest_reads += names.size();
       auto const error = read_manifests(
-        conn,
+        context,
+        metadata_conn,
         names,
         {"data_file.file_path", "data_file.\"partition\""},
         "status <> 2",
@@ -1715,16 +1756,19 @@ iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext& context,
             throw fail("manifest '" + name + "' lists '" + file +
                        "' as live, which the inventory does not list there");
           numbers[found->second.file] = partitions.of_data_file(spec, chunk.GetValue(2, i), name);
-          listed.erase(found);
-        });
+          found->second.read          = true;
+        },
+        // A file is marked and not taken off the list: read again, it is found again.
+        [] {});
       if (!error.empty())
         throw fail("the data manifests of spec " + std::to_string(spec) +
                    " could not be read for their partitions: " + error);
     }
-    if (!listed.empty())
-      throw fail("the inventory lists '" + std::string(listed.begin()->first) + "' in manifest '" +
-                 std::string(listed.begin()->second.manifest) +
-                 "', which does not list it as live");
+    for (auto const& [path, file] : listed)
+      if (!file.read)
+        throw fail("the inventory lists '" + std::string(path) + "' in manifest '" +
+                   std::string(file.manifest) + "', which does not list it as live");
+    listed.clear();
     // Nothing views the paths any longer, so the order takes them from the inventory.
     std::size_t file = 0;
     for (auto& row : inventory.entries) {

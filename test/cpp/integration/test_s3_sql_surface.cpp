@@ -4866,6 +4866,15 @@ TEST_CASE("S3 Iceberg position deletes apply in their partition and row lineage 
                {"14"}});
   CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 3);
 
+  // A manifest in the bucket is opened by its name too: m[1].avro and d[1].avro, and not the
+  // m1.avro and d1.avro a listing matches those to, which store the files in other partitions.
+  CHECK(rows("SELECT count FROM " + scan("position_pattern") + " ORDER BY count") ==
+        rows_t{{"1"}, {"3"}, {"5"}});
+  // Manifests of one spec that write a day as a date and as an int are each read alone, and
+  // the day compares: the deletes apply to the file of their day and not to the next day's.
+  CHECK(rows("SELECT count FROM " + scan("partition_day_mixed") + " ORDER BY count") ==
+        rows_t{{"1"}, {"3"}, {"5"}, {"6"}, {"7"}, {"8"}, {"9"}, {"10"}});
+
   // b.parquet and b2.parquet store both lineage columns, which the reader takes beside the
   // mapped ones; the other files inherit theirs or have none.
   CHECK(rows("SELECT _row_id, _last_updated_sequence_number, count FROM " + scan("row_lineage") +
@@ -4883,7 +4892,7 @@ TEST_CASE("S3 Iceberg position deletes apply in their partition and row lineage 
   auto const reason =
     static_cast<std::size_t>(sirius::op::scan::verdict_reason::iceberg_position_order);
   before          = stats();
-  auto const zero = con.Query("SELECT count FROM " + scan("partition_types"));
+  auto const zero = con.Query("SELECT count FROM " + scan("partition_names"));
   REQUIRE(zero->HasError());
   CHECK(zero->GetError().find("differ in type") != std::string::npos);
   CHECK(stats().semantic_declines[reason] == before.semantic_declines[reason] + 1);
