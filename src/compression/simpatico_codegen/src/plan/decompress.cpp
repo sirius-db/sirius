@@ -1060,7 +1060,7 @@ std::unique_ptr<cudf::column> try_dict_gather_fast_path(PlanTree const& tree,
   auto const key_width = static_cast<std::int32_t>(width);
   // Built on the device: each cuDF scalar would wait for the stream and upload from the host.
   children.push_back(make_constant_width_offsets(survivors, key_width, frame.stream(), frame.mr()));
-  rmm::device_buffer out_chars(
+  auto out_chars = make_column_data_buffer(
     static_cast<std::size_t>(survivors) * static_cast<std::size_t>(key_width),
     frame.stream(),
     frame.mr());
@@ -1159,14 +1159,14 @@ std::unique_ptr<cudf::column> decode_str_split_selected(PlanTree const& tree,
   auto const total_chars = frame.read_scalar(offsets->view().data<std::int32_t>() + survivors);
   if (total_chars < 0) throw std::runtime_error("decode: selected string size overflow");
   auto const* offset_data = offsets->view().data<std::int32_t>();
-  rmm::device_buffer output_chars(
-    static_cast<std::size_t>(total_chars), frame.stream(), frame.mr());
+  auto output_chars =
+    make_column_data_buffer(static_cast<std::size_t>(total_chars), frame.stream(), frame.mr());
   auto* destination = output_chars.data();
   // The output takes the offsets before the copy below reads them through `offset_data`.
   auto output = cudf::make_strings_column(
     survivors,
     std::move(offsets),
-    std::move(output_chars),
+    strings_data_buffer(std::move(output_chars)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, frame.stream(), frame.mr()));
   if (survivors > 0 && total_chars > 0) {

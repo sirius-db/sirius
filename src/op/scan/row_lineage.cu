@@ -1,4 +1,5 @@
 /* Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0 */
+#include "cudf/column_data_buffer.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/detail/read_retirement.hpp"
 #include "op/scan/row_lineage.hpp"
@@ -848,7 +849,7 @@ void append_lineage_virtual_columns(owning_table_view& table,
       using T      = typename Values::value_type;
       auto owner   = std::make_shared<Values const>(std::move(values));
       state->uploads.push_back(owner);
-      return rmm::device_buffer(owner->data(), owner->size() * sizeof(T), stream, mr);
+      return copy_column_data_buffer(owner->data(), owner->size() * sizeof(T), stream, mr);
     };
     for (auto const& col : plan.virtual_columns) {
       if (!count) {
@@ -899,7 +900,7 @@ void append_lineage_virtual_columns(owning_table_view& table,
         dictionary = cudf::make_strings_column(
           lineage.domain()->files.size(),
           std::move(offset_col),
-          upload(std::move(chars)),
+          strings_data_buffer(upload(std::move(chars))),
           0,
           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
       }

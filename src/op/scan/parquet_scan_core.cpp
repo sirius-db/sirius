@@ -16,6 +16,7 @@
  */
 
 // sirius
+#include "cudf/column_data_buffer.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "io/bulk_read.hpp"
 #include "io/path_utils.hpp"
@@ -2281,12 +2282,12 @@ namespace {
 
 // Upload small CPU metadata arrays once; the host storage must remain alive until
 // the copy completes. This wait protects staging lifetime, not a device-value check.
-rmm::device_buffer upload_metadata(void const* data,
+column_data_buffer upload_metadata(void const* data,
                                    std::size_t bytes,
                                    ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
-  rmm::device_buffer buffer(data, bytes, stream, mr);
+  auto buffer = copy_column_data_buffer(data, bytes, stream, mr);
   stream.sync();
   return buffer;
 }
@@ -2335,7 +2336,7 @@ std::unique_ptr<cudf::column> source_dictionary(std::vector<row_group_slice cons
   return cudf::make_strings_column(
     static_cast<cudf::size_type>(sources.size()),
     std::move(offsets_column),
-    upload_metadata(chars.data(), chars.size(), stream, mr),
+    strings_data_buffer(upload_metadata(chars.data(), chars.size(), stream, mr)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }

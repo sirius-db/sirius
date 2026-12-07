@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "cudf/column_data_buffer.hpp"
 #include "exchange/wire.hpp"
 
 #include <cudf/column/column.hpp>
@@ -108,7 +109,7 @@ class incoming_batch {
  public:
   using mask_buffer = typename decltype(cudf::column::contents::null_mask)::element_type;
   struct gpu_buffer {
-    std::unique_ptr<rmm::device_buffer> data;
+    std::unique_ptr<column_data_buffer> data;
     std::unique_ptr<mask_buffer> mask;
   };
 

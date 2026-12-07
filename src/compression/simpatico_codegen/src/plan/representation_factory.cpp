@@ -75,7 +75,7 @@ std::unique_ptr<compressed_representation> make_payload(std::string const& codec
                             ? static_cast<cudf::size_type>(bytes / cudf::size_of(type))
                             : 0;
   auto const compressed = static_cast<std::size_t>(channels[0]->size());
-  auto payload = std::make_unique<rmm::device_buffer>(std::move(*channels[0]->release().data));
+  auto payload          = std::move(channels[0]->release().data);
   return make(*meta, type, rows, std::move(payload), compressed, bytes);
 }
 
@@ -119,7 +119,7 @@ std::unique_ptr<compressed_representation> make_dictionary(std::vector<std::stri
   auto key_strings =
     cudf::make_strings_column(keys,
                               std::move(channels[0]),
-                              std::move(*channels[1]->release().data),
+                              strings_data_buffer(std::move(*channels[1]->release().data)),
                               0,
                               cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
   auto dictionary =
