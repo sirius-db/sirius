@@ -861,6 +861,12 @@ TEST_CASE("unjoined execution retains task and stream but releases the host work
   CHECK(lifecycle.activity(query).work == 0);
   CHECK(lifecycle.unsafe_completion());
   CHECK_FALSE(lifecycle.accepts_work(query));
+  // Only the query whose work is unconfirmed stays registered; the waiter's query retires.
+  CHECK_THROWS_AS(lifecycle.close(query), sirius::unjoined_gpu_work);
+  if (mode == 4) {
+    CHECK_NOTHROW(lifecycle.release_resources(other_query));
+    CHECK_NOTHROW(lifecycle.close(other_query));
+  }
   CHECK(global->executed_count.load() == 1);
   REQUIRE(retained.size() == 1);
   CHECK_FALSE(weak.expired());

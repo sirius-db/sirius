@@ -688,6 +688,9 @@ TEST_CASE("unjoined GPU work closes admission without releasing query resources"
   auto resource           = std::make_shared<int>(42);
   std::weak_ptr<int> weak = resource;
   registry.retain_resources(first, std::move(resource));
+  auto other_resource           = std::make_shared<int>(7);
+  std::weak_ptr<int> other_weak = other_resource;
+  registry.retain_resources(second, std::move(other_resource));
   auto error = std::make_exception_ptr(sirius::unjoined_gpu_work{});
   REQUIRE(registry.report_failure(error, first));
   REQUIRE(registry.runtime_failed());
@@ -703,7 +706,12 @@ TEST_CASE("unjoined GPU work closes admission without releasing query resources"
   REQUIRE_THROWS_AS(registry.release_resources(first), sirius::unjoined_gpu_work);
   REQUIRE_THROWS_AS(registry.close(first), sirius::unjoined_gpu_work);
   REQUIRE_FALSE(weak.expired());
-  REQUIRE(registry.size() == 2);
+  // The other query confirmed its own work, so it retires and can replay.
+  REQUIRE_FALSE(registry.unconfirmed_completion(second).has_value());
+  REQUIRE_NOTHROW(registry.release_resources(second));
+  REQUIRE(other_weak.expired());
+  REQUIRE_NOTHROW(registry.close(second));
+  REQUIRE(registry.size() == 1);
   // Final shutdown still releases in the established order after workers stop.
   REQUIRE_NOTHROW(registry.clear());
   REQUIRE(weak.expired());
@@ -809,4 +817,44 @@ TEST_CASE("unconfirmed completion preserves CUDA status and earlier diagnostics"
   if (earlier_error) CHECK(message.find("operator failed") != std::string::npos);
   registry.report_failure(std::make_exception_ptr(sirius::unjoined_gpu_work{}), id);
   CHECK(registry.runtime_failure_message() == message);
+  // The cleanup guard rethrows the recorded status and stage, not a generic error.
+  auto failure = registry.unconfirmed_completion(id);
+  REQUIRE(failure.has_value());
+  CHECK(failure->error_code() == cudaErrorIllegalAddress);
+  CHECK(failure->point() == point);
+  CHECK(message.ends_with(query_lifecycle_registry::describe(*failure)));
+  try {
+    registry.close(id);
+    FAIL("expected the query to stay registered");
+  } catch (sirius::unjoined_gpu_work const& thrown) {
+    CHECK(thrown.error_code() == cudaErrorIllegalAddress);
+    CHECK(thrown.point() == point);
+  }
+}
+
+TEST_CASE("an unconfirmed completion without a registered query retains every query",
+          "[query_lifecycle_gate][unsafe_completion]")
+{
+  // No query id at all, or one the registry does not know.
+  bool const unknown_query = GENERATE(false, true);
+  query_lifecycle_registry registry;
+  auto id = make_query_id(1);
+  registry.open_query(id);
+  auto resource           = std::make_shared<int>(42);
+  std::weak_ptr<int> weak = resource;
+  registry.retain_resources(id, std::move(resource));
+  auto error = std::make_exception_ptr(
+    sirius::unjoined_gpu_work{cudaErrorIllegalAddress, sirius::gpu_completion_point::shutdown});
+  REQUIRE(registry.report_failure(
+    error, unknown_query ? std::optional{make_query_id(99)} : std::optional<sirius::query_id_t>{}));
+  REQUIRE(registry.unsafe_completion());
+  auto failure = registry.unconfirmed_completion(id);
+  REQUIRE(failure.has_value());
+  CHECK(failure->error_code() == cudaErrorIllegalAddress);
+  CHECK(failure->point() == sirius::gpu_completion_point::shutdown);
+  REQUIRE_THROWS_AS(registry.release_resources(id), sirius::unjoined_gpu_work);
+  REQUIRE_THROWS_AS(registry.close(id), sirius::unjoined_gpu_work);
+  REQUIRE_FALSE(weak.expired());
+  REQUIRE_NOTHROW(registry.clear());
+  REQUIRE(weak.expired());
 }

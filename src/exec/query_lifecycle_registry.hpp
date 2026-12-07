@@ -91,6 +91,8 @@ class query_lifecycle_registry {
     // Opaque ownership only: never cast or dereference this pointer. Converting from
     // shared_ptr<T> preserves the original control block and deleter for correct destruction.
     std::shared_ptr<void> resources;
+    // First unconfirmed GPU completion reported for this query: its cleanup retains resources.
+    std::optional<unjoined_gpu_work> unconfirmed;
     diagnostic status;
   };
 
@@ -264,16 +266,18 @@ class query_lifecycle_registry {
   }
   /// Classify while the original exception type is available, before error-result conversion.
   /// Fatal device errors close publication for every query; ordinary errors stay query-local.
+  /// Unconfirmed GPU completion also closes publication, but only the reporting query retains
+  /// its resources: other queries confirmed their own work and still release and replay. A
+  /// report without a registered query cannot be attributed and blocks every query's cleanup.
   /// Does not wait for work (safe inside workers) or replace the caller's original exception.
   bool report_failure(std::exception_ptr error, std::optional<query_id_t> id = {}) noexcept
   {
     std::optional<cudaError_t> status;
-    bool unjoined = false;
+    std::optional<unjoined_gpu_work> unjoined;
     try {
       if (error) std::rethrow_exception(error);
     } catch (unjoined_gpu_work const& failure) {
-      unjoined = true;
-      unsafe_completion_.store(true, std::memory_order_release);
+      unjoined = failure;
       if (failure.error_code() != cudaSuccess) status = failure.error_code();
     } catch (...) {
       status = fatal_device_status(error);
@@ -282,8 +286,16 @@ class query_lifecycle_registry {
     if (!status && !unjoined) return false;
     // Format outside the registry lock. Retain text/status, not an exception_ptr
     // whose custom exception could keep query resources alive after retirement.
-    auto message = exception_message(error);
+    auto message    = exception_message(error);
+    bool attributed = false;
     try {
+      if (unjoined && id) {
+        if (auto control = find(*id)) {
+          std::lock_guard lock(control->mutex);
+          if (!control->unconfirmed) control->unconfirmed = unjoined;
+          attributed = true;
+        }
+      }
       std::lock_guard lock(mutex_);
       if (!runtime_failed()) {
         runtime_failure_status_  = status.value_or(cudaSuccess);
@@ -291,8 +303,16 @@ class query_lifecycle_registry {
         // Publish only after the originating diagnostic is available to health polls.
         runtime_failed_.store(true, std::memory_order_release);
       }
+      if (unjoined && !attributed && !unattributed_unconfirmed_) {
+        unattributed_unconfirmed_ = unjoined;
+      }
     } catch (...) {
       runtime_failed_.store(true, std::memory_order_release);
+    }
+    if (unjoined) {
+      // Published after the cause, so an observer of the flag never records a weaker one first.
+      if (!attributed) unattributed_.store(true, std::memory_order_release);
+      unsafe_completion_.store(true, std::memory_order_release);
     }
     try {
       quiesce_all();
@@ -302,17 +322,49 @@ class query_lifecycle_registry {
     return true;
   }
   bool runtime_failed() const noexcept { return runtime_failed_.load(std::memory_order_acquire); }
+  /// Whether any GPU completion in this runtime could not be confirmed.
   bool unsafe_completion() const noexcept
   {
     return unsafe_completion_.load(std::memory_order_acquire);
   }
-  void require_gpu_completion() const
+  /// The unconfirmed completion that forbids releasing @p query_id, with its status and stage:
+  /// the query's own, or one that could not be attributed to any registered query.
+  [[nodiscard]] std::optional<unjoined_gpu_work> unconfirmed_completion(query_id_t query_id) const
   {
-    if (unsafe_completion()) throw unjoined_gpu_work{};
+    if (auto control = find(query_id)) {
+      std::lock_guard lock(control->mutex);
+      if (control->unconfirmed) return control->unconfirmed;
+    }
+    if (!unattributed_.load(std::memory_order_acquire)) return std::nullopt;
+    std::lock_guard lock(mutex_);
+    // The flag alone is set if recording the cause failed.
+    return unattributed_unconfirmed_ ? *unattributed_unconfirmed_ : unjoined_gpu_work{};
+  }
+  void require_gpu_completion(query_id_t query_id) const
+  {
+    if (auto failure = unconfirmed_completion(query_id)) throw *failure;
+  }
+  /// Stage, CUDA status and bounded earlier diagnostic; `what()` alone carries none of them.
+  [[nodiscard]] static std::string describe(unjoined_gpu_work const& failure)
+  {
+    std::string message = failure.what();
+    message += " at ";
+    message += completion_point_name(failure.point());
+    if (failure.error_code() != cudaSuccess) {
+      message += ": ";
+      message += cudaGetErrorName(failure.error_code());
+    }
+    if (*failure.prior_error()) {
+      message += "; earlier error: ";
+      message += failure.prior_error();
+    }
+    return message;
   }
 
   /// First fatal cause, including its status even when the exception text omits it.
-  /// Survives query retirement; empty when no fatal CUDA failure has been reported.
+  /// Survives query retirement; empty when no fatal device error or unconfirmed GPU completion
+  /// has been reported. An unconfirmed completion whose wait returned no CUDA error has no
+  /// status prefix.
   std::string runtime_failure_message() const
   {
     std::lock_guard lock(mutex_);
@@ -450,7 +502,7 @@ class query_lifecycle_registry {
   /// Run destructors outside both locks: they can invoke callbacks into the runtime.
   void release_resources(query_id_t query_id)
   {
-    require_gpu_completion();
+    require_gpu_completion(query_id);
     std::shared_ptr<void> resources;
     if (auto control = find(query_id)) {
       std::lock_guard lock(control->mutex);
@@ -464,7 +516,7 @@ class query_lifecycle_registry {
   /// initialization and repeated cleanup are supported. Existing drains are still mandatory.
   void close(sirius::query_id_t query_id)
   {
-    require_gpu_completion();
+    require_gpu_completion(query_id);
     std::shared_ptr<query_control> retired;
     {
       std::lock_guard registry_lock(mutex_);
@@ -559,18 +611,7 @@ class query_lifecycle_registry {
       try {
         if (error) std::rethrow_exception(error);
       } catch (unjoined_gpu_work const& e) {
-        std::string message = e.what();
-        message += " at ";
-        message += completion_point_name(e.point());
-        if (e.error_code() != cudaSuccess) {
-          message += ": ";
-          message += cudaGetErrorName(e.error_code());
-        }
-        if (*e.prior_error()) {
-          message += "; earlier error: ";
-          message += e.prior_error();
-        }
-        return message;
+        return describe(e);
       } catch (std::exception const& e) {
         return e.what();
       } catch (...) {
@@ -616,8 +657,10 @@ class query_lifecycle_registry {
   // runs under either mutex. Waiters release the registry lock before waiting on a query's CV.
   std::atomic<bool> runtime_failed_{false};
   std::atomic<bool> unsafe_completion_{false};
-  cudaError_t runtime_failure_status_{cudaSuccess};  // protected by mutex_
-  std::string runtime_failure_message_;              // protected by mutex_
+  std::atomic<bool> unattributed_{false};
+  cudaError_t runtime_failure_status_{cudaSuccess};            // protected by mutex_
+  std::string runtime_failure_message_;                        // protected by mutex_
+  std::optional<unjoined_gpu_work> unattributed_unconfirmed_;  // protected by mutex_
   std::array<std::optional<diagnostic>, 128> history_;
   std::uint64_t completed_{0};
   mutable std::mutex mutex_;

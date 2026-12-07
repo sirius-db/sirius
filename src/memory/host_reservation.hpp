@@ -48,6 +48,8 @@ inline std::unique_ptr<cucascade::memory::reservation> reserve_host_memory(
     for (auto* space : candidates) {
       if (space->get_active_reservation_count() == 0) return space->make_reservation_upto(bytes);
     }
+    // TODO: wait on the space's notification channel with a timeout once cuCascade exposes
+    // one. Until then a waiter wakes every millisecond and sees freed memory up to that late.
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }

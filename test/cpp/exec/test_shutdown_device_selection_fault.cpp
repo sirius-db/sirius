@@ -41,6 +41,7 @@ struct output_observation {
   bool destroyed                        = false;
   bool unsafe_completion                = false;
   cudaError_t destruction_stream_status = cudaErrorUnknown;
+  cudaStream_t stream{};
   std::string runtime_failure;
 };
 
@@ -56,6 +57,7 @@ struct owned_gpu_output {
       lifecycle(lifecycle),
       buffer(4096, space.acquire_stream(), space.get_default_allocator())
   {
+    this->observation->stream = buffer.stream().get();
     REQUIRE(cudaMemsetAsync(buffer.data(), 42, buffer.size(), buffer.stream().get()) ==
             cudaSuccess);
   }
@@ -118,6 +120,12 @@ TEST_CASE("shutdown reports a failed device switch instead of crediting the prev
     outputs[index] = std::make_shared<output_observation>();
     lifecycle.retain_resources(
       id, std::make_shared<owned_gpu_output>(*space, outputs[index], lifecycle));
+    // A failed selection leaves no shutdown wait on the second GPU, so its asynchronous memset
+    // could still be pending when the output is destroyed. Join it here: the device sequence
+    // below still shows whether a wait was credited to the wrong GPU.
+    if (!restore_fails && index == 1) {
+      REQUIRE(cudaStreamSynchronize(outputs[index]->stream) == cudaSuccess);
+    }
   }
 
   rmm::cuda_set_device_raii caller_device{rmm::cuda_device_id{first}};

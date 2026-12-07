@@ -589,6 +589,62 @@ void retire_test_reader(sirius::pipeline::completion_handler& completion,
 }
 }  // namespace
 
+TEST_CASE("Only the query with unconfirmed GPU completion keeps its resources",
+          "[integration][transparent][late_failure][unsafe_completion]")
+{
+  // The failure latches the runtime unavailable, so each case gets a fresh process.
+  auto const* child = std::getenv("SIRIUS_NATIVE_LEASE_UNAVAILABLE_VARIANT");
+  auto variant      = child && *child ? std::stoi(child) : GENERATE(0, 1);
+  if (sirius::test::run_isolated(std::to_string(variant))) return;
+  // The window's own work is unconfirmed, or another registered query's.
+  bool const own_failure = variant == 0;
+  CAPTURE(own_failure);
+  sirius::test::duckdb_identity_fixture checkpoint_storage;
+  sirius::test::GpuExecutionFixture fixture;
+  auto& con        = fixture.con;
+  auto state       = sirius::test::get_registered_sirius_context(*con);
+  auto& lifecycle  = state->get_query_lifecycle_registry();
+  auto const other = sirius::make_query_id(4242);
+  lifecycle.open_query(other);
+  std::weak_ptr<int> resource;
+  auto query_id = sirius::make_query_id(0);
+  {
+    duckdb::SiriusContext::StandaloneQueryScope window(*state, *con->context, "unconfirmed");
+    query_id = window.query_id();
+    REQUIRE(query_id != other);
+    checkpoint_storage.con.BeginTransaction();
+    auto& table = duckdb::Catalog::GetEntry<duckdb::DuckTableEntry>(
+      *checkpoint_storage.con.context, "", "main", "identity_t");
+    state->get_scan_manager().acquire_checkpoint_key(query_id, table.GetStorage().GetAttached());
+    checkpoint_storage.con.Rollback();
+    auto owned = std::make_shared<int>(42);
+    resource   = owned;
+    lifecycle.retain_resources(query_id, std::move(owned));
+
+    REQUIRE(
+      lifecycle.report_failure(std::make_exception_ptr(sirius::unjoined_gpu_work{
+                                 cudaErrorIllegalAddress, sirius::gpu_completion_point::execute}),
+                               own_failure ? query_id : other));
+    CHECK(state->get_runtime_health() == duckdb::SiriusContext::runtime_health::UNAVAILABLE);
+
+    using release_state = duckdb::SiriusContext::StandaloneQueryScope::lease_release_state;
+    if (own_failure) {
+      // The error names the stage and CUDA status instead of a generic completion failure.
+      CHECK_THROWS_WITH(window.finish(),
+                        Catch::Matchers::ContainsSubstring("execute") &&
+                          Catch::Matchers::ContainsSubstring("cudaErrorIllegalAddress"));
+      CHECK(window.lease_release().state == release_state::cleanup_failed);
+    } else {
+      // This query confirmed its own work: cleanup completes, which is what CPU replay needs.
+      CHECK_NOTHROW(window.finish());
+      CHECK(window.lease_release().state == release_state::released);
+      CHECK(window.lease_release().keys_released == 1);
+    }
+  }
+  CHECK(resource.expired() != own_failure);
+  CHECK(state->get_scan_manager().checkpoint_key_count(query_id) == (own_failure ? 1 : 0));
+}
+
 TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
           "[integration][transparent][preparation_cleanup]")
 {

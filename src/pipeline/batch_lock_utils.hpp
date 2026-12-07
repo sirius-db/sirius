@@ -27,8 +27,12 @@
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
 
+#include <chrono>
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <stop_token>
+#include <thread>
 #include <tuple>
 
 namespace sirius {
@@ -47,6 +51,35 @@ struct lock_to_new_batch {
 };
 
 using lock_and_prepare_batch_result = std::variant<lock_to_existing_batch, lock_to_new_batch>;
+
+/**
+ * @brief Take the exclusive lock an in-place conversion needs, observing @p stop.
+ *
+ * data_batch::to_mutable() cannot be interrupted, and a reader whose GPU completion could not
+ * be confirmed keeps its shared lock for as long as the runtime lives. A task parked behind it
+ * would never return its work lease, so query retirement and shutdown would hang. With a stop
+ * token the non-blocking form is retried until the query stops; without one the wait blocks.
+ *
+ * The caller holds no lock on @p batch, so a stop leaves nothing to release.
+ *
+ * @throws std::runtime_error if @p stop is requested before the lock is acquired.
+ */
+inline cucascade::mutable_data_batch acquire_mutable_batch(
+  const std::shared_ptr<cucascade::data_batch>& batch, std::stop_token const& stop)
+{
+  if (!stop.stop_possible()) { return batch->to_mutable(); }
+  for (;;) {
+    if (std::optional<cucascade::mutable_data_batch> mut = batch->try_to_mutable()) {
+      return std::move(*mut);
+    }
+    if (stop.stop_requested()) {
+      throw std::runtime_error(
+        "lock_and_prepare_batch: the query stopped while another reader held the batch");
+    }
+    // data_batch has no timed or cancellable exclusive lock, so retry.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
 
 /**
  * @brief Lock or prepare a single data batch for processing in the requested memory space.
@@ -74,14 +107,18 @@ using lock_and_prepare_batch_result = std::variant<lock_to_existing_batch, lock_
  * @param requested_memory_space  Target memory space; may be nullptr to use the batch's current
  *                                space.
  * @param stream                  CUDA stream used for any data-movement kernels.
+ * @param stop                    Ends the wait for the exclusive lock of an in-place conversion
+ *                                (see acquire_mutable_batch). Default: wait without a bound.
  * @return A read_only_data_batch holding the shared lock (on the clone for cross-GPU inputs),
  *         or std::nullopt on failure.
  * @throws rmm::out_of_memory  If a GPU memory allocation fails during the conversion or clone.
+ * @throws std::runtime_error  If @p stop is requested while waiting for the exclusive lock.
  */
 inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
   const std::shared_ptr<cucascade::data_batch>& batch,
   const cucascade::memory::memory_space* requested_memory_space,
-  ::cuda::stream_ref stream)
+  ::cuda::stream_ref stream,
+  std::stop_token const& stop = {})
 {
   if (!batch) { return std::nullopt; }
 
@@ -147,7 +184,7 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
       {
         std::ignore =
           cucascade::data_batch::to_idle(std::move(read_accessor));  // release the read lock
-        cucascade::mutable_data_batch mut_accessor = batch->to_mutable();
+        cucascade::mutable_data_batch mut_accessor = acquire_mutable_batch(batch, stop);
 
         // this upgrade to mutable is not atomic (shared released, then exclusive acquire): a
         // concurrent consumer of a shared spilled batch may have converted it in the gap.
@@ -190,7 +227,7 @@ inline std::optional<lock_and_prepare_batch_result> lock_and_prepare_batch(
       {
         // release the read lock to get mutable access
         std::ignore = cucascade::data_batch::to_idle(std::move(read_accessor));
-        cucascade::mutable_data_batch mut_accessor = batch->to_mutable();
+        cucascade::mutable_data_batch mut_accessor = acquire_mutable_batch(batch, stop);
         // Same non-atomic-upgrade race as the GPU arm: skip if already in the target space.
         if (mut_accessor.get_memory_space() == nullptr ||
             mut_accessor.get_memory_space()->get_id() != target_space->get_id()) {
