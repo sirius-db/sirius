@@ -8,6 +8,7 @@
 #include "codegen/util/nvtx.hpp"
 #include "constant_width_offsets.hpp"
 #include "decode/decode_session.hpp"
+#include "operators/dictionary_keys_cache.hpp"
 #include "util/host_observation.hpp"
 
 #include <cudf/column/column.hpp>
@@ -681,6 +682,7 @@ std::unique_ptr<dictionary_compressed_representation> wrap_dictionary_column(
 std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
   cudf::column_view const& col,
   bool assume_low_cardinality,
+  std::optional<std::uint64_t> keys_token,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
@@ -702,6 +704,17 @@ std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
       std::move(empty_dict), stream, mr);
   }
 
+  // A seed with more keys than this column may hold came from a longer batch, and stays cached.
+  if (keys_token) {
+    auto const seed = find_cached_dictionary_keys(*keys_token);
+    if (seed && seed->size() <= max_cached_dictionary_keys(static_cast<std::size_t>(n))) {
+      if (auto encoded = encode_with_cached_dictionary_keys(col, *keys_token, *seed, stream, mr)) {
+        return encoded;
+      }
+      erase_cached_dictionary_keys(*keys_token);
+    }
+  }
+
   if (static_cast<size_t>(n) >
       (assume_low_cardinality ? kDictLowcardCheckMinRows : kDictCardCheckMinRows)) {
     cudf::approx_distinct_count sketch(cudf::table_view{{col}},
@@ -716,7 +729,10 @@ std::unique_ptr<dictionary_compressed_representation> dictionary_compress_impl(
   }
 
   auto dict_col = cudf::dictionary::encode(col, cudf::data_type(cudf::type_id::INT32), stream, mr);
-  return dictionary_compressed_representation::from_encoded_column(std::move(dict_col), stream, mr);
+  auto encoded =
+    dictionary_compressed_representation::from_encoded_column(std::move(dict_col), stream, mr);
+  if (keys_token) cache_dictionary_keys_of(*keys_token, *encoded->dict_column, stream);
+  return encoded;
 }
 
 }  // namespace
@@ -861,7 +877,8 @@ std::unique_ptr<compressed_representation> dictionary_compressor::compress(
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
-  return dictionary_compress_impl(column_to_compress, assume_low_cardinality, stream, mr);
+  return dictionary_compress_impl(
+    column_to_compress, assume_low_cardinality, keys_token, stream, mr);
 }
 
 }  // namespace simpatico

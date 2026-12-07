@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <cctype>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -368,9 +369,13 @@ struct dictionary_compressor : compressor {
   /// Skip the distinct-count check that rejects high-cardinality STRING input, except on columns
   /// long enough that a wrong claim would risk a faulting encode.
   bool assume_low_cardinality = false;
+  /// Encode STRING input against the keys cached under this token, when there are any, and cache
+  /// the keys it is encoded with. A stale or foreign entry costs time, never correctness.
+  std::optional<std::uint64_t> keys_token;
 
-  explicit dictionary_compressor(bool assume_low_cardinality = false)
-    : assume_low_cardinality(assume_low_cardinality)
+  explicit dictionary_compressor(bool assume_low_cardinality             = false,
+                                 std::optional<std::uint64_t> keys_token = std::nullopt)
+    : assume_low_cardinality(assume_low_cardinality), keys_token(keys_token)
   {
   }
 

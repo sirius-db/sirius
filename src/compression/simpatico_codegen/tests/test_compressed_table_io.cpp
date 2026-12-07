@@ -9,11 +9,14 @@
 #include "api/compressed_table_io.hpp"
 #include "api/simpatico_codegen.hpp"
 #include "codegen/plan/leaf_desc.hpp"
+#include "codegen/plan/operator_registry.hpp"
 #include "codegen/plan/plan_dsl.hpp"
 #include "codegen/plan/plan_interpreter.hpp"
+#include "codegen/plan/plan_tree.hpp"
 #include "codegen/plan/representation.hpp"
 #include "codegen/plan/validity.hpp"
 #include "decode_session_test_access.hpp"
+#include "operators/dictionary_keys_cache.hpp"
 #include "operators/onpair_representation.hpp"
 #include "test_utils.hpp"
 
@@ -450,6 +453,236 @@ void test_dictionary_lowcard()
   auto reread = memory_reread("dictionary_lowcard_reread", ct, rerr);
   expect(rerr.empty() && !reread.columns.front().plan_tree->nodes[1].attrs.dictionary_lowcard,
          "dictionary_lowcard: the reader sees a plain dictionary");
+}
+
+// The keys of the dictionary at node 1 of `ct`'s first column, in stored order.
+std::vector<std::string> stored_keys(simpatico::compressed_table const& ct)
+{
+  auto const& node    = ct.columns.front().plan_tree->nodes[1];
+  auto const* offsets = simpatico::terminal_identity_channel(node, "keys_offsets");
+  auto const* chars   = simpatico::terminal_identity_channel(node, "keys_chars");
+  expect(offsets && chars, "stored_keys: the keys are identity leaves");
+  std::vector<std::int32_t> host_offsets(static_cast<std::size_t>(offsets->size()));
+  std::vector<char> host_chars(static_cast<std::size_t>(chars->size()));
+  expect(cudaMemcpy(host_offsets.data(),
+                    offsets->view().head(),
+                    host_offsets.size() * sizeof(std::int32_t),
+                    cudaMemcpyDeviceToHost) == cudaSuccess &&
+           cudaMemcpy(
+             host_chars.data(), chars->view().head(), host_chars.size(), cudaMemcpyDeviceToHost) ==
+             cudaSuccess,
+         "stored_keys: copy failed");
+  std::vector<std::string> keys;
+  for (std::size_t k = 0; k + 1 < host_offsets.size(); ++k)
+    keys.emplace_back(host_chars.data() + host_offsets[k], host_chars.data() + host_offsets[k + 1]);
+  return keys;
+}
+
+std::vector<std::string> sorted(std::vector<std::string> keys)
+{
+  std::sort(keys.begin(), keys.end());
+  return keys;
+}
+
+std::string dictionary_plan(std::string const& dictionary)
+{
+  return "input -> " + dictionary +
+         " -> keys_offsets, keys_chars, indices\n"
+         "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+}
+
+std::string keyed_dictionary_plan(std::uint64_t token)
+{
+  return dictionary_plan("dictionary_lowcard(keys=" + std::to_string(token) + ")");
+}
+
+cudf::table string_table(std::vector<std::string> const& values,
+                         std::vector<bool> const& valid = {})
+{
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(make_strings_column(values, valid, cudf::get_default_stream()));
+  return cudf::table{std::move(cols)};
+}
+
+// Encodes `input` with the keys cached under `token`, checks that it has the plain dictionary's
+// keys when `same_keys`, and that it decodes back either way. Returns the keyed encode.
+simpatico::compressed_table expect_keyed_encode(char const* label,
+                                                cudf::table_view input,
+                                                std::uint64_t token,
+                                                bool same_keys)
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  auto keyed = simpatico::compress_with_plan(input, keyed_dictionary_plan(token), stream, mr);
+  if (same_keys) {
+    auto const plain =
+      simpatico::compress_with_plan(input, dictionary_plan("dictionary"), stream, mr);
+    expect(sorted(stored_keys(keyed)) == sorted(stored_keys(plain)),
+           (std::string(label) + ": the plain dictionary's keys").c_str());
+  }
+  std::string rerr;
+  auto const reread = memory_reread(label, keyed, rerr);
+  expect(rerr.empty(), (std::string(label) + ": read error: " + rerr).c_str());
+  auto const out = simpatico::decompress(reread, stream, mr);
+  expect(columns_equal_any(input.column(0), out->view().column(0), stream),
+         (std::string(label) + ": data mismatch").c_str());
+  return keyed;
+}
+
+// The keys `keys` holds, in order.
+std::vector<std::string> key_strings(simpatico::cached_dictionary_keys const& keys)
+{
+  std::vector<std::string> out;
+  for (std::size_t k = 0; k < keys.size(); ++k)
+    out.emplace_back(keys.key(k));
+  return out;
+}
+
+std::vector<std::string> cycled_keys(std::size_t rows,
+                                     std::size_t keys,
+                                     char const* prefix = "key_")
+{
+  std::vector<std::string> values(rows);
+  for (std::size_t i = 0; i < rows; ++i)
+    values[i] = prefix + std::to_string(i * 7 % keys);
+  return values;
+}
+
+void test_dictionary_name_keys()
+{
+  auto const keyed = simpatico::parse_dictionary_name("dictionary_lowcard(keys=42)");
+  expect(keyed && keyed->lowcard && keyed->keys == std::uint64_t{42},
+         "dictionary name: lowcard with a keys token");
+  auto const plain = simpatico::parse_dictionary_name("dictionary(keys=7)");
+  expect(plain && !plain->lowcard && plain->keys == std::uint64_t{7},
+         "dictionary name: plain with a keys token");
+  for (auto const* bad :
+       {"dictionary(keys=)", "dictionary(keys=x)", "dictionary(keys=1", "dictionary_x"}) {
+    expect(!simpatico::parse_dictionary_name(bad),
+           ("dictionary name: rejects " + std::string(bad)).c_str());
+  }
+
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  simpatico::erase_cached_dictionary_keys(42);
+  auto const t     = string_table(cycled_keys(5000, 37));
+  auto const ct    = simpatico::compress_with_plan(t.view(), keyed_dictionary_plan(42), stream, mr);
+  auto const& node = ct.columns.front().plan_tree->nodes[1];
+  expect(node.op == "dictionary" && node.attrs.dictionary_lowcard &&
+           node.attrs.dictionary_keys == std::uint64_t{42},
+         "dictionary name: parses to a keyed dictionary node");
+  std::string rerr;
+  auto const reread = memory_reread("dictionary_keys_reread", ct, rerr);
+  expect(rerr.empty() && !reread.columns.front().plan_tree->nodes[1].attrs.dictionary_keys,
+         "dictionary name: the reader sees a plain dictionary");
+  io_roundtrip("dictionary_keys_io", t.view(), keyed_dictionary_plan(42));
+}
+
+// The first keyed encode caches its keys, sorted; one whose keys are all cached stores them, and
+// leaves the cache as it was.
+void test_dictionary_cached_keys_hits()
+{
+  constexpr std::uint64_t token = 1001;
+  simpatico::erase_cached_dictionary_keys(token);
+  auto const t = string_table(cycled_keys(5000, 37));
+  expect_keyed_encode("cached_keys_first", t.view(), token, true);
+  auto const cached = simpatico::find_cached_dictionary_keys(token);
+  expect(cached && cached->size() == 37, "cached_keys: the first encode caches its keys");
+  expect(cached->constant_width() == 0, "cached_keys: the keys are variable-width");
+  expect(key_strings(*cached) == sorted(key_strings(*cached)), "cached_keys: the keys are sorted");
+  auto const hits = expect_keyed_encode("cached_keys_hits", t.view(), token, true);
+  expect(stored_keys(hits) == key_strings(*cached), "cached_keys: hits store the cached keys");
+  expect(simpatico::find_cached_dictionary_keys(token) == cached,
+         "cached_keys: hits leave the cached keys");
+
+  auto const fixed = string_table(cycled_keys(5000, 10, "k"));
+  simpatico::erase_cached_dictionary_keys(token);
+  expect_keyed_encode("cached_keys_fixed_first", fixed.view(), token, true);
+  expect(simpatico::find_cached_dictionary_keys(token)->constant_width() == 2,
+         "cached_keys: constant-width keys");
+  expect_keyed_encode("cached_keys_fixed_hits", fixed.view(), token, true);
+}
+
+// Strings the cached keys lack are merged into them in byte order, unsigned bytes included.
+void test_dictionary_cached_keys_misses()
+{
+  constexpr std::uint64_t token = 1002;
+  simpatico::erase_cached_dictionary_keys(token);
+  expect_keyed_encode("cached_keys_seed", string_table(cycled_keys(5000, 37)).view(), token, true);
+
+  auto values = cycled_keys(6000, 41);
+  for (std::size_t i = 0; i < values.size(); i += 97)
+    values[i] = std::vector<std::string>{"\xC3\xA9t\xC3\xA9", "Zeta", "", "key_", "\x7F"}[i % 5];
+  auto const t      = string_table(values);
+  auto const misses = expect_keyed_encode("cached_keys_misses", t.view(), token, true);
+  expect(stored_keys(misses) == sorted(stored_keys(misses)), "cached_keys: misses are merged in");
+  auto const merged = simpatico::find_cached_dictionary_keys(token);
+  expect(merged && merged->size() == 46, "cached_keys: the new strings are merged");
+  for (std::size_t k = 1; k < merged->size(); ++k)
+    expect(merged->key(k - 1) < merged->key(k), "cached_keys: merged keys are sorted");
+  expect_keyed_encode("cached_keys_merged_hits", t.view(), token, true);
+
+  // Cached keys the column lacks stay in its dictionary.
+  auto const subset   = string_table(cycled_keys(3000, 5));
+  auto const superset = expect_keyed_encode("cached_keys_superset", subset.view(), token, false);
+  expect(stored_keys(superset) == key_strings(*merged), "cached_keys: the cached keys are stored");
+  expect(simpatico::find_cached_dictionary_keys(token) == merged,
+         "cached_keys: a column of cached keys leaves them");
+}
+
+// Keys past the cap fall back to the guarded encode and drop the cache entry.
+void test_dictionary_cached_keys_overflow()
+{
+  constexpr std::uint64_t token = 1003;
+  simpatico::erase_cached_dictionary_keys(token);
+  expect_keyed_encode("cached_keys_seed", string_table(cycled_keys(5000, 37)).view(), token, true);
+  std::vector<std::string> distinct(20000);
+  for (std::size_t i = 0; i < distinct.size(); ++i)
+    distinct[i] = "distinct_" + std::to_string(i % 3000);
+  expect_keyed_encode("cached_keys_overflow", string_table(distinct).view(), token, true);
+  expect(!simpatico::find_cached_dictionary_keys(token),
+         "cached_keys: an overflow drops the cached keys");
+
+  // A short column skips a seed of more keys than it may hold, and caches its own.
+  expect_keyed_encode("cached_keys_seed", string_table(cycled_keys(5000, 300)).view(), token, true);
+  auto const seed = simpatico::find_cached_dictionary_keys(token);
+  expect(seed && seed->size() == 300, "cached_keys: the seed is cached");
+  expect_keyed_encode("cached_keys_short", string_table(cycled_keys(1000, 20)).view(), token, true);
+  expect(simpatico::find_cached_dictionary_keys(token)->size() == 20,
+         "cached_keys: a short column caches its own keys");
+}
+
+// Null rows, sliced input and an empty seed.
+void test_dictionary_cached_keys_shapes()
+{
+  constexpr std::uint64_t token = 1004;
+  auto const values             = cycled_keys(8000, 29);
+  std::vector<bool> valid(values.size());
+  for (std::size_t i = 0; i < valid.size(); ++i)
+    valid[i] = i % 11 != 0;
+  auto const nullable = string_table(values, valid);
+  simpatico::erase_cached_dictionary_keys(token);
+  expect_keyed_encode("cached_keys_nulls_first", nullable.view(), token, true);
+  expect_keyed_encode("cached_keys_nulls_hits", nullable.view(), token, true);
+  io_roundtrip("cached_keys_nulls_io", nullable.view(), keyed_dictionary_plan(token));
+
+  auto const sliced         = cudf::slice(nullable.view(), {1234, 7000}).front();
+  auto const sliced_encoded = expect_keyed_encode("cached_keys_sliced", sliced, token, true);
+  expect(stored_keys(sliced_encoded) == sorted(stored_keys(sliced_encoded)),
+         "cached_keys: a slice encodes against the cached keys");
+  // The null rows' empty string stays among the keys.
+  auto const plain        = string_table(values);
+  auto const plain_sliced = cudf::slice(plain.view(), {77, 6000}).front();
+  expect_keyed_encode("cached_keys_sliced_plain", plain_sliced, token, false);
+
+  simpatico::cache_dictionary_keys(token,
+                                   std::make_shared<simpatico::cached_dictionary_keys const>(
+                                     std::vector<std::int32_t>{0}, std::vector<char>{}));
+  auto const empty_seed = expect_keyed_encode("cached_keys_empty_seed", plain.view(), token, true);
+  expect(stored_keys(empty_seed) == sorted(stored_keys(empty_seed)),
+         "cached_keys: an empty seed is merged into");
+  expect(simpatico::find_cached_dictionary_keys(token)->size() == 29,
+         "cached_keys: an empty seed takes the column's keys");
 }
 
 // A DICTIONARY32 column of strings is compressed by a `dictionary` root as it is encoded, nulls,
@@ -1752,6 +1985,11 @@ int main()
     {"alp_rd_f64", test_alp_rd_f64},
     {"dictionary", test_dictionary},
     {"dictionary_lowcard", test_dictionary_lowcard},
+    {"dictionary_name_keys", test_dictionary_name_keys},
+    {"dictionary_cached_keys_hits", test_dictionary_cached_keys_hits},
+    {"dictionary_cached_keys_misses", test_dictionary_cached_keys_misses},
+    {"dictionary_cached_keys_overflow", test_dictionary_cached_keys_overflow},
+    {"dictionary_cached_keys_shapes", test_dictionary_cached_keys_shapes},
     {"dictionary32_column", test_dictionary32_column},
     {"dictionary_key_width_hint", test_dictionary_key_width_hint},
     {"multi_column", test_multi_column},

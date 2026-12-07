@@ -519,8 +519,13 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
   PlanNode const& node    = tree.nodes[n];
   ValueId const input_val = node.input_sources[0];
   std::string const path  = path_for_value(tree, input_val);
-  auto compressor =
-    make_compressor(node.attrs.dictionary_lowcard ? std::string(kDictionaryLowcardName) : node.op);
+  std::unique_ptr<compressor> compressor;
+  if (node.op == "dictionary") {
+    compressor = std::make_unique<dictionary_compressor>(node.attrs.dictionary_lowcard,
+                                                         node.attrs.dictionary_keys);
+  } else {
+    compressor = make_compressor(node.op);
+  }
   if (!compressor) {
     set_error("unknown compressor '" + node.op + "'");
     return;
