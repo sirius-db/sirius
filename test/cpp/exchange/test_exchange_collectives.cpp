@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -448,6 +449,61 @@ std::vector<std::int64_t> sequence(std::int64_t first, std::int64_t step, int co
     keys[i] = first + step * i;
   }
   return keys;
+}
+
+/// Hands @p take each task input of @p source until every sender has ended. Fails when that takes
+/// more than 30 s, naming @p worker: a lost end would otherwise poll for ever.
+template <typename Take>
+void drain(sirius::op::sirius_physical_exchange_source& source, worker_t worker, Take take)
+{
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+  while (!source.all_ports_empty()) {
+    auto data = source.get_next_task_input_data();
+    if (!data) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        FAIL("worker " << worker << "'s exchange source has not ended within 30 s");
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      continue;
+    }
+    take(*data);
+  }
+}
+
+/// What one SORT_PARTITION range was sent: its rows, and its least and greatest key.
+struct sort_range_rows {
+  std::size_t rows = 0;
+  std::int64_t low = std::numeric_limits<std::int64_t>::max();
+  std::int64_t top = std::numeric_limits<std::int64_t>::min();
+};
+
+/// As worker @p worker's SORT_PARTITION does: cuts every batch @p source receives at @p sample's
+/// boundaries. Returns what each of the worker's ranges holds.
+std::vector<sort_range_rows> partition_received(sirius_physical_sort_sample& sample,
+                                                sirius::op::sirius_physical_exchange_source& source,
+                                                worker_t worker)
+{
+  sirius::op::sirius_physical_sort_partition partition(
+    key_types(), sirius::op::copy_orders(sample.orders), {}, 60'000);
+  partition.set_sample_op(&sample);
+  std::vector<sort_range_rows> ranges(sample.get_num_partitions());
+  drain(source, worker, [&](auto& data) {
+    auto cut            = partition.execute(data, utils::default_stream());
+    auto const& slices  = dynamic_cast<sirius::op::sort_partition_output const&>(*cut);
+    auto const& batches = slices.get_data_batches();
+    REQUIRE(batches.size() == slices.partitions.size());
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+      auto const keys = keys_of(*batches[i]);
+      REQUIRE(!keys.empty());
+      CHECK(std::is_sorted(keys.begin(), keys.end()));
+      REQUIRE(slices.partitions[i] < ranges.size());
+      auto& into = ranges[slices.partitions[i]];
+      into.rows += keys.size();
+      into.low = std::min(into.low, keys.front());
+      into.top = std::max(into.top, keys.back());
+    }
+  });
+  return ranges;
 }
 
 }  // namespace
@@ -1703,38 +1759,9 @@ TEST_CASE("a distributed sort cuts a key with many rows across workers and their
   });
 
   // Each worker's SORT_PARTITION cuts what the exchange sent it.
-  struct range {
-    std::size_t rows = 0;
-    std::int64_t low = std::numeric_limits<std::int64_t>::max();
-    std::int64_t top = std::numeric_limits<std::int64_t>::min();
-  };
-  std::vector<std::vector<range>> ranges(world);
+  std::vector<std::vector<sort_range_rows>> ranges(world);
   for (worker_t r = 0; r < world; ++r) {
-    sirius::op::sirius_physical_sort_partition partition(
-      key_types(), sirius::op::copy_orders(samples[r]->orders), {}, 60'000);
-    partition.set_sample_op(samples[r].get());
-    ranges[r].resize(samples[r]->get_num_partitions());
-    while (!sources[r]->all_ports_empty()) {
-      auto data = sources[r]->get_next_task_input_data();
-      if (!data) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{1});
-        continue;
-      }
-      auto cut            = partition.execute(*data, utils::default_stream());
-      auto const& slices  = dynamic_cast<sirius::op::sort_partition_output const&>(*cut);
-      auto const& batches = slices.get_data_batches();
-      REQUIRE(batches.size() == slices.partitions.size());
-      for (std::size_t i = 0; i < batches.size(); ++i) {
-        auto const keys = keys_of(*batches[i]);
-        REQUIRE(!keys.empty());
-        CHECK(std::is_sorted(keys.begin(), keys.end()));
-        REQUIRE(slices.partitions[i] < ranges[r].size());
-        auto& into = ranges[r][slices.partitions[i]];
-        into.rows += keys.size();
-        into.low = std::min(into.low, keys.front());
-        into.top = std::max(into.top, keys.back());
-      }
-    }
+    ranges[r] = partition_received(*samples[r], *sources[r], r);
   }
 
   // No row is lost, and the ranges are in key order on each worker and from worker 0 to worker 1.
@@ -1772,7 +1799,13 @@ TEST_CASE("a distributed sort cuts a key with many rows across workers and their
     return;
   }
 
-  // The heavy key is cut between the workers: each receives half of all rows.
+  // The heavy key is cut between the workers: each receives half of all rows, to the row. That
+  // holds for this fixture: a worker's 20,000 key rows are 160,000 bytes of the 1 MiB sample
+  // target, so its summary is 156 of the 1,024 summary rows, 78 of them the heavy key. The global
+  // sample of 312 rows has the heavy key on rows 78 to 233 and the exchange's boundary on row 156:
+  // the fraction is 78 / 156 = 1/2, and half of a batch's 10,000 heavy rows is a whole number
+  // whatever the batch's rounding offset. A fixture with another summary size has another
+  // fraction: expect the rows that fraction gives, and allow one row per batch for the rounding.
   CHECK(received[0] == static_cast<std::size_t>(2 * rows));
   CHECK(received[1] == static_cast<std::size_t>(2 * rows));
   for (worker_t r = 0; r < world; ++r) {
@@ -1805,5 +1838,201 @@ TEST_CASE("a distributed sort cuts a key with many rows across workers and their
       CHECK(in.rows <= share * 3 / 2);
       CHECK(in.rows >= share / 2);
     }
+  }
+}
+
+TEST_CASE("a distributed sort cuts a key that spans both exchange boundaries of three workers",
+          "[exchange][collectives]")
+{
+  worker_t const world = 3;
+  workers c(world);
+  // Every worker has 19,200 rows, and one key holds two thirds of them all: the second half of
+  // worker 0's rows, after distinct keys below it; all of worker 1's; the first half of worker
+  // 2's, before distinct keys above it.
+  constexpr int rows           = 19'200;
+  constexpr std::int64_t heavy = 1'000'000;
+  std::vector<std::vector<std::shared_ptr<cucascade::data_batch>>> inputs(world);
+  {
+    auto below = sequence(0, 1, rows / 2);
+    below.insert(below.end(), rows / 2, heavy);
+    std::vector<std::int64_t> above(rows / 2, heavy);
+    auto const higher = sequence(heavy + 1, 1, rows / 2);
+    above.insert(above.end(), higher.begin(), higher.end());
+    inputs[0] = {batch_of(below)};
+    inputs[1] = {batch_of(std::vector<std::int64_t>(rows, heavy))};
+    inputs[2] = {batch_of(above)};
+  }
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_source>> sources;
+  for (worker_t r = 0; r < world; ++r) {
+    sources.push_back(std::make_unique<sirius::op::sirius_physical_exchange_source>(
+      key_types(), 0, c.all[r].service, 37, std::set<worker_t>{0, 1, 2}, false));
+  }
+  exchange_spec spec;
+  spec.routing         = exchange_spec::mode::range;
+  spec.key_columns     = {0};
+  spec.column_order    = {cudf::order::ASCENDING};
+  spec.null_precedence = {cudf::null_order::BEFORE};
+
+  // The sinks before the samples, whose hooks hand them the exchange's boundaries.
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks(world);
+  std::vector<std::unique_ptr<sirius_physical_sort_sample>> samples(world);
+  on_every_worker(world, [&](worker_t r) {
+    sinks[r] = std::make_unique<sirius::op::sirius_physical_exchange_sink>(
+      key_types(), 0, c.all[r].service, 37, spec);
+    samples[r] = make_local_sample();
+    samples[r]->set_split_equal_keys(true);
+    sirius::planner::install_sort_boundaries(
+      *samples[r], *sinks[r], c.all[r].service, 38, *env().gpu);
+    hand_over(*samples[r], inputs[r]);
+    make_boundaries(*samples[r]);
+    pipelineable_operator_data data{inputs[r]};
+    auto out    = samples[r]->execute(data, utils::default_stream());
+    auto routed = sinks[r]->execute(*out, utils::default_stream());
+    sinks[r]->sink(*routed, utils::default_stream());
+    sinks[r]->finalize_operator();
+  });
+
+  // Each worker's SORT_PARTITION cuts what the exchange sent it. The ranges are in key order on
+  // each worker and from one worker to the next.
+  std::vector<std::vector<sort_range_rows>> ranges(world);
+  std::vector<std::size_t> received(world, 0);
+  std::optional<std::int64_t> previous_top;
+  for (worker_t r = 0; r < world; ++r) {
+    ranges[r] = partition_received(*samples[r], *sources[r], r);
+    for (auto const& in : ranges[r]) {
+      received[r] += in.rows;
+      if (in.rows == 0) { continue; }
+      if (previous_top) { CHECK(in.low >= *previous_top); }
+      previous_top = in.top;
+    }
+  }
+
+  // Both of the exchange's boundaries fall on the heavy key, and every worker receives a third of
+  // all rows, to the row. That holds for this fixture: a worker's 19,200 key rows are 153,600
+  // bytes of the 1 MiB sample target, so its summary is 150 of the 1,024 summary rows, one key
+  // row in 128. The global sample of 450 rows has 75 rows below the heavy key, 300 on it and 75
+  // above, and the boundaries on rows 150 and 300: their fractions are 1/4 and 3/4. A batch holds
+  // 9,600 or 19,200 heavy rows, so each cut is a whole number whatever the batch's rounding
+  // offset.
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    CHECK(received[r] == static_cast<std::size_t>(rows));
+  }
+
+  // Worker 1's range starts and ends inside the heavy key: it holds no other key, in several
+  // ranges of its own.
+  auto const& middle = ranges[1];
+  REQUIRE(middle.size() >= 3);
+  for (auto const& in : middle) {
+    REQUIRE(in.rows > 0);
+    CHECK(in.low == heavy);
+    CHECK(in.top == heavy);
+  }
+  auto const& fractions = samples[1]->get_equal_key_fractions();
+  REQUIRE(fractions.size() == middle.size() - 1);
+  auto const bounds = keys_of(samples[1]->get_partition_boundaries());
+  REQUIRE(bounds.size() == fractions.size());
+  CHECK(std::all_of(bounds.begin(), bounds.end(), [](std::int64_t b) { return b == heavy; }));
+  // Its fractions count only the 150 rows of the global sample in its own range, rows 150 to 299,
+  // so they rise evenly from 0 to 1. Counted over all 300 rows of the key they would stay between
+  // 1/4 and 3/4, and the first and the last range would each take over a quarter of the rows.
+  double previous = 0;
+  for (std::size_t p = 0; p < middle.size(); ++p) {
+    CAPTURE(p);
+    auto const upto = p + 1 < middle.size() ? fractions[p] : 1.0;
+    auto const step = upto - previous;
+    CHECK(step * static_cast<double>(middle.size()) > 0.5);
+    CHECK(step * static_cast<double>(middle.size()) < 1.5);
+    // Worker 1 receives 4,800, 9,600 and 4,800 rows from the three workers. Each is a multiple
+    // of its range's 150 sample rows, so each cut is again a whole number.
+    CHECK(middle[p].rows == static_cast<std::size_t>(std::llround(step * rows)));
+    previous = upto;
+  }
+}
+
+TEST_CASE("a range exchange cuts a key evenly when the sample has fewer rows than workers",
+          "[exchange][collectives]")
+{
+  worker_t const world = 4;
+  workers c(world);
+  constexpr int rows         = 40'000;
+  constexpr std::int64_t key = 7;
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_source>> sources;
+  for (worker_t r = 0; r < world; ++r) {
+    sources.push_back(std::make_unique<sirius::op::sirius_physical_exchange_source>(
+      key_types(), 0, c.all[r].service, 39, std::set<worker_t>{0, 1, 2, 3}, false));
+  }
+  exchange_spec spec;
+  spec.routing         = exchange_spec::mode::range;
+  spec.key_columns     = {0};
+  spec.column_order    = {cudf::order::ASCENDING};
+  spec.null_precedence = {cudf::null_order::BEFORE};
+
+  // The sinks and what the hooks hand them before the hooks, which call into them.
+  std::vector<std::vector<std::int64_t>> boundaries(world);
+  std::vector<std::vector<double>> fractions(world);
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks;
+  for (worker_t r = 0; r < world; ++r) {
+    sinks.push_back(std::make_unique<sirius::op::sirius_physical_exchange_sink>(
+      key_types(), 0, c.all[r].service, 39, spec));
+  }
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      40,
+      *env().gpu,
+      spec.column_order,
+      spec.null_precedence,
+      [&, r](std::shared_ptr<cudf::table const> made, std::vector<double> cut) {
+        boundaries[r] = keys_of(*made);
+        fractions[r]  = cut;
+        sinks[r]->set_range_boundaries(std::move(made), std::move(cut));
+      }));
+  }
+
+  // Worker 0's whole sample is one key row, which stands for its 40,000 rows of that key. The
+  // other workers have no input and still take part.
+  auto const sample = keys_table(key, 1, 1);
+  hooks[0]->share({sample->view(), sizeof(std::int64_t), 1 << 20, 1, {}, true},
+                  utils::default_stream());
+  for (worker_t r = 1; r < world; ++r) {
+    hooks[r]->share({{}, 0, 1 << 20, 1, {}, true}, utils::default_stream());
+  }
+  wait_until([&] {
+    return std::all_of(hooks.begin(), hooks.end(), [](auto const& hook) { return hook->ready(); });
+  });
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    static_cast<void>(hooks[r]->make(utils::default_stream()));
+    // The exchange's three boundaries are that one row. Their ranks, a quarter, a half and three
+    // quarters of the way through it, are what tells them apart.
+    CHECK(boundaries[r] == std::vector<std::int64_t>{key, key, key});
+    CHECK(fractions[r] == std::vector<double>{0.25, 0.5, 0.75});
+  }
+
+  // Worker 0 routes its batch, and every worker ends its stream.
+  {
+    std::vector<std::shared_ptr<cucascade::data_batch>> const input{
+      batch_of(std::vector<std::int64_t>(rows, key))};
+    pipelineable_operator_data data{input};
+    auto routed = sinks[0]->execute(data, utils::default_stream());
+    sinks[0]->sink(*routed, utils::default_stream());
+  }
+  for (auto& sink : sinks) {
+    sink->finalize_operator();
+  }
+
+  // Every worker receives a quarter of the rows. With each fraction taken at the row its boundary
+  // was picked from, all three were 0 and worker 3 received all 40,000.
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    std::size_t received = 0;
+    drain(*sources[r], r, [&](auto& data) {
+      for (auto const& batch : dynamic_cast<pipelineable_operator_data&>(data).get_data_batches()) {
+        received += keys_of(*batch).size();
+      }
+    });
+    CHECK(received == static_cast<std::size_t>(rows) / world);
   }
 }
