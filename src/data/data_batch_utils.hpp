@@ -227,6 +227,18 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch(
     telemetry::quent_data_batch_probe::create(telemetry_info, batch_id));
 }
 
+/// Deep-copy partition data with the space allocator and remember its independently owned
+/// fixed-width buffers until the batch is converted or replaced. The provenance is independent
+/// of telemetry and applies only to this representation of the batch.
+[[nodiscard]] std::shared_ptr<cucascade::data_batch> copy_partition_data_batch(
+  cudf::table_view const& view,
+  cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream,
+  telemetry::batch_telemetry_info const& telemetry);
+
+/// Call while holding a batch accessor.
+[[nodiscard]] bool has_tracked_partition_buffers(cucascade::data_batch const& batch);
+
 /**
  * @brief Create a shared_ptr<data_batch> that owns a cudf::table_view via a type-erased owner.
  *

@@ -278,12 +278,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   auto sliced_partition_views = cudf::slice(partition_result.first->view(), slice_indices, stream);
   for (int i = 0; i < num_partitions; ++i) {
     // Drop any appended cast columns from the output.
-    auto output_partition =
-      std::make_unique<cudf::table>(sliced_partition_views[i].select(orig_col_indices),
-                                    stream,
-                                    memory_space.get_default_allocator());
-    output_batches.push_back(
-      make_data_batch(std::move(output_partition), memory_space, stream, telemetry_info));
+    output_batches.push_back(copy_partition_data_batch(
+      sliced_partition_views[i].select(orig_col_indices), memory_space, stream, telemetry_info));
   }
 
   return output_batches;

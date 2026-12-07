@@ -54,6 +54,8 @@ struct reservation_size_info {
   /// The input excludes the task from the pipeline's memory history
   /// (operator_data::exclude_from_memory_history): no estimate is read from it, no peak written.
   bool exclude_from_history = false;
+  /// The input provides a deterministic bound. Retry recomputes it from the checkpoint.
+  bool exact_processing_estimate = false;
 };
 
 /**

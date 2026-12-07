@@ -177,7 +177,8 @@ class convertible_gpu_pipeline_task : public convertible_data {
       }
 
       // convert() re-applies the rule under the exclusive lock, since the batch may have moved.
-      sirius::convertible_data_batch batch_converter(batch, _source_space);
+      sirius::convertible_data_batch batch_converter(
+        batch, _source_space, operator_data->allow_compressed_spill());
       auto result = batch_converter.convert(target_spaces, stream, res_mgr, blocking);
       if (result) {
         any_converted = true;

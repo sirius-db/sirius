@@ -368,6 +368,11 @@ std::unique_ptr<op::operator_data> run_one_operator(
 std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_input(
   const cucascade::memory::memory_space* target_space) const
 {
+  if (_input_data) {
+    if (auto estimate = _input_data->materialization_memory_estimate(target_space)) {
+      return *estimate;
+    }
+  }
   // Peak device memory while making one representation GPU-resident.
   auto peak_materialization_bytes = [](const cucascade::idata_representation* data) {
     return sirius::peak_materialization_bytes(data);
@@ -586,8 +591,11 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       size_t reservation_bytes =
         _local_state->cast<gpu_pipeline_task_local_state>().get_reservation_bytes();
       auto const live_allocated_bytes = _allocator ? _allocator->get_allocated_bytes(stream) : 0;
-      local_state.update_retry_reservation_floor_after_oom(
-        reservation_bytes, live_allocated_bytes, retry_requested_bytes);
+      if (!local_state.get_reservation_size_info()->exact_processing_estimate ||
+          !operator_input_output_data->processing_peak_memory_estimate()) {
+        local_state.update_retry_reservation_floor_after_oom(
+          reservation_bytes, live_allocated_bytes, retry_requested_bytes);
+      }
       SIRIUS_LOG_WARN(
         "Pipeline {}: OOM at operator {} (id={}, index {}/{}), "
         "requested {} bytes ({:.2f} MB), global usage {} bytes ({:.2f} MB), "
@@ -800,8 +808,10 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       retry_requested_bytes = cc_oom->requested_bytes;
     }
     auto const live_allocated_bytes = allocator->get_allocated_bytes(stream);
-    local_state.update_retry_reservation_floor_after_oom(
-      reservation_bytes, live_allocated_bytes, retry_requested_bytes);
+    if (!local_state.get_reservation_size_info()->exact_processing_estimate) {
+      local_state.update_retry_reservation_floor_after_oom(
+        reservation_bytes, live_allocated_bytes, retry_requested_bytes);
+    }
     const auto& res_info      = local_state.get_reservation_size_info();
     auto bytes_to_materialize = res_info->bytes_to_materialize_input;
     auto input_basis          = res_info->input_basis;
@@ -974,10 +984,12 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   auto& gs                         = _global_state->cast<gpu_pipeline_task_global_state>();
   std::size_t input_basis          = ls.get_task_consumption_basis();
   std::size_t bytes_to_materialize = ls.get_estimated_bytes_to_materialize_input(target_space);
-  // An input that excludes its task from the history is sized by the operators each time.
+  // Inputs outside the history use their own estimate or the operators' cold-start estimate.
   const bool exclude_from_history = ls._input_data && ls._input_data->exclude_from_memory_history();
+  auto const processing_peak =
+    ls._input_data ? ls._input_data->processing_peak_memory_estimate(target_space) : std::nullopt;
   std::optional<std::size_t> peak_opt;
-  if (!exclude_from_history) {
+  if (!exclude_from_history && !processing_peak.has_value()) {
     peak_opt = gs.get_memory_history().estimate_peak_memory(input_basis);
   }
   const auto input_type =
@@ -1021,10 +1033,9 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   info.had_history                = peak_opt.has_value();
   info.exclude_from_history       = exclude_from_history;
 
-  auto const processing_peak =
-    ls._input_data ? ls._input_data->processing_peak_memory_estimate() : std::nullopt;
   if (processing_peak.has_value()) {
     info.peak_memory_estimate = *processing_peak;
+    info.exact_processing_estimate = true;
   } else if (peak_opt.has_value()) {
     info.peak_memory_estimate = *peak_opt;
     // pipeline_memory_history may estimate below the current fresh batch's known decode working

@@ -18,16 +18,18 @@
 
 #include "cuda/device_health.hpp"
 #include "data/data_batch_utils.hpp"
-#include "memory/runtime_stream_pool.hpp"
+#include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/aligned.hpp>
-#include <rmm/cuda_device.hpp>
+#include <rmm/error.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
 
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
@@ -35,6 +37,7 @@
 #include <cstddef>
 #include <iterator>
 #include <limits>
+#include <new>
 
 namespace sirius {
 namespace op {
@@ -44,17 +47,22 @@ using batch_ptr = std::shared_ptr<cucascade::data_batch>;
 using columns   = std::vector<std::unique_ptr<cudf::column>>;
 using cucascade::gpu_table_representation;
 using cucascade::memory::memory_space;
-using cucascade::memory::reservation_aware_resource_adaptor;
+using memory_manager = memory::sirius_memory_reservation_manager;
 
 struct concat_column {
   cudf::data_type type;
-  std::size_t width;
+  std::size_t element_bytes;
 };
 
 struct concat_layout {
-  cudf::size_type rows;
+  memory_space const* space = nullptr;
+  cudf::size_type rows      = 0;
+  std::vector<cudf::size_type> source_rows;
   std::vector<concat_column> columns;
 };
+
+std::size_t aligned_column_bytes(cudf::size_type rows, concat_column const& column)
+{ return rmm::align_up(rows * column.element_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT); }
 
 /// One task's checkpoint. The original batch slots carry the unconsumed suffixes.
 /// Once there is progress to retry, the last slot holds all completed output columns.
@@ -65,35 +73,74 @@ class column_concat_input final : public partitioned_operator_data {
                       partition_placement const& placement,
                       concat_layout layout)
     : partitioned_operator_data(std::move(batches), partition_idx, placement),
-      _source_count(get_data_batches().size()),
       _layout(std::move(layout))
-  {
-  }
+  { set_preferred_device_id(_layout.space->get_device_id()); }
 
   bool exclude_from_memory_history() const noexcept override { return true; }
+  bool allow_compressed_spill() const noexcept override { return false; }
 
-  std::optional<std::size_t> processing_peak_memory_estimate() const override
+  std::optional<std::size_t> processing_peak_memory_estimate(
+    memory_space const* target_space) const override
   {
+    if (!matches_target(target_space)) { return std::nullopt; }
     // Every column performs one destination allocation. Each source buffer uses the same tracker
     // and the sum of its aligned frees is at least the destination's aligned allocation.
     // Completed output is already in the task's batches, including on a spill/reload.
     std::size_t peak = 0;
     for (auto c = _next_column; c < _layout.columns.size(); ++c) {
-      peak = std::max(
-        peak,
-        rmm::align_up(_layout.rows * _layout.columns[c].width, rmm::CUDA_ALLOCATION_ALIGNMENT));
+      peak = std::max(peak, aligned_column_bytes(_layout.rows, _layout.columns[c]));
     }
     return peak;
   }
+
+  std::optional<std::size_t> materialization_memory_estimate(
+    memory_space const* target_space) const override;
+
+  void prepare_for_processing(memory_space const* target_space, ::cuda::stream_ref stream) override
+  {
+    _progressive = matches_target(target_space);
+    if (!_progressive && _next_column != 0) {
+      throw std::logic_error("CONCAT checkpoint must resume in its original GPU memory space");
+    }
+    partitioned_operator_data::prepare_for_processing(target_space ? target_space : _layout.space,
+                                                      stream);
+  }
+
+  bool progressive() const noexcept { return _progressive; }
 
   batch_ptr concatenate(::cuda::stream_ref stream,
                         telemetry::batch_telemetry_info const& telemetry) const;
 
  private:
-  std::size_t _source_count;
+  bool matches_target(memory_space const* target_space) const noexcept
+  { return target_space == nullptr || target_space == _layout.space; }
+
   concat_layout _layout;
   mutable std::size_t _next_column = 0;
+  bool _progressive                = false;
 };
+
+std::optional<std::size_t> column_concat_input::materialization_memory_estimate(
+  memory_space const* target_space) const
+{
+  if (!matches_target(target_space)) { return std::nullopt; }
+  auto const& batches = get_data_batches();
+  std::size_t bytes   = 0;
+  for (std::size_t b = 0; b < batches.size(); ++b) {
+    auto const ro = batches[b]->to_read_only();
+    if (ro.get_memory_space() == _layout.space) { continue; }
+    // Queued downgrade uses the raw HOST/DISK layouts. The converters allocate one buffer per
+    // column, irrespective of the packing/alignment of the offsets in the spilled representation.
+    bool const prefix = b == _layout.source_rows.size();
+    auto const rows   = prefix ? _layout.rows : _layout.source_rows[b];
+    auto const first  = prefix ? 0 : _next_column;
+    auto const last   = prefix ? _next_column : _layout.columns.size();
+    for (auto c = first; c < last; ++c) {
+      bytes = memory::saturating_add(bytes, aligned_column_bytes(rows, _layout.columns[c]));
+    }
+  }
+  return bytes;
+}
 
 // No destination null mask or cuDF scratch allocation is needed on this path.
 bool supported_column(cudf::column_view const& column)
@@ -102,99 +149,99 @@ bool supported_column(cudf::column_view const& column)
          column.num_children() == 0;
 }
 
-bool uses_tracker(rmm::device_buffer& buffer, reservation_aware_resource_adaptor const& allocator)
+bool supported_space(memory_space const& space)
 {
-  if (buffer.capacity() == 0) { return true; }
-  auto resource = buffer.memory_resource();
-  auto* tracker = ::cuda::mr::resource_cast<reservation_aware_resource_adaptor>(&resource);
-  // The adaptor's equality operator compares its upstream resources. Allocators backed by
-  // the same pool can still have separate trackers, so check the shared implementation.
-  return tracker && &tracker->get() == &allocator.get();
+  if (memory_manager::gpu_allocation_tracking_scope(space) !=
+      memory_manager::allocation_tracking_scope::PER_THREAD) {
+    return false;
+  }
+  auto const* allocator = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  auto upstream         = allocator->get_upstream_resource();
+  return ::cuda::mr::resource_cast<rmm::mr::cuda_async_memory_resource>(&upstream) != nullptr;
 }
 
-// The source batch has already been removed from the repository. All borrows must be acquired
-// before touching any representation, so a refusal leaves every source intact.
+// Inspection never submits CUDA work or changes the batch's representation or writer event.
 std::optional<concat_layout> inspect_owned_concat_inputs(std::vector<batch_ptr> const& batches,
                                                          std::optional<int> partition_device)
 {
-  std::vector<cucascade::mutable_data_batch> owners;
-  owners.reserve(batches.size());
-  memory_space* space = nullptr;
-  std::vector<concat_column> schema;
-  std::size_t rows         = 0;
+  concat_layout layout;
+  layout.source_rows.reserve(batches.size());
   constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
   for (auto const& batch : batches) {
     if (batch.use_count() != 1 || batch->get_subscriber_count() != 0) { return std::nullopt; }
-    auto owner = batch->try_to_mutable();
-    if (!owner || batch.use_count() != 2) { return std::nullopt; }
-    auto* gpu = dynamic_cast<gpu_table_representation*>(owner->get_data());
-    if (!gpu || !gpu->owns_table() || !gpu->get_writer_event()) { return std::nullopt; }
-    auto* current_space = owner->get_memory_space();
-    if ((space && current_space != space) ||
+    auto owner = batch->try_to_read_only();
+    if (!owner || batch.use_count() != 2 || !has_tracked_partition_buffers(*batch)) {
+      return std::nullopt;
+    }
+    auto const* gpu = dynamic_cast<gpu_table_representation const*>(owner->get_data());
+    if (!gpu || !gpu->owns_table() || gpu->get_writer_event() == nullptr) { return std::nullopt; }
+    auto const* current_space = owner->get_memory_space();
+    if ((layout.space && current_space != layout.space) ||
         (partition_device && current_space->get_device_id() != *partition_device)) {
       return std::nullopt;
     }
 
     auto const view = gpu->get_table_view();
     if (view.num_columns() == 0 || view.num_rows() == 0 ||
-        static_cast<std::size_t>(view.num_rows()) > row_limit - rows) {
+        static_cast<std::size_t>(view.num_rows()) > row_limit - layout.rows) {
       return std::nullopt;
     }
-    if (owners.empty()) {
-      space = current_space;
-      schema.reserve(view.num_columns());
+    if (layout.source_rows.empty()) {
+      if (!supported_space(*current_space)) { return std::nullopt; }
+      layout.space = current_space;
+      layout.columns.reserve(view.num_columns());
       for (auto const& column : view) {
         if (!supported_column(column)) { return std::nullopt; }
-        schema.push_back({column.type(), cudf::size_of(column.type())});
+        layout.columns.push_back({column.type(), cudf::size_of(column.type())});
       }
     } else {
-      if (view.num_columns() != static_cast<cudf::size_type>(schema.size())) {
+      if (view.num_columns() != static_cast<cudf::size_type>(layout.columns.size())) {
         return std::nullopt;
       }
       for (cudf::size_type c = 0; c < view.num_columns(); ++c) {
         auto const column = view.column(c);
-        if (!supported_column(column) || column.type() != schema[c].type) { return std::nullopt; }
+        if (!supported_column(column) || column.type() != layout.columns[c].type) {
+          return std::nullopt;
+        }
       }
     }
-    rows += view.num_rows();
-    owners.push_back(std::move(*owner));
+    layout.rows += view.num_rows();
+    layout.source_rows.push_back(view.num_rows());
   }
 
-  // An owned table says nothing about which allocator produced its columns. Verify that the
-  // buffers will credit this memory space's tracker before admitting the smaller reservation.
-  // cuDF exposes the actual buffer resource only after release. These moves do not allocate
-  // device memory or discard any input, and a replacement writer event preserves stream lineage.
-  rmm::cuda_set_device_raii const device{rmm::cuda_device_id{space->get_device_id()}};
-  auto lease            = memory::runtime_stream_pool::acquire(*space);
-  auto stream           = lease.get();
-  auto const& allocator = *space->get_memory_resource_of<cucascade::memory::Tier::GPU>();
-  for (auto& owner : owners) {
-    auto& gpu    = owner.get_data()->cast<gpu_table_representation>();
-    auto data    = gpu.release_table(stream)->release();
-    bool tracked = true;
-    for (auto& column : data) {
-      auto const type = column->type();
-      auto const size = column->size();
-      auto buffers    = column->release();
-      tracked         = tracked && uses_tracker(*buffers.data, allocator) &&
-                        buffers.data->size() >= size * cudf::size_of(type) &&
-                        uses_tracker(*buffers.null_mask, allocator);
-      column          = std::make_unique<cudf::column>(
-        type, size, std::move(*buffers.data), std::move(*buffers.null_mask), 0);
-    }
-    owner.set_data(gpu_table_representation::make_written_on(
-      std::make_unique<cudf::table>(std::move(data)), *space, stream));
-    if (!tracked) { return std::nullopt; }
-  }
-  return concat_layout{static_cast<cudf::size_type>(rows), std::move(schema)};
+  return layout;
 }
 
-void wait_for_concat_reads(::cuda::stream_ref stream)
+void check_concat_cuda(cudaError_t status)
 {
-  auto const status = cudaStreamSynchronize(stream.get());
   check_cuda_health(status);
   CUDF_CUDA_TRY(status);
 }
+
+// Allocate the representation, owning table and writer event while all inputs are still intact.
+// The table shell is filled only after a checked stream join, so the earlier event is sufficient
+// when the representation becomes visible to another worker.
+struct concat_checkpoint_table {
+  concat_checkpoint_table(memory_space& space, ::cuda::stream_ref stream)
+  {
+    auto owned     = std::make_unique<cudf::table>();
+    table          = owned.get();
+    representation = gpu_table_representation::make_written_on(std::move(owned), space, stream);
+  }
+
+  void install(cucascade::mutable_data_batch& owner, columns data)
+  {
+    // The vector already owns every validated, equal-length column. cuDF's owning-table
+    // constructor takes the vector's storage, and the move into the preallocated shell is noexcept.
+    cudf::table complete(std::move(data));
+    std::destroy_at(table);
+    std::construct_at(table, std::move(complete));
+    owner.set_data(std::move(representation));
+  }
+
+  cudf::table* table;
+  std::unique_ptr<gpu_table_representation> representation;
+};
 
 batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
                                            telemetry::batch_telemetry_info const& telemetry) const
@@ -211,16 +258,38 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
   }
 
   // INVARIANT: gpu_pipeline_task::execute prepares all the batches on its reservation space.
-  auto& space      = *owners.front().get_memory_space();
-  auto allocator   = space.get_default_allocator();
-  auto const start = _next_column;
-  auto const width = _layout.columns.size();
+  auto& space             = *owners.front().get_memory_space();
+  auto const allocator    = space.get_default_allocator();
+  auto const start        = _next_column;
+  auto const column_count = _layout.columns.size();
+  auto const source_count = _layout.source_rows.size();
   std::vector<columns> sources;
-  sources.reserve(_source_count);
+  sources.reserve(source_count);
   columns output;
-  output.reserve(width);
+  output.reserve(column_count);
 
-  for (std::size_t b = 0; b < _source_count; ++b) {
+  // Stage all resources that may fail before releasing any table. The first retry slot is
+  // installed only after reaching a useful checkpoint.
+  std::vector<concat_checkpoint_table> suffix_checkpoints;
+  suffix_checkpoints.reserve(source_count);
+  for (std::size_t b = 0; b < source_count; ++b) {
+    suffix_checkpoints.emplace_back(space, stream);
+  }
+  concat_checkpoint_table prefix_checkpoint(space, stream);
+  batch_ptr prefix_batch;
+  if (start == 0) {
+    reserve_retry_batch();
+    auto empty = std::make_unique<gpu_table_representation>(
+      std::make_unique<cudf::table>(), space, ::cuda::stream_ref{cudaStream_t{nullptr}});
+    auto const id = get_next_batch_id();
+    prefix_batch  = cucascade::data_batch::make(
+      id, std::move(empty), telemetry::quent_data_batch_probe::create(telemetry, id));
+    owners.push_back(prefix_batch->to_mutable());
+  } else {
+    prefix_batch = batches.back();
+  }
+
+  for (std::size_t b = 0; b < source_count; ++b) {
     auto& gpu = owners[b].get_data()->cast<gpu_table_representation>();
     sources.push_back(gpu.release_table(stream)->release());
   }
@@ -230,61 +299,50 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
     std::move(prefix.begin(), prefix.end(), std::back_inserter(output));
   }
 
-  try {
-    for (; _next_column < width; ++_next_column) {
-      auto const current = _next_column - start;
-      auto const spec    = _layout.columns[_next_column];
-      rmm::device_buffer data(_layout.rows * spec.width, stream, allocator);
-      auto* destination = static_cast<std::byte*>(data.data());
-      for (auto const& source : sources) {
-        auto const view  = source[current]->view();
-        auto const bytes = view.size() * spec.width;
-        CUDF_CUDA_TRY(
-          cudaMemcpyAsync(destination, view.head(), bytes, cudaMemcpyDeviceToDevice, stream.get()));
-        destination += bytes;
+  for (; _next_column < column_count; ++_next_column) {
+    auto const current = _next_column - start;
+    auto const spec    = _layout.columns[_next_column];
+    std::unique_ptr<cudf::column> column;
+    try {
+      column = cudf::make_fixed_width_column(
+        spec.type, _layout.rows, cudf::mask_state::UNALLOCATED, stream, allocator);
+    } catch (rmm::out_of_memory const&) {
+      // A failed join must escape as a device failure, never queue an unsafe checkpoint.
+      check_concat_cuda(cudaStreamSynchronize(stream.get()));
+      for (std::size_t b = 0; b < source_count; ++b) {
+        auto& source = sources[b];
+        source.erase(source.begin(), source.begin() + current);
+        suffix_checkpoints[b].install(owners[b], std::move(source));
       }
-      output.push_back(std::make_unique<cudf::column>(
-        spec.type, _layout.rows, std::move(data), rmm::device_buffer{}, 0));
+      if (_next_column != 0) {
+        prefix_checkpoint.install(owners.back(), std::move(output));
+        if (start == 0) { append_retry_batch(std::move(prefix_batch)); }
+      }
+      throw;
+    }
+    auto* destination = static_cast<std::byte*>(column->mutable_view().head<void>());
+    for (auto const& source : sources) {
+      auto const view  = source[current]->view();
+      auto const bytes = view.size() * spec.element_bytes;
+      check_concat_cuda(
+        cudaMemcpyAsync(destination, view.head(), bytes, cudaMemcpyDeviceToDevice, stream.get()));
+      destination += bytes;
+    }
+    output.push_back(std::move(column));
 
-      // The destination is owned before releasing the sources. The release uses the same
-      // stream and tracker as the allocation, so the next column can reuse the true credit.
-      wait_for_concat_reads(stream);
-      for (auto& source : sources) {
-        source[current].reset();
-      }
+    // The CUDA async pool orders these frees after the copies on the same stream. Submission
+    // credits the same reservation tracker that will account for the next allocation.
+    for (auto& source : sources) {
+      source[current].reset();
     }
-  } catch (...) {
-    wait_for_concat_reads(stream);
-    auto const consumed = _next_column - start;
-    for (std::size_t b = 0; b < _source_count; ++b) {
-      auto& source = sources[b];
-      source.erase(source.begin(), source.begin() + consumed);
-      owners[b].set_data(gpu_table_representation::make_written_on(
-        std::make_unique<cudf::table>(std::move(source)), space, stream));
-    }
-    // The current column may have been constructed before a CUDA error. Retry only the
-    // prefix that reached its release point.
-    output.resize(_next_column);
-    if (_next_column != 0) {
-      auto prefix = std::make_unique<cudf::table>(std::move(output));
-      if (start == 0) {
-        append_retry_batch(make_data_batch(std::move(prefix), space, stream, telemetry));
-      } else {
-        owners.back().set_data(
-          gpu_table_representation::make_written_on(std::move(prefix), space, stream));
-      }
-    }
-    throw;
   }
 
-  // Leave valid wrappers for their retirement. A later operator can now consume a complete
-  // batch, and the executor never reschedules this consumed input after a successful return.
-  for (auto& owner : owners) {
-    owner.set_data(
-      gpu_table_representation::make_written_on(std::make_unique<cudf::table>(), space, stream));
+  check_concat_cuda(cudaStreamSynchronize(stream.get()));
+  for (std::size_t b = 0; b < source_count; ++b) {
+    suffix_checkpoints[b].install(owners[b], {});
   }
-  return make_data_batch(
-    std::make_unique<cudf::table>(std::move(output)), space, stream, telemetry);
+  prefix_checkpoint.install(owners.back(), std::move(output));
+  return prefix_batch;
 }
 
 }  // namespace
@@ -393,6 +451,9 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
 
   auto const port_ptr          = ports.begin()->second;
   bool const pipeline_finished = is_source_pipeline_finished();
+  auto const pipeline          = get_pipeline();
+  bool const standalone =
+    !pipeline || (pipeline->get_source().get() == this && pipeline->get_sink().get() == this);
 
   // Pull from the first partition where the group-forming policy releases a group.
   for (std::size_t i = 0; i < port_ptr->repo->num_partitions(); i++) {
@@ -401,18 +462,23 @@ std::unique_ptr<operator_data> sirius_physical_concat::get_next_task_input_data(
     auto const placement = this->placement();
     std::vector<std::shared_ptr<::cucascade::data_batch>> input_batch;
     input_batch.reserve(plan->size());
+    if (_unsunk_groups.size() <= i) { _unsunk_groups.resize(i + 1, 0); }
     _input_claimed = true;
     for (auto const batch_id : *plan) {
       input_batch.push_back(port_ptr->repo->pop_data_batch_by_id(batch_id, i));
     }
-    if (_unsunk_groups.size() <= i) { _unsunk_groups.resize(i + 1, 0); }
     ++_unsunk_groups[i];
     lg.unlock();
 
-    if (input_batch.size() > 1 && port_directive().empty()) {
-      if (auto layout = inspect_owned_concat_inputs(input_batch, placement->device_for(i))) {
-        return std::make_unique<column_concat_input>(
-          std::move(input_batch), i, *placement, std::move(*layout));
+    if (standalone && input_batch.size() > 1 && port_directive().empty()) {
+      try {
+        if (auto layout = inspect_owned_concat_inputs(input_batch, placement->device_for(i))) {
+          return std::make_unique<column_concat_input>(
+            std::move(input_batch), i, *placement, std::move(*layout));
+        }
+      } catch (std::bad_alloc const&) {
+        // Admission only reads the batches. Optional metadata or payload allocation failure
+        // leaves the original owners available for the eager task.
       }
     }
     // Preserve the existing partition placement for the downstream consumer.
@@ -438,7 +504,8 @@ std::unique_ptr<operator_data> sirius_physical_concat::execute(const operator_da
   }
   auto partition_idx   = *partition_idx_opt;
   auto const placement = this->placement();
-  if (auto const* owned = dynamic_cast<column_concat_input const*>(&input_data)) {
+  if (auto const* owned = dynamic_cast<column_concat_input const*>(&input_data);
+      owned && owned->progressive()) {
     std::vector<batch_ptr> output_batches;
     output_batches.reserve(1);
     output_batches.push_back(owned->concatenate(stream, batch_telemetry()));

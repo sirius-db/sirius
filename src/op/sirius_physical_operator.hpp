@@ -233,15 +233,21 @@ class operator_data {
    * @brief Whether a task on this data stays out of the pipeline's memory history.
    *
    * The history predicts a task's peak memory from the size of its input. A task whose peak is
-   * set by something else says true: its operators size it with
-   * no_history_peak_memory_estimate() each time it runs, and its peak is not recorded for the
-   * tasks that follow. Its output still counts toward the pipeline's totals.
+   * set by something else says true: the input's processing estimate or the operators'
+   * no_history_peak_memory_estimate() sizes it each time it runs. Its output still counts toward
+   * the pipeline's totals.
    */
   [[nodiscard]] virtual bool exclude_from_memory_history() const noexcept { return false; }
 
-  /// Additional GPU bytes needed by an input with a deterministic allocation schedule.
-  /// Input materialization is estimated and added separately by the executor.
-  [[nodiscard]] virtual std::optional<std::size_t> processing_peak_memory_estimate() const
+  /// Exact peak GPU bytes for all processing in this task on the given target, before adding
+  /// input materialization. Nullopt keeps the executor's history or per-operator estimate.
+  [[nodiscard]] virtual std::optional<std::size_t> processing_peak_memory_estimate(
+    const ::cucascade::memory::memory_space* = nullptr) const
+  { return std::nullopt; }
+
+  /// Optional target-specific estimate of GPU input materialization.
+  [[nodiscard]] virtual std::optional<std::size_t> materialization_memory_estimate(
+    const ::cucascade::memory::memory_space*) const
   { return std::nullopt; }
 
   /**
@@ -369,6 +375,9 @@ class pipelineable_operator_data : public operator_data {
     _read_only_data_batches = std::nullopt;
   }
 
+  /// A payload with an exact raw reload budget needs its queued inputs spilled uncompressed.
+  [[nodiscard]] virtual bool allow_compressed_spill() const noexcept { return true; }
+
   /**
    * @brief Lock all data batches for processing in the requested memory space.
    *
@@ -408,6 +417,9 @@ class pipelineable_operator_data : public operator_data {
   }
 
  protected:
+  /// Ensure publishing a new retry batch cannot reallocate the payload's batch slots.
+  void reserve_retry_batch() const { _data_batches.reserve(_data_batches.size() + 1); }
+
   /// Add spillable state for an operator retry. Only the running task may call this, after
   /// releasing all prepared locks. The next attempt acquires locks for the new batch as usual.
   void append_retry_batch(std::shared_ptr<::cucascade::data_batch> batch) const

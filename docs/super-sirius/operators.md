@@ -661,18 +661,17 @@ limit is rejected. Execution checks the actual prepared tables, including repres
 without row-count metadata. Input preparation and allocation failures use the standard
 partitioned task and executor OOM path.
 
-CONCAT copies one column at a time when a multi-batch group owns every input buffer, the
-types match across batches, and the columns are fixed-width without null masks. It checks
-that the buffers use the reservation allocator before requesting credit for their release.
-It waits for the copies, then frees that column's source buffers on the task stream. For
-resident inputs the extra reservation is the largest destination column, rounded to the GPU
-allocator's alignment. Groups involving shared batches, column views, nullable columns,
-strings, or dictionaries use the whole-table concatenate path.
+A group of multiple exclusively owned hash-PARTITION batches can concatenate one column
+at a time. The inputs must be resident in the same target GPU space, with matching unmasked
+fixed-width columns, recorded writers, and no port materialization directive. The partition
+producer's deep copy establishes buffer allocator ownership. This path requires per-thread
+reservation tracking and a CUDA async pool. Other groups use whole-table concatenation.
 
-After an allocation failure, the retry carries the completed output columns and the remaining
-source columns in ordinary spillable batches. The executor budgets input materialization
-separately from the largest remaining column. With per-stream tracking, a host converter that
-uploads on its own stream charges the upload to the GPU space outside the task's tracker.
+Copies and source-buffer frees are ordered on the task stream. The additional processing
+reservation equals the largest remaining destination column rounded to GPU allocator
+alignment. After a destination allocation failure, the retry keeps the completed prefix
+and each source's unconsumed suffix in ordinary batches. Those queued batches spill in raw
+HOST or DISK form. Reload adds the aligned GPU buffer sizes to the processing reservation.
 Only the complete output is published.
 
 ### `sirius_physical_passthrough_sink` — `PASSTHROUGH_SINK`

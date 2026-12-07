@@ -67,10 +67,14 @@ class convertible_data_batch : public convertible_data {
    *                     fail inside cuCascade ("stream belongs to CUDA device N but this
    *                     representation's memory lives on device M"). Leave null to allow
    *                     conversion from any space.
+   * @param allow_compressed_spill Whether this batch may be encoded during GPU spill.
    */
   explicit convertible_data_batch(std::shared_ptr<cucascade::data_batch> batch,
-                                  cucascade::memory::memory_space const* source_space = nullptr)
-    : _batch(std::move(batch)), _source_space(source_space)
+                                  cucascade::memory::memory_space const* source_space = nullptr,
+                                  bool allow_compressed_spill                         = true)
+    : _batch(std::move(batch)),
+      _source_space(source_space),
+      _allow_compressed_spill(allow_compressed_spill)
   {
   }
 
@@ -169,7 +173,8 @@ class convertible_data_batch : public convertible_data {
             converter_registry, *reservation, stream);
           break;
         case cucascade::memory::Tier::HOST:
-          if (try_spill_compressed<compressed_host_representation>(mut, *reservation, stream)) {
+          if (_allow_compressed_spill &&
+              try_spill_compressed<compressed_host_representation>(mut, *reservation, stream)) {
             break;
           }
           // A compressed batch has no raw host form to fall back to.
@@ -184,7 +189,8 @@ class convertible_data_batch : public convertible_data {
               converter_registry, *reservation, stream);
             break;
           }
-          if (try_spill_compressed<compressed_disk_representation>(mut, *reservation, stream)) {
+          if (_allow_compressed_spill &&
+              try_spill_compressed<compressed_disk_representation>(mut, *reservation, stream)) {
             break;
           }
           if (is_simpatico_compressed_representation(mut.get_data())) { continue; }
@@ -255,6 +261,7 @@ class convertible_data_batch : public convertible_data {
   std::shared_ptr<cucascade::data_batch> _batch;
   /// Non-owning; null converts the batch from any space.
   cucascade::memory::memory_space const* _source_space{nullptr};
+  bool _allow_compressed_spill;
 };
 
 /**
