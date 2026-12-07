@@ -259,18 +259,21 @@ sort_boundaries sample_all_gather_boundaries::boundaries_from(
     std::vector<double> exchange_fractions;
     std::vector<cudf::size_type> at(world - 1);
     if (split_equal_keys) {
-      // The exchange cuts inside the rows equal to a boundary, at the row the boundary was picked
-      // from. This worker's range of the global sample is then its equal share of it.
-      exchange_fractions =
-        sirius_physical_sort_sample::equal_key_fractions(global,
-                                                         0,
-                                                         total,
-                                                         world,
-                                                         exchange_boundaries->view(),
-                                                         column_order,
-                                                         null_precedence,
-                                                         stream,
-                                                         mr);
+      // The exchange cuts inside the rows equal to a boundary, at the boundary's exact rank in the
+      // global sample: a sample with fewer rows than workers gives several boundaries one row, and
+      // only their ranks tell them apart. This worker's range of the global sample is then its
+      // equal share of it, to within a row.
+      exchange_fractions = sirius_physical_sort_sample::equal_key_fractions(
+        global,
+        0,
+        total,
+        world,
+        exchange_boundaries->view(),
+        column_order,
+        null_precedence,
+        stream,
+        mr,
+        sirius_physical_sort_sample::boundary_rank::exact);
       for (std::size_t i = 1; i < world; ++i) {
         at[i - 1] = static_cast<cudf::size_type>(sirius_physical_sort_sample::evenly_spaced_row(
           0, static_cast<std::size_t>(total), i, world));

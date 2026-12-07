@@ -249,7 +249,8 @@ std::vector<double> sirius_physical_sort_sample::equal_key_fractions(
   std::vector<cudf::order> const& column_order,
   std::vector<cudf::null_order> const& null_precedence,
   ::cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref mr,
+  boundary_rank rank)
 {
   if (parts <= 1) { return {}; }
   if (static_cast<std::size_t>(boundaries.num_rows()) != parts - 1) {
@@ -280,7 +281,14 @@ std::vector<double> sirius_physical_sort_sample::equal_key_fractions(
     if (a > q || q >= b) {
       throw internal_exception("Sort sample boundary is outside its equal-key run");
     }
-    fractions[i - 1] = static_cast<double>(q - a) / static_cast<double>(b - a);
+    // How far into the picked row the exact rank lies: what the division that picked it dropped.
+    auto const scaled = static_cast<std::size_t>(rows) * i;
+    auto const within = rank == boundary_rank::exact && q == begin + scaled / parts
+                          ? static_cast<double>(scaled % parts) / static_cast<double>(parts)
+                          : 0.0;
+    // The rank is below b, so the fraction is below 1; rounding must not make it 1.
+    fractions[i - 1] = std::min((static_cast<double>(q - a) + within) / static_cast<double>(b - a),
+                                std::nextafter(1.0, 0.0));
   }
   return fractions;
 }

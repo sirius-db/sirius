@@ -289,8 +289,18 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
 
+  //! Where equal_key_fractions() takes a boundary to sit among the rows equal to it.
+  enum class boundary_rank {
+    //! At the row evenly_spaced() picked it from: rank i * rows / parts, rounded down.
+    picked_row,
+    //! At rank i * rows / parts itself, which may lie inside the picked row. Boundaries picked
+    //! from one row, as when there are fewer rows than parts, then still differ.
+    exact,
+  };
+
   //! For each of the @p boundaries evenly_spaced() picks with the same @p first, @p rows and
-  //! @p parts: how far through the rows equal to it the picked row sits, 0 for the first of them.
+  //! @p parts: how far through the rows equal to it the boundary sits, by @p rank. 0 at the first
+  //! of them, and always below 1.
   //! Only the rows of @p sorted in [first, first + rows) count: the rest belong to another
   //! process.
   static std::vector<double> equal_key_fractions(
@@ -302,7 +312,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
     std::vector<cudf::order> const& column_order,
     std::vector<cudf::null_order> const& null_precedence,
     ::cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr);
+    rmm::device_async_resource_ref mr,
+    boundary_rank rank = boundary_rank::picked_row);
 
  private:
   //! Evenly spaced boundaries for @p num_parts partitions from this operator's own sorted

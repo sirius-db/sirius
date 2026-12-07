@@ -55,7 +55,9 @@ namespace sirius::op {
  * When the request asks to split equal keys, every boundary comes with the fraction of the rows
  * equal to it that precede it, so a key with many rows is cut across the workers and across each
  * worker's partitions. A worker's range of the global sample is then its equal share of it, which
- * may start or end inside the rows of one key.
+ * may start or end inside the rows of one key. The exchange's fractions are taken at each
+ * boundary's exact rank in the global sample, so a sample with fewer rows than workers, whose
+ * boundaries are then one row several times over, still gives every worker an equal share.
  *
  * No thread waits for another worker: share() sends this worker's summary and returns, and the
  * summaries of the others are kept as they arrive. A query that fails on any worker fails the

@@ -329,10 +329,12 @@ It is used three ways:
   fraction of the rows equal to it that precede it in the global sample. The exchange sink sends
   that fraction of a batch's rows equal to an exchange boundary to the lower worker
   (`set_range_boundaries()`), so each worker's range of the global sample is its equal share of
-  it, and may start or end inside the rows of one key. A worker's own fractions count only the
-  sample rows inside its range. Rows equal on every sort key can go to either side of a boundary,
-  so the result is still sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY`
-  planner turns on.
+  it, and may start or end inside the rows of one key. An exchange boundary's fraction is taken at
+  its exact rank in the sample, not at the sample row it was picked from: when the sample has
+  fewer rows than there are workers, several boundaries are one row, and their ranks still give
+  every worker an equal share. A worker's own fractions count only the sample rows inside its
+  range. Rows equal on every sort key can go to either side of a boundary, so the result is still
+  sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY` planner turns on.
 
   The boundary work is two tasks, and neither takes a batch:
 
