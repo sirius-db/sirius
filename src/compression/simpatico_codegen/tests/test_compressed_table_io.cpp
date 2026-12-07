@@ -18,6 +18,8 @@
 #include "test_utils.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
@@ -114,7 +116,7 @@ void io_roundtrip(char const* label,
     file.seekg(4);
     char version = 0;
     file.read(&version, 1);
-    expect(version == 17, "file version is independent of codec and nvCOMP build");
+    expect(version == 18, "file version is independent of codec and nvCOMP build");
   }
 
   // Metadata survives.
@@ -418,6 +420,65 @@ void test_dictionary()
 {
   auto t = make_string_table(4096, cudf::get_default_stream());
   io_roundtrip("dictionary", t->view(), "input -> dictionary\n");
+}
+
+// `dictionary_lowcard` encodes as a Dictionary that skips the cardinality check, and is stored as
+// one: the persisted tree, and so the reader, see a plain `dictionary` node.
+void test_dictionary_lowcard()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  auto mr                   = rmm::mr::get_current_device_resource_ref();
+  std::vector<std::string> values(5000);
+  for (std::size_t i = 0; i < values.size(); ++i)
+    values[i] = "key_" + std::to_string(i % 37);
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(make_strings_column(values, {}, stream));
+  cudf::table const t{std::move(cols)};
+  std::string const plan =
+    "input -> dictionary_lowcard -> keys_offsets, keys_chars, indices\n"
+    "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, packed\n";
+  io_roundtrip("dictionary_lowcard", t.view(), plan);
+  memory_roundtrip("dictionary_lowcard_memory", t.view(), plan);
+
+  auto ct          = simpatico::compress_with_plan(t.view(), plan, stream, mr);
+  auto const& tree = *ct.columns.front().plan_tree;
+  expect(tree.nodes[1].op == "dictionary" && tree.nodes[1].attrs.dictionary_lowcard,
+         "dictionary_lowcard: parses to a dictionary node");
+  expect(simpatico::probe_column(tree).dictionary_key_count == std::size_t{37},
+         "dictionary_lowcard: the key count is recorded");
+  std::string rerr;
+  auto reread = memory_reread("dictionary_lowcard_reread", ct, rerr);
+  expect(rerr.empty() && !reread.columns.front().plan_tree->nodes[1].attrs.dictionary_lowcard,
+         "dictionary_lowcard: the reader sees a plain dictionary");
+}
+
+// A DICTIONARY32 column of strings is compressed by a `dictionary` root as it is encoded, nulls,
+// slices and all, and decodes back to DICTIONARY32.
+void test_dictionary32_column()
+{
+  ::cuda::stream_ref stream = cudf::get_default_stream();
+  std::vector<std::string> values(6000);
+  std::vector<bool> valid(values.size());
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    values[i] = "value_" + std::to_string(i * 7 % 101);
+    valid[i]  = i % 9 != 0;
+  }
+  auto const strings = make_strings_column(values, valid, stream);
+  auto const encoded =
+    cudf::dictionary::encode(strings->view(), cudf::data_type{cudf::type_id::INT32}, stream);
+  std::vector<std::unique_ptr<cudf::column>> cols;
+  cols.push_back(std::make_unique<cudf::column>(encoded->view(), stream));
+  cudf::table const t{std::move(cols)};
+  for (auto const* plan : {"input -> dictionary\n",
+                           "input -> dictionary_lowcard -> keys_offsets, keys_chars, indices\n"
+                           "dictionary.indices -> bitpack -> chunk_min, chunk_count, chunk_bits, "
+                           "packed\n"}) {
+    io_roundtrip("dictionary32", t.view(), plan);
+    memory_roundtrip("dictionary32_memory", t.view(), plan);
+  }
+
+  auto const sliced = cudf::slice(t.view(), {1000, 5500}).front();
+  memory_roundtrip("dictionary32_sliced", sliced, "input -> dictionary\n");
 }
 
 // PlanNode::dictionary_key_width_hint is never serialized: both readers derive it from the stored
@@ -785,7 +846,7 @@ void test_nvcomp_payload_compatibility()
       bool const matches     = format == (NVCOMP_VER_MAJOR >= 6 ? 6 : 5);
       bool const unavailable = cascaded && NVCOMP_VER_MAJOR >= 6;
       if (matches && !unavailable) continue;
-      std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 17};
+      std::vector<std::uint8_t> header{'H', 'P', 'L', 'N', 18};
       auto append = [&](std::uint64_t value, int bytes) {
         for (int i = 0; i < bytes; ++i)
           header.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
@@ -1690,6 +1751,8 @@ int main()
     {"bitjoin_f32", test_bitjoin_f32},
     {"alp_rd_f64", test_alp_rd_f64},
     {"dictionary", test_dictionary},
+    {"dictionary_lowcard", test_dictionary_lowcard},
+    {"dictionary32_column", test_dictionary32_column},
     {"dictionary_key_width_hint", test_dictionary_key_width_hint},
     {"multi_column", test_multi_column},
     {"selective_decompression", test_selective_decompression},

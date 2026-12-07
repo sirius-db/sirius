@@ -383,7 +383,9 @@ static std::unique_ptr<compressed_representation> rep_from_leaf_desc(
 // 17: an OnPair leaf (META_ONPAIR) records its uncompressed size, original type and
 //     decimal scale, code count and width, dictionary plane layout and whether it is
 //     string-aligned.
-static constexpr std::uint8_t kVersion = 17;
+// 18: a column dtype may be DICTIONARY32 (type tag 25), a dictionary-encoded string
+//     column whose plan is rooted at `dictionary`; it decodes back to DICTIONARY32.
+static constexpr std::uint8_t kVersion = 18;
 
 // Per-column validity record, written right after num_rows:
 //

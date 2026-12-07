@@ -10,7 +10,7 @@
 // File layout:
 //   [Binary header]
 //     "HPLN" (4 bytes)
-//     version (uint8)                     [17 for all codecs and nvCOMP builds]
+//     version (uint8)                     [18 for all codecs and nvCOMP builds]
 //     num_cols (uint16 LE)
 //     per column:
 //       name_len (uint16 LE) + name bytes   [0 = no name]

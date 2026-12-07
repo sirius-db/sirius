@@ -233,6 +233,9 @@ struct column_decode_caps {
   /// The bytes of the keys of the `dictionary` value root, when the compress walk recorded them;
   /// see PlanNode::dictionary_keys_bytes.
   std::optional<std::size_t> dictionary_keys_bytes;
+  /// The distinct values of the `dictionary` value root, when the compress walk recorded them;
+  /// see PlanNode::dictionary_key_count.
+  std::optional<std::size_t> dictionary_key_count;
 
   /// The root decodes into a lane of at most 64 bits. The range ballot compares in int64, so a
   /// wider lane (DECIMAL128) can decode compacted but cannot ballot a range.

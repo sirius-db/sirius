@@ -73,6 +73,11 @@ OperatorInfo const& op_info(OpId id);
 // persisted trees and the decoder see a plain Bitpack.
 inline constexpr std::string_view kBitpackGcdName = "bitpack_gcd";
 
+// The DSL name of a Dictionary whose caller asserts that at most a tenth of the rows are
+// distinct, so its encoder skips the cardinality check. It parses to a "dictionary" node
+// with op_attrs::dictionary_lowcard set; persisted trees and the decoder see a Dictionary.
+inline constexpr std::string_view kDictionaryLowcardName = "dictionary_lowcard";
+
 // Resolve a DSL compressor name (including parameterised suffix forms) to its
 // OpId, or nullopt if unrecognised.
 std::optional<OpId> op_id_from_name(std::string const& name);

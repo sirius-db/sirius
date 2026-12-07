@@ -361,9 +361,19 @@ struct dictionary_compressed_representation : standalone_compressed_representati
   OpId kind() const override { return OpId::Dictionary; }
 };
 
-/// Dictionary compressor: STRING column only. Encodes via cudf dictionary encode; stores the
-/// keys buffer + offsets + indices (keys_offsets/keys_chars/indices form).
+/// Dictionary compressor: a STRING column, encoded via cudf dictionary encode, or a DICTIONARY32
+/// column with STRING keys, taken as already encoded. Stores the keys buffer + offsets + indices
+/// (keys_offsets/keys_chars/indices form).
 struct dictionary_compressor : compressor {
+  /// Skip the distinct-count check that rejects high-cardinality STRING input, except on columns
+  /// long enough that a wrong claim would risk a faulting encode.
+  bool assume_low_cardinality = false;
+
+  explicit dictionary_compressor(bool assume_low_cardinality = false)
+    : assume_low_cardinality(assume_low_cardinality)
+  {
+  }
+
   std::unique_ptr<compressed_representation> compress(cudf::column_view column_to_compress,
                                                       ::cuda::stream_ref stream,
                                                       rmm::device_async_resource_ref mr) override;
