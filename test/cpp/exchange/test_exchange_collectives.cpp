@@ -2128,6 +2128,10 @@ TEST_CASE("a worker whose range starts inside a sample row cuts its ranges from 
     hooks[r]->share({{}, 0, 1 << 20, 1, {}, true}, utils::default_stream());
   }
   make_boundaries(*last);
+  // Worker 3's end of the gather may still be on its way to the others.
+  wait_until([&] {
+    return std::all_of(hooks.begin(), hooks.end(), [](auto const& hook) { return hook->ready(); });
+  });
   for (worker_t r = 0; r + 1 < world; ++r) {
     static_cast<void>(hooks[r]->make(utils::default_stream()));
   }
