@@ -30,6 +30,7 @@
 #include "pipeline/sirius_meta_pipeline.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/query.hpp"
+#include "sirius_context.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry-bridge/gen/query.rs.h"
 #include "telemetry-bridge/gen/uuid.rs.h"
@@ -69,13 +70,12 @@ class sirius_engine {
                 const std::optional<std::string>& query_label   = std::nullopt,
                 const std::optional<std::string>& session_label = std::nullopt);
   struct execution_inputs {
-    duckdb::SiriusContext& runtime;
     std::shared_ptr<const operator_params> operator_options;
     bool fuse_merges = true;
     bool meld_units  = false;
   };
-  /// Execute on the named window, using its interruption source. The runtime outlives the engine.
-  sirius_engine(query_id_t query_id,
+  /// The active window must outlive the engine and all its operations.
+  sirius_engine(const duckdb::SiriusContext::ActiveQuery& window,
                 execution_inputs inputs,
                 const std::optional<std::string>& query_label   = std::nullopt,
                 const std::optional<std::string>& session_label = std::nullopt);
@@ -129,6 +129,12 @@ class sirius_engine {
  private:
   void cancel_dynamic_filter_publications() noexcept;
   void quiesce_plan_users();
+  sirius_engine(duckdb::SiriusContext& runtime,
+                query_id_t query_id,
+                execution_inputs inputs,
+                const std::optional<std::string>& query_label,
+                const std::optional<std::string>& session_label);
+  duckdb::SiriusContext& runtime_;
   execution_inputs inputs_;
   bool plan_users_quiescent_ = true;
   sirius::query_id_t query_id_;

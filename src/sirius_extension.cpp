@@ -658,8 +658,11 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
       if (window) {
         injections             = window->injections();
         non_rollbackable_state = window->non_rollbackable_state();
-        if (gpu_failed && sirius_ctx) sirius_ctx->record_late_failure(window->failure().cause);
-        failure = std::move(*window).finish().failure();
+        if (gpu_failed) {
+          failure_trace.cause = window->failure().cause;
+          if (sirius_ctx) sirius_ctx->record_late_failure(*failure_trace.cause);
+        }
+        failure = std::move(*window).finish().failure().value_or(failure);
         window.reset();
       } else if (gpu_failed && sirius_ctx) {
         sirius_ctx->record_late_failure(failure.cause);
@@ -689,10 +692,10 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
       // Check the bound sources before entering CPU replay. The helper below
       // retains its existing SQL-text check as an additional S3 signal.
       sirius::transparent::require_cpu_replay(data.source_policy, "", gpu_error.RawMessage());
-      if (sirius_ctx) { sirius_ctx->before_cpu_replay(context); }
+      if (sirius_ctx) { sirius_ctx->before_cpu_replay_for_testing(context); }
       // The retained helper also vetoes S3 mentioned only in SQL text (for example
       // an unused CTE omitted from the bound plan). Count replay only after this
-      // final source guard; keep its existing position after the lease check.
+      // final source guard and successful retirement of any window opened for this attempt.
       sirius::transparent::require_s3_cpu_replay(
         data.source_policy, data.cpu_fallback_query, gpu_error.RawMessage());
       D_ASSERT(!gstate.res && !gstate.finished);

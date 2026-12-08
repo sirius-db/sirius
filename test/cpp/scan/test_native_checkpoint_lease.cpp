@@ -23,6 +23,7 @@
 #include <transparent/read_view_registry.hpp>  // IWYU pragma: keep
 #include <utils/gpu_execution_fixture.hpp>
 #include <utils/isolated_checkpoint_test.hpp>
+#include <utils/log_test_utils.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
 #include <algorithm>
@@ -337,11 +338,29 @@ TEST_CASE(kUnavailableChildCase, "[.][scan][native][checkpoint][integration]")
       CHECK(context->get_scan_manager().checkpoint_key_count() == 1);
     } else {
       auto sql = "SELECT count(*) FROM " + fixture.attach_alias + ".main.native_lease_t";
-      if (std::string_view{variant} == "cleanup_explicit")
+      auto const double_failure = std::string_view{variant}.starts_with("cleanup_oom_");
+      if (double_failure) {
+        query_ok(*fixture.con, "SET sirius_test_gpu_task_retry_limit=1");
+        query_ok(*fixture.con, "SET sirius_test_gpu_task_retry_backoff_ms=0");
+        query_ok(*fixture.con, "SET sirius_test_inject_gpu_task_oom=1000");
+      }
+      if (std::string_view{variant}.ends_with("_explicit"))
         sql = "SELECT * FROM gpu_execution('" + sql + "')";
+      sirius::test::scoped_recording_log_sink logs;
       auto result = fixture.con->Query(sql);
       REQUIRE(result);
       REQUIRE(result->HasError());
+      if (double_failure) {
+        auto cause = static_cast<unsigned>(sirius::transparent::late_failure_cause::oom_exhausted);
+        auto message =
+          "late failure cause=" + std::to_string(cause) + " replay=false refused_by=-1";
+        auto records = logs.records();
+        CHECK(std::count_if(records.begin(), records.end(), [&](auto const& record) {
+                return record.message == message;
+              }) == 1);
+        CHECK(context->get_transparent_execution_stats().late_failures[cause] ==
+              before.late_failures[cause] + 1);
+      }
       CHECK(result->GetError().find("injected checkpoint cleanup failure") != std::string::npos);
       CHECK(context->get_scan_manager().checkpoint_key_count() > 0);
     }
@@ -1144,7 +1163,11 @@ TEST_CASE("explicit error-result releases its lease before CPU replay",
 TEST_CASE("failed checkpoint cleanup retains keys and prevents replay",
           "[scan][native][checkpoint]")
 {
-  for (auto const* variant : {"cleanup_state", "cleanup_transparent", "cleanup_explicit"}) {
+  for (auto const* variant : {"cleanup_state",
+                              "cleanup_transparent",
+                              "cleanup_explicit",
+                              "cleanup_oom_transparent",
+                              "cleanup_oom_explicit"}) {
     auto result = sirius::test::run_test_child(kUnavailableChildCase, variant);
     INFO("variant: " << variant << "\nchild output:\n" << result.output);
     CHECK_FALSE(result.timed_out);

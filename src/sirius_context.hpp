@@ -532,7 +532,7 @@ class SiriusContext : public ClientContextState {
   void QueryBegin(ClientContext& context) final;
 
   /// \brief Called at the end of a query execution. Releases nothing; slot
-  /// ownership is scope-bound (StandaloneQueryScope/SlotGuard).
+  /// ownership is scope-bound (AdmittedQuery, ActiveQuery, or the maintenance SlotGuard).
   void QueryEnd() final;
 
   /// \brief Called at the end of a query execution with context.
@@ -637,7 +637,7 @@ class SiriusContext : public ClientContextState {
   std::function<void(sirius::query_id_t)> window_repository_hook_for_testing;
   std::function<void()> cpu_replay_hook_for_testing;
   std::function<void()> cpu_replay_query_hook_for_testing;
-  void before_cpu_replay(ClientContext& context);
+  void before_cpu_replay_for_testing(ClientContext& context);
 
   /// \brief Whether the given connection is inside an internal-query bracket.
   [[nodiscard]] static bool is_internal_query_active(ClientContext& context) noexcept;
@@ -723,26 +723,29 @@ class SiriusContext : public ClientContextState {
       std::size_t keys_released;
     };
     [[nodiscard]] lease_release_result lease_release() const noexcept { return release_; }
-    [[nodiscard]] const sirius::transparent::failure_cause& failure() const& noexcept
+    [[nodiscard]] const std::optional<sirius::transparent::failure_cause>& failure() const& noexcept
     {
       return failure_;
     }
-    [[nodiscard]] sirius::transparent::failure_cause failure() && noexcept
+    [[nodiscard]] std::optional<sirius::transparent::failure_cause> failure() && noexcept
     {
       return std::move(failure_);
     }
 
    private:
     friend class ActiveQuery;
-    RetiredQuery(std::size_t keys, sirius::transparent::failure_cause failure)
+    RetiredQuery(std::size_t keys, std::optional<sirius::transparent::failure_cause> failure)
       : release_{keys}, failure_(std::move(failure))
     {
     }
     lease_release_result release_;
-    sirius::transparent::failure_cause failure_;
+    std::optional<sirius::transparent::failure_cause> failure_;
   };
 
-  /// A transferable permit for one independent query. Dropping it releases admission.
+  /// Acquire can block. An unopened permit counts as an active query, blocks maintenance
+  /// (including pin_table), and delays shutdown's unbounded wait for idle. No thread polls the
+  /// predicate while the permit is parked. Open, transfer, or release it promptly, before
+  /// waiting for capacity whose release depends on this owner. Transfer requires exclusive access.
   class AdmittedQuery {
    public:
     /// The runtime and callback captures must outlive retirement. Admission, execution and
@@ -767,18 +770,23 @@ class SiriusContext : public ClientContextState {
     std::function<bool()> interrupted_;
   };
 
-  /// Owns a registered execution until finish or the noexcept unwind backstop.
+  /// Owns a registered execution until finish or the noexcept unwind backstop. Workers can
+  /// call query_id and report_failure concurrently while ownership is stable. Synchronize
+  /// handoff to a new owner and join those callers before moving, finishing or destroying it.
   class ActiveQuery {
    public:
     ActiveQuery(ActiveQuery&&) noexcept;
     ~ActiveQuery() noexcept;
     [[nodiscard]] sirius::query_id_t query_id() const;
-    void report_failure(std::exception_ptr error);
+    /// The first terminal result wins. Every fatal device error still affects runtime health.
+    void report_failure(std::exception_ptr error) const;
     RetiredQuery finish() &&;
 
    private:
     friend class AdmittedQuery;
     friend class StandaloneQueryScope;
+    friend class ::sirius::sirius_engine;
+    SiriusContext& runtime() const;
     explicit ActiveQuery(std::unique_ptr<WindowRegistration> registration) noexcept;
     WindowRegistration& registration() const;
     std::unique_ptr<WindowRegistration> registration_;

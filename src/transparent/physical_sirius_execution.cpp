@@ -487,8 +487,11 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
       gpu_failed                = true;
       runtime_unavailable_error = true;
     } catch (std::exception& e) {
-      if (window) window->report_failure(std::current_exception());
-      state.sirius_context->get_query_lifecycle_registry().report_failure(std::current_exception());
+      if (window)
+        window->report_failure(std::current_exception());
+      else
+        state.sirius_context->get_query_lifecycle_registry().report_failure(
+          std::current_exception());
       gpu_error  = duckdb::ErrorData(e);
       gpu_failed = true;
     }
@@ -505,9 +508,11 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
     if (window) {
       injections             = window->injections();
       non_rollbackable_state = window->non_rollbackable_state();
-      if (gpu_failed && state.sirius_context)
-        state.sirius_context->record_late_failure(window->failure().cause);
-      failure = std::move(*window).finish().failure();
+      if (gpu_failed) {
+        failure_trace.cause = window->failure().cause;
+        if (state.sirius_context) state.sirius_context->record_late_failure(*failure_trace.cause);
+      }
+      failure = std::move(*window).finish().failure().value_or(failure);
       window.reset();
     } else if (gpu_failed && state.sirius_context) {
       state.sirius_context->record_late_failure(failure.cause);
@@ -567,7 +572,9 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         throw duckdb::ExecutorException(error.what());
       }
 
-      if (state.sirius_context) { state.sirius_context->before_cpu_replay(context.client); }
+      if (state.sirius_context) {
+        state.sirius_context->before_cpu_replay_for_testing(context.client);
+      }
 
       D_ASSERT(!result && !state.finished);
       const bool read_only      = injections && injections->override_read_only

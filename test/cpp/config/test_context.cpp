@@ -16,6 +16,7 @@
 
 #include "catch.hpp"
 #include "compression/spill_compression.hpp"
+#include "cuda/device_health.hpp"
 #include "log/level.hpp"
 #include "log/sink.hpp"
 #include "op/sirius_physical_streaming_sink.hpp"
@@ -2942,7 +2943,26 @@ concept CanFinish = requires(T&& value) { std::forward<T>(value).finish(); };
 template <typename T>
 concept CanOpen = requires(T&& value) { std::forward<T>(value).open("fragment"); };
 
+// A closed source runs through the scheduler to EOS without borrowing a host connection.
+auto closed_stream_plan()
+{
+  duckdb::vector<sirius::logical_type> schema{sirius::logical_type::make(sirius::type_id::INTEGER)};
+  auto source = duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(
+    schema,
+    0,
+    std::make_shared<cucascade::shared_data_repository>(),
+    std::set<sirius::exec::sender_id_t>{0});
+  source->close_input(0);
+  auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
+    schema, 0, std::make_shared<cucascade::shared_data_repository>());
+  sink->children.push_back(std::move(source));
+  return sink;
+}
+
 using runtime_type = duckdb::SiriusContext;
+static_assert(!std::is_constructible_v<sirius::sirius_engine,
+                                       sirius::query_id_t,
+                                       sirius::sirius_engine::execution_inputs>);
 static_assert(CanOpen<runtime_type::AdmittedQuery> && !CanOpen<runtime_type::AdmittedQuery&>);
 static_assert(!HasQueryId<runtime_type::AdmittedQuery>);
 static_assert(CanFinish<runtime_type::ActiveQuery> && !CanFinish<runtime_type::ActiveQuery&>);
@@ -2983,7 +3003,8 @@ TEST_CASE("Admission can be abandoned or handed to another execution owner",
     CHECK(runtime.admission_counts().active_queries == 0);
   }
   CHECK(retired->lease_release().keys_released == 0);
-  CHECK(retired->failure().detail == "query failure");
+  REQUIRE(retired->failure());
+  CHECK(retired->failure()->detail == "query failure");
 }
 
 TEST_CASE("Native execution windows retire and recover on one runtime without a connection",
@@ -3010,8 +3031,21 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
     failed_id = id;
     throw std::runtime_error("partial native begin");
   };
-  REQUIRE_THROWS_WITH(admission::acquire(runtime).open("partial"),
-                      Catch::Matchers::ContainsSubstring("partial native begin"));
+  {
+    sirius::test::scoped_recording_log_sink logs;
+    REQUIRE_THROWS_WITH(admission::acquire(runtime).open("partial"),
+                        Catch::Matchers::ContainsSubstring("partial native begin"));
+    auto records = logs.records();
+    auto cleanup =
+      std::ranges::find(records, "QueryEnd", &sirius::test::recording_log_sink::record::message);
+    auto end = std::ranges::find_if(records, [](auto const& record) {
+      return record.message.starts_with("[window] end ") &&
+             record.message.ends_with("outcome=begin_failed");
+    });
+    REQUIRE(cleanup != records.end());
+    REQUIRE(end != records.end());
+    CHECK(cleanup < end);
+  }
   REQUIRE(failed_id.has_value());
   CHECK_FALSE(registry.accepts_work(*failed_id));
   CHECK_FALSE(runtime.get_data_repository_manager(*failed_id));
@@ -3032,45 +3066,42 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
     REQUIRE(completion);
     auto retired = std::move(first).finish();
     CHECK(retired.lease_release().keys_released == 0);
+    CHECK_FALSE(retired.failure());
     CHECK_FALSE(runtime.get_data_repository_manager(*first_id));
     CHECK_FALSE(registry.accepts_work(*first_id));
     CHECK_FALSE(runtime.window_completion(*first_id));
     REQUIRE(runtime.admission_counts().active_queries == 0);
     std::optional<sirius::query_id_t> second_id;
+    std::weak_ptr<std::atomic<unsigned>> observer;
     {
-      std::atomic<unsigned> interrupt_polls{0};
-      auto second = admission::acquire(runtime, [&] {
-                      ++interrupt_polls;
+      auto polls  = std::make_shared<std::atomic<unsigned>>(0);
+      observer    = polls;
+      auto second = admission::acquire(runtime, [counter = std::move(polls)] {
+                      ++*counter;
                       return false;
                     }).open("second");
       second_id   = second.query_id();
       REQUIRE(second.query_id() != *first_id);
-      CHECK(runtime.window_completion(second.query_id()) != completion);
+      auto second_completion = runtime.window_completion(second.query_id());
+      REQUIRE(second_completion);
+      CHECK(second_completion != completion);
       // Drive an already-closed input to EOS with no connection or DuckDB result collector.
-      duckdb::vector<sirius::logical_type> schema{
-        sirius::logical_type::make(sirius::type_id::INTEGER)};
-      auto source = duckdb::make_uniq<sirius::op::sirius_physical_streaming_source>(
-        schema,
-        0,
-        std::make_shared<cucascade::shared_data_repository>(),
-        std::set<sirius::exec::sender_id_t>{0});
-      source->close_input(0);
-      auto sink = duckdb::make_uniq<sirius::op::sirius_physical_streaming_sink>(
-        schema, 0, std::make_shared<cucascade::shared_data_repository>());
-      sink->children.push_back(std::move(source));
+      auto sink = closed_stream_plan();
       auto options =
         std::make_shared<const sirius::operator_params>(runtime.get_config().get_operator_params());
-      REQUIRE_THROWS_WITH(sirius::sirius_engine(second.query_id(), {runtime, nullptr}),
+      REQUIRE_THROWS_AS(sirius::sirius_engine(first, {options}), std::logic_error);
+      REQUIRE_THROWS_WITH(sirius::sirius_engine(second, {nullptr}),
                           Catch::Matchers::ContainsSubstring("requires operator options"));
-      sirius::sirius_engine engine(second.query_id(), {runtime, options});
+      sirius::sirius_engine engine(second, {options});
       auto* observed_sink = sink.get();
       engine.initialize(std::move(sink));
-      auto const polls_before_execute = interrupt_polls.load();
+      auto const polls_before_execute = observer.lock()->load();
       engine.execute();
-      CHECK(interrupt_polls.load() > polls_before_execute);
+      CHECK(observer.lock()->load() > polls_before_execute);
       CHECK(observed_sink->drained());
       // Destructor-only retirement must also release the sole slot.
     }
+    CHECK(observer.expired());
     CHECK_FALSE(runtime.get_data_repository_manager(*second_id));
     CHECK_FALSE(runtime.window_completion(*second_id));
     CHECK_FALSE(registry.state(*second_id).has_value());
@@ -3089,6 +3120,60 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
                     duckdb::SiriusRuntimeUnavailableException);
   CHECK(runtime.admission_counts().active_queries == 0);
   CHECK(registry.size() == 0);
+}
+
+TEST_CASE("Native execution observes cancellation after open and supports an empty predicate",
+          "[sirius][query_lifecycle][native_window][isolated_context]")
+{
+  using admission = runtime_type::AdmittedQuery;
+  runtime_type runtime;
+  runtime.initialize(sirius::parsed_sirius_config::from_file(config_fixture("minimal.yaml")));
+  auto options =
+    std::make_shared<const sirius::operator_params>(runtime.get_config().get_operator_params());
+  std::atomic<bool> interrupted{false};
+  {
+    auto active = admission::acquire(runtime, [&] { return interrupted.load(); }).open("cancel");
+    {
+      sirius::sirius_engine engine(active, {options});
+      engine.initialize(closed_stream_plan());
+      interrupted = true;
+      REQUIRE_THROWS_AS(engine.execute(), duckdb::InterruptException);
+    }
+    CHECK(std::move(active).finish().failure().has_value());
+  }
+  auto active = admission::acquire(runtime).open("no predicate");
+  {
+    sirius::sirius_engine engine(active, {options});
+    auto plan  = closed_stream_plan();
+    auto* sink = plan.get();
+    engine.initialize(std::move(plan));
+    engine.execute();
+    CHECK(sink->drained());
+  }
+  CHECK_FALSE(std::move(active).finish().failure());
+}
+
+TEST_CASE("A late fatal device report closes admission and preserves the terminal outcome",
+          "[sirius][query_lifecycle][native_window][isolated_context]")
+{
+  bool first_failed = GENERATE(false, true);
+  runtime_type runtime;
+  runtime.initialize(sirius::parsed_sirius_config::from_file(config_fixture("minimal.yaml")));
+  using admission = runtime_type::AdmittedQuery;
+  auto active     = admission::acquire(runtime).open("late fatal");
+  if (first_failed) {
+    active.report_failure(std::make_exception_ptr(std::runtime_error("first failure")));
+  } else {
+    runtime.window_completion(active.query_id())->mark_completed();
+  }
+  active.report_failure(
+    std::make_exception_ptr(sirius::fatal_device_error(cudaErrorIllegalAddress)));
+  auto outcome = std::move(active).finish();
+  REQUIRE(outcome.failure().has_value() == first_failed);
+  if (first_failed) CHECK(outcome.failure()->detail == "first failure");
+  CHECK_THAT(runtime.get_query_lifecycle_registry().runtime_failure_message(),
+             Catch::Matchers::ContainsSubstring(cudaGetErrorName(cudaErrorIllegalAddress)));
+  REQUIRE_THROWS_AS(admission::acquire(runtime), duckdb::SiriusRuntimeUnavailableException);
 }
 
 TEST_CASE("Interrupt a queued native window while its predecessor still holds admission",

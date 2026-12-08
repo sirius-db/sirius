@@ -61,7 +61,7 @@ Key lifecycle methods on `SiriusContext`:
 - `release_resources()` — releases all resources
 - `QueryBegin()` / `QueryEnd()` — DuckDB query lifecycle hooks
 - `create_query()` — returns an execution-owned query with pipeline metadata
-- `StandaloneQueryScope` — owns admission and query-specific registration/retirement
+- `AdmittedQuery::open()` registers an independent query and returns its owner, `ActiveQuery`. DuckDB's `StandaloneQueryScope` binds a connection to the same window.
 
 See [Concurrent queries](concurrent-queries.md) and [Query lifetime](query-lifecycle.md) for
 work ownership, cancellation, and exclusive maintenance.

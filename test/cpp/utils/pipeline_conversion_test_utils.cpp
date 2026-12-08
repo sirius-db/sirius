@@ -239,7 +239,7 @@ void with_initialized_engine(duckdb::Connection& con,
 
   // Only mint a synthetic query id (and its stand-in repository-manager registration) when the
   // caller did not already open a real execution window: reusing that window's id here, instead,
-  // is what lets execute() find the register_query registration begin_execution_window made.
+  // lets execute() find the task creator entry registered when that window opened.
   std::optional<scoped_test_query> test_query;
   if (!query_id) {
     test_query.emplace(context);

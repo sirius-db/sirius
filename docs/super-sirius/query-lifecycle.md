@@ -10,13 +10,21 @@ An internal synchronous caller can open one query on an initialized runtime.
 ```cpp
 auto permit = duckdb::SiriusContext::AdmittedQuery::acquire(runtime, interrupted);
 auto active = std::move(permit).open("fragment");
-// Submit work using active.query_id().
+{
+  sirius::sirius_engine engine(active, {operator_options});
+  engine.initialize(std::move(plan));
+  engine.execute();
+}
 auto retired = std::move(active).finish();
 auto keys_released = retired.lease_release().keys_released;
 ```
 
 Admission reserves a slot. The move-only permit can be handed to the execution owner or
-dropped unused. Opening consumes it and registers one independently admitted query. With a single slot, a downstream fragment
+dropped unused. Even before open, it counts toward the active-query limit, blocks exclusive
+maintenance such as `pin_table`, and delays runtime shutdown, which waits for idle without a
+timeout. The runtime does not poll cancellation while a permit is parked. Open, transfer, or
+release it before waiting for work that needs its capacity. Opening consumes it and registers
+one independently admitted query. With a single slot, a downstream fragment
 waiting for an upstream fragment can hold the only permit the upstream fragment needs to
 start. Fragments that depend on each other need a group admission permit shared by all
 members. Use this standalone window for independent executions.
@@ -30,8 +38,11 @@ must be thread-safe, nonblocking and nonthrowing. Internal cancellation currentl
 Opening creates the query's completion handler, enqueue gate, repositories and task-creator
 entry. A failed open rolls back the registrations for that
 ID. Finishing consumes the active query, retires work, removes the completion registration,
-and releases the permit. The retired value holds the failure classification and released-key
-count independently of the runtime. A cleanup exception produces no retired value and marks
+and releases the permit. Admission and active ownership can move between synchronized threads.
+Workers may read the ID and report failures concurrently while the active owner stays in place.
+Join those callers and destroy the native engine before finishing the active window. The retired
+value holds the released-key count and an optional failure. A successful query has no failure.
+The first terminal result wins, and a later fatal device report still closes runtime admission. A cleanup exception produces no retired value and marks
 the runtime unavailable. Dropping an active query runs the mandatory cleanup backstop.
 DuckDB's `StandaloneQueryScope` supplies the connection association, options, checkpoint guard
 and interruption check to this same lifecycle.

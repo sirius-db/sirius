@@ -486,9 +486,8 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   worker's contribution arrives (#2375).
 - **Failures:** a query that fails on one worker (an error, an exhausted retry) is aborted on every
   worker: the worker tells its peers (`exchange_service::abort`), and each fails that query's sources
-  and all-gathers at once instead of waiting; the next query runs normally. A query whose
-  execution window fails in `begin_execution_window()` is aborted the same way and retired on
-  that worker (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
+  and all-gathers at once instead of waiting; the next query runs normally. If opening fails after the window is tied to its distributed query, the opening guard
+  aborts that query on its peers and retires it on the local worker (`distributed_session::fail_window_begin`), and so is one whose `distribute_plan()`
   throws after the query was numbered. A failure before the query is numbered tells no peer.
   A statement that fails after it was planned and before its window is tied to its query is
   not aborted either, and its peers wait out their timeouts: one cancelled

@@ -568,7 +568,7 @@ void SiriusContext::observe_native_checkpoint_for_testing(ClientContext& context
   }
 }
 
-void SiriusContext::before_cpu_replay(ClientContext& context)
+void SiriusContext::before_cpu_replay_for_testing(ClientContext& context)
 {
   Value enabled;
   if (context.TryGetCurrentSetting("sirius_test_sync_cpu_replay", enabled) && !enabled.IsNull() &&
@@ -576,11 +576,6 @@ void SiriusContext::before_cpu_replay(ClientContext& context)
     if (!cpu_replay_hook_for_testing)
       throw InvalidInputException("Missing CPU replay test rendezvous");
     cpu_replay_hook_for_testing();
-  }
-  if (auto state = get_sirius_connection_state(context); state && state->execution_window_active) {
-    record_lease_held_at_replay();
-    throw ExecutorException(
-      "Sirius CPU replay refused while the connection holds an execution window");
   }
 }
 
@@ -747,6 +742,10 @@ struct SiriusContext::WindowRegistration {
     ConnectionBinding(SiriusContext& runtime, ClientContext& host, sirius::query_id_t id)
       : runtime(runtime), host(host), id(id), state(get_sirius_connection_state(host))
     {
+    }
+
+    void attach()
+    {
       Value mode;
       if (host.TryGetCurrentSetting("sirius_test_internal_start_mode", mode)) {
         auto value = mode.ToString();
@@ -755,10 +754,7 @@ struct SiriusContext::WindowRegistration {
             "sirius_test_internal_start_mode must be read_only or read_write");
         read_only = value == "read_only";
       }
-    }
 
-    void attach()
-    {
       attached = true;
       if (state) {
         state->execution_window_active = true;
@@ -812,9 +808,17 @@ struct SiriusContext::WindowRegistration {
     completion->interrupted = std::move(interrupted);
   }
 
-  uint64_t configure_host(ClientContext& host)
+  uint64_t bind_host(ClientContext& host)
   {
     binding.emplace(runtime, host, id);
+    if (!binding->state) return 0;
+    connection_id = binding->state->connection_id();
+    query_ordinal = binding->state->current_query_ordinal();
+    return std::exchange(binding->state->planned_distributed_query, 0);
+  }
+
+  void configure_host(ClientContext& host)
+  {
     Value inject;
     inject_cleanup_failure =
       host.TryGetCurrentSetting("sirius_test_inject_checkpoint_cleanup_failure", inject) &&
@@ -823,10 +827,6 @@ struct SiriusContext::WindowRegistration {
     if (completion->injections) runtime.record_certification_budget(false, false, 10);
     completion->non_rollbackable_state =
       completion->injections && completion->injections->non_rollbackable_state;
-    if (!binding->state) return 0;
-    connection_id = binding->state->connection_id();
-    query_ordinal = binding->state->current_query_ordinal();
-    return std::exchange(binding->state->planned_distributed_query, 0);
   }
 
   ~WindowRegistration() noexcept
@@ -907,6 +907,7 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
     std::unique_ptr<WindowRegistration> registration;
     bool gate_open = false;
     std::exception_ptr failure;
+    const char* outcome = "begin_failed";
     ~Opening() noexcept
     {
       if (!registration) return;  // Committed to ActiveQuery.
@@ -917,13 +918,14 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
           session->fail_window_begin(sirius::value_of(window.id), failure);
       }
       if (gate_open) window.runtime.run_mandatory_cleanup_backstop(window.id, window.end_tag);
+      window.log_event("end", outcome);
     }
   } opening{
     std::make_unique<WindowRegistration>(runtime_, std::move(permit), std::move(interrupted_)),
     false,
     {}};
   auto& window       = *opening.registration;
-  auto const planned = host ? window.configure_host(*host) : 0;
+  auto const planned = host ? window.bind_host(*host) : 0;
   char begin_tag[192];
   window.format_tag(begin_tag, "QueryBegin");
   window.format_tag(window.end_tag, "QueryEnd");
@@ -943,6 +945,7 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
       throw InterruptException();
     if (window.binding) {
       try {
+        window.configure_host(*host);
         window.binding->attach();
       } catch (...) {
         check_health();
@@ -974,17 +977,15 @@ SiriusContext::ActiveQuery SiriusContext::AdmittedQuery::open(std::string_view l
     try {
       throw;
     } catch (SiriusRuntimeUnavailableException&) {
-      window.log_event("end", "unavailable");
+      opening.outcome = "unavailable";
       throw;
     } catch (InterruptException&) {
-      window.log_event("end", "interrupted");
+      opening.outcome = "interrupted";
       throw;
     } catch (const std::exception& e) {
-      window.log_event("end", "begin_failed");
       throw SiriusBeginWindowFailureException(
         string("Sirius execution-window initialization failed: ") + e.what());
     } catch (...) {
-      window.log_event("end", "begin_failed");
       throw SiriusBeginWindowFailureException(
         "Sirius execution-window initialization failed: unknown exception");
     }
@@ -1004,9 +1005,14 @@ SiriusContext::WindowRegistration& SiriusContext::ActiveQuery::registration() co
 }
 
 sirius::query_id_t SiriusContext::ActiveQuery::query_id() const { return registration().id; }
-void SiriusContext::ActiveQuery::report_failure(std::exception_ptr error)
+SiriusContext& SiriusContext::ActiveQuery::runtime() const { return registration().runtime; }
+void SiriusContext::ActiveQuery::report_failure(std::exception_ptr error) const
 {
-  registration().completion->report_error(std::move(error));
+  auto& window = registration();
+  window.completion->report_error(error);
+  // A later fatal report still affects admission after the query has a terminal winner.
+  if (!window.runtime.query_lifecycle_.runtime_failed())
+    window.runtime.query_lifecycle_.report_failure(error);
 }
 sirius::transparent::failure_cause SiriusContext::StandaloneQueryScope::failure() const
 {
@@ -1038,7 +1044,9 @@ SiriusContext::RetiredQuery SiriusContext::ActiveQuery::finish() &&
     throw;
   }
   window.log_event("end", "ok");
-  return RetiredQuery(keys, window.completion->failure());
+  return RetiredQuery(
+    keys,
+    window.completion->has_error() ? std::optional(window.completion->failure()) : std::nullopt);
 }
 
 SiriusContext::ActiveQuery::~ActiveQuery() noexcept
