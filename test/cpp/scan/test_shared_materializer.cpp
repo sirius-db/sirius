@@ -253,7 +253,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
       cucascade::memory::memory_space const& space,
       ::cuda::stream_ref stream,
       bool like,
-      std::shared_ptr<sirius::like_multiliteral_cache const> cache,
+      std::shared_ptr<sirius::expression_query_caches const> cache,
       sirius::expression_query_policy policy,
       scan_execution_context execution) override
     {
@@ -1447,9 +1447,9 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     std::make_shared<static_predicate_catalogue const>(77, 1, std::move(terms));
   test.program->predicates = 3;
   test.inputs.mapping      = std::make_shared<certified_mapping const>(test.program, plan, domain);
-  auto cache               = std::make_shared<sirius::like_multiliteral_cache>();
+  auto cache               = std::make_shared<sirius::expression_query_caches>();
   test.inputs.like_swar_fastpath = true;
-  test.inputs.like_cache         = cache;
+  test.inputs.expression_caches  = cache;
   test.inputs.expression_policy  = {sirius::expression_evaluator_strategy::AST_JIT, false};
   sirius::util::env_guard opt("SIRIUS_ENABLE_TEST_OPTIONS", "1");
   recorder observed;
@@ -1471,7 +1471,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     CHECK(download<int32_t>(output.batch.table.view().column(0), stream) ==
           std::vector<int32_t>{300});
   }
-  CHECK(cache->classification_count_for_testing() == 1);
+  CHECK(cache->like_patterns.classification_count_for_testing() == 1);
   CHECK(observed.files == std::vector<std::string>{"AA", "AA"});
   CHECK(observed.terms == std::vector<std::size_t>{1, 2, 1, 2});
   REQUIRE(observed.identities.size() == 8);

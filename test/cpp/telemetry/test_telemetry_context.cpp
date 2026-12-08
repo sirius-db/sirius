@@ -15,6 +15,8 @@
  */
 
 #include "catch.hpp"
+#include "pipeline/repository_wiring.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #include "scan/test_utils.hpp"
 #include "sirius_config.hpp"
 #include "sirius_extension.hpp"
@@ -22,6 +24,7 @@
 #include "telemetry/telemetry_context.hpp"
 #include "utils/child_process_environment.hpp"
 #include "utils/sirius_test_env.hpp"
+#include "utils/test_physical_operator.hpp"
 
 #include <dlfcn.h>
 #include <spawn.h>
@@ -29,6 +32,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -239,6 +243,72 @@ TEST_CASE("telemetry_context without a memory manager uses the fallback GPU grou
   const auto lines = read_all_telemetry_lines(out_dir);
   REQUIRE(any_line_with_all(lines, {"shared-thread-group", worker_id}));
   REQUIRE(any_line_with_all(lines, {"\"gpu-fallback\"", worker_id, fallback_id}));
+  std::filesystem::remove_all(out_dir);
+}
+
+namespace {
+
+class attributed_operator final : public sirius::op::test_physical_operator {
+ public:
+  attributed_operator()
+    : test_physical_operator(sirius::op::SiriusPhysicalOperatorType::PROJECTION,
+                             duckdb::vector<sirius::logical_type>{},
+                             0)
+  {
+  }
+
+  std::optional<quent::DynamicAttributes> telemetry_attributes() const override
+  {
+    quent::DynamicAttributes attributes;
+    attributes.add("compiled_ns", std::uint64_t{1234});
+    attributes.add("compiled_plan", "the plan");
+    return attributes;
+  }
+};
+
+}  // namespace
+
+TEST_CASE("emit_plan_telemetry declares a pipeline with what its operators add",
+          "[telemetry_context]")
+{
+  const auto out_dir = std::filesystem::temp_directory_path() /
+                       ("sirius_telemetry_attributes_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(out_dir);
+  telemetry_config config;
+  config.enable_quent     = true;
+  config.output_directory = out_dir.string();
+  config.engine_name      = "test-engine";
+
+  std::string pipeline_id;
+  {
+    auto context = telemetry_context::create(make_quent_context(config), config, nullptr);
+    sirius::pipeline::pipeline_build_context build_context{nullptr};
+    attributed_operator op;
+    auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(build_context);
+    sirius::pipeline::sirius_pipeline_build_state state;
+    state.set_pipeline_source(*pipeline, op);
+    state.set_pipeline_operators(*pipeline, {op});
+    state.set_pipeline_sink(*pipeline, &op, 0);
+    pipeline->set_pipeline_id(0);
+    op.set_pipeline(pipeline);
+    sirius::pipeline::assign_operator_ids({pipeline});
+    pipeline_id = uuid_str(pipeline->pipeline_uuid());
+
+    emit_plan_telemetry(
+      context->context(),
+      {pipeline},
+      quent::now_v7(),
+      query_telemetry_info{quent::now_v7(), context->worker_id().raw(), sirius::query_id_t{0}});
+  }
+  const auto lines = read_all_telemetry_lines(out_dir, "Operator");
+  INFO("Operator lines: " << (lines.empty() ? std::string{} : lines.front()));
+  REQUIRE(any_line_with_all(lines,
+                            {pipeline_id,
+                             "\"PROJECTION(0)\"",
+                             "\"compiled_ns\"",
+                             "1234",
+                             "\"compiled_plan\"",
+                             "the plan"}));
   std::filesystem::remove_all(out_dir);
 }
 

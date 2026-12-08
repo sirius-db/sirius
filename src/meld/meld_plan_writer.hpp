@@ -19,6 +19,7 @@
 #include "expression/ast/node.hpp"
 #include "helper/logical_type.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <variant>
@@ -28,7 +29,7 @@ namespace sirius::meld {
 
 /**
  * @brief A run of Sirius operators to hand to Meld: filters and projections over a batch, bottom
- * up, and the ungrouped aggregate they feed.
+ * up, and the aggregate they feed, grouped or not.
  */
 struct meld_chain {
   /// Keeps its input's columns, of the rows @p condition holds for.
@@ -41,10 +42,30 @@ struct meld_chain {
   };
   using step = std::variant<filter, projection>;
 
+  /// One column of the aggregate's partial, over a column of what the last step yields.
+  struct partial {
+    enum class kind { count_star, count, sum, min, max };
+    kind what;
+    std::uint32_t column = 0;
+  };
+
   std::vector<sirius::logical_type> input_types;
   std::vector<step> steps;
-  std::vector<sirius::ast::aggregate const*> aggregates;
+  /// The columns the aggregate groups by, as positions in what the last step yields. None for an
+  /// ungrouped aggregate.
+  std::vector<std::uint32_t> keys;
+  std::vector<partial> partials;
 };
+
+/**
+ * @brief The partials Sirius's ungrouped aggregate computes for @p aggregates: AVG as its SUM and
+ * its COUNT, every other aggregate as itself.
+ *
+ * Returns std::nullopt and says why in @p why for a DISTINCT or ordered aggregate, an aggregate
+ * over an expression, and the aggregates Meld does not support.
+ */
+std::optional<std::vector<meld_chain::partial>> partials_of(
+  std::vector<sirius::ast::aggregate const*> const& aggregates, std::string& why);
 
 struct meld_plan {
   /// The plan as Meld's assembly, as its printer writes it.
@@ -54,11 +75,12 @@ struct meld_plan {
 };
 
 /**
- * @brief The Meld plan computing @p chain's per-batch partial: one row with a column per partial
- * Sirius's ungrouped aggregate makes, AVG as its SUM and its COUNT.
+ * @brief The Meld plan computing @p chain's per-batch partial: the keys, then a column per partial,
+ * one row per group, or one row in all when there are no keys.
  *
  * Returns std::nullopt and says why in @p why for what Meld does not support in this version:
- * decimals, integer sums, physical carriers, and the expressions it has no counterpart for.
+ * decimals, integer sums, floating point keys, physical carriers, and the expressions it has no
+ * counterpart for.
  */
 std::optional<meld_plan> write_meld_plan(meld_chain const& chain, std::string& why);
 

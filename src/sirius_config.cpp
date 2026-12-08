@@ -19,6 +19,7 @@
 #include "config/user_config.hpp"
 #include "config/yaml.hpp"
 #include "config/yaml_cpp.hpp"
+#include "distribution_defaults.hpp"
 #include "exec/config.hpp"
 #include "exec/thread_defaults.hpp"
 #include "exec/thread_util.hpp"
@@ -88,13 +89,8 @@ uint64_t derived_default_batch_size()
 
 }  // namespace config
 
-#ifdef SIRIUS_DISTRIBUTION_DEFAULTS
-bool const telemetry_config::default_enable_quent       = false;
-bool const distributed_config::default_register_options = false;
-#else
-bool const telemetry_config::default_enable_quent       = true;
-bool const distributed_config::default_register_options = true;
-#endif
+bool const telemetry_config::default_enable_quent       = !distribution_defaults;
+bool const distributed_config::default_register_options = !distribution_defaults;
 
 namespace {
 
@@ -709,6 +705,7 @@ try {
   ops.enable_dictionary_carrier                = op.enable_dictionary_carrier.get();
   ops.enable_dense_count_join                  = op.enable_dense_count_join.get();
   ops.enable_delim_aggregate_reuse             = op.enable_delim_aggregate_reuse.get();
+  ops.enable_equal_join_sharing                = op.enable_equal_join_sharing.get();
   ops.prove_unique_keys                        = op.pin_table_prove_unique_keys.get();
   ops.unique_exact_max_bytes                   = op.pin_table_unique_exact_max_bytes.get().count();
   ops.iceberg_equality_key_bounds_max_bytes =
