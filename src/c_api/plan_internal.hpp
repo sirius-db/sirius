@@ -101,6 +101,11 @@ class parquet_scan {
   explicit parquet_scan(source_type source) : source_(std::move(source)) {}
   source_type source_;
 };
+struct runtime_filter {
+  uint32_t id;
+  size_t column;            // a position in a join's key lists
+  sirius_filter_wait wait;  // of a scan; a join states SIRIUS_FILTER_WAIT_NEVER
+};
 struct filter {
   owner<sirius_plan_node> input;
   owner<sirius_expression> predicate;
@@ -122,6 +127,18 @@ struct top_n {
   owner<sirius_plan_node> input;
   std::vector<sort_key> keys;
   uint64_t limit;
+};
+struct hash_join {
+  owner<sirius_plan_node> probe;
+  owner<sirius_plan_node> build;
+  std::vector<size_t> probe_keys;
+  std::vector<size_t> build_keys;
+  sirius_join_type type;
+  std::vector<runtime_filter> filters;
+};
+struct nested_loop_join {
+  owner<sirius_plan_node> probe;
+  owner<sirius_plan_node> build;
 };
 struct measure {
   sirius_aggregate_function function;
@@ -184,7 +201,9 @@ struct sirius_plan_node {
                                   sirius::c_api::plan::aggregate,
                                   sirius::c_api::plan::project,
                                   sirius::c_api::plan::sort,
-                                  sirius::c_api::plan::top_n>;
+                                  sirius::c_api::plan::hash_join,
+                                  sirius::c_api::plan::top_n,
+                                  sirius::c_api::plan::nested_loop_join>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;

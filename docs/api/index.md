@@ -77,6 +77,37 @@ such a column that are not NULL: over a `case_()` whose other choice is
 `PlanNode::top_n()` keeps the first rows of that order, up to a limit. Both keep the node's
 columns.
 
+`PlanNode::hash_join()` joins a node, the probe side, with the node whose rows make the hash
+table. It is an inner join, or with `JoinType::left_semi` a left semi join: each probe row that
+has a match, one time, with the probe's columns only. With `JoinType::left` it is a left
+outer join: each probe row with each of its matches, or one time with NULL build columns if it
+has none. The build's columns are nullable in its output, and `Expression::is_null()` tells
+the rows without a match. With `JoinType::right_semi` it is a right semi join: each build row that
+has a match in the probe side, one time, with the build's columns only; the node still probes.
+With `JoinType::null_aware_left_anti` it is SQL's NOT IN: each probe row that has no match, with
+the probe's columns only, but no row at all if a build key is NULL, and no probe row whose key
+is NULL unless the build side has no row. It has one key, and each worker of its stage reads
+the whole build side, as a broadcast gives it. With `JoinType::right_anti` it is a right anti
+join: each build row that has no match in the probe side, with the build's columns only; the
+node still probes. With `JoinType::right` it is a right outer join: each build row with
+each of its matches, or one time with NULL probe columns if it has none; the probe's columns are
+nullable in its output, and the node still probes.
+
+`PlanNode::nested_loop_join()` is an inner nested-loop join: each row of a node, the probe
+side, with each row of the build side, with the probe's columns, then the build's. It states no
+condition. One on the pairs is a `filter()` of the join, whose predicate reads the columns of
+both sides: a HAVING against a scalar subquery is the groups, each paired with the subquery's
+one row, under a filter. Each worker of its stage reads the whole build side, as a broadcast
+gives it, and the join builds no runtime filter.
+
+An inner or a left semi join can build runtime filters for the scans of its probe side;
+a left outer join, which keeps the probe rows without a match, builds none,
+and neither does a right semi, a right anti, a null-aware left anti or a right outer
+join. A
+`RuntimeFilter` is an id the host chooses and a column: in the `JoinOptions` of `hash_join()` a
+position in the key lists. The join's end
+states `FilterWait::never`. A filter can let extra rows through; the join still decides.
+
 ## More documentation
 
 - [Build and development guide](https://github.com/sirius-db/sirius/blob/main/docs/DEVELOPMENT.md)
