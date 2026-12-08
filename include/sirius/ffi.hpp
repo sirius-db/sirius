@@ -301,7 +301,7 @@ class SIRIUS_FFI_EXPORT Fragment {
 
   /// Input stream `stream_id` (its columns declared with declare_input_column()) arrives through
   /// exchange `exchange_id` of the fragment's query, from `sender_count` workers, instead of by
-  /// relay_from() or push_received(). run() waits for every sender to end it. The fragment starts
+  /// relay_from(). run() waits for every sender to end it. The fragment starts
   /// to receive in build(): if build() then fails, the rows that arrive before another attempt
   /// are lost, so abort the query instead of building again.
   /// @throws after build().

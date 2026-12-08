@@ -177,8 +177,7 @@ void sirius_physical_streaming_sink::sink(const operator_data& input_data,
                                                      *space,
                                                      batch_telemetry(),
                                                      cudf::DEFAULT_HASH_SEED,
-                                                     _spec.preserve_input_order,
-                                                     partition_key_cast::normalize);
+                                                     _spec.preserve_input_order);
 
     for (std::size_t i = 0; i < slices.size(); ++i) {
       // Empty partition stays WAITING until finalize.
