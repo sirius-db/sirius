@@ -26,6 +26,8 @@
 
 #include <cucascade/cudf/gpu_data_representation.hpp>
 
+#include <deque>
+
 namespace sirius {
 namespace op {
 
@@ -150,6 +152,7 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
   }
   auto const& input   = dynamic_cast<const pipelineable_operator_data&>(input_data);
   auto const& batches = input.get_data_batches();
+  if (batches.size() > 1) { return execute_batches(input, stream); }
   if (batches.size() != 1) { throw internal_exception("Limit task requires one input batch"); }
   auto rows = sirius::get_batch_rows_and_bytes(*batches.front()).rows;
   if (!rows) { throw internal_exception("Cannot determine batch row count for unordered LIMIT"); }
@@ -162,6 +165,35 @@ std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execut
   stream.sync();
   claim.approve();
   return output;
+}
+
+std::unique_ptr<operator_data> sirius_physical_unordered_streaming_limit::execute_batches(
+  const pipelineable_operator_data& input, ::cuda::stream_ref stream)
+{
+  // An operator ahead of this one in the pipeline can emit several batches per task (a hash join
+  // gathers a large output in slices). Each batch claims its own rows.
+  std::deque<claim_request> claims;
+  std::vector<std::shared_ptr<cucascade::data_batch>> outputs;
+  auto const& batches = input.get_read_only_batches();
+  for (auto const& batch : batches) {
+    auto const view   = sirius::get_cudf_table_view(batch);
+    auto const& claim = claims.emplace_back(*this, static_cast<std::size_t>(view.num_rows()));
+    // The same 0-row output as a single-batch task that claims nothing.
+    if (claim.slice_count() == 0 && (!outputs.empty() || &batch != &batches.back())) { continue; }
+    auto const begin = static_cast<cudf::size_type>(claim.slice_begin());
+    auto const end   = static_cast<cudf::size_type>(claim.slice_begin() + claim.slice_count());
+    auto slices      = cudf::slice(view, {begin, end}, stream);
+    auto table       = std::make_unique<cudf::table>(
+      slices.front(), stream, batch.get_memory_space()->get_default_allocator());
+    outputs.push_back(sirius::make_data_batch(
+      std::move(table), *batch.get_memory_space(), stream, batch_telemetry()));
+  }
+  // Committed only once every output is complete, as in execute().
+  stream.sync();
+  for (auto& claim : claims) {
+    claim.approve();
+  }
+  return std::make_unique<pipelineable_operator_data>(std::move(outputs));
 }
 
 sirius_physical_streaming_limit::sirius_physical_streaming_limit(

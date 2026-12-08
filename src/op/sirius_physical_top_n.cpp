@@ -261,23 +261,40 @@ std::unique_ptr<operator_data> sirius_physical_top_n::execute(const operator_dat
       std::vector<std::shared_ptr<cucascade::data_batch>>{});
   }
 
-  if (input_batches.empty()) {
-    return std::make_unique<pipelineable_operator_data>();
-  } else if (input_batches.size() > 1) {
-    throw internal_exception("TopN expects a single input batch per execution");
-  }
+  if (input_batches.empty()) { return std::make_unique<pipelineable_operator_data>(); }
 
-  auto input_batch = input_batches[0];
-  auto* space      = input_batch.get_memory_space();
+  auto* space = input_batches[0].get_memory_space();
   if (space == nullptr) {
     return std::make_unique<pipelineable_operator_data>(
       std::vector<std::shared_ptr<cucascade::data_batch>>{});
   }
 
-  auto input_table_view =
-    input_batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view();
-  auto output_table = compute_top_n_table(
-    input_table_view, orders, limit, offset, stream, space->get_default_allocator());
+  // An operator ahead of this one in the pipeline can emit several batches per task (a hash join
+  // gathers a large output in slices). Each batch's top rows are kept, then the top of those.
+  std::vector<std::unique_ptr<cudf::table>> batch_tops;
+  batch_tops.reserve(input_batches.size());
+  for (auto const& batch : input_batches) {
+    batch_tops.push_back(compute_top_n_table(
+      batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view(),
+      orders,
+      limit,
+      offset,
+      stream,
+      space->get_default_allocator()));
+  }
+  std::unique_ptr<cudf::table> output_table;
+  if (batch_tops.size() == 1) {
+    output_table = std::move(batch_tops.front());
+  } else {
+    std::vector<cudf::table_view> views;
+    views.reserve(batch_tops.size());
+    for (auto const& top : batch_tops) {
+      views.push_back(top->view());
+    }
+    auto const combined = cudf::concatenate(views, stream, space->get_default_allocator());
+    output_table        = compute_top_n_table(
+      combined->view(), orders, limit, offset, stream, space->get_default_allocator());
+  }
   publish_top_n_boundary(output_table->view(),
                          orders,
                          limit,

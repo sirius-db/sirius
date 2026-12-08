@@ -341,6 +341,12 @@ TEST_CASE("BUILD_PROBE join output slices match DuckDB", "[hash_join_output_slic
     auto query = "SELECT probe.k, probe.v, build.v AS build_v " + from;
     query.replace(query.find("{}"), 2, join);
     mgpu::require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
+    // TOP_N and LIMIT run in the join's pipeline, so one task hands them all of its slices.
+    mgpu::require_gpu_matches_cpu(
+      con, query + " ORDER BY probe.k, probe.v, build_v LIMIT 100", /*force_cpu_reference=*/true);
+    mgpu::require_gpu_matches_cpu(con,
+                                  "SELECT count(*) FROM (" + query + " LIMIT 1000)",
+                                  /*force_cpu_reference=*/true);
   }
 
   CHECK(log_dir_contains(logs.path(), "Join Mode: BUILD_PROBE"));
