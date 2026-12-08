@@ -691,6 +691,14 @@ plan, a sort whose rows are exchanged between workers and that is left at 0 take
 because workers weight their samples by this budget (`set_cross_worker_boundaries()`). A sort that
 stays on worker 0 still waits for all its input.
 
+The boundary task writes what it chooses into the sort's range layout (`sort_range_layout`,
+`src/op/sort_range_layout.hpp`): the partition count, the boundary rows, the equal-key fractions
+and the sizing statistics, and in a distributed sort the range exchange's boundaries and, for
+each, the fraction of the rows equal to it that go to the lower worker. The planner
+hands the same layout (`range_layout()`) to the operators that cut rows by it, SORT_PARTITION and
+the range EXCHANGE_SINK, so neither holds this operator. The layout is `ready()` once the
+partitions are set, and nothing in it changes afterwards.
+
 Without a cross-worker hook, boundary computation is one task that takes one batch, and follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`. A distributed sort has a hook and differs: see the two-task path below.
 - `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.
 - `get_next_task_input_data()` (overridden) claims one waiting batch for the boundary task and moves the state to `SCHEDULED`.
@@ -720,7 +728,9 @@ With a cross-worker hook (a distributed sort) the boundary work is two tasks, so
 ### `sirius_physical_sort_partition` — `SORT_PARTITION`
 **File:** `src/op/sirius_physical_sort_partition.hpp`
 
-Range-partitions data according to boundaries computed by SORT_SAMPLE. Links to the sample operator via `_sample_op`.
+Range-partitions data according to the sort's range layout, which SORT_SAMPLE's boundary task
+writes. The planner sets the layout (`set_range_layout()`); the operator holds no reference to
+SORT_SAMPLE. It frees the layout's boundary rows when its pipeline ends.
 With a positive equal-key fraction, it cuts within matching rows in each sorted batch. A fixed
 hash of the batch ID supplies a reproducible rounding offset, spreading small batches across
 ranges. With no positive fractions, it uses the existing lower-bound cut. Splitting requires

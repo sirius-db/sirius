@@ -28,7 +28,7 @@ num_partitions = max(1, ceil(total_bytes / hash_partition_bytes))
 
 ### 3-Phase Sort Pipeline (PR #866)
 
-**Motivation:** Sorting datasets larger than GPU memory requires distributed sorting with dynamic partition boundaries. SORT_SAMPLE and SORT_PARTITION are tightly coupled (the partition operator reads boundaries directly from the sample operator via `_sample_op`), so colocating them in one pipeline eliminates an unnecessary repository hop and scheduling overhead.
+**Motivation:** Sorting datasets larger than GPU memory requires distributed sorting with dynamic partition boundaries. SORT_SAMPLE and SORT_PARTITION are tightly coupled (the partition operator cuts by the range layout the sample operator writes), so colocating them in one pipeline eliminates an unnecessary repository hop and scheduling overhead.
 
 **Mechanism:** ORDER_BY is split into 3 pipeline phases:
 1. **ORDER_BY + SORT_KEY_SAMPLE**: Local sort of each batch, then key rows of it are kept for the boundaries

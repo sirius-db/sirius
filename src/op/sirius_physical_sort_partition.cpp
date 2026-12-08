@@ -77,10 +77,12 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
   }
 
   // If no layout, a layout that is not ready or only 1 partition, pass through
-  if (!_layout || !_layout->ready() || _layout->num_partitions() <= 1) {
-    SIRIUS_LOG_DEBUG("Sort partition: passthrough ({} batches, {} partitions)",
+  auto const ready = _layout && _layout->ready();
+  if (!ready || _layout->num_partitions() <= 1) {
+    SIRIUS_LOG_DEBUG("Sort partition: passthrough ({} batches, {} partitions{})",
                      input_batches.size(),
-                     _layout ? _layout->num_partitions() : 1);
+                     ready ? _layout->num_partitions() : 1,
+                     _layout && !ready ? ", layout not ready" : "");
     return std::make_unique<sort_partition_output>(
       input.get_data_batches(), std::vector<std::size_t>(input.get_data_batches().size(), 0));
   }
