@@ -10,10 +10,18 @@ fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     #[cfg(feature = "generate-bindings")]
     bindings::run(&manifest);
+    println!("cargo:rustc-check-cfg=cfg(sirius_embedded_engine)");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     // Rustdoc needs only declarations; Miri tests provide Rust ABI stand-ins.
     println!("cargo:rerun-if-env-changed=CARGO_CFG_MIRI");
     if std::env::var_os("DOCS_RS").is_some() || std::env::var_os("CARGO_CFG_MIRI").is_some() {
+        return;
+    }
+
+    // Keep owning configuration wrappers out of the embedded translator archive.
+    println!("cargo:rerun-if-env-changed=SIRIUS_BUILDING_ENGINE");
+    if std::env::var("SIRIUS_BUILDING_ENGINE").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=sirius_embedded_engine");
         return;
     }
 

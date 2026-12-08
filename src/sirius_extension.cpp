@@ -14,38 +14,18 @@
  * limitations under the License.
  */
 
-#include "config.hpp"
-#include "duckdb/common/file_system.hpp"
-#include "duckdb/common/open_file_info.hpp"
-#include "duckdb/main/database.hpp"
-#include "exchange/exchange_runtime.hpp"
-#include "exchange/worker_control.hpp"
-#include "expression_evaluator/expression_evaluator_strategy.hpp"
-#include "telemetry/nvtx.hpp"
-
-#include <rmm/cuda_device.hpp>
-#include <rmm/cuda_stream.hpp>
-
-#include <absl/cleanup/cleanup.h>
-#include <cucascade/cudf/host_data_representation.hpp>
-#include <cucascade/data/data_batch.hpp>
-#include <cucascade/memory/common.hpp>
-#include <cucascade/memory/memory_reservation.hpp>
-#include <cucascade/memory/memory_space.hpp>
-#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
-
-// Forward-declare CUDA profiler API functions (linked via libcudart).
-extern "C" int cudaProfilerStart();
-extern "C" int cudaProfilerStop();
 #include "compression/plan_utils.hpp"
 #include "compression/spill_compression.hpp"
+#include "config.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/assert.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -56,6 +36,7 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/query_result.hpp"
@@ -72,10 +53,14 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/storage/single_file_block_manager.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "exchange/exchange_runtime.hpp"
+#include "exchange/worker_control.hpp"
+#include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
+#include "telemetry/nvtx.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/sirius_optimizer_extension.hpp"
@@ -83,6 +68,17 @@ extern "C" int cudaProfilerStop();
 #include <cudf/column/column.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
+
+#include <rmm/cuda_device.hpp>
+#include <rmm/cuda_stream.hpp>
+
+#include <absl/cleanup/cleanup.h>
+#include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/data/data_batch.hpp>
+#include <cucascade/memory/common.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
+#include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <array>
 #include <chrono>
@@ -105,6 +101,7 @@ extern "C" int cudaProfilerStop();
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "pin_table.hpp"
+#include "profiler_functions.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/duckdb.hpp"
 #include "sirius_config.hpp"
@@ -774,16 +771,6 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
   plan->ResolveOperatorTypes();
 
   return plan;
-}
-
-static unique_ptr<FunctionData> ProfilerBind(ClientContext& context,
-                                             TableFunctionBindInput& input,
-                                             vector<LogicalType>& return_types,
-                                             vector<Identifier>& names)
-{
-  return_types.push_back(LogicalType::BOOLEAN);
-  names.push_back("ok");
-  return nullptr;
 }
 
 struct PinTableArgs {
@@ -1754,40 +1741,6 @@ void SiriusRegistration::ResetSiriusCacheFunction(ClientContext& context,
   data.finished = true;
 }
 
-struct ProfilerFunctionData : public GlobalTableFunctionState {
-  bool finished = false;
-};
-
-static unique_ptr<GlobalTableFunctionState> ProfilerInit(ClientContext& context,
-                                                         TableFunctionInitInput& input)
-{
-  return make_uniq<ProfilerFunctionData>();
-}
-
-static void ProfilerStartFunction(ClientContext& context,
-                                  TableFunctionInput& data_p,
-                                  DataChunk& output)
-{
-  auto& data = data_p.global_state->Cast<ProfilerFunctionData>();
-  if (data.finished) return;
-  cudaProfilerStart();
-  output.data[0].Append(Value::BOOLEAN(true));
-  output.CheckCardinality(1);
-  data.finished = true;
-}
-
-static void ProfilerStopFunction(ClientContext& context,
-                                 TableFunctionInput& data_p,
-                                 DataChunk& output)
-{
-  auto& data = data_p.global_state->Cast<ProfilerFunctionData>();
-  if (data.finished) return;
-  cudaProfilerStop();
-  output.data[0].Append(Value::BOOLEAN(true));
-  output.CheckCardinality(1);
-  data.finished = true;
-}
-
 struct SiriusAnalyzeParquetData : public TableFunctionData {
   std::string path;
 };
@@ -2657,16 +2610,7 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
     sirius::exchange::register_worker_control_functions(instance);
   }
 
-  // Profiler control functions for nsys --capture-range=cudaProfilerApi
-  TableFunction profiler_start(
-    "profiler_start", {}, ProfilerStartFunction, ProfilerBind, ProfilerInit);
-  CreateTableFunctionInfo profiler_start_info(profiler_start);
-  catalog.CreateTableFunction(transaction, profiler_start_info);
-
-  TableFunction profiler_stop(
-    "profiler_stop", {}, ProfilerStopFunction, ProfilerBind, ProfilerInit);
-  CreateTableFunctionInfo profiler_stop_info(profiler_stop);
-  catalog.CreateTableFunction(transaction, profiler_stop_info);
+  sirius_duckdb::register_profiler_functions(catalog, transaction);
 
   // pin_table takes either a positional path (parquet) or no positional (duckdb,
   // where 'name' is the catalog table reference) — register both arities as a set.

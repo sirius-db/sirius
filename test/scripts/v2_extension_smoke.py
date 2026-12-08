@@ -35,6 +35,8 @@ LOAD {literal(args.extension.resolve())};
 SET sirius_log_backend = 'duckdb';
 CALL enable_logging(storage='stdout');
 SET gpu_execution = false;
+SELECT 'profiler_start', typeof(ok), * FROM profiler_start();
+SELECT 'profiler_stop', typeof(ok), * FROM profiler_stop();
 SELECT 'distributed settings: ' || count(*) FROM duckdb_settings()
 WHERE name LIKE 'sirius_exchange%' OR name = 'sirius_distributed_query_id';
 SELECT 'distributed functions: ' || count(DISTINCT function_name) FROM duckdb_functions()
@@ -51,6 +53,7 @@ SELECT SUM(id) FROM numbers WHERE id + 1 > 11;
 """
         print(sql, file=sys.stderr, flush=True)
         results = completed = 0
+        profiler_rows = []
         compiles = None
         distributed_settings = None
         distributed_functions = None
@@ -81,6 +84,8 @@ SELECT SUM(id) FROM numbers WHERE id + 1 > 11;
                 pass
             for line in process.stdout:
                 print(line, end="", file=sys.stderr, flush=True)
+                if line.startswith(("profiler_start|", "profiler_stop|")):
+                    profiler_rows.append(line.strip())
                 results += line.strip() == expected
                 completed += "Transparent GPU execution: query completed" in line
                 if match := re.search(r"\[jit-stats .*\bcompiles=(\d+)", line):
@@ -91,6 +96,11 @@ SELECT SUM(id) FROM numbers WHERE id + 1 > 11;
                     distributed_functions = int(line.split(": ")[1])
             if process.wait():
                 raise RuntimeError(f"DuckDB exited {process.returncode}")
+        if profiler_rows != [
+            "profiler_start|BOOLEAN|true",
+            "profiler_stop|BOOLEAN|true",
+        ]:
+            raise AssertionError(f"Unexpected profiler results: {profiler_rows}")
         if results != 3 or completed != 3:
             raise AssertionError(
                 f"Expected 3 correct results and 3 GPU executions; got {results} and {completed}"
