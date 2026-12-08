@@ -73,6 +73,14 @@ void validate_fragment_edges(exec::fragment_spec const& spec)
       spec.edges->query,
       64 - query_stream_bits);
   }
+  // What arrives for a retired query is dropped until a receiver attaches, so a receiver built
+  // now would miss the batches and ends that came before it and wait, or return fewer rows.
+  if (reads_exchange && spec.edges->service->has_retired(spec.edges->query)) {
+    throw sirius::invalid_input_exception(
+      "streaming_fragment: exchange query {} has ended on this worker; a query number is used "
+      "for one query",
+      spec.edges->query);
+  }
 }
 
 std::optional<exec::exchange_input_binding> bind_fragment_input(
