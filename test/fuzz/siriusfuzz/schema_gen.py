@@ -91,13 +91,12 @@ class Dataset:
         rng = random.Random(permutation_seed) if permutation_seed is not None else None
         for t in self.tables:
             if t.insert_select is not None:
-                if permutation_seed is None:
+                if rng is None or t.row_count < 2:
                     out.append(t.insert_select)
                 else:
-                    # The source rows stay identical; only their insertion order changes.
-                    order = (
-                        f" ORDER BY ((i * 17 + {permutation_seed % 1000003}) % 1000003)"
-                    )
+                    # Put a nonzero row first even for tiny facts, then shuffle the rest.
+                    first = rng.randrange(1, t.row_count)
+                    order = f" ORDER BY (i = {first}) DESC, hash(i + {first}), i"
                     out.append(t.insert_select.replace(" r(i);", " r(i)" + order + ";"))
                 continue
             order = list(range(len(t.rows)))

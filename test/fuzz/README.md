@@ -5,7 +5,13 @@
 Every campaign writes a coverage and budget table to `summary.txt`, machine-readable
 `coverage`, `accounting`, and `budget` sections to `summary.json`, and one row to
 `yield.jsonl` in the output root. Run `pixi run fuzz coverage-check <run-dir>`
-against a completed campaign. It counts features in the final emitted SQL tree
+against a completed campaign. Each yield row identifies its execution backend (`cpu`
+for a CPU-only harness check or `gpu` for Sirius). CPU-only runs record the second
+execution under `cpu_repeat_run`. The comparison budget counts completed baselines,
+including those followed by a failing setting variant. Per-feature coverage records
+the observed verdict and counts quarantined queries separately under `known_issues`.
+
+The coverage check counts features in the final emitted SQL tree
 and requires every claimed feature at least once and at least once per 1,000 queries.
 
 | Gap switch | Withheld behavior | Issue |

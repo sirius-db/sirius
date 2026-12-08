@@ -22,10 +22,6 @@ from .artifacts import write_json
 from .config import FuzzConfig, FUZZ_DIR
 
 
-# Verdicts of a query whose CPU and GPU results were both produced and compared.
-_COMPARED_VERDICTS = ("ok", "mismatch", "variant_mismatch", "ambiguous")
-
-
 @dataclass
 class QueryRecord:
     worker: int
@@ -50,6 +46,7 @@ class QueryRecord:
     reduced_comparison: str = "multiset"  # mode the reducer accepted reduced_sql under
     evidence: dict[str, Any] = field(default_factory=dict)
     context: dict[str, Any] = field(default_factory=dict)
+    baseline_compared: bool = False
 
 
 @dataclass
@@ -163,6 +160,7 @@ class Report:
         self.accounting_by_worker: dict[int, collections.Counter[str]] = {}
         self.accounting_by_dataset: dict[str, collections.Counter[str]] = {}
         self.coverage: dict[str, collections.Counter[str]] = {}
+        self.known_by_feature: collections.Counter[str] = collections.Counter()
         self.loss_queries: collections.Counter[str] = collections.Counter()
         self.loss_seconds: collections.Counter[str] = collections.Counter()
         self.started = time.time()
@@ -201,8 +199,7 @@ class Report:
                 verdict = Verdict.KNOWN_ISSUE
                 break
         self.counts[rec.verdict] += 1
-        # Judged as observed: a known mismatch still completed its comparison.
-        if observed.value in _COMPARED_VERDICTS:
+        if rec.baseline_compared:
             self.compared += 1
         else:
             bucket = rec.verdict
@@ -216,7 +213,9 @@ class Report:
             rec.dataset, collections.Counter()
         ).update(rec.phase_seconds)
         for tag in set(rec.generator_tags):
-            self.coverage.setdefault(tag, collections.Counter())[rec.verdict] += 1
+            self.coverage.setdefault(tag, collections.Counter())[observed.value] += 1
+            if issue is not None:
+                self.known_by_feature[tag] += 1
         if verdict == Verdict.CPU_ERROR:
             self.cpu_error_reasons[normalize_reason(rec.reason)] += 1
         self._log.write(json.dumps(asdict(rec), default=str) + "\n")
@@ -545,7 +544,11 @@ class Report:
                 for stem, stats in sorted(self.accounting_by_dataset.items())
             },
             "coverage": {
-                tag: {"queries": sum(counts.values()), "verdicts": dict(counts)}
+                tag: {
+                    "queries": sum(counts.values()),
+                    "verdicts": dict(counts),
+                    "known_issues": self.known_by_feature[tag],
+                }
                 for tag, counts in sorted(self.coverage.items())
             },
             "budget": {
@@ -692,8 +695,7 @@ class Report:
             n = entry["queries"]
             verdicts = entry["verdicts"]
             fallback = sum(
-                verdicts.get(k, 0)
-                for k in ("plan_fallback", "runtime_fallback", "known_issue")
+                verdicts.get(k, 0) for k in ("plan_fallback", "runtime_fallback")
             )
             error = n - verdicts.get("ok", 0) - fallback
             denom = n or 1
@@ -711,24 +713,31 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
     claimed = ["where"]
     if f.aggregates.functions:
         claimed += ["group_by", "ungrouped_aggregate"]
-    if f.aggregates.filter:
+    if f.aggregates.filter and set(f.aggregates.functions) - {"first"}:
         claimed.append("agg:filter")
-    claimed += [f"join:{jt}" for jt in f.joins.types]
+    joins = f.joins
+    types = set(joins.types)
     if f.full_join:
-        claimed.append("join:full")
+        types.add("full")
     if f.cross_join:
-        claimed.append("join:cross")
-    for switch, tag in (
-        (f.joins.any_join, "join:any"),
-        (f.joins.self_join, "join:self"),
-        (f.joins.grouped_inputs, "join:grouped_inputs"),
-        (f.joins.expression_keys, "join:expression_keys"),
-        (f.joins.on_filters, "join:on_filters"),
-        (f.joins.max_tables >= 5, "join:long_chain"),
-        (f.joins.star_share > 0, "join:star"),
-    ):
-        if switch:
-            claimed.append(tag)
+        types.add("cross")
+    if joins.max_tables >= 2 and types:
+        claimed += [f"join:{jt}" for jt in sorted(types)]
+        inner = "inner" in types
+        if inner and joins.any_join and joins.any_join_share > 0:
+            claimed.append("join:any")
+        if inner and joins.self_join and joins.self_join_share > 0:
+            claimed.append("join:self")
+        if inner and joins.grouped_inputs and "count_star" in f.aggregates.functions:
+            claimed.append("join:grouped_inputs")
+        if types - {"cross"} and joins.expression_keys:
+            claimed.append("join:expression_keys")
+        if types & {"inner", "left", "right", "full"} and joins.on_filters:
+            claimed.append("join:on_filters")
+        if joins.max_tables >= 5 and types - {"cross", "full"}:
+            claimed.append("join:long_chain")
+        if joins.max_tables >= 3 and joins.star_share > 0 and types - {"cross"}:
+            claimed.append("join:star")
     if f.grouping_sets:
         claimed.append("grouping_sets")
     if f.order_by.enabled:
@@ -772,15 +781,16 @@ def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
         "date_timestamp",
         "try_cast",
     ):
-        if getattr(f.casts, name):
+        if f.casts.enabled and getattr(f.casts, name):
             claimed.append(f"cast_boundary:{name}")
     if f.aggregates.expression_args:
-        claimed += [
-            "agg:expression:sum_case",
-            "agg:expression:count_case",
-            "agg:expression:cast_minmax",
-        ]
-    if f.aggregates.hugeint_sum:
+        if "sum" in f.aggregates.functions:
+            claimed.append("agg:expression:sum_case")
+        if "count" in f.aggregates.functions:
+            claimed.append("agg:expression:count_case")
+        if {"min", "max"} & set(f.aggregates.functions):
+            claimed.append("agg:expression:cast_minmax")
+    if f.aggregates.hugeint_sum and "sum" in f.aggregates.functions:
         claimed.append("agg:hugeint_sum")
     accepted_widths = {
         "DECIMAL(9,2)",

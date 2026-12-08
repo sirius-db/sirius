@@ -389,6 +389,29 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(cfg.features.joins.max_tables, 2)
         self.assertEqual(cfg.features.subqueries.max_depth, 1)
 
+    @unittest.skipUnless(SHELL, "no DuckDB shell available")
+    def test_selftest_reports_cpu_comparisons_in_yield_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = build_parser().parse_args(
+                [
+                    "selftest",
+                    "--queries",
+                    "3",
+                    "--seed",
+                    "42",
+                    "--shell",
+                    SHELL,
+                    "--out",
+                    tmp,
+                ]
+            )
+            self.assertEqual(cmd_selftest(args), 0)
+            row = json.loads((pathlib.Path(tmp) / "yield.jsonl").read_text())
+            self.assertEqual(row["backend"], "cpu")
+            self.assertGreater(row["budget"]["compared"], 0)
+            self.assertIn("cpu_repeat_run", row["accounting"])
+            self.assertNotIn("gpu_run", row["accounting"])
+
     def test_startup_crash_does_not_exhaust_query_restart_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load_config(None)

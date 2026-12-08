@@ -441,10 +441,12 @@ def has_computed_float(items: list[SelectItem]) -> bool:
     on such values only within tolerance, so sorting on them can legitimately permute
     near-ties; they are not usable as ORDER BY keys for a positional comparison or LIMIT.
     """
-    return any(
-        it.expr.kind == "float"
-        and (not isinstance(it.expr, ColumnRef) or it.expr.computed_float)
-        for it in items
+    return any(is_computed_float(it.expr) for it in items)
+
+
+def is_computed_float(expr: Expr) -> bool:
+    return expr.kind == "float" and (
+        not isinstance(expr, ColumnRef) or expr.computed_float
     )
 
 

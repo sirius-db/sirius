@@ -288,6 +288,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "configuration": pathlib.Path(cfg.source_path).name,
         "config_hash": summary["config_hash"],
         "mode": args.mode,
+        "backend": "cpu" if engine.cpu_only else "gpu",
         "status": summary["status"],
         "budget": summary["budget"],
         "accounting": summary["accounting"],

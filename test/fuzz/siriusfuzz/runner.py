@@ -140,7 +140,13 @@ class Evaluator:
     # -- main entry --------------------------------------------------------
 
     def evaluate(
-        self, query: Query | None, sql: str, worker: int, dataset_stem: str, seed: int
+        self,
+        query: Query | None,
+        sql: str,
+        worker: int,
+        dataset_stem: str,
+        seed: int,
+        on_baseline_compared: Callable[[], None] | None = None,
     ) -> QueryRecord:
         mode = self.replay_mode or compare_mode(query)
         rec = QueryRecord(
@@ -154,6 +160,7 @@ class Evaluator:
         rec.labels = labels(query) if query is not None else []
         cpu = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
         rec.elapsed_cpu = cpu.elapsed
+        rec.phase_seconds["cpu_run"] = cpu.elapsed
         if cpu.status == "crash":
             return self._crashed(rec, cpu, "CPU phase: ")
         if cpu.status == "timeout":
@@ -165,17 +172,24 @@ class Evaluator:
             return rec
         assert cpu.result is not None
         self._type_columns(sql, cpu.result)
-        if not self.s.gpu_available:
-            # cpu-only harness check: a second CPU run must agree with the first.
-            gpu = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
-        else:
+        if self.s.gpu_available:
             gpu = self.s.run(sql, gpu=True, timeout=self.timeout)
-        rec.elapsed_gpu = gpu.elapsed
+            rec.elapsed_gpu = gpu.elapsed
+            rec.phase_seconds["gpu_run"] = gpu.elapsed
+        else:
+            # The harness self-check repeats the reference query on the CPU.
+            gpu = self.s.run(sql, gpu=False, timeout=self.cpu_timeout)
+            rec.elapsed_cpu += gpu.elapsed
+            rec.phase_seconds["cpu_repeat_run"] = gpu.elapsed
         if gpu.status == "crash":
             return self._crashed(rec, gpu, "")
         if gpu.status == "timeout":
             rec.verdict = Verdict.TIMEOUT.value
-            rec.reason = f"GPU run exceeded {self.timeout}s"
+            rec.reason = (
+                f"GPU run exceeded {self.timeout}s"
+                if self.s.gpu_available
+                else f"CPU repeat exceeded {self.cpu_timeout}s"
+            )
             return rec
         if gpu.status == "error":
             verdict, reason = classify_gpu_error(gpu.error)
@@ -186,6 +200,9 @@ class Evaluator:
         assert gpu.result is not None
         gpu.result.columns = cpu.result.columns
         outcome = compare_results(cpu.result, gpu.result, mode == "ordered", self.tol)
+        rec.baseline_compared = True
+        if on_baseline_compared is not None:
+            on_baseline_compared()
         if not outcome.equal:
             if self.cfg.oracle.ambiguity_filter and self._is_ambiguous(
                 sql, cpu.result, mode
@@ -619,25 +636,34 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                     send({"type": "stats", "stats": dict(new_stats)})
                     reported_stats = qgen.stats.copy()
                 sql = query.sql()
+                generator_tags = sorted(new_stats)
                 send(
                     {
                         "type": "begin",
                         "sql": sql,
                         "dataset": stem,
                         "labels": labels(query),
+                        "generator_tags": generator_tags,
                     }
                 )
                 try:
                     eval_start = time.monotonic()
                     session.begin_query(sql)
-                    rec = evaluator.evaluate(query, sql, w, stem, ds_seed)
+                    rec = evaluator.evaluate(
+                        query,
+                        sql,
+                        w,
+                        stem,
+                        ds_seed,
+                        on_baseline_compared=lambda: send(
+                            {"type": "baseline_compared"}
+                        ),
+                    )
                     eval_seconds = time.monotonic() - eval_start
-                    rec.phase_seconds["cpu_run"] = rec.elapsed_cpu
-                    rec.phase_seconds["gpu_run"] = rec.elapsed_gpu
                     rec.phase_seconds["evaluation_other"] = max(
                         0.0, eval_seconds - sum(rec.phase_seconds.values())
                     )
-                    rec.generator_tags = sorted(new_stats)
+                    rec.generator_tags = generator_tags
                     rec.evidence = dict(session.evidence)
                     send({"type": "result", "record": asdict(rec)})
                     if (
@@ -766,6 +792,16 @@ class OrchestratorOptions:
     mode: str = "correctness"
 
 
+@dataclass
+class InFlightQuery:
+    sql: str
+    dataset: str
+    started: float
+    labels: list[str]
+    generator_tags: list[str]
+    baseline_compared: bool = False
+
+
 class Orchestrator:
     def __init__(
         self, cfg: FuzzConfig, report: Report, seed: int, opts: OrchestratorOptions
@@ -779,7 +815,7 @@ class Orchestrator:
         self.queue = Mailbox(report.run_dir / "messages")
         self.stop = self.ctx.Event()
         self.procs: dict[int, Any] = {}
-        self.inflight: dict[int, tuple[str, str, float, list[str]]] = {}
+        self.inflight: dict[int, InFlightQuery] = {}
         self.stderr_paths: dict[int, str] = {}
         self.last_seen: dict[int, float] = {}
         self.respawns = 0
@@ -969,7 +1005,7 @@ class Orchestrator:
                         self._worker_died(w, p, finished)
                     continue
                 sql_info = self.inflight.get(w)
-                if sql_info is not None and self._overdue(w, sql_info[2], now):
+                if sql_info is not None and self._overdue(w, sql_info.started, now):
                     self._worker_hung(w, p, sql_info, finished)
                 elif sql_info is None and self._overdue(
                     w, self.last_seen[w], now, self.opts.startup_timeout
@@ -1021,13 +1057,20 @@ class Orchestrator:
         self.last_seen[w] = time.time()
         t = msg["type"]
         if t == "begin":
-            self.inflight[w] = (
+            self.inflight[w] = InFlightQuery(
                 msg["sql"],
                 msg["dataset"],
                 time.time(),
                 msg.get("labels", []),
+                msg.get("generator_tags", []),
             )
+        elif t == "baseline_compared":
+            if w in self.inflight:
+                self.inflight[w].baseline_compared = True
         elif t == "result":
+            if w in self.inflight:
+                # A later reducer failure is a separate observation.
+                self.inflight[w].baseline_compared = False
             rec = QueryRecord(**msg["record"])
             name = self.report.add(rec)
             self.total_results += 1
@@ -1064,7 +1107,7 @@ class Orchestrator:
                     {
                         "worker": w,
                         "reason": reason,
-                        "sql": sql_info[0] if sql_info else None,
+                        "sql": sql_info.sql if sql_info else None,
                     }
                 )
                 p = self.procs.get(w)
@@ -1102,16 +1145,17 @@ class Orchestrator:
         tail = self._stderr_tail(w)
         reason = extract_crash_reason(tail, p.exitcode)
         if info is not None:
-            sql, stem, _, query_labels = info
             rec = QueryRecord(
                 w,
-                stem,
+                info.dataset,
                 self.seed,
-                sql,
+                info.sql,
                 Verdict.CRASH.value,
                 reason=reason,
                 detail=tail[-4000:],
-                labels=query_labels,
+                labels=info.labels,
+                generator_tags=info.generator_tags,
+                baseline_compared=info.baseline_compared,
             )
             self._attach_active(w, rec)
             if self._reducer_outside_query(rec):
@@ -1142,23 +1186,24 @@ class Orchestrator:
         self,
         w: int,
         p: Any,
-        info: tuple[str, str, float, list[str]],
+        info: InFlightQuery,
         finished: set[int],
     ) -> None:
-        sql, stem, since, query_labels = info
         self.inflight.pop(w, None)
         self._kill_worker(w, p, wait=False)
         finished.add(w)
         tail = self._stderr_tail(w)
         rec = QueryRecord(
             w,
-            stem,
+            info.dataset,
             self.seed,
-            sql,
+            info.sql,
             Verdict.TIMEOUT.value,
-            reason=f"no progress for {time.time() - since:.0f}s; worker killed",
+            reason=f"no progress for {time.time() - info.started:.0f}s; worker killed",
             detail=tail[-4000:],
-            labels=query_labels,
+            labels=info.labels,
+            generator_tags=info.generator_tags,
+            baseline_compared=info.baseline_compared,
         )
         self._attach_active(w, rec)
         if self._reducer_outside_query(rec):
@@ -1171,7 +1216,7 @@ class Orchestrator:
             rec.verdict = Verdict.CPU_TIMEOUT.value
         self.report.add(rec)
         self.total_results += 1
-        self._say(f"[w{w}] HANG: killed after {time.time() - since:.0f}s")
+        self._say(f"[w{w}] HANG: killed after {time.time() - info.started:.0f}s")
         self._maybe_respawn(w, finished, after_pid=p.pid)
 
     def _maybe_respawn(

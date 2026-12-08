@@ -426,6 +426,79 @@ class CastQuarantine(unittest.TestCase):
             self.assertEqual(seen_float, enabled)
 
 
+class FeatureSettings(unittest.TestCase):
+    def test_union_only_keeps_exact_keys(self):
+        cfg = load_config(
+            None,
+            [
+                "features.set_ops.union_all=false",
+                "features.set_ops.union=true",
+                "features.set_ops.except=false",
+                "features.set_ops.intersect=false",
+                "features.float_exact_keys=false",
+            ],
+        )
+        dg = DataGenerator(cfg, random.Random(11))
+        qg = QueryGenerator(cfg, dg.generate(11), random.Random(11), dg)
+        for _ in range(200):
+            query = qg._gen_setop(0)
+            self.assertEqual(query.op, "UNION")
+            self.assertFalse(any(has_computed_float(arm.items) for arm in query.arms))
+
+    def test_sum_only_and_master_cast_switch(self):
+        from siriusfuzz.report import _CLAIMED_FEATURES
+
+        cfg = load_config(
+            None,
+            [
+                "features.aggregates.functions=[sum]",
+                "features.aggregates.expression_args=true",
+                "features.casts.enabled=false",
+            ],
+        )
+        dg = DataGenerator(cfg, random.Random(31))
+        qg = QueryGenerator(cfg, dg.generate(31), random.Random(31), dg)
+        for _ in range(200):
+            query = qg.generate()
+            for node in walk(query):
+                if isinstance(node, Agg):
+                    self.assertEqual(node.name, "sum", query.sql())
+                if isinstance(node, Cast):
+                    self.assertFalse(node.family, query.sql())
+        self.assertGreater(qg.stats["agg:filter"], 0)
+        self.assertGreater(qg.stats["agg:expression:sum_case"], 0)
+        self.assertFalse(
+            any(t.startswith("cast_boundary:") for t in _CLAIMED_FEATURES(cfg))
+        )
+
+    def test_count_distinct_uses_exact_keys(self):
+        from siriusfuzz import sqltypes as st
+        from siriusfuzz.query_gen import Scope, ScopeTable
+
+        for allow in (True, False):
+            cfg = load_config(
+                None,
+                [
+                    "features.aggregates.functions=[count]",
+                    "features.aggregates.filter=false",
+                ],
+            )
+            cfg.features.float_exact_keys = allow
+            dg = DataGenerator(cfg, random.Random(4))
+            qg = QueryGenerator(cfg, dg.generate(4), random.Random(4), dg)
+            raw = ColumnRef("a", "raw", st.DOUBLE)
+            computed = ColumnRef("a", "computed", st.DOUBLE, computed_float=True)
+            scope = Scope([ScopeTable("a", [raw, computed])])
+            qg._gen_expr = lambda *args: computed
+            args = [
+                agg.arg
+                for _ in range(60)
+                if (agg := qg._gen_agg(scope, 0, grouped=True)).distinct
+            ]
+            self.assertTrue(args)
+            self.assertTrue(all(arg is (computed if allow else raw) for arg in args))
+
+
 class JoinBudget(unittest.TestCase):
     def test_coverage_only_counts_joins_in_the_emitted_query(self):
         cfg = load_config(None)
@@ -457,15 +530,54 @@ class JoinBudget(unittest.TestCase):
         from siriusfuzz.query_gen import Scope, ScopeTable
 
         outer = Scope([ScopeTable("a", [ColumnRef("a", "k", st.INTEGER)])])
-        inner = Scope([ScopeTable("b", [ColumnRef("b", "k", st.INTEGER)])], outer=outer)
+
+        def refers_to_outer(query):
+            return any(isinstance(n, ColumnRef) and n.alias == "a" for n in walk(query))
+
         for share in (0.0, 1.0):
             cfg = load_config(
-                None, [f"features.subqueries.correlated_in_share={share}"]
+                None,
+                [
+                    f"features.subqueries.correlated_in_share={share}",
+                    "features.complexity.query=0",
+                ],
             )
             dg = DataGenerator(cfg, random.Random(5))
             qg = QueryGenerator(cfg, dg.generate(5), random.Random(5), dg)
-            self.assertEqual(qg._correlation(inner, "in") is not None, share == 1.0)
-            self.assertIsNotNone(qg._correlation(inner, "exists"))
+            for _ in range(100):
+                sub = qg._gen_select(1, outer, mode="in", required_kind="int")
+                self.assertEqual(refers_to_outer(sub), share == 1.0, sub.sql())
+            self.assertTrue(
+                any(
+                    refers_to_outer(qg._gen_select(1, outer, mode="exists"))
+                    for _ in range(30)
+                )
+            )
+
+    def test_join_limits_apply_to_generation_and_coverage(self):
+        from siriusfuzz.report import _CLAIMED_FEATURES
+
+        for max_tables, types in ((1, ["inner"]), (2, ["left"]), (2, ["inner"])):
+            cfg = load_config(None)
+            joins = cfg.features.joins
+            joins.max_tables = max_tables
+            joins.types = types
+            joins.self_join_share = joins.any_join_share = 0.0
+            cfg.features.cross_join = False
+            dg = DataGenerator(cfg, random.Random(21))
+            qg = QueryGenerator(cfg, dg.generate(21), random.Random(21), dg)
+            for _ in range(100):
+                qg.generate()
+            claimed = {t for t in _CLAIMED_FEATURES(cfg) if t.startswith("join:")}
+            if max_tables == 1:
+                self.assertFalse(claimed)
+                self.assertFalse(any(t.startswith("join:") for t in qg.stats))
+            else:
+                self.assertNotIn("join:star", claimed)
+                self.assertNotIn("join:any", claimed)
+                self.assertNotIn("join:self", claimed)
+                self.assertEqual("join:grouped_inputs" in claimed, "inner" in types)
+                self.assertEqual(qg.stats["join:grouped_inputs"] > 0, "inner" in types)
 
     def test_cross_join_respects_row_product(self):
         for limit, expected in ((1, False), (100_000, True)):
@@ -1032,10 +1144,14 @@ class GeneratorValidity(unittest.TestCase):
                 "data.rows=[20,200]",
                 "features.window_functions=true",
                 "features.complexity.query=0.0",
+                "features.limit.enabled=false",
             ],
         )
         dg = DataGenerator(cfg, random.Random(4))
         ds = dg.generate(4)
+        # k breaks ties in the other columns and identifies rows across permutations.
+        for table in ds.tables:
+            table.rows = [(i, *row[1:]) for i, row in enumerate(table.rows)]
         qg = QueryGenerator(cfg, ds, random.Random(4), dg)
         checked = 0
         with tempfile.TemporaryDirectory() as tmp:
@@ -1052,9 +1168,6 @@ class GeneratorValidity(unittest.TestCase):
                     ):
                         continue
                     sql = query.sql()
-                    # LIMIT/OFFSET may cut through ties when the profile allows it.
-                    if "row_number()" not in sql or "LIMIT" in sql or "OFFSET" in sql:
-                        continue
                     results = []
                     for alias in ("base", "perm"):
                         session.use(alias)
@@ -1064,10 +1177,7 @@ class GeneratorValidity(unittest.TestCase):
                     outcome = compare_results(
                         results[0].result, results[1].result, False, Tolerances()
                     )
-                    # ROW_NUMBER is unspecified when its ORDER BY keys tie;
-                    # source permutation may assign tied rows different numbers.
-                    if not outcome.equal:
-                        continue
+                    self.assertTrue(outcome.equal, f"{outcome.detail}\n{sql}")
                     checked += 1
             finally:
                 session.close()

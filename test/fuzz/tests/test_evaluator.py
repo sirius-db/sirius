@@ -25,6 +25,7 @@ from siriusfuzz.report import (
 )
 from siriusfuzz.runner import (
     Evaluator,
+    InFlightQuery,
     Orchestrator,
     OrchestratorOptions,
     wants_reduction,
@@ -306,6 +307,50 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(rec.verdict, Verdict.VARIANT_MISMATCH.value)
         self.assertEqual(list(rec.variant), ["hash_partition_bytes"])
 
+    def test_variant_failures_preserve_the_comparison_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(None)
+            report = Report(pathlib.Path(tmp), cfg, [], 1)
+            for failure, verdict in (
+                (RunResult("timeout"), "timeout"),
+                (RunResult("crash", error="SIGSEGV", exitcode=-11), "crash"),
+                (gpu_plan_fallback(None, None, None, None), "plan_fallback"),
+            ):
+                rec, _ = evaluate(
+                    lambda sql, cols, rows, session: (
+                        failure
+                        if session.settings
+                        else gpu_ok(sql, cols, rows, session)
+                    ),
+                    **{"variants.per_query": "1"},
+                )
+                self.assertEqual(rec.verdict, verdict)
+                self.assertTrue(rec.baseline_compared)
+                report.add(rec)
+            summary = report.finish()
+            self.assertEqual(summary["budget"]["compared"], 3)
+            self.assertEqual(sum(summary["budget"]["lost_queries"].values()), 0)
+
+    def test_cpu_only_repeat_is_timed_as_cpu_work(self):
+        session = FakeSession(gpu_ok)
+        session.gpu_available = False
+        evaluator = Evaluator(load_config(None), session, lambda msg: None)
+        result = ResultSet([ColumnInfo("c0", st.INTEGER)], [(1,)])
+        with patch.object(
+            session,
+            "run",
+            side_effect=[
+                RunResult("ok", result, elapsed=1),
+                RunResult("ok", result, elapsed=2),
+            ],
+        ):
+            rec = evaluator.evaluate(None, "SELECT 1", 0, "d", 1)
+        self.assertTrue(rec.baseline_compared)
+        self.assertEqual((rec.elapsed_cpu, rec.elapsed_gpu), (3, 0))
+        self.assertEqual(rec.phase_seconds["cpu_run"], 1)
+        self.assertEqual(rec.phase_seconds["cpu_repeat_run"], 2)
+        self.assertNotIn("gpu_run", rec.phase_seconds)
+
     def test_variant_reduction_requires_cpu_matching_baseline(self):
         for base_value, variant_value, accepted in (
             (1.0, 2.0, False),
@@ -473,7 +518,16 @@ class ReportTests(unittest.TestCase):
             report = Report(root / "run", cfg, [], 1)
             runner = Orchestrator(cfg, report, 1, OrchestratorOptions(quiet=True))
             runner.active_paths[0] = active
-            runner.inflight[0] = ("SELECT current", "w0-d0", time.time(), [])
+            runner._handle(
+                {
+                    "type": "begin",
+                    "worker": 0,
+                    "sql": "SELECT current",
+                    "dataset": "w0-d0",
+                    "generator_tags": ["join:any"],
+                },
+                set(),
+            )
             process = SimpleNamespace(exitcode=-11, pid=0)
             with patch.object(runner, "_maybe_respawn"), patch.object(
                 runner, "_kill_group"
@@ -482,8 +536,43 @@ class ReportTests(unittest.TestCase):
             record = json.loads(report.log_path.read_text().splitlines()[0])
             self.assertEqual(record["verdict"], "crash")
             self.assertEqual(record["sql"], "SELECT current")
+            self.assertEqual(record["generator_tags"], ["join:any"])
             self.assertFalse(record["reason"].startswith("CPU phase"))
             report.finish()
+
+    def test_hung_variant_keeps_tags_and_completed_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(None)
+            root = pathlib.Path(tmp)
+            report = Report(root, cfg, [], 1)
+            runner = Orchestrator(cfg, report, 1, OrchestratorOptions(quiet=True))
+            runner._handle(
+                {
+                    "type": "begin",
+                    "worker": 0,
+                    "sql": "SELECT 1",
+                    "dataset": "d",
+                    "generator_tags": ["where"],
+                },
+                set(),
+            )
+            runner._handle({"type": "baseline_compared", "worker": 0}, set())
+            active = root / "active.json"
+            active.write_text(
+                json.dumps(
+                    {"stage": "evaluation", "settings": {"hash_partition_bytes": 128}}
+                )
+            )
+            runner.active_paths[0] = active
+            with patch.object(runner, "_kill_worker"), patch.object(
+                runner, "_maybe_respawn"
+            ):
+                runner._worker_hung(
+                    0, SimpleNamespace(pid=0), runner.inflight[0], set()
+                )
+            summary = report.finish()
+            self.assertEqual(summary["budget"]["compared"], 1)
+            self.assertEqual(summary["coverage"]["where"]["verdicts"], {"timeout": 1})
 
     def test_supervisor_reads_last_messages_of_an_exited_worker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -566,10 +655,11 @@ class ReportTests(unittest.TestCase):
                     active_path.write_text(json.dumps(active_state))
                     runner = Orchestrator(cfg, report, 1, OrchestratorOptions())
                     runner.active_paths[0] = active_path
-                    runner.inflight[0] = (
+                    runner.inflight[0] = InFlightQuery(
                         "SELECT original",
                         "synthetic",
                         time.time(),
+                        [],
                         [],
                     )
                     runner._say = lambda message: None
@@ -677,6 +767,8 @@ class ReportTests(unittest.TestCase):
                     next(pathlib.Path(tmp).glob("run-*/summary.json")).read_text()
                 )
                 self.assertEqual(summary["mode"], mode)
+                history = json.loads((pathlib.Path(tmp) / "yield.jsonl").read_text())
+                self.assertEqual(history["backend"], "gpu")
 
     def test_run_checks_readiness_first_and_defaults_to_a_time_budget(self):
         seen = {}
@@ -759,6 +851,39 @@ class ReportTests(unittest.TestCase):
             self.assertIn("findings (1 unique)", text)
             self.assertIn("[known_issue]", text)
             self.assertIn("sirius-db/sirius#9999: ", text)
+
+    def test_coverage_classifies_quarantined_errors_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(None)
+            report = Report(pathlib.Path(tmp), cfg, [KnownIssue(".", "known")], 1)
+            for verdict in ("gpu_error", "runtime_fallback"):
+                report.add(
+                    QueryRecord(
+                        0,
+                        "d",
+                        1,
+                        "SELECT 1",
+                        verdict,
+                        reason="known reason",
+                        generator_tags=["where"],
+                    )
+                )
+            summary = report.finish()
+            self.assertEqual(summary["counts"], {"known_issue": 2})
+            self.assertEqual(
+                summary["coverage"]["where"],
+                {
+                    "queries": 2,
+                    "known_issues": 2,
+                    "verdicts": {"gpu_error": 1, "runtime_fallback": 1},
+                },
+            )
+            line = next(
+                line
+                for line in report.render_summary(summary).splitlines()
+                if line.startswith("  where ")
+            )
+            self.assertIn("0.0/ 50.0/ 50.0", line)
 
     def test_summary_groups_gaps_by_their_reduced_reason(self):
         with tempfile.TemporaryDirectory() as tmp:

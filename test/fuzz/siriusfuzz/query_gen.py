@@ -55,6 +55,7 @@ from .sqlast import (
     Window,
     has_computed_float,
     has_computed_float_output,
+    is_computed_float,
     walk,
 )
 
@@ -457,16 +458,13 @@ class QueryGenerator:
             and "ALL" not in op
             and any(has_computed_float(arm.items) for arm in arms)
         ):
-            if op in ("EXCEPT", "INTERSECT") and "float" in kinds:
-                # Their ALL forms cannot compare floating-point keys at all.
-                kinds = ["int" if kind == "float" else kind for kind in kinds]
-                types = [CONCRETE[k] for k in kinds]
-                arms = [
-                    self._gen_select(depth=depth + 1, outer=None, required=types)
-                    for _ in range(len(arms))
-                ]
-            else:
-                op = "UNION ALL" if op == "UNION" else f"{op} ALL"
+            # Preserve the selected operation and regenerate its arms with exact keys.
+            kinds = ["int" if kind == "float" else kind for kind in kinds]
+            types = [CONCRETE[k] for k in kinds]
+            arms = [
+                self._gen_select(depth=depth + 1, outer=None, required=types)
+                for _ in arms
+            ]
         if op.startswith(("EXCEPT", "INTERSECT")) and self.rng.random() < 0.75:
             # Keep the projections identical so membership and multiplicity are tested.
             right = copy.deepcopy(arms[0])
@@ -520,10 +518,22 @@ class QueryGenerator:
         ``required_kind``), "scalar" (one ungrouped aggregate of ``required_kind``).
         """
         ctes = ctes or {}
+        if (
+            mode == "in"
+            and outer is not None
+            and (
+                not self.f.subqueries.correlated
+                or self.rng.random() >= self.f.subqueries.correlated_in_share
+            )
+        ):
+            outer = None
         from_, scope = self._gen_from(depth, outer, ctes, force_cte, mode)
         sel = Select(items=[], from_=from_)
 
         correlation = self._correlation(scope, mode)
+        if mode == "in" and correlation is None:
+            # A derived input may have no key compatible with the outer scope.
+            scope.outer = None
         predicates: list[Expr] = []
         if correlation is not None:
             predicates.append(correlation)
@@ -570,7 +580,7 @@ class QueryGenerator:
             self.ds.has_facts
             and mode == "full"
             and not sel.group_by
-            and not any(isinstance(item.expr, Agg) for item in sel.items)
+            and "ungrouped_aggregate" not in sel.feature_tags
         ):
             fact_keys = [
                 col
@@ -689,7 +699,12 @@ class QueryGenerator:
             aggs.append(self._gen_agg(scope, depth + 1, grouped=True))
         self._filter_pair_shapes(aggs, scope)
         items += [SelectItem(a, f"c{len(items) + i}") for i, a in enumerate(aggs)]
-        if self.f.window_functions and self.f.window_gaps and rng.random() < 0.04:
+        if (
+            self.f.window_functions
+            and self.f.window_gaps
+            and "sum" in self.aggs
+            and rng.random() < 0.04
+        ):
             numeric = scope.columns("int") + scope.columns("float")
             if numeric:
                 arg = rng.choice(numeric)
@@ -721,7 +736,7 @@ class QueryGenerator:
         sel.items = [SelectItem(agg, f"c{i}") for i, agg in enumerate(aggs)]
 
     def _filter_pair_shapes(self, aggs: list[Expr], scope: Scope) -> None:
-        if not self.f.aggregates.filter or len(aggs) < 2:
+        if not self.f.aggregates.filter or "count" not in self.aggs or len(aggs) < 2:
             return
         key = next((c for c in scope.columns("int") if c.name == "k"), None)
         if key is None:
@@ -857,20 +872,22 @@ class QueryGenerator:
             and force_cte is None
             and not ctes
             and self.f.joins.grouped_inputs
+            and self.f.joins.max_tables >= 2
+            and "inner" in self.join_types
+            and "count_star" in self.aggs
             and rng.random() < 0.12
         ):
             return self._gen_grouped_inputs_join()
-        max_tables = max(1, self.f.joins.max_tables)
         if mode != "full":
             n = 1 if rng.random() < 0.8 else 2
         else:
             weights = {"1": 0.4, "2": 0.35, "3": 0.15, "4": 0.1}
-            if max_tables >= 5:
+            if self.f.joins.max_tables >= 5:
                 weights["5"] = 0.035
-            if max_tables >= 6:
+            if self.f.joins.max_tables >= 6:
                 weights["6"] = 0.015
             n = self._pick(weights)
-            n = min(int(n), max_tables)
+        n = min(int(n), self.f.joins.max_tables) if self.join_types else 1
         allow_fact = outer is None and depth == 0
         safe_long_chain = mode == "full" and n >= 4
         first, first_scope = self._gen_from_item(
@@ -895,6 +912,7 @@ class QueryGenerator:
             if (
                 join_index == 0
                 and self.f.joins.self_join
+                and "inner" in self.join_types
                 and not safe_long_chain
                 and first_scope.table_name is not None
                 and rng.random() < self.f.joins.self_join_share
@@ -944,11 +962,7 @@ class QueryGenerator:
                 # A second fact reached through a dimension creates a many-to-many
                 # product, especially on the intentionally skewed hot keys.
                 continue
-            jt = (
-                "inner"
-                if self_variant
-                else (rng.choice(self.join_types) if self.join_types else "inner")
-            )
+            jt = "inner" if self_variant else rng.choice(self.join_types)
             right_rows = right_scope.row_upper_bound
             if safe_long_chain and jt not in ("semi", "anti"):
                 # Tables repeat k, so an equality on k can still multiply rows.
@@ -967,7 +981,10 @@ class QueryGenerator:
                 ):
                     chain_rows = bound
                 else:
-                    jt = rng.choice(("semi", "anti"))
+                    bounded = [t for t in self.join_types if t in ("semi", "anti")]
+                    if not bounded:
+                        continue
+                    jt = rng.choice(bounded)
             cartesian_ok = (
                 left_rows is not None
                 and right_rows is not None
@@ -977,6 +994,8 @@ class QueryGenerator:
             # Bound Cartesian work by the complete input sizes, including joins
             # nested inside a larger FROM clause. Unknown derived inputs are ineligible.
             if jt == "cross" and not cartesian_ok:
+                if "inner" not in self.join_types:
+                    continue
                 jt = "inner"
             cond = (
                 self_cond
@@ -1161,6 +1180,40 @@ class QueryGenerator:
         ]
         if not pairs:
             return None
+        tables = [*scope.tables, right]
+        if any((table.table_name or "").startswith("f") for table in tables):
+            names = {table.alias: table.table_name for table in tables}
+            fact_pairs = []
+            for left, right_col in pairs:
+                left_name, right_name = names.get(left.alias), names.get(
+                    right_col.alias
+                )
+                if not left_name or not right_name:
+                    continue
+                if (
+                    left_name.startswith("f")
+                    and right_name.startswith("t")
+                    and left.name == f"fk_{right_name}"
+                    and right_col.name == "k"
+                ):
+                    fact_pairs.append((left, right_col))
+                elif (
+                    right_name.startswith("f")
+                    and left_name.startswith("t")
+                    and right_col.name == f"fk_{left_name}"
+                    and left.name == "k"
+                ):
+                    fact_pairs.append((left, right_col))
+                elif (
+                    left_name.startswith("f")
+                    and right_name.startswith("f")
+                    and left.name == right_col.name == "k"
+                ):
+                    fact_pairs.append((left, right_col))
+            if fact_pairs:
+                left, right_col = rng.choice(fact_pairs)
+                return Compare("=", left, right_col)
+            return None
         if unique_key_only:
             # Reusable payload values can explode on the CPU before a query
             # reaches the GPU. Long chains join on k, whose fan-out is bounded.
@@ -1209,42 +1262,6 @@ class QueryGenerator:
                 return Logical(
                     "OR", [Compare("=", l1, r1), Compare("=", l2, r2)]
                 ).tagged("join:any", "join:any_or")
-        if self.ds.has_facts:
-            names = {table.alias: table.table_name for table in scope.tables + [right]}
-            fact_pairs = []
-            for left, right_col in pairs:
-                left_name, right_name = names.get(left.alias), names.get(
-                    right_col.alias
-                )
-                if not left_name or not right_name:
-                    continue
-                if (
-                    left_name.startswith("f")
-                    and right_name.startswith("t")
-                    and left.name == f"fk_{right_name}"
-                    and right_col.name == "k"
-                ):
-                    fact_pairs.append((left, right_col))
-                elif (
-                    right_name.startswith("f")
-                    and left_name.startswith("t")
-                    and right_col.name == f"fk_{left_name}"
-                    and left.name == "k"
-                ):
-                    fact_pairs.append((left, right_col))
-                elif (
-                    left_name.startswith("f")
-                    and right_name.startswith("f")
-                    and left.name == right_col.name == "k"
-                ):
-                    fact_pairs.append((left, right_col))
-            if fact_pairs:
-                left, right_col = rng.choice(fact_pairs)
-                return Compare("=", left, right_col)
-            if (right.table_name or "").startswith("f") or any(
-                (t.table_name or "").startswith("f") for t in scope.tables
-            ):
-                return None
         key_pairs = [(l, r) for l, r in pairs if l.name == "k" and r.name == "k"]
         l, r = (
             rng.choice(key_pairs)
@@ -1328,10 +1345,6 @@ class QueryGenerator:
         if scope.outer is None:
             return None
         sq = self.f.subqueries
-        # Correlated IN commonly becomes a mixed null-safe/plain MARK
-        # join. Keep it in the default sample, but spend most queries elsewhere.
-        if mode == "in" and self.rng.random() >= sq.correlated_in_share:
-            return None
         must = (mode == "scalar" and not sq.uncorrelated_scalar) or (
             mode == "exists" and not sq.uncorrelated_exists
         )
@@ -1339,7 +1352,7 @@ class QueryGenerator:
             if must:
                 raise GenerationFailed("correlation required but disabled")
             return None
-        if not must and self.rng.random() < 0.3:
+        if mode != "in" and not must and self.rng.random() < 0.3:
             return None
         inner = scope.columns()
         pairs = [
@@ -1447,22 +1460,12 @@ class QueryGenerator:
                 "negate": self._fw("negate"),
                 "date_arith": self._fw("date_arith"),
                 **generic,
-                "cast_boundary": (
-                    0.8
-                    if (
-                        self.f.casts.integer_narrowing
-                        or self.f.casts.integer_sign_change
-                        or self.f.casts.decimal_to_integer
-                    )
-                    else 0
-                ),
             }
         elif kind == "float":
             choices = {
                 "round": self._fw("round"),
                 "abs": self._fw("abs"),
                 "negate": self._fw("negate"),
-                "cast_boundary": 0.3 if self.f.casts.decimal_to_double else 0,
                 "arith": (
                     2.0
                     if any(self._func_enabled(f) for f in ("add", "sub", "mul", "div"))
@@ -1518,6 +1521,8 @@ class QueryGenerator:
             or self.f.casts.decimal_to_integer
         ):
             choices["cast_boundary"] = 0.3
+        if not self.f.casts.enabled:
+            choices["cast_boundary"] = 0
         what = self._pick(choices)
         return self._build_compound(what, kind, scope, depth).tagged(f"expr:{what}")
 
@@ -2205,22 +2210,25 @@ class QueryGenerator:
             return self._maybe_filter_agg(
                 Agg("count_star", None, kind="int"), scope, depth
             )
-        if self.f.aggregates.expression_args and rng.random() < 0.15:
+        if (
+            self.f.aggregates.expression_args
+            and name in ("sum", "count", "min", "max")
+            and rng.random() < 0.15
+        ):
             ints = [c for c in scope.columns("int") if c.type.signed]
             if ints:
                 col = rng.choice(ints)
                 pred = Compare(">", col, Literal(0, col.type))
-                shape = rng.choice(["sum_case", "count_case", "cast_minmax"])
-                if shape == "sum_case":
+                if name == "sum":
                     arg = Case([(pred, col)], Literal(0, col.type), kind="int")
                     return Cast(
                         Agg("sum", arg, kind="int", family="sum_case"), st.BIGINT
                     )
-                if shape == "count_case":
+                if name == "count":
                     arg = Case([(pred, Literal(1, st.INTEGER))], None, kind="int")
                     return Agg("count", arg, kind="int", family="count_case")
                 return Agg(
-                    rng.choice(["min", "max"]),
+                    name,
                     Cast(col, st.BIGINT),
                     kind="int",
                     family="cast_minmax",
@@ -2239,13 +2247,12 @@ class QueryGenerator:
             return agg
         if name == "count":
             kind = self._pick_kind_in_scope(scope)
+            arg = self._gen_expr(kind, scope, depth + 1)
+            if distinct and not self.f.float_exact_keys and is_computed_float(arg):
+                keys = [c for c in scope.columns() if not is_computed_float(c)]
+                arg = rng.choice(keys) if keys else Literal(1, st.INTEGER)
             return self._maybe_filter_agg(
-                Agg(
-                    "count",
-                    self._gen_expr(kind, scope, depth + 1),
-                    distinct=distinct,
-                    kind="int",
-                ),
+                Agg("count", arg, distinct=distinct, kind="int"),
                 scope,
                 depth,
             )

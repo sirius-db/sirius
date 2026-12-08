@@ -10,7 +10,7 @@ from siriusfuzz.compare import canonical
 from siriusfuzz.config import FuzzConfig
 from siriusfuzz.query_gen import QueryGenerator, Scope, ScopeTable
 from siriusfuzz.schema_gen import DataGenerator
-from siriusfuzz.sqlast import Agg, ColumnRef, Join, TableRef
+from siriusfuzz.sqlast import Agg, Cast, ColumnRef, Join, TableRef
 
 
 class LargeDataTests(unittest.TestCase):
@@ -43,6 +43,11 @@ class LargeDataTests(unittest.TestCase):
                 ).fetchone(),
                 (1000, 1000),
             )
+        for name in ("f0", "f1"):
+            scan = f'SELECT k FROM "{name}" ORDER BY rowid'
+            self.assertNotEqual(
+                base.execute(scan).fetchall(), perm.execute(scan).fetchall()
+            )
         for table in ds.tables:
             name = table.name
             rows_a = base.execute(f'SELECT * FROM "{name}" ORDER BY ALL').fetchall()
@@ -70,25 +75,49 @@ class LargeDataTests(unittest.TestCase):
         right = ScopeTable(
             "a1", [ColumnRef("a1", c.name, c.type) for c in dim.columns], "t0"
         )
-        cond = gen._gen_join_cond(Scope([left]), right, "inner", allow_ineq_only=False)
-        self.assertIn('"a0"."fk_t0" = "a1"."k"', cond.sql())
+        other_fact = ScopeTable(
+            "b", [ColumnRef("b", c.name, c.type) for c in fact.columns], "f0"
+        )
+        cfg.features.joins.mixed_integer_keys = True
+        for a, b, left_key, right_key in (
+            (left, right, "fk_t0", "k"),
+            (right, left, "k", "fk_t0"),
+            (left, other_fact, "k", "k"),
+        ):
+            for allow_cartesian in (True, False):
+                for _ in range(40):
+                    cond = gen._gen_join_cond(
+                        Scope([a]), b, "inner", allow_ineq_only=allow_cartesian
+                    )
+                    self.assertEqual(
+                        (cond.op, cond.left.name, cond.right.name),
+                        ("=", left_key, right_key),
+                    )
 
     def test_large_projection_is_bounded_and_nested_queries_use_dimensions(self):
         cfg, ds = self._dataset()
         gen = QueryGenerator(cfg, ds, random.Random(91))
-        saw_fact = False
+        saw_projection = saw_wrapped_sum = False
         for _ in range(200):
             nested = gen._gen_select(depth=1, outer=None)
             self.assertNotIn('FROM "f', nested.sql())
             select = gen._gen_select(depth=0, outer=None)
             if 'FROM "f' not in select.sql():
                 continue
-            saw_fact = True
-            if not select.group_by and not any(
-                isinstance(item.expr, Agg) for item in select.items
-            ):
-                self.assertIn('"k" < CAST(1000 AS BIGINT)', select.sql())
-        self.assertTrue(saw_fact)
+            cap = '"k" < CAST(1000 AS BIGINT)'
+            if "ungrouped_aggregate" in select.feature_tags:
+                self.assertNotIn(cap, select.sql())
+                saw_wrapped_sum |= any(
+                    isinstance(item.expr, Cast)
+                    and isinstance(item.expr.child, Agg)
+                    and item.expr.child.name == "sum"
+                    for item in select.items
+                )
+            elif not select.group_by:
+                saw_projection = True
+                self.assertIn(cap, select.sql())
+        self.assertTrue(saw_projection)
+        self.assertTrue(saw_wrapped_sum)
 
     def test_second_fact_never_joins_through_dimension(self):
         cfg, ds = self._dataset()
