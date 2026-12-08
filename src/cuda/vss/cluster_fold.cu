@@ -799,13 +799,13 @@ void quantize_rows_int8(raft::resources const& res,
   auto const stream = raft::resource::get_cuda_stream(res);
   if (rows == 0) { return; }
   if (row_error == nullptr && max_error == nullptr) {
-    scalar::transform(res, quantizer, input, codes);
+    scalar::transform(res, quantizer.view(), input, codes);
     return;
   }
   // cuVS bounds each row's coding error in double, already rounded up.
   rmm::device_uvector<double> coding(static_cast<std::size_t>(rows), stream, mr);
   scalar::transform(res,
-                    quantizer,
+                    quantizer.view(),
                     input,
                     codes,
                     raft::make_device_vector_view<double, int64_t>(coding.data(), rows));
