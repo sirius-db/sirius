@@ -609,12 +609,11 @@ TEST_CASE("Standalone CONCAT resumes through the GPU pipeline executor",
   concat.set_pipeline(pipeline);
   sirius::pipeline::assign_operator_ids({pipeline});
 
-  auto input =
-    claim_concat_input(concat,
-                       repo,
-                       {make_wide_concat_batch(space, 0, concat_first_rows, true),
-                        make_wide_concat_batch(space, concat_first_rows, concat_second_rows, true)},
-                       0);
+  // End the initializer-list lifetime before claiming ownership of the batches.
+  std::vector<std::shared_ptr<data_batch>> sources{
+    make_wide_concat_batch(space, 0, concat_first_rows, true),
+    make_wide_concat_batch(space, concat_first_rows, concat_second_rows, true)};
+  auto input = claim_concat_input(concat, repo, std::move(sources), 0);
   REQUIRE(input->get_preferred_device_id() == space.get_device_id());
   REQUIRE(input->processing_peak_memory_estimate(&space) == 768);
   auto local = std::make_unique<gpu_pipeline_task_local_state>(std::move(input));
@@ -830,8 +829,9 @@ TEST_CASE("CONCAT reserves the temporary peak of a HOST string offset cast",
   concat.set_placement(
     std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
   shared_data_repository repo;
-  auto input = claim_concat_input(
-    concat, repo, {make_source(256, 1), make_source(1, 2), make_source(1, 3)}, 0);
+  std::vector<std::shared_ptr<data_batch>> sources{
+    make_source(256, 1), make_source(1, 2), make_source(1, 3)};
+  auto input  = claim_concat_input(concat, repo, std::move(sources), 0);
   auto& local = dynamic_cast<pipelineable_operator_data&>(*input);
   {
     auto source     = local.get_data_batches().front()->to_mutable();
@@ -911,7 +911,9 @@ TEST_CASE("Queued CONCAT checkpoints spill raw while ordinary batches compress",
   concat.set_placement(
     std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
   shared_data_repository repo;
-  auto input  = claim_concat_input(concat, repo, {make_source(), make_source()}, 0);
+  std::vector<std::shared_ptr<data_batch>> sources{make_source(), make_source()};
+  auto input = claim_concat_input(concat, repo, std::move(sources), 0);
+  REQUIRE(input->processing_peak_memory_estimate(&space).has_value());
   auto global = std::make_shared<sirius::pipeline::gpu_pipeline_task_global_state>(
     nullptr, sirius::test::make_test_telemetry_context());
   auto make_task = [&](uint64_t id, std::unique_ptr<operator_data> data) {
