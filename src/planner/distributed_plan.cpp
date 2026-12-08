@@ -49,6 +49,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cucascade/data/data_batch.hpp>
+#include <duckdb/common/open_file_info.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
@@ -535,6 +536,21 @@ std::vector<file_byte_range> byte_ranges_for_worker(std::span<std::uint64_t cons
     if (from < to) { mine.push_back({f, from - offset, to - from}); }
   }
   return mine;
+}
+
+std::vector<std::optional<std::uint64_t>> listed_parquet_file_bytes(
+  std::span<std::string const> paths, std::span<duckdb::OpenFileInfo const> listing)
+{
+  if (listing.size() != paths.size()) { return {}; }
+  std::vector<std::optional<std::uint64_t>> bytes(listing.size());
+  for (std::size_t i = 0; i < listing.size(); ++i) {
+    if (listing[i].path != paths[i]) { return {}; }
+    duckdb::idx_t size = 0;
+    if (listing[i].extended_info && listing[i].extended_info->TryGetOption("file_size", size)) {
+      bytes[i] = size;
+    }
+  }
+  return bytes;
 }
 
 void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,

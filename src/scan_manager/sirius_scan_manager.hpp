@@ -127,16 +127,19 @@ namespace sirius::scan_manager {
 
 /// Lightweight descriptor of a pinned table's cache identity + column layout,
 /// stored on @ref pinned_entry in place of the read-side ingestible_table_info.
-/// Captures only what serving needs — the table's identity (parquet file set OR
+/// Captures only what serving needs — the table's identity (Parquet files and ranges OR
 /// duckdb catalog/schema/table name), the cached columns (by primary/storage
 /// index), and their names (aligned with @c column_ids) for the GPU gather — and
 /// owns the match logic that @ref sirius_scan_manager::try_match_cached_entry consults.
 class cache_entry_info {
  public:
-  std::vector<std::string> resolved_file_paths;  ///< parquet identity (file set)
-  std::string catalog_name;                      ///< duckdb identity: catalog (attach alias)
-  std::string schema_name;                       ///< duckdb identity: schema
-  std::string table_name;                        ///< duckdb identity: table
+  /// Canonical Parquet paths in materialization order.
+  std::vector<std::string> resolved_file_paths;
+  /// Per-file byte ranges in path order; empty for a whole-file pin.
+  std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> resolved_file_ranges;
+  std::string catalog_name;  ///< duckdb identity: catalog (attach alias)
+  std::string schema_name;   ///< duckdb identity: schema
+  std::string table_name;    ///< duckdb identity: table
   /// Catalog object id plus storage identity: DROP/CREATE changes the former;
   /// ALTER that rewrites values or column layout changes the latter.
   sirius::duckdb_table_identity table_identity;
@@ -170,14 +173,12 @@ class cache_entry_info {
                                                std::string_view schema,
                                                std::string_view table) const;
 
-  /// Whether both entries cache the same DuckDB table incarnation or parquet
-  /// file set. Identity-less entries never match.
+  /// Whether a GPU re-pin can merge columns positionally. Parquet paths and ranges
+  /// must match in materialization order. Identity-less entries never match.
   [[nodiscard]] bool same_source_as(const cache_entry_info& other) const;
 
-  /// Parquet-identity check shared by can_serve_with_columns and the plan-time
-  /// residency gate — one matcher, so the probe and prepare can never disagree.
-  /// Same file set irrespective of order (both sides sorted, byte-exact compare).
-  /// False for duckdb entries (empty resolved_file_paths) and for an empty @p files.
+  /// Match a whole-file Parquet pin irrespective of the order of @p files.
+  /// Plan-time file-list probes cannot match pins that cover only byte ranges.
   [[nodiscard]] bool matches_parquet_files(std::span<std::string const> files) const;
 
   /// Column-superset gather over @p requested_ids (requested order): for each

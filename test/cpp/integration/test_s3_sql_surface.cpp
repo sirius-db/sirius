@@ -5660,3 +5660,74 @@ TEST_CASE("S3 Iceberg catalog table runs on the GPU with catalog-vended credenti
         std::string::npos);
   CHECK(unread->GetError().find("snapshot_from_id") == std::string::npos);
 }
+
+TEST_CASE("S3 materialized pins use the distributed binder's file order and REST backend",
+          "[s3][integration][sql][distributed_pin]")
+{
+  auto env = load_s3_test_env();
+  if (should_skip_s3_env(env)) { return; }
+  s3_sql_fixture fixture(*env);
+  sirius::test::scratch_dir directory("s3_distributed_pin");
+
+  set_gpu_execution(fixture.con, false);
+  for (auto const& [part, value] :
+       std::array<std::pair<int, int>, 3>{{{1, 11}, {2, 22}, {10, 99}}}) {
+    auto file = "part-" + std::to_string(part) + ".parquet";
+    require_query_ok(fixture.con,
+                     "COPY (SELECT " + std::to_string(value) + "::BIGINT AS k) TO " +
+                       directory.file_literal(file) + " (FORMAT PARQUET)");
+    REQUIRE(sirius::test::put_s3_test_object("distributed-pin/" + file,
+                                             read_binary_file(directory.path() / file)));
+  }
+  set_gpu_execution(fixture.con, true);
+  require_query_ok(fixture.con, "SET enable_duckdb_fallback = false");
+  auto& params  = duckdb::session_operator_params(*fixture.con.context);
+  auto& manager = require_sirius_context(fixture).get_scan_manager();
+  auto uri      = [&](std::string_view file) {
+    return s3_uri(env->bucket, "distributed-pin/" + std::string(file));
+  };
+
+  // Exercise both workers' CALLs without starting a transport. The same file
+  // sets can then be scanned explicitly with one worker.
+  for (auto const& [tier, compression] : std::array<std::pair<char const*, char const*>, 3>{
+         {{"host", "true"}, {"gpu", "true"}, {"gpu", "false"}}}) {
+    for (std::uint32_t rank = 0; rank < 2; ++rank) {
+      INFO("tier=" << tier << ", compression=" << compression << ", rank=" << rank);
+      params.exchange_peers  = {"127.0.0.1:27100", "127.0.0.1:27101"};
+      params.exchange_worker = rank;
+      auto const pin         = [&](std::string const& path) {
+        return "CALL pin_table(" + sql_quote(path) + ", name='distributed_pin', tier='" + tier +
+               "', compression=" + compression + ")";
+      };
+      auto too_few = fixture.con.Query(pin(uri("part-1.parquet")));
+      REQUIRE(too_few->HasError());
+      CHECK(too_few->GetError().find("a remote table of 1 files across 2 workers") !=
+            std::string::npos);
+      require_query_ok(fixture.con, pin(uri("*.parquet")));
+
+      // Lexicographic order is 1, 10, 2. A natural sort before assignment would
+      // give rank 1 file 2 and rank 0 files 1 and 10.
+      auto const paths = rank == 0
+                           ? std::vector<std::string>{uri("part-1.parquet"), uri("part-2.parquet")}
+                           : std::vector<std::string>{uri("part-10.parquet")};
+      auto entry       = manager.find_pinned_entry_for_parquet_files(paths);
+      REQUIRE(entry);
+      CHECK(entry->num_rows == paths.size());
+      CHECK(entry->cache_info.resolved_file_paths == paths);
+      CHECK(entry->cache_info.resolved_file_ranges.empty());
+
+      params.exchange_peers.clear();
+      params.exchange_worker = 0;
+      std::string list       = "[";
+      for (auto const& path : paths) {
+        if (list.size() > 1) { list += ", "; }
+        list += sql_quote(path);
+      }
+      auto result = require_query_ok(fixture.con, "SELECT sum(k) FROM read_parquet(" + list + "])");
+      CHECK(collect_rows(*result) ==
+            std::vector<std::vector<std::string>>{{rank == 0 ? "33" : "99"}});
+      require_query_ok(fixture.con, "CALL unpin_table('distributed_pin')");
+      CHECK_FALSE(manager.find_pinned_entry_for_parquet_files(paths));
+    }
+  }
+}

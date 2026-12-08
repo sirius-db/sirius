@@ -103,6 +103,23 @@ null counts cannot be checked without decoding. Those queries use ordinary decod
 materialization instead. Use `compression => false` when evaluating raw-pin deferral;
 compression does not imply that late materialization will be admitted.
 
+## Materialized Parquet pins with multiple ranks
+
+For host and GPU tiers, each rank pins the files or local byte ranges its own
+Parquet scan would read. Pinning uses the scan binder's file order to assign
+shards. A local shard can contain no row groups, and a remote table needs at
+least one file per rank. For a byte-range shard, the automatic GPU compression
+decision skips the minimum table-size check because whole-file footer counts
+would overestimate that shard's size.
+
+Distributed Parquet plans use the native scan schema on every rank. A scan can
+still reuse its pinned shard and decode compressed chunks, including chunks
+whose storage types differ by rank. The scan restores narrowed values to native
+width and expands dictionaries to strings before passing columns downstream.
+Those conversions take GPU work, and wider batches may use more GPU memory and
+exchange bandwidth. Single-rank Parquet plans can still use pin-derived
+narrowed and dictionary carriers.
+
 ## Which tier to compress on (GB300, TPC-H SF1000, 22-query hot suite)
 
 The tier decides whether compression helps at all. Measured against a 20.74 s all-host

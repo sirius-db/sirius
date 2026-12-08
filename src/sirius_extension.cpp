@@ -57,6 +57,7 @@
 #include "exchange/worker_control.hpp"
 #include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "planner/unsupported_optimizers.hpp"
@@ -822,26 +823,21 @@ std::vector<std::size_t> resolve_pin_kept_indices(
 // it carries the FULL schema in names/returned_types (build_scan_plan indexes them
 // by primary index) plus projection_ids when a column subset is pinned, from which
 // cache_entry_info::from derives the column_ids-aligned names the gather needs.
-std::unique_ptr<sirius::op::scan::parquet_ingestible_table_info> build_parquet_pin_info(
-  sirius::scan_manager::sirius_scan_manager& scan_mgr,
-  std::vector<std::string> const& file_paths,
-  std::optional<std::vector<std::string>> const& cols,
-  std::size_t batch_size,
-  vector<LogicalType>& pinned_column_types)
+void populate_parquet_pin_schema(sirius::op::scan::parquet_ingestible_table_info& info,
+                                 sirius::scan_manager::parquet_bind_result const& desc,
+                                 std::optional<std::vector<std::string>> const& cols,
+                                 std::size_t batch_size,
+                                 vector<LogicalType>& pinned_column_types)
 {
-  using sirius::op::scan::parquet_ingestible_table_info;
-  auto desc = scan_mgr.describe_parquet(file_paths.front());
   std::vector<std::string> schema_names(desc.names.begin(), desc.names.end());
   auto keep            = resolve_pin_kept_indices(schema_names, cols);
   bool const is_subset = cols && !cols->empty();
 
-  auto info                 = std::make_unique<parquet_ingestible_table_info>();
-  info->resolved_file_paths = file_paths;
-  info->bound_types         = desc.return_types;
-  info->returned_types      = sirius::from_duckdb_vec(desc.return_types);  // full schema
-  info->names               = desc.names;                                  // full schema
+  info.bound_types    = desc.return_types;
+  info.returned_types = sirius::from_duckdb_vec(desc.return_types);  // full schema
+  info.names          = desc.names;                                  // full schema
   for (auto idx : keep) {
-    info->column_ids.emplace_back(duckdb::ColumnIndex(static_cast<duckdb::idx_t>(idx)));
+    info.column_ids.emplace_back(duckdb::ColumnIndex(static_cast<duckdb::idx_t>(idx)));
     // Pin-time DuckDB type of each pinned column, in column_ids (batch-column)
     // order. Taken from the native DuckDB schema rather than round-tripped
     // through sirius::logical_type: the zone-map capture keys its type
@@ -852,12 +848,11 @@ std::unique_ptr<sirius::op::scan::parquet_ingestible_table_info> build_parquet_p
     // Non-empty projection_ids forces scan_plan::is_projected() so the cudf reader
     // projects to exactly the pinned columns (identity into column_ids).
     for (std::size_t k = 0; k < keep.size(); ++k) {
-      info->projection_ids.push_back(static_cast<duckdb::idx_t>(k));
+      info.projection_ids.push_back(static_cast<duckdb::idx_t>(k));
     }
   }
-  info->projected_output_count = keep.size();
-  info->approximate_batch_size = batch_size;
-  return info;
+  info.projected_output_count = keep.size();
+  info.approximate_batch_size = batch_size;
 }
 
 // A duckdb-native pin is a positional snapshot of the table's last-checkpointed
@@ -976,7 +971,7 @@ std::unique_ptr<sirius::op::scan::duckdb_native_ingestible_table_info> build_duc
   info->returned_types = sirius::from_duckdb_vec(schema_types);
   for (auto col : keep) {
     info->column_ids.emplace_back(duckdb::ColumnIndex(static_cast<duckdb::idx_t>(col)));
-    // Exact pin-time DuckDB type per pinned column (see build_parquet_pin_info).
+    // Exact pin-time DuckDB type per pinned column (see populate_parquet_pin_schema).
     pinned_column_types.push_back(schema_types[col]);
     sirius::op::scan::projected_column pc;
     pc.is_rowid    = false;
@@ -1234,8 +1229,10 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       }
     }
 
-    auto& scan_mgr               = sirius_ctx->get_scan_manager();
-    std::size_t const batch_size = duckdb::query_operator_options(context)->scan_task_batch_size;
+    auto& scan_mgr            = sirius_ctx->get_scan_manager();
+    auto pin_options          = duckdb::query_operator_options(context);
+    auto const& pin_op_params = *pin_options;
+    auto const batch_size     = pin_op_params.scan_task_batch_size;
 
     // materialize_all_batches round-robins reads across these GPUs and reports the
     // per-batch placement; insert_pinned_entry wants non-const memory_space*.
@@ -1294,8 +1291,12 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         std::static_pointer_cast<sirius::op::scan::duckdb_native_gpu_ingestible>(ingestible)
           ->checkpoint_iteration();
     } else {  // parquet
-      auto& fs   = FileSystem::GetFileSystem(context);
-      auto files = fs.GlobFiles(data.args.path);
+      // Match the native read_parquet binder's expansion and ordering exactly.
+      auto reader      = MultiFileReader::CreateDefault("pin_table");
+      auto glob        = FileGlobInput(FileGlobOptions::FALLBACK_GLOB, "parquet");
+      glob.allow_empty = true;
+      auto const files =
+        reader->CreateFileList(context, Value(data.args.path), glob)->GetAllFiles();
       std::vector<std::string> file_paths;
       file_paths.reserve(files.size());
       for (auto& f : files) {
@@ -1304,25 +1305,13 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       if (file_paths.empty()) {
         throw InvalidInputException("pin_table: no parquet files matched path: " + data.args.path);
       }
-      // GlobFiles returns local files in directory order, and pinned chunks pack several
-      // files each, so a table stored sorted across numbered files (part.0, part.1, ...) would
-      // pin into chunks whose rows are not in order. Sorting the names with digit runs compared
-      // numerically (part.2 before part.10) keeps such tables sorted within and across chunks,
-      // which lets sorted-key aggregation apply to their scans. The full paths are compared, not
-      // the file names, so a glob spanning directories keeps each directory's files together.
-      // Nothing relies on this order for correctness.
-      std::sort(file_paths.begin(), file_paths.end(), [](auto const& lhs, auto const& rhs) {
-        return strverscmp(lhs.c_str(), rhs.c_str()) < 0;
-      });
-      warm_parquet_footer_statistics(context, file_paths);
-      count_table_rows = [&context, file_paths, name = data.args.name]() -> std::size_t {
-        try {
-          return sirius::transparent::parquet_files_row_count(context, file_paths);
-        } catch (std::exception const& e) {
-          SIRIUS_LOG_DEBUG("[pin_table] '{}': no row count: {}", name, e.what());
-          return 0;
-        }
-      };
+      // Keep the binder's order when assigning shards. For an unsplit pin,
+      // natural order preserves sorted keys across numbered Parquet files.
+      if (!pin_op_params.distributed() || data.args.tier == "parquet") {
+        std::sort(file_paths.begin(), file_paths.end(), [](auto const& lhs, auto const& rhs) {
+          return strverscmp(lhs.c_str(), rhs.c_str()) < 0;
+        });
+      }
 
       // tier='parquet' pins the undecoded bytes and stops there: there is no
       // decode, no GPU materialisation and no pinned_entry, because the residency
@@ -1331,6 +1320,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       // machinery the other two tiers need, so this returns rather than falls
       // through it.
       if (data.args.tier == "parquet") {
+        warm_parquet_footer_statistics(context, file_paths);
         scan_mgr.pin_parquet_ranges(data.args.name, file_paths, data.args.cols);
         std::move(window).finish();
         output.data[0].Append(Value::BOOLEAN(true));
@@ -1339,13 +1329,40 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         return;
       }
 
-      auto info = build_parquet_pin_info(
-        scan_mgr, file_paths, data.args.cols, batch_size, pinned_column_types);
+      auto info               = std::make_unique<sirius::op::scan::parquet_ingestible_table_info>();
+      auto const schema_path  = file_paths.front();
+      auto const listed_bytes = pin_op_params.distributed()
+                                  ? sirius::planner::listed_parquet_file_bytes(file_paths, files)
+                                  : std::vector<std::optional<std::uint64_t>>{};
+      sirius::planner::assign_files_to_worker(
+        *info, std::move(file_paths), pin_op_params, listed_bytes);
+      // Use the first bound file for the schema even on ranks with no local rows.
+      sirius::planner::plan_s3_config(*info, schema_path, context, *sirius_ctx);
+      auto const schema_config = info->s3_configs.find(schema_path);
+      auto const schema        = scan_mgr.describe_parquet(
+        schema_path, schema_config != info->s3_configs.end() ? &schema_config->second : nullptr);
+      populate_parquet_pin_schema(*info, schema, data.args.cols, batch_size, pinned_column_types);
+      for (auto const& path : info->resolved_file_paths) {
+        if (path != schema_path) {
+          sirius::planner::plan_s3_config(*info, path, context, *sirius_ctx);
+        }
+      }
+      warm_parquet_footer_statistics(context, info->resolved_file_paths);
+      // Whole-file footer counts overestimate the rows in a byte-range shard.
+      if (!info->has_byte_ranges() && !info->resolved_file_paths.empty()) {
+        count_table_rows =
+          [&context, paths = info->resolved_file_paths, name = data.args.name]() -> std::size_t {
+          try {
+            return sirius::transparent::parquet_files_row_count(context, paths);
+          } catch (std::exception const& e) {
+            SIRIUS_LOG_DEBUG("[pin_table] '{}': no row count: {}", name, e.what());
+            return 0;
+          }
+        };
+      }
       ingestible = sirius::op::scan::make_ingestible(std::move(info));
     }
 
-    auto pin_options               = duckdb::query_operator_options(context);
-    auto const& pin_op_params      = *pin_options;
     bool const capture_chunk_stats = pin_op_params.enable_pinned_zone_map_pruning;
     // Read from the connection running the CALL, so a table pins with the carriers that
     // connection asked for rather than whatever another connection set last.
@@ -1482,6 +1499,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     // otherwise it would only cost pin time and GPU memory. The names outlive cache_info, which
     // every insert path moves from.
     auto const pinned_column_names = cache_info.column_names();
+    bool const has_parquet_files   = !cache_info.resolved_file_paths.empty();
     auto const probe_unique_columns =
       std::vector<bool>(pinned_column_names.size(),
                         unique_cfg->prove_unique_keys && (data.args.format == "parquet" ||
@@ -1490,7 +1508,9 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     auto pin_metadata = [&](std::vector<sirius::late_mat::unique_verdict> const& verdicts,
                             std::vector<std::size_t> row_counts) {
       sirius::scan_manager::pinned_entry_metadata metadata;
-      metadata.declared_unique_columns = data.args.declared_unique_columns;
+      if (has_parquet_files) {
+        metadata.declared_unique_columns = data.args.declared_unique_columns;
+      }
       if (verdicts.size() == pinned_column_names.size()) {
         for (std::size_t i = 0; i < verdicts.size(); ++i) {
           if (verdicts[i] == sirius::late_mat::unique_verdict::proven)
@@ -1504,9 +1524,19 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       return metadata;
     };
 
-    // Every tier materializes through the scan manager's ioctx rather than cuDF's bundled
-    // file_source factory, which binds to a single CUDA context.
-    // That is mandatory on multi-GPU.
+    // The ingestible resolves each file when its split is opened. The datasource
+    // retains the chosen context, and an empty shard opens no splits.
+    auto const& s3_configs                         = ingestible->table_info().s3_configs;
+    sirius::io::ioctx_resolver const resolve_ioctx = [&](std::string_view path) {
+      auto const planned = s3_configs.find(std::string(path));
+      auto ioctx =
+        scan_mgr.io_ctx_for(path, planned != s3_configs.end() ? &planned->second : nullptr);
+      if (!ioctx) {
+        throw InvalidInputException("pin_table: no I/O backend supports the input path");
+      }
+      return ioctx;
+    };
+
     if (data.args.tier == "host") {
       // Stream each batch GPU->host: materialize one batch on its round-robin GPU, convert it
       // to a pinned host representation (compressed when it qualifies) on that GPU's NUMA-local
@@ -1519,7 +1549,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         gpu_spaces_mut,
         host_space_by_gpu,
         scan_mgr.get_host_pin_placement(),
-        *scan_mgr.io_ctx(),
+        resolve_ioctx,
         pinned_column_types,
         pin_comp,
         {.expression_policy                 = pin_op_params.expression_policy(),
@@ -1552,7 +1582,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       auto dev_result = sirius::materialize_all_batches_compressed(
         *ingestible,
         gpu_spaces_mut,
-        *scan_mgr.io_ctx(),
+        resolve_ioctx,
         pinned_column_types,
         pin_comp,
         {.expression_policy                 = pin_op_params.expression_policy(),
@@ -1607,7 +1637,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       auto mat = sirius::materialize_all_batches(
         *ingestible,
         gpu_spaces_mut,
-        *scan_mgr.io_ctx(),
+        resolve_ioctx,
         pinned_column_types,
         {.expression_policy                 = pin_op_params.expression_policy(),
          .capture_chunk_stats               = capture_chunk_stats,

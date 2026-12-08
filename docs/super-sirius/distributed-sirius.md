@@ -526,6 +526,12 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
 in `sirius_unittest` only, which `pixi run make` builds. `pixi run test-distributed-sql` runs SQL
 files on two GPU workers and compares each answer with DuckDB's: it needs no test binary.
 
+Run `pixi run scripts/distributed_test_pinning.sh` to compare local Parquet
+scans over pinned shards with DuckDB CPU results. The test covers host and GPU
+compression, uncompressed GPU pins, repeated pin and unpin, and a single-worker
+run. On a one-GPU host, both workers share the device and exchange through host
+memory.
+
 | Tag | Covers |
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
