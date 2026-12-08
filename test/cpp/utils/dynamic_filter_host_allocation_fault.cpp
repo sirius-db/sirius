@@ -17,12 +17,16 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <link.h>
+#include <pthread.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <string_view>
 
 namespace {
 
@@ -37,6 +41,12 @@ struct fault_state {
 };
 
 thread_local fault_state fault;
+thread_local std::size_t capture_size{};
+std::atomic<void*> lookup_site{};
+std::atomic<unsigned> lookup_count{}, lookup_target{};
+std::atomic<std::size_t> lookup_size{};
+std::atomic<bool> fail_rest_start{false};
+std::atomic<unsigned> failed_starts{0};
 
 struct function_range {
   std::uintptr_t begin;
@@ -77,6 +87,60 @@ bool matches_scope() noexcept
 
 }  // namespace
 
+// Capture the allocating instruction with a direct manager lookup, then target that
+// same instruction on any worker. No executable addresses are fixed across builds.
+extern "C" void sirius_test_lookup_capture(std::size_t bytes) noexcept
+{
+  lookup_target = 0;
+  lookup_site   = nullptr;
+  capture_size  = bytes;
+}
+
+extern "C" bool sirius_test_lookup_arm(std::size_t bytes, unsigned ordinal) noexcept
+{
+  capture_size  = 0;
+  lookup_count  = 0;
+  lookup_size   = bytes;
+  lookup_target = ordinal;
+  return lookup_site.load() != nullptr;
+}
+
+extern "C" unsigned sirius_test_lookup_disarm() noexcept
+{
+  lookup_target = 0;
+  return lookup_count.load();
+}
+
+// Route contexts use a fresh registry, not the manager's replaceable SQL factory.
+// Fail only worker creation inside the real REST reactor during a scoped test.
+extern "C" unsigned sirius_test_rest_start_fault(bool arm) noexcept
+{
+  fail_rest_start.store(arm);
+  return failed_starts.exchange(0);
+}
+
+extern "C" int pthread_create(pthread_t* thread,
+                              pthread_attr_t const* attr,
+                              void* (*fn)(void*),
+                              void* arg) noexcept
+{
+  static auto const next =
+    reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"));
+  if (fail_rest_start.load()) {
+    void* frames[32];
+    auto n = backtrace(frames, 32);
+    for (int i = 0; i < n; ++i) {
+      Dl_info symbol{};
+      if (dladdr(frames[i], &symbol) && symbol.dli_sname &&
+          std::string_view{symbol.dli_sname} == "_ZN9cucascade2io4rest12rest_reactor5startEv") {
+        ++failed_starts;
+        return EAGAIN;
+      }
+    }
+  }
+  return next(thread, attr, fn, arg);
+}
+
 /**
  * @brief Arms one publisher thread: scope 1 selects filter shells and 2 selects every allocation. A
  * zero ordinal only counts matching allocations.
@@ -106,6 +170,16 @@ extern "C" std::size_t sirius_test_host_fault_bytes() noexcept { return fault.by
 
 void* operator new(std::size_t bytes)
 {
+  if (capture_size && capture_size == bytes) {
+    lookup_site  = __builtin_return_address(0);
+    capture_size = 0;
+  } else if (auto ordinal = lookup_target.load(std::memory_order_relaxed);
+             ordinal && bytes == lookup_size && __builtin_return_address(0) == lookup_site.load()) {
+    if (++lookup_count == ordinal) {
+      lookup_target = 0;
+      throw std::bad_alloc{};
+    }
+  }
   using allocator            = void* (*)(std::size_t);
   static auto const upstream = reinterpret_cast<allocator>(dlsym(RTLD_NEXT, "_Znwm"));
   if (upstream == nullptr) { std::abort(); }

@@ -445,6 +445,7 @@ set(TEST_SOURCES
     test/cpp/scan/test_key_range_pruning.cpp
     test/cpp/scan/test_lake_scan_request.cpp
     test/cpp/scan/test_lake_scan_source.cpp
+    test/cpp/scan/test_lake_store_route.cpp
     test/cpp/scan/test_gpu_native_decode.cpp
     test/cpp/scan/test_owning_table_view.cpp
     test/cpp/scan/test_parquet_byte_range.cpp
@@ -495,7 +496,8 @@ set(TEST_SOURCES
     test/cpp/scan_manager/test_describe_parquet_s3.cpp
     test/cpp/scan_manager/test_describe_parquet_overwrite_s3.cpp
     test/cpp/integration/test_s3_sql_surface.cpp
-    test/cpp/integration/test_s3_tpch.cpp)
+    test/cpp/integration/test_s3_tpch.cpp
+    test/cpp/integration/test_lake_scan_s3.cpp)
 # cmake-format: on
 
 # Orphaned test files (present in the tree but missing from TEST_SOURCES) are

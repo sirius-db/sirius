@@ -22,6 +22,24 @@
 
 namespace sirius::test {
 
+class scoped_rest_start_fault {
+ public:
+  static bool available() noexcept { return api() != nullptr; }
+  scoped_rest_start_fault() { api()(true); }
+  ~scoped_rest_start_fault() { api()(false); }
+  scoped_rest_start_fault(scoped_rest_start_fault const&)            = delete;
+  scoped_rest_start_fault& operator=(scoped_rest_start_fault const&) = delete;
+  unsigned stop() const noexcept { return api()(false); }
+
+ private:
+  using toggle = unsigned (*)(bool) noexcept;
+  static toggle api() noexcept
+  {
+    static auto fn = reinterpret_cast<toggle>(dlsym(RTLD_DEFAULT, "sirius_test_rest_start_fault"));
+    return fn;
+  }
+};
+
 /**
  * @brief Arms the `operator new` fault helper
  * (`test/cpp/utils/dynamic_filter_host_allocation_fault.cpp`) on the calling thread until

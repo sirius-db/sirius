@@ -28,6 +28,7 @@
 #include <sirius_context.hpp>
 #include <utils/bound_projection_fixture.hpp>
 #include <utils/gpu_execution_fixture.hpp>
+#include <utils/host_allocation_fault.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 
 #include <array>
@@ -275,6 +276,109 @@ TEST_CASE("Parquet wide dotted roots are unambiguous unless a nested path matche
   CHECK_FALSE(refused.approved);
   CHECK(refused.reason == verdict_reason::parquet_type_unqualified);
   CHECK_FALSE(refused.validation.test(static_cast<unsigned>(later_check::schema_per_file)));
+}
+
+TEST_CASE("G1: a known dotted collision survives diagnostic allocation failures",
+          "[.][lake_allocation_witness]")
+{
+  using fault = sirius::test::scoped_host_allocation_fault;
+  REQUIRE(fault::available());
+  REQUIRE(fault::supports_minimum());
+  pq::FileMetaData meta{};
+  auto field = [&](std::string name, int parent, pq::Type type) {
+    auto idx = static_cast<int>(meta.schema.size());
+    if (parent >= 0) {
+      ++meta.schema[parent].num_children;
+      meta.schema[parent].children_idx.push_back(idx);
+    }
+    auto& f        = meta.schema.emplace_back();
+    f.name         = std::move(name);
+    f.parent_idx   = parent;
+    f.num_children = 0;
+    f.type         = type;
+    return idx;
+  };
+  field("root", -1, pq::Type::UNDEFINED);
+  field("a.b", 0, pq::Type::INT64);
+  auto child                 = field("c", field("a", 0, pq::Type::UNDEFINED), pq::Type::INT64);
+  constexpr std::size_t tail = 768;
+  field(std::string(tail, 'z'), field("tail", 0, pq::Type::UNDEFINED), pq::Type::INT64);
+  std::array<std::string, 1> names{"a.b"};
+  std::array<duckdb::LogicalType, 1> types{duckdb::LogicalType::BIGINT};
+  auto check = [&] { return check_declared_parquet_schema(meta, names, types); };
+  auto bit   = static_cast<unsigned>(later_check::schema_per_file);
+  for (bool collide : {false, true}) {
+    meta.schema[child].name = collide ? "b" : "c";
+    fault control(fault::every_allocation_scope, 1);
+    control.at_least(tail);
+    bool threw = false;
+    physical_profile_result result;
+    try {
+      result = check();
+    } catch (std::bad_alloc const&) {
+      threw = true;
+    }
+    auto matches = control.stop();
+    CAPTURE(collide, matches);
+    CHECK(control.fired() == !collide);
+    CHECK(threw == !collide);
+    if (collide) {
+      CHECK(matches == 0);
+      CHECK_FALSE(result.approved);
+      CHECK(result.reason == verdict_reason::parquet_type_unqualified);
+      CHECK_FALSE(result.validation.test(bit));
+    } else {
+      auto approved = check();
+      CHECK(approved.approved);
+      CHECK(approved.validation.test(bit));
+    }
+  }
+  std::size_t total = 0, preserved = 0;
+  for (std::size_t ordinal = 0; ordinal <= total; ++ordinal) {
+    physical_profile_result result;
+    bool threw = false;
+    fault inject(fault::every_allocation_scope, ordinal);
+    try {
+      result = check();
+    } catch (std::bad_alloc const&) {
+      threw = true;
+    }
+    auto count = inject.stop();
+    if (!ordinal) total = count;
+    CAPTURE(ordinal, total, preserved);
+    CHECK(inject.fired() == (ordinal != 0));
+    if (threw) {
+      CHECK(ordinal != 0);
+      CHECK(preserved == 0);
+    } else {
+      CHECK_FALSE(result.approved);
+      CHECK(result.reason == verdict_reason::parquet_type_unqualified);
+      CHECK_FALSE(result.validation.test(bit));
+      if (ordinal) ++preserved;
+    }
+  }
+  CHECK(preserved > 0);
+}
+
+TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
+                 "G2: a missing root and a later dotted collision refuse schema qualification",
+                 "[scan][parquet][profile][integration]")
+{
+  sirius::test::scratch_dir scratch("two_refusals");
+  auto path   = sirius::test::write_bound_projection(scratch, "dot-first");
+  auto& mgr   = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
+  auto source = mgr.create_datasource(path);
+  REQUIRE(source);
+  auto footer =
+    resolve_parquet_metadata(*source, 0, path, cudf::io::parquet_reader_options::builder().build());
+  std::array<std::string, 2> names{"absent", "a.b"};
+  std::array<duckdb::LogicalType, 2> types{duckdb::LogicalType::BIGINT,
+                                           duckdb::LogicalType::BIGINT};
+  auto result = check_declared_parquet_schema(
+    *footer->file_metadata(), names, types, footer->original_logical_annotations);
+  CHECK_FALSE(result.approved);
+  CHECK(result.reason == verdict_reason::parquet_type_unqualified);
+  CHECK_FALSE(result.validation.test(static_cast<unsigned>(later_check::schema_per_file)));
 }
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,

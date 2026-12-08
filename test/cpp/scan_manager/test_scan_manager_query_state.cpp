@@ -32,6 +32,7 @@
 #include "catch.hpp"
 #include "memory/topology_index.hpp"
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
+#include "op/scan/lake/lake_store_route.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_gpu_scan_operator_data.hpp"
@@ -45,7 +46,10 @@
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
 #include "utils/gpu_execution_fixture.hpp"
+#include "utils/host_allocation_fault.hpp"
 #include "utils/isolated_checkpoint_test.hpp"
+#include "utils/lake_marker_fixture.hpp"
+#include "utils/lake_peer_process.hpp"
 #include "utils/telemetry_utils.hpp"
 
 #include <cudf/column/column_factories.hpp>
@@ -69,6 +73,15 @@
 // production registration bypass. All execution and retirement use the manager.
 namespace sirius::scan_manager {
 struct scan_manager_query_test {
+  // Same query-local owner used for collection, warm-up and split resolution.
+  using query_routes = sirius_scan_manager::planned_s3_io_ctxs;
+  static auto select(sirius_scan_manager& manager,
+                     op::scan::ingestible_table_info const& info,
+                     std::string_view path,
+                     query_routes& routes)
+  {
+    return manager.ioctx_for_scan(info, path, routes);
+  }
   static void register_ioctx(sirius_scan_manager& manager,
                              cucascade::io::io_context_type type,
                              cucascade::io::io_context_registry::scheme_checker_type checker,
@@ -330,6 +343,26 @@ TEST_CASE("routed ioctx start failure is not cached and the next lookup retries"
   CHECK(starts == 3);
 }
 
+TEST_CASE("G4: preparing a bound remote path without its entry reports and refuses the request",
+          "[scan_manager][lake_route]")
+{
+  manager_fixture f;
+  auto info                 = make_table_info("nation.parquet");
+  std::string const path    = "s3://unconfigured/part.parquet";
+  info->resolved_file_paths = {path};
+  info->bound_routes_only   = true;
+  std::vector<std::pair<std::string, std::string>> events;
+  info->on_io_context_request = [&](auto location, auto endpoint) {
+    events.emplace_back(location, endpoint);
+  };
+  auto id = sirius::make_query_id(42);
+  scan_query q{id, {scan::make_ingestible(std::move(info))}};
+  REQUIRE_THROWS_AS(f.manager.prepare_for_query(*q.query, false, {0}), std::logic_error);
+  REQUIRE(events.size() == 1);
+  CHECK(events.front().first == path);
+  CHECK(events.front().second.empty());
+}
+
 TEST_CASE("routed ioctx factory declines remain cached", "[scan_manager][query_state][routing]")
 {
   using sirius::scan_manager::scan_manager_query_test;
@@ -346,6 +379,197 @@ TEST_CASE("routed ioctx factory declines remain cached", "[scan_manager][query_s
   CHECK_FALSE(scan_manager_query_test::ioctx_for_path(f.manager, "s3://bucket/a.parquet"));
   CHECK_FALSE(scan_manager_query_test::ioctx_for_path(f.manager, "s3://bucket/a.parquet"));
   CHECK(constructions == 1);
+}
+
+TEST_CASE("G7: a local checker cannot claim an unbound lake URI", "[scan_manager][lake_route]")
+{
+  using access = sirius::scan_manager::scan_manager_query_test;
+  using type   = cucascade::io::io_context_type;
+  manager_fixture f;
+  auto info               = make_table_info("nation.parquet");
+  info->bound_routes_only = true;
+  auto local              = info->resolved_file_paths.front();
+  REQUIRE(std::filesystem::is_regular_file(local));
+  std::string remote = "s3://lake-test/foreign", missing = local + ".absent";
+  size_t checks = 0, builds = 0;
+  access::register_ioctx(
+    f.manager,
+    type::uring,
+    [&](auto p) {
+      ++checks;
+      return p == local || p == remote;
+    },
+    [&](auto const&) {
+      ++builds;
+      return f.manager.shared_io_ctx();
+    });
+  std::vector<std::pair<std::string, std::string>> events;
+  info->on_io_context_request = [&](auto p, auto e) { events.emplace_back(p, e); };
+  access::query_routes q;
+  REQUIRE_THROWS_AS(access::select(f.manager, *info, remote, q), std::logic_error);
+  CHECK(checks == 0);
+  CHECK(builds == 0);
+  CHECK(access::select(f.manager, *info, local, q) == f.manager.shared_io_ctx());
+  CHECK_FALSE(access::select(f.manager, *info, missing, q));
+  CHECK(checks == 2);
+  CHECK(events == decltype(events){{remote, ""}, {local, ""}, {missing, ""}});
+}
+
+namespace {
+auto route_settings()
+{
+  auto cfg        = std::make_shared<cucascade::io::object_store_config>();
+  cfg->endpoint   = "http://127.0.0.1:1";
+  cfg->region     = "us-east-2";
+  cfg->access_key = "test-reader";
+  cfg->secret_key = "test-secret";
+  return cfg;
+}
+}  // namespace
+
+TEST_CASE("G10 G13: route selection retries a declined factory and never reuses the SQL context",
+          "[scan_manager][lake_route]")
+{
+  using access = sirius::scan_manager::scan_manager_query_test;
+  using type   = cucascade::io::io_context_type;
+  std::atomic<size_t> starts{0};
+  std::atomic<bool> fail{false};
+  manager_fixture f;
+  access::register_ioctx(
+    f.manager,
+    type::restful,
+    [](auto p) { return p.starts_with("s3://"); },
+    [&](auto const&) { return std::make_shared<start_failing_ioctx>(starts, fail); });
+  std::string path = "s3://lake-test/context";
+  auto connection  = f.manager.io_ctx_for(path);
+  REQUIRE(connection);
+  auto sql = make_table_info("nation.parquet"), bound = make_table_info("nation.parquet");
+  auto config = route_settings();
+  bound->s3_configs.emplace(path, sirius::io::scoped_object_store_configs::snapshot{0, config});
+  bound->bound_routes_only = true;
+  std::vector<std::string> endpoints;
+  bound->on_io_context_request = [&](auto p, auto e) {
+    CHECK(p == path);
+    endpoints.emplace_back(e);
+  };
+  access::query_routes q;
+  // Both requests refer to the same configuration owner. Restore the fixture's missing
+  // field before retrying: caching a declined build would suppress the successful retry.
+  config->region.clear();
+  REQUIRE_THROWS_AS(access::select(f.manager, *bound, path, q), std::runtime_error);
+  config->region = "us-east-2";
+  auto route     = access::select(f.manager, *bound, path, q);
+  REQUIRE(route);
+  CHECK(route != connection);
+  CHECK(access::select(f.manager, *bound, path, q) == route);
+  CHECK(access::select(f.manager, *sql, path, q) == connection);
+  // Exercise SQL's planned lookup as well as its live default lookup. Both have id zero.
+  sql->s3_configs.emplace(path,
+                          sirius::io::scoped_object_store_configs::snapshot{0, route_settings()});
+  CHECK(access::select(f.manager, *sql, path, q) == connection);
+  CHECK(f.manager.io_ctx_for(path) == connection);
+  CHECK(starts == 1);
+  CHECK(endpoints == std::vector<std::string>{"", config->endpoint, config->endpoint});
+}
+
+TEST_CASE("G10: a failed REST worker start leaves no query context", "[.][lake_allocation_witness]")
+{
+  using access = sirius::scan_manager::scan_manager_query_test;
+  using fault  = sirius::test::scoped_rest_start_fault;
+  REQUIRE(fault::available());
+  manager_fixture f;
+  auto info               = make_table_info("nation.parquet");
+  info->bound_routes_only = true;
+  auto config             = route_settings();
+  std::string path        = "s3://lake-test/start";
+  info->s3_configs.emplace(path, sirius::io::scoped_object_store_configs::snapshot{0, config});
+  std::vector<std::string> endpoints;
+  info->on_io_context_request = [&](auto, auto e) { endpoints.emplace_back(e); };
+  access::query_routes q;
+  fault injection;
+  REQUIRE_THROWS_AS(access::select(f.manager, *info, path, q), std::system_error);
+  REQUIRE(injection.stop() == 1);
+  auto ctx = access::select(f.manager, *info, path, q);
+  REQUIRE(ctx);
+  CHECK(access::select(f.manager, *info, path, q) == ctx);
+  CHECK(endpoints == std::vector<std::string>{"", config->endpoint, config->endpoint});
+}
+
+TEST_CASE_METHOD(sirius::test::lake_marker::fixture,
+                 "G18: every context lookup and selection retention reports an allocation fault",
+                 "[.][integration][lake_allocation_witness]")
+{
+  using namespace sirius::test::lake_marker;
+  using access = sirius::scan_manager::scan_manager_query_test;
+  using fault  = sirius::test::scoped_host_allocation_fault;
+  auto capture =
+    reinterpret_cast<void (*)(size_t)>(dlsym(RTLD_DEFAULT, "sirius_test_lookup_capture"));
+  auto arm =
+    reinterpret_cast<bool (*)(size_t, unsigned)>(dlsym(RTLD_DEFAULT, "sirius_test_lookup_arm"));
+  auto disarm = reinterpret_cast<unsigned (*)()>(dlsym(RTLD_DEFAULT, "sirius_test_lookup_disarm"));
+  REQUIRE(capture);
+  REQUIRE(arm);
+  REQUIRE(disarm);
+  REQUIRE(fault::available());
+  struct cleanup {
+    decltype(disarm) fn;
+    ~cleanup() { fn(); }
+  } reset{disarm};
+  std::string key = "lake-peer/" + std::string(157, 'x');
+  auto path       = "s3://" + key;
+  auto p          = write("lookup", "SELECT 59::BIGINT a");
+  sirius::test::lake_peer::server server(p, "\"lookup\"", "/" + key);
+  auto& manager           = sirius::test::get_registered_sirius_context(*con)->get_scan_manager();
+  auto info               = make_table_info("nation.parquet");
+  info->bound_routes_only = true;
+  access::query_routes routes;
+  capture(path.size() + 1);
+  try {
+    (void)access::select(manager, *info, path, routes);
+  } catch (std::logic_error const&) {
+  }
+  REQUIRE(arm(path.size() + 1, 0));
+  sirius::object_store_scope::settings settings;
+  settings.uri_prefix   = "s3://lake-peer/";
+  settings.endpoint     = server.endpoint();
+  settings.region       = "us-east-2";
+  settings.access_key   = "test-reader";
+  settings.secret_key   = "test-secret";
+  settings.transport    = sirius::object_store_scope::transport_http;
+  settings.signing_mode = sirius::object_store_scope::signing_header;
+  std::array entries{settings};
+  std::array batch{lake::declared_scan{1, request({data(path, std::filesystem::file_size(p))})}};
+  gens.push_back(lake::declare_scans(
+    *con->context, batch, {}, {.observer = obs, .stores = lake::make_store_set(entries)}));
+  auto sql = "SELECT * FROM " + marker(1);
+  REQUIRE(query(sql) == rows{{"59"}});
+  for (unsigned ordinal : {1u, 2u, 3u, 0u}) {
+    CAPTURE(ordinal);
+    std::vector<std::string> events;
+    std::optional<fault> keeping;
+    obs->on_factory_request = [&](auto endpoint) {
+      events.emplace_back(endpoint);
+      if (!ordinal && events.size() == 1) keeping.emplace(fault::every_allocation_scope, 1);
+    };
+    auto before = obs->factory_requests.load();
+    REQUIRE(arm(path.size() + 1, ordinal));
+    auto r                  = con->Query(sql);
+    auto matches            = disarm();
+    obs->on_factory_request = {};
+    if (keeping) {
+      (void)keeping->stop();
+      REQUIRE(keeping->fired());
+    }
+    CHECK(matches == ordinal);
+    REQUIRE(r->HasError());
+    REQUIRE(!seen->snapshot().empty());
+    CHECK(seen->snapshot().back() == std::make_tuple(C::failed, R::lake_allocation, P::execution));
+    std::vector<std::string> expected(ordinal ? ordinal : 1, server.endpoint());
+    if (ordinal) expected.back().clear();
+    CHECK(events == expected);
+    CHECK(obs->factory_requests.load() == before + expected.size());
+  }
+  CHECK(query(sql) == rows{{"59"}});
 }
 
 TEST_CASE("two queries register independently and reset drops only one",

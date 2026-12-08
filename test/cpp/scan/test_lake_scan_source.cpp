@@ -30,6 +30,64 @@ using namespace sirius::test::lake_marker;
 using sirius::test::sql_literal;
 namespace fs    = std::filesystem;
 using span_list = std::vector<lake::byte_range>;
+
+TEST_CASE("G11: context selection preserves typed failures and attributes unknown ones by route",
+          "[lake_route]")
+{
+  auto check =
+    [](
+      std::exception_ptr original, bool routed, std::optional<R> replacement, R reported, P phase) {
+      scan::declared_read d;
+      d.report = std::make_shared<lake::statement_report>();
+      // A distinct sentinel for "not noted": the unlowered report defaults to internal/validation.
+      std::exception_ptr escaped;
+      try {
+        scan::note_io_context_failure(d, routed, original);
+        escaped = original;
+      } catch (lake::lake_scan_error const& e) {
+        REQUIRE(replacement);
+        CHECK(e.reason() == *replacement);
+        CHECK(e.phase() == P::execution);
+        escaped = std::current_exception();
+      }
+      CHECK((escaped != original) == replacement.has_value());
+      auto o = d.report->result();
+      CHECK(o.reason == reported);
+      CHECK(o.phase == phase);
+    };
+  auto exception = [](auto value) { return std::make_exception_ptr(value); };
+  for (bool routed : {true, false}) {
+    check(exception(lake::lake_scan_error(R::lake_object_version, P::execution, "version")),
+          routed,
+          {},
+          R::lake_object_version,
+          P::execution);
+    check(exception(std::bad_alloc{}), routed, {}, R::lake_allocation, P::execution);
+    check(exception(rmm::bad_alloc("device")), routed, {}, R::lake_internal, P::validation);
+    check(exception(std::logic_error("route")),
+          routed,
+          R::lake_internal,
+          R::lake_internal,
+          P::execution);
+  }
+  check(exception(std::runtime_error("backend")), true, R::lake_io, R::lake_io, P::execution);
+  check(exception(std::runtime_error("local")), false, {}, R::lake_internal, P::validation);
+}
+
+TEST_CASE_METHOD(fixture,
+                 "G6: the local declared size refusal keeps its diagnostic",
+                 "[integration][lake_scan]")
+{
+  auto f = local(write("local_text", "SELECT 3::BIGINT a"));
+  ++f.size;
+  install(request({f}));
+  auto r = con->Query("SELECT * FROM " + marker());
+  REQUIRE(r->HasError());
+  CHECK(r->GetError().find("the file does not have its declared size") != std::string::npos);
+  CHECK(seen->snapshot() ==
+        std::vector{std::make_tuple(C::failed, R::lake_object_size, P::execution)});
+}
+
 std::vector<lake::column> abc()
 {
   return {column("a", T::BIGINT), column("b", T::VARCHAR), column("c", T::BOOLEAN)};
@@ -726,6 +784,81 @@ TEST_CASE_METHOD(fixture,
   fails("SELECT a FROM " + marker(), C::failed, R::lake_data_corrupt, P::execution);
   CHECK(obs->footers.load() == 1);
   CHECK(obs->decodes.load() == 0);
+}
+
+TEST_CASE_METHOD(fixture,
+                 "G1: a dotted collision reaches the marker as a file schema failure",
+                 "[integration][lake_scan]")
+{
+  auto f = local(write("collision",
+                       "SELECT 17::BIGINT AS \"a.b\", {'b': 701::BIGINT} AS a, "
+                       "{'" +
+                         std::string(768, 'z') + "': 1} AS tail"));
+  install(request({f}, {column("a.b", T::BIGINT)}));
+  fails("SELECT * FROM " + marker(), C::failed, R::lake_file_schema, P::execution);
+  CHECK(obs->footers.load() == 1);
+  CHECK(obs->decodes.load() == 0);
+}
+
+TEST_CASE_METHOD(fixture,
+                 "G3 G4: a local lake open reports the local backend without a probe",
+                 "[lake_route][integration]")
+{
+  auto f = local(write("local_backend", "SELECT 19::BIGINT a"));
+  std::mutex mutex;
+  std::vector<std::string> endpoints;
+  obs->on_factory_request = [&](auto endpoint) {
+    std::lock_guard lock(mutex);
+    endpoints.emplace_back(endpoint);
+  };
+  install(request({f}));
+  (void)ok("DESCRIBE SELECT * FROM " + marker());
+  CHECK(obs->factory_requests.load() == 0);
+  CHECK(obs->open_attempts.load() == 0);
+  CHECK(obs->stat_attempts.load() == 0);
+  CHECK(query("SELECT * FROM " + marker()) == rows{{"19"}});
+  CHECK(obs->open_attempts.load() == 1);
+  CHECK(obs->stat_attempts.load() == 0);
+  std::lock_guard lock(mutex);
+  REQUIRE_FALSE(endpoints.empty());
+  CHECK(endpoints.size() == obs->factory_requests.load());
+  for (auto const& endpoint : endpoints)
+    CHECK(endpoint.empty());
+}
+
+TEST_CASE_METHOD(fixture,
+                 "G4: before open reports the selected backend or none",
+                 "[lake_route][integration]")
+{
+  auto f = local(write("selection", "SELECT 23::BIGINT a"));
+  for (bool record : {true, false}) {
+    auto declared        = std::make_shared<scan::declared_read>();
+    declared->file_bytes = {f.size};
+    declared->locations  = {"s3://fixture/file"};
+    declared->endpoints  = {"http://declared.test"};
+    declared->observer   = obs;
+    declared->selected   = std::make_shared<scan::selected_backends>();
+    if (record) declared->selected->record(f.location, "http://selected.test");
+    std::vector<std::string> reported, locations;
+    obs->before_open = [&](auto location, auto endpoint) {
+      locations.emplace_back(location);
+      reported.emplace_back(endpoint);
+    };
+    auto info                    = std::make_unique<scan::parquet_ingestible_table_info>();
+    info->resolved_file_paths    = {f.location};
+    info->names                  = {"a"};
+    info->returned_types         = {sirius::logical_type::make(T::BIGINT)};
+    info->column_ids             = {duckdb::ColumnIndex(0)};
+    info->projected_output_count = 1;
+    info->declared               = declared;
+    auto io                      = sirius::test::make_test_local_ioctx();
+    auto reader                  = scan::make_ingestible(std::move(info));
+    auto task = reader->next_split_provider([io](std::string_view) { return io; });
+    REQUIRE(task);
+    REQUIRE(task({}));
+    CHECK(locations == declared->locations);
+    CHECK(reported == std::vector<std::string>{record ? "http://selected.test" : ""});
+  }
 }
 
 TEST_CASE_METHOD(fixture,
