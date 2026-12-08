@@ -21,12 +21,17 @@
 
 // sirius
 #include <data/data_batch_utils.hpp>
+#include <data/spill_chunked_converters.hpp>
+#include <memory/host_reservation.hpp>
 #include <op/sirius_physical_dummy_scan.hpp>
 #include <op/sirius_physical_result_collector.hpp>
 #include <sirius_interface.hpp>
 
 // cucascades
 #include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/data/disk_data_representation.hpp>
+#include <cucascade/memory/memory_reservation_manager.hpp>
+#include <cucascade/memory/null_device_memory_resource.hpp>
 
 // cudf
 #include <cudf/column/column_factories.hpp>
@@ -47,6 +52,7 @@
 
 // standard library
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <exception>
 #include <filesystem>
@@ -274,10 +280,11 @@ TEST_CASE("sirius_physical_materialized_collector sink with host input",
 TEST_CASE("sirius_physical_materialized_collector sink converts GPU input",
           "[operator][physical_result_collector][shared_context]")
 {
-  constexpr size_t num_rows = STANDARD_VECTOR_SIZE * 2 + 3;
-  auto [db_owner, con]      = sirius::make_test_db_and_connection();
-  auto sirius_ctx           = sirius::get_sirius_context(con, get_test_config_path());
-  auto* gpu_space           = get_default_gpu_space(sirius_ctx);
+  const bool use_caller_reservation = GENERATE(false, true);
+  constexpr size_t num_rows         = STANDARD_VECTOR_SIZE * 2 + 3;
+  auto [db_owner, con]              = sirius::make_test_db_and_connection();
+  auto sirius_ctx                   = sirius::get_sirius_context(con, get_test_config_path());
+  auto* gpu_space                   = get_default_gpu_space(sirius_ctx);
   REQUIRE(gpu_space != nullptr);
   rmm::cuda_stream stream;  // Must outlive data_batch for cudaMemcpyBatchAsync
 
@@ -292,9 +299,15 @@ TEST_CASE("sirius_physical_materialized_collector sink converts GPU input",
     std::move(table), *gpu_space, stream, sirius::telemetry::batch_telemetry_info{});
 
   expected_table_data expected;
+  std::size_t staging_bytes = 0;
   {
-    auto const gpu_view = sirius::get_cudf_table_view(*batch);
+    auto ro             = batch->to_read_only();
+    auto const gpu_view = sirius::get_cudf_table_view(ro);
     expected            = extract_expected_data(gpu_view);
+    if (use_caller_reservation) {
+      staging_bytes = sirius::spill::gpu_to_host_staging_bytes(
+        ro.get_data()->cast<cucascade::gpu_table_representation>(), stream);
+    }
   }
 
   duckdb::vector<duckdb::LogicalType> types{duckdb::LogicalType(duckdb::LogicalTypeId::INTEGER),
@@ -309,7 +322,17 @@ TEST_CASE("sirius_physical_materialized_collector sink converts GPU input",
     duckdb::make_shared_ptr<sirius_prepared_statement_data>(prepared, std::move(plan));
   sirius::op::sirius_physical_materialized_collector collector(*sirius_prepared, *con.context);
 
-  collector.sink(pipelineable_operator_data({batch}), stream);
+  auto input = pipelineable_operator_data({batch});
+  if (use_caller_reservation) {
+    const auto hosts =
+      any_memory_space_in_tier{Tier::HOST}.get_candidates(sirius_ctx->get_memory_manager());
+    auto reservation = sirius::memory::try_reserve_host(hosts, staging_bytes);
+    REQUIRE(reservation != nullptr);
+    collector.sink_with_reservation(input, stream, reservation);
+    CHECK(reservation == nullptr);
+  } else {
+    collector.sink(input, stream);
+  }
   auto result = collector.get_result();
   REQUIRE(result != nullptr);
 
@@ -328,6 +351,110 @@ TEST_CASE("sirius_physical_materialized_collector sink converts GPU input",
     row_base += count;
   }
   REQUIRE(row_base == num_rows);
+}
+
+TEST_CASE("HOST staging reservation skips a pool with zero block size",
+          "[operator][physical_result_collector]")
+{
+  host_memory_space_config config{
+    .memory_capacity      = 4096,
+    .block_size           = 0,
+    .initial_number_pools = 0,
+    .mr_factory_fn        = [](int, std::size_t) {
+      return ::cuda::mr::any_resource<::cuda::mr::device_accessible>{null_device_memory_resource{}};
+    }};
+  memory_space unusable{config};
+  config.block_size = 256;
+  memory_space usable{config};
+  std::array candidates{&unusable, &usable};
+
+  CHECK_FALSE(sirius::memory::host_reservation_size(unusable, 1).has_value());
+  auto reservation = sirius::memory::try_reserve_host(candidates, 1);
+  REQUIRE(reservation);
+  CHECK(&reservation->get_memory_space() == &usable);
+  CHECK(reservation->size() == config.block_size);
+}
+
+TEST_CASE("sirius_physical_materialized_collector publishes complete inputs",
+          "[operator][physical_result_collector][shared_context]")
+{
+  auto [db_owner, con] = sirius::make_test_db_and_connection();
+  auto sirius_ctx      = sirius::get_sirius_context(con, get_test_config_path());
+  auto* gpu_space      = get_default_gpu_space(sirius_ctx);
+  REQUIRE(gpu_space != nullptr);
+  rmm::cuda_stream stream;
+  memory_space disk_space{disk_memory_space_config{0, 1ull << 20, "/tmp"}};
+
+  auto make_host_batch = [&](int32_t value) {
+    auto column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32},
+                                            1,
+                                            cudf::mask_state::UNALLOCATED,
+                                            stream,
+                                            gpu_space->get_default_allocator());
+    REQUIRE(cudaMemcpyAsync(column->mutable_view().data<int32_t>(),
+                            &value,
+                            sizeof(value),
+                            cudaMemcpyHostToDevice,
+                            stream.value()) == cudaSuccess);
+    stream.synchronize();
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::move(column));
+    auto batch = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                         *gpu_space,
+                                         stream,
+                                         sirius::telemetry::batch_telemetry_info{});
+    convert_batch_to_host(sirius_ctx, batch, stream);
+    return batch;
+  };
+
+  auto make_disk_batch = [&](std::size_t bytes) {
+    auto allocation =
+      std::make_unique<disk_table_allocation>("", std::vector<column_metadata>{}, bytes);
+    return data_batch::make(
+      sirius::get_next_batch_id(),
+      std::make_unique<disk_data_representation>(std::move(allocation), disk_space));
+  };
+
+  duckdb::vector<duckdb::LogicalType> types{duckdb::LogicalType::INTEGER};
+  auto prepared =
+    duckdb::make_shared_ptr<duckdb::PreparedStatementData>(duckdb::StatementType::SELECT_STATEMENT);
+  prepared->types = types;
+  prepared->names = {"c0"};
+  auto plan =
+    duckdb::make_uniq<sirius::op::sirius_physical_dummy_scan>(sirius::from_duckdb_vec(types), 0);
+  auto sirius_prepared =
+    duckdb::make_shared_ptr<sirius_prepared_statement_data>(prepared, std::move(plan));
+  sirius::op::sirius_physical_materialized_collector collector(*sirius_prepared, *con.context);
+
+  auto published = make_host_batch(42);
+
+  SECTION("a late failure leaves only the rows from earlier calls")
+  {
+    collector.sink(pipelineable_operator_data({published}), stream);
+
+    // The collector accepts the input during sizing, reads the first batch, then rejects DISK.
+    auto staged  = make_host_batch(99);
+    auto invalid = make_disk_batch(1);
+    REQUIRE_THROWS_WITH(
+      collector.sink(pipelineable_operator_data({staged, invalid}), stream),
+      "[GPUPhysicalMaterializedCollector] Expected host_data_representation in HOST tier");
+  }
+
+  SECTION("an empty result still owns its position")
+  {
+    auto empty = make_disk_batch(0);
+    collector.sink(pipelineable_operator_data({empty}, 2), stream);
+    REQUIRE_THROWS_WITH(collector.sink(pipelineable_operator_data({empty}, 2), stream),
+                        "Duplicate query result position");
+    collector.sink(pipelineable_operator_data({published}, 3), stream);
+  }
+
+  auto result = collector.get_result();
+  REQUIRE(result);
+  REQUIRE(result->RowCount() == 1);
+  auto chunk = result->FetchRaw();
+  REQUIRE(chunk);
+  CHECK(chunk->GetValue(0, 0).GetValue<int32_t>() == 42);
 }
 
 TEST_CASE("sirius_physical_materialized_collector sink supports concurrent append",
