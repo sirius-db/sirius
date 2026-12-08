@@ -21,10 +21,16 @@ pub const SIRIUS_INTERNAL_ERROR: _bindgen_ty_1 = 6;
 /// Hardware resolution or engine initialization failed.
 pub const SIRIUS_CONTEXT_INITIALIZATION: _bindgen_ty_1 = 7;
 pub type _bindgen_ty_1 = ::core::ffi::c_uint;
-/// Fixed-width primitive type identifier. Unknown identifiers are rejected by construction.
+/** Primitive type identifier. SIRIUS_TYPE_STRING is variable-length UTF-8. SIRIUS_TYPE_DATE32
+ is a calendar date, as days since 1970-01-01. SIRIUS_TYPE_INT32 is a signed 32-bit integer.
+ Unknown identifiers are rejected by construction.*/
 pub type sirius_data_type = u32;
 pub const SIRIUS_TYPE_BOOLEAN: _bindgen_ty_2 = 1;
 pub const SIRIUS_TYPE_INT64: _bindgen_ty_2 = 2;
+pub const SIRIUS_TYPE_STRING: _bindgen_ty_2 = 3;
+pub const SIRIUS_TYPE_FLOAT64: _bindgen_ty_2 = 4;
+pub const SIRIUS_TYPE_DATE32: _bindgen_ty_2 = 5;
+pub const SIRIUS_TYPE_INT32: _bindgen_ty_2 = 6;
 pub type _bindgen_ty_2 = ::core::ffi::c_uint;
 /** Borrowed field descriptor. Names are nonempty UTF-8 without NUL and must be unique
  within a schema by byte equality (case-sensitive). nullable is exactly 0 or 1. Factories copy
@@ -69,6 +75,18 @@ pub const SIRIUS_COMPARISON_LESS_EQUAL: _bindgen_ty_4 = 3;
 pub const SIRIUS_COMPARISON_GREATER: _bindgen_ty_4 = 4;
 pub const SIRIUS_COMPARISON_GREATER_EQUAL: _bindgen_ty_4 = 5;
 pub type _bindgen_ty_4 = ::core::ffi::c_uint;
+/// Fixed-width selector of a logical connective.
+pub type sirius_logical = u32;
+pub const SIRIUS_LOGICAL_AND: _bindgen_ty_5 = 0;
+pub const SIRIUS_LOGICAL_OR: _bindgen_ty_5 = 1;
+pub type _bindgen_ty_5 = ::core::ffi::c_uint;
+/// Fixed-width selector of an arithmetic operation.
+pub type sirius_arithmetic = u32;
+pub const SIRIUS_ARITHMETIC_ADD: _bindgen_ty_6 = 0;
+pub const SIRIUS_ARITHMETIC_SUBTRACT: _bindgen_ty_6 = 1;
+pub const SIRIUS_ARITHMETIC_MULTIPLY: _bindgen_ty_6 = 2;
+pub const SIRIUS_ARITHMETIC_DIVIDE: _bindgen_ty_6 = 3;
+pub type _bindgen_ty_6 = ::core::ffi::c_uint;
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
     /** Acquire another owning reference without allocating. A null handle is allowed.
@@ -262,6 +280,16 @@ unsafe extern "C" {
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Create a non-null Int32 literal with no input scope. out_expression must not be NULL.
+ ```c
+ sirius_expression *zero = NULL;
+ sirius_status status = sirius_expression_literal_int32(0, &zero, NULL);
+ ```*/
+    pub fn sirius_expression_literal_int32(
+        value: i32,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Create a non-null Boolean literal with no input scope. value is exactly 0 or 1;
  out_expression must not be NULL.
  ```c
@@ -273,9 +301,87 @@ unsafe extern "C" {
         out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Create a non-null Float64 literal with no input scope. value is finite; out_expression must
+ not be NULL.
+ ```c
+ sirius_expression *rate = NULL;
+ sirius_status status = sirius_expression_literal_float64(0.05, &rate, NULL);
+ ```*/
+    pub fn sirius_expression_literal_float64(
+        value: f64,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Create a non-null Date32 literal with no input scope: days since 1970-01-01. out_expression
+ must not be NULL.
+ ```c
+ sirius_expression *day = NULL;
+ sirius_status status = sirius_expression_literal_date32(8766, &day, NULL);  // 1994-01-01
+ ```*/
+    pub fn sirius_expression_literal_date32(
+        days: i32,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Create a non-null String literal with no input scope. text is UTF-8 of text_size bytes
+ without NUL, and may be empty with text_size 0; out_expression must not be NULL. The literal
+ owns a copy.
+ ```c
+ sirius_expression *mode = NULL;
+ sirius_status status = sirius_expression_literal_string("MAIL", 4, &mode, NULL);
+ ```*/
+    pub fn sirius_expression_literal_string(
+        text: *const ::core::ffi::c_char,
+        text_size: usize,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Create a NULL literal of a stated type with no input scope, as the choice of a
+ sirius_expression_case() that gives no value. The result is nullable. out_expression must
+ not be NULL.
+ ```c
+ sirius_expression *none = NULL;
+ sirius_status status = sirius_expression_literal_null(SIRIUS_TYPE_INT64, &none, NULL);
+ ```*/
+    pub fn sirius_expression_literal_null(
+        type_: sirius_data_type,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Combine two Boolean expressions of compatible scopes with SQL three-valued AND or OR. The
+ result is Boolean, nullable if either operand is nullable.
+ ```c
+ sirius_expression *both = NULL;
+ sirius_status status = sirius_expression_logical(first, SIRIUS_LOGICAL_AND, second, &both,
+                                                  NULL);
+ ```*/
+    pub fn sirius_expression_logical(
+        left: *const sirius_expression,
+        operation: sirius_logical,
+        right: *const sirius_expression,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Add, subtract, multiply or divide two expressions of one type, Int64 or Float64, and of
+ compatible scopes. Operands are not coerced. The result has the operands' type and is nullable
+ if either operand is nullable. Only Float64 operands can be divided; a zero divisor gives an
+ infinity or NaN, as IEEE 754 defines, not NULL.
+ ```c
+ sirius_expression *revenue = NULL;
+ sirius_status status = sirius_expression_arithmetic(price, SIRIUS_ARITHMETIC_MULTIPLY,
+                                                     discount, &revenue, NULL);
+ ```*/
+    pub fn sirius_expression_arithmetic(
+        left: *const sirius_expression,
+        operation: sirius_arithmetic,
+        right: *const sirius_expression,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Compare two expressions with identical types and compatible scopes. An unscoped
  expression is compatible with either scope; otherwise both must reference the same input node.
- Int64 supports all comparisons; Boolean supports equality and inequality. The result is
+ Int64, Int32, Float64, Date32 and String support all comparisons, strings by byte order; Boolean
+ supports equality and inequality. The result is
  Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
  left, right, and out_expression must not be NULL.
  ```c
@@ -301,6 +407,112 @@ unsafe extern "C" {
         input: *const sirius_plan_node,
         predicate: *const sirius_expression,
         out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Choose between two expressions of one type and of compatible scopes: then where the Boolean
+ condition is true, otherwise where it is false or NULL. The result has that type and is
+ nullable if either choice is.
+ ```c
+ sirius_expression *urgent = NULL;
+ sirius_status status = sirius_expression_case(is_urgent, one, zero, &urgent, NULL);
+ ```*/
+    pub fn sirius_expression_case(
+        condition: *const sirius_expression,
+        then: *const sirius_expression,
+        otherwise: *const sirius_expression,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Match a String expression against a pattern: `%` matches any run of characters, also an
+ empty one, `_` matches one character, and any other character matches itself. There is no
+ escape character. pattern is UTF-8 of pattern_size bytes without NUL, and may be empty with
+ pattern_size 0; the expression owns a copy. The result is Boolean, with the nullability and
+ the scope of input. input and out_expression must not be NULL.
+ ```c
+ sirius_expression *promo = NULL;
+ sirius_status status = sirius_expression_like(type, "PROMO%", 6, &promo, NULL);
+ ```*/
+    pub fn sirius_expression_like(
+        input: *const sirius_expression,
+        pattern: *const ::core::ffi::c_char,
+        pattern_size: usize,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Test that an expression of any type is not NULL. The result is Boolean and never NULL, with
+ the scope of input. input and out_expression must not be NULL.
+ ```c
+ sirius_expression *present = NULL;
+ sirius_status status = sirius_expression_is_not_null(key, &present, NULL);
+ ```*/
+    pub fn sirius_expression_is_not_null(
+        input: *const sirius_expression,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Test that an expression of any type is NULL. The result is Boolean and never NULL, with the
+ scope of input. input and out_expression must not be NULL.
+ ```c
+ sirius_expression *missing = NULL;
+ sirius_status status = sirius_expression_is_null(count, &missing, NULL);
+ ```*/
+    pub fn sirius_expression_is_null(
+        input: *const sirius_expression,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** The opposite of a Boolean expression: true where input is false, false where it is true, and
+ NULL where it is NULL. The result is Boolean, with the nullability and the scope of input. A
+ NOT LIKE is the opposite of a sirius_expression_like(). input and out_expression must not be
+ NULL.
+ ```c
+ sirius_expression *plain = NULL;
+ sirius_status status = sirius_expression_not(special, &plain, NULL);
+ ```*/
+    pub fn sirius_expression_not(
+        input: *const sirius_expression,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** The value of an Int32 or Int64 expression as a Float64. type, the type of the result, is
+ SIRIUS_TYPE_FLOAT64; an input of any other type and any other type are refused. The result
+ has the nullability and the scope of input. input and out_expression must not be NULL.
+ ```c
+ sirius_expression *available = NULL;
+ sirius_status status =
+   sirius_expression_cast(availqty, SIRIUS_TYPE_FLOAT64, &available, NULL);
+ ```*/
+    pub fn sirius_expression_cast(
+        input: *const sirius_expression,
+        type_: sirius_data_type,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** The calendar year of a Date32 expression, as 1995 for 1995-03-15. The result is Int64, with
+ the nullability and the scope of input. input and out_expression must not be NULL.
+ ```c
+ sirius_expression *order_year = NULL;
+ sirius_status status = sirius_expression_year(order_date, &order_year, NULL);
+ ```*/
+    pub fn sirius_expression_year(
+        input: *const sirius_expression,
+        out_expression: *mut *mut sirius_expression,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** length characters of a String expression from character start, where the first character is
+ 1: fewer where the string ends before, and an empty string where it ends before start. start
+ is at least 1 and length at least 0; any other is refused, as is an input that is not a
+ String. The result is String, with the nullability and the scope of input. input and
+ out_expression must not be NULL.
+ ```c
+ sirius_expression *country_code = NULL;
+ sirius_status status = sirius_expression_substring(phone, 1, 2, &country_code, NULL);
+ ```*/
+    pub fn sirius_expression_substring(
+        input: *const sirius_expression,
+        start: i32,
+        length: i32,
+        out_expression: *mut *mut sirius_expression,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
     /** Return the expression result type; zero for NULL.

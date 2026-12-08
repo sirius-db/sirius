@@ -85,6 +85,19 @@ class Expression {
     return Expression(result);
   }
 
+  /// Create a non-null signed 32-bit literal usable with any input node.
+  /// @code{.cpp}
+  /// auto zero = sirius::Expression::literal_int32(0);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_int32(std::int32_t value) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_literal_int32(value, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
   /// Create a non-null boolean literal usable with any input node.
   /// @code{.cpp}
   /// auto enabled = sirius::Expression::literal_boolean(true);
@@ -98,8 +111,239 @@ class Expression {
     return Expression(result);
   }
 
-  /// Compare two expressions of the same type. Int64 supports all comparisons.
-  /// Booleans support equality and inequality. A NULL operand gives a NULL result.
+  /// Create a non-null Float64 literal with no input scope. A value that is not finite
+  /// returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto rate = sirius::Expression::literal_float64(0.05);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_float64(double value) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_literal_float64(value, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Create a non-null Date32 literal with no input scope: days since 1970-01-01.
+  /// @code{.cpp}
+  /// auto day = sirius::Expression::literal_date32(8766);  // 1994-01-01
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_date32(std::int32_t days) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_literal_date32(days, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Create a non-null String literal with no input scope. The literal owns a copy of the
+  /// text, which is UTF-8 without NUL.
+  /// @code{.cpp}
+  /// auto mode = sirius::Expression::literal_string("MAIL");
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_string(
+    std::string_view text) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_literal_string(text.data(), text.size(), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Create a NULL literal of a stated type with no input scope, as the choice of a case_()
+  /// that gives no value.
+  /// @code{.cpp}
+  /// auto none = sirius::Expression::literal_null(sirius::DataType::int64);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_null(DataType type) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_literal_null(static_cast<sirius_data_type>(type), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// SQL three-valued AND of this Boolean expression and another of a compatible scope.
+  /// @code{.cpp}
+  /// auto both = first->and_(*second);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> and_(const Expression& right) const noexcept
+  {
+    return logical(SIRIUS_LOGICAL_AND, right);
+  }
+
+  /// SQL three-valued OR of this Boolean expression and another of a compatible scope.
+  /// @code{.cpp}
+  /// auto either = first->or_(*second);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> or_(const Expression& right) const noexcept
+  {
+    return logical(SIRIUS_LOGICAL_OR, right);
+  }
+
+  /// This Boolean expression's choice between two expressions of one type: @p then where it
+  /// is true, @p otherwise where it is false or NULL.
+  /// @code{.cpp}
+  /// auto urgent = is_urgent->case_(*one, *zero);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> case_(const Expression& then,
+                                                       const Expression& otherwise) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_case(handle_, then.handle_, otherwise.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// The sum of this expression and another of the same type, Int64 or Float64. Operands are
+  /// not coerced; other types return ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto total = price->add(*tax);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> add(const Expression& right) const noexcept
+  {
+    return arithmetic(SIRIUS_ARITHMETIC_ADD, right);
+  }
+
+  /// This expression minus another of the same type, Int64 or Float64.
+  /// @code{.cpp}
+  /// auto rest = one->sub(*discount);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> sub(const Expression& right) const noexcept
+  {
+    return arithmetic(SIRIUS_ARITHMETIC_SUBTRACT, right);
+  }
+
+  /// The product of this expression and another of the same type, Int64 or Float64.
+  /// @code{.cpp}
+  /// auto revenue = price->mul(*discount);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> mul(const Expression& right) const noexcept
+  {
+    return arithmetic(SIRIUS_ARITHMETIC_MULTIPLY, right);
+  }
+
+  /// This Float64 expression divided by another. Int64 operands return
+  /// ErrorCode::invalid_argument. A zero divisor gives an infinity or NaN, not NULL.
+  /// @code{.cpp}
+  /// auto share = promo->div(*total);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> div(const Expression& right) const noexcept
+  {
+    return arithmetic(SIRIUS_ARITHMETIC_DIVIDE, right);
+  }
+
+  /// Whether this String expression matches @p pattern, where `%` is any run of characters and
+  /// `_` is one character; there is no escape character. The result is Boolean, nullable as
+  /// this expression is.
+  /// @code{.cpp}
+  /// auto promo = type->like("PROMO%");
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> like(std::string_view pattern) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_like(handle_, pattern.data(), pattern.size(), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Whether this expression, of any type, is not NULL: a Boolean that is never NULL.
+  /// @code{.cpp}
+  /// auto present = key->is_not_null();
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> is_not_null() const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_is_not_null(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Whether this expression, of any type, is NULL: a Boolean that is never NULL.
+  /// @code{.cpp}
+  /// auto missing = count->is_null();
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> is_null() const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_is_null(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// The opposite of this Boolean expression, NULL where this expression is NULL: over a
+  /// like(), a NOT LIKE.
+  /// @code{.cpp}
+  /// auto plain = comment->like("%special%requests%")->not_();
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> not_() const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_not(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// The value of this Int32 or Int64 expression as a Float64, nullable as this expression is.
+  /// Any other input type or @p type returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto available = availqty->cast(sirius::DataType::float64);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> cast(DataType type) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_cast(handle_, static_cast<sirius_data_type>(type), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// The calendar year of this Date32 expression: an Int64, nullable as this expression is.
+  /// @code{.cpp}
+  /// auto order_year = order_date->year();
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> year() const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_year(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// @p length characters of this String expression from character @p start, where the first
+  /// character is 1: a String, nullable as this expression is. A @p start under 1, a @p length
+  /// under 0 or an input that is not a String returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto country_code = phone->substring(1, 2);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> substring(std::int32_t start,
+                                                           std::int32_t length) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status = sirius_expression_substring(handle_, start, length, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Compare two expressions of the same type. Int64, Int32, Float64, Date32 and String
+  /// support all comparisons, strings by byte order. Booleans support equality and
+  /// inequality. A NULL operand gives a NULL result.
   /// Column references on both sides must come from the same input node. Literals
   /// can be used on either side. An incompatible type, operator, or input node, or
   /// an expression tree deeper than 256 levels, returns ErrorCode::invalid_argument.
@@ -133,6 +377,25 @@ class Expression {
   [[nodiscard]] bool nullable() const noexcept { return sirius_expression_nullable(handle_) != 0; }
 
  private:
+  [[nodiscard]] std::expected<Expression, Error> logical(sirius_logical op,
+                                                         const Expression& right) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status = sirius_expression_logical(handle_, op, right.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+  [[nodiscard]] std::expected<Expression, Error> arithmetic(sirius_arithmetic op,
+                                                            const Expression& right) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_arithmetic(handle_, op, right.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
   explicit Expression(sirius_expression* owned) noexcept : handle_(owned) {}
   sirius_expression* handle_;
   friend class PlanNode;
