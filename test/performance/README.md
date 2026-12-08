@@ -161,8 +161,8 @@ pixi run python test/performance/performance_test.py --benchmark tpcds \
   --engine both --validation --iterations 2 --keep-going
 ```
 
-`run_tpcds.sh` wraps this with the `bench/sf1000-repro` settings
-(`tpcds_sirius.yaml`, compressed pinning, `ast_jit`, the dictionary carrier; the
+`run_tpcds.sh` wraps this with the `bench/sf1000-repro` settings, except for the expression
+evaluator (`tpcds_sirius.yaml`, compressed pinning, `nvrtc_jit`, the dictionary carrier; the
 last needs a build with the `enable_dictionary_carrier` option):
 
 ```bash
