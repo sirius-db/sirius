@@ -54,9 +54,9 @@ namespace sirius::op {
  *
  * No thread waits for another worker: share() sends this worker's summary and returns, and the
  * summaries of the others are kept as they arrive. A query that fails on any worker fails the
- * gather on every worker. So does a worker that has not shared `timeout` after this one did: a
- * worker that died says nothing, and the transport's stall timeout counts only while it has work in
- * flight.
+ * gather on every worker. So does a summary, or the end that follows it, that has not arrived here
+ * `timeout` after this worker began to share: a worker that died says nothing, and the transport's
+ * stall timeout counts only while it has work in flight.
  *
  * distribute_plan() sets it on the plan's SORT_SAMPLE.
  */
@@ -74,8 +74,9 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
    * @param gpu Where gathered summaries are merged.
    * @param column_order The order of each sort key column.
    * @param set_exchange_boundaries Receives the range exchange's boundaries.
-   * @param timeout The query fails when a worker has not shared its sample this long after this
-   * worker did.
+   * @param timeout The query fails when every worker's summary and end have not arrived here this
+   * long after share() began to send this worker's. Each worker counts from its own share(), and
+   * a summary sent in time but delivered late is late.
    */
   sample_all_gather_boundaries(
     std::shared_ptr<exchange::exchange_service> service,
@@ -98,10 +99,14 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
 
   void throw_if_failed() const override;
 
-  //! The summaries that landed off the GPU, which make() copies to it, then the larger of what
-  //! the merge holds (its last two inputs and its output) and what stays after it: the merged
-  //! sample, the range exchange's boundaries and this worker's own. The exchange takes world - 1
-  //! rows, so a sample with fewer rows gives a row more than once.
+  //! What make() will allocate, and nothing it will skip:
+  //! - the summaries that landed off the GPU, which it copies to it. Not where the GPU tracks
+  //!   reservations per stream: the copy is then charged outside the task's reservation.
+  //! - the merged sample, when more than one worker sent a summary.
+  //! - the range exchange's boundaries. It takes world - 1 rows, so a sample with fewer rows
+  //!   gives a row more than once.
+  //! - this worker's own boundaries, when it keeps more than one partition.
+  //! Each is at most the summaries' size, and together they are no less than the merge holds.
   [[nodiscard]] std::size_t make_peak_bytes() const override;
 
   //! Sets the range exchange's boundaries and returns this worker's, from the global sample.

@@ -18,9 +18,11 @@
 // rewritten on its own thread over a loopback exchange: where the exchanges go, what they route
 // on, what it refuses, and a shape mismatch between workers.
 
+#include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "op/input_free_operator_data.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_hash_join.hpp"
@@ -31,6 +33,11 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
+
+#include <cudf/column/column_factories.hpp>
+#include <cudf/table/table.hpp>
+
+#include <cuda_runtime.h>
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -558,6 +565,98 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   REQUIRE(distributed->children.size() == 1);
   // The key rows are still taken where the worker sorts, before the exchange.
   CHECK(distributed->children[0]->type == T::SORT_KEY_SAMPLE);
+}
+
+TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its boundaries are made",
+          "[exchange][planner]")
+{
+  fixture f;
+  workers c(2, f.gpu());
+  auto plans = plan_on_every_worker(f, "SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k", 2);
+  REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+
+  // As the plan wired them: each worker's SORT_SAMPLE, which asks every worker for its boundaries,
+  // and worker 0's range exchange source below SORT_PARTITION, gated on that worker's sample.
+  std::vector<sirius::op::sirius_physical_sort_sample*> samples;
+  for (auto& worker_plan : plans) {
+    auto* sample = find(*worker_plan, T::SORT_SAMPLE);
+    REQUIRE(sample);
+    samples.push_back(&sample->Cast<sirius::op::sirius_physical_sort_sample>());
+  }
+  auto* partition = find(*plans[0], T::SORT_PARTITION);
+  REQUIRE(partition);
+  REQUIRE(partition->children.at(0)->type == T::EXCHANGE_SOURCE);
+  auto& source = partition->children.at(0)->Cast<sirius::op::sirius_physical_exchange_source>();
+
+  auto const stream = f.gpu().acquire_stream();
+  // One of a sample's two boundary tasks. Neither takes a batch.
+  auto const run_boundary_task = [&](sirius::op::sirius_physical_sort_sample& sample) {
+    sirius::op::input_free_operator_data task{0};
+    task.prepare_for_processing(&f.gpu(), stream);
+    static_cast<void>(sample.execute(task, stream));
+  };
+  auto const wait_until = [](auto const& ready) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (!ready()) {
+      REQUIRE(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+  };
+
+  // Both workers share their samples, which hold no rows here, and the gather completes on both.
+  for (auto* sample : samples) {
+    run_boundary_task(*sample);
+  }
+  wait_until([&] {
+    return samples[0]->cross_worker_boundaries()->ready() &&
+           samples[1]->cross_worker_boundaries()->ready();
+  });
+  // Worker 1 makes its boundaries first, and so may send at once. Worker 0 has not made its own.
+  run_boundary_task(*samples[1]);
+  REQUIRE(samples[1]->boundaries_computed());
+  REQUIRE_FALSE(samples[0]->boundaries_computed());
+
+  std::vector<std::int64_t> const keys(8, 0);
+  auto column = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                          static_cast<cudf::size_type>(keys.size()),
+                                          cudf::mask_state::UNALLOCATED,
+                                          stream,
+                                          f.gpu().get_default_allocator());
+  REQUIRE(cudaMemcpyAsync(column->mutable_view().data<std::int64_t>(),
+                          keys.data(),
+                          keys.size() * sizeof(std::int64_t),
+                          cudaMemcpyHostToDevice,
+                          stream.get()) == cudaSuccess);
+  // The exchange sends from its own stream.
+  stream.sync();
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(std::move(column));
+  auto early = sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)),
+                                       f.gpu(),
+                                       stream,
+                                       sirius::telemetry::batch_telemetry_info{});
+  c.all[1].service->send(source.stream(), 0, std::move(early));
+  c.all[1].service->close(source.stream(), 0);
+  c.all[0].service->close(source.stream(), 0);
+
+  // With its gate shut the source has no hint left once every sender has ended, and worker 1's
+  // end follows its batch. So the batch is here, and it is held: no task is offered it.
+  wait_until([&] { return !source.get_next_task_hint().has_value(); });
+  CHECK(source.get_next_task_input_data() == nullptr);
+  CHECK_FALSE(source.all_ports_empty());
+
+  // Worker 0's second boundary task opens the gate, and the batch is handed on.
+  run_boundary_task(*samples[0]);
+  REQUIRE(samples[0]->boundaries_computed());
+  auto const hint = source.get_next_task_hint();
+  REQUIRE(hint.has_value());
+  CHECK(hint->hint == sirius::op::TaskCreationHint::READY);
+  auto const data = source.get_next_task_input_data();
+  REQUIRE(data != nullptr);
+  CHECK(
+    dynamic_cast<sirius::op::pipelineable_operator_data const&>(*data).get_data_batches().size() ==
+    1);
+  CHECK(source.all_ports_empty());
 }
 
 TEST_CASE("distribute_plan has a range-exchanged sort left at all input sample early",

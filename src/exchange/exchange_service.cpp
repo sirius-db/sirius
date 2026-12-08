@@ -27,6 +27,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -52,14 +53,18 @@ std::uint64_t bytes_of(cucascade::data_batch& batch)
 
 /// Tells @p receiver of @p error. One that throws does not keep the error from the receivers
 /// after it, or from the peers.
-void notify_error(inbound& receiver, stream_id stream, std::exception_ptr const& error)
+void notify_error(inbound& receiver, stream_id stream, std::exception_ptr const& error) noexcept
 {
   try {
     receiver.on_error(error);
   } catch (...) {
-    SIRIUS_LOG_WARN("exchange: the receiver of stream {} threw when told of an error: {}",
-                    stream,
-                    what_of(std::current_exception()));
+    // Nor does a warning that cannot be written: wording it allocates.
+    auto const thrown = std::current_exception();
+    log::log_noexcept([&] {
+      SIRIUS_LOG_WARN("exchange: the receiver of stream {} threw when told of an error: {}",
+                      stream,
+                      what_of(thrown));
+    });
   }
 }
 
@@ -121,25 +126,39 @@ exchange_service::exchange_service(fabric& fabric,
   auto given   = std::move(opts.on_tick);
   opts.on_tick = [this, given = std::move(given)](std::chrono::steady_clock::time_point now) {
     if (given) { given(now); }
-    std::vector<std::pair<stream_id, std::shared_ptr<inbound>>> receivers;
-    {
-      std::lock_guard lock{_mutex};
-      receivers.assign(_receivers.begin(), _receivers.end());
-    }
-    // Outside the lock: a receiver that gives up calls its owner.
-    for (auto const& [stream, r] : receivers) {
-      try {
-        r->on_tick(now);
-      } catch (...) {
-        // As a throw from on_batch() or on_end(): it fails the stream's query, not the transport.
-        this->abort(query_of(stream), what_of(std::current_exception()));
-      }
-    }
+    tick_receivers(now);
   };
   auto started = std::make_unique<transport>(fabric, send, recv, gpu, host, std::move(cb), opts);
   // Under the lock: the engine thread may already be in a callback that reads _transport.
   std::lock_guard lock{_mutex};
   _transport = std::move(started);
+}
+
+void exchange_service::tick_receivers(std::chrono::steady_clock::time_point now)
+{
+  // One receiver at a time, found again by its stream id. A copy of them all would allocate on
+  // every tick, and an allocation that failed here would fail the transport, and every query
+  // with it.
+  std::optional<stream_id> told;
+  while (true) {
+    stream_id stream{};
+    std::shared_ptr<inbound> receiver;
+    {
+      std::lock_guard lock{_mutex};
+      auto const next = told ? _receivers.upper_bound(*told) : _receivers.begin();
+      if (next == _receivers.end()) { return; }
+      stream   = next->first;
+      receiver = next->second;
+    }
+    told = stream;
+    // Outside the lock: a receiver that gives up calls its owner.
+    try {
+      receiver->on_tick(now);
+    } catch (...) {
+      // As a throw from on_batch() or on_end(): it fails the stream's query, not the transport.
+      this->abort(query_of(stream), what_of(std::current_exception()));
+    }
+  }
 }
 
 std::shared_ptr<inbound> exchange_service::receiver_of(stream_id stream, held event)

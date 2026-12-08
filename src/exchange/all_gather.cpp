@@ -187,6 +187,7 @@ pending_all_gather::held_tables pending_all_gather::held() const
     if (!table) { continue; }
     auto const ro   = table->to_read_only();
     auto const size = ro.get_data()->get_size_in_bytes();
+    ++held.tables;
     held.bytes += size;
     if (ro.get_current_tier() != cucascade::memory::Tier::GPU) { held.off_gpu_bytes += size; }
     held.rows += representation_num_rows(ro.get_data()).value_or(0);
@@ -210,7 +211,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> pending_all_gather::tables(
     tables = _collector->tables;
   }
 
-  // A table that landed on host is copied back to the GPU.
+  // A table that landed on host is copied back to the GPU, on a stream of the converter's: see
+  // the header for what that asks of the caller.
   for (auto& table : tables) {
     if (!table) { continue; }
     auto ro = table->to_read_only();

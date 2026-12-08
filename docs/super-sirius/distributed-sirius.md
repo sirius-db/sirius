@@ -276,13 +276,19 @@ has two forms:
 - `pending_all_gather` sends this worker's table when it is made and keeps the others' as they
   arrive. It never waits. A callback tells the caller when every table is in, or when the
   exchange has failed, and the tables stay held until it is destroyed, so a retried task can
-  take them again. Given a time limit, it fails once a worker has missed it, and a worker that
-  answers later does not make it good. No thread waits for that either: the transport's engine
-  thread passes the time to every attached receiver about every 100 ms
-  (`transport::options::on_tick`, `inbound::on_tick`). A receiver that throws there fails its own
-  query on every worker, as one that throws on a batch does, and the transport carries on. One
-  that throws when it is told of a failure is logged and passed over, so the query's other
-  receivers and the peers are still told.
+  take them again. A table that landed in host memory is copied back to the GPU each time they
+  are taken. The copy is the caller's alone and is freed on the stream that copied it, so a
+  caller that reads it on its own stream lets that stream drain before it lets the copy go, on a
+  failure too. Given a time limit, it fails once a worker has missed it, and a worker that
+  answers later does not make it good. The limit runs from when the gather is made, and a worker
+  has met it once its table and its end marker have arrived here: sending them in time is not
+  enough. No thread waits for that either: the transport's engine thread passes the time to
+  every attached receiver about every 100 ms (`transport::options::on_tick`,
+  `inbound::on_tick`), one receiver at a time with no list of them to allocate, so an idle tick
+  cannot fail the transport for want of memory. A receiver that throws there fails its own query
+  on every worker, as one that throws on a batch does, and the transport carries on. One that
+  throws when it is told of a failure is passed over, whether or not the warning about it can be
+  written, so the query's other receivers and the peers are still told.
 - `all_gather()` is the same with a wait, for a caller that may block: it returns once every
   worker's table has arrived.
 
@@ -311,12 +317,15 @@ It is used three ways:
   (`set_cross_worker_boundaries()`), which the operator asks instead of cutting its own sample:
   `share()` in task 1, `ready()` when the task creator asks for a task, `make()` in task 2.
   `share()` synchronizes its CUDA stream before it returns, since task 2 reads the worker's own
-  summary on another stream. It
-  cannot be set again once the first task is claimed. A query that fails on any worker fails the
-  gather on every worker. A worker that has not shared 10 minutes after this one did fails it too
-  (`default_timeout`): a worker that died says nothing, and the transport's stall timeout counts
-  only while it has work in flight. It keeps
-  what it gathered for a retry of task 2, and frees it once the boundaries are made.
+  summary on another stream. It cannot be set again once the first task is claimed. A query that
+  fails on any worker fails the gather on every worker. So does the time limit: each worker has
+  10 minutes (`default_timeout`), counted from when its own task 1 makes the gather, to receive
+  every worker's summary and end marker. A summary that a peer sent in time but that was
+  delivered late misses it, so a timeout points at a peer's sampling task or at delivery. The
+  limit is there because a worker that died says nothing, and the transport's stall timeout
+  counts only while it has work in flight. It keeps what it gathered for a retry of task 2, and
+  frees it once the boundaries are made. If task 2 fails, it waits for its stream before it lets
+  go of a summary it copied from host memory.
 - **The plan-shape check** (below), with a wait, on the client thread.
 - **The Bloom merge** (below), with a wait.
 

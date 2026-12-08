@@ -690,7 +690,7 @@ plan, a sort whose rows are exchanged between workers and that is left at 0 take
 because workers weight their samples by this budget (`set_cross_worker_boundaries()`). A sort that
 stays on worker 0 still waits for all its input.
 
-Boundary computation follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`.
+Without a cross-worker hook, boundary computation is one task that takes one batch, and follows an explicit `BoundaryState` lifecycle: `NOT_DONE → SCHEDULED → DONE`. A distributed sort has a hook and differs: see the two-task path below.
 - `get_next_task_hint()` waits in `NOT_DONE` until the upstream pipeline finishes, or until a nonzero `sort_sample_bytes` of input was handed over and a batch waits, then signals READY; it returns `std::nullopt` while `SCHEDULED` so at most one boundary task is in flight.
 - `get_next_task_input_data()` (overridden) claims one waiting batch for the boundary task and moves the state to `SCHEDULED`.
 - The boundary task's peak is set by the key rows of the whole input, not by its one batch. Its input therefore excludes the task from the pipeline's memory history (`operator_data::exclude_from_memory_history()`): `no_history_peak_memory_estimate()` sizes the task (twice its batch plus twice the kept key rows, which are on the GPU copied and merged), and the task's peak is not recorded, so the later one-batch tasks are not sized by it.
@@ -708,7 +708,12 @@ With a cross-worker hook (a distributed sort) the boundary work is two tasks, so
 - In `SHARED` no task exists. `all_ports_empty()` stays false, so the pipeline stays open, and `get_next_task_hint()` signals READY once the hook is `ready()`. The hook's wake-up schedules the pipeline when the last worker's sample arrives.
 - The second task (`SCHEDULED`) takes the boundaries the hook makes from every worker's sample (`make()`) and moves to `DONE`.
 - Neither task takes a batch: their input is an `input_free_operator_data`. The sorted batches stay in the port, where they can be spilled, and pass through once the state is `DONE`. A worker with no input runs both tasks too, since the other workers wait for its part.
-- `no_history_peak_memory_estimate()` sizes the first task from the kept key rows, and the second from the summaries the hook holds (`make_peak_bytes()`): the summaries that landed in host memory, which are copied back to the GPU, then the merged sample, the range exchange's boundaries and this worker's own, each at most the size of the summaries. The exchange takes one row fewer than there are workers, so a sample with fewer rows gives a row more than once, and the estimate counts the copies.
+- `no_history_peak_memory_estimate()` sizes the first task from the kept key rows, and the second from the summaries the hook holds (`make_peak_bytes()`). The second task is sized for what it will make and for nothing it will skip, each part at most the size of the summaries:
+  - the summaries that landed in host memory, which are copied back to the GPU. With the non-default `per_stream_reservation: true` this copy is left out: the converter makes it on its own stream, outside the task's reservation, and reserving for it would take the room it needs.
+  - the merged sample, when more than one worker sent a summary. One summary is used as it is.
+  - the range exchange's boundaries. The exchange takes one row fewer than there are workers, so a sample with fewer rows gives a row more than once, and the estimate counts the copies.
+  - this worker's own boundaries, when it keeps more than one partition. A worker with no input keeps one.
+- A summary that the second task copied back from host memory is freed on the converter's stream, not on the task's. If the task fails, `make()` waits for the task's stream before it lets the copy go, and rethrows the failure unchanged.
 - A sharing that failed (a peer's error, the time limit) fails the query when the task creator asks for the second task: `get_next_task_input_data()` throws the hook's error (`throw_if_failed()`), so no task is made and the error waits for no GPU memory.
 
 ### `sirius_physical_sort_partition` — `SORT_PARTITION`

@@ -605,7 +605,17 @@ TEST_CASE(
   port->src_pipeline = upstream;
   sample.add_port("input", std::move(port));
 
-  testable_task_creator creator(
+  // Records a nomination and queues it as well, so what the hook's wake-up nominates is what the
+  // manager loop makes a task of.
+  struct queueing_task_creator final : testable_task_creator {
+    using testable_task_creator::testable_task_creator;
+    void schedule(sirius_physical_operator* request) override
+    {
+      testable_task_creator::schedule(request);
+      task_creator::schedule(request);
+    }
+  };
+  queueing_task_creator creator(
     fixture.lifecycle, 1, fixture.pipeline_exec, *fixture.memory_manager);
   auto pipeline = fixture.create_mock_pipeline();
   sirius_pipeline_build_state build_state;
@@ -634,7 +644,7 @@ TEST_CASE(
   auto const stream = cudf::get_default_stream();
 
   // The first task gives this process's sample and ends, as an executor would run it.
-  creator.task_creator::schedule(&sample);
+  creator.schedule(&sample);
   wait_for_task();
   auto first = queue->try_pop();
   REQUIRE(first.has_value());
@@ -657,8 +667,8 @@ TEST_CASE(
   REQUIRE(creator.get_schedule_count() == nominations + 1);
   CHECK(creator.get_scheduled_nodes().back() == &sample);
 
-  // The task creator then makes the task that makes the boundaries, which takes no batch either.
-  creator.task_creator::schedule(&sample);
+  // That nomination is the only one made: from it the task creator makes the task that makes the
+  // boundaries, which takes no batch either.
   wait_for_task();
   creator.stop_thread_pool();
   REQUIRE(queue->size() == 1);

@@ -82,9 +82,9 @@ class cross_worker_sort_boundaries {
   //! calls make() is created: a failure needs no GPU task, so it waits for no memory.
   virtual void throw_if_failed() const = 0;
 
-  //! GPU bytes make() allocates at its peak, at most, from the samples shared so far: what sizes
-  //! the task that calls it. 0 before share(), once make() has returned, and when the sharing
-  //! failed.
+  //! GPU bytes make() takes from its task's reservation at its peak, at most, from the samples
+  //! shared so far: what sizes the task that calls it. 0 before share(), once make() has returned,
+  //! and when the sharing failed.
   [[nodiscard]] virtual std::size_t make_peak_bytes() const = 0;
 
   /**

@@ -20,6 +20,7 @@
 #include "data/data_batch_utils.hpp"
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
+#include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/merge/gpu_merge_impl.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "sirius/exception.hpp"
@@ -33,6 +34,20 @@
 #include <utility>
 
 namespace sirius::op {
+
+namespace {
+
+//! Whether @p gpu charges an allocation to the reservation of the stream it is made on, not to the
+//! one of the thread that makes it. A space no reservation manager knows is taken to track per
+//! thread, as Sirius configures its own.
+bool reserves_per_stream(cucascade::memory::memory_space const& gpu)
+{
+  using manager = sirius::memory::sirius_memory_reservation_manager;
+  return manager::gpu_allocation_tracking_scope(gpu) ==
+         manager::allocation_tracking_scope::PER_STREAM;
+}
+
+}  // namespace
 
 sample_all_gather_boundaries::sample_all_gather_boundaries(
   std::shared_ptr<exchange::exchange_service> service,
@@ -84,11 +99,22 @@ std::size_t sample_all_gather_boundaries::make_peak_bytes() const
   // A failed gather allocates nothing: make() rethrows its error.
   if (!_gather || _gather->error()) { return 0; }
   auto const held = _gather->held();
-  // How often the exchange's world - 1 boundaries take the same row of the merged sample, at most.
+  // A summary that landed off the GPU is copied to it on the converter's stream. Where
+  // reservations are tracked per stream that copy is charged outside this task's, so reserving
+  // for it would take the room the copy needs.
+  auto const copied = reserves_per_stream(*_gpu) ? std::size_t{0} : held.off_gpu_bytes;
+  // One summary is the global sample as it stands. Several are merged into a copy of them all.
+  auto const merged = held.tables > 1 ? held.bytes : std::size_t{0};
+  // The exchange's world - 1 boundaries are rows of the sample: all of it at most, and a row
+  // more than once when it has fewer rows than that.
   auto const boundaries = static_cast<std::size_t>(_service->world_size()) - 1;
   auto const repeats    = held.rows == 0 ? boundaries : (boundaries + held.rows - 1) / held.rows;
-  // The merged sample and this worker's boundaries are at most the summaries' size each.
-  return held.off_gpu_bytes + held.bytes * (2 + repeats);
+  auto const exchange   = held.bytes * repeats;
+  // This worker's own boundaries are rows of the sample too, each once; one partition has none.
+  auto const own = _num_parts > 1 ? held.bytes : std::size_t{0};
+  // What stays after the merge is no less than the merge holds: its last two inputs, which are
+  // the summaries' size together, and its output.
+  return copied + merged + exchange + own;
 }
 
 void sample_all_gather_boundaries::share(request const& request, ::cuda::stream_ref stream)
@@ -170,10 +196,20 @@ sort_boundaries sample_all_gather_boundaries::make(::cuda::stream_ref stream)
   // Every worker's summary, merged in worker order: the same global sample on every worker. Only
   // this task resets _gather, so it outlives the lock.
   auto const gathered = gather->tables(*_gpu, stream.get());
-  auto made           = boundaries_from(gathered, _num_parts, _telemetry, stream);
-  // The boundaries may be copied straight from a gathered batch: that read ends before the
-  // batch is freed.
-  CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  sort_boundaries made;
+  try {
+    made = boundaries_from(gathered, _num_parts, _telemetry, stream);
+    // The boundaries may be copied straight from a gathered batch: that read ends before the
+    // batch is freed.
+    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  } catch (...) {
+    // A summary copied here from host is owned by `gathered` alone and freed on the stream that
+    // copied it, so what this task still reads of it on `stream` must end before it unwinds. The
+    // failure on its way out is the one to report. The status of this wait is left for the
+    // task's own handler, which waits on the stream again and classifies what it finds.
+    static_cast<void>(cudaStreamSynchronize(stream.get()));
+    throw;
+  }
   std::unique_ptr<exchange::pending_all_gather> released;
   {
     std::lock_guard lock{_mutex};

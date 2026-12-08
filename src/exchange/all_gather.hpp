@@ -55,10 +55,10 @@ class pending_all_gather {
    * @param mine This worker's table, on the GPU; null or empty to contribute nothing.
    * @param on_complete Called each time complete() may have turned true, from any thread and
    * possibly before this constructor returns. It must not call into exchange_service.
-   * @param timeout How long the other workers have to send theirs. Once it has passed with a worker
-   * missing, the gather is complete() with all_gather()'s timeout error, and a worker that ends
-   * later does not make it good. No thread waits for that: the transport's engine thread watches
-   * the clock.
+   * @param timeout How long every worker's table and end have to arrive here, counted from this
+   * constructor. Once it has passed with a worker missing, the gather is complete() with
+   * all_gather()'s timeout error, and a worker that ends later does not make it good. No thread
+   * waits for that: the transport's engine thread watches the clock.
    * @throws the exchange's error; the stream is then left detached.
    */
   pending_all_gather(exchange_service& service,
@@ -85,7 +85,9 @@ class pending_all_gather {
 
   /// The tables kept so far.
   struct held_tables {
-    std::size_t bytes = 0;
+    /// Workers whose table is here.
+    std::size_t tables = 0;
+    std::size_t bytes  = 0;
     /// Bytes of the tables that landed off the GPU, which tables() copies to it.
     std::size_t off_gpu_bytes = 0;
     /// Rows, of the tables whose representation records them.
@@ -97,8 +99,11 @@ class pending_all_gather {
    * @brief One entry per worker, in worker order, on the GPU; null for a worker that contributed
    * nothing.
    *
-   * The tables stay held, so a caller that fails afterwards can ask again. Tables copied back
-   * from host are ordered on @p cuda_stream.
+   * The tables stay held, so a caller that fails afterwards can ask again. A table that landed
+   * on host is returned as a copy on the GPU that only the caller owns. The copy is written, and
+   * later freed, on a stream of the converter's, not on @p cuda_stream. It is whole when this
+   * returns. A caller that reads it on another stream lets that stream drain before it lets the
+   * copy go, on a failure too.
    *
    * @param gpu Where tables that landed elsewhere are brought before they are returned.
    * @throws the exchange's error, or sirius::internal_exception before complete().
@@ -121,8 +126,10 @@ class pending_all_gather {
  * id. Meant for small tables, such as filters; they are queued without waiting for room under
  * transport::options::max_queued_bytes. Never call it on the transport's engine thread (e.g. from
  * an inbound callback or a finalize it triggers): that thread delivers the tables this waits for.
- * A pipeline task uses pending_all_gather instead, so that no worker thread waits. Tables copied
- * back from host are ordered on @p cuda_stream.
+ * A new collective in a pipeline task uses pending_all_gather instead, so that no GPU worker
+ * thread waits. One pipeline task still waits here: a distributed hash join's Bloom merge
+ * (bloom_all_gather_merge), entered when the join's build side publishes its filter (#2375).
+ * Tables copied back from host are the caller's, as pending_all_gather::tables() describes.
  *
  * @param mine This worker's table, on the GPU; null or empty to contribute nothing.
  * @param gpu Where tables that landed elsewhere are brought before they are returned.

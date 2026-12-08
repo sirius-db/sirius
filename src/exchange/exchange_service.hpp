@@ -125,6 +125,8 @@ class exchange_service {
   };
 
   [[nodiscard]] std::shared_ptr<inbound> receiver_of(stream_id stream, held event);
+  /// Tells every attached receiver the time. Finding them allocates nothing.
+  void tick_receivers(std::chrono::steady_clock::time_point now);
   void throw_if_failed();
   /// The transport, held for the length of a call into it; null once shut down.
   [[nodiscard]] std::shared_ptr<transport> running_transport();
