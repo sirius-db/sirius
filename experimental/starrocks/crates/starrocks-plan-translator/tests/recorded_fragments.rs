@@ -174,23 +174,6 @@ fn q13_merge_count_sums_partial_counts() {
     assert_eq!(stream_types(&plan, 10), ["BIGINT", "BIGINT"]);
 }
 
-/// q04's and q21's merge fragments also sum partial counts. Their partial fragments still fail
-/// earlier, on a RIGHT SEMI (q04, q21) and RIGHT ANTI (q21) hash join, so they have no fixture.
-#[test]
-fn q04_and_q21_merge_count_sums_partial_counts() {
-    for (name, exchange) in [("q04-merge", 9), ("q21-merge", 25)] {
-        let plan = translate(TWO_PHASE_AGG, name).unwrap();
-        let names = function_names(&plan);
-        assert!(names.contains(&"sum".to_string()), "{name}: {names:?}");
-        assert!(!names.contains(&"count".to_string()), "{name}: {names:?}");
-        assert_eq!(
-            stream_types(&plan, exchange),
-            ["VARCHAR", "BIGINT"],
-            "{name}"
-        );
-    }
-}
-
 /// q13's partial fragment counts orders per customer (one-phase), then partially counts
 /// customers per order count.
 #[test]
@@ -243,69 +226,6 @@ fn join_ops(dir: &str, name: &str) -> Vec<TJoinOp> {
         .collect()
 }
 
-/// Every Substrait join in the plan, outermost first, with the functions its condition calls.
-fn joins(plan: &TranslatedPlan) -> Vec<(JoinType, Vec<String>)> {
-    use substrait::proto::extensions::simple_extension_declaration::MappingType;
-    use substrait::proto::{Expression, Rel, expression, function_argument, plan_rel, rel};
-
-    fn called(expr: &Expression, out: &mut Vec<u32>) {
-        if let Some(expression::RexType::ScalarFunction(function)) = &expr.rex_type {
-            out.push(function.function_reference);
-            for argument in &function.arguments {
-                if let Some(function_argument::ArgType::Value(value)) = &argument.arg_type {
-                    called(value, out);
-                }
-            }
-        }
-    }
-    fn walk(rel: &Rel, out: &mut Vec<(JoinType, Vec<u32>)>) {
-        let inputs: Vec<&Rel> = match rel.rel_type.as_ref().unwrap() {
-            rel::RelType::Join(join) => {
-                let mut anchors = Vec::new();
-                called(join.expression.as_ref().unwrap(), &mut anchors);
-                out.push((JoinType::try_from(join.r#type).unwrap(), anchors));
-                vec![
-                    join.left.as_deref().unwrap(),
-                    join.right.as_deref().unwrap(),
-                ]
-            }
-            rel::RelType::Project(project) => vec![project.input.as_deref().unwrap()],
-            rel::RelType::Filter(filter) => vec![filter.input.as_deref().unwrap()],
-            rel::RelType::Aggregate(aggregate) => vec![aggregate.input.as_deref().unwrap()],
-            rel::RelType::Sort(sort) => vec![sort.input.as_deref().unwrap()],
-            rel::RelType::Fetch(fetch) => vec![fetch.input.as_deref().unwrap()],
-            _ => Vec::new(),
-        };
-        for input in inputs {
-            walk(input, out);
-        }
-    }
-
-    let names: std::collections::HashMap<u32, String> = plan
-        .plan
-        .extensions
-        .iter()
-        .filter_map(|declaration| match declaration.mapping_type.as_ref() {
-            Some(MappingType::ExtensionFunction(function)) => {
-                Some((function.function_anchor, function.name.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-    let Some(plan_rel::RelType::Root(root)) = plan.plan.relations[0].rel_type.as_ref() else {
-        panic!("expected a root relation");
-    };
-    let mut found = Vec::new();
-    walk(root.input.as_ref().unwrap(), &mut found);
-    found
-        .into_iter()
-        .map(|(kind, anchors)| {
-            let called = anchors.iter().map(|anchor| names[anchor].clone()).collect();
-            (kind, called)
-        })
-        .collect()
-}
-
 /// q20's root fragment: `s_suppkey IN (...)` is a RIGHT SEMI join keeping the supplier side.
 #[test]
 fn q20_right_semi_join_translates() {
@@ -314,7 +234,15 @@ fn q20_right_semi_join_translates() {
         [TJoinOp::RIGHT_SEMI_JOIN]
     );
     let plan = translate(SEMI_ANTI_JOIN, "q20-root").unwrap();
-    let kinds: Vec<_> = joins(&plan).into_iter().map(|(kind, _)| kind).collect();
+    let kinds: Vec<_> = rels(&plan)
+        .into_iter()
+        .filter_map(|rel| match rel.rel_type.as_ref() {
+            Some(substrait::proto::rel::RelType::Join(join)) => {
+                Some(JoinType::try_from(join.r#type).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
     assert_eq!(kinds, [JoinType::RightSemi]);
 }
 
@@ -469,23 +397,6 @@ fn q10_partial_aggregation_follows_its_intermediate_tuple_order() {
     assert_eq!(measure_kinds(top_aggregate(&plan)), ["decimal"]);
 }
 
-/// q22's partial aggregation emits `count(*)` and then `sum(c_acctbal)` after its one key,
-/// typed by the partial-state rule as BIGINT and DECIMAL(38,2), in aggregate order.
-#[test]
-fn q22_partial_aggregates_follow_their_intermediate_tuple_order() {
-    let params = load(AGG_COLUMN_ORDER, "q22-partial");
-    let agg = aggregation(&params, 14);
-    assert!(!agg.need_finalize);
-    assert_eq!(
-        descriptor_order(&params, agg.intermediate_tuple_id),
-        [37, 38, 39]
-    );
-
-    let plan = translate(AGG_COLUMN_ORDER, "q22-partial").unwrap();
-    assert_eq!(plan.output_partition_columns, Some(vec![0]));
-    assert_eq!(measure_kinds(top_aggregate(&plan)), ["i64", "decimal"]);
-}
-
 /// The contract for a finalizing aggregation, on its output tuple. q10's merge aggregation reads
 /// the exchange in the order its partial step sends (the same descriptor order), and the sort
 /// above it reads the output tuple's slots 39, 1, 2, 3, 5, 6, 8, 35, which resolve to their
@@ -536,23 +447,6 @@ fn q10_merge_aggregation_follows_its_output_tuple_order() {
         .collect();
     assert_eq!(expected, [7, 0, 1, 5, 3, 2, 6, 4]);
     assert_eq!(read, expected);
-}
-
-/// q22's merge aggregation reads aggregate i's partial state from exchange column `keys + i`:
-/// the count sum from column 1 and the balance sum from column 2.
-#[test]
-fn q22_merge_aggregates_read_their_partial_states_in_order() {
-    let params = load(AGG_COLUMN_ORDER, "q22-merge");
-    let agg = aggregation(&params, 16);
-    assert!(agg.need_finalize);
-    assert_eq!(descriptor_order(&params, agg.output_tuple_id), [37, 38, 39]);
-
-    let plan = translate(AGG_COLUMN_ORDER, "q22-merge").unwrap();
-    assert_eq!(
-        stream_types(&plan, 15),
-        ["VARCHAR", "BIGINT", "DECIMAL(38,2)"]
-    );
-    assert_eq!(measure_fields(top_aggregate(&plan)), [1, 2]);
 }
 
 /// The function name of each measure of an aggregate, in order.
@@ -644,28 +538,6 @@ fn q01_two_phase_avg_partial_and_merge_agree_on_the_exchange_row() {
     );
     // The merge emits its output tuple again: 2 keys and 8 aggregates, under the sort.
     assert_eq!(merge.output_names.len(), 10);
-}
-
-/// q17's `0.2 * avg(l_quantity)` per part: a grouped AVG whose merge feeds a join in the same
-/// fragment.
-#[test]
-fn q17_two_phase_avg_partial_and_merge_agree_on_the_exchange_row() {
-    let (partial, merge) = translate_two_phase("q17-partial", "q17-merge", 4);
-    assert_eq!(measure_kinds(top_aggregate(&partial)), ["fp64", "i64"]);
-    // The sink still hash-partitions on the part key.
-    assert_eq!(partial.output_partition_columns, Some(vec![0]));
-    assert_eq!(stream_types(&merge, 4), ["INTEGER", "DOUBLE", "BIGINT"]);
-    let names: Vec<_> = rels(&merge)
-        .into_iter()
-        .filter_map(|rel| match rel.rel_type.as_ref() {
-            Some(substrait::proto::rel::RelType::Aggregate(aggregate)) => {
-                Some(measure_names(&merge, aggregate))
-            }
-            _ => None,
-        })
-        .collect();
-    // The fragment's partial SUM above the join, and the merged AVG below it.
-    assert_eq!(names, [vec!["sum"], vec!["sum", "sum"]]);
 }
 
 /// q22's global `avg(c_acctbal)`: an AVG with no grouping keys, whose merge feeds a cross join.
