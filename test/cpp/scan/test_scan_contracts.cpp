@@ -24,6 +24,7 @@
 #include "pipeline/sirius_pipeline_converter.hpp"
 #include "planner/connector_reference_cache.hpp"
 #include "planner/connector_registry.hpp"
+#include "planner/lake_scan_source.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_extension.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -118,6 +119,7 @@ duckdb::unique_ptr<duckdb::FunctionData> replacement_bind(
     return duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/a.parquet", 1);
   if (name == "sirius_stream_source")
     return duckdb::make_uniq<sirius::exec::stream_source_bind_data>(1);
+  if (name == "sirius_lake_scan") return duckdb::make_uniq<sirius::planner::lake_scan_bind_data>();
   return duckdb::make_uniq<duckdb::MultiFileBindData>();
 }
 
@@ -448,7 +450,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
   run_ok("ROLLBACK");
 }
 
-TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts][shared_context]")
+TEST_CASE("Scan registry verifies all seven catalog functions", "[scan][contracts][shared_context]")
 {
   REQUIRE(sirius::test::g_shared_env);
   auto con = sirius::test::g_shared_env->make_connection();
@@ -474,6 +476,7 @@ TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts]
                                          "read_parquet",
                                          "sirius_read_parquet",
                                          "iceberg_scan",
+                                         "sirius_lake_scan",
                                          "sirius_stream_source"});
   for (auto const& name : names) {
     auto& catalog_entry = duckdb::Catalog::GetSystemCatalog(*con.context)
@@ -488,6 +491,8 @@ TEST_CASE("Scan registry verifies all six catalog functions", "[scan][contracts]
         bind = duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/a.parquet", 1);
       } else if (name == "sirius_stream_source") {
         bind = duckdb::make_uniq<sirius::exec::stream_source_bind_data>(1);
+      } else if (name == "sirius_lake_scan") {
+        bind = duckdb::make_uniq<sirius::planner::lake_scan_bind_data>();
       } else {
         bind = duckdb::make_uniq<duckdb::MultiFileBindData>();
       }
@@ -1283,6 +1288,8 @@ TEST_CASE("Scan registry first lookup child", "[.][registry_trust_child][shared_
       bind = duckdb::make_uniq<duckdb::SiriusReadParquetBindData>("s3://bucket/a.parquet", 1);
     else if (source.function_name == "sirius_stream_source")
       bind = duckdb::make_uniq<sirius::exec::stream_source_bind_data>(1);
+    else if (source.function_name == "sirius_lake_scan")
+      bind = duckdb::make_uniq<sirius::planner::lake_scan_bind_data>();
     else
       bind = duckdb::make_uniq<duckdb::MultiFileBindData>();
     bool const nested = std::string_view(phase).find("nested_") != std::string_view::npos;

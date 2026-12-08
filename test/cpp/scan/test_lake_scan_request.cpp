@@ -932,10 +932,25 @@ TEST_CASE("lake reason catalog gives every stable name exactly one class", "[lak
                             LAKE_REASON(lake_request_limit, unsupported),
                             LAKE_REASON(lake_statement_limit, unsupported),
                             LAKE_REASON(lake_allocation, failed),
-                            LAKE_REASON(lake_internal, failed)};
+                            LAKE_REASON(lake_internal, failed),
+                            LAKE_REASON(lake_scan_undeclared, invalid),
+                            LAKE_REASON(lake_duplicate_scan, invalid),
+                            LAKE_REASON(lake_store_unconfigured, unsupported),
+                            LAKE_REASON(lake_location_scheme, unsupported),
+                            LAKE_REASON(lake_version_local, unsupported),
+                            LAKE_REASON(lake_missing_evidence, unsupported),
+                            LAKE_REASON(lake_object_size, failed),
+                            LAKE_REASON(lake_file_schema, failed),
+                            LAKE_REASON(lake_data_corrupt, failed),
+                            LAKE_REASON(lake_physical_encoding, failed),
+                            LAKE_REASON(lake_certificate_mismatch, failed),
+                            LAKE_REASON(lake_opened_identity, failed),
+                            LAKE_REASON(lake_executor, failed),
+                            LAKE_REASON(lake_prepared_statement, unsupported)};
 #undef LAKE_REASON
   auto catalog = lake::all_reasons();
   REQUIRE(catalog.size() == std::size(expected));
+  CHECK(catalog.back() == R::lake_prepared_statement);
   std::set<std::string_view> names;
   for (auto const& e : expected) {
     CAPTURE(e.name);
