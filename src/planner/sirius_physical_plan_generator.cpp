@@ -43,7 +43,6 @@
 #include "helper/type_conversions.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
 #include "log/logging.hpp"
-#include "memory/runtime_stream_pool.hpp"
 #include "op/aggregate/aggregate_op_util.hpp"
 #include "op/dynamic_filter/sirius_physical_build_filter.hpp"
 #include "op/partition/consumer_partition_policy.hpp"
@@ -95,8 +94,6 @@
 #include "transparent/read_view_registry.hpp"
 
 #include <cudf/cudf_utils.hpp>
-
-#include <rmm/cuda_device.hpp>
 
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/uri_parser.hpp>
@@ -472,65 +469,22 @@ void widen_scan_for_equality_keys(sirius::op::scan::parquet_ingestible_table_inf
 
 namespace {
 
-//! Load a scan's delete payload. Equality-delete tables are built here, at plan time, once for
-//! each GPU the query can be admitted to: on its device, from its memory space, on one of its
-//! streams. A scan's batches land on any of those GPUs.
-std::shared_ptr<const sirius::op::scan::IcebergDeleteData> load_scan_delete_payload(
-  duckdb::ClientContext& context,
-  duckdb::SiriusContext& sirius_ctx,
-  sirius::op::scan::iceberg_ingestible_table_info const& info,
-  sirius::op::scan::iceberg_delete_discovery const& discovery)
+//! Keep the statement's discovery and credential snapshots until admission chooses the devices.
+void prepare_scan_delete_payload(duckdb::ClientContext& context,
+                                 duckdb::SiriusContext& runtime,
+                                 sirius::op::scan::iceberg_ingestible_table_info& info,
+                                 sirius::op::scan::iceberg_delete_discovery discovery)
 {
-  auto const& table_path = info.table_path;
-  auto& scan_manager     = sirius_ctx.get_scan_manager();
-  auto const& ioctx      = scan_manager.shared_io_ctx();
-  if (discovery.equality_delete_entries.empty())
-    return sirius::op::scan::load_delete_payload(context, table_path, ioctx, discovery);
-  // Admission chooses the query's GPUs from the finished plan. No task runs outside the GPUs it
-  // can choose, and the tables of those it leaves out are released when it has chosen.
-  auto const admissible = sirius::planner::admissible_gpu_ids(sirius_ctx);
-  if (admissible.empty()) {
-    throw duckdb::NotImplementedException(
-      "iceberg_scan with equality deletes builds its delete tables on a GPU, but none is "
-      "configured");
+  if (discovery.equality_delete_entries.empty()) {
+    info.delete_data = sirius::op::scan::load_delete_payload(
+      context, info.table_path, runtime.get_scan_manager().shared_io_ctx(), discovery);
+  } else if (runtime.get_config().gpu_placement() ==
+             sirius::planner::gpu_placement_policy::least_loaded) {
+    info.pending_equality_deletes = std::move(discovery);
+  } else {
+    info.load_equality_deletes(
+      context, runtime, discovery, sirius::planner::admission_candidate_gpu_ids(runtime));
   }
-  // A remote delete file opens with the configuration this statement planned for it. A context
-  // built for a configuration its path has since left belongs to this load, so keep one each.
-  // The load may be the last reader of the others, and an execution need not follow it: once
-  // they are let go, on a return or an error, the idle contexts beyond the bound are dropped.
-  struct planned_contexts {
-    sirius::scan_manager::sirius_scan_manager& manager;
-    std::unordered_map<std::uint64_t, std::shared_ptr<cucascade::io::ioctx>> by_config;
-    ~planned_contexts()
-    {
-      by_config.clear();
-      manager.idle_rest_sweeper()->sweep();
-    }
-  } planned_ioctxs{scan_manager, {}};
-  auto const remote_ioctx = [&](std::string const& path) -> std::shared_ptr<cucascade::io::ioctx> {
-    auto const planned = info.s3_configs.find(path);
-    if (planned == info.s3_configs.end()) { return nullptr; }
-    auto& io_ctx = planned_ioctxs.by_config[planned->second.id];
-    if (!io_ctx) { io_ctx = scan_manager.io_ctx_for(path, &planned->second); }
-    return io_ctx;
-  };
-  std::vector<sirius::memory::runtime_stream_pool::lease> streams;
-  std::vector<sirius::op::scan::equality_build_resources> resources;
-  streams.reserve(admissible.size());
-  resources.reserve(admissible.size());
-  // One space per device: a batch looks its tables up by device, so a device configured with
-  // several spaces would hold copies that are never probed.
-  for (auto const device_id : admissible) {
-    auto const* space =
-      sirius_ctx.get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, device_id);
-    rmm::cuda_device_id const device{device_id};
-    rmm::cuda_set_device_raii device_guard{device};
-    streams.push_back(sirius::memory::runtime_stream_pool::acquire(*space));
-    resources.push_back(
-      {device, streams.back().get(), space->get_default_allocator(), remote_ioctx, space});
-  }
-  return sirius::op::scan::load_delete_payload(
-    context, table_path, ioctx, discovery, std::move(resources));
 }
 
 //! Build an `iceberg_ingestible_table_info`: the parquet bind data plus the table's delete
@@ -643,7 +597,7 @@ std::unique_ptr<sirius::op::scan::iceberg_ingestible_table_info> build_iceberg_t
   if (supplied_discovery)
     *supplied_discovery = std::move(discovery);
   else
-    info->delete_data = load_scan_delete_payload(context, *sirius_ctx, *info, discovery);
+    prepare_scan_delete_payload(context, *sirius_ctx, *info, std::move(discovery));
   auto const delete_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - delete_started)
                                 .count();
@@ -916,9 +870,9 @@ void prepare_scan_statement(sirius::op::sirius_physical_operator& root,
   for (auto& c : scans) {
     if (!c.info->deferred) {
       duckdb::SiriusContext::InternalQueryGuard guard(context);
-      auto started        = std::chrono::steady_clock::now();
-      c.info->delete_data = load_scan_delete_payload(context, *sirius_ctx, *c.info, *c.discovery);
-      auto us             = std::chrono::duration_cast<std::chrono::microseconds>(
+      auto started = std::chrono::steady_clock::now();
+      prepare_scan_delete_payload(context, *sirius_ctx, *c.info, std::move(*c.discovery));
+      auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - started)
                   .count();
       c.scan->read_views->record_delete_preparation(c.scan->contract_id, us);

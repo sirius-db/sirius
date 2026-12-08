@@ -348,11 +348,6 @@ inline int gpu_count_for_bytes(uint64_t total_bytes, uint64_t bytes_per_gpu, int
 /// generator decides from its size whether to collect admission hints, so the two agree.
 [[nodiscard]] std::vector<int> admission_candidate_gpu_ids(duckdb::SiriusContext& runtime);
 
-/// @brief Every GPU a query can be admitted to, known before its plan is: the candidates under
-/// `prefix` placement, every GPU under `least_loaded`. State a scan builds on each GPU at plan
-/// time has to cover this list.
-[[nodiscard]] std::vector<int> admissible_gpu_ids(duckdb::SiriusContext& runtime);
-
 /**
  * @brief Whether admission sizes a query at all, and so whether the per-scan facts it sizes from
  * are worth collecting at plan time.

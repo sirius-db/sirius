@@ -46,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -393,6 +394,13 @@ class task_creator {
     //! prepare_for_query() runs and never mutated after.
     std::vector<int> active_gpu_ids;
     std::size_t full_gpu_count{0};
+    // Interleaved queries must advance independently through their admitted devices.
+    admission_clamp clamp;
+
+    [[nodiscard]] std::optional<int> confine_device(std::optional<int> preferred)
+    {
+      return clamp.confine(preferred, active_gpu_ids, full_gpu_count);
+    }
 
     std::mutex lookahead_mutex;
     std::size_t index_of_next_lookahead{0};
@@ -445,10 +453,6 @@ class task_creator {
   sirius::memory::numa_affinity _numa_affinity;
   /// Keeps tasks with GPU-resident input on the query's admitted GPUs.
   sirius::memory::resident_gpu_placement _resident_placement;
-  /// Its counter is separate from NUMA affinity. A task can take a NUMA pick and then be
-  /// clamped, so sharing one counter advances it twice per task: against an even subset size
-  /// the stride never changes parity and every clamped task lands on the same GPU.
-  admission_clamp _admission_clamp;
 };
 
 }  // namespace sirius::creator

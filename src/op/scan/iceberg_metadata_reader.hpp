@@ -240,7 +240,7 @@ struct equality_grouping {
 /**
  * @brief Fully materialized Iceberg delete data for one table.
  *
- * Legacy producer output, materialized at plan time. Manifest queries use internal
+ * Materialized before scanning, at lowering or GPU admission. Manifest queries use internal
  * connections; Parquet position deletes use the original context and native reader. Each scan owns
  * its supplied discovery and result; no global memo.
  */
@@ -248,9 +248,8 @@ struct IcebergDeleteData {
   /// V2 positional deletes and V3 deletion vectors merged: data_file_path -> sorted positions.
   std::unordered_map<std::string, std::vector<int64_t>> positional_deletes;
 
-  /// One per GPU the query can be admitted to, none when no group applies to a data file. Each
-  /// is released with its device current. Mutable: admission releases the ones it leaves out
-  /// through the scan's const payload.
+  /// One per build device, empty when no group applies. Each is released with its device
+  /// current. Prefix placement may trim plan-time replicas through the scan's const payload.
   mutable std::vector<equality_replica> equality_replicas;
   ~IcebergDeleteData();
 

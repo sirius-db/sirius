@@ -74,6 +74,7 @@ class parquet_scan_core {
   [[nodiscard]] std::optional<cached_view_layout> view_layout(
     filtered_table const& input, std::span<std::size_t const> elided) const;
 
+  [[nodiscard]] parquet_ingestible_table_info& table_info() noexcept { return *_info; }
   [[nodiscard]] const ingestible_table_info& table_info() const noexcept { return *_info; }
 
   [[nodiscard]] std::vector<std::size_t> materialized_column_order() const;

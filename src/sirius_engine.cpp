@@ -349,10 +349,10 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   auto const placement = sirius_ctx_ptr->get_config().gpu_placement();
   std::vector<int> active_gpu_ids =
     sirius_ctx_ptr->get_task_creator().admit_gpus(query_id_, fleet, admitted_count, placement);
-  // A scan may have built state at plan time for GPUs admission has now left out.
+  // Prepare each scan for its final device set before creating any tasks.
   planner::for_each_gpu_scan(plan, [&](op::sirius_physical_operator const& source) {
     if (auto const* scan = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(&source))
-      scan->get_ingestible().set_admitted_gpus(active_gpu_ids);
+      scan->get_ingestible().set_admitted_gpus(context, *sirius_ctx_ptr, active_gpu_ids);
   });
   try {
     std::string gpu_list;

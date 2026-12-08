@@ -39,6 +39,7 @@
 #include <catch.hpp>
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
@@ -2622,18 +2623,20 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
           "[iceberg][multi_gpu][isolated_context]")
 {
   if (!sirius::test::has_gpus(2)) SKIP("Requires two visible GPUs");
-  // 0 admits a query to both GPUs, 1 to the first one only. An estimate that one GPU covers
-  // also admits it to the first only, but is made after the tables are built on both. So is
-  // the choice of `least_loaded` placement: the first GPU, or the second when another query
-  // holds the first.
+  // With a one-GPU cap, least_loaded can select either device. Make the excluded
+  // device refuse allocations in both directions.
   enum class placement { prefix, least_loaded, least_loaded_first_gpu_held };
   auto const [gpus_per_query, admission_bytes_per_gpu, placed] =
-    GENERATE(table<int, uint64_t, placement>({{0, 0, placement::prefix},
-                                              {1, 0, placement::prefix},
-                                              {0, uint64_t{1} << 40, placement::prefix},
-                                              {1, 0, placement::least_loaded},
-                                              {1, 0, placement::least_loaded_first_gpu_held}}));
+    GENERATE(table<int, uint64_t, placement>(
+      {{0, 0, placement::prefix},
+       {1, 0, placement::prefix},
+       {0, uint64_t{1} << 40, placement::prefix},
+       {0, 0, placement::least_loaded},
+       {1, 0, placement::least_loaded},
+       {1, 0, placement::least_loaded_first_gpu_held},
+       {0, uint64_t{1} << 40, placement::least_loaded_first_gpu_held}}));
   bool const first_gpu_held = placed == placement::least_loaded_first_gpu_held;
+  bool const single_gpu     = gpus_per_query == 1 || admission_bytes_per_gpu != 0;
   int const sole_gpu        = first_gpu_held ? 1 : 0;
   CAPTURE(gpus_per_query, admission_bytes_per_gpu, placed == placement::prefix, first_gpu_held);
   sirius::test::scratch_dir scratch{"iceberg_equality_2gpu"};
@@ -2669,6 +2672,16 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
   auto const* second = spaces[0]->get_device_id() == 1 ? spaces[0] : spaces[1];
   REQUIRE(first->get_device_id() == 0);
   REQUIRE(second->get_device_id() == 1);
+  // Reserve the excluded space's entire capacity from its actual allocator. This also
+  // rejects allocations that pass the space's memory resource explicitly to cuDF.
+  std::unique_ptr<cucascade::memory::reservation> excluded_capacity;
+  if (single_gpu && placed != placement::prefix) {
+    auto* excluded =
+      sirius->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 1 - sole_gpu);
+    excluded_capacity = excluded->make_reservation_or_null(excluded->get_available_memory());
+    REQUIRE(excluded_capacity);
+    REQUIRE(excluded->get_available_memory() == 0);
+  }
   // Indexed by GPU: what each has free before the query, and the least it has during the scan.
   std::array const idle{first->get_available_memory(), second->get_available_memory()};
   auto while_scanning = idle;
@@ -2687,8 +2700,10 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
     while_scanning[1] = std::min(while_scanning[1], second->get_available_memory());
   };
   // By the last delete file, the earlier groups are built on every device the load was given.
+  std::set<int> loading_devices;
   std::size_t second_while_loading            = idle[1];
   counters->iceberg_equality_open_for_testing = [&](std::string const&) {
+    loading_devices.insert(rmm::get_current_cuda_device().value());
     second_while_loading = std::min(second_while_loading, second->get_available_memory());
   };
 
@@ -2725,17 +2740,16 @@ TEST_CASE("iceberg equality deletes are applied on every GPU a query can be admi
   CHECK(after.iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 5);
   {
     std::lock_guard lock{mutex};
-    if (gpus_per_query == 1 || admission_bytes_per_gpu != 0) {
-      // No task runs on the other GPU, and it holds no tables while the scan runs. When it is
-      // the first GPU, those are the tables the second GPU's were copied from.
+    if (single_gpu) {
+      // No task runs on the other GPU, and it holds no tables while the scan runs.
       auto const other_gpu = static_cast<std::size_t>(1 - sole_gpu);
       CHECK(devices == std::set<int>{sole_gpu});
       CHECK(while_scanning[other_gpu] == idle[other_gpu]);
-      // A cap of one GPU under `prefix` placement builds nothing on the second. The estimate
-      // and `least_loaded` placement choose after the load, so its tables are built there, and
-      // released when the query goes to the first.
-      CHECK((second_while_loading == idle[1]) ==
-            (gpus_per_query == 1 && placed == placement::prefix));
+      CHECK(loading_devices == std::set<int>{sole_gpu});
+      if (placed == placement::prefix) {
+        // A fixed cap skips GPU 1. The size estimate can trim it after the build.
+        CHECK((second_while_loading == idle[1]) == (gpus_per_query == 1));
+      }
     } else {
       CHECK(devices == std::set<int>{0, 1});
     }

@@ -863,8 +863,7 @@ void task_creator::manager_loop()
                 // escapes too: the scheduler gives those to whichever executor asks first. Pin
                 // those as well, but only on a real subset, since a pin costs the scheduler's
                 // freedom to place them wherever frees up first.
-                preferred_device_id = _admission_clamp.confine(
-                  preferred_device_id, query_state->active_gpu_ids, query_state->full_gpu_count);
+                preferred_device_id = query_state->confine_device(preferred_device_id);
                 if (preferred_device_id.has_value()) {
                   local_state->set_preferred_device_id(preferred_device_id.value());
                 }

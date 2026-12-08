@@ -35,6 +35,7 @@
 #include "utils/telemetry_utils.hpp"
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -47,6 +48,11 @@ using sirius::creator::task_creator_config;
 class observed_task_creator : public task_creator {
  public:
   using task_creator::task_creator;
+
+  std::optional<int> next_unpreferred_device(sirius::query_id_t query)
+  {
+    return get_query_task_global_state(query)->confine_device(std::nullopt);
+  }
 
   const sirius::telemetry::telemetry_context& pipeline_telemetry(
     const sirius::planner::query& query)
@@ -194,6 +200,11 @@ TEST_CASE("task_creator admits a query to the GPUs the other queries do not hold
   CHECK(f.creator.admit_gpus(kQueryB, fleet, 2, least_loaded) == ids{2, 3});
   CHECK(f.creator.get_active_gpu_ids(kQueryA) == ids{0, 1});
   CHECK(f.creator.get_active_gpu_ids(kQueryB) == ids{2, 3});
+  // Alternating requests must advance both queries through their own pair.
+  for (int i = 0; i < 4; ++i) {
+    CHECK(f.creator.next_unpreferred_device(kQueryA) == i % 2);
+    CHECK(f.creator.next_unpreferred_device(kQueryB) == 2 + i % 2);
+  }
   // Every GPU is held once: the third query shares the first pair.
   CHECK(f.creator.admit_gpus(query_c, fleet, 2, least_loaded) == ids{0, 1});
 
