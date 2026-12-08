@@ -146,18 +146,6 @@ std::string decoded_uri_path(std::string_view path)
   return decoded;
 }
 
-/// The routes of this build: local files only, and no version, which a local file cannot prove.
-void check_route(request const& request)
-{
-  for (auto const& file : request.files()) {
-    if (has_scheme(file.location, "s3://"))
-      refuse(reason::lake_store_unconfigured, "no object store serves this location");
-    if (local_path_of(file.location).empty())
-      refuse(reason::lake_location_scheme, "a location is neither a local file nor s3://");
-    if (file.version) refuse(reason::lake_version_local, "a version on a local file");
-  }
-}
-
 }  // namespace
 
 void statement_report::note(reason why, phase when) noexcept
@@ -165,6 +153,21 @@ void statement_report::note(reason why, phase when) noexcept
   std::uint32_t none = 0;
   _first.compare_exchange_strong(
     none, (static_cast<std::uint32_t>(why) << 8) | static_cast<std::uint32_t>(when));
+}
+
+void statement_report::watch(std::stop_token stop)
+{
+  if (!stop.stop_possible()) return;
+  std::lock_guard lock(_mutex);
+  if (std::find(_stops.begin(), _stops.end(), stop) == _stops.end())
+    _stops.push_back(std::move(stop));
+}
+
+bool statement_report::stop_requested() const noexcept
+{
+  std::lock_guard lock(_mutex);
+  return std::any_of(
+    _stops.begin(), _stops.end(), [](auto const& stop) { return stop.stop_requested(); });
 }
 
 outcome statement_report::result() const noexcept
@@ -213,8 +216,7 @@ std::uint64_t declare_scans(duckdb::ClientContext& context,
   for (auto const* request : requests)
     validate(*request, limits, serves);
   validate_statement(requests, limits);
-  for (auto const* request : requests)
-    check_route(*request);
+  auto routes = bind_routes(requests, options.stores, options.capabilities, options.observer.get());
 
   auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
   std::lock_guard lock(catalog->mutex);
@@ -230,9 +232,10 @@ std::uint64_t declare_scans(duckdb::ClientContext& context,
   std::size_t installed = 0;
   try {
     for (auto const& scan : scans) {
-      catalog->scans.emplace(scan.scan_id,
-                             std::make_shared<bound_declaration const>(bound_declaration{
-                               {generation, scan.scan_id, scan.value}, options.observer}));
+      catalog->scans.emplace(
+        scan.scan_id,
+        std::make_shared<bound_declaration const>(bound_declaration{
+          {generation, scan.scan_id, scan.value}, options.observer, routes, options.stop}));
       ++installed;
     }
   } catch (...) {
@@ -326,6 +329,20 @@ void note_statement_cause(duckdb::ClientContext& context, reason why) noexcept
     if (catalog->report) catalog->report->note(why, phase::execution);
   } catch (...) {
   }
+}
+
+void check_statement_stop(duckdb::ClientContext& context)
+{
+  auto catalog = existing_catalog(context);
+  if (!catalog) return;
+  std::shared_ptr<statement_report> report;
+  {
+    std::lock_guard lock(catalog->mutex);
+    report = catalog->report;
+  }
+  if (!report || !report->stop_requested()) return;
+  report->note(reason::lake_cancelled, phase::execution);
+  throw lake_scan_error(reason::lake_cancelled, phase::execution, "the caller stopped the scan");
 }
 
 void observe_statement(duckdb::ClientContext& context,

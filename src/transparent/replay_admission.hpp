@@ -90,6 +90,11 @@ struct failure_cause {
   std::string detail;
   std::string reason;
 };
+/// The cause the type of @p error gives it; nullopt when only a caller's fallback applies. It
+/// copies no diagnostic text and constructs no owning diagnostic.
+std::optional<late_failure_cause> typed_late_failure_cause(std::exception_ptr error) noexcept;
+/// The same with the failure's detail; nullopt when only a caller's fallback applies.
+std::optional<failure_cause> typed_failure_cause(std::exception_ptr error);
 failure_cause classify_failure(std::exception_ptr error,
                                late_failure_cause fallback = late_failure_cause::other);
 }  // namespace sirius::transparent

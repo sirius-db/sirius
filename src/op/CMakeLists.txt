@@ -61,6 +61,7 @@ target_sources(
           scan/lake/lake_scan_outcome.cpp
           scan/lake/lake_scan_request.cpp
           scan/lake/lake_scan_validation.cpp
+          scan/lake/lake_store_route.cpp
           scan/iceberg_metadata_reader.cpp
           scan/parquet_delete_reader.cpp
           scan/puffin_reader.cpp

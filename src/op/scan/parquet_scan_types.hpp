@@ -43,12 +43,16 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -75,11 +79,69 @@ namespace sirius::op::scan {
 //===----------------------------------------------------------------------===//
 // parquet_ingestible_table_info
 //===----------------------------------------------------------------------===//
-/// What a declared scan checks and reports while it reads.
+struct declared_read;
+
+/// Ends a failed request for the I/O context of a file of a declared scan, at any of the places
+/// that make one: notes its cause in the scan's report and, when the failure is the route's,
+/// throws it as a lake_scan_error with a fixed text — lake_internal for a path without a route,
+/// lake_io for a route whose backend could not be had. Returns when the failure is to leave as it
+/// is: an allocation failure, which is noted, and the failure of a local file. @p routed says
+/// whether the scan recorded a store's configuration for the path.
+void note_io_context_failure(declared_read const& declared,
+                             bool routed,
+                             std::exception_ptr failure);
+
+/// The backend the scan manager selected for each path of a declared scan, by its endpoint; an
+/// empty endpoint is the local backend. Written at each selection, read at each open.
+class selected_backends {
+ public:
+  void record(std::string_view path, std::string_view endpoint)
+  {
+    std::lock_guard lock(_mutex);
+    _endpoints.insert_or_assign(std::string(path), std::string(endpoint));
+  }
+  /// The endpoint last selected for @p path; nullopt when no backend was selected for it.
+  [[nodiscard]] std::optional<std::string> of(std::string_view path) const
+  {
+    std::lock_guard lock(_mutex);
+    auto const found = _endpoints.find(path);
+    if (found == _endpoints.end()) return std::nullopt;
+    return found->second;
+  }
+
+ private:
+  mutable std::mutex _mutex;
+  std::map<std::string, std::string, std::less<>> _endpoints;
+};
+
+/// What a declared scan checks and reports while it reads. `file_bytes` is parallel to the
+/// scan's resolved files. So are the three vectors of strings when the scan was lowered from a
+/// declaration; a file without an entry in one of them is a local file that declares no version.
 struct declared_read {
-  std::vector<std::uint64_t> file_bytes;          ///< The declared size of each resolved file.
+  std::vector<std::uint64_t> file_bytes;          ///< The declared size of each file.
   std::shared_ptr<lake::scan_observer> observer;  ///< May be null.
   std::shared_ptr<lake::statement_report> report;
+  /// The strong validator the opened object must have; empty when the file declares none.
+  std::vector<std::string> strong_tags;
+  std::vector<std::string> locations;  ///< Each file as its declaration names it.
+  /// The endpoint of the store that serves each file; empty for a local file.
+  std::vector<std::string> endpoints;
+  std::stop_token stop;  ///< The caller's; the default never stops.
+  /// What the scan manager selected for the scan's paths; null when nothing observes the scan.
+  std::shared_ptr<selected_backends> selected;
+
+  [[nodiscard]] std::string_view strong_tag_of(std::size_t file) const noexcept
+  {
+    return file < strong_tags.size() ? std::string_view(strong_tags[file]) : std::string_view{};
+  }
+  [[nodiscard]] std::string_view location_of(std::size_t file) const noexcept
+  {
+    return file < locations.size() ? std::string_view(locations[file]) : std::string_view{};
+  }
+  [[nodiscard]] std::string_view endpoint_of(std::size_t file) const noexcept
+  {
+    return file < endpoints.size() ? std::string_view(endpoints[file]) : std::string_view{};
+  }
 };
 
 /**

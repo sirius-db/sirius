@@ -2494,6 +2494,7 @@ std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_path(
 std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_scan(
   ingestible_table_info const& info, std::string_view path, planned_s3_io_ctxs& planned)
 {
+  if (info.bound_routes_only) { return ioctx_for_bound_scan(info, path, planned); }
   auto const config = info.s3_configs.find(std::string(path));
   if (config == info.s3_configs.end()) { return ioctx_for_path(path); }
   // Building the context may drop idle ones of other configurations. Declared before the
@@ -2506,6 +2507,115 @@ std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_scan(
   auto& io_ctx = planned.by_config[config->second.id];
   if (!io_ctx) { io_ctx = ioctx_for_path(path, &config->second, &retired); }
   return io_ctx;
+}
+
+std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_bound_scan(
+  ingestible_table_info const& info, std::string_view path, planned_s3_io_ctxs& planned)
+{
+  // Every request is reported once, when it is decided and outside the query's lock: with the
+  // endpoint of the configuration its context was built from, or with none for the local backend
+  // and for a request that got no context.
+  bool reported     = false;
+  auto const report = [&](std::string_view endpoint) {
+    reported = true;
+    if (info.on_io_context_request) { info.on_io_context_request(path, endpoint); }
+  };
+  // Whether the scan recorded a configuration for the path: known once the lookup is made.
+  bool routed = false;
+  // Everything from the lookup on can fail, and a failure is a decided request too.
+  try {
+    auto const config = info.s3_configs.find(std::string(path));
+    routed            = config != info.s3_configs.end();
+    std::shared_ptr<cucascade::io::ioctx> io_ctx;
+    std::shared_ptr<cucascade::io::object_store_config const> built_from;
+    if (!routed) {
+      // Without an entry only a local file is served: an absolute pathname, by a local backend.
+      // Nothing else is looked up for the path, neither in the registry nor among the
+      // configurations of the connection.
+      if (!path.starts_with('/')) {
+        throw std::logic_error(
+          "[sirius_scan_manager] a path of a scan bound to its routes has no route");
+      }
+      auto const file_path = normalize_path(std::string(path));
+      // No backend claims a file that does not exist: the open reports that.
+      if (auto const type = _ioctx_registry.lookup_path(file_path)) {
+        if (*type != cucascade::io::io_context_type::uring &&
+            *type != cucascade::io::io_context_type::cufile) {
+          throw std::logic_error(
+            "[sirius_scan_manager] a local file of a scan bound to its routes has no local "
+            "backend");
+        }
+        io_ctx = ioctx_for_type(*type, file_path);
+      }
+    } else {
+      auto const& entry = config->second.config;
+      if (!entry) {
+        throw std::logic_error(
+          "[sirius_scan_manager] a route of a bound scan has no configuration");
+      }
+      // One context per route and query, kept with the configuration it was built from.
+      std::lock_guard lk{planned.mtx};
+      auto found = planned.by_route.find(entry.get());
+      if (found == planned.by_route.end()) {
+        auto built = make_route_ioctx(*entry);
+        if (!built) {
+          throw std::runtime_error("[sirius_scan_manager] no REST backend serves a route");
+        }
+        found =
+          planned.by_route.emplace(entry.get(), planned_s3_io_ctxs::route{entry, std::move(built)})
+            .first;
+      }
+      io_ctx     = found->second.io_ctx;
+      built_from = found->second.config;
+    }
+    report(built_from ? std::string_view(built_from->endpoint) : std::string_view{});
+    return io_ctx;
+  } catch (...) {
+    if (!reported) {
+      try {
+        report({});
+      } catch (...) {
+      }
+    }
+    if (info.on_io_context_failure) {
+      info.on_io_context_failure(path, routed, std::current_exception());
+    }
+    throw;
+  }
+}
+
+std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::make_route_ioctx(
+  cucascade::io::object_store_config const& config)
+{
+  auto const type = cucascade::io::io_context_type::restful;
+  // Builders are serialized, as for the contexts this manager keeps. What is built here is
+  // neither looked up among those nor added to them: they are kept by a configuration id of the
+  // connection, which a route does not have.
+  std::lock_guard build_lk{_routed_io_ctxs_build_mtx};
+  ioctx_build build;
+  auto const build_and_start = [&] {
+    build = make_ioctx_or_explain(type, &config, /*explain=*/true);
+    if (build.io_ctx) { build.io_ctx->start(); }
+  };
+  try {
+    // As in ioctx_for_type: the reactors are placed from the mask the reservation was planned
+    // from, not from the mask of the thread that happens to ask first.
+    if (!_config.startup_cpus.empty()) {
+      exec::scoped_startup_affinity affinity(_config.startup_cpus);
+      build_and_start();
+    } else {
+      build_and_start();
+    }
+    if (!build.io_ctx) { return nullptr; }
+    init_cache_for(*build.io_ctx);
+  } catch (std::exception const& e) {
+    SIRIUS_LOG_ERROR(
+      "[sirius_scan_manager] {} backend of a route failed to start or initialize its cache: {}",
+      to_string(type),
+      e.what());
+    throw;
+  }
+  return std::move(build.io_ctx);
 }
 
 std::optional<cucascade::io::io_context_type> sirius_scan_manager::planning_io_backend(

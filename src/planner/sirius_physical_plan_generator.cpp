@@ -50,6 +50,7 @@
 #include "op/scan/duckdb_native_gpu_ingestible.hpp"
 #include "op/scan/iceberg_dv_preparation.hpp"
 #include "op/scan/iceberg_gpu_ingestible.hpp"
+#include "op/scan/lake/lake_store_route.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_physical_dynamic_filter.hpp"
@@ -2268,6 +2269,9 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
   }
   auto const& request = *bind->declaration->entry.value;
   auto report         = sirius::op::scan::lake::statement_report_of(context);
+  // The statement ends as cancelled when the scan's caller has stopped it, whatever the scan
+  // has read by then: an assignment without files reads nothing and is stopped all the same.
+  report->watch(bind->declaration->stop);
   // An assignment without files is a source of its own: the leaf's empty case only covers a
   // file list that pruning emptied.
   if (request.files().empty()) {
@@ -2288,14 +2292,58 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
   auto declared      = std::make_shared<sirius::op::scan::declared_read>();
   declared->observer = bind->declaration->observer;
   declared->report   = report;
+  declared->stop     = bind->declaration->stop;
+  auto const& routes = bind->declaration->routes;
+  if (!routes) throw duckdb::InternalException("sirius_lake_scan is missing its routes");
   for (auto const& file : request.files()) {
-    info->resolved_file_paths.push_back(sirius::op::scan::lake::local_path_of(file.location));
+    // Each file is read through the route it was bound to when it was declared. A local file is
+    // read by its pathname. A remote one keeps its name, and the scan carries the configuration
+    // of its store under an id that no configuration of the connection has.
+    auto const& route = routes->binding_for(file.location);
+    std::string endpoint;
+    if (route.local) {
+      info->resolved_file_paths.push_back(sirius::op::scan::lake::local_path_of(file.location));
+    } else {
+      auto const& config = routes->stores()->io_config_of(route.store_index);
+      endpoint           = config->endpoint;
+      // The binding matched the scheme in any case; the backend names it in lower case.
+      auto path = file.location;
+      path.replace(0, 5, "s3://");
+      info->s3_configs.insert_or_assign(
+        path,
+        // The id is unused: a route's context is kept by its entry's configuration object.
+        sirius::io::scoped_object_store_configs::snapshot{0, config});
+      info->resolved_file_paths.push_back(std::move(path));
+    }
     declared->file_bytes.push_back(file.size);
+    declared->strong_tags.push_back(file.version ? file.version->value : std::string{});
+    declared->locations.push_back(file.location);
+    declared->endpoints.push_back(std::move(endpoint));
     auto& ranges = info->resolved_file_ranges.emplace_back();
     if (file.ranges) {
       for (auto const& range : *file.ranges)
         ranges.emplace_back(range.start, range.length);
     }
+  }
+  // No path of the scan is resolved through the connection: not through a secret, not through a
+  // configuration another statement published for the path, not through a default.
+  info->bound_routes_only = true;
+  // A failed request for a file's I/O context is classified where it is made, for each of the
+  // places that make one.
+  info->on_io_context_failure =
+    [declared = std::shared_ptr<sirius::op::scan::declared_read const>(declared)](
+      std::string_view, bool routed, std::exception_ptr failure) {
+      sirius::op::scan::note_io_context_failure(*declared, routed, std::move(failure));
+    };
+  if (auto const& observer = declared->observer) {
+    declared->selected          = std::make_shared<sirius::op::scan::selected_backends>();
+    info->on_io_context_request = [observer, selected = declared->selected](
+                                    std::string_view path, std::string_view backend_endpoint) {
+      // Counted and told first: keeping the selection can fail.
+      observer->factory_requests.fetch_add(1, std::memory_order_relaxed);
+      if (observer->on_factory_request) observer->on_factory_request(backend_endpoint);
+      selected->record(path, backend_endpoint);
+    };
   }
   info->declared                 = std::move(declared);
   info->approximate_batch_size   = op_params.scan_task_batch_size;

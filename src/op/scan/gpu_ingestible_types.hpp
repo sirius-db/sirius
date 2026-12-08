@@ -28,11 +28,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -109,6 +112,20 @@ class ingestible_table_info {
   /// The S3 configuration this statement resolved for each remote file it opens, by path. The
   /// scan opens with it: the path's own entry is shared by every connection and may be replaced.
   std::unordered_map<std::string, sirius::io::scoped_object_store_configs::snapshot> s3_configs;
+  /// Set by a scan that was bound to its routes: each of its object-store paths is opened through
+  /// its entry of @ref s3_configs and through nothing else. A path without an entry is refused
+  /// rather than resolved through the configuration of the connection.
+  bool bound_routes_only = false;
+  /// Told each time an I/O context is asked for one of the scan's paths, once the request is
+  /// decided: the path, and the endpoint of the configuration its context was built from. The
+  /// endpoint is empty for the local backend and for a request that got no context. May be
+  /// empty.
+  std::function<void(std::string_view path, std::string_view endpoint)> on_io_context_request;
+  /// Given the failure of such a request before it leaves the scan manager, with whether the
+  /// scan recorded a configuration for the path. It may throw in the failure's place. May be
+  /// empty.
+  std::function<void(std::string_view path, bool routed, std::exception_ptr failure)>
+    on_io_context_failure;
 
   virtual ~ingestible_table_info() = default;
   virtual bool allows_cached_rows() const { return true; }

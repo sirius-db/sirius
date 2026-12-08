@@ -16,6 +16,7 @@
  */
 
 // sirius
+#include "cuda/device_health.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "io/bulk_read.hpp"
 #include "io/path_utils.hpp"
@@ -92,6 +93,7 @@
 
 // standard library
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -102,6 +104,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -115,20 +118,26 @@ namespace sirius::op::scan {
 namespace {
 
 /// Notes, for a declared scan, the cause that a failed read of one of its files has, while the
-/// exception still has its type. A retried or cancelled task and a failure of I/O or of the GPU
-/// note nothing: the statement then reports an executor failure. So does a failure outside
-/// the two places that call this: choosing the file's I/O context, and consuming a split.
-void note_declared_failure(parquet_ingestible_table_info const& info,
-                           std::exception_ptr error) noexcept
+/// exception still has its type, and returns what it noted. It notes and nothing else: the
+/// exception is the caller's to let out or to replace. A retried or cancelled task and a failure
+/// of the GPU note nothing, and neither does a failure of I/O that reaches this point without a
+/// type: the statement then reports an executor failure. It is called where a file's metadata is
+/// built and where a split is decoded; a failed request for a file's I/O context is noted by
+/// note_io_context_failure().
+std::optional<lake::reason> note_declared_failure(parquet_ingestible_table_info const& info,
+                                                  std::exception_ptr error) noexcept
 {
-  if (!info.declared || !info.declared->report) return;
+  if (!info.declared || !info.declared->report) return std::nullopt;
+  std::optional<lake::reason> noted;
   auto const note = [&](lake::reason why) {
     info.declared->report->note(why, lake::phase::execution);
+    noted = why;
   };
   try {
     std::rethrow_exception(error);
   } catch (lake::lake_scan_error const& e) {
     info.declared->report->note(e.reason(), e.phase());
+    noted = e.reason();
   } catch (unsupported_physical_input const& e) {
     note(e.reason == verdict_reason::parquet_encryption_evidence_missing ||
              e.reason == verdict_reason::evidence_missing
@@ -136,6 +145,11 @@ void note_declared_failure(parquet_ingestible_table_info const& info,
            : lake::reason::lake_physical_encoding);
   } catch (malformed_parquet_footer const&) {
     note(lake::reason::lake_data_corrupt);
+  } catch (cucascade::io::object_changed_error const&) {
+    // A conditional read: the object is no longer the one that was opened and checked.
+    note(lake::reason::lake_object_changed);
+  } catch (cucascade::io::credential_error const&) {
+    note(lake::reason::lake_credentials);
   } catch (rmm::bad_alloc const&) {
     // The device's: out of memory, which the executor reschedules, or a CUDA failure.
   } catch (std::bad_alloc const&) {
@@ -149,6 +163,52 @@ void note_declared_failure(parquet_ingestible_table_info const& info,
     note(lake::reason::lake_internal);
   } catch (...) {
   }
+  return noted;
+}
+
+/// Whether a declared scan reads a file of a store.
+bool reads_remote(declared_read const& declared) noexcept
+{
+  return std::ranges::any_of(declared.endpoints, [](auto const& e) { return !e.empty(); });
+}
+
+/// Lets a failed read out of a declared scan, after its cause was noted. From a scan that
+/// reads a store it leaves as a declared_read_error: the noted cause, the executor's when none
+/// was noted, with a fixed text, because the texts of the backend name the object. That text is
+/// not logged either; the log gets the reason. The error keeps the cause the engine's
+/// late-failure handling gives the failure it replaces. What the engine handles by type keeps
+/// its type: an allocation failure, a failure of the device, a cancelled task and an interrupt.
+[[noreturn]] void leave_declared_read(bool remote,
+                                      std::optional<lake::reason> noted,
+                                      std::exception_ptr error)
+{
+  // The health check reads the status of a failed device from the exception's type.
+  if (!remote || sirius::fatal_device_status(error)) std::rethrow_exception(error);
+  try {
+    std::rethrow_exception(error);
+  } catch (lake::lake_scan_error const&) {
+    throw;
+  } catch (std::bad_alloc const&) {
+    throw;
+  } catch (duckdb::InterruptException const&) {
+    throw;
+  } catch (thrust::system_error const&) {
+    // A failed launch, which the executor reschedules by this type.
+    throw;
+  } catch (std::system_error const& e) {
+    if (e.code() == std::errc::operation_canceled) throw;
+  } catch (...) {
+  }
+  auto const reason = noted.value_or(lake::reason::lake_executor);
+  // From the type alone, without a copy of the text that is dropped: nothing here can fail.
+  auto const engine_cause = transparent::typed_late_failure_cause(error);
+  try {
+    SIRIUS_LOG_ERROR("[parquet_gpu_ingestible] a read of a declared file of a store failed: {}",
+                     lake::reason_name(reason));
+  } catch (...) {
+    // The failure leaves without its log record.
+  }
+  throw declared_read_error(reason, "a read of a declared file of a store failed", engine_cause);
 }
 
 /// Refuses declared file @p index. The text is dropped when it cannot be built: the reason
@@ -162,6 +222,127 @@ void note_declared_failure(parquet_ingestible_table_info const& info,
     detail.clear();
   }
   throw lake::lake_scan_error(why, lake::phase::execution, detail);
+}
+
+/// Fails a declared scan with @p why: notes the cause and throws it.
+[[noreturn]] void fail_declared(parquet_ingestible_table_info const& info,
+                                lake::reason why,
+                                char const* what)
+{
+  if (info.declared && info.declared->report)
+    info.declared->report->note(why, lake::phase::execution);
+  throw lake::lake_scan_error(why, lake::phase::execution, what);
+}
+
+/// A token that is stopped when either of two is.
+class either_stop {
+ public:
+  either_stop(std::stop_token first, std::stop_token second)
+    : _first(std::move(first), request{&_source}), _second(std::move(second), request{&_source})
+  {
+  }
+  [[nodiscard]] std::stop_token token() const noexcept { return _source.get_token(); }
+
+ private:
+  struct request {
+    std::stop_source* source;
+    void operator()() const noexcept { source->request_stop(); }
+  };
+  std::stop_source _source;  // before the callbacks: a token that is stopped already calls at once
+  std::stop_callback<request> _first;
+  std::stop_callback<request> _second;
+};
+
+/// The caller of a declared scan stopped it: no further operation of the scan is started.
+void check_declared_stop(declared_read const& declared)
+{
+  if (declared.stop.stop_requested())
+    throw lake::lake_scan_error(
+      lake::reason::lake_cancelled, lake::phase::execution, "the caller stopped the scan");
+}
+
+/// The number a verified open is reported under. Process-wide and never 0.
+std::uint64_t next_verified_open() noexcept
+{
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// Opens declared file @p index with @p open and checks the object that came back, before
+/// anything is read through it: its size, and its strong validator when the file declares one.
+/// The caller's stop is checked on both sides of the open, and the observer sees both sides.
+/// A failure of the open of a remote file is classified here, where it is known to be the
+/// store's or the transport's; the text of the backend, which names the object, is dropped.
+template <typename Open>
+std::shared_ptr<cucascade::io::datasource> open_declared_file(declared_read const& declared,
+                                                              std::size_t index,
+                                                              std::string_view path,
+                                                              Open&& open)
+{
+  auto const location  = declared.location_of(index);
+  auto const endpoint  = declared.endpoint_of(index);
+  auto* const observer = declared.observer.get();
+  check_declared_stop(declared);
+  if (observer && observer->before_open) {
+    // The observer is told the backend that was selected for this path when its context was
+    // asked for, not the one the declaration names.
+    auto selected = declared.selected ? declared.selected->of(path) : std::nullopt;
+    observer->before_open(location, selected ? std::string_view(*selected) : std::string_view{});
+  }
+  // The observer may have blocked.
+  check_declared_stop(declared);
+  if (observer) {
+    observer->open_attempts.fetch_add(1, std::memory_order_relaxed);
+    // The open of a remote object probes it: a HEAD, or the suffix read that brings the footer.
+    if (!endpoint.empty()) observer->stat_attempts.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::shared_ptr<cucascade::io::datasource> source;
+  std::optional<lake::reason> failure;
+  try {
+    source = open();
+  } catch (lake::lake_scan_error const&) {
+    throw;
+  } catch (std::bad_alloc const&) {
+    throw;
+  } catch (cucascade::io::credential_error const&) {
+    failure = lake::reason::lake_credentials;
+  } catch (cucascade::io::object_changed_error const&) {
+    failure = lake::reason::lake_object_changed;
+  } catch (std::exception const&) {
+    // A local file keeps the failure it had before routes: the statement reports its executor.
+    if (endpoint.empty()) throw;
+    failure = lake::reason::lake_io;
+  }
+  if (observer && observer->after_open_issued) observer->after_open_issued(location);
+  // The open has returned. A stop the caller requested meanwhile comes before what it found.
+  check_declared_stop(declared);
+  if (failure) {
+    throw lake::lake_scan_error(
+      *failure, lake::phase::execution, "the store did not open a declared file");
+  }
+  // A declaration names its object by size as well: the handle that will be read must have it.
+  if (!source || source->size() != declared.file_bytes.at(index)) {
+    refuse_declared_file(
+      lake::reason::lake_object_size, index, "the file does not have its declared size");
+  }
+  auto const tag     = declared.strong_tag_of(index);
+  auto const& object = source->get_io_object();
+  if (!tag.empty() && (!object.validation_tag_is_strong() || object.validation_tag() != tag)) {
+    refuse_declared_file(
+      lake::reason::lake_object_version, index, "the object does not have its declared version");
+  }
+  auto const handle = next_verified_open();
+  if (observer && observer->after_verified_open) observer->after_verified_open(location, handle);
+  check_declared_stop(declared);
+  // From here on the backend conditions every read of a remote object on the strong validator it
+  // saw at the open. It issues them out of this code's sight, so the observer is told once,
+  // before the first of them can be.
+  if (!endpoint.empty() && object.validation_tag_is_strong()) {
+    if (observer && observer->before_conditional_read)
+      observer->before_conditional_read(location, handle);
+    check_declared_stop(declared);
+  }
+  return source;
 }
 
 /// True when @p expr contains an IS NULL / IS NOT NULL predicate anywhere.
@@ -1364,43 +1545,102 @@ parquet_scan_core::metadata_scan_task_t parquet_scan_core::next_split_provider(
            scan_manager::preparation_stop_token stop) -> std::unique_ptr<scan_info> {
     if (stop.stop_requested())
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-    auto io_ctx = resolve(file_path);
+    bool const remote = _info->declared && !_info->declared->endpoint_of(idx).empty();
+    std::shared_ptr<cucascade::io::ioctx> io_ctx;
     try {
-      try {
-        return build_file_scan_info(file_path, idx, io_ctx, stop.token());
-      } catch (...) {
-        note_declared_failure(*_info, std::current_exception());
-        throw;
-      }
-    } catch (unsupported_physical_input const&) {
-      throw;
-    } catch (transparent::classified_execution_error const&) {
-      throw;
-    } catch (cucascade::io::descriptor_mismatch_error const& error) {
-      if (_info->profiles && _info->profiles->counters) {
-        _info->profiles->counters->descriptor_mismatches.fetch_add(1, std::memory_order_relaxed);
-      }
-      throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
-                                                    error.what());
-    } catch (duckdb::IOException const& error) {
-      throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
-                                                    error.what());
-    } catch (cucascade::io::credential_error const& error) {
-      throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
-                                                    error.what());
-    } catch (std::system_error const& error) {
-      if (error.code() == std::errc::operation_canceled) { throw; }
-      throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
-                                                    error.what());
-    } catch (cudf::logic_error const& error) {
-      throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
-                                                    error.what());
-    } catch (duckdb::InterruptException const&) {
-      throw;
-    } catch (std::bad_alloc const&) {
+      io_ctx = resolve(file_path);
+    } catch (...) {
+      // The scan manager's resolver has given the failure to the scan already; another
+      // resolver has not.
+      if (_info->declared)
+        note_io_context_failure(*_info->declared, remote, std::current_exception());
       throw;
     }
+    // The lake cause is noted while the failure has its type. The engine's classification
+    // follows, as for any scan. What is left then leaves a scan that reads a store with a fixed
+    // text, and keeps both causes.
+    std::optional<lake::reason> noted;
+    try {
+      try {
+        try {
+          auto built = build_file_scan_info(file_path, idx, io_ctx, stop.token());
+          // The file's metadata is built: a stop the caller requested meanwhile ends the scan.
+          if (_info->declared) check_declared_stop(*_info->declared);
+          return built;
+        } catch (std::system_error const& error) {
+          // What the caller's stop interrupted fails as a cancellation, while the task itself
+          // was not stopped: the scan fails with the caller's cause.
+          if (_info->declared && error.code() == std::errc::operation_canceled &&
+              !stop.stop_requested() && _info->declared->stop.stop_requested()) {
+            fail_declared(*_info, lake::reason::lake_cancelled, "the caller stopped the scan");
+          }
+          noted = note_declared_failure(*_info, std::current_exception());
+          throw;
+        } catch (...) {
+          noted = note_declared_failure(*_info, std::current_exception());
+          throw;
+        }
+      } catch (unsupported_physical_input const&) {
+        throw;
+      } catch (transparent::classified_execution_error const&) {
+        throw;
+      } catch (cucascade::io::descriptor_mismatch_error const& error) {
+        if (_info->profiles && _info->profiles->counters) {
+          _info->profiles->counters->descriptor_mismatches.fetch_add(1, std::memory_order_relaxed);
+        }
+        throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
+                                                      error.what());
+      } catch (duckdb::IOException const& error) {
+        throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
+                                                      error.what());
+      } catch (cucascade::io::credential_error const& error) {
+        throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
+                                                      error.what());
+      } catch (std::system_error const& error) {
+        if (error.code() == std::errc::operation_canceled) { throw; }
+        throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
+                                                      error.what());
+      } catch (cudf::logic_error const& error) {
+        throw transparent::classified_execution_error(transparent::late_failure_cause::reader_io,
+                                                      error.what());
+      } catch (duckdb::InterruptException const&) {
+        throw;
+      } catch (std::bad_alloc const&) {
+        throw;
+      }
+    } catch (...) {
+      if (!_info->declared) throw;
+      leave_declared_read(remote, noted, std::current_exception());
+    }
   };
+}
+
+void note_io_context_failure(declared_read const& declared, bool routed, std::exception_ptr failure)
+{
+  auto const note = [&](lake::reason why) {
+    if (declared.report) declared.report->note(why, lake::phase::execution);
+  };
+  try {
+    std::rethrow_exception(failure);
+  } catch (lake::lake_scan_error const& e) {
+    if (declared.report) declared.report->note(e.reason(), e.phase());
+  } catch (rmm::bad_alloc const&) {
+    // The device's, not the host's.
+  } catch (std::bad_alloc const&) {
+    note(lake::reason::lake_allocation);
+  } catch (std::logic_error const&) {
+    note(lake::reason::lake_internal);
+    throw lake::lake_scan_error(
+      lake::reason::lake_internal, lake::phase::execution, "a declared file has no route");
+  } catch (std::exception const&) {
+    // A local file keeps the failure it had before routes: the statement reports its executor.
+    if (!routed) return;
+    // No backend could be had for the store of a declared file: its route failed.
+    note(lake::reason::lake_io);
+    throw lake::lake_scan_error(
+      lake::reason::lake_io, lake::phase::execution, "no backend serves a declared file");
+  } catch (...) {
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -1414,6 +1654,12 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
 {
   if (stop.stop_requested())
     throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+  // What can be interrupted below is interrupted by the caller of a declared scan as well.
+  std::optional<either_stop> caller_or_task;
+  if (_info->declared && _info->declared->stop.stop_possible()) {
+    caller_or_task.emplace(stop, _info->declared->stop);
+    stop = caller_or_task->token();
+  }
   if (_execution_completion && _execution_completion->injections &&
       _execution_completion->injections->hold_footer_index == file_index + 1) {
     _execution_completion->hold_footer_for_testing(file_index + 1);
@@ -1437,23 +1683,19 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   {
     if (stop.stop_requested())
       throw std::system_error(std::make_error_code(std::errc::operation_canceled));
-    if (_info->declared && _info->declared->observer) {
-      _info->declared->observer->open_attempts.fetch_add(1, std::memory_order_relaxed);
-    }
+    auto const open = [&]() -> std::shared_ptr<cucascade::io::datasource> {
+      return sirius::io::open_datasource(io_ctx,
+                                         normalized,
+                                         footer_cached
+                                           ? cucascade::io::open_hint::generic
+                                           : cucascade::io::open_hint::parquet_footer_probe);
+    };
+    // A declared file is checked as it is opened: nothing is read through an unchecked handle.
     sirius_ds =
-      sirius::io::open_datasource(io_ctx,
-                                  normalized,
-                                  footer_cached ? cucascade::io::open_hint::generic
-                                                : cucascade::io::open_hint::parquet_footer_probe);
+      _info->declared ? open_declared_file(*_info->declared, file_index, file_path, open) : open();
   }
   if (!sirius_ds && has_uri_scheme(file_path)) {
     throw std::runtime_error("[parquet_gpu_ingestible] no backend supports path: " + file_path);
-  }
-  // A declaration names its object by size as well: the handle that will be read must have it.
-  if (_info->declared &&
-      (!sirius_ds || sirius_ds->size() != _info->declared->file_bytes.at(file_index))) {
-    refuse_declared_file(
-      lake::reason::lake_object_size, file_index, "the file does not have its declared size");
   }
 
   // Local copy of the shared options; the per-file filter pushdown decision is
@@ -2728,17 +2970,23 @@ filtered_table parquet_scan_core::materialize_metadata_to_table(
         -> decode_result {
         try {
           if (!split.reader_input) throw std::invalid_argument("default reader input missing");
-          return {decode_metadata_to_table(*split.reader_input,
-                                           target,
-                                           task_stream,
-                                           inputs.like_swar_fastpath,
-                                           inputs.expression_caches,
-                                           inputs.expression_policy,
-                                            {split.attempt, split.logical_input, split.stop}),
-                  {}};
+          if (_info->declared) check_declared_stop(*_info->declared);
+          decode_result decoded{
+            decode_metadata_to_table(*split.reader_input,
+                                     target,
+                                     task_stream,
+                                     inputs.like_swar_fastpath,
+                                     inputs.expression_caches,
+                                     inputs.expression_policy,
+                                      {split.attempt, split.logical_input, split.stop}),
+             {}};
+          if (_info->declared) check_declared_stop(*_info->declared);
+          return decoded;
         } catch (...) {
-          note_declared_failure(*_info, std::current_exception());
-          throw;
+          auto const error = std::current_exception();
+          leave_declared_read(_info->declared && reads_remote(*_info->declared),
+                              note_declared_failure(*_info, error),
+                              error);
         }
       }};
   });

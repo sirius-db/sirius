@@ -16,9 +16,11 @@
 
 #pragma once
 
+#include "op/scan/lake/lake_scan_outcome.hpp"
 #include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/mapping_rules.hpp"
 #include "op/scan/table_scan/materializer_capabilities.hpp"
+#include "transparent/replay_admission.hpp"
 
 #include <duckdb/common/column_index.hpp>
 
@@ -473,6 +475,20 @@ struct certificate_incomplete : std::runtime_error {
   }
   scan_contract_id contract;
   later_check_set missing;
+};
+
+/// What a failed read leaves a declared scan that reads a store as: the lake cause, with a fixed
+/// text in place of the backend's, which names the object. It keeps the cause that the engine's
+/// late-failure handling gives the failure it replaces, so that handling goes on as it did.
+struct declared_read_error : lake::lake_scan_error {
+  declared_read_error(lake::reason why,
+                      char const* what,
+                      std::optional<transparent::late_failure_cause> cause) noexcept
+    : lake::lake_scan_error(why, lake::phase::execution, what), engine_cause(cause)
+  {
+  }
+  /// From the type of the replaced failure; nullopt when only a caller's fallback applied.
+  std::optional<transparent::late_failure_cause> engine_cause;
 };
 
 struct pre_decline {

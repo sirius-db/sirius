@@ -19,14 +19,19 @@
 #include "op/scan/lake/lake_scan_limits.hpp"
 #include "op/scan/lake/lake_scan_outcome.hpp"
 #include "op/scan/lake/lake_scan_request.hpp"
+#include "op/scan/lake/lake_store_route.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace duckdb {
 class ClientContext;
@@ -49,7 +54,9 @@ struct declared_entry {
 struct scan_observer {
   /// Every attempt to open a data or delete object, counted before it can succeed.
   std::atomic<std::uint64_t> open_attempts{0};
-  /// Every attempt to stat or probe one. This build makes none apart from an open.
+  /// The probes the scans issue: the open of a remote object probes it — a HEAD, or the suffix
+  /// read that also brings the footer — and is counted here as well as an open, before it can
+  /// succeed. A local open is not a probe, and what a file system does is not counted.
   std::atomic<std::uint64_t> stat_attempts{0};
   /// Footer resolutions, from a cache or from the object.
   std::atomic<std::uint64_t> footers{0};
@@ -59,19 +66,50 @@ struct scan_observer {
   std::atomic<std::uint64_t> cpu_attempts{0};
   /// Comparisons made by range-ownership lookups. Normalizing the ranges is not counted.
   std::atomic<std::uint64_t> ownership_comparisons{0};
+  /// Every request for an I/O context of a file of the scans, local or remote, whether or not
+  /// it got one. Binding makes none.
+  std::atomic<std::uint64_t> factory_requests{0};
   /// Called once when a statement that reads this generation fails. What it throws is dropped.
   std::function<void(outcome const&)> on_failure;
+  /// At each factory request, once it is decided: the endpoint of the backend it got, empty for
+  /// the local backend and for a request that got none.
+  std::function<void(std::string_view backend_endpoint)> on_factory_request;
+  /// Before an open is issued, with the endpoint of the backend that was selected for the file;
+  /// empty for the local backend and when none was selected. It may block: the thread that
+  /// would issue the open waits in it.
+  std::function<void(std::string_view location, std::string_view backend_endpoint)> before_open;
+  /// The open has returned, or has failed as the open of a remote object. Not told when the open
+  /// fails with an allocation failure, or fails for a local file. Nothing is in flight when it
+  /// is told.
+  std::function<void(std::string_view location)> after_open_issued;
+  /// The opened object passed its size and validator checks.
+  std::function<void(std::string_view location, std::uint64_t handle)> after_verified_open;
+  /// Before the first read through a verified handle of a remote object whose validator is
+  /// strong. The backend conditions every read of such an object on that validator and issues
+  /// them out of the scan's sight, so this is told once per handle. It may block.
+  std::function<void(std::string_view location, std::uint64_t handle)> before_conditional_read;
+  /// Before a fresh handle is opened for a path that was opened already. It may block. A scan
+  /// opens each data file once, so nothing in this build calls it.
+  std::function<void(std::string_view location)> before_reopen;
 };
 
 struct declare_options {
   std::shared_ptr<scan_observer> observer;
+  /// The stores of the scans' remote locations. Null: every `s3://` location is refused.
+  std::shared_ptr<store_set const> stores;
+  /// The caller's stop for the statements that read these scans. The default never stops.
+  std::stop_token stop;
+  /// For tests: the routes to treat as available.
+  route_capabilities capabilities;
 };
 
 /// A declaration with its observer, as one bind took them. A statement holds it from its bind
 /// on, also after its generation is retired.
 struct bound_declaration {
   declared_entry entry;
-  std::shared_ptr<scan_observer> observer;  ///< May be null.
+  std::shared_ptr<scan_observer> observer;    ///< May be null.
+  std::shared_ptr<route_table const> routes;  ///< Of every location of the declaration's batch.
+  std::stop_token stop;
 };
 
 /// The cause a failing statement reports for the declared scans it reads: the first one noted.
@@ -82,12 +120,18 @@ class statement_report {
   void note(reason why, phase when) noexcept;
   /// A scan of the statement was lowered: a failure from now on arose in execution.
   void mark_lowered() noexcept { _lowered.store(true, std::memory_order_relaxed); }
+  /// Has check_statement_stop() end the statement when @p stop is requested.
+  void watch(std::stop_token stop);
+  /// Whether a watched stop is requested.
+  [[nodiscard]] bool stop_requested() const noexcept;
   /// The first cause; without one, an executor failure after lowering and an internal one before.
   [[nodiscard]] outcome result() const noexcept;
 
  private:
   std::atomic<std::uint32_t> _first{0};  // reason and phase; 0 = none
   std::atomic<bool> _lowered{false};
+  mutable std::mutex _mutex;
+  std::vector<std::stop_token> _stops;  // of the callers of the scans the statement lowered
 };
 
 /// What this engine build reads.
@@ -97,9 +141,9 @@ class statement_report {
  * @brief Admits the declared scans of one build as one generation, or none of them
  *
  * Checks, in this order: every id is at least 0 and every value is set; validate() of every
- * request against engine_capabilities(); validate_statement() over all of them; every location
- * is one this build can route; no id is repeated, and every id is above every id declared on
- * this connection before. Opens and stats nothing.
+ * request against engine_capabilities(); validate_statement() over all of them; bind_routes()
+ * over every data and delete location; no id is repeated, and every id is above every id
+ * declared on this connection before. Opens and stats nothing.
  *
  * Ids only grow, so an id names one declaration for the life of its connection: a statement that
  * is created now and bound later — a prepared handle DuckDB binds when it runs — reads the
@@ -144,6 +188,14 @@ void on_bind_refusal(duckdb::ClientContext& context, std::function<void(outcome 
 /// Notes @p why, in phase execution, as the cause of the running statement when it reads a
 /// declared scan. For a cause that is known only where the statement's failure is handled.
 void note_statement_cause(duckdb::ClientContext& context, reason why) noexcept;
+
+/// Ends the running statement as cancelled when the caller of a declared scan it reads has
+/// requested its stop. The engine calls it once, when it has returned from executing the
+/// statement and before it returns a result or finalizes an export: a stop that is requested by
+/// then is honoured, also for a scan that read nothing, and a later one is not. A statement that
+/// reads no declared scan is not affected.
+/// @throws lake_scan_error lake_cancelled in phase execution, after noting it
+void check_statement_stop(duckdb::ClientContext& context);
 
 /// Has the running statement report its failure to @p observer. Null is ignored, and so is a
 /// call outside a statement: nothing would report.

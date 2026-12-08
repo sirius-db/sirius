@@ -1226,13 +1226,41 @@ class sirius_scan_manager {
   struct planned_s3_io_ctxs {
     std::mutex mtx;
     std::unordered_map<std::uint64_t, std::shared_ptr<cucascade::io::ioctx>> by_config;
+    /// The context of a route of a scan bound to its routes, with the configuration it was built
+    /// from.
+    struct route {
+      std::shared_ptr<cucascade::io::object_store_config const> config;
+      std::shared_ptr<cucascade::io::ioctx> io_ctx;
+    };
+    /// By the configuration object of the route's entry, which the entry keeps alive. A route
+    /// has no id among the configurations of the connection, so it shares no key with
+    /// @ref by_config or with the contexts the manager keeps.
+    std::unordered_map<cucascade::io::object_store_config const*, route> by_route;
   };
 
   /// The ioctx for @p path of the scan @p info describes: the one for the S3 configuration its
-  /// statement planned with when it recorded one, else the one @p path maps to now.
+  /// statement planned with when it recorded one, else the one @p path maps to now. A scan bound
+  /// to its routes goes through @ref ioctx_for_bound_scan instead.
   std::shared_ptr<cucascade::io::ioctx> ioctx_for_scan(ingestible_table_info const& info,
                                                        std::string_view path,
                                                        planned_s3_io_ctxs& planned);
+
+  /// The ioctx for @p path of a scan bound to its routes. A path with an entry is served by a
+  /// REST context built from that entry for this query. A path without one is served only when
+  /// it is an absolute pathname, by a local backend; nullptr when no backend claims that file.
+  /// Every request is reported to the scan once it is decided, and a failure is given to the
+  /// scan before it leaves.
+  /// @throws std::logic_error for a path without an entry that is not a local file
+  /// @throws std::runtime_error when no REST backend can be built for an entry
+  std::shared_ptr<cucascade::io::ioctx> ioctx_for_bound_scan(ingestible_table_info const& info,
+                                                             std::string_view path,
+                                                             planned_s3_io_ctxs& planned);
+
+  /// Builds and starts a REST context for @p config, the configuration of a route. The caller
+  /// owns it: it is not one of the contexts this manager keeps and is never found among them.
+  /// Returns nullptr when the registry cannot build the backend; throws when it fails to start.
+  std::shared_ptr<cucascade::io::ioctx> make_route_ioctx(
+    cucascade::io::object_store_config const& config);
 
   /// Why the registry could not build a backend, as far as Sirius can tell.
   struct ioctx_failure {

@@ -102,10 +102,10 @@ connection with `lake::on_bind_refusal`.
 
 | | What this build does |
 |---|---|
-| Locations | An absolute path, taken as it is, or a `file:` URI without an authority, whose path is percent-decoded. A URI path with a malformed escape, an escaped NUL or slash, a query or a fragment names no file and is refused as a location scheme, as is every other form. `s3://` is refused because no object store is configured. Schemes are matched without regard to case. |
-| Versions | A version on a local file is refused: a local file cannot prove one. |
+| Locations | An absolute path, taken as it is, or a `file:` URI without an authority, whose path is percent-decoded. A URI path with a malformed escape, an escaped NUL or slash, a query or a fragment names no file and is refused as a location scheme, as is every other form except `s3://`, which is bound to a store ([Object stores](#object-stores)). Schemes are matched without regard to case. |
+| Versions | A version on a local file is refused: a local file cannot prove one. On a remote file a strong ETag is checked at the open; an object version id is refused. |
 | Identity | The scan's read identity is the request's canonical identity, byte for byte. |
-| At open | The opened file must have the declared size, and it must have every declared column with the declared type, whether or not the query reads the column. |
+| At open | The opened file must have the declared size and, when it declares one, the declared strong ETag. It must have every declared column with the declared type, whether or not the query reads the column. |
 | Ranges | A row group belongs to the range its start offset falls in; each row group is looked up in the file's sorted ranges. |
 | COUNT | Rows are counted after a data page is decoded, never from footers or the advisory row count. |
 | No files | A request without files is a typed empty source: the declared schema and no rows. |
@@ -116,3 +116,79 @@ phase when that statement ends: for example
 `lake_object_size`, `lake_file_schema`, `lake_data_corrupt` or `lake_physical_encoding` from a
 file, `lake_missing_evidence` when the scan cannot be certified, and `lake_executor` when a GPU
 task fails.
+
+## Object stores
+
+The stores a caller's scans may read are a `lake::store_set`
+(`src/op/scan/lake/lake_store_route.hpp`). `lake::make_store_set` builds it once, before any
+scan is declared, from the settings of each store: endpoint, region, credentials, transport,
+signing mode, CA bundle and the `s3://` prefix the store is authorized for. It checks every
+field without network access, collapses equal duplicates of a prefix and refuses conflicting
+ones. A rejection is a `std::invalid_argument` that names the field and never its value. The set
+is immutable; `declare_scans` takes it in its options.
+
+`declare_scans` binds every data and delete location of its scans to a route before it installs
+anything, without I/O. A local location gets the local route. An `s3://` location gets the entry
+with the longest authorized prefix that contains it, or the entry without a prefix when the set
+has one. A location that cannot be bound is refused in phase validation:
+
+| Reason | When |
+|---|---|
+| `lake_store_unconfigured` | an `s3://` location, and no store set |
+| `lake_location_out_of_scope` | no entry's prefix contains the location |
+| `lake_location_unmatchable` | the location has no bucket or no key, or the key cannot be matched byte for byte: it has an empty, `.` or `..` segment or a raw `%` |
+| `lake_location_scheme` | another scheme |
+| `lake_route_unavailable` | the entry asks for a transport this build cannot open |
+| `lake_version_weak_validator` | the declared ETag is weak, or is not a quoted entity tag |
+| `lake_version_id_unserved` | the version is an object version id, which this build cannot read by |
+| `lake_version_local` | a version on a local file |
+
+The local route is not a fallback: an `s3://` location that cannot be bound is refused even when
+a local file of that name exists.
+
+**A declared file is read through its route and through nothing else.** The scan carries the
+configuration of each remote file's entry, and the scan manager builds a REST backend from that
+configuration for the query. What the connection knows about a path — a secret, a configuration
+another statement published for it, a default — is not consulted for a declared file: a path of
+such a scan without an entry is served only when it is a local pathname, and anything else is
+an error, not a lookup. The backend of a route and its caches belong to the query that reads
+through it. They are kept apart from the backends of SQL scans and are not shared with another
+query.
+
+**The opened object is what is checked.** Before anything is read through a handle:
+
+- its size is the declared size, or the scan fails with `lake_object_size`;
+- when the file declares a strong ETag, the object's validator is strong and equal to it, or
+  the scan fails with `lake_object_version`.
+
+The backend sends the strong validator it saw at the open as `If-Match` with every later read of
+that object. A read that the store answers with 412, or answers successfully and in full
+without that validator, fails the scan with `lake_object_changed`. A file without a declared
+version is read the same way when the store returns a strong validator, but nothing ties its
+first open to the object the caller meant: a replacement of the same size before the open is
+not detected.
+
+**Failures.** A failed open of a remote file is `lake_credentials` when the backend could not
+sign the request with the entry's credentials, and `lake_io` otherwise. A store that refuses a
+signed request is reported as `lake_io`: the backend does not pass the status of a refused
+request on in a typed form (NVIDIA/cuCascade#329), and the cause is not read from an error text.
+A route whose backend cannot be built is `lake_io` as well. After the open, a read that fails
+without a type the scan knows, a 404 for a range for example, is reported as `lake_executor`.
+
+The texts of the backend name the object, so a failure of a remote file's open, or of the read
+of its metadata, leaves with a fixed text. When a split is decoded, a failed read is replaced in
+the same way if the declaration holds a remote file at all. A local file's failure at its open
+or in its metadata keeps its own text, which can name the file. So does a failure that the
+engine handles by its type: an allocation failure, a failure of the device, a cancellation. The
+cause is the reason the statement reports, and the engine's own classification of the failure
+is kept.
+
+**Stop.** `declare_options::stop` is the caller's `std::stop_token` for the statements that read
+the scans. A scan checks it before and after each open, after a file's metadata is built, and
+before and after each split is decoded. The engine checks it once more when it has returned
+from executing the statement, before it returns a result and before it finalizes a Parquet
+export. A stop that is requested by then fails the statement with `lake_cancelled`, class
+`cancelled`, also when its scan read nothing; a stop that is requested later does not. Once the
+stop is requested the scan issues no further open, and a task that waits for another task's
+footer resolution is released. An open, a footer read and a data read that have been issued are
+not interrupted: the stop takes effect when they return.

@@ -68,6 +68,16 @@ constexpr std::array catalog{
   SIRIUS_LAKE_REASON(lake_opened_identity, failed),
   SIRIUS_LAKE_REASON(lake_executor, failed),
   SIRIUS_LAKE_REASON(lake_prepared_statement, unsupported),
+  SIRIUS_LAKE_REASON(lake_location_out_of_scope, unsupported),
+  SIRIUS_LAKE_REASON(lake_location_unmatchable, unsupported),
+  SIRIUS_LAKE_REASON(lake_route_unavailable, unsupported),
+  SIRIUS_LAKE_REASON(lake_version_weak_validator, unsupported),
+  SIRIUS_LAKE_REASON(lake_version_id_unserved, unsupported),
+  SIRIUS_LAKE_REASON(lake_object_version, failed),
+  SIRIUS_LAKE_REASON(lake_object_changed, failed),
+  SIRIUS_LAKE_REASON(lake_credentials, failed),
+  SIRIUS_LAKE_REASON(lake_io, failed),
+  SIRIUS_LAKE_REASON(lake_cancelled, cancelled),
 };
 #undef SIRIUS_LAKE_REASON
 

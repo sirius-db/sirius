@@ -94,31 +94,57 @@ replay_admission admit_cpu_replay(duckdb::ClientContext& context,
   return {true, std::nullopt};
 }
 
+std::optional<late_failure_cause> typed_late_failure_cause(std::exception_ptr error) noexcept
+{
+  if (!error) return std::nullopt;
+  try {
+    std::rethrow_exception(error);
+  } catch (op::scan::declared_read_error const& e) {
+    // A declared scan replaced the failure of a read: the cause is the replaced failure's.
+    return e.engine_cause;
+  } catch (classified_execution_error const& e) {
+    return e.cause;
+  } catch (arrow_schema_drift_error const&) {
+    return late_failure_cause::physical_input;
+  } catch (op::scan::unsupported_physical_input const&) {
+    return late_failure_cause::physical_input;
+  } catch (op::scan::certificate_incomplete const&) {
+    return late_failure_cause::certificate;
+  } catch (cucascade::io::descriptor_mismatch_error const&) {
+    return late_failure_cause::reader_io;
+  } catch (duckdb::IOException const&) {
+    return late_failure_cause::reader_io;
+  } catch (cucascade::io::credential_error const&) {
+    return late_failure_cause::reader_io;
+  } catch (cucascade::io::object_changed_error const&) {
+    return late_failure_cause::object_changed;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::optional<failure_cause> typed_failure_cause(std::exception_ptr error)
+{
+  auto const cause = typed_late_failure_cause(error);
+  if (!cause) return std::nullopt;
+  return classify_failure(error, *cause);
+}
+
 failure_cause classify_failure(std::exception_ptr error, late_failure_cause fallback)
 {
   if (!error) return {fallback, {}};
+  // The cause first, from the type alone: it does not depend on the copy of the text below.
+  auto const cause = typed_late_failure_cause(error).value_or(fallback);
   try {
     std::rethrow_exception(error);
   } catch (classified_execution_error const& e) {
-    return {e.cause, e.what(), e.reason};
+    return {cause, e.what(), e.reason};
   } catch (arrow_schema_drift_error const& e) {
-    return {late_failure_cause::physical_input, e.what(), kArrowSchemaDrift};
-  } catch (op::scan::unsupported_physical_input const& e) {
-    return {late_failure_cause::physical_input, e.what()};
-  } catch (op::scan::certificate_incomplete const& e) {
-    return {late_failure_cause::certificate, e.what()};
-  } catch (cucascade::io::descriptor_mismatch_error const& e) {
-    return {late_failure_cause::reader_io, e.what()};
-  } catch (duckdb::IOException const& e) {
-    return {late_failure_cause::reader_io, e.what()};
-  } catch (cucascade::io::credential_error const& e) {
-    return {late_failure_cause::reader_io, e.what()};
-  } catch (cucascade::io::object_changed_error const& e) {
-    return {late_failure_cause::object_changed, e.what()};
+    return {cause, e.what(), kArrowSchemaDrift};
   } catch (std::exception const& e) {
-    return {fallback, e.what()};
+    return {cause, e.what()};
   } catch (...) {
-    return {fallback, "unknown exception"};
+    return {cause, "unknown exception"};
   }
 }
 }  // namespace sirius::transparent
