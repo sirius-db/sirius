@@ -771,7 +771,9 @@ TEST_CASE("a transport destroyed once its batches are sent still ends their writ
     CHECK_FALSE(got.error);
     CHECK(got.batches[{0, stream}].size() == 1);
   }
-  SECTION("a write that does not end holds the stop no longer than the stop timeout")
+  // In the sections below the peer holds the end of a stream whose batch never comes. It must
+  // hear of the failure from the stopping sender, not find out at its own stall timeout.
+  SECTION("a write that does not end holds the stop for the stop timeout, then the peer is told")
   {
     cluster c(2,
               4,
@@ -781,6 +783,7 @@ TEST_CASE("a transport destroyed once its batches are sent still ends their writ
               {.stop_timeout = std::chrono::milliseconds{200}});
     auto& sender = *c.workers[0].t;
     sender.send(stream, 1, gpu_batch(sample_table(1'000)));
+    sender.close(stream, 1);
     REQUIRE(sender.wait_sent(query, std::chrono::seconds{30}));
     auto const start = std::chrono::steady_clock::now();
     c.workers[0].t.reset();
@@ -788,6 +791,21 @@ TEST_CASE("a transport destroyed once its batches are sent still ends their writ
     CHECK(took >= std::chrono::milliseconds{200});
     CHECK(took < std::chrono::seconds{10});
     auto& got = *c.workers[1].got;
+    REQUIRE(got.wait_for([&] { return got.error != nullptr; }, std::chrono::seconds{10}));
+    std::lock_guard lock{got.mutex};
+    CHECK(got.batches.empty());
+  }
+  SECTION("a write that fails while the stop waits for it is told to the peer")
+  {
+    cluster c(
+      2, 4, 4, {.fail_after_writes = 0, .write_delay = std::chrono::milliseconds{300}}, env().host);
+    auto& sender = *c.workers[0].t;
+    sender.send(stream, 1, gpu_batch(sample_table(1'000)));
+    sender.close(stream, 1);
+    REQUIRE(sender.wait_sent(query, std::chrono::seconds{30}));
+    c.workers[0].t.reset();
+    auto& got = *c.workers[1].got;
+    REQUIRE(got.wait_for([&] { return got.error != nullptr; }, std::chrono::seconds{10}));
     std::lock_guard lock{got.mutex};
     CHECK(got.batches.empty());
   }

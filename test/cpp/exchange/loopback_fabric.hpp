@@ -58,7 +58,8 @@ class loopback_hub {
     std::optional<std::uint64_t> fail_after_writes;
     /// The most bytes one write may carry, as fabric::max_write_bytes() reports it.
     std::optional<std::size_t> max_write_bytes;
-    /// status() reports a write pending for this long after it was posted.
+    /// status() reports a write pending for this long after it was posted, whether it then ends
+    /// or fails.
     std::chrono::milliseconds write_delay{0};
   };
 
@@ -149,12 +150,12 @@ class loopback_hub {
       if (it == _writes.end()) {
         throw sirius::invalid_input_exception("loopback: unknown write {}", id);
       }
+      if (std::chrono::steady_clock::now() - it->second.posted < _hub._opts.write_delay) {
+        return write_status::pending;
+      }
       if (it->second.failed) {
         _writes.erase(it);
         return write_status::failed;
-      }
-      if (std::chrono::steady_clock::now() - it->second.posted < _hub._opts.write_delay) {
-        return write_status::pending;
       }
       if (cudaEventQuery(it->second.done) == cudaErrorNotReady) { return write_status::pending; }
       RMM_CUDA_TRY(cudaEventDestroy(it->second.done));

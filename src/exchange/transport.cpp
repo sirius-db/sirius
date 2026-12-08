@@ -574,6 +574,22 @@ struct transport::engine {
 
   // ---- both ----------------------------------------------------------------------------------
 
+  /// Tells every peer that this transport failed, so none waits for it. A peer that cannot be
+  /// told is logged.
+  void notify_failure(std::string const& what)
+  {
+    for (worker_t peer = 0; peer < fab.world_size(); ++peer) {
+      if (peer == fab.worker()) { continue; }
+      try {
+        fab.notify(peer, encode(error_message{what}));
+      } catch (std::exception const& ex) {
+        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure: {}", peer, ex.what());
+      } catch (...) {
+        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure", peer);
+      }
+    }
+  }
+
   void handle(worker_t from, message m)
   {
     if (auto* f = std::get_if<frame_message>(&m)) {
@@ -867,16 +883,7 @@ void transport::run()
       what = ex.what();
     } catch (...) {
     }
-    for (worker_t peer = 0; peer < e.fab.world_size(); ++peer) {
-      if (peer == e.fab.worker()) { continue; }
-      try {
-        e.fab.notify(peer, encode(error_message{what}));
-      } catch (std::exception const& ex) {
-        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure: {}", peer, ex.what());
-      } catch (...) {
-        SIRIUS_LOG_WARN("exchange: could not tell worker {} of the failure", peer);
-      }
-    }
+    e.notify_failure(what);
     // Freed now, not at ~transport: wait_sent() lets their query release its memory once they
     // are gone, and a failed transport is kept until the context ends. send() and close() queue
     // nothing once _error is set.
@@ -937,24 +944,26 @@ void transport::run()
   // status() sees its copy done.
   constexpr std::chrono::microseconds poll_interval{20};
   auto const deadline = clock::now() + e.opts.stop_timeout;
+  std::string what    = "unknown error";
   try {
-    while (!e.writes.empty() && clock::now() < deadline) {
+    while (!e.writes.empty()) {
+      if (clock::now() >= deadline) {
+        throw sirius::internal_exception(
+          "exchange: {} writes to peers had not ended {} ms after the stop",
+          e.writes.size(),
+          e.opts.stop_timeout.count());
+      }
       if (!e.finish_writes()) { std::this_thread::sleep_for(poll_interval); }
     }
+    return;
   } catch (std::exception const& ex) {
-    SIRIUS_LOG_WARN("exchange: a write to a peer did not end at shutdown: {}", ex.what());
-    return;
+    what = ex.what();
   } catch (...) {
-    SIRIUS_LOG_WARN("exchange: a write to a peer did not end at shutdown");
-    return;
   }
-  if (!e.writes.empty()) {
-    SIRIUS_LOG_WARN(
-      "exchange: {} writes to peers had not ended {} ms after the stop; a peer may "
-      "wait for their batches until its stall timeout",
-      e.writes.size(),
-      e.opts.stop_timeout.count());
-  }
+  // A peer may hold the end of a stream whose batch will not come now. Told of the failure, it
+  // fails at once and does not wait out its stall timeout.
+  SIRIUS_LOG_WARN("exchange: writes to peers did not end at shutdown: {}", what);
+  e.notify_failure(what);
 }
 
 }  // namespace sirius::exchange
