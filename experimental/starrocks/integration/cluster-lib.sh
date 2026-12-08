@@ -8,8 +8,6 @@ REPO=$(cd "$CN_DIR/../.." && pwd)
 SR_RELEASE=${SR_RELEASE:?set SR_RELEASE to an unpacked StarRocks release}
 SCRATCH=${SCRATCH:-${TMPDIR:-/tmp}/sirius-starrocks/cluster}
 JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}
-# A directory holding the pymysql package, when python3 does not find it by itself.
-PYMYSQL_DIR=${PYMYSQL_DIR:-}
 # The mysql command-line client, which the experimental/starrocks pixi environment `client` holds.
 MYSQL=${MYSQL:-$CN_DIR/.pixi/envs/client/bin/mysql}
 # Sourced when set: puts the x86_64 pixi on PATH on hosts whose default pixi is another arch.
@@ -47,23 +45,10 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# sql <statement>...: runs the statements on one FE session and prints each result as a header
-# line and its rows. A failed statement prints the FE's error instead and returns 1.
+# sql <statement>: runs the statement on the FE and prints its result as a header line and its
+# rows. A failed statement prints the FE's error instead and returns 1.
 sql() {
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$PYMYSQL_DIR python3 -c '
-import sys, pymysql
-try:
-    con = pymysql.connect(host="127.0.0.1", port=int(sys.argv[1]), user="root", password="", autocommit=True)
-    with con.cursor() as cur:
-        for statement in sys.argv[2:]:
-            cur.execute(statement)
-            if cur.description:
-                print("\t".join(d[0] for d in cur.description))
-            for row in cur.fetchall() or []:
-                print("\t".join("" if c is None else str(c) for c in row))
-except pymysql.MySQLError as err:
-    sys.exit("ERROR %s: %s" % err.args[:2])
-' "$FE_QUERY_PORT" "$@"
+    "$MYSQL" --host 127.0.0.1 --port "$FE_QUERY_PORT" --user root --connect-timeout 5 --batch -e "$1"
 }
 
 wait_for() {   # wait_for <seconds> <what> <command>...
