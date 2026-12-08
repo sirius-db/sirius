@@ -42,6 +42,7 @@
 #include "planner/query.hpp"
 #include "scan_manager/late_mat_resolver.hpp"
 #include "scan_manager/preparation_ledger.hpp"
+#include "scan_manager/query_running_check.hpp"
 #include "scan_manager/round_robin_strategy.hpp"
 #include "sirius_config.hpp"
 #include "sirius_context.hpp"
@@ -1660,18 +1661,7 @@ void sirius_scan_manager::prepare_for_query(
   // checkpoint key. A later provider must not start its backend behind a forced checkpoint
   // waiting on an earlier scan's key. Keep this pass before cache matching as well.
   auto check_running = [&] {
-    if (completion) {
-      if (auto error = completion->terminal_error()) { std::rethrow_exception(error); }
-    }
-    if (interrupted && interrupted()) {
-      if (completion) {
-        completion->report_error(std::make_exception_ptr(duckdb::InterruptException()));
-        if (auto error = completion->terminal_error()) { std::rethrow_exception(error); }
-      }
-      throw duckdb::InterruptException();
-    }
-    if (_query_lifecycle.state(query_id) == exec::query_lifecycle_state::quiescing)
-      throw duckdb::InterruptException();
+    check_query_running(_query_lifecycle, query_id, completion.get(), interrupted);
   };
   auto check_preflight = [&] {
     check_running();

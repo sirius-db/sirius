@@ -27,7 +27,16 @@
 
 namespace sirius {
 
-enum class gpu_completion_point { unknown, prepare, execute, failure, sink, retry, shutdown };
+enum class gpu_completion_point {
+  unknown,
+  prepare,
+  execute,
+  failure,
+  sink,
+  retry,
+  shutdown,
+  scan_read
+};
 
 inline char const* completion_point_name(gpu_completion_point point) noexcept
 {
@@ -38,6 +47,7 @@ inline char const* completion_point_name(gpu_completion_point point) noexcept
     case gpu_completion_point::sink: return "sink";
     case gpu_completion_point::retry: return "retry";
     case gpu_completion_point::shutdown: return "shutdown";
+    case gpu_completion_point::scan_read: return "scan read";
     default: return "unknown";
   }
 }
@@ -101,6 +111,13 @@ class unjoined_gpu_work : public std::exception {
   [[nodiscard]] gpu_completion_point point() const noexcept { return point_; }
   [[nodiscard]] char const* prior_error() const noexcept { return prior_error_.data(); }
 
+  /// Record the wait that could not confirm completion, on an instance prepared beforehand.
+  void record_wait(cudaError_t status, gpu_completion_point point) noexcept
+  {
+    status_ = status;
+    point_  = point;
+  }
+
   void remember_prior_error(std::exception_ptr error) noexcept
   {
     try {
@@ -121,5 +138,33 @@ class unjoined_gpu_work : public std::exception {
   gpu_completion_point point_;
   std::array<char, 256> prior_error_{};
 };
+
+/**
+ * @brief A wait ended because its query stopped, such as a batch upgrade parked behind a reader
+ * that never releases. The query already has its outcome, so this is not a new failure.
+ */
+class wait_stopped : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+/**
+ * @brief Rethrow @p prepared after recording the wait that could not confirm completion.
+ *
+ * Scan paths create the exception before submitting work, so this failure path creates no new
+ * exception object or diagnostic string; rethrowing itself may still allocate in the runtime.
+ * A wait that succeeded and was only reported as unconfirmed keeps `cudaSuccess`.
+ */
+[[noreturn]] inline void rethrow_unjoined(std::exception_ptr const& prepared,
+                                          cudaError_t status,
+                                          gpu_completion_point point)
+{
+  try {
+    std::rethrow_exception(prepared);
+  } catch (unjoined_gpu_work& failure) {
+    failure.record_wait(status, point);
+    throw;
+  }
+}
 
 }  // namespace sirius

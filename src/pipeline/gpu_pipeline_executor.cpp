@@ -634,17 +634,28 @@ void gpu_pipeline_executor::process_task(
           }
         } catch (...) {
           auto error = std::current_exception();
-          _query_lifecycle.report_failure(error, query_id);
+          // Read before this report: a task that fails after its query already has an outcome,
+          // such as one stopped while waiting for a batch, is not a new failure.
+          bool const query_already_failed = completion && completion->has_error();
+          bool const runtime_failure      = _query_lifecycle.report_failure(error, query_id);
           if (is_unjoined_gpu_work(error)) retain_unjoined_owner(owners);
           if (completion)
             completion->report_error(error, transparent::late_failure_cause::gpu_error);
+          // Reporting and retention above are unconditional. Only the log level differs: fatal
+          // device errors and unconfirmed completion always log at ERROR.
+          bool const follow_on = query_already_failed && !runtime_failure;
           log::log_noexcept([&] {
+            std::string what = "unknown error";
             try {
               std::rethrow_exception(error);
             } catch (std::exception const& e) {
-              SIRIUS_LOG_ERROR("GPU task execution, retry or completion failed: {}", e.what());
+              what = e.what();
             } catch (...) {
-              SIRIUS_LOG_ERROR("GPU task execution, retry or completion failed: unknown error");
+            }
+            if (follow_on) {
+              SIRIUS_LOG_DEBUG("GPU task failed after its query had already failed: {}", what);
+            } else {
+              SIRIUS_LOG_ERROR("GPU task execution, retry or completion failed: {}", what);
             }
           });
         }

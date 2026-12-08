@@ -214,6 +214,12 @@ void pipelineable_operator_data::prepare_for_processing(
         batch->get_batch_id(),
         static_cast<int>(batch->get_state()));
       throw;
+    } catch (const sirius::wait_stopped& e) {
+      // The query already failed or was cancelled; this task only stopped waiting for a batch.
+      SIRIUS_LOG_DEBUG("pipelineable_operator_data: stopped preparing batch {}: {}",
+                       batch->get_batch_id(),
+                       e.what());
+      throw;
     } catch (const std::exception& e) {
       SIRIUS_LOG_ERROR(
         "pipelineable_operator_data: Unknown error at batch {} preparing for processing, "

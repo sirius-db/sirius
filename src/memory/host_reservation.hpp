@@ -18,7 +18,6 @@
 
 #include <cucascade/memory/memory_reservation_manager.hpp>
 
-#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <thread>
@@ -26,8 +25,11 @@
 namespace sirius::memory {
 
 // Query backing may be retained indefinitely after unconfirmed GPU completion.
-// Try each eligible NUMA node without blocking inside cuCascade, and let the
-// caller surface its original cancellation or runtime error between attempts.
+// Reserve without blocking inside cuCascade, and let the caller surface its original
+// cancellation or runtime error between attempts. A request with strong ordering waits on its
+// preferred space only, as memory_reservation_manager::request_reservation does; it does not
+// take another NUMA node that happens to have room. A request the space can never satisfy fails
+// with the allocator's own error.
 inline std::unique_ptr<cucascade::memory::reservation> reserve_host_memory(
   cucascade::memory::memory_reservation_manager& manager,
   cucascade::memory::any_memory_space_in_tier_with_preference const& request,
@@ -35,8 +37,8 @@ inline std::unique_ptr<cucascade::memory::reservation> reserve_host_memory(
   std::function<void()> const& check_running)
 {
   auto candidates = request.get_candidates(manager);
-  std::erase_if(candidates, [bytes](auto* space) { return bytes > space->get_max_memory(); });
   if (candidates.empty()) return nullptr;
+  if (request.has_strong_ordering()) candidates.resize(1);
   for (;;) {
     if (check_running) check_running();
     for (auto* space : candidates) {

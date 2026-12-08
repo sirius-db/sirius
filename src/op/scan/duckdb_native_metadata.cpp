@@ -739,7 +739,7 @@ std::shared_ptr<const walk_plan_product> assemble_product_from_snapshot(
 }
 
 /// Copy a snapshot's geometry and a walk product into @p plan.
-/// partition_row_groups stays empty; only the uncached prepare needs it.
+/// Row-group handles are not part of the plan; only the uncached prepare reads them.
 void apply_snapshot_and_product(duckdb_native_walk_plan& plan,
                                 const table_walk_snapshot& core,
                                 const walk_plan_product& product)
@@ -988,7 +988,6 @@ duckdb_native_walk_plan prepare_duckdb_native_walk(
 
   plan.row_group_start.assign(plan.n_row_groups, 0);
   plan.row_count.assign(plan.n_row_groups, 0);
-  plan.partition_row_groups.assign(plan.n_row_groups, nullptr);
   plan.row_group_pruned_by_stats.assign(plan.n_row_groups, false);
   plan.pruned_decoded_bytes_by_row_group.assign(plan.n_row_groups, 0);
   // Transaction-local partitions can appear in GetPartitionStats without a
@@ -1012,9 +1011,8 @@ duckdb_native_walk_plan prepare_duckdb_native_walk(
       refuse("partition statistics do not match physical row-group coverage");
       return plan;
     }
-    plan.row_group_start[i]      = ps.row_start.GetIndex();
-    plan.row_count[i]            = node->GetNode().count.load();
-    plan.partition_row_groups[i] = ps.partition_row_group;
+    plan.row_group_start[i] = ps.row_start.GetIndex();
+    plan.row_count[i]       = node->GetNode().count.load();
   }
 
   // Overflow refusal: the UNCOMPRESSED codec stores strings at/over
@@ -1030,14 +1028,16 @@ duckdb_native_walk_plan prepare_duckdb_native_walk(
       prunable_filters,
       varchar_probes,
       overflow_limit,
-      [&plan](std::size_t rg) {
-        return rg >= plan.partition_row_groups.size() || !plan.partition_row_groups[rg];
+      // The handles stay in partition_stats and die with this call.
+      [&partition_stats](std::size_t rg) {
+        return rg >= partition_stats.size() || !partition_stats[rg].partition_row_group;
       },
-      [&plan](std::size_t rg, const resolved_prunable_filter& f) {
-        return plan.partition_row_groups[rg]->GetColumnStatistics(duckdb::StorageIndex(f.primary));
+      [&partition_stats](std::size_t rg, const resolved_prunable_filter& f) {
+        return partition_stats[rg].partition_row_group->GetColumnStatistics(
+          duckdb::StorageIndex(f.primary));
       },
-      [&plan](std::size_t rg, const resolved_varchar_probe& p) {
-        return plan.partition_row_groups[rg]->GetColumnStatistics(*p.storage_idx);
+      [&partition_stats](std::size_t rg, const resolved_varchar_probe& p) {
+        return partition_stats[rg].partition_row_group->GetColumnStatistics(*p.storage_idx);
       });
   }
 

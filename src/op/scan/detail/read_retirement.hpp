@@ -217,7 +217,7 @@ void retire_reads(std::unique_ptr<State>& state,
   if (status == cudaSuccess && !faults.fails_join(cleanup)) { return; }
   if (status == cudaSuccess) { faults.retain(state); }
   (void)state.release();
-  std::rethrow_exception(unjoined);
+  sirius::rethrow_unjoined(unjoined, status, sirius::gpu_completion_point::scan_read);
 }
 
 template <typename State>

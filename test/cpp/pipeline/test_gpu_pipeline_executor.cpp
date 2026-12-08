@@ -1074,3 +1074,80 @@ TEST_CASE("production preparation retains task and stream when error logging thr
   space->get_memory_resource_as<cucascade::memory::reservation_aware_resource_adaptor>()
     ->reset_stream_reservation(::cuda::stream_ref{state->stream});
 }
+
+TEST_CASE("a task that fails after its query already failed is not logged as an error",
+          "[gpu_pipeline_executor][query_lifecycle_gate]")
+{
+  using namespace std::chrono_literals;
+  bool const query_already_failed = GENERATE(false, true);
+  CAPTURE(query_already_failed);
+  // Counts only the dispatch failure message, not every ERROR in the process.
+  class dispatch_error_sink : public sirius::log::sink {
+   public:
+    void set_level(sirius::log::level) override {}
+    bool should_log(sirius::log::level level) const override
+    {
+      return level == sirius::log::level::error;
+    }
+    void log(sirius::log::level, const std::source_location&, std::string_view message) override
+    {
+      if (message.find("GPU task execution, retry or completion failed") != std::string_view::npos)
+        ++dispatch_errors;
+    }
+    bool flush() override { return true; }
+    std::atomic<int> dispatch_errors{0};
+  };
+  class failing_task : public sirius_pipeline_task {
+   public:
+    failing_task(std::shared_ptr<test_gpu_pipeline_task_global_state> global, bool already_failed)
+      : sirius_pipeline_task(
+          1, std::make_unique<test_gpu_pipeline_task_local_state>(nullptr), std::move(global)),
+        already_failed(already_failed)
+    {
+    }
+    bool already_failed;
+    void execute(::cuda::stream_ref) override
+    {
+      // The query fails elsewhere first, as it does for a task stopped while it waits.
+      if (already_failed) get_completion_handler()->report_error("query failed in another task");
+      throw std::runtime_error("task stopped");
+    }
+  };
+  auto previous_sink = sirius::log::get_sink();
+  auto sink          = std::make_shared<dispatch_error_sink>();
+  sirius::log::set_sink(sink);
+  absl::Cleanup restore_sink = [&] { sirius::log::set_sink(previous_sink); };
+  auto manager               = initialize_memory_manager(1);
+  auto* space                = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  REQUIRE(space);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  auto query = sirius::make_query_id(0);
+  lifecycle.open_query(query);
+  auto completion = std::make_shared<sirius::pipeline::completion_handler>();
+  auto done       = completion->get_awaitable();
+  auto global     = std::make_shared<test_gpu_pipeline_task_global_state>();
+  global->set_completion_handler(completion);
+  sirius::exec::channel<std::unique_ptr<sirius::pipeline::task_request>> requests;
+  sirius::pipeline::gpu_pipeline_executor executor(lifecycle,
+                                                   {1, "follow-on-failure"},
+                                                   space,
+                                                   requests.make_publisher(),
+                                                   nullptr,
+                                                   sirius::test::make_test_telemetry_context());
+  executor.start();
+  REQUIRE(executor.schedule(std::make_unique<failing_task>(global, query_already_failed)));
+  REQUIRE(done.wait_for(5s) == std::future_status::ready);
+  // The failure is still reported to the query whichever level it is logged at.
+  CHECK_THROWS_WITH(done.get(),
+                    query_already_failed ? "query failed in another task" : "task stopped");
+  auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (lifecycle.activity(query).work != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  executor.stop();
+  CHECK(lifecycle.activity(query).work == 0);
+  CHECK_FALSE(lifecycle.runtime_failed());
+#if SIRIUS_ACTIVE_LOG_LEVEL <= SIRIUS_LOG_LEVEL_ERROR
+  CHECK(sink->dispatch_errors.load() == (query_already_failed ? 0 : 1));
+#endif
+}

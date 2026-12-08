@@ -826,6 +826,14 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       std::move(local_state._input_data),
       local_state._start_operator_index,
       std::string("OOM while preparing batches for processing: ") + oom.what());
+  } catch (const sirius::wait_stopped& e) {
+    // Not a new failure: the query stopped while this task waited for a batch.
+    log::log_noexcept([&] {
+      SIRIUS_LOG_DEBUG("Pipeline {}: preparation stopped with its query: {}",
+                       pipeline->get_pipeline_id(),
+                       e.what());
+    });
+    throw;
   } catch (const std::exception& e) {
     log::log_noexcept([&] {
       SIRIUS_LOG_ERROR("Unknown error in prepare_for_processing for pipeline {}: {}",

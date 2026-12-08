@@ -277,7 +277,7 @@ class query_lifecycle_registry {
     try {
       if (error) std::rethrow_exception(error);
     } catch (unjoined_gpu_work const& failure) {
-      unjoined = failure;
+      unjoined = with_nested_cause(failure);
       if (failure.error_code() != cudaSuccess) status = failure.error_code();
     } catch (...) {
       status = fatal_device_status(error);
@@ -347,6 +347,20 @@ class query_lifecycle_registry {
   void require_gpu_completion(query_id_t query_id) const
   {
     if (auto failure = unconfirmed_completion(query_id)) throw *failure;
+  }
+  /// A copy of @p failure that also keeps a bounded copy of a throw_with_nested cause, which
+  /// copying by value drops. A diagnostic the failure already carries takes precedence.
+  [[nodiscard]] static unjoined_gpu_work with_nested_cause(
+    unjoined_gpu_work const& failure) noexcept
+  {
+    unjoined_gpu_work copy = failure;
+    if (!*copy.prior_error()) {
+      if (auto const* nested = dynamic_cast<std::nested_exception const*>(&failure);
+          nested && nested->nested_ptr()) {
+        copy.remember_prior_error(nested->nested_ptr());
+      }
+    }
+    return copy;
   }
   /// Stage, CUDA status and bounded earlier diagnostic; `what()` alone carries none of them.
   [[nodiscard]] static std::string describe(unjoined_gpu_work const& failure)
@@ -615,7 +629,7 @@ class query_lifecycle_registry {
       try {
         if (error) std::rethrow_exception(error);
       } catch (unjoined_gpu_work const& e) {
-        return describe(e);
+        return describe(with_nested_cause(e));
       } catch (std::exception const& e) {
         return e.what();
       } catch (...) {

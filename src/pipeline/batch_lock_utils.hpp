@@ -17,6 +17,7 @@
 #pragma once
 
 #include "log/logging.hpp"
+#include "sirius/exception.hpp"
 
 #include <cuda/stream>
 
@@ -27,6 +28,7 @@
 #include <data/data_batch_utils.hpp>
 #include <data/sirius_converter_registry.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -60,24 +62,32 @@ using lock_and_prepare_batch_result = std::variant<lock_to_existing_batch, lock_
  * would never return its work lease, so query retirement and shutdown would hang. With a stop
  * token the non-blocking form is retried until the query stops; without one the wait blocks.
  *
+ * An uncontended batch is locked on the first attempt. Under contention the retries back off
+ * from 50 microseconds to one millisecond: try_to_mutable() also fails while a reader's GPU
+ * event is pending, which to_mutable() would wait on directly, and that wait is usually short.
+ * This is polling, so neither the added latency nor the time to observe a stop is bounded by
+ * the interval alone.
+ *
  * The caller holds no lock on @p batch, so a stop leaves nothing to release.
  *
- * @throws std::runtime_error if @p stop is requested before the lock is acquired.
+ * @throws sirius::wait_stopped if @p stop is requested before the lock is acquired.
  */
 inline cucascade::mutable_data_batch acquire_mutable_batch(
   const std::shared_ptr<cucascade::data_batch>& batch, std::stop_token const& stop)
 {
   if (!stop.stop_possible()) { return batch->to_mutable(); }
+  auto wait = std::chrono::microseconds(50);
   for (;;) {
     if (std::optional<cucascade::mutable_data_batch> mut = batch->try_to_mutable()) {
       return std::move(*mut);
     }
     if (stop.stop_requested()) {
-      throw std::runtime_error(
+      throw sirius::wait_stopped(
         "lock_and_prepare_batch: the query stopped while another reader held the batch");
     }
     // data_batch has no timed or cancellable exclusive lock, so retry.
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(wait);
+    wait = std::min(wait * 2, std::chrono::microseconds(1000));
   }
 }
 
