@@ -1614,12 +1614,22 @@ TEST_CASE("FFI object store queued binding captures after transaction admission"
   auto const second_plan = read_plan({{"s3://b/b/f"}});
   for (auto entry : {entry_point::execute, entry_point::fragment_build}) {
     auto context = make_context_from_config(memory_config(), a);
+    // A Fragment has its own connection, so a build() queues only behind a call on the same
+    // Fragment.
+    auto fragment     = sirius::ffi::make_fragment(*context);
+    auto const invoke = [&](std::string const& plan) {
+      if (entry == entry_point::fragment_build) {
+        fragment->build(plan);
+      } else {
+        invoke_plan(*context, entry, plan);
+      }
+    };
     operation_deadline deadline("queued transaction admission");
     queued_binding_guard queue;
     sirius::ffi::testing::set_capture_pause_hook([&] { queue.capture(); });
     queue.first = std::thread([&] {
       try {
-        invoke_plan(*context, entry_point::execute, first_plan);
+        invoke(first_plan);
       } catch (...) {
         queue.first_error = std::current_exception();
       }
@@ -1628,7 +1638,7 @@ TEST_CASE("FFI object store queued binding captures after transaction admission"
     sirius::ffi::testing::set_transaction_entry_hook([&] { queue.entry(); });
     queue.second = std::thread([&] {
       try {
-        invoke_plan(*context, entry, second_plan);
+        invoke(second_plan);
       } catch (...) {
         queue.second_error = std::current_exception();
       }

@@ -150,6 +150,13 @@ void exchange_service::abort(distributed_query_id query, std::string const& what
   if (_transport) { _transport->abort(query, what); }
 }
 
+void exchange_service::stop(distributed_query_id query, std::string const& what)
+{
+  end_query(query,
+            std::make_exception_ptr(sirius::internal_exception(
+              "exchange: query {} stopped on worker {}: {}", query, worker(), what)));
+}
+
 bool exchange_service::wait_sent(distributed_query_id query, std::chrono::milliseconds timeout)
 {
   auto const running = running_transport();
@@ -265,6 +272,12 @@ void exchange_service::detach(stream_id stream)
   _held.erase(stream);
   // Sources go with their plan, which can outlive the query's retirement.
   if (!retired(query_of(stream))) { _detached.insert(stream); }
+}
+
+bool exchange_service::has_retired(distributed_query_id query)
+{
+  std::lock_guard lock{_mutex};
+  return retired(query);
 }
 
 bool exchange_service::retired(distributed_query_id query) const

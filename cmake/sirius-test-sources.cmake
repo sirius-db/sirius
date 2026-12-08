@@ -73,6 +73,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_byte_ranges.cpp
     test/cpp/exchange/test_exchange_collectives.cpp
     test/cpp/exchange/test_exchange_distribute_plan.cpp
+    test/cpp/exchange/test_exchange_fragment_edges.cpp
     test/cpp/exchange/test_exchange_nixl.cpp
     test/cpp/exchange/test_exchange_operators.cpp
     test/cpp/exchange/test_exchange_path.cpp
@@ -86,6 +87,7 @@ set(TEST_SOURCES
     test/cpp/exec/test_inspectable_mpsc.cpp
     test/cpp/exec/test_query_lifecycle_registry.cpp
     test/cpp/exec/test_query_admission.cpp
+    test/cpp/exec/test_query_group.cpp
     test/cpp/exec/test_scoped_dispatcher.cpp
     test/cpp/exec/test_interruptible_mpmc.cpp
     test/cpp/exec/test_multi_index_priority_queue.cpp
@@ -104,6 +106,7 @@ set(TEST_SOURCES
     test/cpp/exec/test_cuda_event_completion_poll.cpp
     test/cpp/exec/test_stream_session.cpp
     test/cpp/exec/test_streaming_fragment.cpp
+    test/cpp/exec/test_streaming_fragment_group.cpp
     test/cpp/exec/test_thread_util.cpp
     test/cpp/expression/test_ast_aggregate.cpp
     test/cpp/expression/test_ast_clone.cpp
@@ -390,6 +393,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_set_operation_lowering.cpp
     test/cpp/planner/test_sort_exchange.cpp
     test/cpp/planner/test_sirius_read_parquet_scan.cpp
+    test/cpp/planner/test_substrait_fetch.cpp
     test/cpp/planner/test_substrait_scan_ranges.cpp
     test/cpp/planner/test_query_id.cpp
     test/cpp/planner/test_query_index.cpp

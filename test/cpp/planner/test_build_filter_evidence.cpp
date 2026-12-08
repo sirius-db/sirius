@@ -19,6 +19,7 @@
  * the DuckDB-mirroring rules against DuckDB's own implementation on optimized plans.
  */
 
+#include "exec/stream_plan_bindings.hpp"
 #include "planner/dynamic_filter/build_filter_evidence.hpp"
 #include "sirius_config.hpp"
 
@@ -499,6 +500,21 @@ TEST_CASE("opaque build leaves carry fallback evidence", "[dynamic_filter][evide
   {
     REQUIRE(build_relation_is_opaque(*make_projection_over(make_projection_over(make_cte_ref()))));
   }
+}
+
+TEST_CASE("a fragment's stream input is an opaque build", "[dynamic_filter][evidence]")
+{
+  auto const make_stream_input = [] {
+    return duckdb::make_uniq<duckdb::LogicalGet>(
+      duckdb::TableIndex(/*table_index=*/0),
+      duckdb::BoundTableFunction(sirius::exec::get_stream_source_function()),
+      /*bind_data=*/nullptr,
+      duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER},
+      duckdb::vector<duckdb::Identifier>{"a"});
+  };
+  REQUIRE(build_relation_is_opaque(*make_stream_input()));
+  REQUIRE(build_relation_is_opaque(*make_projection_over(make_stream_input())));
+  REQUIRE_FALSE(build_subtree_is_filtering(*make_stream_input()));
 }
 
 TEST_CASE("base-table builds carry no opaque fallback evidence", "[dynamic_filter][evidence]")

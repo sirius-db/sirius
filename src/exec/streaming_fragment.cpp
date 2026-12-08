@@ -17,6 +17,7 @@
 #include "exec/streaming_fragment.hpp"
 
 #include "data/data_batch_utils.hpp"
+#include "exchange/fragment_edges.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -30,6 +31,7 @@
 #include <duckdb/main/query_result.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,6 +46,9 @@ constexpr const char* kFragmentQueryLabel = "sirius_streaming_fragment";
 // Per-key cuDF cast type so independently planned senders hash the same logical value.
 // Planners may bind a column to INT32 in one fragment and INT64 in another, and cuDF murmur3
 // hashes bytes, so matching keys would otherwise land in different partitions.
+// DATE and (microsecond) TIMESTAMP hash as they are: each has one cuDF type, TIMESTAMP_DAYS and
+// TIMESTAMP_MICROSECONDS. The other TIMESTAMP units stay refused, since a sender holding one of
+// them would hash the same instant differently.
 cudf::data_type derive_key_cast_type(const sirius::logical_type& t)
 {
   switch (t.id()) {
@@ -55,12 +60,18 @@ cudf::data_type derive_key_cast_type(const sirius::logical_type& t)
     case sirius::type_id::HUGEINT: return cudf::data_type{cudf::type_id::INT64};
     case sirius::type_id::BIGINT:
     case sirius::type_id::BOOLEAN:
-    case sirius::type_id::VARCHAR: return cudf::data_type{cudf::type_id::EMPTY};
+    case sirius::type_id::VARCHAR:
+    case sirius::type_id::DATE:
+    case sirius::type_id::TIMESTAMP: return cudf::data_type{cudf::type_id::EMPTY};
+    case sirius::type_id::DOUBLE: return cudf::data_type{cudf::type_id::EMPTY};
+    // As FLOAT64, so a key that is DOUBLE in one fragment and FLOAT or DECIMAL in another hashes
+    // alike.
+    case sirius::type_id::FLOAT:
     case sirius::type_id::DECIMAL: return cudf::data_type{cudf::type_id::FLOAT64};
     default:
       throw sirius::invalid_input_exception(
-        "streaming_fragment: unsupported partition key type — only integer, boolean, varchar, and "
-        "decimal columns may be used as hash partition keys");
+        "streaming_fragment: unsupported partition key type — only integer, boolean, varchar, "
+        "decimal, float, double, date and timestamp columns may be used as hash partition keys");
   }
 }
 
@@ -69,17 +80,7 @@ void normalize_key_cast_types(op::partition_spec& spec,
                               const duckdb::vector<sirius::logical_type>& output_types)
 {
   if (!spec.key_cast_types.empty()) { return; }
-  spec.key_cast_types.reserve(spec.key_columns.size());
-  for (int key : spec.key_columns) {
-    // The sink checks key ranges too, but is constructed after this; a bad key would index
-    // output_types first.
-    if (key < 0 || static_cast<std::size_t>(key) >= output_types.size()) {
-      throw sirius::invalid_input_exception("streaming_fragment: partition key column " +
-                                            std::to_string(key) + " is out of range for a " +
-                                            std::to_string(output_types.size()) + "-column output");
-    }
-    spec.key_cast_types.push_back(derive_key_cast_type(output_types[key]));
-  }
+  spec.key_cast_types = hash_key_cast_types(spec.key_columns, output_types);
 }
 
 duckdb::shared_ptr<duckdb::PreparedStatementData> synthesize_prepared(
@@ -96,6 +97,24 @@ duckdb::shared_ptr<duckdb::PreparedStatementData> synthesize_prepared(
 }
 
 }  // namespace
+
+std::vector<cudf::data_type> hash_key_cast_types(
+  const std::vector<int>& key_columns, const duckdb::vector<sirius::logical_type>& output_types)
+{
+  std::vector<cudf::data_type> cast_types;
+  cast_types.reserve(key_columns.size());
+  for (int key : key_columns) {
+    // The sink checks key ranges too, but is constructed after this; a bad key would index
+    // output_types first.
+    if (key < 0 || static_cast<std::size_t>(key) >= output_types.size()) {
+      throw sirius::invalid_input_exception("streaming_fragment: partition key column " +
+                                            std::to_string(key) + " is out of range for a " +
+                                            std::to_string(output_types.size()) + "-column output");
+    }
+    cast_types.push_back(derive_key_cast_type(output_types[key]));
+  }
+  return cast_types;
+}
 
 namespace {
 
@@ -117,6 +136,7 @@ streaming_fragment::streaming_fragment(duckdb::ClientContext& context, fragment_
   if (!_spec.plan_source) {
     throw sirius::invalid_input_exception("streaming_fragment: a plan source is required");
   }
+  exchange::validate_fragment_edges(_spec);
   if (_spec.partitioning.has_value() && _spec.outputs.size() < 2) {
     throw sirius::invalid_input_exception(
       "streaming_fragment: a partition spec needs at least two output streams; this fragment has " +
@@ -137,7 +157,15 @@ streaming_fragment::streaming_fragment(duckdb::ClientContext& context, fragment_
   }
 }
 
-streaming_fragment::~streaming_fragment() = default;
+streaming_fragment::~streaming_fragment()
+{
+  if (_driver.joinable()) {
+    request_stop(query_group_stop{std::make_exception_ptr(sirius::invalid_input_exception(
+                                    "streaming_fragment: destroyed while it ran")),
+                                  false});
+    _driver.join();
+  }
+}
 
 void streaming_fragment::require_built(const char* what) const
 {
@@ -161,7 +189,7 @@ void streaming_fragment::poison_outputs(std::exception_ptr cause) noexcept
 void streaming_fragment::register_sources()
 {
   auto catalog = catalog_for(_context);
-  for (const auto& [id, _] : _spec.inputs) {
+  for (const auto& [id, input] : _spec.inputs) {
     auto* built = catalog->get(id).built;
     if (built == nullptr) {
       // Declared but unread would hang. Fail here.
@@ -169,7 +197,9 @@ void streaming_fragment::register_sources()
                                             std::to_string(id) +
                                             " was declared but the plan does not read it");
     }
-    _session.add_source(id, *built);
+    // Nothing in this process feeds an exchange source, so the session has no part in it.
+    if (input.exchange) { continue; }
+    _session.add_source(id, built->Cast<op::sirius_physical_streaming_source>());
   }
 }
 
@@ -198,6 +228,13 @@ duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_stream
   sink->children.push_back(std::move(subtree));
   _session.add_sink(_spec.outputs, *sink);
   return sink;
+}
+
+duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_exchange_sink(
+  duckdb::unique_ptr<op::sirius_physical_operator> subtree)
+{
+  _sink_types = subtree->types;
+  return exchange::make_fragment_sink(_spec, std::move(subtree));
 }
 
 duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_result_collector(
@@ -255,7 +292,8 @@ void streaming_fragment::build()
                                             std::make_shared<cucascade::shared_data_repository>(),
                                             input.expected_senders,
                                             nullptr,
-                                            input.estimated_rows});
+                                            input.estimated_rows,
+                                            exchange::bind_fragment_input(_spec, input)});
     }
 
     auto bound = _spec.plan_source(_context);
@@ -266,9 +304,10 @@ void streaming_fragment::build()
     duckdb::unique_ptr<op::sirius_physical_operator> subtree;
     {
       // create_plan reads the pinned-table registry, which only the slot keeps stable. run()
-      // opens the window and compares this epoch to detect a stale plan.
+      // opens the window and compares this epoch to detect a stale plan. Planning access, as on
+      // the transparent path: it keeps pins and unpins out and lets other fragments run.
       duckdb::SiriusContext::SlotGuard plan_slot(
-        sirius_ctx, _context, sirius::exec::query_admission::access::maintenance);
+        sirius_ctx, _context, sirius::exec::query_admission::access::planning);
       _planned_pin_epoch = sirius_ctx.get_scan_manager().pin_registry_epoch();
       sirius::planner::sirius_physical_plan_generator generator(_context);
       // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
@@ -276,8 +315,10 @@ void streaming_fragment::build()
       subtree = generator.create_plan(std::move(bound.plan));
     }
 
-    _plan_root = is_result() ? make_result_collector(std::move(subtree), std::move(bound.prepared))
-                             : make_streaming_sink(std::move(subtree));
+    _plan_root = _spec.exchange_output ? make_exchange_sink(std::move(subtree))
+                 : is_result()
+                   ? make_result_collector(std::move(subtree), std::move(bound.prepared))
+                   : make_streaming_sink(std::move(subtree));
     register_sources();
   } catch (...) {
     // The session keeps partial registrations, so the fragment is single-shot.
@@ -289,9 +330,9 @@ void streaming_fragment::build()
   _phase = phase::built;
 }
 
-void streaming_fragment::run()
+void streaming_fragment::start(run_scope scope)
 {
-  require_built("run()");
+  require_built("start()");
   switch (_phase.load()) {
     case phase::built: break;
     case phase::run_failed:
@@ -311,15 +352,62 @@ void streaming_fragment::run()
     }
   }
 
-  auto& sirius_ctx = sirius_context_of(_context);
-  // The switch above reports the state; the CAS catches a concurrent run().
+  // The switch above reports the state; the CAS catches a concurrent start().
   auto expected = phase::built;
   if (!_phase.compare_exchange_strong(expected, phase::running)) {
     throw sirius::invalid_input_exception("streaming_fragment: already running");
   }
+  try {
+    if (_spec.group) {
+      _member =
+        sirius_context_of(_context).query_groups().join(_spec.group->id, _spec.group->options);
+    }
+    _driver = std::thread([this, scope = std::move(scope)] {
+      try {
+        if (scope) {
+          // The scope sees a run that did not complete as an exception, as it did when the run
+          // was the caller's own call.
+          scope([this] {
+            drive();
+            if (_run_error) { std::rethrow_exception(_run_error); }
+            if (_run_cancelled) {
+              throw sirius::invalid_input_exception("streaming_fragment: the run was cancelled");
+            }
+          });
+        } else {
+          drive();
+        }
+      } catch (...) {
+        // What the scope raised around a run that did not fail.
+        if (!_run_error && !_run_cancelled) { end_failed(fail_outputs(std::current_exception())); }
+      }
+    });
+  } catch (...) {
+    end_failed(fail_outputs(std::current_exception()));
+    throw;
+  }
+}
+
+void streaming_fragment::drive()
+{
+  auto& sirius_ctx = sirius_context_of(_context);
   std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
   try {
-    window.emplace(sirius_ctx, _context, kFragmentQueryLabel);
+    std::optional<std::uint64_t> member_ticket;
+    if (_member) {
+      _member->on_stop([this](const query_group_stop& stop) { request_stop(stop); });
+      member_ticket = _member->await_admission();
+    }
+    // A stop that came before this thread's first statement: that statement cleared the
+    // connection's interrupt.
+    if (stop_requested()) {
+      throw sirius::invalid_input_exception("streaming_fragment: stopped before it ran");
+    }
+    window.emplace(sirius_ctx,
+                   _context,
+                   kFragmentQueryLabel,
+                   sirius::exec::query_admission::access::query,
+                   member_ticket);
     if (sirius_ctx.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
       throw sirius::invalid_input_exception(
         "streaming_fragment: a table was pinned or unpinned between build() and run(); "
@@ -330,21 +418,85 @@ void streaming_fragment::run()
     _engine->initialize(std::move(_plan_root));
     _engine->execute();
     if (is_result()) { _result = _engine->get_result(); }
+    exchange::settle_fragment_sends(_spec);
     window->finish();
+    if (_result && _result->HasError()) { _result->ThrowError(); }
   } catch (...) {
     // Fail every output before the window closes. Otherwise a peer in wait() blocks forever.
-    poison_outputs(std::current_exception());
-    _result.reset();
-    _phase = phase::run_failed;
+    auto const error = fail_outputs(std::current_exception());
+    // Close the window before the member retires: the group may release its permit then.
     window.reset();
-    throw;
+    end_failed(error);
+    return;
   }
-  if (_result && _result->HasError()) {
-    _phase      = phase::run_failed;
-    auto failed = std::move(_result);
-    failed->ThrowError();
-  }
+  window.reset();
   _phase = phase::ran;
+  if (_member) { _member->retire(nullptr); }
+}
+
+std::exception_ptr streaming_fragment::fail_outputs(std::exception_ptr error) noexcept
+{
+  // A stop is why the run failed, whatever the engine raised when it was interrupted.
+  auto const stop = stop_requested();
+  if (stop && stop->cause) { error = stop->cause; }
+  poison_outputs(error);
+  exchange::abort_fragment_query(_spec, error, stop && stop->normal_end);
+  _result.reset();
+  return error;
+}
+
+void streaming_fragment::end_failed(std::exception_ptr error) noexcept
+{
+  auto const stop = stop_requested();
+  _run_cancelled  = stop && stop->normal_end;
+  if (!_run_cancelled) { _run_error = std::move(error); }
+  _phase = phase::run_failed;
+  if (_member) { _member->retire(_run_error); }
+}
+
+void streaming_fragment::request_stop(const query_group_stop& stop) noexcept
+{
+  try {
+    {
+      std::lock_guard lock(_stop_mutex);
+      if (!_stop) { _stop = stop; }
+    }
+    _context.Interrupt();
+    exchange::abort_fragment_query(
+      _spec,
+      stop.cause
+        ? stop.cause
+        : std::make_exception_ptr(sirius::invalid_input_exception("streaming_fragment: stopped")),
+      stop.normal_end);
+  } catch (...) {  // NOLINT(bugprone-empty-catch) best effort: the run ends at its next check
+  }
+}
+
+std::optional<query_group_stop> streaming_fragment::stop_requested() const
+{
+  std::lock_guard lock(_stop_mutex);
+  return _stop;
+}
+
+fragment_outcome streaming_fragment::wait()
+{
+  auto const current = _phase.load();
+  if (current == phase::declared || current == phase::build_failed || current == phase::built) {
+    throw sirius::invalid_input_exception("streaming_fragment: wait() requires start()");
+  }
+  std::lock_guard lock(_wait_mutex);
+  if (_driver.joinable()) { _driver.join(); }
+  if (_run_error) { std::rethrow_exception(_run_error); }
+  return _run_cancelled ? fragment_outcome::cancelled : fragment_outcome::completed;
+}
+
+void streaming_fragment::run()
+{
+  start();
+  if (wait() == fragment_outcome::cancelled) {
+    throw sirius::invalid_input_exception(
+      "streaming_fragment: the run was cancelled at the end of its query");
+  }
 }
 
 std::size_t streaming_fragment::relay_from(streaming_fragment& source,
@@ -372,9 +524,10 @@ std::size_t streaming_fragment::relay_from(streaming_fragment& source,
     throw sirius::invalid_input_exception(
       "streaming_fragment: relay_from() must run before this fragment's run()");
   }
-  if (&source._context != &_context) {
+  // Batches and their repositories belong to the engine, not to a connection.
+  if (&sirius_context_of(source._context) != &sirius_context_of(_context)) {
     throw sirius::invalid_input_exception(
-      "streaming_fragment: relay_from() requires both fragments to share a ClientContext");
+      "streaming_fragment: relay_from() requires both fragments to share a Sirius context");
   }
   if (source.is_result()) {
     throw sirius::invalid_input_exception(

@@ -384,10 +384,12 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       throw std::runtime_error(
         "[sirius_physical_plan_generator::build_parquet_table_info] No input files to scan");
     }
-    auto const listed_bytes = op_params.distributed()
-                                ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
-                                : std::vector<std::optional<std::uint64_t>>{};
-    assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    if (op_params.plans_exchanges()) {
+      auto const listed_bytes = listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths);
+      assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    } else {
+      info->resolved_file_paths = std::move(resolved_file_paths);
+    }
   }
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
@@ -1551,7 +1553,7 @@ void lower_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& 
                  ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
                  : nullptr;
   if (state) state->record_scan_lowering(scan.contract_id);
-  if (params.distributed()) { check_distributed_scan(scan, *entry, context); }
+  if (params.plans_exchanges()) { check_distributed_scan(scan, *entry, context); }
   slot = entry->lower(scan, params, context, entry->filter_mode);
 }
 
@@ -2432,7 +2434,7 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
   if (sirius_ctx && sirius_ctx->physical_counters()->track_units &&
       sirius_ctx->physical_counters()->after_lowering_for_testing)
     sirius_ctx->physical_counters()->after_lowering_for_testing();
-  if (op_params.distributed()) {
+  if (op_params.plans_exchanges()) {
     // The scans above took this worker's share; without the exchanges each worker's answer is
     // partial.
     if (!sirius_ctx) {

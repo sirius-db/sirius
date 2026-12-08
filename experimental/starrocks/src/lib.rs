@@ -46,18 +46,24 @@ use tracing::{debug, info, instrument, warn};
 
 mod brpc;
 mod compute_node_service;
+mod deadlines;
 #[cfg(feature = "sirius-engine")]
 mod engine;
+mod exchange_mode;
 mod file_schema;
 mod fragment_executor;
 mod proto;
 mod prpc;
+#[cfg(any(test, feature = "sirius-engine"))]
+mod purged_queries;
+mod recent_queries;
 mod result_encoder;
 mod result_store;
 
 pub use brpc::BrpcServer;
 #[cfg(feature = "sirius-engine")]
-pub use engine::SiriusEngine;
+pub use engine::{EngineTransport, SiriusEngine};
+pub use exchange_mode::ExchangeWorld;
 pub use fragment_executor::{FragmentExecutor, FragmentResult, StubExecutor};
 
 const COMPUTE_NODE_PROC_PATH: &str = "/compute_nodes";

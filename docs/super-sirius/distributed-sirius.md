@@ -236,10 +236,15 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 
 | Mode | Routes | Notes |
 |---|---|---|
-| `hash` | by a hash of the key columns | PARTITION's key casts; its own seed, so PARTITION's split of each worker's share stays even. With `null_keys_to_every_worker`, a row with a NULL in a key column goes to every worker |
+| `hash` | by a hash of the key columns | PARTITION's key casts, or with `normalize_key_casts` the hash types a host's fragments share; its own seed, so PARTITION's split of each worker's share stays even. With `null_keys_to_every_worker`, a row with a NULL in a key column goes to every worker |
 | `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each worker's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
 | `broadcast` | every row to every worker | |
 | `gather` | every row to one worker | |
+
+`hash`, `range` and `broadcast` send to every worker unless the spec names `targets`: an ordered
+list of distinct workers, where part *i* of the split goes to `targets[i]` and no other worker gets a
+row or an end. `distribute_plan()` never sets it; a host-planned stage does (see
+[Host-planned workers](#host-planned-workers)).
 
 Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
@@ -259,9 +264,28 @@ neither routed nor sent, so a range exchange needs no boundaries when no worker 
   that a gather does not target hands on none, since an aggregate there would make a row of
   nothing.
 - A failed exchange is the exception of the source's next task.
+- **A sender count instead of a sender set** (`with_sender_count()`): for a host that says how
+  many workers send but not which. Any worker's batch is taken, and the stream ends once that many
+  workers have ended it. A batch from a further worker after that is an error.
 
 `exchange_service` is one process's end of every exchange. It holds what arrives for a stream
 before the stream's source is planned, and replays it when the source attaches.
+
+### Host-planned workers
+
+A host-planned worker belongs to a host that plans each worker's part of a query itself, such
+as a StarRocks compute node running the frontend's fragments. Only the FFI creates one, with
+`sirius::ffi::make_context_with_exchange(config, peers, worker)`; there is no setting for it.
+The process still joins the world of its peers, but the planner leaves its plans alone: a scan
+reads every file it is given instead of this worker's share, and `distribute_plan()`, with its
+plan-shape check, does not run. The host declares the exchanges. That context also keeps the
+join order of each fragment's plan: the host chose it, and an exchange input has no row
+estimate for DuckDB's join-order pass to work with.
+
+Each of the host's fragments names the exchange an input arrives through and the exchange its
+output goes to, and every fragment of a query carries the host's number for it, which numbers
+the streams. No fragment's end retires the query: the host ends it on each worker, or aborts it
+(see [Exchange edges](streaming-fragments.md#exchange-edges)).
 
 ### Collectives (`src/exchange/all_gather.*`)
 
@@ -531,10 +555,11 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
 | `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; no room; failed writes |
-| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
+| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0; a target list; a sender count |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
-| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
+| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails; a host-planned worker gets no rewrite |
+| `[exchange][fragment_edges]` | A host's fragments on several workers: exchange inputs and outputs, a failed fragment, ending a query |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_worker_parity]` | One configured peer plans and runs like none |
 | `[pipeline][finalize_listener]` | The callbacks run when an operator's pipeline ends |
@@ -554,6 +579,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 | `src/exchange/fabric.*`, `nixl_fabric.*` | Rings; the NIXL fabric and its start-up |
 | `src/exchange/exchange_service.*`, `exchange_runtime.*`, `all_gather.*` | A process's exchange; collectives |
 | `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, abort and retire. `SiriusContext` creates it at the first distributed use; a process that runs none has none |
+| `src/exchange/fragment_edges.*` | A host-planned fragment's exchange inputs and output; ending and aborting its query |
 | `src/op/sirius_physical_exchange_{sink,source}.*` | The operators |
 | `src/op/cross_worker_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every worker's sample |
 | `src/planner/distributed_plan.*` | The plan rewrite and plan-shape check; each worker's share of a table's files, and the scans no worker can split |

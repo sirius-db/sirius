@@ -882,7 +882,7 @@ TEST_CASE_METHOD(fragment_fixture,
       require_receiver_still_open(*receiver);
     }
 
-    SECTION("source is on another ClientContext")
+    SECTION("source on another connection of the engine is accepted")
     {
       auto other_con =
         std::make_unique<duckdb::Connection>(sirius::test::g_integration_env->make_connection());
@@ -894,8 +894,9 @@ TEST_CASE_METHOD(fragment_fixture,
 
       auto receiver = make_receiver({{"a"}, integer_type, {0}});
       receiver->build();
-      REQUIRE_THROWS_AS(receiver->relay_from(*foreign, 0, 0, 0), sirius::invalid_input_exception);
-      require_receiver_still_open(*receiver);
+      REQUIRE(receiver->relay_from(*foreign, 0, 0, 0) > 0);
+      receiver->run();
+      REQUIRE(drain_values(*receiver, 1) == std::vector<std::int32_t>{1, 2, 3, 4, 5});
     }
 
     SECTION("input stream was never declared")

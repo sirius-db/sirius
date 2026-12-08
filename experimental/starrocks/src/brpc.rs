@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::{
+    ExchangeWorld,
     compute_node_service::SiriusComputeNodeService,
     fragment_executor::{FragmentExecutor, StubExecutor},
     proto::starrocks::p_internal_service_brpc::PInternalServiceRouter,
@@ -34,14 +35,19 @@ struct BrpcServiceServer<S> {
 impl BrpcServer {
     /// Builds a BRPC server with the placeholder stub executor (no GPU engine).
     pub fn new() -> Self {
-        Self::with_executor(Arc::new(StubExecutor))
+        Self::with_executor(Arc::new(StubExecutor), None)
     }
 
     /// Builds a BRPC server that dispatches fragments to `executor` (the GPU-backed
-    /// `SiriusEngine`, or a stub).
-    pub fn with_executor(executor: Arc<dyn FragmentExecutor>) -> Self {
-        let service =
-            PInternalServiceRouter::new(SiriusComputeNodeService::with_executor(executor));
+    /// `SiriusEngine`, or a stub). With `exchange` the CN is in exchange mode: fragments exchange
+    /// through the engine `executor` runs them on, which must be a worker of the same world.
+    pub fn with_executor(
+        executor: Arc<dyn FragmentExecutor>,
+        exchange: Option<ExchangeWorld>,
+    ) -> Self {
+        let service = PInternalServiceRouter::new(
+            SiriusComputeNodeService::with_executor(executor).on_exchange(exchange),
+        );
         Self {
             inner: BrpcServiceServer::with_service(service),
         }

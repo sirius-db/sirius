@@ -30,6 +30,10 @@
 #include <duckdb/main/config.hpp>
 
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
 
 namespace sirius::test {
 
@@ -110,6 +114,21 @@ std::unique_ptr<duckdb::DuckDB> open_sirius_db(char const* path,
   duckdb::DBConfig db_config;
   db_config.SetOptionByName("allow_unsigned_extensions", duckdb::Value::BOOLEAN(true));
   return std::make_unique<duckdb::DuckDB>(path, &db_config);
+}
+
+std::filesystem::path write_config_admitting(std::filesystem::path const& base,
+                                             int limit,
+                                             std::filesystem::path const& out)
+{
+  std::ifstream input(base);
+  std::string yaml((std::istreambuf_iterator<char>(input)), {});
+  auto const root = yaml.find("sirius:");
+  if (root == std::string::npos) {
+    throw std::runtime_error("no sirius: root in " + base.string());
+  }
+  yaml.insert(root + 7, "\n  max_concurrent_queries: " + std::to_string(limit));
+  std::ofstream(out) << yaml;
+  return out;
 }
 
 shared_test_env::shared_test_env(const std::filesystem::path& config_path)

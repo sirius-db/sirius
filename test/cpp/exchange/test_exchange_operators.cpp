@@ -376,6 +376,90 @@ TEST_CASE("an unordered gather delivers every row to its target", "[exchange][op
   CHECK(drain(*sources[0]).empty());
 }
 
+TEST_CASE("a hash exchange with targets sends part i to target i and nothing to other workers",
+          "[exchange][operators]")
+{
+  workers c(4);
+  int const batches = 2;
+  exchange_spec spec;
+  spec.key_columns       = {0};
+  spec.targets           = {2, 1};
+  stream_id const stream = 14;
+
+  // The receivers know how many workers send, as a host-planned stage does, not which.
+  std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources(c.world());
+  for (auto const r : spec.targets) {
+    sources[r] = sirius_physical_exchange_source::with_sender_count(
+      key_value_types(), 0, c.all[r].service, stream, c.world(), false);
+  }
+  std::set<worker_t> every_worker{0, 1, 2, 3};
+  for (worker_t const r : {worker_t{0}, worker_t{3}}) {
+    sources[r] = std::make_unique<sirius_physical_exchange_source>(
+      key_value_types(), 0, c.all[r].service, stream, every_worker, false);
+  }
+  for (worker_t r = c.world(); r-- > 0;) {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
+    for (int i = 0; i < batches; ++i) {
+      sink_batch(sink, key_value_batch(r, i));
+    }
+    sink.finalize_operator();
+  }
+
+  for (std::size_t part = 0; part < spec.targets.size(); ++part) {
+    auto got = flat(drain(*sources[spec.targets[part]]));
+    std::vector<std::int64_t> want;
+    for (worker_t from = 0; from < c.world(); ++from) {
+      for (int i = 0; i < batches; ++i) {
+        auto batch = key_value_batch(from, i);
+        auto parts = sirius::op::gpu_partition_impl::hash_partition(batch->to_read_only(),
+                                                                    {0},
+                                                                    {},
+                                                                    2,
+                                                                    utils::default_stream(),
+                                                                    *env().gpu,
+                                                                    {},
+                                                                    spec.hash_seed);
+        auto k     = keys_of(*parts[part]);
+        want.insert(want.end(), k.begin(), k.end());
+      }
+    }
+    std::sort(got.begin(), got.end());
+    std::sort(want.begin(), want.end());
+    CHECK(!got.empty());
+    CHECK(got == want);
+  }
+  // Workers 0 and 3 got neither a row nor an end: their sources still wait for every sender.
+  for (worker_t const r : {worker_t{0}, worker_t{3}}) {
+    CHECK(sources[r]->get_next_task_input_data() == nullptr);
+    CHECK_FALSE(sources[r]->all_ports_empty());
+  }
+}
+
+TEST_CASE("an exchange source given a sender count ends after that many workers end",
+          "[exchange][operators]")
+{
+  workers c(3);
+  stream_id const stream = 15;
+  auto source            = sirius_physical_exchange_source::with_sender_count(
+    key_value_types(), 0, c.all[0].service, stream, 2, false);
+  exchange_spec spec{.routing = mode::broadcast, .targets = {0}};
+  for (worker_t const r : {worker_t{2}, worker_t{1}}) {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
+    sink_batch(sink, key_value_batch(r, 0));
+    if (r == 2) { CHECK_FALSE(source->all_ports_empty()); }
+    sink.finalize_operator();
+  }
+  auto got = flat(drain(*source));
+  std::sort(got.begin(), got.end());
+  auto want = all_keys(3, 1);
+  want.erase(want.begin(), want.begin() + rows_per_batch);
+  CHECK(got == want);
+
+  CHECK_THROWS_AS(sirius_physical_exchange_source::with_sender_count(
+                    key_value_types(), 0, c.all[0].service, 16, 4, false),
+                  sirius::invalid_input_exception);
+}
+
 TEST_CASE("an exchange source hints READY with data, waits while open, ends when done",
           "[exchange][operators]")
 {
@@ -539,6 +623,31 @@ TEST_CASE("an aborted query fails its streams on every worker, and only its stre
   sirius_physical_exchange_source late(
     key_value_types(), 0, c.all[1].service, aborted + 1, {0, 1}, false);
   CHECK_THROWS(late.get_next_task_input_data());
+}
+
+TEST_CASE("a query stopped on one worker fails its streams there, and not on a peer",
+          "[exchange][operators]")
+{
+  workers c(2);
+  stream_id const stopped = sirius::exchange::make_stream_id(5, 1);
+  sirius_physical_exchange_source here(
+    key_value_types(), 0, c.all[0].service, stopped, {0, 1}, false);
+  sirius_physical_exchange_source there(
+    key_value_types(), 0, c.all[1].service, stopped, {0, 1}, false);
+
+  c.all[0].service->stop(sirius::exchange::query_of(stopped), "the host ended the query");
+
+  CHECK_THROWS(here.get_next_task_input_data());
+  CHECK_THROWS_WITH(
+    c.all[0].service->send(stopped, 1, key_value_batch(1, 0)),
+    Catch::Matchers::ContainsSubstring("stopped on worker 0: the host ended the query"));
+
+  // The peer hears nothing: its source still waits for rows, and it still sends.
+  std::this_thread::sleep_for(std::chrono::milliseconds{200});
+  auto const waiting = there.get_next_task_hint();
+  REQUIRE(waiting.has_value());
+  CHECK(waiting->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  CHECK_NOTHROW(c.all[1].service->send(stopped, 1, key_value_batch(1, 1)));
 }
 
 TEST_CASE("a peer's abort wakes a sender waiting for room, which fails with the abort",
@@ -1113,6 +1222,9 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
           .null_precedence           = {cudf::null_order::BEFORE}});
   reject({.routing = mode::broadcast, .null_keys_to_every_worker = true});
   reject({.routing = mode::gather, .target = 2});
+  reject({.routing = mode::gather, .target = 0, .targets = {1}});
+  reject({.routing = mode::broadcast, .targets = {2}});
+  reject({.routing = mode::broadcast, .targets = {1, 1}});
 
   exchange_spec range{.routing         = mode::range,
                       .key_columns     = {0},

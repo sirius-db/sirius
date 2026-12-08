@@ -23,6 +23,7 @@
 #include "exchange/nixl_fabric.hpp"
 #include "exchange/transport_test_utils.hpp"
 #include "sirius/exception.hpp"
+#include "utils/free_port.hpp"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
@@ -47,7 +48,6 @@
 #include <future>
 #include <map>
 #include <memory>
-#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -60,6 +60,7 @@ namespace {
 using namespace sirius::test::exchange_utils;
 using sirius::exchange::frame_ring;
 using sirius::exchange::nixl_fabric;
+using sirius::test::free_port;
 
 /// One worker: its rings, NIXL fabric, transport and what it received.
 struct nixl_worker {
@@ -98,27 +99,6 @@ void barrier(nixl_worker& r, stream_id barrier)
     return true;
   }));
   REQUIRE_FALSE(r.got.error);
-}
-
-/// A free port below the ephemeral range: an ephemeral one could be taken as the source port of
-/// a peer's outgoing connection before NIXL's listener binds it.
-int free_port()
-{
-  static std::mt19937 rng{std::random_device{}()};
-  for (int attempt = 0; attempt < 100; ++attempt) {
-    int const port = 20000 + static_cast<int>(rng() % 10000);
-    int const fd   = ::socket(AF_INET, SOCK_STREAM, 0);
-    REQUIRE(fd >= 0);
-    sockaddr_in at{};
-    at.sin_family      = AF_INET;
-    at.sin_addr.s_addr = htonl(INADDR_ANY);
-    at.sin_port        = htons(static_cast<std::uint16_t>(port));
-    bool const bound   = ::bind(fd, reinterpret_cast<sockaddr*>(&at), sizeof(at)) == 0;
-    ::close(fd);
-    if (bound) { return port; }
-  }
-  FAIL("no free port in [20000, 30000)");
-  return 0;
 }
 
 /// Two distinct free_port()s as 127.0.0.1 addresses: the second is redrawn while it matches.

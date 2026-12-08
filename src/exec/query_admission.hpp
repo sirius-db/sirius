@@ -208,6 +208,18 @@ class query_admission {
     }
   }
 
+  /// A ticket for a member of the query that holds @p held: an id of its own for a window that
+  /// runs under that permit, and no permit of its own.
+  std::uint64_t member_ticket(const permit& held)
+  {
+    std::lock_guard lock(_state->mutex);
+    if (held._state != _state || held._kind != access::query)
+      throw std::logic_error("a member ticket needs a held query permit");
+    if (_state->next_ticket > max_query_id)
+      throw std::overflow_error("Sirius admission ID exhausted; restart the runtime");
+    return _state->next_ticket++;
+  }
+
   counts snapshot() const
   {
     std::lock_guard lock(_state->mutex);

@@ -276,9 +276,13 @@ bool sirius_pipeline::is_query_terminal() const
 {
   auto s = get_sink();
   if (!s) { return false; }
+  // An EXCHANGE_SINK is terminal only as a plan's root, which a fragment's is; under its
+  // EXCHANGE_SOURCE it feeds that source's pipeline.
   return s->type == op::SiriusPhysicalOperatorType::RESULT_COLLECTOR ||
          s->type == op::SiriusPhysicalOperatorType::STREAMING_SINK ||
-         s->type == op::SiriusPhysicalOperatorType::COPY_TO_FILE;
+         s->type == op::SiriusPhysicalOperatorType::COPY_TO_FILE ||
+         (s->type == op::SiriusPhysicalOperatorType::EXCHANGE_SINK &&
+          s->get_parent_op() == nullptr);
 }
 
 void sirius_pipeline::set_task_creator(sirius::creator::task_creator* tc)

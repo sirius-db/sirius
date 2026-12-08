@@ -15,40 +15,64 @@ use arrow_schema::{DataType, TimeUnit};
 use starrocks_thrift::data::TResultBatch;
 use thrift::protocol::{TBinaryOutputProtocol, TSerializable};
 
-/// Encodes Arrow result batches into a StarRocks `TResultBatch` of MySQL text rows.
+/// The rows of one result packet take at most this many bytes. The FE drops a `fetch_data`
+/// response of 2 GiB or more, and a whole result can be larger (TPC-H Q11 at SF100000: 2.6 GB).
+pub(crate) const MAX_PACKET_BYTES: usize = 64 << 20;
+
+/// Encodes Arrow result batches into StarRocks `TResultBatch` packets of MySQL text rows.
 #[derive(Default)]
 pub(crate) struct MysqlResultEncoder {
+    /// The rows of the packet being filled, and their bytes.
     rows: Vec<Vec<u8>>,
+    bytes: usize,
+    packets: Vec<TResultBatch>,
 }
 
 impl MysqlResultEncoder {
-    /// Encodes `batches` into a `TResultBatch` tagged with `packet_seq`.
-    pub(crate) fn encode(batches: &[RecordBatch], packet_seq: i64) -> Result<TResultBatch, String> {
+    /// Encodes `batches` into packets, in row order, numbered from 0 in `packet_seq`. The rows of
+    /// a packet take at most `max_packet_bytes`; a larger row is a packet of its own. A result
+    /// without rows is one empty packet.
+    pub(crate) fn encode(
+        batches: &[RecordBatch],
+        max_packet_bytes: usize,
+    ) -> Result<Vec<TResultBatch>, String> {
         let mut encoder = Self::default();
         for batch in batches {
-            encoder.add_batch(batch)?;
+            encoder.add_batch(batch, max_packet_bytes)?;
         }
-        Ok(encoder.into_result_batch(packet_seq))
+        if !encoder.rows.is_empty() || encoder.packets.is_empty() {
+            encoder.end_packet();
+        }
+        Ok(encoder.packets)
     }
 
     /// Encodes every row of `batch` as a MySQL text row.
-    fn add_batch(&mut self, batch: &RecordBatch) -> Result<(), String> {
+    fn add_batch(&mut self, batch: &RecordBatch, max_packet_bytes: usize) -> Result<(), String> {
         let columns = batch.columns();
         for row in 0..batch.num_rows() {
             let mut encoded = MysqlTextRow::default();
             for column in columns {
                 encoded.push_cell(Self::render_cell(column.as_ref(), row)?.as_deref());
             }
-            self.rows.push(encoded.into_bytes());
+            let encoded = encoded.into_bytes();
+            if !self.rows.is_empty() && self.bytes + encoded.len() > max_packet_bytes {
+                self.end_packet();
+            }
+            self.bytes += encoded.len();
+            self.rows.push(encoded);
         }
         Ok(())
     }
 
-    /// Consumes the accumulated rows into a `TResultBatch`.
+    /// Moves the accumulated rows into the next packet.
     ///
     /// `is_compressed = false`: the Rust CN never snappy-compresses result rows yet.
-    fn into_result_batch(self, packet_seq: i64) -> TResultBatch {
-        TResultBatch::new(self.rows, false, packet_seq, None)
+    fn end_packet(&mut self) {
+        let rows = std::mem::take(&mut self.rows);
+        self.bytes = 0;
+        let packet_seq = self.packets.len() as i64;
+        self.packets
+            .push(TResultBatch::new(rows, false, packet_seq, None));
     }
 
     /// Renders one column value as raw text bytes, or `None` for SQL NULL.
@@ -209,7 +233,7 @@ mod tests {
         let names: ArrayRef = Arc::new(StringArray::from(vec![Some("hi"), Some("x")]));
         let batch = RecordBatch::try_new(schema, vec![ids, names]).unwrap();
 
-        let result = MysqlResultEncoder::encode(&[batch], 0).unwrap();
+        let result = &MysqlResultEncoder::encode(&[batch], MAX_PACKET_BYTES).unwrap()[0];
 
         assert_eq!(result.rows.len(), 2);
         // Row 0: "42" (len 2) then "hi" (len 2).
@@ -240,7 +264,7 @@ mod tests {
         ]));
         let batch = RecordBatch::try_new(schema, vec![decimals, days, stamps]).unwrap();
 
-        let result = MysqlResultEncoder::encode(&[batch], 0).unwrap();
+        let result = &MysqlResultEncoder::encode(&[batch], MAX_PACKET_BYTES).unwrap()[0];
 
         let cells = |row: &[u8]| -> Vec<String> {
             // All test values are short, so every cell is a one-byte length prefix.
@@ -279,10 +303,44 @@ mod tests {
         let col: ArrayRef = Arc::new(StringArray::from(vec![Some(long.as_str())]));
         let batch = RecordBatch::try_new(schema, vec![col]).unwrap();
 
-        let result = MysqlResultEncoder::encode(&[batch], 0).unwrap();
+        let result = &MysqlResultEncoder::encode(&[batch], MAX_PACKET_BYTES).unwrap()[0];
 
         // 300 = 0x012C, encoded as 0xFC then little-endian u16.
         assert_eq!(&result.rows[0][..3], &[0xFC, 0x2C, 0x01]);
         assert_eq!(result.rows[0].len(), 3 + 300);
+    }
+
+    #[test]
+    fn splits_rows_into_packets_under_the_byte_limit() {
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        // Each row encodes to 3 bytes; the fourth to 9.
+        let batch = |values: &[&str]| {
+            let col: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
+            RecordBatch::try_new(schema.clone(), vec![col]).unwrap()
+        };
+        let batches = [batch(&["aa", "bb", "cc"]), batch(&["dddddddd", "ee"])];
+
+        let packets = MysqlResultEncoder::encode(&batches, 6).unwrap();
+
+        // Two rows fit in 6 bytes; the long row is over the limit and travels alone.
+        let rows: Vec<usize> = packets.iter().map(|packet| packet.rows.len()).collect();
+        assert_eq!(rows, vec![2, 1, 1, 1]);
+        let seqs: Vec<i64> = packets.iter().map(|packet| packet.packet_seq).collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3]);
+        let all: Vec<&[u8]> = packets
+            .iter()
+            .flat_map(|packet| packet.rows.iter().map(Vec::as_slice))
+            .collect();
+        assert_eq!(all[0], &[0x02, b'a', b'a']);
+        assert_eq!(all[2], &[0x02, b'c', b'c']);
+        assert_eq!(all[4], &[0x02, b'e', b'e']);
+    }
+
+    #[test]
+    fn a_result_without_rows_is_one_empty_packet() {
+        let packets = MysqlResultEncoder::encode(&[], MAX_PACKET_BYTES).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].rows.is_empty());
+        assert_eq!(packets[0].packet_seq, 0);
     }
 }

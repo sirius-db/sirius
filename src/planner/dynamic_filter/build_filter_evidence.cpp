@@ -21,6 +21,7 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "exec/stream_plan_bindings.hpp"
 #include "op/dynamic_filter/detail/accumulated_bloom_builder.hpp"
 #include "op/dynamic_filter/dynamic_filter_key_domain.hpp"
 #include "planner/dynamic_filter/dynamic_filter_key_admission.hpp"
@@ -75,6 +76,10 @@ bool build_relation_is_opaque(duckdb::LogicalOperator const& op)
 {
   switch (op.type) {
     case duckdb::LogicalOperatorType::LOGICAL_CTE_REF: return true;
+    case duckdb::LogicalOperatorType::LOGICAL_GET:
+      // A fragment's stream input holds what another fragment produced, as a CTE_REF does.
+      return op.Cast<duckdb::LogicalGet>().function.GetName().GetIdentifierName() ==
+             exec::kStreamSourceFunctionName;
     case duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
       // Computed groups are valid: the filter uses actual build output, not input-key lineage.
       if (!is_plain_deduplication(op.Cast<duckdb::LogicalAggregate>())) { return false; }
