@@ -59,11 +59,17 @@ class scoped_host_allocation_fault {
    */
   [[nodiscard]] bool fired() const noexcept { return api().fired(); }
 
+  [[nodiscard]] static bool counts_bytes() noexcept { return api().bytes != nullptr; }
+
+  /** @brief Bytes obtained by matching scalar operator new calls since arm(), even after stop(). */
+  [[nodiscard]] std::size_t bytes() const noexcept { return api().bytes(); }
+
  private:
   struct entry_points {
     void (*arm)(int, std::size_t) noexcept;
     std::size_t (*disarm)() noexcept;
     bool (*fired)() noexcept;
+    std::size_t (*bytes)() noexcept;
   };
 
   static entry_points const& api() noexcept
@@ -73,7 +79,9 @@ class scoped_host_allocation_fault {
                                      reinterpret_cast<decltype(entry_points::disarm)>(
                                        dlsym(RTLD_DEFAULT, "sirius_test_host_fault_disarm")),
                                      reinterpret_cast<decltype(entry_points::fired)>(
-                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_fired"))};
+                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_fired")),
+                                     reinterpret_cast<decltype(entry_points::bytes)>(
+                                       dlsym(RTLD_DEFAULT, "sirius_test_host_fault_bytes"))};
     return loaded;
   }
 };

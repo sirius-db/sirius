@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <new>
 
 namespace {
@@ -29,6 +30,7 @@ struct fault_state {
   int scope            = 0;
   std::size_t fail_at  = 0;
   std::size_t observed = 0;
+  std::size_t bytes    = 0;
   bool inspecting      = false;
   bool fired           = false;
 };
@@ -94,20 +96,28 @@ extern "C" std::size_t sirius_test_host_fault_disarm() noexcept
 
 extern "C" bool sirius_test_host_fault_fired() noexcept { return fault.fired; }
 
+extern "C" std::size_t sirius_test_host_fault_bytes() noexcept { return fault.bytes; }
+
 void* operator new(std::size_t bytes)
 {
   using allocator            = void* (*)(std::size_t);
   static auto const upstream = reinterpret_cast<allocator>(dlsym(RTLD_NEXT, "_Znwm"));
   if (upstream == nullptr) { std::abort(); }
+  bool count_bytes = false;
   if (fault.scope != 0 && !fault.inspecting) {
-    fault.inspecting   = true;
-    auto const matches = matches_scope();
-    fault.inspecting   = false;
-    if (matches && ++fault.observed == fault.fail_at) {
+    fault.inspecting = true;
+    count_bytes      = matches_scope();
+    fault.inspecting = false;
+    if (count_bytes && ++fault.observed == fault.fail_at) {
       fault.scope = 0;
       fault.fired = true;
       throw std::bad_alloc{};
     }
   }
-  return upstream(bytes);
+  auto* pointer = upstream(bytes);
+  if (count_bytes) {
+    auto const max = std::numeric_limits<std::size_t>::max();
+    fault.bytes    = bytes > max - fault.bytes ? max : fault.bytes + bytes;
+  }
+  return pointer;
 }
