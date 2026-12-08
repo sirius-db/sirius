@@ -351,8 +351,8 @@ void streaming_fragment::run()
       std::make_unique<sirius::sirius_engine>(_context, window->query_id(), kFragmentQueryLabel);
     _engine->initialize(std::move(_plan_root));
     _engine->execute();
-    if (is_result()) { _result = _engine->get_result(); }
     exchange::settle_fragment_sends(_spec);
+    if (is_result()) { _result = _engine->get_result(); }
     std::move(*window).finish();
   } catch (...) {
     // Fail every output before the window closes. Otherwise a peer in wait() blocks forever.
