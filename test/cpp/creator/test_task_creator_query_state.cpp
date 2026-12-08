@@ -29,13 +29,16 @@
 #include "creator/task_creator.hpp"
 #include "operator/operator_test_utils.hpp"  // IWYU pragma: keep
 #include "pipeline/sirius_pipeline_task_states.hpp"
+#include "planner/gpu_placement_policy.hpp"
 #include "query_id.hpp"
 #include "utils/readahead_test_utils.hpp"
 #include "utils/telemetry_utils.hpp"
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -45,6 +48,11 @@ using sirius::creator::task_creator_config;
 class observed_task_creator : public task_creator {
  public:
   using task_creator::task_creator;
+
+  std::optional<int> next_unpreferred_device(sirius::query_id_t query)
+  {
+    return get_query_task_global_state(query)->confine_device(std::nullopt);
+  }
 
   const sirius::telemetry::telemetry_context& pipeline_telemetry(
     const sirius::planner::query& query)
@@ -172,4 +180,112 @@ TEST_CASE("task_creator reset requires the owner's lifetime barrier", "[task_cre
   f.lifecycle.wait_for_work(kQueryA);
   REQUIRE_NOTHROW(f.creator.reset(kQueryA));
   f.lifecycle.close(kQueryA);
+}
+
+TEST_CASE("task_creator admits a query to the GPUs the other queries do not hold",
+          "[task_creator][query_state][gpu_selection]")
+{
+  using ids               = std::vector<int>;
+  auto const least_loaded = sirius::planner::gpu_placement_policy::least_loaded;
+  query_state_fixture f;
+  // Admission only picks ids from the list it is given; no GPU is touched.
+  ids const fleet{0, 1, 2, 3};
+  auto const query_c = sirius::make_query_id(3);
+  f.creator.register_query(kQueryA, f.telemetry);
+  f.creator.register_query(kQueryB, f.telemetry);
+  f.creator.register_query(query_c, f.telemetry);
+
+  CHECK(f.creator.admit_gpus(kQueryA, fleet, 2, least_loaded) == ids{0, 1});
+  // A registered query that has not been admitted holds nothing.
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 2, least_loaded) == ids{2, 3});
+  CHECK(f.creator.get_active_gpu_ids(kQueryA) == ids{0, 1});
+  CHECK(f.creator.get_active_gpu_ids(kQueryB) == ids{2, 3});
+  // Alternating requests must advance both queries through their own pair.
+  for (int i = 0; i < 4; ++i) {
+    CHECK(f.creator.next_unpreferred_device(kQueryA) == i % 2);
+    CHECK(f.creator.next_unpreferred_device(kQueryB) == 2 + i % 2);
+  }
+  // Every GPU is held once: the third query shares the first pair.
+  CHECK(f.creator.admit_gpus(query_c, fleet, 2, least_loaded) == ids{0, 1});
+
+  // A query stops counting when its state is dropped, and does not count against itself.
+  f.creator.reset(kQueryB);
+  CHECK(f.creator.admit_gpus(query_c, fleet, 2, least_loaded) == ids{2, 3});
+  CHECK(f.creator.get_active_gpu_ids(query_c) == ids{2, 3});
+
+  f.creator.reset(kQueryA);
+  f.creator.reset(query_c);
+}
+
+TEST_CASE("task_creator admits a query to the whole fleet whatever the other queries hold",
+          "[task_creator][query_state][gpu_selection]")
+{
+  using ids         = std::vector<int>;
+  auto const policy = GENERATE(sirius::planner::gpu_placement_policy::prefix,
+                               sirius::planner::gpu_placement_policy::least_loaded);
+  query_state_fixture f;
+  // Device ids need not start at 0 or be contiguous.
+  ids const fleet{2, 5, 7};
+  f.creator.register_query(kQueryA, f.telemetry);
+  f.creator.register_query(kQueryB, f.telemetry);
+  REQUIRE(f.creator.admit_gpus(kQueryA, fleet, 1, policy) == ids{2});
+
+  // These sets are taken without counting what the first query holds.
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 3, policy) == fleet);
+  CHECK(f.creator.get_active_gpu_ids(kQueryB) == fleet);
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 9, policy) == fleet);
+  CHECK(f.creator.get_active_gpu_ids(kQueryB) == fleet);
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 0, policy).empty());
+  CHECK(f.creator.get_active_gpu_ids(kQueryB).empty());
+  CHECK(f.creator.admit_gpus(kQueryB, ids{}, 2, policy).empty());
+
+  // The next one is not: only `least_loaded` steps past the GPU the first query holds.
+  bool const least_loaded = policy == sirius::planner::gpu_placement_policy::least_loaded;
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 1, policy) == (least_loaded ? ids{5} : ids{2}));
+
+  f.creator.reset(kQueryA);
+  f.creator.reset(kQueryB);
+}
+
+TEST_CASE("task_creator admits every query to the same GPUs under prefix placement",
+          "[task_creator][query_state][gpu_selection]")
+{
+  using ids         = std::vector<int>;
+  auto const prefix = sirius::planner::gpu_placement_policy::prefix;
+  query_state_fixture f;
+  ids const fleet{0, 1, 2, 3};
+  f.creator.register_query(kQueryA, f.telemetry);
+  f.creator.register_query(kQueryB, f.telemetry);
+
+  CHECK(f.creator.admit_gpus(kQueryA, fleet, 2, prefix) == ids{0, 1});
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 2, prefix) == ids{0, 1});
+  // Both queries have just one unpreferred task. Together they use both admitted GPUs.
+  CHECK(f.creator.next_unpreferred_device(kQueryA) == 0);
+  CHECK(f.creator.next_unpreferred_device(kQueryB) == 1);
+  CHECK(f.creator.admit_gpus(kQueryB, fleet, 4, prefix) == fleet);
+  CHECK(f.creator.get_active_gpu_ids(kQueryB) == fleet);
+
+  // A plan built outside an execution window has no state: the set is chosen and not recorded.
+  auto const unregistered = sirius::make_query_id(4242);
+  CHECK(f.creator.admit_gpus(unregistered, fleet, 1, prefix) == ids{0});
+  CHECK(f.creator.get_active_gpu_ids(unregistered).empty());
+
+  f.creator.reset(kQueryA);
+  f.creator.reset(kQueryB);
+}
+
+TEST_CASE("short queries keep rotating after the last query on their GPU set finishes",
+          "[task_creator][query_state][gpu_selection]")
+{
+  query_state_fixture f;
+  std::vector<int> const fleet{0, 1, 2, 3};
+  auto const policy = GENERATE(sirius::planner::gpu_placement_policy::prefix,
+                               sirius::planner::gpu_placement_policy::least_loaded);
+  for (unsigned i = 0; i < 4; ++i) {
+    auto const query = sirius::make_query_id(i + 1);
+    f.creator.register_query(query, f.telemetry);
+    REQUIRE(f.creator.admit_gpus(query, fleet, 2, policy) == std::vector<int>{0, 1});
+    CHECK(f.creator.next_unpreferred_device(query) == static_cast<int>(i % 2));
+    f.creator.reset(query);
+  }
 }

@@ -39,8 +39,9 @@ class numa_affinity {
   }
 
  private:
-  /// One cursor per distinct list seen for a domain. Admission keeps a prefix of the sorted GPU
-  /// list, so a domain sees at most as many lists as it has GPUs.
+  /// One cursor per distinct list seen for a domain. A list is a subset of the domain's GPUs, so
+  /// their number is bounded: at most one per GPU under `prefix` placement, and one per subset
+  /// under `least_loaded`.
   gpu_rotation<int> _walks;
 };
 

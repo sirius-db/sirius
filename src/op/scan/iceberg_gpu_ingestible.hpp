@@ -42,11 +42,15 @@ class iceberg_ingestible_table_info : public parquet_ingestible_table_info {
   std::string table_path;
   bool allows_cached_rows() const override;
 
-  /// Legacy adapter input, used only when delete_sets and deferred are absent.
-  /// Resolved at plan time on the legacy path: an unreadable manifest must fail planning rather
-  /// than arrive as "no deletes", which is how a V2 table returns rows it deleted while looking
-  /// fine.
+  /// Materialized payload supplied to the per-file delete-set adapter.
   std::shared_ptr<const IcebergDeleteData> delete_data;
+
+  /// The snapshot and delete files to load when least-loaded placement selects the devices.
+  std::optional<iceberg_delete_discovery> pending_equality_deletes;
+  void load_equality_deletes(duckdb::ClientContext& context,
+                             duckdb::SiriusContext& runtime,
+                             iceberg_delete_discovery const& discovery,
+                             std::span<int const> gpu_ids);
 
   /// Complete per-file results keyed by manifest path, including proved-empty files.
   /// When absent on the legacy path, L0 adapts delete_data without changing the producer.
@@ -123,10 +127,9 @@ class iceberg_gpu_ingestible : public gpu_ingestible {
   void attach_preparation_ledger(std::shared_ptr<scan_manager::preparation_ledger>) override;
   void stop_preparation() noexcept override;
   void finish_preparation() noexcept override;
-  void set_admitted_gpus(std::span<int const> gpu_ids) override
-  {
-    if (_equality_data) _equality_data->release_equality_replicas_outside(gpu_ids);
-  }
+  void set_admitted_gpus(duckdb::ClientContext& context,
+                         duckdb::SiriusContext& runtime,
+                         std::span<int const> gpu_ids) override;
 
   filtered_table materialize_metadata_to_table(
     scan_info const& info,
@@ -138,6 +141,7 @@ class iceberg_gpu_ingestible : public gpu_ingestible {
     scan_execution_context execution = {}) override;
 
  private:
+  void initialize_delete_sets(iceberg_ingestible_table_info const& bind);
   parquet_scan_core _core;
   /// Resolves which scanned file each manifest-side key refers to, once. A mismatch would
   /// silently find no deletes for that file, so ambiguity is refused.

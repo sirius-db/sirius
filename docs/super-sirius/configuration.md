@@ -246,6 +246,7 @@ Sirius uses cuCascade for tiered memory management across GPU, Host (pinned), an
 | `num_gpus` | `all` or int | `all` | `all` uses every GPU visible to topology discovery (honors `CUDA_VISIBLE_DEVICES`). A positive count uses that many, and `0` means `all`. A negative count or any other value is an error. Mutually exclusive with `gpu_ids`. |
 | `gpu_ids` | list of int | — | Non-empty list of unique, non-negative GPU device IDs. Mutually exclusive with `num_gpus`. |
 | `gpus_per_query` | int | `0` (all) | How many GPUs each query is allocated at admission time. `0` uses all active GPUs. Values exceeding the active GPU count are clamped to the full set. |
+| `gpu_placement` | `prefix` \| `least_loaded` | `prefix` | Which GPUs a query gets when admission gives it fewer than all of them (`gpus_per_query` or `admission_bytes_per_gpu`). `prefix` takes the first GPUs of the sorted list, so every such query runs on the same ones. `least_loaded` takes the GPUs that the fewest running queries are admitted to, so concurrent queries use different GPUs while there are enough. Among equally loaded GPUs it spreads the query over the NUMA nodes, one GPU of each node first, and then prefers lower device ids: data pinned in host memory is spread over the nodes of every GPU, and a chunk has a local GPU only when the query has one on its node. With nothing else running, a query capped at two GPUs on a host with two nodes therefore gets the first GPU of each node, not the two lowest ids as under `prefix`. A query counts from its admission until its execution window closes. |
 
 ### GPU Memory (`sirius.memory.gpu`)
 
@@ -1464,8 +1465,9 @@ GPU task. Its histogram budget is engine-owned and applies per partition task.
 
 Both take effect from the next query, since admission runs per query. `avg_variable_column_bytes`
 is also read with admission off: the planner sizes the kept side of a `RIGHT SEMI` or
-`RIGHT ANTI` join with it. `topology.gpus_per_query`
-is YAML-only — it is read once when the GPU memory spaces are configured.
+`RIGHT ANTI` join with it. `topology.gpus_per_query` and `topology.gpu_placement` are YAML-only —
+they are read once when the GPU memory spaces are configured. These settings and `gpus_per_query`
+decide how many GPUs a query gets; `gpu_placement` decides which.
 
 ```sql
 SET admission_bytes_per_gpu = 34359738368;  -- 32 GiB

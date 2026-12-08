@@ -116,7 +116,7 @@ Like DuckDB's multi-file COPY, Sirius writes parts directly into the destination
 Files can be visible, incomplete, or missing their Parquet footer while COPY is
 running. There is no atomic publication of the entire directory; consumers should
 wait for COPY to succeed before reading it. A wholly empty result produces one
-schema-only part with zero rows.
+schema-only part with zero rows, written on a GPU the query was admitted to.
 
 Every part is first reserved with exclusive creation. An existing filename causes
 an error without overwriting it. The export tracks only files it successfully

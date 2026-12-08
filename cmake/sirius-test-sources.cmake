@@ -367,6 +367,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_one_worker_parity.cpp
     test/cpp/planner/test_partial_aggregate_pushdown.cpp
     test/cpp/planner/test_gpu_admission.cpp
+    test/cpp/planner/test_gpu_selection.cpp
     test/cpp/planner/test_distinct_hash_join_detection.cpp
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
     test/cpp/planner/test_build_filter_evidence.cpp

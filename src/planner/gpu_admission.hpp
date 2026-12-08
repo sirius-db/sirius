@@ -74,9 +74,8 @@ void collect_admission_inputs(const op::sirius_physical_operator& node,
  *
  * @p cap is `topology.gpus_per_query`; 0, negative (rejected at config load), or a value
  * at or above the list size all mean "no cap", so asking for more GPUs than exist yields
- * every GPU rather than failing. Taking a prefix of the sorted list is stable and
- * reproducible but not NUMA-aware — a future allocator should prefer GPUs sharing a NUMA
- * domain over ids 0..k-1.
+ * every GPU rather than failing. Only the length of the result is binding: which GPUs a query
+ * gets is `topology.gpu_placement` (select_gpus in gpu_selection.hpp).
  */
 inline std::vector<int> apply_gpu_cap(std::vector<int> gpu_ids, int cap)
 {
@@ -344,8 +343,8 @@ inline int gpu_count_for_bytes(uint64_t total_bytes, uint64_t bytes_per_gpu, int
 /// @brief Every GPU of @p runtime: one id per GPU memory space, ascending.
 [[nodiscard]] std::vector<int> runtime_gpu_ids(duckdb::SiriusContext& runtime);
 
-/// @brief The GPUs a query can be admitted to: runtime_gpu_ids capped by
-/// `topology.gpus_per_query` (apply_gpu_cap). The engine admits from this list and the plan
+/// @brief runtime_gpu_ids capped by `topology.gpus_per_query` (apply_gpu_cap). Its size is the
+/// most GPUs a query can get: the engine sizes the query against this list and the plan
 /// generator decides from its size whether to collect admission hints, so the two agree.
 [[nodiscard]] std::vector<int> admission_candidate_gpu_ids(duckdb::SiriusContext& runtime);
 
@@ -371,8 +370,9 @@ inline bool admission_estimate_needed(uint64_t bytes_per_gpu,
 [[nodiscard]] bool admission_estimate_needed(duckdb::ClientContext& context);
 
 /**
- * @brief The GPUs the query of @p plan is admitted with: a prefix of @p gpu_ids, its candidates
- * (admission_candidate_gpu_ids).
+ * @brief How many GPUs the query of @p plan is admitted with, as a prefix of @p gpu_ids, its
+ * candidates (admission_candidate_gpu_ids). The engine takes the length and lets
+ * `topology.gpu_placement` choose the GPUs.
  *
  * A non-zero `admission_bytes_per_gpu` narrows the candidates to the smallest count that keeps the
  * plan's estimated input bytes under it per GPU (gpu_count_for_bytes). The estimate reads each GPU

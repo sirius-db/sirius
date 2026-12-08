@@ -4,6 +4,7 @@ sirius:
   topology:
     gpu_ids: [0]
     gpus_per_query: 1
+    gpu_placement: least_loaded
   memory:
     gpu:
       usage_limit_fraction: 0.9

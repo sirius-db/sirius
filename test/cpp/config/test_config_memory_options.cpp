@@ -63,6 +63,7 @@ TEST_CASE("absent memory blocks take today's defaults", "[config][config_memory]
   auto const root = read("sirius: {}\n");
   REQUIRE(root.topology.gpus.get<std::size_t>() == 0);
   REQUIRE(root.topology.gpus_per_query.get() == 0);
+  REQUIRE(root.topology.gpu_placement.get() == sirius::planner::gpu_placement_policy::prefix);
 
   auto const& gpu = root.memory.gpu;
   REQUIRE(gpu.usage_limit.get<double>() == 0.95);

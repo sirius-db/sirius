@@ -53,6 +53,11 @@ namespace cucascade::memory {
 class memory_space;
 }  // namespace cucascade::memory
 
+namespace duckdb {
+class ClientContext;
+class SiriusContext;
+}  // namespace duckdb
+
 namespace sirius {
 struct expression_query_caches;
 }  // namespace sirius
@@ -138,9 +143,12 @@ class gpu_ingestible : public std::enable_shared_from_this<gpu_ingestible> {
   /// validate their backend witness: preflight does not authorize a new/reopened backend.
   virtual void preflight_for_query() {}
 
-  /// The GPUs the query is admitted to, given once before any task runs. State held for a
-  /// device outside them can be released.
-  virtual void set_admitted_gpus(std::span<int const> /*gpu_ids*/) {}
+  /// Prepare scan state for the admitted devices on the query thread, before any task runs.
+  virtual void set_admitted_gpus(duckdb::ClientContext&,
+                                 duckdb::SiriusContext&,
+                                 std::span<int const>)
+  {
+  }
 
   /// Complete any metadata preparation deferred out of the constructor. Idempotent; throws on
   /// failure. Called by the scan manager before it builds a disk-reading split_provider.

@@ -15,13 +15,18 @@
  */
 
 #include "io/path_utils.hpp"
+#include "memory/runtime_stream_pool.hpp"
+#include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/scan/iceberg_dv_preparation.hpp"
 #include "op/scan/positional_visibility.hpp"
 #include "op/scan/puffin_reader.hpp"
 #include "op/scan/shared_materializer.hpp"
 #include "sirius/exception.hpp"
+#include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
+
+#include <rmm/cuda_device.hpp>
 
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/io/io_errors.hpp>
@@ -34,6 +39,7 @@
 #include <transparent/read_view_registry.hpp>
 #include <transparent/replay_admission.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <numeric>
 #include <span>
@@ -46,6 +52,56 @@
 #include <vector>
 
 namespace sirius::op::scan {
+
+void iceberg_ingestible_table_info::load_equality_deletes(duckdb::ClientContext& context,
+                                                          duckdb::SiriusContext& runtime,
+                                                          iceberg_delete_discovery const& discovery,
+                                                          std::span<int const> gpu_ids)
+{
+  auto& scan_manager = runtime.get_scan_manager();
+  if (gpu_ids.empty()) {
+    throw duckdb::NotImplementedException(
+      "iceberg_scan with equality deletes builds its delete tables on a GPU, but none is "
+      "configured");
+  }
+  // A remote delete file opens with the configuration this statement planned for it. A context
+  // built for a configuration its path has since left belongs to this load, so keep one each.
+  // The load may be the last reader of the others, and an execution need not follow it: once
+  // they are let go, on a return or an error, the idle contexts beyond the bound are dropped.
+  struct planned_contexts {
+    sirius::scan_manager::sirius_scan_manager& manager;
+    std::unordered_map<std::uint64_t, std::shared_ptr<cucascade::io::ioctx>> by_config;
+    ~planned_contexts()
+    {
+      by_config.clear();
+      manager.idle_rest_sweeper()->sweep();
+    }
+  } planned_ioctxs{scan_manager, {}};
+  auto const remote_ioctx = [&](std::string const& path) -> std::shared_ptr<cucascade::io::ioctx> {
+    auto const planned = s3_configs.find(path);
+    if (planned == s3_configs.end()) { return nullptr; }
+    auto& io_ctx = planned_ioctxs.by_config[planned->second.id];
+    if (!io_ctx) { io_ctx = scan_manager.io_ctx_for(path, &planned->second); }
+    return io_ctx;
+  };
+  std::vector<sirius::memory::runtime_stream_pool::lease> streams;
+  std::vector<equality_build_resources> resources;
+  streams.reserve(gpu_ids.size());
+  resources.reserve(gpu_ids.size());
+  // One space per device: a batch looks its tables up by device, so a device configured with
+  // several spaces would hold copies that are never probed.
+  for (auto const device_id : gpu_ids) {
+    auto const* space =
+      runtime.get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, device_id);
+    rmm::cuda_device_id const device{device_id};
+    rmm::cuda_set_device_raii device_guard{device};
+    streams.push_back(sirius::memory::runtime_stream_pool::acquire(*space));
+    resources.push_back(
+      {device, streams.back().get(), space->get_default_allocator(), remote_ioctx, space});
+  }
+  delete_data = load_delete_payload(
+    context, table_path, scan_manager.shared_io_ctx(), discovery, std::move(resources));
+}
 
 std::shared_ptr<iceberg_gpu_ingestible> make_ingestible(
   std::unique_ptr<iceberg_ingestible_table_info> info)
@@ -60,7 +116,7 @@ iceberg_gpu_ingestible::iceberg_gpu_ingestible(std::unique_ptr<iceberg_ingestibl
   _table_path      = bind.table_path;
   _deferred        = bind.deferred;
   if (_deferred) {
-    if (bind.delete_sets || bind.delete_data)
+    if (bind.delete_sets || bind.delete_data || bind.pending_equality_deletes)
       throw sirius::internal_exception(
         "[iceberg_gpu_ingestible] deferred and eager delete inputs were supplied");
     if (!bind.partition_indices.empty())
@@ -70,6 +126,32 @@ iceberg_gpu_ingestible::iceberg_gpu_ingestible(std::unique_ptr<iceberg_ingestibl
         _table_path);
     return;
   }
+  if (!bind.pending_equality_deletes) initialize_delete_sets(bind);
+}
+
+void iceberg_gpu_ingestible::set_admitted_gpus(duckdb::ClientContext& context,
+                                               duckdb::SiriusContext& runtime,
+                                               std::span<int const> gpu_ids)
+{
+  auto& bind = static_cast<iceberg_ingestible_table_info&>(_core.table_info());
+  if (!bind.pending_equality_deletes) {
+    if (_equality_data) _equality_data->release_equality_replicas_outside(gpu_ids);
+    return;
+  }
+  duckdb::SiriusContext::InternalQueryGuard guard(context);
+  auto const started = std::chrono::steady_clock::now();
+  bind.load_equality_deletes(context, runtime, *bind.pending_equality_deletes, gpu_ids);
+  initialize_delete_sets(bind);
+  bind.pending_equality_deletes.reset();
+  auto const elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now() - started)
+                         .count();
+  bind.read_views->record_delete_preparation(bind.contract_id, elapsed);
+  runtime.record_delete_preparation(elapsed);
+}
+
+void iceberg_gpu_ingestible::initialize_delete_sets(iceberg_ingestible_table_info const& bind)
+{
   if (bind.delete_sets && bind.delete_data) {
     throw sirius::internal_exception(
       "[iceberg_gpu_ingestible] both legacy and per-file delete inputs were supplied");
@@ -394,7 +476,7 @@ bool iceberg_ingestible_table_info::allows_cached_rows() const
   // Parquet pin has only physical positions, so require a future semantic
   // certificate before allowing either form to use it.
   if (physical_schema || field_mapping_requirements) return false;
-  if (deferred || (delete_data && !delete_data->empty())) return false;
+  if (pending_equality_deletes || deferred || (delete_data && !delete_data->empty())) return false;
   if (delete_sets)
     for (auto const& entry : *delete_sets)
       if (!entry.second || !entry.second->positions.empty()) return false;
@@ -405,6 +487,7 @@ gpu_ingestible::metadata_scan_task_t iceberg_gpu_ingestible::next_split_provider
   io::ioctx_resolver resolve)
 {
   if (_deferred) throw std::logic_error("deferred DV work requires an owning claim");
+  if (!_delete_sets) throw std::logic_error("Iceberg delete sets must be prepared before scanning");
   auto work = _core.next_split_provider(std::move(resolve));
   if (!work) return {};
   return [work = std::move(work), sets = _delete_sets, plan = &_core.plan()](

@@ -4,6 +4,8 @@
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "op/sirius_physical_parquet_sink.hpp"
 #include "output/parquet_writer.hpp"
+#include "planner/gpu_placement_policy.hpp"
+#include "query_id.hpp"
 #include "sirius/exception.hpp"
 #include "utils/gpu_execution_fixture.hpp"
 
@@ -27,11 +29,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace {
 struct export_directory {
@@ -47,6 +51,29 @@ struct export_directory {
 };
 std::string quote(std::filesystem::path const& path) { return "'" + path.string() + "'"; }
 constexpr auto empty_nested_query = "SELECT ar FROM export_empty_nested";
+
+/// An RMM resource that counts and refuses every allocation. A test makes it the resource of a
+/// GPU its export must not touch, after runtime initialization, which may probe every visible GPU.
+struct refusing_resource {
+  std::atomic<std::size_t> allocations{0};
+  rmm::mr::callback_memory_resource resource
+  {
+#if RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12)
+    [](::cuda::stream_ref, std::size_t, std::size_t, void* arg) -> void* {
+#else
+    [](std::size_t, ::cuda::stream_ref, void* arg) -> void* {
+#endif
+      ++*static_cast<std::atomic<std::size_t>*>(arg);
+      throw std::logic_error("Empty export allocated on an excluded GPU");
+    },
+#if RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12)
+      [](::cuda::stream_ref, void*, std::size_t, std::size_t, void*) {},
+#else
+      [](void*, std::size_t, ::cuda::stream_ref, void*) {},
+#endif
+      &allocations
+  };
+};
 }  // namespace
 
 TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
@@ -1315,30 +1342,12 @@ TEST_CASE("Empty nested COPY avoids an excluded ambient GPU and restores the cal
   run_ok("CHECKPOINT");
   REQUIRE(rmm::get_current_cuda_device() == rmm::cuda_device_id{0});
 
-  // Install only after runtime initialization, which may probe every visible GPU.
   // Any RMM allocation on excluded GPU0 during export is a regression.
-  std::atomic<std::size_t> excluded_allocations{0};
-  rmm::mr::callback_memory_resource reject_excluded
-  {
-#if RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12)
-    [](::cuda::stream_ref, std::size_t, std::size_t, void* arg) -> void* {
-#else
-    [](std::size_t, ::cuda::stream_ref, void* arg) -> void* {
-#endif
-      ++*static_cast<std::atomic<std::size_t>*>(arg);
-      throw std::logic_error("Empty export allocated on excluded GPU0");
-    },
-#if RMM_VERSION_MAJOR > 26 || (RMM_VERSION_MAJOR == 26 && RMM_VERSION_MINOR >= 12)
-      [](::cuda::stream_ref, void*, std::size_t, std::size_t, void*) {},
-#else
-      [](void*, std::size_t, ::cuda::stream_ref, void*) {},
-#endif
-      &excluded_allocations
-  };
+  refusing_resource excluded;
   auto previous =
     rmm::mr::set_per_device_resource(rmm::cuda_device_id{0},
                                      ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
-                                       rmm::device_async_resource_ref{reject_excluded}});
+                                       rmm::device_async_resource_ref{excluded.resource}});
   absl::Cleanup restore_resource = [&] {
     rmm::mr::set_per_device_resource(rmm::cuda_device_id{0}, std::move(previous));
   };
@@ -1349,7 +1358,7 @@ TEST_CASE("Empty nested COPY avoids an excluded ambient GPU and restores the cal
   if (exported->HasError()) UNSCOPED_INFO(exported->GetError());
   REQUIRE_FALSE(exported->HasError());
   REQUIRE(exported->Collection().GetRows().GetValue(0, 0).ToString() == "0");
-  REQUIRE(excluded_allocations.load() == 0);
+  REQUIRE(excluded.allocations.load() == 0);
   REQUIRE(rmm::get_current_cuda_device() == rmm::cuda_device_id{0});
   run_ok("SET gpu_execution=false");
   auto schema =
@@ -1367,8 +1376,90 @@ TEST_CASE("Empty nested COPY avoids an excluded ambient GPU and restores the cal
   sirius::output::parquet_export_spec spec;
   spec.fields = {list};
   REQUIRE_THROWS(sirius::output::write_empty_parquet(spec, root.path / "missing/part.parquet", 1));
-  REQUIRE(excluded_allocations.load() == 0);
+  REQUIRE(excluded.allocations.load() == 0);
   REQUIRE(rmm::get_current_cuda_device() == rmm::cuda_device_id{0});
+}
+
+TEST_CASE("Empty nested COPY is finalized on the GPU its query was admitted to",
+          "[parquet_export_gpu][multi_gpu][isolated_context][parquet_empty_device]")
+{
+  if (!sirius::test::has_gpus(2)) SKIP("Requires two visible GPUs");
+  rmm::cuda_set_device_raii const caller_guard{rmm::cuda_device_id{0}};
+  export_directory root;
+  auto config_path = root.path / "least-loaded.yaml";
+  {
+    std::ofstream config(config_path);
+    config << R"(sirius:
+  topology:
+    num_gpus: 2
+    gpus_per_query: 1
+    gpu_placement: least_loaded
+  memory:
+    gpu:
+      usage_limit_fraction: 0.2
+    host:
+      capacity_bytes: 32000000000
+      initial_number_pools: 2
+      pool_size: 128
+      block_size: 1048576
+)";
+  }
+  auto db = sirius::test::open_sirius_db((root.path / "placed.db").c_str(), config_path);
+  duckdb::Connection con(*db);
+  auto run_ok = [&](std::string const& sql) {
+    auto result = con.Query(sql);
+    if (result->HasError()) UNSCOPED_INFO(result->GetError());
+    REQUIRE_FALSE(result->HasError());
+  };
+  auto runtime = sirius::test::get_registered_sirius_context(con);
+  auto spaces =
+    runtime->get_memory_manager().get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  REQUIRE(spaces.size() == 2);
+  // The runtime's first GPU: where the empty file was written whichever GPUs the query held.
+  REQUIRE(spaces.front()->get_device_id() == 0);
+  run_ok("SET gpu_execution=false");
+  run_ok("CREATE TABLE export_empty_nested(ar INTEGER[1])");
+  run_ok("CHECKPOINT");
+
+  // Another query holds GPU0: registered with the task creator, never run. With one GPU per
+  // query, `least_loaded` placement admits the export to GPU1 alone.
+  auto& creator     = runtime->get_task_creator();
+  auto const holder = sirius::make_query_id(std::numeric_limits<std::uint32_t>::max());
+  creator.register_query(holder, runtime->get_telemetry_context());
+  absl::Cleanup release_holder = [&] { creator.reset(holder); };
+  REQUIRE(
+    creator.admit_gpus(
+      holder, std::vector<int>{0, 1}, 1, sirius::planner::gpu_placement_policy::least_loaded) ==
+    std::vector<int>{0});
+
+  // Any RMM allocation on GPU0 during export is a regression.
+  refusing_resource excluded;
+  auto previous =
+    rmm::mr::set_per_device_resource(rmm::cuda_device_id{0},
+                                     ::cuda::mr::any_resource<::cuda::mr::device_accessible>{
+                                       rmm::device_async_resource_ref{excluded.resource}});
+  absl::Cleanup restore_resource = [&] {
+    rmm::mr::set_per_device_resource(rmm::cuda_device_id{0}, std::move(previous));
+  };
+  run_ok("SET gpu_execution=true");
+  run_ok("SET enable_duckdb_fallback=false");
+  auto const before = sirius::test::get_transparent_execution_stats(con);
+  auto exported     = con.Query("COPY (" + std::string(empty_nested_query) + ") TO " +
+                            quote(root.path / "out") + " (FORMAT PARQUET, PER_THREAD_OUTPUT true)");
+  if (exported->HasError()) UNSCOPED_INFO(exported->GetError());
+  REQUIRE_FALSE(exported->HasError());
+  REQUIRE(exported->Collection().GetRows().GetValue(0, 0).ToString() == "0");
+  auto const after = sirius::test::get_transparent_execution_stats(con);
+  REQUIRE(after.executions == before.executions + 1);
+  REQUIRE(after.fallbacks == before.fallbacks);
+  REQUIRE(after.runtime_fallbacks == before.runtime_fallbacks);
+  REQUIRE(excluded.allocations.load() == 0);
+  REQUIRE(rmm::get_current_cuda_device() == rmm::cuda_device_id{0});
+  run_ok("SET gpu_execution=false");
+  auto schema =
+    con.Query("DESCRIBE SELECT * FROM read_parquet(" + quote(root.path / "out/*.parquet") + ")");
+  REQUIRE_FALSE(schema->HasError());
+  REQUIRE(schema->RowCount() == 1);
 }
 
 TEST_CASE("Parquet execute requires delivery metadata before creating output",

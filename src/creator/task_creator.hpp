@@ -32,6 +32,7 @@
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/sirius_pipeline.hpp"
+#include "planner/gpu_placement_policy.hpp"
 #include "query_id.hpp"
 
 #include <blockingconcurrentqueue.h>
@@ -40,10 +41,13 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -146,19 +150,25 @@ class task_creator {
   task_creator(task_creator&&)                 = delete;
   task_creator& operator=(task_creator&&)      = delete;
 
-  /// \brief Narrow @p query_id to a GPU subset. Called once per query by
-  /// sirius_engine::initialize_internal, before prepare_for_query() runs for that query.
-  /// Written into that query's own state (see query_task_global_state::active_gpu_ids)
+  /// \brief Admit @p query_id to @p count of the GPUs in @p fleet (ascending, no duplicates) and
+  /// return them. Called once per query by sirius_engine::initialize_internal, before
+  /// prepare_for_query() runs for that query. The set is written into that query's own state
+  /// (see query_task_global_state::active_gpu_ids), with the size of @p fleet as the number of
+  /// GPUs before narrowing.
   ///
-  /// @param full_count how many GPUs existed before narrowing. Passed in rather than inferred
-  /// so it and @p ids are cut from the same list.
+  /// @p policy picks the members (planner::select_gpus). A GPU's load is the number of other
+  /// queries admitted to it whose state is still registered here, so a query stops counting when
+  /// reset() drops it. The choice and the record are one step: two queries admitted at once see
+  /// each other. The load and the NUMA nodes are read only when the set depends on them
+  /// (planner::placement_reads_load): not under `prefix` placement, nor for the whole fleet.
   ///
-  /// No-op when @p query_id has no state yet: sirius_engine::initialize() is a
+  /// Records nothing when @p query_id has no state yet: sirius_engine::initialize() is a
   /// standalone entry point some tests use to build/inspect a plan without opening a real
   /// execution window.
-  void set_active_gpu_ids(sirius::query_id_t query_id,
-                          std::vector<int> ids,
-                          std::size_t full_count);
+  [[nodiscard]] std::vector<int> admit_gpus(sirius::query_id_t query_id,
+                                            std::span<int const> fleet,
+                                            std::size_t count,
+                                            sirius::planner::gpu_placement_policy policy);
 
   /// \brief The GPU subset @p query_id was admitted onto, or empty if unknown / never narrowed.
   [[nodiscard]] std::vector<int> get_active_gpu_ids(sirius::query_id_t query_id) const;
@@ -380,10 +390,17 @@ class task_creator {
     //! scope but no task). Same handler every pipeline's global state carries.
     std::shared_ptr<pipeline::completion_handler> completion_handler;
 
-    //! This query's admitted GPU subset (sorted, deduped), set once by set_active_gpu_ids() before
+    //! This query's admitted GPU subset (sorted, deduped), set once by admit_gpus() before
     //! prepare_for_query() runs and never mutated after.
     std::vector<int> active_gpu_ids;
     std::size_t full_gpu_count{0};
+    //! Points into _admission_clamps once this query has been admitted.
+    admission_clamp* clamp{nullptr};
+
+    [[nodiscard]] std::optional<int> confine_device(std::optional<int> preferred) const
+    {
+      return clamp ? clamp->confine(preferred, active_gpu_ids, full_gpu_count) : preferred;
+    }
 
     std::mutex lookahead_mutex;
     std::size_t index_of_next_lookahead{0};
@@ -406,9 +423,12 @@ class task_creator {
   // query's.
   exec::multi_index_priority_queue<task_creation_request> _task_creation_queue;
 
+  //! One round-robin counter per sorted GPU set, retained across queries. Admission looks it up
+  //! under _global_state_mutex. Map entries stay at stable addresses for the creator's lifetime.
+  std::map<std::vector<int>, admission_clamp> _admission_clamps;
   //! One entry per in-flight query. Guarded by _global_state_mutex.
   std::map<sirius::query_id_t, std::shared_ptr<query_task_global_state>> _query_task_global_states;
-  mutable std::mutex _global_state_mutex;  // Protect concurrent access to _query_task_global_states
+  mutable std::mutex _global_state_mutex;
   //! Serializes pool/manager-thread lifecycle (start_thread_pool / stop_thread_pool / stop) and
   //! guards _bounded_pool/_manager_thread. Deliberately separate from _global_state_mutex:
   //! do_stop_thread_pool() joins _manager_thread while holding this lock, and manager_loop()
@@ -436,10 +456,6 @@ class task_creator {
   sirius::memory::numa_affinity _numa_affinity;
   /// Keeps tasks with GPU-resident input on the query's admitted GPUs.
   sirius::memory::resident_gpu_placement _resident_placement;
-  /// Its counter is separate from NUMA affinity. A task can take a NUMA pick and then be
-  /// clamped, so sharing one counter advances it twice per task: against an even subset size
-  /// the stride never changes parity and every clamped task lands on the same GPU.
-  admission_clamp _admission_clamp;
 };
 
 }  // namespace sirius::creator
