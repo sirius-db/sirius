@@ -475,6 +475,23 @@ TEST_CASE_METHOD(MeldUnitsFixture,
 }
 
 TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld matches LIKE against multi-byte characters as DuckDB does",
+                 "[meld_units][integration]")
+{
+  create_edge_table(*this);
+  // So the patterns reach Meld, where a scan would take them in its own place.
+  sirius::test::disabled_optimizers_guard no_pushdown(*con, "filter_pushdown");
+  compare_in_meld("SELECT count(*) FROM edge WHERE s LIKE 'a%é'");
+  compare_in_meld("SELECT count(*) FROM edge WHERE s LIKE 'x日%'");
+  compare_in_meld("SELECT count(*) FROM edge WHERE s LIKE '%本'");
+  compare_in_meld("SELECT count(*) FROM edge WHERE s LIKE '%日%'");
+  compare_in_meld("SELECT count(*) FROM edge WHERE s LIKE 'a_'");
+  compare_in_meld("SELECT count(*) FROM edge WHERE s LIKE '_日%'");
+  compare_in_meld("SELECT count(*) FROM edge WHERE s LIKE '%_本'");
+  compare_in_meld("SELECT count(*) FROM edge WHERE s NOT LIKE '_%'");
+}
+
+TEST_CASE_METHOD(MeldUnitsFixture,
                  "Meld takes a substring from a start of zero or below, and of a negative length, "
                  "as DuckDB does",
                  "[meld_units][integration]")
