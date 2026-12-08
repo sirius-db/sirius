@@ -130,9 +130,9 @@ class fabric {
     return std::numeric_limits<std::size_t>::max();
   }
 
-  /// Where write @p id stands; done or failed forgets it. The send-ring bytes may be reused
-  /// once it is done. A fabric may send the write's notification from here, so the peer hears of
-  /// a write only if its writer asks until it has ended.
+  /// Returns the status of write @p id and forgets it on done or failed. Once done, the
+  /// send-ring bytes may be reused. For a TCP lane the network write can still be in flight.
+  /// Same-host staging sends the peer's notification when this call observes the copy complete.
   [[nodiscard]] virtual write_status status(std::uint64_t id) = 0;
 
   /// Sends @p peer a notification with no data. Notifications and writes may arrive in any order.

@@ -574,8 +574,7 @@ struct transport::engine {
 
   // ---- both ----------------------------------------------------------------------------------
 
-  /// Tells every peer that this transport failed, so none waits for it. A peer that cannot be
-  /// told is logged.
+  /// Tries to notify every peer of the failure and logs any error reported by the fabric.
   void notify_failure(std::string const& what)
   {
     for (worker_t peer = 0; peer < fab.world_size(); ++peer) {
@@ -939,9 +938,8 @@ void transport::run()
       SIRIUS_LOG_WARN("exchange: could not send worker {} an end or abort at shutdown", peer);
     }
   }
-  // Writes already posted end too: wait_sent() counted their batches as sent, so the worker may be
-  // shutting down because its query is over, and a host-staged write reaches its peer only when
-  // status() sees its copy done.
+  // wait_sent() can return before the final same-host copy completes. Polling its status
+  // sends the notification that tells the peer to read its mirror.
   constexpr std::chrono::microseconds poll_interval{20};
   auto const deadline = clock::now() + e.opts.stop_timeout;
   std::string what    = "unknown error";
@@ -963,8 +961,8 @@ void transport::run()
     what = ex.what();
   } catch (...) {
   }
-  // A peer may hold the end of a stream whose batch will not come now. Told of the failure, it
-  // fails at once and does not wait out its stall timeout.
+  // A peer may already have an end promising the missing batch. If the error reaches it,
+  // it can fail before its stall timeout.
   SIRIUS_LOG_WARN("exchange: writes to peers did not end at shutdown: {}", what);
   e.notify_failure(what);
 }
