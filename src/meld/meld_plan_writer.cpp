@@ -273,16 +273,18 @@ class plan_builder {
     return key;
   }
 
-  /// A call of the function @p key names, strict in @p args. @p enum_argument, where there is
-  /// one, is the choice the function takes before them.
+  /// A call of the function @p key names, strict in @p args, and NULL-able where one of them is
+  /// or where @p answers_null says it answers NULL of non-NULL ones. @p enum_argument, where
+  /// there is one, is the choice the function takes before them.
   value call(char const* urn,
              std::string const& key,
              std::vector<value> const& args,
              sirius::logical_type result_type,
-             char const* enum_argument = nullptr)
+             char const* enum_argument = nullptr,
+             bool answers_null         = false)
   {
     auto callee   = declare(urn, key);
-    bool nullable = false;
+    bool nullable = answers_null;
     for (auto const& arg : args) {
       nullable |= arg.nullable();
     }
@@ -649,7 +651,8 @@ class plan_builder {
           if (args.size() != 1 || args[0].type.id() != type_id::DATE) {
             refuse("Meld takes the year of a date only");
           }
-          return call(datetime_urn, "extract:req_date", args, fn.return_type(), "YEAR");
+          // The year of an infinite date is NULL.
+          return call(datetime_urn, "extract:req_date", args, fn.return_type(), "YEAR", true);
       }
     }
 

@@ -487,3 +487,17 @@ TEST_CASE_METHOD(MeldUnitsFixture,
   compare_in_meld("SELECT substring(s, 3, 2) k, count(*) FROM edge GROUP BY k");
   compare_in_meld("SELECT count(*) FROM edge WHERE substring(s, 0, 2) = 'a'");
 }
+
+TEST_CASE_METHOD(MeldUnitsFixture,
+                 "Meld answers NULL for the year of an infinite date, as DuckDB does",
+                 "[meld_units][integration]")
+{
+  create_edge_table(*this);
+  // So the filters reach Meld, where a scan would take them in its own place.
+  sirius::test::disabled_optimizers_guard no_pushdown(*con, "filter_pushdown");
+  compare_in_meld("SELECT year(dt) k, count(*) FROM edge GROUP BY k");
+  compare_in_meld("SELECT count(*) FROM edge WHERE year(dt) > 1990");
+  compare_in_meld("SELECT count(year(dt)), min(year(dt)), max(year(dt)) FROM edge");
+  compare_in_meld("SELECT count(*) FROM edge WHERE dt < 'infinity'::DATE");
+  compare_in_meld("SELECT count(*) FROM edge WHERE dt > '-infinity'::DATE");
+}

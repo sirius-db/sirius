@@ -168,7 +168,7 @@ option(SIRIUS_ENABLE_MELD_UNITS "Run pipelines through Meld's execution units"
        OFF)
 # The Meld commit Sirius is built and tested against. A checkout that does not
 # contain it is refused; a later one is built with a warning.
-set(SIRIUS_MELD_COMMIT 69f6f0f4b571809717677fdb02590732671da44b)
+set(SIRIUS_MELD_COMMIT fedffb4de42c529d5a3272c8130c5b50d4679d26)
 option(SIRIUS_MELD_COMMIT_CHECK
        "Refuse a Meld checkout that does not contain SIRIUS_MELD_COMMIT" ON)
 if(SIRIUS_ENABLE_MELD_UNITS)
