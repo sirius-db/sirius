@@ -42,12 +42,17 @@ jobs:
     name: SDK-on (Linux x64, CUDA 13)
     # Use the same runner pools and approval policy as the regular Test workflow.
     # Building and running here keeps the configured module and fixture paths valid.
-    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'pr-gpu-2xt4' || 'gpu-2xt4' }}"]
+    runs-on: [self-hosted, ubuntu-24.04, "${{ github.event_name == 'pull_request' && 'pr-gpu-t4' || 'gpu-t4' }}"]
     timeout-minutes: 180
     env:
       PAIMON_REVISION: 9520864cb8b222a671eda24cf6c56b48231d63e5
       SIRIUS_TEST_SINGLE_GPU: "1"
       GIT_LFS_SKIP_SMUDGE: "1"
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: sccache
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +87,22 @@ jobs:
             printf 'Paimon %s\n' "$PAIMON_REVISION"
             "$CXX" --version
           } | tee "$REPORT_DIR/build-revisions.txt"
+
+      - name: Configure sccache backend
+        run: |
+          if [[ -n "${SCCACHE_BUCKET:-}" ]]; then
+            echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          fi
+          echo "SCCACHE_S3_KEY_PREFIX=sirius" >> "$GITHUB_ENV"
+          # The SDK source and both build directories get a fresh path for each job.
+          echo "SCCACHE_BASEDIRS=${SCCACHE_BASEDIRS:+$SCCACHE_BASEDIRS:}$PAIMON_CI_ROOT" >> "$GITHUB_ENV"
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        id: sccache
+        with:
+          version: v0.20.1
 
       - name: Build and install the stock Paimon SDK
         run: |
@@ -122,7 +143,7 @@ jobs:
             "$sdk_build/arrow_ep-install/include/arrow/c/abi.h" | tee "$REPORT_DIR/sdk.sha256"
           echo "LD_LIBRARY_PATH=$sdk_prefix/lib:$CONDA_PREFIX/lib:$CONDA_PREFIX/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - name: Build and run Paimon-enabled Sirius tests
+      - name: Build Paimon-enabled Sirius tests
         run: |
           sirius_build="$PAIMON_CI_ROOT/sirius-build"
           sdk_lib="$PAIMON_CI_ROOT/install/lib"
@@ -136,7 +157,11 @@ jobs:
           grep -Fx 'CMAKE_CUDA_ARCHITECTURES:STRING=75' "$sirius_build/CMakeCache.txt" \
             | tee -a "$REPORT_DIR/build-revisions.txt"
           cmake --build "$sirius_build" --target sirius_unittest 2>&1 | tee "$REPORT_DIR/sirius-build.log"
-          executable="$sirius_build/test/cpp/sirius_unittest"
+
+      - name: Run Paimon-enabled Sirius tests
+        run: |
+          executable="$PAIMON_CI_ROOT/sirius-build/test/cpp/sirius_unittest"
+          sdk_lib="$PAIMON_CI_ROOT/install/lib"
           ldd "$executable" > "$REPORT_DIR/sirius-loader.txt"
           awk -v expected="$sdk_lib/libpaimon.so" '
             $1 == "libpaimon.so" && $3 == expected { found = 1 }
@@ -146,6 +171,10 @@ jobs:
           sha256sum "$executable" | tee "$REPORT_DIR/sirius.sha256"
           python test/scripts/run_paimon_sdk_tests.py "$executable" "$REPORT_DIR/cases"
           sha256sum --check "$REPORT_DIR/sdk.sha256" "$REPORT_DIR/sirius.sha256"
+
+      - name: Record sccache statistics
+        if: always() && steps.sccache.outcome == 'success'
+        run: sccache --show-stats | tee "$REPORT_DIR/sccache-stats.txt"
 
       - name: Upload verification evidence
         if: always()
