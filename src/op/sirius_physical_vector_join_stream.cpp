@@ -778,7 +778,7 @@ void copy_earlier_keys(cudf::column_view const& keys,
 }
 
 /// Whether the GEMM-ranked kernels replace cuVS where they can; SIRIUS_VSS_GEMM_TOPK=0 is the
-/// A/B switch back to cuVS for both the top-k and the threshold searches.
+/// A/B switch back to cuVS for the threshold searches.
 bool gemm_search_enabled()
 {
   static bool const enabled = [] {
@@ -797,11 +797,10 @@ bool scan_bounded_enabled()
   return v == nullptr || std::string_view{v} != "0";
 }
 
-/// Probe rows below which the exhaustive fold keeps cuVS (the per-slice searches of the clustered
-/// path always use the GEMM form: cuVS there also syncs the device per call). The GEMM search
-/// rewrites the corpus chunk into its prepared layout on every call, which a GEMM over hundreds of
-/// queries amortizes and a handful does not: on Vec-H (1024-d, 2.4M rows) one-query searches ran
-/// 10-30 ms slower through it, and on SIFT1M it wins from ~1k probes.
+/// Probe rows below which the exhaustive threshold search keeps cuVS. The GEMM search rewrites
+/// the corpus chunk into its prepared layout on every call, which a GEMM over hundreds of queries
+/// amortizes and a handful does not: on Vec-H (1024-d, 2.4M rows) one-query searches ran 10-30 ms
+/// slower through it, and on SIFT1M it wins from ~1k probes.
 constexpr std::int64_t kGemmMinProbeRows = 512;
 
 vss::threshold_join_result threshold_search(raft::device_resources const& res,
@@ -3629,14 +3628,8 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
                 search_metric == cuvs::distance::DistanceType::L2SqrtExpanded && !bounded,
                 mr);
             }
-            return gemm_search_enabled() && vss::gemm_search_supports(search_metric)
-                     ? vss::gemm_topk(res, slice_view, queries_view, k_eff, search_metric, mr)
-                     : vss::brute_force_knn_untrimmed(
-                         res,
-                         vss::brute_force_build(res, slice_view, search_metric),
-                         queries_view,
-                         k_eff,
-                         mr);
+            return vss::brute_force_knn(
+              res, vss::brute_force_build(res, slice_view, search_metric), queries_view, k_eff, mr);
           }();
 
           // Over a scanned corpus this sweep only sets each row's bound, the largest of its k
@@ -3935,19 +3928,15 @@ std::unique_ptr<operator_data> sirius_physical_vector_join_stream::execute(
 
       auto const k_eff = std::min<std::int64_t>(k_join, batch_rows);
 
-      // Expanded L2 and cosine go through the GEMM-ranked search; the unexpanded `exact` mode keeps
-      // cuVS.
+      // cuVS holds one score tile, at most 512 MiB, and the chunk's norms.
       if (_corpus->is_streaming()) {
+        constexpr std::size_t kCuvsTileBytes = std::size_t{512} << 20;
         ensure_device_headroom(
           _sirius_ctx,
           *mem_space,
-          vss::gemm_search_tile_bytes() + static_cast<std::size_t>(batch_rows) *
-                                            static_cast<std::size_t>(dim + 4) * sizeof(float));
+          kCuvsTileBytes + static_cast<std::size_t>(batch_rows) * sizeof(float));
       }
-      auto knn =
-        gemm_search_enabled() && vss::gemm_search_supports(metric) && n_left >= kGemmMinProbeRows
-          ? vss::gemm_topk(res, dataset, queries, k_eff, metric, mr)
-          : vss::brute_force_knn(res, dataset, queries, k_eff, metric, mr);
+      auto knn = vss::brute_force_knn(res, dataset, queries, k_eff, metric, mr);
 
       // The search above is issued, not finished. Staging the next chunk now runs its H2D
       // while the GPU works on this one; the host blocks inside the converter, the device
@@ -4193,13 +4182,15 @@ std::size_t sirius_physical_vector_join_stream::estimate_for_rows(std::size_t n_
     staged_chunk += n_left * static_cast<std::size_t>(_request.dim) * sizeof(float);
   }
 
-  // The GEMM-ranked search holds its score tile, the prepared corpus chunk ([rows x d+pad]) and
-  // the prepared probe chunk at once, and a threshold search its edge buffer (1M edges to start).
-  // Left out, a task under a small pool reserved a fraction of what it used, ran out mid-fold
-  // and was restarted from its first chunk, over and over.
+  // A search holds its score tile and the corpus chunk's and probe's norms; the GEMM threshold
+  // search instead holds both prepared for its GEMM ([rows x d+pad]), and its edge buffer (1M
+  // edges to start). Left out, a task under a small pool reserved a fraction of what it used, ran
+  // out mid-fold and was restarted from its first chunk, over and over.
   std::size_t gemm_scratch = 0;
   if (gemm_search_enabled()) {
-    auto const row_bytes       = static_cast<std::size_t>(_request.dim + 4) * sizeof(float);
+    auto const row_bytes       = _request.mode == vss::vector_join_mode::threshold
+                                   ? static_cast<std::size_t>(_request.dim + 4) * sizeof(float)
+                                   : sizeof(float);
     std::size_t max_chunk_rows = 0;
     for (std::size_t i = 0; _corpus && i < _corpus->num_chunks(); ++i) {
       max_chunk_rows = std::max(max_chunk_rows, _corpus->chunk_rows(i));
