@@ -156,13 +156,21 @@ class prepare_oom_input : public sirius::op::operator_data {
  public:
   /// With @p host_staging the shortage is of the pinned HOST memory a cross-GPU copy stages
   /// through, not of the task's GPU memory.
-  explicit prepare_oom_input(bool host_staging = false) : host_staging_(host_staging) {}
+  explicit prepare_oom_input(bool host_staging = false, bool exact_processing = false)
+    : host_staging_(host_staging), exact_processing_(exact_processing)
+  {
+  }
 
   [[nodiscard]] sirius::op::operator_data_type get_type() const override
   {
     return sirius::op::operator_data_type::BASE;
   }
   [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override { return 64; }
+  [[nodiscard]] std::optional<std::size_t> processing_peak_memory_estimate(
+    const ::cucascade::memory::memory_space*) const override
+  {
+    return exact_processing_ ? std::optional<std::size_t>{128} : std::nullopt;
+  }
 
   void prepare_for_processing(const ::cucascade::memory::memory_space*, ::cuda::stream_ref) override
   {
@@ -174,6 +182,7 @@ class prepare_oom_input : public sirius::op::operator_data {
 
  private:
   bool host_staging_;
+  bool exact_processing_;
 };
 
 // Minimal idata_representation stub that reports different compressed vs uncompressed
@@ -1532,8 +1541,9 @@ TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing th
     WARN("Skipping test — no GPU available");
     return;
   }
-  auto const host_staging = GENERATE(true, false);
-  CAPTURE(host_staging);
+  auto const host_staging     = GENERATE(true, false);
+  auto const exact_processing = GENERATE(true, false);
+  CAPTURE(host_staging, exact_processing);
 
   constexpr std::size_t kReservationSize = 1ULL * 1024 * 1024;
 
@@ -1541,7 +1551,7 @@ TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing th
   auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
     ctx.pipeline, sirius::test::make_test_telemetry_context());
   auto* const global    = global_state.get();
-  auto input            = std::make_unique<prepare_oom_input>(host_staging);
+  auto input            = std::make_unique<prepare_oom_input>(host_staging, exact_processing);
   auto* const installed = input.get();
   auto state = std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(input));
   auto* const local = state.get();
@@ -1551,7 +1561,8 @@ TEST_CASE("gpu_pipeline_task prepare HOST staging OOM retries without growing th
     std::move(state),
     std::move(global_state));
 
-  auto info        = task->get_estimated_reservation_size_info(f.gpu_space);
+  auto info = task->get_estimated_reservation_size_info(f.gpu_space);
+  REQUIRE(info.exact_processing_estimate == exact_processing);
   auto reservation = f.manager->request_reservation(
     cucascade::memory::any_memory_space_in_tier{cucascade::memory::Tier::GPU}, kReservationSize);
   REQUIRE(reservation != nullptr);

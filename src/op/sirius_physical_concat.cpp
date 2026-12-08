@@ -26,6 +26,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/utilities.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
@@ -145,6 +146,7 @@ class column_concat_input final : public partitioned_operator_data {
 
   bool exclude_from_memory_history() const noexcept override { return true; }
   bool allow_compressed_spill() const noexcept override { return false; }
+  std::size_t get_retry_checkpoint_progress() const noexcept override { return _next_column; }
 
   std::optional<std::size_t> processing_peak_memory_estimate(
     memory_space const* target_space) const override;
@@ -336,10 +338,10 @@ std::optional<concat_layout> inspect_owned_concat_inputs(std::vector<batch_ptr> 
           spec.output.data > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
         return std::nullopt;
       }
-      spec.offset_type =
-        spec.output.data > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
-          ? cudf::type_id::INT64
-          : cudf::type_id::INT32;
+      auto const large_offsets =
+        spec.output.data >= static_cast<std::size_t>(cudf::strings::get_offset64_threshold());
+      if (large_offsets && !cudf::strings::is_large_strings_enabled()) { return std::nullopt; }
+      spec.offset_type    = large_offsets ? cudf::type_id::INT64 : cudf::type_id::INT32;
       spec.output.offsets = string_offset_bytes(layout.rows, spec.offset_type);
     }
     if (spec.null_count > 0) {
@@ -505,9 +507,9 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
     std::move(prefix.begin(), prefix.end(), std::back_inserter(output));
   }
 
-  for (; _next_column < column_count; ++_next_column) {
-    auto const current = _next_column - start;
-    auto const& spec   = _layout.columns[_next_column];
+  for (auto next = start; next < column_count; ++next) {
+    auto const current = next - start;
+    auto const& spec   = _layout.columns[next];
     std::unique_ptr<cudf::column> column;
     try {
       column = concatenate_column(spec, _layout.rows, sources, current, stream, allocator);
@@ -519,10 +521,11 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
         source.erase(source.begin(), source.begin() + current);
         suffix_checkpoints[b].install(owners[b], std::move(source));
       }
-      if (_next_column != 0) {
+      if (next != 0) {
         prefix_checkpoint.install(owners.back(), std::move(output));
         if (start == 0) { append_retry_batch(std::move(prefix_batch)); }
       }
+      _next_column = next;
       throw;
     }
     output.push_back(std::move(column));

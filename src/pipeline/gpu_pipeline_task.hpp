@@ -108,6 +108,8 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
     _retry_reservation_floor = std::max(_retry_reservation_floor, next_floor);
   }
 
+  void clear_retry_reservation_floor() noexcept { _retry_reservation_floor = 0; }
+
   void inherit_retry_reservation_floor(const gpu_pipeline_task_local_state& previous) noexcept
   {
     _retry_reservation_floor =

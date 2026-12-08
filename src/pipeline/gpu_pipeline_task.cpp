@@ -514,7 +514,8 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
   }
 
   for (size_t i = start_index; i < operators.size(); i++) {
-    auto& op = operators[i].get();
+    auto& op                       = operators[i].get();
+    auto const checkpoint_progress = operator_input_output_data->get_retry_checkpoint_progress();
     try {
       // TODO(dhruv9vats): include resident scan_operator_input batches in compute attribution.
       std::vector<uint64_t> batch_ids{};
@@ -591,8 +592,11 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       size_t reservation_bytes =
         _local_state->cast<gpu_pipeline_task_local_state>().get_reservation_bytes();
       auto const live_allocated_bytes = _allocator ? _allocator->get_allocated_bytes(stream) : 0;
-      if (!local_state.get_reservation_size_info()->exact_processing_estimate ||
-          !operator_input_output_data->processing_peak_memory_estimate()) {
+      if (local_state.get_reservation_size_info()->exact_processing_estimate &&
+          operator_input_output_data->get_retry_checkpoint_progress() > checkpoint_progress) {
+        // The next estimate covers the saved checkpoint's remaining work.
+        local_state.clear_retry_reservation_floor();
+      } else {
         local_state.update_retry_reservation_floor_after_oom(
           reservation_bytes, live_allocated_bytes, retry_requested_bytes);
       }
@@ -808,10 +812,8 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
       retry_requested_bytes = cc_oom->requested_bytes;
     }
     auto const live_allocated_bytes = allocator->get_allocated_bytes(stream);
-    if (!local_state.get_reservation_size_info()->exact_processing_estimate) {
-      local_state.update_retry_reservation_floor_after_oom(
-        reservation_bytes, live_allocated_bytes, retry_requested_bytes);
-    }
+    local_state.update_retry_reservation_floor_after_oom(
+      reservation_bytes, live_allocated_bytes, retry_requested_bytes);
     const auto& res_info      = local_state.get_reservation_size_info();
     auto bytes_to_materialize = res_info->bytes_to_materialize_input;
     auto input_basis          = res_info->input_basis;
@@ -1034,7 +1036,7 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   info.exclude_from_history       = exclude_from_history;
 
   if (processing_peak.has_value()) {
-    info.peak_memory_estimate = *processing_peak;
+    info.peak_memory_estimate      = *processing_peak;
     info.exact_processing_estimate = true;
   } else if (peak_opt.has_value()) {
     info.peak_memory_estimate = *peak_opt;

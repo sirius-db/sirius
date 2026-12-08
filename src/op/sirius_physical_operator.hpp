@@ -243,12 +243,19 @@ class operator_data {
   /// input materialization. Nullopt keeps the executor's history or per-operator estimate.
   [[nodiscard]] virtual std::optional<std::size_t> processing_peak_memory_estimate(
     const ::cucascade::memory::memory_space* = nullptr) const
-  { return std::nullopt; }
+  {
+    return std::nullopt;
+  }
 
   /// Optional target-specific estimate of GPU input materialization.
   [[nodiscard]] virtual std::optional<std::size_t> materialization_memory_estimate(
     const ::cucascade::memory::memory_space*) const
-  { return std::nullopt; }
+  {
+    return std::nullopt;
+  }
+
+  /// Progress saved in this input for retry. Read before compute and again after an OOM.
+  [[nodiscard]] virtual std::size_t get_retry_checkpoint_progress() const noexcept { return 0; }
 
   /**
    * @brief Record the GPU this data should be processed on.
@@ -423,7 +430,9 @@ class pipelineable_operator_data : public operator_data {
   /// Add spillable state for an operator retry. Only the running task may call this, after
   /// releasing all prepared locks. The next attempt acquires locks for the new batch as usual.
   void append_retry_batch(std::shared_ptr<::cucascade::data_batch> batch) const
-  { _data_batches.push_back(std::move(batch)); }
+  {
+    _data_batches.push_back(std::move(batch));
+  }
 
   /**
    * @brief Takes the row identity of @p source, whose batches this payload's batches replace
