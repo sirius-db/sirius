@@ -30,6 +30,7 @@ foreach(repository . sirius-duckdb/duckdb cucascade substrait)
         cmake
         include
         licenses
+        sirius-duckdb/src/profiler
         src
         rust)
   endif()
