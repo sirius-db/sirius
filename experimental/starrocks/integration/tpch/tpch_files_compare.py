@@ -5,10 +5,10 @@ usage: tpch_files_compare.py QUERY.sql DATA_ROOT RESULT.tsv [ORACLE_CACHE.json]
 """
 
 import json
-import math
 import os
 import re
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import duckdb
@@ -18,26 +18,9 @@ FILES_RE = re.compile(
 )
 
 
-def parquet_source(con: duckdb.DuckDBPyConnection, data_root: Path, table: str) -> str:
-    """Read parquet with DECIMAL columns cast to DOUBLE.
-
-    The CN lowers decimal arithmetic to FP64. The oracle has to do the same math,
-    or a correct join can still miss the compare on ratios.
-    """
-    path = data_root / table / "*.parquet"
-    described = con.execute(f"DESCRIBE SELECT * FROM read_parquet('{path}')").fetchall()
-    columns = []
-    for name, typ, *_rest in described:
-        if "DECIMAL" in str(typ).upper():
-            columns.append(f'CAST("{name}" AS DOUBLE) AS "{name}"')
-        else:
-            columns.append(f'"{name}"')
-    return f"(SELECT {', '.join(columns)} FROM read_parquet('{path}'))"
-
-
-def to_duckdb(sql: str, data_root: Path, con: duckdb.DuckDBPyConnection) -> str:
+def to_duckdb(sql: str, data_root: Path) -> str:
     def repl(match: re.Match[str]) -> str:
-        return parquet_source(con, data_root, match.group(1))
+        return f"read_parquet('{data_root / match.group(1) / '*.parquet'}')"
 
     return FILES_RE.sub(repl, sql)
 
@@ -58,15 +41,21 @@ def cell_equal(got: str, want) -> bool:
         text = want.isoformat()
         return got == text or got == text[:10]
     try:
-        have = float(got)
-        want_f = float(want)
-    except (TypeError, ValueError):
+        have = Decimal(got)
+        expected = Decimal(str(want))
+    except (InvalidOperation, ValueError):
         return str(got) == str(want)
-    # The CN lowers decimals to FP64. Group sums drift by a few 1e-3 versus DuckDB
-    # decimal (enough to swap two close ORDER BY keys). A wrong join moves keys, not
-    # just the last digits, so the row identity compare still fails.
-    scale = max(abs(want_f), 1.0)
-    return math.isclose(have, want_f, rel_tol=5e-3, abs_tol=5e-3 * scale)
+    # The FE's value has to be DuckDB's at the FE's scale: one unit of its last digit covers
+    # the rounding of a quotient or an average to that scale. Where DuckDB computed a double
+    # (AVG, a division), its own value is only good to about 1e-9.
+    exponent = have.as_tuple().exponent
+    tolerance = Decimal(1).scaleb(exponent) if isinstance(exponent, int) and exponent < 0 else Decimal(0)
+    if isinstance(want, float):
+        tolerance = max(tolerance, abs(expected) * Decimal("1e-9"))
+    elif expected == expected.quantize(tolerance or Decimal(1)):
+        # DuckDB's exact value has no digit beyond the FE's scale, so there is nothing to round.
+        tolerance = Decimal(0)
+    return abs(have - expected) <= tolerance
 
 
 def duckdb_answer(sql: str, data_root: Path) -> tuple[list[str], list[tuple]]:
@@ -74,7 +63,7 @@ def duckdb_answer(sql: str, data_root: Path) -> tuple[list[str], list[tuple]]:
     if os.environ.get("DUCKDB_MEMORY_LIMIT"):
         config["memory_limit"] = os.environ["DUCKDB_MEMORY_LIMIT"]
     con = duckdb.connect(config=config)
-    cur = con.execute(to_duckdb(sql, data_root, con))
+    cur = con.execute(to_duckdb(sql, data_root))
     return [desc[0] for desc in cur.description], cur.fetchall()
 
 
@@ -107,8 +96,8 @@ def main() -> None:
     if [name.lower() for name in header] != [name.lower() for name in names]:
         raise SystemExit(f"column mismatch fe={header} duckdb={names}")
     def key(row):
-        # Pair on identifiers and dates. Fractional measures differ under FP64 and
-        # must not decide which rows are the same.
+        # Pair on identifiers and dates. A fractional measure may differ in its last digit
+        # and must not decide which rows are the same.
         parts = []
         for cell in row:
             text = "" if cell is None else str(cell)
