@@ -82,8 +82,8 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// the gate is looked at again.
   void hold_until(std::function<bool()> open);
 
-  /// Arrivals and the last sender's end schedule this pipeline's source, under a work lease of
-  /// the query lifecycle when there is one.
+  /// Once the repository is bound, a closed gate suppresses batch wake-ups. Errors and the last
+  /// sender's end always schedule this source, under a query work lease when there is one.
   void set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline) override;
 
   bool is_source() const override { return true; }

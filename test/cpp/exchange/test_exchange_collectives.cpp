@@ -31,7 +31,6 @@
 #include "op/dynamic_filter/complete_build_inventory.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
-#include "op/input_free_operator_data.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
@@ -244,18 +243,23 @@ sirius::op::sample_all_gather_boundaries const& gathering(sirius_physical_sort_s
 /// As a worker's SORT_KEY_SAMPLE does: keeps the key rows of each sorted batch of @p input for
 /// @p sample.
 void hand_over(sirius_physical_sort_sample& sample,
+               cucascade::shared_data_repository& repo,
                std::vector<std::shared_ptr<cucascade::data_batch>> const& input)
 {
   sirius::test::sort_range::keep_key_rows(sample, input, utils::default_stream());
+  for (auto const& batch : input) {
+    repo.add_data_batch(batch);
+  }
+  sirius::test::sort_range::attach_finished_input(sample, repo);
 }
 
 /// Runs one of @p sample's two boundary tasks, which take no batch: the first gives this worker's
 /// sample, the second makes the boundaries from every worker's.
 void run_boundary_task(sirius_physical_sort_sample& sample)
 {
-  sirius::op::input_free_operator_data task{0};
-  task.prepare_for_processing(env().gpu, utils::default_stream());
-  static_cast<void>(sample.execute(task, utils::default_stream()));
+  auto task =
+    sirius::test::sort_range::claim_boundary_task(sample, *env().gpu, utils::default_stream());
+  static_cast<void>(sample.execute(*task, utils::default_stream()));
 }
 
 /// Waits, as the task creator does without a thread, until @p ready holds.
@@ -676,10 +680,11 @@ TEST_CASE("a SORT_SAMPLE does not wait for a peer's sample, and an aborted query
 {
   workers c(2);
   auto const stream = sirius::exchange::make_stream_id(9, 1);
+  cucascade::shared_data_repository repo;
   auto sample =
     make_sample({c.all[0].service, stream, env().gpu, [](std::shared_ptr<cudf::table const>) {}});
   std::vector<std::shared_ptr<cucascade::data_batch>> const input{keys_batch(0, 1, 20'000)};
-  hand_over(*sample, input);
+  hand_over(*sample, repo, input);
 
   // Worker 1 never samples. This worker's task gives its sample and ends: no thread waits.
   run_boundary_task(*sample);
@@ -1375,6 +1380,7 @@ TEST_CASE("distributed SORT_SAMPLE sets the same exchange boundaries on every wo
 {
   worker_t const world = 3;
   workers c(world);
+  std::vector<cucascade::shared_data_repository> repos(world);
   std::vector<std::unique_ptr<sirius_physical_sort_sample>> samples;
   std::vector<std::shared_ptr<cudf::table const>> boundaries(world);
   for (worker_t r = 0; r < world; ++r) {
@@ -1388,7 +1394,7 @@ TEST_CASE("distributed SORT_SAMPLE sets the same exchange boundaries on every wo
   inputs[0] = {keys_batch(0, 1, 20'000), keys_batch(20'000, 1, 20'000)};
   inputs[1] = {keys_batch(0, 7, 20'000)};
   on_every_worker(world, [&](worker_t r) {
-    hand_over(*samples[r], inputs[r]);
+    hand_over(*samples[r], repos[r], inputs[r]);
     make_boundaries(*samples[r]);
   });
 
@@ -1421,6 +1427,7 @@ TEST_CASE("an OOM in the task that makes the boundaries retries without gatherin
 {
   worker_t const world = 2;
   workers c(world);
+  std::vector<cucascade::shared_data_repository> repos(world);
   std::vector<std::unique_ptr<sirius_physical_sort_sample>> samples;
   std::vector<std::shared_ptr<cudf::table const>> boundaries(world);
   bool failed_once = false;
@@ -1442,16 +1449,19 @@ TEST_CASE("an OOM in the task that makes the boundaries retries without gatherin
   inputs[1]        = {keys_batch(0, 7, 20'000)};
   auto const start = std::chrono::steady_clock::now();
   on_every_worker(world, [&](worker_t r) {
-    hand_over(*samples[r], inputs[r]);
+    hand_over(*samples[r], repos[r], inputs[r]);
     run_boundary_task(*samples[r]);
     wait_until([&] { return samples[r]->cross_worker_boundaries()->ready(); });
+    auto task = sirius::test::sort_range::claim_boundary_task(
+      *samples[r], *env().gpu, utils::default_stream());
     if (r == 0) {
-      CHECK_THROWS_AS(run_boundary_task(*samples[r]), rmm::out_of_memory);
+      CHECK_THROWS_AS(samples[r]->execute(*task, utils::default_stream()), rmm::out_of_memory);
       CHECK_FALSE(samples[r]->boundaries_computed());
+      CHECK(samples[r]->get_next_task_input_data() == nullptr);
       // Kept for the retry.
       CHECK(gathering(*samples[r]).holds_gathered_samples());
     }
-    run_boundary_task(*samples[r]);
+    static_cast<void>(samples[r]->execute(*task, utils::default_stream()));
   });
   CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds{30});
   for (worker_t r = 0; r < world; ++r) {
@@ -1496,10 +1506,11 @@ TEST_CASE("a DESC NULLS LAST range exchange keeps worker order and puts NULLs on
 
   on_every_worker(world, [&](worker_t r) {
     sirius::op::sirius_physical_exchange_sink sink(key_types(), 0, c.all[r].service, 33, spec);
+    cucascade::shared_data_repository repo;
     auto sample =
       make_local_sample(duckdb::OrderType::DESCENDING, duckdb::OrderByNullType::NULLS_LAST);
     sirius::planner::install_sort_boundaries(*sample, sink, c.all[r].service, 34, *env().gpu);
-    hand_over(*sample, inputs[r]);
+    hand_over(*sample, repo, inputs[r]);
     make_boundaries(*sample);
     // The batches reach the sink only now: the boundary tasks take none.
     pipelineable_operator_data data{inputs[r]};
@@ -1570,9 +1581,10 @@ TEST_CASE("a range exchange on gathered boundaries leaves every worker a sorted 
   // As in a plan: SORT_SAMPLE's boundaries go to the EXCHANGE_SINK after it.
   on_every_worker(world, [&](worker_t r) {
     sirius::op::sirius_physical_exchange_sink sink(key_types(), 0, c.all[r].service, 31, spec);
+    cucascade::shared_data_repository repo;
     auto sample = make_local_sample();
     sirius::planner::install_sort_boundaries(*sample, sink, c.all[r].service, 32, *env().gpu);
-    hand_over(*sample, inputs[r]);
+    hand_over(*sample, repo, inputs[r]);
     make_boundaries(*sample);
     // The batches reach the sink only now: the boundary tasks take none.
     pipelineable_operator_data data{inputs[r]};

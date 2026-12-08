@@ -16,6 +16,7 @@
 
 #include "helper/cuda_launch_error.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/input_free_operator_data.hpp"
 #include "operator_test_utils.hpp"
 #include "sort_range_test_utils.hpp"
 #include "utils/scan_resource_test_utils.hpp"
@@ -356,6 +357,9 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     CHECK_FALSE(sample_op.all_ports_empty());
     CHECK(sample_op.get_next_task_input_data() == nullptr);
 
+    input_free_operator_data unclaimed{0};
+    CHECK_THROWS_WITH(sample_op.execute(unclaimed, cudf::get_default_stream()),
+                      Catch::Matchers::ContainsSubstring("NOT_DONE without a task claim"));
     src_pipeline->set_finished(true);
     auto hint = sample_op.get_next_task_hint();
     REQUIRE(hint.has_value());
@@ -397,6 +401,9 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     REQUIRE(hint.has_value());
     CHECK(hint->hint == TaskCreationHint::READY);
     CHECK(hint->producer == &sample_op);
+    CHECK_THROWS_WITH(sample_op.execute(*share, cudf::get_default_stream()),
+                      Catch::Matchers::ContainsSubstring("SHARED without a task claim"));
+    CHECK(hook->made == 0);
     auto boundaries = sample_op.get_next_task_input_data();
     REQUIRE(boundaries != nullptr);
     CHECK(boundaries->get_type() == operator_data_type::INPUT_FREE);

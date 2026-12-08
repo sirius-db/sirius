@@ -681,7 +681,7 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
         "before they were made");
     }
     // The second task: every process's sample is in.
-    if (state == BoundaryState::SHARED || state == BoundaryState::SCHEDULED) {
+    if (state == BoundaryState::SCHEDULED) {
       set_shared_boundaries(no_input->get_gpu_memory_space(), stream);
       auto const duration = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::high_resolution_clock::now() - start);
@@ -690,6 +690,11 @@ std::unique_ptr<operator_data> sirius_physical_sort_sample::execute(const operat
                        _partition_boundaries ? _partition_boundaries->num_rows() : 0,
                        duration.count() / 1000.0);
       return pass_on();
+    }
+    if (state != BoundaryState::SHARING) {
+      throw internal_exception(
+        "[sort_sample] distributed boundary task executed in {} without a task claim",
+        state == BoundaryState::SHARED ? "SHARED" : "NOT_DONE");
     }
   }
 

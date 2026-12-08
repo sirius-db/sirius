@@ -62,6 +62,9 @@ struct sirius_physical_exchange_source::state {
   cucascade::memory::memory_space* gpu = nullptr;
   /// Whether a task has taken any batch from this source.
   bool delivered = false;
+  /// Only the task creator checks the gate, which borrows from the plan. The task that opens it
+  /// schedules this source. Once observed open, batch arrivals can schedule it themselves again.
+  bool waiting_for_gate = false;
 
   state(std::set<exchange::worker_t> sender_workers, bool is_ordered)
     : senders(std::move(sender_workers)), ordered(is_ordered)
@@ -113,7 +116,9 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
         auto const lease = s->wake.lifecycle->try_acquire_work(s->wake.query_id);
         if (!lease) { return; }  // the query is ending, and nothing will take this batch
         s->repo->add_data_batch(std::move(data));
+        if (s->waiting_for_gate && !s->error) { return; }
       } else {
+        // Wake the creator to bind the spillable repository as soon as the port is wired.
         s->queue.push_back(std::move(data));
       }
     }
@@ -186,7 +191,9 @@ void sirius_physical_exchange_source::set_memory_space(cucascade::memory::memory
 
 void sirius_physical_exchange_source::hold_until(std::function<bool()> open)
 {
-  _open = std::move(open);
+  std::lock_guard lock{_state->mutex};
+  _open                    = std::move(open);
+  _state->waiting_for_gate = static_cast<bool>(_open);
 }
 
 void sirius_physical_exchange_source::set_pipeline(
@@ -246,6 +253,7 @@ std::optional<task_creation_hint> sirius_physical_exchange_source::get_next_task
   {
     std::lock_guard lock{_state->mutex};
     bind_repository();
+    if (open) { _state->waiting_for_gate = false; }
     bool const ready = _state->error || (open && (!_state->unordered_empty() ||
                                                   (_state->all_ended() && !_state->held.empty()) ||
                                                   _state->owes_empty_batch()));
@@ -282,6 +290,7 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_in
     if (_state->error) { std::rethrow_exception(_state->error); }
     bind_repository();
     if (!open) { return nullptr; }
+    _state->waiting_for_gate = false;
     if (!_state->queue.empty()) {
       batches.push_back(std::move(_state->queue.front()));
       _state->queue.pop_front();

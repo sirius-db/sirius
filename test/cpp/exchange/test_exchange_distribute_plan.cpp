@@ -22,13 +22,13 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exec/query_lifecycle_registry.hpp"
-#include "op/input_free_operator_data.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
+#include "operator/sort_range_test_utils.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
@@ -572,16 +572,19 @@ TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its bo
 {
   fixture f;
   workers c(2, f.gpu());
+  std::vector<cucascade::shared_data_repository> repos(c.all.size());
   auto plans = plan_on_every_worker(f, "SELECT k, v FROM big ORDER BY v DESC NULLS FIRST, k", 2);
   REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
 
   // As the plan wired them: each worker's SORT_SAMPLE, which asks every worker for its boundaries,
   // and worker 0's range exchange source below SORT_PARTITION, gated on that worker's sample.
   std::vector<sirius::op::sirius_physical_sort_sample*> samples;
-  for (auto& worker_plan : plans) {
-    auto* sample = find(*worker_plan, T::SORT_SAMPLE);
+  for (std::size_t r = 0; r < plans.size(); ++r) {
+    auto* sample = find(*plans[r], T::SORT_SAMPLE);
     REQUIRE(sample);
-    samples.push_back(&sample->Cast<sirius::op::sirius_physical_sort_sample>());
+    auto& sort_sample = sample->Cast<sirius::op::sirius_physical_sort_sample>();
+    sirius::test::sort_range::attach_finished_input(sort_sample, repos[r]);
+    samples.push_back(&sort_sample);
   }
   auto* partition = find(*plans[0], T::SORT_PARTITION);
   REQUIRE(partition);
@@ -591,9 +594,8 @@ TEST_CASE("a planned range-exchanged sort keeps a peer's early rows until its bo
   auto const stream = f.gpu().acquire_stream();
   // One of a sample's two boundary tasks. Neither takes a batch.
   auto const run_boundary_task = [&](sirius::op::sirius_physical_sort_sample& sample) {
-    sirius::op::input_free_operator_data task{0};
-    task.prepare_for_processing(&f.gpu(), stream);
-    static_cast<void>(sample.execute(task, stream));
+    auto task = sirius::test::sort_range::claim_boundary_task(sample, f.gpu(), stream);
+    static_cast<void>(sample.execute(*task, stream));
   };
   auto const wait_until = [](auto const& ready) {
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
