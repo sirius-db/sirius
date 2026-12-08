@@ -190,6 +190,8 @@ class transport {
   /// @param number What on_batch() reports as the batch's number, for a sender whose batches have
   ///        an order other than its send() order; none: its place in send() order. A stream's
   ///        sends to one worker give a number either all or never, and never the same one twice.
+  /// @throws sirius::internal_exception on mixed numbering or a repeated number, before delivery
+  ///         to this worker or publication to a peer.
   /// @throws the transport's error once it has failed.
   void send(stream_id stream,
             worker_t to,
@@ -212,7 +214,7 @@ class transport {
   /// callback may call it.
   void cancel(distributed_query_id query);
 
-  /// This worker retired every query from @p first to @p last: drops their cancellations.
+  /// Drops cancellations and sender numbering for retired queries from @p first through @p last.
   void forget(distributed_query_id first, distributed_query_id last);
 
   /// Waits until this worker holds no batch it sent on a stream of @p query: the transport keeps a

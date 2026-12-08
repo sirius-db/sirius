@@ -274,9 +274,9 @@ sink sorts by. The ordered gather keeps it the same way:
   (`transport::send(..., number)`), in place of the transport's count of sends. The number rides
   in the frame notifications that already name the batch, so the wire format is unchanged, and
   the end of stream still carries how many batches were sent.
-- The source keeps what it holds keyed by (worker, number), so sorting happens where the batches
-  already wait for every sender to end. Nothing is buffered on the sending worker, and a worker
-  may keep any number of partitions.
+- Only worker 0 buffers batches for reordering. Its source holds them by (worker, number) until
+  every sender has ended. A remote sender still holds an outgoing batch while waiting for queue
+  space and while the transport stages its frames.
 
 A position names one batch: two batches at one position, a position sent twice, or a stream that
 mixes batches with and without positions fails the query rather than guess an order. Output

@@ -78,6 +78,29 @@ query II nosort ranked
 SELECT d, sum(v) FROM fact GROUP BY d ORDER BY sum(v) DESC, d LIMIT 20;
 ----
 
+# One equal-sized row group per worker, with disjoint key ranges. Their equally weighted
+# samples split the range exchange at 64, so each worker already owns its range (#2891).
+statement ok
+COPY (SELECT (i % 64)::TINYINT AS k FROM range(8192) t(i)) TO '{TEST_DIR}/distributed_sort_parts_0.parquet' (COMPRESSION UNCOMPRESSED);
+
+statement ok
+COPY (SELECT (64 + i % 64)::TINYINT AS k FROM range(8192) t(i)) TO '{TEST_DIR}/distributed_sort_parts_1.parquet' (COMPRESSION UNCOMPRESSED);
+
+statement ok
+FROM sirius_gateway_run('SET sort_sample_bytes = 2048');
+
+# Each worker sorts 8192 bytes of keys into several merge partitions before the final gather.
+statement ok
+FROM sirius_gateway_run('SET max_sort_partition_bytes = 2048');
+
+query I nosort partitions
+FROM sirius_gateway_run('SELECT k FROM read_parquet(''{TEST_DIR}/distributed_sort_parts_*.parquet'') ORDER BY k');
+----
+
+query I nosort partitions
+SELECT k FROM read_parquet('{TEST_DIR}/distributed_sort_parts_*.parquet') ORDER BY k;
+----
+
 # The queries ran as distributed plans: worker 0 joined the exchange.
 query I
 FROM sirius_gateway_run('SELECT joined FROM sirius_worker_info()');

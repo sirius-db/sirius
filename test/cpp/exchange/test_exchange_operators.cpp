@@ -28,6 +28,7 @@
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_gpu_values.hpp"
+#include "op/sirius_physical_merge_sort.hpp"
 #include "op/sirius_physical_top_n_merge.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -371,9 +372,7 @@ TEST_CASE("an ordered gather hands worker 0 everything at once, by worker then b
 TEST_CASE("an ordered gather releases each worker's batches by position, not by send order",
           "[exchange][operators]")
 {
-  // MERGE_SORT's tasks finish in any order: partitions merge concurrently. Each worker holds
-  // `partitions` partitions, with keys rising by partition, and sinks them in another order.
-  // The positions have gaps, as MERGE_SORT's do when it skips an empty range.
+  // Each worker's keys rise by partition. Empty ranges leave gaps in its positions.
   auto const world = GENERATE(worker_t{2}, worker_t{4});
   workers c(world);
   int const partitions = 12;
@@ -388,21 +387,31 @@ TEST_CASE("an ordered gather releases each worker's batches by position, not by 
   }
   sirius_physical_exchange_source source(
     key_value_types(), 0, c.all[0].service, stream, senders, /*ordered=*/true);
-  std::vector<std::unique_ptr<sirius_physical_exchange_sink>> sinks;
-  for (worker_t r = 0; r < world; ++r) {
-    sinks.push_back(std::make_unique<sirius_physical_exchange_sink>(
-      key_value_types(), 0, c.all[r].service, stream, spec));
-  }
-  // Workers take turns, highest first, each walking its batches in a stride that visits every
-  // one: neither workers nor positions arrive in order.
-  for (int step = 0; step < partitions; ++step) {
-    for (worker_t r = world; r-- > 0;) {
-      int const i = (step * 5 + 7 + static_cast<int>(r)) % partitions;
-      sink_batch(*sinks[r], key_value_batch(r, i), static_cast<std::size_t>(3 * i + 1));
+  // Complete workers and their merge tasks in reverse order. The sink receives exactly what
+  // MERGE_SORT produces, so losing the position at either operator changes the returned rows.
+  for (worker_t r = world; r-- > 0;) {
+    cucascade::data_repository ranges;
+    sirius::op::sirius_physical_merge_sort merge(key_value_types(), {}, {}, 0);
+    merge.add_port("default",
+                   std::make_unique<sirius::op::sirius_physical_operator::port>(
+                     sirius::op::MemoryBarrierType::FULL, &ranges, nullptr, nullptr));
+    for (int i = 0; i < partitions; ++i) {
+      ranges.add_data_batch(key_value_batch(r, i), 3 * i + 1);
     }
-  }
-  for (auto& sink : sinks) {
-    sink->finalize_operator();
+    std::vector<std::unique_ptr<sirius::op::operator_data>> inputs;
+    while (auto input = merge.get_next_task_input_data()) {
+      inputs.push_back(std::move(input));
+    }
+    REQUIRE(inputs.size() == partitions);
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
+    auto const cuda_stream = utils::default_stream();
+    while (!inputs.empty()) {
+      auto merged = merge.execute(*inputs.back(), cuda_stream);
+      inputs.pop_back();
+      auto routed = sink.execute(*merged, cuda_stream);
+      sink.sink(*routed, cuda_stream);
+    }
+    sink.finalize_operator();
   }
   auto tasks = drain(source);
   REQUIRE(tasks.size() == 1);
@@ -429,21 +438,13 @@ TEST_CASE("an ordered gather refuses positions it cannot order by", "[exchange][
   SECTION("batches with and without a position")
   {
     sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[1].service, 23, spec);
-    sink_batch(sink, key_value_batch(1, 0), std::size_t{0});
-    CHECK_THROWS_WITH(sink_batch(sink, key_value_batch(1, 1)),
-                      Catch::Matchers::ContainsSubstring("with and without a position"));
+    auto const first_positioned = GENERATE(false, true);
+    std::optional<std::size_t> const position{0};
+    sink_batch(sink, key_value_batch(1, 0), first_positioned ? position : std::nullopt);
+    CHECK_THROWS_WITH(
+      sink_batch(sink, key_value_batch(1, 1), first_positioned ? std::nullopt : position),
+      Catch::Matchers::ContainsSubstring("with and without a position"));
     sink.finalize_operator();
-  }
-  SECTION("one number twice, past the sink, fails the source's next task")
-  {
-    // Worker 0 to itself: handed over on the sending thread, so the failure is there at once.
-    sirius_physical_exchange_source source(
-      key_value_types(), 0, c.all[0].service, 24, std::set<worker_t>{0}, true);
-    c.all[0].service->send(24, 0, key_value_batch(0, 0), true, std::uint64_t{5});
-    c.all[0].service->send(24, 0, key_value_batch(0, 1), true, std::uint64_t{5});
-    c.all[0].service->close(24, 0);
-    CHECK_THROWS_WITH(source.get_next_task_input_data(),
-                      Catch::Matchers::ContainsSubstring("two batches numbered 5"));
   }
 }
 
@@ -459,12 +460,18 @@ TEST_CASE("an ordered gather refuses a position sent twice, and the exchange goe
   spec.target  = 0;
   spec.ordered = true;
   {
+    sirius_physical_exchange_source source(
+      key_value_types(), 0, c.all[0].service, 27, {sender}, true);
     sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[sender].service, 27, spec);
-    sink_batch(sink, key_value_batch(sender, 0), std::size_t{5});
-    CHECK_THROWS_WITH(
-      sink_batch(sink, key_value_batch(sender, 1), std::size_t{5}),
-      Catch::Matchers::ContainsSubstring("position 5 of an ordered gather sent twice"));
+    auto const original = key_value_batch(sender, 0);
+    auto const expected = keys_of(*original);
+    sink_batch(sink, original, std::size_t{5});
+    CHECK_THROWS_WITH(sink_batch(sink, key_value_batch(sender, 1), std::size_t{5}),
+                      Catch::Matchers::ContainsSubstring("Duplicate batch position 5"));
     sink.finalize_operator();
+    auto const tasks = drain(source);
+    REQUIRE(tasks.size() == 1);
+    CHECK(tasks.front() == expected);
   }
   // The transports still work: a later stream between the same workers arrives whole.
   sirius_physical_exchange_source source(

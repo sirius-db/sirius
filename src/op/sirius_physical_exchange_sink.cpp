@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_exchange_sink.hpp"
 
+#include "data/batch_positions.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/wire.hpp"
@@ -203,10 +204,7 @@ std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
   // An ordered gather sends a batch under its position, which names one batch: MERGE_SORT emits
   // one per position, and what follows it in the pipeline keeps that.
   auto const position = _spec.ordered ? input.get_position() : std::nullopt;
-  if (position && slices.size() > 1) {
-    throw sirius::internal_exception(
-      "exchange sink: {} batches at position {} of an ordered gather", slices.size(), *position);
-  }
+  batch_positions::check_batch_count(position, slices.size());
   return std::make_unique<routed_operator_data>(std::move(slices), std::move(workers), position);
 }
 
@@ -308,24 +306,7 @@ void sirius_physical_exchange_sink::sink(const operator_data& input_data,
   auto const& routed  = dynamic_cast<const routed_operator_data&>(input_data);
   auto const& batches = routed.get_data_batches();
   auto const self     = _service->worker();
-  // Set by execute() for an ordered gather only. The source releases this worker's batches by
-  // number, so numbers from positions and numbers from send order cannot share a stream.
-  std::optional<std::uint64_t> number;
-  if (auto const position = routed.get_position()) { number = *position; }
-  if (_spec.ordered && !batches.empty()) {
-    std::lock_guard lock{_positioned_mutex};
-    if (_positioned.value_or(number.has_value()) != number.has_value()) {
-      throw sirius::internal_exception(
-        "exchange sink: an ordered gather of batches with and without a position");
-    }
-    _positioned = number.has_value();
-    // Refused here, where it fails this query alone: a number the target is still receiving a
-    // batch under fails its transport, and every query with it.
-    if (number && !_sent_positions.insert(*number).second) {
-      throw sirius::internal_exception("exchange sink: position {} of an ordered gather sent twice",
-                                       *number);
-    }
-  }
+  auto const number   = routed.get_position();
   // A broadcast or NULL-key batch is one data_batch for every worker. This worker's copy lands in a
   // spillable repository, and a spilled batch can no longer be sent, so the peers go first: each
   // peer's send holds a read lock until its frames are staged. Order per destination is kept.

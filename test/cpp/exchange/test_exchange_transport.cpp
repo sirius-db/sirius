@@ -230,9 +230,14 @@ TEST_CASE("a sender's own batch numbers reach the receiver, and its end still co
                           /*wait_for_room=*/true,
                           numbers[i]);
     }
-    transports[1]->close(stream, to);
+    auto extra = exchange_batch(1, to, stream, 4, 10'000);
+    CHECK_THROWS_WITH(transports[1]->send(stream, to, extra, true, numbers[1]),
+                      Catch::Matchers::ContainsSubstring("Duplicate batch position 7"));
+    CHECK_THROWS_WITH(transports[1]->send(stream, to, extra),
+                      Catch::Matchers::ContainsSubstring("with and without a position"));
   }
   for (worker_t to = 0; to < 2; ++to) {
+    transports[1]->close(stream, to);
     auto& g = *got[to];
     std::unique_lock lock{g.mutex};
     // The end waits for as many batches as were sent, whatever their numbers.

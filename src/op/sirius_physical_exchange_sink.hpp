@@ -26,8 +26,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
-#include <unordered_set>
 #include <vector>
 
 namespace sirius::exchange {
@@ -150,11 +148,6 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   std::unique_ptr<cudf::table> _input_schema;
   /// null_keys_to_every_worker: a row of this worker's input has gone to every worker.
   std::atomic<bool> _every_worker_has_a_row{false};
-  std::mutex _positioned_mutex;
-  /// ordered: whether the batches sent so far carried a position; none before the first.
-  std::optional<bool> _positioned;
-  /// ordered: positions already sent; a repeat is refused.
-  std::unordered_set<std::uint64_t> _sent_positions;
 };
 
 }  // namespace sirius::op
