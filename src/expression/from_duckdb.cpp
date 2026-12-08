@@ -45,6 +45,7 @@
 #include <duckdb/common/enums/expression_type.hpp>
 #include <duckdb/common/enums/order_type.hpp>
 #include <duckdb/common/exception.hpp>
+#include <duckdb/common/types.hpp>
 #include <duckdb/planner/bound_result_modifier.hpp>
 #include <duckdb/planner/expression.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
@@ -55,6 +56,7 @@
 #include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
+#include <duckdb/planner/expression/bound_lambda_expression.hpp>
 #include <duckdb/planner/expression/bound_operator_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <re2/re2.h>
@@ -189,6 +191,13 @@ std::unique_ptr<node> translate_cast(duckdb::BoundFunctionExpression const& expr
     return nullptr;
   }
 
+  // DuckDB has no cast from TIMESTAMP_NS to TIMESTAMP_S: CAST raises and TRY_CAST returns NULL
+  // for every row.
+  if (source_type.id() == duckdb::LogicalTypeId::TIMESTAMP_NS &&
+      target_type.id() == duckdb::LogicalTypeId::TIMESTAMP_SEC) {
+    return nullptr;
+  }
+
   // cuDF casts can wrap where DuckDB CAST throws or TRY_CAST returns NULL. Reject
   // unsigned integer casts unless the target carrier fits the full source domain.
   // HUGEINT is DECIMAL128 on the GPU (127 value bits); UHUGEINT still uses UINT64.
@@ -225,6 +234,24 @@ std::unique_ptr<node> translate_cast(duckdb::BoundFunctionExpression const& expr
   // DuckDB can wrap a literal in a no-op cast. Returning the child keeps that literal a constant
   // for handlers that require one, such as a LIKE pattern.
   if (same_type) { return child; }
+  using type = duckdb::LogicalTypeId;
+  if (source_type.id() == type::LIST && target_type.id() == type::LIST) {
+    auto const& source_element = duckdb::ListType::GetChildType(source_type);
+    auto const& target_element = duckdb::ListType::GetChildType(target_type);
+    if (!((source_element.id() == type::TINYINT && target_element.id() == type::BIGINT) ||
+          (source_element.id() == type::FLOAT && target_element.id() == type::DOUBLE))) {
+      return nullptr;
+    }
+
+    // Evaluate the widening cast on the elements through the list_transform path.
+    auto element = std::make_unique<node>(reference{0, sirius::from_duckdb(source_element)});
+    std::vector<std::unique_ptr<node>> arguments;
+    arguments.push_back(std::move(child));
+    arguments.push_back(
+      std::make_unique<node>(cast{std::move(element), sirius::from_duckdb(target_element)}));
+    return std::make_unique<node>(function_call{
+      function_id::list_transform, std::move(arguments), sirius::from_duckdb(target_type)});
+  }
   return std::make_unique<node>(cast{
     /*child=*/std::move(child),
     /*target_type=*/sirius::from_duckdb(target_type),
@@ -232,11 +259,19 @@ std::unique_ptr<node> translate_cast(duckdb::BoundFunctionExpression const& expr
   });
 }
 
-std::optional<int64_t> bigint_constant(duckdb::Expression const& expr)
+std::optional<int64_t> integer_index_constant(duckdb::Expression const& expr)
 {
+  if (duckdb::BoundCastExpression::IsCast(expr) &&
+      expr.GetReturnType().id() == duckdb::LogicalTypeId::BIGINT) {
+    return integer_index_constant(
+      duckdb::BoundCastExpression::Child(expr.Cast<duckdb::BoundFunctionExpression>()));
+  }
   if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) { return std::nullopt; }
   auto const& value = expr.Cast<duckdb::BoundConstantExpression>().GetValue();
-  if (value.IsNull() || value.type().id() != duckdb::LogicalTypeId::BIGINT) { return std::nullopt; }
+  if (value.IsNull() || (value.type().id() != duckdb::LogicalTypeId::INTEGER &&
+                         value.type().id() != duckdb::LogicalTypeId::BIGINT)) {
+    return std::nullopt;
+  }
   return value.GetValue<int64_t>();
 }
 
@@ -291,6 +326,69 @@ bool gpu_supports_negate(duckdb::BoundFunctionExpression const& expr)
   }
 }
 
+bool gpu_supports_list_aggr(duckdb::BoundFunctionExpression const& expr)
+{
+  auto const& children = expr.GetChildren();
+  if (children[0]->GetReturnType().id() != duckdb::LogicalTypeId::LIST ||
+      children[1]->GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) {
+    return false;
+  }
+  auto const& element_type = duckdb::ListType::GetChildType(children[0]->GetReturnType());
+  if (!element_type.IsNumeric()) { return false; }
+  auto const& operation = children[1]->Cast<duckdb::BoundConstantExpression>().GetValue();
+  if (operation.IsNull() || operation.type().id() != duckdb::LogicalTypeId::VARCHAR) {
+    return false;
+  }
+  auto const& name = duckdb::StringValue::Get(operation);
+  if (name != "sum" && name != "avg") { return false; }
+  // SUM and AVG accumulate exact values in DECIMAL128. Wider elements can
+  // overflow that sum with up to 2^31 elements in a LIST.
+  return element_type.id() != duckdb::LogicalTypeId::HUGEINT &&
+         element_type.id() != duckdb::LogicalTypeId::UHUGEINT &&
+         (element_type.id() != duckdb::LogicalTypeId::DECIMAL ||
+          duckdb::DecimalType::GetWidth(element_type) <= 28);
+}
+
+std::unique_ptr<node> translate_list_transform(duckdb::BoundFunctionExpression const& expr)
+{
+  auto const& children = expr.GetChildren();
+  if (children[0]->GetReturnType().id() != duckdb::LogicalTypeId::LIST ||
+      children[1]->GetExpressionClass() != duckdb::ExpressionClass::BOUND_LAMBDA) {
+    return nullptr;
+  }
+  auto const& lambda = children[1]->Cast<duckdb::BoundLambdaExpression>();
+  // A lambda body refers to its element as reference 0. Captured columns and index
+  // parameters require a separate row-to-element expansion and are not handled here.
+  if (lambda.ParameterCount() != 1 || !lambda.Captures().empty()) { return nullptr; }
+  auto list = from_duckdb(*children[0]);
+  auto body = from_duckdb(*lambda.LambdaExpr());
+  if (!list || !body) { return nullptr; }
+  std::vector<std::unique_ptr<node>> arguments;
+  arguments.push_back(std::move(list));
+  arguments.push_back(std::move(body));
+  return std::make_unique<node>(function_call{
+    function_id::list_transform, std::move(arguments), sirius::from_duckdb(expr.GetReturnType())});
+}
+
+std::unique_ptr<node> translate_array_extract(duckdb::BoundFunctionExpression const& expr)
+{
+  auto const& children = expr.GetChildren();
+  auto const index     = integer_index_constant(*children[1]);
+  if ((children[0]->GetReturnType().id() != duckdb::LogicalTypeId::STRUCT &&
+       children[0]->GetReturnType().id() != duckdb::LogicalTypeId::TUPLE) ||
+      !index) {
+    return nullptr;
+  }
+  auto source = from_duckdb(*children[0]);
+  if (!source) { return nullptr; }
+  std::vector<std::unique_ptr<node>> arguments;
+  arguments.push_back(std::move(source));
+  arguments.push_back(
+    std::make_unique<node>(constant{*index, sirius::logical_type::make(sirius::type_id::BIGINT)}));
+  return std::make_unique<node>(function_call{
+    function_id::array_extract, std::move(arguments), sirius::from_duckdb(expr.GetReturnType())});
+}
+
 std::unique_ptr<node> translate_function(duckdb::BoundFunctionExpression const& expr)
 {
   // Optional scan predicates are hints; the required predicate remains in the plan.
@@ -313,6 +411,25 @@ std::unique_ptr<node> translate_function(duckdb::BoundFunctionExpression const& 
   }
   auto const func_id_opt = sirius::from_duckdb_function_name(name, children.size());
   if (!func_id_opt.has_value()) { return nullptr; }
+  if (*func_id_opt == function_id::list_transform) { return translate_list_transform(expr); }
+  if (*func_id_opt == function_id::array_extract) { return translate_array_extract(expr); }
+  if (*func_id_opt == function_id::list_aggr && !gpu_supports_list_aggr(expr)) { return nullptr; }
+  if (*func_id_opt == function_id::list_zip) {
+    if (expr.GetReturnType().id() != duckdb::LogicalTypeId::LIST) { return nullptr; }
+    for (auto const& child : children) {
+      if (child->GetReturnType().id() != duckdb::LogicalTypeId::LIST) { return nullptr; }
+      // A typed NULL LIST literal cannot be materialized as a GPU scalar.
+      if (child->GetExpressionClass() == duckdb::ExpressionClass::BOUND_CONSTANT &&
+          child->Cast<duckdb::BoundConstantExpression>().GetValue().IsNull()) {
+        return nullptr;
+      }
+    }
+  }
+  if (*func_id_opt == function_id::length &&
+      children[0]->GetReturnType().id() != duckdb::LogicalTypeId::VARCHAR &&
+      children[0]->GetReturnType().id() != duckdb::LogicalTypeId::LIST) {
+    return nullptr;
+  }
   if (*func_id_opt == function_id::negate && !gpu_supports_negate(expr)) { return nullptr; }
   if (*func_id_opt == function_id::date_trunc) {
     // Match the GPU evaluator's supported frequencies. It requires a constant string;
@@ -408,8 +525,13 @@ std::unique_ptr<node> translate_function(duckdb::BoundFunctionExpression const& 
   auto arguments = translate_children(expr.GetChildren());
   if (!arguments) { return nullptr; }
   auto return_type = sirius::from_duckdb(expr.GetReturnType());
-  return std::make_unique<node>(
-    function_call{*func_id_opt, std::move(*arguments), std::move(return_type)});
+  // DuckDB's INT16 AVG (including DECIMAL widths 1–4) divides in DOUBLE.
+  bool const list_avg_uses_double =
+    *func_id_opt == function_id::list_aggr &&
+    duckdb::ListType::GetChildType(children[0]->GetReturnType()).InternalType() ==
+      duckdb::PhysicalType::INT16;
+  return std::make_unique<node>(function_call{
+    *func_id_opt, std::move(*arguments), std::move(return_type), list_avg_uses_double});
 }
 
 std::unique_ptr<node> translate_aggregate(duckdb::BoundAggregateExpression const& aggr)
@@ -532,6 +654,14 @@ std::optional<order_modifier> order_modifier_from_duckdb(duckdb::BoundOrderByNod
     default: return std::nullopt;
   }
   return modifier;
+}
+
+std::optional<int64_t> bigint_constant(duckdb::Expression const& expr)
+{
+  if (expr.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) { return std::nullopt; }
+  auto const& value = expr.Cast<duckdb::BoundConstantExpression>().GetValue();
+  if (value.IsNull() || value.type().id() != duckdb::LogicalTypeId::BIGINT) { return std::nullopt; }
+  return value.GetValue<int64_t>();
 }
 
 }  // namespace sirius::ast

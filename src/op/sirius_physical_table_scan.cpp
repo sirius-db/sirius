@@ -194,13 +194,13 @@ std::unique_ptr<operator_data> sirius_physical_table_scan::execute(const operato
     cucascade::read_only_data_batch ro_single_batch = single_batch->to_read_only();
     if (not ro_single_batch.get_data()) { return std::make_unique<pipelineable_operator_data>(); }
 
-    expression_evaluator evaluator(*local_filter_expr,
+    expression_evaluator evaluator(filter_set_predicate{local_filter_expr.get()},
                                    cudf::get_current_device_resource_ref(),
                                    stream,
                                    expression_policy(),
                                    expression_evaluator::default_min_ast_size,
                                    like_swar_fastpath_enabled(),
-                                   like_cache());
+                                   expression_caches());
     auto filtered_table = evaluator.select(
       ro_single_batch.get_data()->cast<cucascade::gpu_table_representation>().get_table_view());
     output_batch = make_data_batch(

@@ -7,8 +7,10 @@
 
 #include "catch.hpp"
 #include "cudf/ast_compat.hpp"
+#include "cudf/parquet_metadata_compat.hpp"
 #include "io/parquet_helpers.hpp"
 #include "op/scan/parquet_materialize.hpp"
+#include "transparent/replay_admission.hpp"
 #include "utils/held_bulk_reads.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 #include "utils/test_validation_utility.hpp"
@@ -27,16 +29,21 @@
 #include <rmm/device_buffer.hpp>
 
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/error.hpp>
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/byte_range.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/types.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -106,7 +113,7 @@ cudf::io::parquet::FileMetaData read_metadata(fs::path const& path)
   auto opts   = cudf::io::parquet_reader_options::builder().build();
   cudf::io::parquet::experimental::hybrid_scan_reader reader{
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), opts};
-  return reader.parquet_metadata();
+  return sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
 }
 
 std::vector<duckdb::LogicalType> expected_flat_types()
@@ -130,6 +137,68 @@ void require_struct_child(duckdb::LogicalType const& type,
 }
 
 }  // namespace
+
+TEST_CASE("Parquet metadata adapter preserves shared ownership", "[parquet_helpers][metadata]")
+{
+  using sirius::cudf_compat::share_parquet_metadata;
+  auto from_value = [] {
+    cudf::io::parquet::FileMetaData metadata;
+    metadata.num_rows = 42;
+    return share_parquet_metadata(std::move(metadata));
+  }();
+  REQUIRE(from_value->num_rows == 42);
+
+  auto from_shared = share_parquet_metadata(from_value);
+  REQUIRE(from_shared.get() == from_value.get());
+  from_value.reset();
+  REQUIRE(from_shared->num_rows == 42);
+}
+
+TEST_CASE("Parquet metadata value adapter moves values and copies shared metadata",
+          "[parquet_helpers][metadata]")
+{
+  using sirius::cudf_compat::parquet_metadata_value;
+  cudf::io::parquet::FileMetaData metadata;
+  metadata.schema.resize(1);
+  metadata.schema.front().name = "original";
+  metadata.row_groups.resize(1);
+  auto const* schema     = metadata.schema.data();
+  auto const* row_groups = metadata.row_groups.data();
+
+  auto value = parquet_metadata_value(std::move(metadata));
+  REQUIRE(value.schema.data() == schema);
+  REQUIRE(value.row_groups.data() == row_groups);
+
+  auto shared = sirius::cudf_compat::share_parquet_metadata(std::move(value));
+  auto copied = parquet_metadata_value(shared);
+  REQUIRE(copied.schema.data() != shared->schema.data());
+  REQUIRE(copied.row_groups.data() != shared->row_groups.data());
+  REQUIRE(copied.schema.front().name == "original");
+  copied.schema.front().name = "copied";
+  REQUIRE(shared->schema.front().name == "original");
+}
+
+TEST_CASE("Parquet metadata survives hybrid reader destruction", "[parquet_helpers][metadata]")
+{
+  auto metadata = [] {
+    std::ifstream file(parquet_fixture("region.parquet"), std::ios::binary);
+    REQUIRE(file);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+    auto constexpr tail_size = sizeof(cudf::io::parquet::file_ender_s);
+    REQUIRE(bytes.size() >= tail_size);
+    std::uint32_t footer_size = 0;
+    std::memcpy(&footer_size, bytes.data() + bytes.size() - tail_size, sizeof(footer_size));
+    REQUIRE(footer_size <= bytes.size() - tail_size);
+    cudf::io::parquet::experimental::hybrid_scan_reader reader{
+      cudf::host_span<std::uint8_t const>(bytes.data() + bytes.size() - tail_size - footer_size,
+                                          footer_size),
+      cudf::io::parquet_reader_options{}};
+    return sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata());
+  }();
+  REQUIRE(metadata->num_rows == 5);
+  REQUIRE_FALSE(metadata->schema.empty());
+  REQUIRE_FALSE(metadata->row_groups.empty());
+}
 
 TEST_CASE("parquet_helpers extract_schema maps flat parquet leaves", "[parquet_helpers][schema]")
 {
@@ -409,7 +478,7 @@ TEST_CASE("filtered options still take the bulk materialize route", "[scan][parq
   std::vector<sirius::op::scan::parquet_source> sources;
   sources.push_back(sirius::op::scan::parquet_source{
     std::make_shared<cucascade::io::datasource>(ioctx, std::make_shared<bulk_object>()),
-    std::make_shared<cudf::io::parquet::FileMetaData const>(reader.parquet_metadata()),
+    sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata()),
     reader.all_row_groups(options)});
 
   CHECK(sirius::op::scan::prefers_bulk_materialize(sources, options));
@@ -630,7 +699,8 @@ TEST_CASE("column_chunk_range_cache matches column_chunk_ranges",
 
 namespace {
 using namespace std::chrono_literals;
-namespace scan = sirius::op::scan;
+namespace scan    = sirius::op::scan;
+using setup_fault = sirius::test::held_bulk_io::setup_fault;
 
 struct bulk_fixture {
   sirius::test::scratch_dir dir{"bulk_fetch"};
@@ -641,8 +711,8 @@ struct bulk_fixture {
   std::vector<scan::parquet_source> bulk, general;
   std::vector<std::vector<cudf::io::text::byte_range_info>> ranges;
 
-  explicit bulk_fixture(std::size_t n, bool setup_fault = false)
-    : io(std::make_shared<sirius::test::held_bulk_io>(setup_fault)),
+  explicit bulk_fixture(std::size_t n, setup_fault fault = setup_fault::none)
+    : io(std::make_shared<sirius::test::held_bulk_io>(fault)),
       resource(cudf::get_current_device_resource_ref(), *io)
   {
     auto [db, con] = sirius::make_test_db_and_connection();
@@ -700,6 +770,67 @@ void check_bulk_answer(bulk_fixture& f, bulk_run& run)
   REQUIRE(expected->num_columns() == 2);
   CHECK(sirius::test::expect_tables_equivalent_impl(actual->view(), expected->view(), f.stream));
 }
+
+struct short_counts {
+  std::size_t got, requested;
+  std::string path;
+
+  std::string message() const
+  {
+    return "Parquet column data: read " + std::to_string(got) + " of " + std::to_string(requested) +
+           " requested bytes from " + path;
+  }
+};
+
+void check_short_error(bulk_run& run, short_counts const& expected)
+{
+  namespace transparent = sirius::transparent;
+  try {
+    std::ignore = run.result.get();
+    FAIL("an inexact read must throw classified_execution_error");
+  } catch (transparent::classified_execution_error const& e) {
+    CHECK(e.cause == transparent::late_failure_cause::reader_io);
+    CHECK(std::string{e.what()} == expected.message());
+  }
+}
+
+// Shorten the logical extent, not the Parquet file the test backend reads from.
+// Only the last chunk is affected: either its last byte or the entire chunk is missing.
+short_counts shorten_last_chunk(bulk_fixture& f, std::size_t file, bool whole_chunk)
+{
+  auto const& ranges = f.ranges.at(file);
+  REQUIRE_FALSE(ranges.empty());
+  auto const last =
+    std::max_element(ranges.begin(), ranges.end(), [](auto const& a, auto const& b) {
+      return a.offset() < b.offset();
+    });
+  REQUIRE(last->size() > 1);
+  std::size_t total = 0;
+  for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+    if (it != last) { REQUIRE(it->offset() + it->size() <= last->offset()); }
+    total += it->size();
+  }
+  std::size_t const missing = whole_chunk ? last->size() : 1;
+  auto const& full          = f.bulk.at(file).datasource->get_io_object();
+  REQUIRE(last->offset() + last->size() <= full.size());
+  auto shorter =
+    std::make_shared<bulk_object>(full.object_path(), last->offset() + last->size() - missing);
+  f.io->back_short_object_with(full.shared_from_this());
+  f.bulk[file].datasource = std::make_shared<cucascade::io::datasource>(f.io, std::move(shorter));
+  return {total - missing, total, full.object_path()};
+}
+
+void check_short_file(bool whole_chunk)
+{
+  bulk_fixture f(1);
+  auto const expected = shorten_last_chunk(f, 0, whole_chunk);
+  bulk_run run(f);
+  REQUIRE(f.io->wait_issued(1, 10s) == 1);
+  REQUIRE(f.io->completion_bytes(0) == expected.got);
+  f.io->release(0);
+  REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
+  check_short_error(run, expected);
+}
 }  // namespace
 
 TEST_CASE("bulk fetch reads one file with one call", "[scan][bulk_fetch]")
@@ -712,7 +843,7 @@ TEST_CASE("bulk fetch reads one file with one call", "[scan][bulk_fetch]")
 }
 
 TEST_CASE("bulk fetch preserves ordered Parquet values with supplied or derived ranges",
-          "[scan][bulk_fetch]")
+          "[scan][bulk_fetch][bulk_exact_length]")
 {
   auto supplied = GENERATE(false, true);
   bulk_fixture f(2);
@@ -774,7 +905,9 @@ TEST_CASE("bulk fetch drains the held sibling before propagating a read error",
   }
   f.io->open();
   REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
-  CHECK_THROWS_AS(run.result.get(), sirius::test::first_file_error);
+  CHECK_THROWS_MATCHES(run.result.get(),
+                       sirius::test::first_file_error,
+                       Catch::Matchers::Message("first file read failed"));
   auto const done = f.io->sample();
   CHECK_FALSE(done.early_release);
   CHECK(done.sibling_releases == done.sibling_targets);
@@ -784,10 +917,108 @@ TEST_CASE("bulk fetch drains the held sibling before propagating a read error",
 TEST_CASE("bulk fetch preserves an earlier read error over a later setup error",
           "[scan][bulk_fetch]")
 {
-  bulk_fixture f(2, true);
+  bulk_fixture f(2, setup_fault::after_failed_read);
   bulk_run run(f);
   REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
-  CHECK_THROWS_AS(run.result.get(), sirius::test::first_file_error);
+  CHECK_THROWS_MATCHES(run.result.get(),
+                       sirius::test::first_file_error,
+                       Catch::Matchers::Message("first file read failed"));
   CHECK(f.io->sample().calls == 1);
   CHECK(f.io->sample().setup_fault);
+}
+
+TEST_CASE("bulk fetch rejects a chunk crossing EOF", "[scan][bulk_fetch][bulk_exact_length]")
+{
+  check_short_file(false);
+}
+
+TEST_CASE("bulk fetch rejects a positive chunk starting at EOF",
+          "[scan][bulk_fetch][bulk_exact_length]")
+{
+  check_short_file(true);
+}
+
+TEST_CASE("bulk fetch settles the last sibling before reporting a short middle file",
+          "[scan][bulk_fetch][bulk_exact_length]")
+{
+  bulk_fixture f(3);
+  auto const expected = shorten_last_chunk(f, 1, false);
+  bulk_run run(f);
+  REQUIRE(f.io->wait_issued(3, 10s) == 3);
+  REQUIRE(f.io->completion_bytes(1) == expected.got);
+  f.io->release(0);
+  f.io->release(1);
+  CHECK(run.result.wait_for(150ms) == std::future_status::timeout);
+  auto const held = f.io->sample(2);
+  REQUIRE(held.sibling_targets > 0);
+  CHECK(held.sibling_releases == 0);
+  f.io->release(2);
+  REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
+  check_short_error(run, expected);
+  auto const done = f.io->sample(2);
+  CHECK_FALSE(done.early_release);
+  CHECK(done.sibling_releases == held.sibling_targets);
+}
+
+TEST_CASE("bulk fetch reports an earlier short completion over a later setup failure",
+          "[scan][bulk_fetch][bulk_exact_length]")
+{
+  bulk_fixture f(2, setup_fault::after_successful_read);
+  auto const expected = shorten_last_chunk(f, 0, true);
+  bulk_run run(f);
+  REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
+  REQUIRE(f.io->sample().setup_fault);
+  REQUIRE(f.io->sample().calls == 1);
+  REQUIRE(f.io->completion_bytes(0) == expected.got);
+  check_short_error(run, expected);
+}
+
+TEST_CASE("bulk fetch preserves the setup failure after an exact completion",
+          "[scan][bulk_fetch][bulk_exact_length]")
+{
+  bulk_fixture f(2, setup_fault::after_successful_read);
+  std::size_t expected = 0;
+  for (auto const& r : f.ranges.front()) {
+    expected += r.size();
+  }
+  REQUIRE(expected > 0);
+  bulk_run run(f);
+  REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
+  REQUIRE(f.io->sample().setup_fault);
+  REQUIRE(f.io->sample().calls == 1);
+  REQUIRE(f.io->completion_bytes(0) == expected);
+  CHECK_THROWS_MATCHES(run.result.get(),
+                       sirius::test::next_file_error,
+                       Catch::Matchers::Message("next file allocation failed"));
+}
+
+TEST_CASE("bulk fetch prefers a terminal sibling error over an earlier short completion",
+          "[scan][bulk_fetch][bulk_exact_length]")
+{
+  bulk_fixture f(2);
+  auto const expected = shorten_last_chunk(f, 0, false);
+  bulk_run run(f);
+  REQUIRE(f.io->wait_issued(2, 10s) == 2);
+  REQUIRE(f.io->completion_bytes(0) == expected.got);
+  f.io->release(0);
+  CHECK(run.result.wait_for(150ms) == std::future_status::timeout);
+  auto const held = f.io->sample();
+  REQUIRE(held.sibling_targets > 0);
+  CHECK(held.sibling_releases == 0);
+  CHECK_FALSE(held.early_release);
+
+  std::string const message = "later bulk read lost its CUDA context";
+  f.io->release(
+    1, std::make_exception_ptr(cucascade::cuda_status_error(cudaErrorIllegalAddress, message)));
+  REQUIRE(run.result.wait_for(10s) == std::future_status::ready);
+  try {
+    std::ignore = run.result.get();
+    FAIL("the terminal sibling error was not propagated");
+  } catch (cucascade::cuda_status_error const& e) {
+    CHECK(e.error_code() == cudaErrorIllegalAddress);
+    CHECK(std::string{e.what()} == message);
+  }
+  auto const done = f.io->sample();
+  CHECK_FALSE(done.early_release);
+  CHECK(done.sibling_releases == held.sibling_targets);
 }

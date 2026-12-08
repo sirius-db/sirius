@@ -20,6 +20,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parallel/thread_context.hpp"
+#include "expression_evaluator/query_caches.hpp"
 #include "log/logging.hpp"
 #include "op/scan/gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
@@ -48,7 +49,9 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <vector>
 
 namespace sirius {
 
@@ -63,45 +66,6 @@ void finish_scan_preparation(op::sirius_physical_operator const* plan) noexcept
     if (auto const* scan = dynamic_cast<op::scan::sirius_gpu_scan_operator const*>(&source))
       scan->get_ingestible().finish_preparation();
   });
-}
-
-/// Select the GPU subset this query is admitted with: gpus_per_query caps the fleet, and
-/// within that cap a non-zero admission_bytes_per_gpu narrows further by estimated scan
-/// bytes. With neither set, every active GPU is used.
-std::vector<int> compute_admission_gpu_ids(const op::sirius_physical_operator& plan,
-                                           std::vector<int> gpu_ids,
-                                           const sirius_config& config,
-                                           const operator_params& op_params)
-{
-  auto const bpg = op_params.admission_bytes_per_gpu;
-
-  gpu_ids           = planner::apply_gpu_cap(std::move(gpu_ids), config.gpus_per_query());
-  auto const n_gpus = static_cast<int>(gpu_ids.size());
-  if (bpg == 0 || n_gpus <= 1) { return gpu_ids; }
-
-  std::vector<const op::sirius_physical_operator*> scans;
-  planner::collect_gpu_scans(plan, scans);
-  std::vector<planner::scan_estimate> estimates;
-  estimates.reserve(scans.size());
-  for (auto const* scan : scans) {
-    estimates.push_back(
-      {static_cast<uint64_t>(scan->estimated_cardinality),
-       planner::estimate_bytes_per_row(scan->types, op_params.avg_variable_column_bytes)});
-  }
-
-  // nullopt means at least one scan carried no usable row estimate; admit the full capped
-  // fleet rather than size the query from what is left.
-  auto const total_bytes = planner::total_scan_bytes(estimates);
-  if (!total_bytes.has_value()) { return gpu_ids; }
-
-  auto const k = planner::gpu_count_for_bytes(*total_bytes, bpg, n_gpus);
-  SIRIUS_LOG_INFO("[gpu_alloc] estimated {} MiB over {} scan(s) -> {} of {} GPU(s)",
-                  *total_bytes / (1024 * 1024),
-                  scans.size(),
-                  k,
-                  n_gpus);
-  gpu_ids.resize(static_cast<size_t>(k));
-  return gpu_ids;
 }
 
 std::shared_ptr<const telemetry::telemetry_context> get_telemetry_context_from_client_context(
@@ -192,6 +156,7 @@ void sirius_engine::reset()
   total_pipelines   = 0;
   sirius_pipelines.clear();
   new_scheduled.clear();
+  repository_wirings.clear();
 }
 
 void sirius_engine::cancel_tasks()
@@ -287,6 +252,15 @@ void sirius_engine::execute()
                                           .query_id  = query_id_,
                                         },
                                         [&client = context] { return client.IsInterrupted(); });
+      // create_query stamped the scheduler priorities the spill order reads, and no task has
+      // been dispatched yet.
+      if (auto repo_manager = sirius_ctx->get_data_repository_manager(query_id_)) {
+        sirius_ctx->get_data_repository_registry().set_spill_order(
+          query_id_,
+          std::make_shared<const sirius::data::data_repository_manager_registry::spill_order_fn>(
+            pipeline::make_spill_order(repository_wirings, *repo_manager)));
+      }
+      repository_wirings.clear();
       sirius_ctx->get_task_scheduler().start_query(*query_);
       sirius_ctx->get_scan_manager().start_preparation(query_id_);
     });
@@ -355,21 +329,19 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
 
   sirius_physical_plan = &plan;
 
-  std::vector<int> gpu_ids;
+  std::vector<cucascade::memory::memory_space const*> gpu_spaces;
   for (auto const* space : sirius_ctx_ptr->get_memory_manager().get_memory_spaces_for_tier(
          cucascade::memory::Tier::GPU)) {
-    if (space != nullptr) { gpu_ids.push_back(space->get_device_id()); }
+    if (space != nullptr) { gpu_spaces.push_back(space); }
   }
-  std::sort(gpu_ids.begin(), gpu_ids.end());
-  gpu_ids.erase(std::unique(gpu_ids.begin(), gpu_ids.end()), gpu_ids.end());
 
   // Admit the query here, before anything downstream is built, so that the build context,
   // partition->GPU routing and the scan round-robin all derive from this one list. Order
   // matters: task_creator holds it, and create_query later reads it back for scan_manager.
   auto query_operator_params      = duckdb::query_operator_options(context);
-  auto const full_gpu_count       = gpu_ids.size();
-  std::vector<int> active_gpu_ids = compute_admission_gpu_ids(
-    plan, std::move(gpu_ids), sirius_ctx_ptr->get_config(), *query_operator_params);
+  auto const full_gpu_count       = planner::runtime_gpu_ids(*sirius_ctx_ptr).size();
+  std::vector<int> active_gpu_ids = planner::admitted_gpu_ids(
+    plan, planner::admission_candidate_gpu_ids(*sirius_ctx_ptr), *query_operator_params);
   sirius_ctx_ptr->get_task_creator().set_active_gpu_ids(query_id_, active_gpu_ids, full_gpu_count);
   // A scan may have built state at plan time for GPUs the estimate has now left out.
   planner::for_each_gpu_scan(plan, [&](op::sirius_physical_operator const& source) {
@@ -387,9 +359,11 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   }
 
   // Create the plan-time context with one immutable snapshot of query policy.
-  const pipeline::pipeline_build_context build_ctx{sirius_ctx_ptr->get_telemetry_context(),
-                                                   std::move(active_gpu_ids),
-                                                   std::move(query_operator_params)};
+  const pipeline::pipeline_build_context build_ctx{
+    sirius_ctx_ptr->get_telemetry_context(),
+    std::move(active_gpu_ids),
+    std::move(query_operator_params),
+    std::make_shared<expression_query_caches>(std::move(gpu_spaces))};
 
 #ifdef SIRIUS_WITH_MELD_UNITS
   if (duckdb::Value meld_units; context.TryGetCurrentSetting("meld_units", meld_units) &&
@@ -425,8 +399,9 @@ void sirius_engine::initialize_internal(op::sirius_physical_operator& plan)
   // Materialize plan-time wiring descriptors into runtime repositories and ports.
   pipeline::materialize_repository_wiring(result.repository_wirings, *repo_manager);
 
-  new_scheduled   = std::move(result.scheduled_pipelines);
-  total_pipelines = result.meta_pipeline_count;
+  new_scheduled      = std::move(result.scheduled_pipelines);
+  repository_wirings = std::move(result.repository_wirings);
+  total_pipelines    = result.meta_pipeline_count;
 
   // Collect all pipelines for progress tracking
   root_pipeline->get_pipelines(sirius_pipelines, true);

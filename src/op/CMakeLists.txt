@@ -5,9 +5,11 @@ target_sources(
           aggregate/group_key_labels.cpp
           aggregate/carried_columns.cpp
           aggregate/gpu_aggregate_impl.cpp
+          window/aggregate_plan.cpp
           window/aggregate_types.cpp
           window/cumulative.cpp
           window/float_extremum.cpp
+          window/framed.cpp
           window/ranking.cpp
           window/whole_partition.cpp
           merge/gpu_merge_impl.cpp
@@ -26,6 +28,7 @@ target_sources(
           scan/dynamic_filter_merge.cpp
           scan/sirius_physical_dynamic_filter.cpp
           scan/host_keep_mask.cpp
+          scan/key_range_pruning.cpp
           scan/owning_table_view.cpp
           scan/parquet_batch_layout.cpp
           scan/parquet_byte_range.cpp
@@ -83,6 +86,8 @@ target_sources(
           sirius_physical_grouped_aggregate.cpp
           sirius_physical_grouped_aggregate_merge.cpp
           join_cross_schedule.cpp
+          plan_snapshot.cpp
+          plan_walk.cpp
           sirius_physical_hash_join.cpp
           sirius_physical_limit.cpp
           sirius_physical_merge_sort.cpp
@@ -97,8 +102,10 @@ target_sources(
           sirius_physical_replicate.cpp
           sirius_physical_parquet_sink.cpp
           sirius_physical_result_collector.cpp
+          sirius_physical_sort_key_sample.cpp
           sirius_physical_sort_partition.cpp
           sirius_physical_sort_sample.cpp
+          sort_key_sample.cpp
           distributed/sample_all_gather_boundaries.cpp
           distributed/bloom_all_gather_merge.cpp
           sirius_physical_table_scan.cpp
