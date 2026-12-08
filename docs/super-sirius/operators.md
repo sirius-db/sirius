@@ -673,10 +673,12 @@ or reading GPU data. CONCAT derives the string character bytes from the compact 
 and sizes the output character, offset, and validity buffers separately. The processing
 reservation is the highest aligned total of live destination allocations less earlier source
 frees. Copies, offset and mask writes, and source frees are ordered on the task stream.
+Columns with many small fragments group copies and writes into one launch per set of fragments
+without allocating additional device buffers.
 After a destination allocation failure, the retry keeps the completed prefix
 and each source's unconsumed suffix in ordinary batches. Those queued batches spill in raw
-HOST or DISK form. The reservation covers aligned reload buffers and accounts for the temporary
-overlap if HOST reload widens a string offsets column.
+HOST or DISK form. The reservation covers the larger of the reload peak, including temporary
+string offset widening, and the retained reload buffers plus the processing peak.
 Only the complete output is published.
 
 ### `sirius_physical_passthrough_sink` — `PASSTHROUGH_SINK`

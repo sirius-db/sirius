@@ -52,15 +52,11 @@ void launch_offsets(Output* output,
   }
 }
 
-__global__ void append_validity_kernel(cudf::bitmask_type* output,
-                                       cudf::bitmask_type const* input,
-                                       unsigned begin,
-                                       unsigned end)
+__device__ cudf::bitmask_type validity_bits(cudf::bitmask_type const* input,
+                                            unsigned begin,
+                                            unsigned end,
+                                            unsigned word_begin)
 {
-  auto const word       = begin / word_bits + blockIdx.x * blockDim.x + threadIdx.x;
-  auto const word_begin = word * word_bits;
-  if (word_begin >= end) { return; }
-
   auto const lo    = max(begin, word_begin);
   auto const count = min(end, word_begin + word_bits) - lo;
   auto const start = lo - begin;
@@ -73,8 +69,56 @@ __global__ void append_validity_kernel(cudf::bitmask_type* output,
     value            = input[index] >> shift;
     if (shift + count > word_bits) { value |= input[index + 1] << (word_bits - shift); }
   }
-  // One thread per destination word. Adjacent segments are submitted in stream order.
-  output[word] |= (value & bits) << (lo - word_begin);
+  return (value & bits) << (lo - word_begin);
+}
+
+__global__ void append_validity_kernel(cudf::bitmask_type* output,
+                                       cudf::bitmask_type const* input,
+                                       unsigned begin,
+                                       unsigned end)
+{
+  auto const word       = begin / word_bits + blockIdx.x * blockDim.x + threadIdx.x;
+  auto const word_begin = word * word_bits;
+  if (word_begin < end) { output[word] |= validity_bits(input, begin, end, word_begin); }
+}
+
+template <typename Offset>
+__global__ void copy_segments_kernel(char* data,
+                                     Offset* offsets,
+                                     cudf::bitmask_type* validity,
+                                     __grid_constant__ concat_segment_group const group)
+{
+  auto const& segment = group.segments[blockIdx.y];
+  auto const lane     = blockIdx.x * blockDim.x + threadIdx.x;
+  auto const stride   = gridDim.x * blockDim.x;
+  for (auto byte = static_cast<std::size_t>(lane); byte < segment.data_bytes; byte += stride) {
+    data[segment.output_byte + byte] = segment.data[byte];
+  }
+  if (offsets != nullptr) {
+    auto const count = segment.rows + static_cast<unsigned>(segment.includes_trailing_offset);
+    for (auto row = lane; row < count; row += stride) {
+      auto const offset = segment.wide_offsets
+                            ? static_cast<std::int64_t const*>(segment.offsets)[row]
+                            : static_cast<std::int32_t const*>(segment.offsets)[row];
+      offsets[segment.output_row + row] =
+        static_cast<Offset>(offset + static_cast<std::int64_t>(segment.output_byte));
+    }
+  }
+  if (validity != nullptr) {
+    auto const begin     = segment.output_row;
+    auto const end       = begin + segment.rows;
+    auto const last_word = (end - 1) / word_bits;
+    for (auto word = begin / word_bits + lane; word <= last_word; word += stride) {
+      auto const word_begin = word * word_bits;
+      auto const bits       = validity_bits(segment.validity, begin, end, word_begin);
+      if (word_begin >= begin && word_begin + word_bits <= end) {
+        validity[word] = bits;
+      } else {
+        // Adjacent segments can share an output word at an unaligned row boundary.
+        atomicOr(validity + word, bits);
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -118,6 +162,24 @@ cudaError_t append_concat_validity(cudf::bitmask_type* output,
   auto const words  = (end - 1) / word_bits - begin / word_bits + 1;
   auto const blocks = (words + block_size - 1) / block_size;
   append_validity_kernel<<<blocks, block_size, 0, stream.get()>>>(output, input, begin, end);
+  return cudaGetLastError();
+}
+
+cudaError_t copy_concat_segments(char* data,
+                                 void* offsets,
+                                 bool wide_offsets,
+                                 cudf::bitmask_type* validity,
+                                 concat_segment_group const& group,
+                                 ::cuda::stream_ref stream)
+{
+  dim3 const grid{4, group.count};
+  if (wide_offsets) {
+    copy_segments_kernel<<<grid, block_size, 0, stream.get()>>>(
+      data, static_cast<std::int64_t*>(offsets), validity, group);
+  } else {
+    copy_segments_kernel<<<grid, block_size, 0, stream.get()>>>(
+      data, static_cast<std::int32_t*>(offsets), validity, group);
+  }
   return cudaGetLastError();
 }
 

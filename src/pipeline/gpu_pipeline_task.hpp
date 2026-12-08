@@ -139,6 +139,12 @@ class gpu_pipeline_task_local_state : public sirius_pipeline_task_local_state {
    * execution.
    */
   [[nodiscard]] std::size_t get_estimated_bytes_to_materialize_input(
+    const cucascade::memory::memory_space* target_space) const
+  {
+    return estimate_input_materialization(target_space).peak_bytes;
+  }
+
+  [[nodiscard]] op::input_materialization_estimate estimate_input_materialization(
     const cucascade::memory::memory_space* target_space) const;
 
  private:

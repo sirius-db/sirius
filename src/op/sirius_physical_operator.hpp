@@ -124,6 +124,11 @@ struct delivery_metadata {
   std::uint32_t retry_count      = 0;
 };
 
+struct input_materialization_estimate {
+  std::size_t retained_bytes;  ///< Allocations still live when processing starts.
+  std::size_t peak_bytes;      ///< Peak during preparation, including temporary allocations.
+};
+
 /**
  * @brief Generic base class for operator input/output data.
  *
@@ -248,8 +253,8 @@ class operator_data {
   }
 
   /// Optional target-specific estimate of GPU input materialization.
-  [[nodiscard]] virtual std::optional<std::size_t> materialization_memory_estimate(
-    const ::cucascade::memory::memory_space*) const
+  [[nodiscard]] virtual std::optional<input_materialization_estimate>
+  materialization_memory_estimate(const ::cucascade::memory::memory_space*) const
   {
     return std::nullopt;
   }

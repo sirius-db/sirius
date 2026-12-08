@@ -365,7 +365,7 @@ std::unique_ptr<op::operator_data> run_one_operator(
 
 }  // namespace
 
-std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_input(
+op::input_materialization_estimate gpu_pipeline_task_local_state::estimate_input_materialization(
   const cucascade::memory::memory_space* target_space) const
 {
   if (_input_data) {
@@ -382,15 +382,16 @@ std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_in
       scan_input && scan_input->is_resident()) {
     // Cached scans need space for host uploads and copies from an excluded GPU.
     auto batch = scan_input->get_cached_batch();
-    if (!batch) { return 0; }
+    if (!batch) { return {}; }
 
     auto ro          = batch->to_read_only();
     auto const* data = ro.get_data();
-    if (!data) return 0;
+    if (!data) return {};
     const bool cross_space = target_space && ro.get_memory_space() &&
                              ro.get_memory_space()->get_id() != target_space->get_id();
-    if (ro.get_current_tier() == cucascade::memory::Tier::GPU && !cross_space) return 0;
-    return peak_materialization_bytes(data);
+    if (ro.get_current_tier() == cucascade::memory::Tier::GPU && !cross_space) return {};
+    auto const bytes = peak_materialization_bytes(data);
+    return {bytes, bytes};
   }
 
   std::size_t input_size   = 0;
@@ -406,7 +407,7 @@ std::size_t gpu_pipeline_task_local_state::get_estimated_bytes_to_materialize_in
       }
     }
   }
-  return input_size;
+  return {input_size, input_size};
 }
 
 gpu_pipeline_task::gpu_pipeline_task(
@@ -982,10 +983,10 @@ std::size_t gpu_pipeline_task::get_input_size() const
 pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_size_info(
   const cucascade::memory::memory_space* target_space) const
 {
-  auto& ls                         = _local_state->cast<gpu_pipeline_task_local_state>();
-  auto& gs                         = _global_state->cast<gpu_pipeline_task_global_state>();
-  std::size_t input_basis          = ls.get_task_consumption_basis();
-  std::size_t bytes_to_materialize = ls.get_estimated_bytes_to_materialize_input(target_space);
+  auto& ls                   = _local_state->cast<gpu_pipeline_task_local_state>();
+  auto& gs                   = _global_state->cast<gpu_pipeline_task_global_state>();
+  std::size_t input_basis    = ls.get_task_consumption_basis();
+  auto const materialization = ls.estimate_input_materialization(target_space);
   // Inputs outside the history use their own estimate or the operators' cold-start estimate.
   const bool exclude_from_history = ls._input_data && ls._input_data->exclude_from_memory_history();
   auto const processing_peak =
@@ -1030,7 +1031,7 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
 
   pipeline::reservation_size_info info;
   info.input_basis                = input_basis;
-  info.bytes_to_materialize_input = bytes_to_materialize;
+  info.bytes_to_materialize_input = materialization.peak_bytes;
   info.retry_reservation_floor    = ls.get_retry_reservation_floor();
   info.had_history                = peak_opt.has_value();
   info.exclude_from_history       = exclude_from_history;
@@ -1065,7 +1066,8 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   }
 
   auto const normal_reservation =
-    memory::saturating_add(info.peak_memory_estimate, bytes_to_materialize);
+    std::max(materialization.peak_bytes,
+             memory::saturating_add(info.peak_memory_estimate, materialization.retained_bytes));
   info.reservation_size = std::max(normal_reservation, info.retry_reservation_floor);
   return info;
 }

@@ -66,7 +66,7 @@ struct concat_buffers {
   std::size_t offsets = 0;
   std::size_t mask    = 0;
 
-  std::size_t bytes() const
+  std::size_t aligned_total_bytes() const
   {
     return memory::saturating_add(
       memory::saturating_add(aligned_buffer_bytes(data), aligned_buffer_bytes(offsets)),
@@ -151,7 +151,7 @@ class column_concat_input final : public partitioned_operator_data {
   std::optional<std::size_t> processing_peak_memory_estimate(
     memory_space const* target_space) const override;
 
-  std::optional<std::size_t> materialization_memory_estimate(
+  std::optional<input_materialization_estimate> materialization_memory_estimate(
     memory_space const* target_space) const override;
 
   void prepare_for_processing(memory_space const* target_space, ::cuda::stream_ref stream) override
@@ -194,14 +194,14 @@ std::optional<std::size_t> column_concat_input::processing_peak_memory_estimate(
       for (auto c = _next_column; c < _layout.columns.size(); ++c) {
         auto const view  = table.column(static_cast<cudf::size_type>(c - _next_column));
         auto const sizes = owned_column_buffers(view, _layout.columns[c].source_data_bytes[b]);
-        release_bytes[c] = memory::saturating_add(release_bytes[c], sizes.bytes());
+        release_bytes[c] = memory::saturating_add(release_bytes[c], sizes.aligned_total_bytes());
       }
     } else {
       auto const& columns = spilled_columns(*data);
       auto const host     = ro.get_current_tier() == cucascade::memory::Tier::HOST;
       for (auto c = _next_column; c < _layout.columns.size(); ++c) {
         auto const sizes = reloaded_column_buffers(columns[c - _next_column], host);
-        release_bytes[c] = memory::saturating_add(release_bytes[c], sizes.bytes());
+        release_bytes[c] = memory::saturating_add(release_bytes[c], sizes.aligned_total_bytes());
       }
     }
   }
@@ -211,14 +211,14 @@ std::optional<std::size_t> column_concat_input::processing_peak_memory_estimate(
   std::size_t outputs  = 0;
   std::size_t released = 0;
   for (auto c = _next_column; c < _layout.columns.size(); ++c) {
-    outputs = memory::saturating_add(outputs, _layout.columns[c].output.bytes());
+    outputs = memory::saturating_add(outputs, _layout.columns[c].output.aligned_total_bytes());
     if (outputs > released) { peak = std::max(peak, outputs - released); }
     released = memory::saturating_add(released, release_bytes[c]);
   }
   return peak;
 }
 
-std::optional<std::size_t> column_concat_input::materialization_memory_estimate(
+std::optional<input_materialization_estimate> column_concat_input::materialization_memory_estimate(
   memory_space const* target_space) const
 {
   if (!matches_target(target_space)) { return std::nullopt; }
@@ -240,14 +240,11 @@ std::optional<std::size_t> column_concat_input::materialization_memory_estimate(
                                  aligned_buffer_bytes(column.children.front().data_size));
         peak = std::max(peak, memory::saturating_add(bytes, cast_bytes));
       }
-      bytes = memory::saturating_add(bytes, sizes.bytes());
+      bytes = memory::saturating_add(bytes, sizes.aligned_total_bytes());
     }
   }
-  if (peak <= bytes) { return bytes; }
-  // The scheduler adds the processing estimate to this figure. A temporary offset
-  // cast overlaps input preparation only, so cover whichever phase has the higher peak.
-  auto const processing = *processing_peak_memory_estimate(target_space);
-  return std::max(bytes, peak > processing ? peak - processing : 0);
+  return input_materialization_estimate{.retained_bytes = bytes,
+                                        .peak_bytes     = std::max(bytes, peak)};
 }
 
 bool supported_column(cudf::column_view const& column)
@@ -282,11 +279,11 @@ std::optional<concat_layout> inspect_owned_concat_inputs(std::vector<batch_ptr> 
   for (auto const& batch : batches) {
     if (batch.use_count() != 1 || batch->get_subscriber_count() != 0) { return std::nullopt; }
     auto owner = batch->try_to_read_only();
-    if (!owner || batch.use_count() != 2 || !has_tracked_partition_buffers(*batch)) {
+    if (!owner || batch.use_count() != 2) { return std::nullopt; }
+    auto const* gpu = dynamic_cast<gpu_table_representation const*>(owner->get_data());
+    if (!gpu || !gpu->owns_default_allocator_copy() || gpu->get_writer_event() == nullptr) {
       return std::nullopt;
     }
-    auto const* gpu = dynamic_cast<gpu_table_representation const*>(owner->get_data());
-    if (!gpu || !gpu->owns_table() || gpu->get_writer_event() == nullptr) { return std::nullopt; }
     auto const* current_space = owner->get_memory_space();
     if ((layout.space && current_space != layout.space) ||
         (partition_device && current_space->get_device_id() != *partition_device)) {
@@ -385,11 +382,50 @@ std::unique_ptr<cudf::column> concatenate_column(concat_column const& spec,
   if (spec.output.mask != 0) {
     check_concat_cuda(cudaMemsetAsync(mask_data, 0, spec.output.mask, stream.get()));
   }
+  // Copies of many small segments can share one submission. Larger segments keep the
+  // CUDA copy path and grids sized to the number of offsets or mask words.
+  constexpr std::size_t min_grouped_sources  = 8;
+  constexpr std::size_t max_grouped_bytes    = 64 * 1024;
+  constexpr cudf::size_type max_grouped_rows = 4096;
+  bool const group_copies =
+    sources.size() >= min_grouped_sources &&
+    std::ranges::all_of(spec.source_data_bytes,
+                        [](auto bytes) { return bytes <= max_grouped_bytes; }) &&
+    std::ranges::all_of(sources, [current](auto const& source) {
+      return source[current]->size() <= max_grouped_rows;
+    });
+  cuda::concat_segment_group group;
   std::size_t byte_offset    = 0;
   cudf::size_type row_offset = 0;
   for (std::size_t b = 0; b < sources.size(); ++b) {
     auto const view  = sources[b][current]->view();
     auto const bytes = spec.source_data_bytes[b];
+    if (group_copies) {
+      auto const input_offsets      = offsets ? view.child(0) : cudf::column_view{};
+      auto const last               = b + 1 == sources.size();
+      group.segments[group.count++] = {
+        .data                     = static_cast<char const*>(view.head()),
+        .offsets                  = offsets ? input_offsets.head() : nullptr,
+        .validity                 = view.null_mask(),
+        .data_bytes               = bytes,
+        .output_byte              = byte_offset,
+        .output_row               = static_cast<unsigned>(row_offset),
+        .rows                     = static_cast<unsigned>(view.size()),
+        .wide_offsets             = offsets && input_offsets.type().id() == cudf::type_id::INT64,
+        .includes_trailing_offset = last};
+      if (group.count == cuda::concat_segment_group::capacity || last) {
+        check_concat_cuda(cuda::copy_concat_segments(static_cast<char*>(data.data()),
+                                                     offset_data,
+                                                     spec.offset_type == cudf::type_id::INT64,
+                                                     mask_data,
+                                                     group,
+                                                     stream));
+        group.count = 0;
+      }
+      byte_offset += bytes;
+      row_offset += view.size();
+      continue;
+    }
     if (bytes != 0) {
       check_concat_cuda(cudaMemcpyAsync(static_cast<std::byte*>(data.data()) + byte_offset,
                                         view.head(),
@@ -426,15 +462,15 @@ std::unique_ptr<cudf::column> concatenate_column(concat_column const& spec,
     spec.type, rows, std::move(data), std::move(mask), spec.null_count);
 }
 
-// Allocate the representation, owning table and writer event while all inputs are still intact.
-// The table shell is filled only after a checked stream join, so the earlier event is sufficient
-// when the representation becomes visible to another worker.
+// Allocate the representation and table shell before releasing any inputs. Fill it only
+// after the stream completes. Only a suffix saved for retry needs a new writer event.
 struct concat_checkpoint_table {
-  concat_checkpoint_table(memory_space& space, ::cuda::stream_ref stream)
+  explicit concat_checkpoint_table(memory_space& space)
   {
     auto owned     = std::make_unique<cudf::table>();
     table          = owned.get();
-    representation = gpu_table_representation::make_written_on(std::move(owned), space, stream);
+    representation = std::make_unique<gpu_table_representation>(
+      std::move(owned), space, ::cuda::stream_ref{cudaStream_t{nullptr}});
   }
 
   void install(cucascade::mutable_data_batch& owner, columns data)
@@ -476,14 +512,15 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
   columns output;
   output.reserve(column_count);
 
-  // Stage all resources that may fail before releasing any table. The first retry slot is
-  // installed only after reaching a useful checkpoint.
+  // Prepare checkpoint storage before taking the tables. Install the first retry slot
+  // only after reaching a useful checkpoint.
   std::vector<concat_checkpoint_table> suffix_checkpoints;
   suffix_checkpoints.reserve(source_count);
   for (std::size_t b = 0; b < source_count; ++b) {
-    suffix_checkpoints.emplace_back(space, stream);
+    suffix_checkpoints.emplace_back(space);
   }
-  concat_checkpoint_table prefix_checkpoint(space, stream);
+  concat_checkpoint_table prefix_checkpoint(space);
+  prefix_checkpoint.representation->record_writer_event(stream);
   batch_ptr prefix_batch;
   if (start == 0) {
     reserve_retry_batch();
@@ -516,6 +553,11 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
     } catch (rmm::out_of_memory const&) {
       // A failed join must escape as a device failure, never queue an unsafe checkpoint.
       check_concat_cuda(cudaStreamSynchronize(stream.get()));
+      // Record every writer before exposing any part of the checkpoint. A CUDA event
+      // failure here ends the attempt rather than rescheduling a partial checkpoint.
+      for (auto& checkpoint : suffix_checkpoints) {
+        checkpoint.representation->record_writer_event(stream);
+      }
       for (std::size_t b = 0; b < source_count; ++b) {
         auto& source = sources[b];
         source.erase(source.begin(), source.begin() + current);
