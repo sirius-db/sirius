@@ -43,12 +43,6 @@ pub(crate) struct RecentQueries<V> {
     recorded: VecDeque<(Instant, FragmentInstanceId)>,
 }
 
-impl<V> Default for RecentQueries<V> {
-    fn default() -> Self {
-        Self::new(REMEMBER_FOR, MAX_ENDED_QUERIES)
-    }
-}
-
 impl<V> RecentQueries<V> {
     pub(crate) fn new(window: Duration, cap: usize) -> Self {
         Self {

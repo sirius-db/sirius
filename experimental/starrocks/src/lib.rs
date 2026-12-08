@@ -54,11 +54,11 @@ mod file_schema;
 mod fragment_executor;
 mod proto;
 mod prpc;
+#[cfg(any(test, feature = "sirius-engine"))]
+mod purged_queries;
 mod recent_queries;
 mod result_encoder;
 mod result_store;
-#[cfg(any(test, feature = "sirius-engine"))]
-mod running_query;
 
 pub use brpc::BrpcServer;
 #[cfg(feature = "sirius-engine")]

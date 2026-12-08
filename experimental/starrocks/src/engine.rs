@@ -29,7 +29,7 @@ use crate::fragment_executor::{
     ExchangeEdges, ExchangeRouting, FragmentExecutor, FragmentResult, FragmentRun, QueryGroup,
 };
 use crate::result_store::FragmentInstanceId;
-use crate::running_query::RunningQuery;
+use crate::purged_queries::PurgedQueries;
 
 /// One fragment execution handed to the engine thread.
 struct ExecuteRequest {
@@ -89,8 +89,8 @@ pub struct SiriusEngine {
     requests: Mutex<Option<Sender<EngineRequest>>>,
     /// Engine thread handle, taken and joined on drop.
     thread: Mutex<Option<JoinHandle<()>>>,
-    /// The queries with runs in flight, and the purged ones, whose queued runs never start.
-    running: Arc<RunningQuery>,
+    /// The purged queries, whose queued runs never start.
+    purged: Arc<PurgedQueries>,
 }
 
 impl SiriusEngine {
@@ -103,17 +103,17 @@ impl SiriusEngine {
     pub fn start(config: Option<PathBuf>, transport: EngineTransport) -> Result<Self, String> {
         let (request_tx, request_rx) = channel::<EngineRequest>();
         let (ready_tx, ready_rx) = channel::<Result<(), String>>();
-        let running = Arc::new(RunningQuery::default());
-        let engine_running = Arc::clone(&running);
+        let purged = Arc::new(PurgedQueries::default());
+        let engine_purged = Arc::clone(&purged);
         let thread = std::thread::Builder::new()
             .name("sirius-engine".to_string())
-            .spawn(move || engine_thread(config, transport, request_rx, ready_tx, engine_running))
+            .spawn(move || engine_thread(config, transport, request_rx, ready_tx, engine_purged))
             .map_err(|err| format!("failed to spawn sirius-engine thread: {err}"))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 requests: Mutex::new(Some(request_tx)),
                 thread: Mutex::new(Some(thread)),
-                running,
+                purged,
             }),
             Ok(Err(err)) => Err(err),
             Err(_) => Err("sirius-engine thread exited during bring-up".to_string()),
@@ -139,7 +139,7 @@ fn engine_thread(
     transport: EngineTransport,
     requests: Receiver<EngineRequest>,
     ready: Sender<Result<(), String>>,
-    running: Arc<RunningQuery>,
+    purged: Arc<PurgedQueries>,
 ) {
     let on_exchange = matches!(transport, EngineTransport::Exchange { .. });
     let context = match build_context(config, transport) {
@@ -157,7 +157,7 @@ fn engine_thread(
     };
     info!("sirius-engine thread ready");
     // The scope joins the runs still on worker threads before the context drops.
-    std::thread::scope(|workers| serve(&context, workers, &requests, &running, on_exchange));
+    std::thread::scope(|workers| serve(&context, workers, &requests, &purged, on_exchange));
     info!("sirius-engine thread shutting down");
 }
 
@@ -169,7 +169,7 @@ fn serve<'scope, 'ctx: 'scope>(
     context: &'ctx SiriusContext,
     workers: &'scope std::thread::Scope<'scope, '_>,
     requests: &Receiver<EngineRequest>,
-    running: &'scope RunningQuery,
+    purged: &'scope PurgedQueries,
     on_exchange: bool,
 ) {
     while let Ok(request) = requests.recv() {
@@ -177,21 +177,21 @@ fn serve<'scope, 'ctx: 'scope>(
             EngineRequest::Run(mut request) => {
                 let edges = request.exchange.take();
                 if on_exchange || edges.is_some() {
-                    run_on_worker(context, workers, running, request, edges);
+                    run_on_worker(context, workers, purged, request, edges);
                     continue;
                 }
                 // `execute_substrait` drains the Arrow stream here, on the engine thread,
                 // returning owned batches whose buffers are released via their own Arrow C
                 // release callbacks, independent of the context. So the batches are safe to
                 // send to, and drop on, the caller's thread.
-                let result = running
-                    .run_as(request.query, || {
-                        context
-                            .execute_substrait(&request.plan)
-                            .map(|batches| Some(FragmentResult::new(batches)))
-                            .map_err(|err| err.to_string())
-                    })
-                    .unwrap_or_else(|| Err(PURGED.to_string()));
+                let result = if purged.contains(request.query) {
+                    Err(PURGED.to_string())
+                } else {
+                    context
+                        .execute_substrait(&request.plan)
+                        .map(|batches| Some(FragmentResult::new(batches)))
+                        .map_err(|err| err.to_string())
+                };
                 // Ignore a send error: the waiting fragment may have been dropped/cancelled.
                 let _ = request.respond.send(result);
             }
@@ -227,14 +227,14 @@ const PURGED: &str = "the fragment's query was purged before it ran";
 fn run_on_worker<'scope, 'ctx: 'scope>(
     context: &'ctx SiriusContext,
     workers: &'scope std::thread::Scope<'scope, '_>,
-    running: &'scope RunningQuery,
+    purged: &'scope PurgedQueries,
     request: ExecuteRequest,
     edges: Option<ExchangeEdges>,
 ) {
-    let Some(run) = running.begin(request.query) else {
+    if purged.contains(request.query) {
         let _ = request.respond.send(Err(PURGED.to_string()));
         return;
-    };
+    }
     // Started here, so the engine has the fragment in its query group before the next request:
     // the start waits neither for admission nor for rows.
     let started = build_fragment(context, &request, edges.as_ref()).and_then(|mut fragment| {
@@ -255,7 +255,6 @@ fn run_on_worker<'scope, 'ctx: 'scope>(
     let spawned = std::thread::Builder::new()
         .name("sirius-fragment".to_string())
         .spawn_scoped(workers, move || {
-            let _run = run;
             let _ = request.respond.send(wait_started(fragment, sends));
         });
     if let Err(err) = spawned {
@@ -431,7 +430,7 @@ impl FragmentExecutor for SiriusEngine {
     }
 
     fn refuse_query(&self, query: FragmentInstanceId) {
-        self.running.purge(query);
+        self.purged.purge(query);
     }
 
     fn cancel_query(&self, query: u64, reason: &str, normal_end: bool) {

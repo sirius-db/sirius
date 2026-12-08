@@ -64,7 +64,6 @@ pub struct ExchangeEdges {
     pub output: Option<ExchangeOutput>,
 }
 
-/// One fragment to run: the plan, and its edges on the engine's exchange.
 /// The engine's query group a fragment's run joins: the fragments of one FE query on this CN,
 /// which the engine admits once and stops together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +74,7 @@ pub struct QueryGroup {
     pub timeout_ms: u64,
 }
 
+/// One fragment to run: the plan, and its edges on the engine's exchange.
 #[derive(Debug)]
 pub struct FragmentRun<'a> {
     /// Translated plan, including the schema of every exchange lowered to a stream read.
@@ -126,12 +126,12 @@ pub trait FragmentExecutor: std::fmt::Debug + Send + Sync {
     /// nothing.
     fn refuse_query(&self, _query: FragmentInstanceId) {}
 
-    /// Exchange mode: fails exchange query `query` on every worker with `reason`, so its fragments
-    /// elsewhere fail instead of waiting for rows. Returns at once. The default has no exchange.
     /// Stops the engine's query group `query` with `reason`. With `normal_end` the FE has what
     /// it needed, and a fragment this stops is cancelled, not failed.
     fn cancel_query(&self, _query: u64, _reason: &str, _normal_end: bool) {}
 
+    /// Exchange mode: fails exchange query `query` on every worker with `reason`, so its fragments
+    /// elsewhere fail instead of waiting for rows. Returns at once. The default has no exchange.
     fn abort_exchange_query(&self, _query: u64, _reason: &str) {}
 
     /// Exchange mode: this CN is done with exchange query `query`, failed or not, and the engine
