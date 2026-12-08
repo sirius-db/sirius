@@ -394,12 +394,12 @@ class task_creator {
     //! prepare_for_query() runs and never mutated after.
     std::vector<int> active_gpu_ids;
     std::size_t full_gpu_count{0};
-    // Interleaved queries must advance independently through their admitted devices.
-    admission_clamp clamp;
+    //! Points into _admission_clamps once this query has been admitted.
+    admission_clamp* clamp{nullptr};
 
-    [[nodiscard]] std::optional<int> confine_device(std::optional<int> preferred)
+    [[nodiscard]] std::optional<int> confine_device(std::optional<int> preferred) const
     {
-      return clamp.confine(preferred, active_gpu_ids, full_gpu_count);
+      return clamp ? clamp->confine(preferred, active_gpu_ids, full_gpu_count) : preferred;
     }
 
     std::mutex lookahead_mutex;
@@ -423,9 +423,12 @@ class task_creator {
   // query's.
   exec::multi_index_priority_queue<task_creation_request> _task_creation_queue;
 
+  //! One round-robin counter per sorted GPU set, retained across queries. Admission looks it up
+  //! under _global_state_mutex. Map entries stay at stable addresses for the creator's lifetime.
+  std::map<std::vector<int>, admission_clamp> _admission_clamps;
   //! One entry per in-flight query. Guarded by _global_state_mutex.
   std::map<sirius::query_id_t, std::shared_ptr<query_task_global_state>> _query_task_global_states;
-  mutable std::mutex _global_state_mutex;  // Protect concurrent access to _query_task_global_states
+  mutable std::mutex _global_state_mutex;
   //! Serializes pool/manager-thread lifecycle (start_thread_pool / stop_thread_pool / stop) and
   //! guards _bounded_pool/_manager_thread. Deliberately separate from _global_state_mutex:
   //! do_stop_thread_pool() joins _manager_thread while holding this lock, and manager_loop()

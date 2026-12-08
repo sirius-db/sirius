@@ -259,6 +259,9 @@ TEST_CASE("task_creator admits every query to the same GPUs under prefix placeme
 
   CHECK(f.creator.admit_gpus(kQueryA, fleet, 2, prefix) == ids{0, 1});
   CHECK(f.creator.admit_gpus(kQueryB, fleet, 2, prefix) == ids{0, 1});
+  // Both queries have just one unpreferred task. Together they use both admitted GPUs.
+  CHECK(f.creator.next_unpreferred_device(kQueryA) == 0);
+  CHECK(f.creator.next_unpreferred_device(kQueryB) == 1);
   CHECK(f.creator.admit_gpus(kQueryB, fleet, 4, prefix) == fleet);
   CHECK(f.creator.get_active_gpu_ids(kQueryB) == fleet);
 
@@ -269,4 +272,20 @@ TEST_CASE("task_creator admits every query to the same GPUs under prefix placeme
 
   f.creator.reset(kQueryA);
   f.creator.reset(kQueryB);
+}
+
+TEST_CASE("short queries keep rotating after the last query on their GPU set finishes",
+          "[task_creator][query_state][gpu_selection]")
+{
+  query_state_fixture f;
+  std::vector<int> const fleet{0, 1, 2, 3};
+  auto const policy = GENERATE(sirius::planner::gpu_placement_policy::prefix,
+                               sirius::planner::gpu_placement_policy::least_loaded);
+  for (unsigned i = 0; i < 4; ++i) {
+    auto const query = sirius::make_query_id(i + 1);
+    f.creator.register_query(query, f.telemetry);
+    REQUIRE(f.creator.admit_gpus(query, fleet, 2, policy) == std::vector<int>{0, 1});
+    CHECK(f.creator.next_unpreferred_device(query) == static_cast<int>(i % 2));
+    f.creator.reset(query);
+  }
 }

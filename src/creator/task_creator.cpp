@@ -110,8 +110,10 @@ std::vector<int> task_creator::admit_gpus(sirius::query_id_t query_id,
     SIRIUS_LOG_WARN("task_creator::admit_gpus: no state registered for query {}", query_id);
     return ids;
   }
+  auto& clamp                = _admission_clamps[ids];
   it->second->active_gpu_ids = ids;
   it->second->full_gpu_count = fleet.size();
+  it->second->clamp          = &clamp;
   return ids;
 }
 
