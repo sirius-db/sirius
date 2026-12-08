@@ -2347,6 +2347,11 @@ bool merge_downstream_is_streaming_dead_end(const sirius::op::sirius_physical_op
 void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
   duckdb::ClientContext& context, sirius::op::sirius_physical_operator& op)
 {
+  mark_fusable_merge_pipelines(op, merge_fusion_enabled(context));
+}
+
+bool sirius_physical_plan_generator::merge_fusion_enabled(duckdb::ClientContext& context)
+{
   // Merge fusion is the engine-owned production policy. Unit tests can expose a guarded setting
   // to exercise the unfused reference path without making that implementation detail a user knob.
   duckdb::Value setting;
@@ -2354,7 +2359,7 @@ void sirius_physical_plan_generator::mark_fusable_merge_pipelines(
   if (context.TryGetCurrentSetting("fuse_merge_pipelines", setting) && !setting.IsNull()) {
     fusion_enabled = setting.GetValue<bool>();
   }
-  mark_fusable_merge_pipelines(op, fusion_enabled);
+  return fusion_enabled;
 }
 
 void sirius_physical_plan_generator::mark_fusable_merge_pipelines(

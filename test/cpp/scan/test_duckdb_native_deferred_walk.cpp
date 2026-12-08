@@ -275,7 +275,7 @@ TEST_CASE("deferred walk refuses missing lease and missing or unusable Sirius st
   auto types =
     std::vector<sirius::logical_type>{sirius::logical_type::make(sirius::type_id::INTEGER)};
   duckdb_native_gpu_ingestible ingestible(make_info(fx, "t", types, true));
-  fx.window->finish();
+  std::move(*fx.window).finish();
   auto& states  = *fx.con->context->registered_state;
   auto original = states.Get<duckdb::SiriusContext>("sirius_state");
   struct restore_state {
