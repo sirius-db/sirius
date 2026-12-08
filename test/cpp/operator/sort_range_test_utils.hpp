@@ -153,8 +153,12 @@ inline layout run_layout(std::vector<std::shared_ptr<cucascade::data_batch>> con
   }
   auto types = sirius::from_duckdb_vec(duck_types);
   op::sirius_physical_sort_sample sample(
-    types, op::copy_orders(orders), estimated_cardinality, sort_sample_bytes, max_partition_bytes);
-  sample.set_split_equal_keys(options.split_equal_keys);
+    types,
+    op::copy_orders(orders),
+    estimated_cardinality,
+    options.split_equal_keys ? op::split_equal_keys::yes : op::split_equal_keys::no,
+    sort_sample_bytes,
+    max_partition_bytes);
   if (options.max_sample_key_rows != 0) {
     sample.set_max_sample_key_rows(options.max_sample_key_rows);
   }

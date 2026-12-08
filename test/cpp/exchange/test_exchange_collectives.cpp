@@ -205,6 +205,7 @@ std::unique_ptr<sirius_physical_sort_sample> make_local_sample(
   return std::make_unique<sirius_physical_sort_sample>(key_types(),
                                                        std::move(orders),
                                                        /*estimated_cardinality=*/60'000,
+                                                       sirius::op::split_equal_keys::no,
                                                        /*sort_sample_bytes=*/1 << 20,
                                                        /*max_partition_bytes=*/64 * KiB);
 }

@@ -110,6 +110,11 @@ jobs:
           set -o pipefail
           make -j$(nproc) 2>&1 | tee /tmp/build.log
 
+      - name: Test NVRTC device runtime compilation without a GPU
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/test/cpp/sirius_nvrtc_device_runtime_test
+
       - name: Test CUDA extension loader without a GPU
         run: |
           # The unittest links the prebuilt library's capabilities when they sit next to it.
@@ -264,6 +269,8 @@ jobs:
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} \
             build/release/simpatico_codegen/tests/cache/test_cache_environment
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_jit_kernel_cache_single_flight
           pixi run -e ${{ matrix.cuda.pixi-environment }} python \
             src/compression/simpatico_codegen/tests/cache/test_cache_process.py \
             --worker build/release/simpatico_codegen/tests/cache/test_cache_worker \
@@ -276,6 +283,9 @@ jobs:
           SIRIUS_EXTENSION_PATH: ${{ github.workspace }}/sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension
           SIRIUS_TEST_GPU: "1"
           SIRIUS_TEST_REQUIRE_DUCKLAKE: "1"
+          # Emptied for every job, so the nvrtc_jit tests compile their kernels with NVRTC; the
+          # job's shards share it.
+          SIMPATICO_JIT_CACHE_DIR: ${{ runner.temp }}/simpatico-jit-cache
         run: |
           nvidia-smi
           python3 scripts/run_unit_tests.py --require-gpus 2 -- --abort

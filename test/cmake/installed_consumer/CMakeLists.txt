@@ -72,3 +72,12 @@ if(SIRIUS_TARGET STREQUAL "sirius::sirius_static")
   target_link_options(cpp_configuration_consumer PRIVATE -static-libgcc
                       -static-libstdc++)
 endif()
+
+add_executable(cpp_object_store_consumer object_store_cpp.cpp
+                                         object_store_cpp_headers.cpp)
+target_compile_features(cpp_object_store_consumer PRIVATE cxx_std_23)
+target_link_libraries(cpp_object_store_consumer PRIVATE ${SIRIUS_TARGET})
+if(SIRIUS_TARGET STREQUAL "sirius::sirius_static")
+  target_link_options(cpp_object_store_consumer PRIVATE -static-libgcc
+                      -static-libstdc++)
+endif()

@@ -191,10 +191,7 @@ std::shared_ptr<jit::CompiledKernel const> compile_rendered(const std::string& s
   }
   jit::CompileOptions opts;
   opts.arch_cc = jit::arch_cc_for_current_device();
-  auto kernel  = jit::KernelCache::instance().get_or_compile_plain(source, entry_symbol, opts);
-  if (!kernel || !kernel->kern)
-    throw std::runtime_error("simpatico::codegen: null compiled kernel");
-  return kernel;
+  return jit::KernelCache::instance().get_or_compile_plain(source, entry_symbol, opts);
 }
 
 // CUDA consumes the argument values during this call. The frame keeps the loaded module until the
@@ -887,7 +884,7 @@ void shadow_meld_decode(simpatico::meld::DecodeKernel const& decoder,
     throw std::runtime_error("simpatico decode: shadow mismatch at row " +
                              std::to_string(record->first) + " of " + std::to_string(num_rows) +
                              ": nvrtc " + hex(record->nvrtc) + ", meld " + hex(record->meld) +
-                             "; scheme:\n" + kernel->rendered_source);
+                             "; scheme:\n" + kernel->module().rendered_source());
   });
   simpatico::throw_if_cuda_error(
     cudaMemcpyAsync(
