@@ -16,6 +16,7 @@
 
 #include "op/sirius_physical_concat.hpp"
 
+#include "cuda/concat_column_ops.hpp"
 #include "cuda/device_health.hpp"
 #include "data/data_batch_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
@@ -24,17 +25,22 @@
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/aligned.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/data/disk_data_representation.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <limits>
 #include <new>
@@ -49,20 +55,79 @@ using cucascade::gpu_table_representation;
 using cucascade::memory::memory_space;
 using memory_manager = memory::sirius_memory_reservation_manager;
 
+std::size_t aligned_buffer_bytes(std::size_t bytes)
+{
+  return rmm::align_up(bytes, rmm::CUDA_ALLOCATION_ALIGNMENT);
+}
+
+struct concat_buffers {
+  std::size_t data    = 0;
+  std::size_t offsets = 0;
+  std::size_t mask    = 0;
+
+  std::size_t bytes() const
+  {
+    return memory::saturating_add(
+      memory::saturating_add(aligned_buffer_bytes(data), aligned_buffer_bytes(offsets)),
+      aligned_buffer_bytes(mask));
+  }
+};
+
 struct concat_column {
   cudf::data_type type;
-  std::size_t element_bytes;
+  cudf::size_type null_count = 0;
+  cudf::type_id offset_type  = cudf::type_id::EMPTY;
+  concat_buffers output;
+  // Exact data bytes for each compact, independently allocated source column.
+  std::vector<std::size_t> source_data_bytes;
 };
 
 struct concat_layout {
   memory_space const* space = nullptr;
   cudf::size_type rows      = 0;
-  std::vector<cudf::size_type> source_rows;
+  std::size_t source_count  = 0;
   std::vector<concat_column> columns;
 };
 
-std::size_t aligned_column_bytes(cudf::size_type rows, concat_column const& column)
-{ return rmm::align_up(rows * column.element_bytes, rmm::CUDA_ALLOCATION_ALIGNMENT); }
+bool is_string(cudf::data_type type) { return type.id() == cudf::type_id::STRING; }
+
+std::size_t string_offset_bytes(cudf::size_type rows, cudf::type_id offsets)
+{
+  return (static_cast<std::size_t>(rows) + 1) * cudf::size_of(cudf::data_type{offsets});
+}
+
+concat_buffers owned_column_buffers(cudf::column_view const& view, std::size_t data_bytes)
+{
+  return {.data    = data_bytes,
+          .offsets = is_string(view.type())
+                       ? string_offset_bytes(view.size(), view.child(0).type().id())
+                       : 0,
+          .mask    = view.nullable() ? cudf::bitmask_allocation_size_bytes(view.size()) : 0};
+}
+
+std::vector<cucascade::memory::column_metadata> const& spilled_columns(
+  cucascade::idata_representation const& data)
+{
+  if (auto const* host = dynamic_cast<cucascade::host_data_representation const*>(&data)) {
+    return host->get_host_table()->columns;
+  }
+  return data.cast<cucascade::disk_data_representation>().get_disk_table().columns;
+}
+
+// Raw disk reload keeps the offset type and masks. Host reload drops all-valid masks and
+// widens 32-bit string offsets, temporarily retaining the original offsets during the cast.
+concat_buffers reloaded_column_buffers(cucascade::memory::column_metadata const& column,
+                                       bool from_host)
+{
+  return {.data    = column.data_size,
+          .offsets = column.children.empty()
+                       ? 0
+                       : (from_host ? string_offset_bytes(column.num_rows, cudf::type_id::INT64)
+                                    : column.children.front().data_size),
+          .mask    = column.has_null_mask && (!from_host || column.null_count > 0)
+                       ? column.null_mask_size
+                       : 0};
+}
 
 /// One task's checkpoint. The original batch slots carry the unconsumed suffixes.
 /// Once there is progress to retry, the last slot holds all completed output columns.
@@ -74,24 +139,15 @@ class column_concat_input final : public partitioned_operator_data {
                       concat_layout layout)
     : partitioned_operator_data(std::move(batches), partition_idx, placement),
       _layout(std::move(layout))
-  { set_preferred_device_id(_layout.space->get_device_id()); }
+  {
+    set_preferred_device_id(_layout.space->get_device_id());
+  }
 
   bool exclude_from_memory_history() const noexcept override { return true; }
   bool allow_compressed_spill() const noexcept override { return false; }
 
   std::optional<std::size_t> processing_peak_memory_estimate(
-    memory_space const* target_space) const override
-  {
-    if (!matches_target(target_space)) { return std::nullopt; }
-    // Every column performs one destination allocation. Each source buffer uses the same tracker
-    // and the sum of its aligned frees is at least the destination's aligned allocation.
-    // Completed output is already in the task's batches, including on a spill/reload.
-    std::size_t peak = 0;
-    for (auto c = _next_column; c < _layout.columns.size(); ++c) {
-      peak = std::max(peak, aligned_column_bytes(_layout.rows, _layout.columns[c]));
-    }
-    return peak;
-  }
+    memory_space const* target_space) const override;
 
   std::optional<std::size_t> materialization_memory_estimate(
     memory_space const* target_space) const override;
@@ -113,12 +169,52 @@ class column_concat_input final : public partitioned_operator_data {
 
  private:
   bool matches_target(memory_space const* target_space) const noexcept
-  { return target_space == nullptr || target_space == _layout.space; }
+  {
+    return target_space == nullptr || target_space == _layout.space;
+  }
 
   concat_layout _layout;
   mutable std::size_t _next_column = 0;
   bool _progressive                = false;
 };
+
+std::optional<std::size_t> column_concat_input::processing_peak_memory_estimate(
+  memory_space const* target_space) const
+{
+  if (!matches_target(target_space)) { return std::nullopt; }
+  std::vector<std::size_t> release_bytes(_layout.columns.size());
+  auto const& batches = get_data_batches();
+  for (std::size_t b = 0; b < _layout.source_count; ++b) {
+    auto const ro    = batches[b]->to_read_only();
+    auto const* data = ro.get_data();
+    if (auto const* gpu = dynamic_cast<gpu_table_representation const*>(data)) {
+      auto const table = gpu->get_table_view();
+      for (auto c = _next_column; c < _layout.columns.size(); ++c) {
+        auto const view  = table.column(static_cast<cudf::size_type>(c - _next_column));
+        auto const sizes = owned_column_buffers(view, _layout.columns[c].source_data_bytes[b]);
+        release_bytes[c] = memory::saturating_add(release_bytes[c], sizes.bytes());
+      }
+    } else {
+      auto const& columns = spilled_columns(*data);
+      auto const host     = ro.get_current_tier() == cucascade::memory::Tier::HOST;
+      for (auto c = _next_column; c < _layout.columns.size(); ++c) {
+        auto const sizes = reloaded_column_buffers(columns[c - _next_column], host);
+        release_bytes[c] = memory::saturating_add(release_bytes[c], sizes.bytes());
+      }
+    }
+  }
+  // At each allocation, every earlier destination is live and its source allocations have
+  // been credited by this tracker. Completed columns from before this attempt are already live.
+  std::size_t peak     = 0;
+  std::size_t outputs  = 0;
+  std::size_t released = 0;
+  for (auto c = _next_column; c < _layout.columns.size(); ++c) {
+    outputs = memory::saturating_add(outputs, _layout.columns[c].output.bytes());
+    if (outputs > released) { peak = std::max(peak, outputs - released); }
+    released = memory::saturating_add(released, release_bytes[c]);
+  }
+  return peak;
+}
 
 std::optional<std::size_t> column_concat_input::materialization_memory_estimate(
   memory_space const* target_space) const
@@ -126,27 +222,42 @@ std::optional<std::size_t> column_concat_input::materialization_memory_estimate(
   if (!matches_target(target_space)) { return std::nullopt; }
   auto const& batches = get_data_batches();
   std::size_t bytes   = 0;
-  for (std::size_t b = 0; b < batches.size(); ++b) {
-    auto const ro = batches[b]->to_read_only();
+  std::size_t peak    = 0;
+  for (auto const& batch : batches) {
+    auto const ro = batch->to_read_only();
     if (ro.get_memory_space() == _layout.space) { continue; }
-    // Queued downgrade uses the raw HOST/DISK layouts. The converters allocate one buffer per
-    // column, irrespective of the packing/alignment of the offsets in the spilled representation.
-    bool const prefix = b == _layout.source_rows.size();
-    auto const rows   = prefix ? _layout.rows : _layout.source_rows[b];
-    auto const first  = prefix ? 0 : _next_column;
-    auto const last   = prefix ? _next_column : _layout.columns.size();
-    for (auto c = first; c < last; ++c) {
-      bytes = memory::saturating_add(bytes, aligned_column_bytes(rows, _layout.columns[c]));
+    auto const host = ro.get_current_tier() == cucascade::memory::Tier::HOST;
+    for (auto const& column : spilled_columns(*ro.get_data())) {
+      auto const sizes = reloaded_column_buffers(column, host);
+      if (host && !column.children.empty() &&
+          column.children.front().type_id == static_cast<std::int32_t>(cudf::type_id::INT32)) {
+        // The cast finishes before the character buffer is allocated.
+        auto const cast_bytes =
+          memory::saturating_add(memory::saturating_add(aligned_buffer_bytes(sizes.mask),
+                                                        aligned_buffer_bytes(sizes.offsets)),
+                                 aligned_buffer_bytes(column.children.front().data_size));
+        peak = std::max(peak, memory::saturating_add(bytes, cast_bytes));
+      }
+      bytes = memory::saturating_add(bytes, sizes.bytes());
     }
   }
-  return bytes;
+  if (peak <= bytes) { return bytes; }
+  // The scheduler adds the processing estimate to this figure. A temporary offset
+  // cast overlaps input preparation only, so cover whichever phase has the higher peak.
+  auto const processing = *processing_peak_memory_estimate(target_space);
+  return std::max(bytes, peak > processing ? peak - processing : 0);
 }
 
-// No destination null mask or cuDF scratch allocation is needed on this path.
 bool supported_column(cudf::column_view const& column)
 {
-  return cudf::is_fixed_width(column.type()) && !column.nullable() && column.offset() == 0 &&
-         column.num_children() == 0;
+  if (column.offset() != 0 || column.null_count() < 0) { return false; }
+  if (cudf::is_fixed_width(column.type())) { return column.num_children() == 0; }
+  if (!is_string(column.type()) || column.num_children() != 1) { return false; }
+  auto const offsets = column.child(0);
+  return (offsets.type().id() == cudf::type_id::INT32 ||
+          offsets.type().id() == cudf::type_id::INT64) &&
+         !offsets.nullable() && offsets.offset() == 0 && offsets.num_children() == 0 &&
+         static_cast<std::size_t>(offsets.size()) == static_cast<std::size_t>(column.size()) + 1;
 }
 
 bool supported_space(memory_space const& space)
@@ -165,7 +276,6 @@ std::optional<concat_layout> inspect_owned_concat_inputs(std::vector<batch_ptr> 
                                                          std::optional<int> partition_device)
 {
   concat_layout layout;
-  layout.source_rows.reserve(batches.size());
   constexpr auto row_limit = static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
   for (auto const& batch : batches) {
     if (batch.use_count() != 1 || batch->get_subscriber_count() != 0) { return std::nullopt; }
@@ -186,29 +296,56 @@ std::optional<concat_layout> inspect_owned_concat_inputs(std::vector<batch_ptr> 
         static_cast<std::size_t>(view.num_rows()) > row_limit - layout.rows) {
       return std::nullopt;
     }
-    if (layout.source_rows.empty()) {
+    if (layout.source_count == 0) {
       if (!supported_space(*current_space)) { return std::nullopt; }
       layout.space = current_space;
       layout.columns.reserve(view.num_columns());
       for (auto const& column : view) {
-        if (!supported_column(column)) { return std::nullopt; }
-        layout.columns.push_back({column.type(), cudf::size_of(column.type())});
-      }
-    } else {
-      if (view.num_columns() != static_cast<cudf::size_type>(layout.columns.size())) {
-        return std::nullopt;
-      }
-      for (cudf::size_type c = 0; c < view.num_columns(); ++c) {
-        auto const column = view.column(c);
-        if (!supported_column(column) || column.type() != layout.columns[c].type) {
-          return std::nullopt;
-        }
+        layout.columns.push_back(concat_column{.type = column.type()});
       }
     }
+    if (view.num_columns() != static_cast<cudf::size_type>(layout.columns.size())) {
+      return std::nullopt;
+    }
+    for (cudf::size_type c = 0; c < view.num_columns(); ++c) {
+      auto const column = view.column(c);
+      auto& spec        = layout.columns[static_cast<std::size_t>(c)];
+      if (!supported_column(column) || column.type() != spec.type) { return std::nullopt; }
+      auto const owned_bytes = gpu->get_column_alloc_size(c);
+      auto const buffers     = owned_column_buffers(column, 0);
+      auto const overhead    = buffers.offsets + buffers.mask;
+      if (!owned_bytes || *owned_bytes < overhead) { return std::nullopt; }
+      // PARTITION's cuDF deep copies own compact, zero-based columns. Subtract the offsets
+      // and mask from cuDF's total to read exact string bytes without touching device data.
+      auto const data_bytes = *owned_bytes - overhead;
+      if (!is_string(spec.type) &&
+          data_bytes != static_cast<std::size_t>(column.size()) * cudf::size_of(spec.type)) {
+        return std::nullopt;
+      }
+      spec.source_data_bytes.push_back(data_bytes);
+      spec.output.data = memory::saturating_add(spec.output.data, data_bytes);
+      spec.null_count += column.null_count();
+    }
     layout.rows += view.num_rows();
-    layout.source_rows.push_back(view.num_rows());
+    ++layout.source_count;
   }
 
+  for (auto& spec : layout.columns) {
+    if (is_string(spec.type)) {
+      if (layout.rows == std::numeric_limits<cudf::size_type>::max() ||
+          spec.output.data > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+        return std::nullopt;
+      }
+      spec.offset_type =
+        spec.output.data > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())
+          ? cudf::type_id::INT64
+          : cudf::type_id::INT32;
+      spec.output.offsets = string_offset_bytes(layout.rows, spec.offset_type);
+    }
+    if (spec.null_count > 0) {
+      spec.output.mask = cudf::bitmask_allocation_size_bytes(layout.rows);
+    }
+  }
   return layout;
 }
 
@@ -216,6 +353,75 @@ void check_concat_cuda(cudaError_t status)
 {
   check_cuda_health(status);
   CUDF_CUDA_TRY(status);
+}
+
+std::unique_ptr<cudf::column> concatenate_column(concat_column const& spec,
+                                                 cudf::size_type rows,
+                                                 std::vector<columns> const& sources,
+                                                 std::size_t current,
+                                                 ::cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref allocator)
+{
+  auto mask = cudf::create_null_mask(
+    rows,
+    spec.null_count == 0 ? cudf::mask_state::UNALLOCATED : cudf::mask_state::UNINITIALIZED,
+    stream,
+    allocator);
+  rmm::device_buffer data(spec.output.data, stream, allocator);
+  std::unique_ptr<cudf::column> offsets;
+  void* offset_data = nullptr;
+  if (is_string(spec.type)) {
+    offsets     = cudf::make_fixed_width_column(cudf::data_type{spec.offset_type},
+                                            rows + 1,
+                                            cudf::mask_state::UNALLOCATED,
+                                            stream,
+                                            allocator);
+    offset_data = offsets->mutable_view().head<void>();
+  }
+
+  auto* mask_data = reinterpret_cast<cudf::bitmask_type*>(mask.data());
+  if (spec.output.mask != 0) {
+    check_concat_cuda(cudaMemsetAsync(mask_data, 0, spec.output.mask, stream.get()));
+  }
+  std::size_t byte_offset    = 0;
+  cudf::size_type row_offset = 0;
+  for (std::size_t b = 0; b < sources.size(); ++b) {
+    auto const view  = sources[b][current]->view();
+    auto const bytes = spec.source_data_bytes[b];
+    if (bytes != 0) {
+      check_concat_cuda(cudaMemcpyAsync(static_cast<std::byte*>(data.data()) + byte_offset,
+                                        view.head(),
+                                        bytes,
+                                        cudaMemcpyDeviceToDevice,
+                                        stream.get()));
+    }
+    if (offsets) {
+      auto const input_offsets = view.child(0);
+      auto const num_offsets   = view.size() + (b + 1 == sources.size() ? 1 : 0);
+      auto* destination =
+        static_cast<std::byte*>(offset_data) +
+        static_cast<std::size_t>(row_offset) * cudf::size_of(cudf::data_type{spec.offset_type});
+      check_concat_cuda(cuda::append_string_offsets(destination,
+                                                    spec.offset_type,
+                                                    input_offsets.head(),
+                                                    input_offsets.type().id(),
+                                                    num_offsets,
+                                                    static_cast<std::int64_t>(byte_offset),
+                                                    stream));
+    }
+    if (spec.output.mask != 0) {
+      check_concat_cuda(
+        cuda::append_concat_validity(mask_data, view.null_mask(), row_offset, view.size(), stream));
+    }
+    byte_offset += bytes;
+    row_offset += view.size();
+  }
+  if (offsets) {
+    return cudf::make_strings_column(
+      rows, std::move(offsets), std::move(data), spec.null_count, std::move(mask));
+  }
+  return std::make_unique<cudf::column>(
+    spec.type, rows, std::move(data), std::move(mask), spec.null_count);
 }
 
 // Allocate the representation, owning table and writer event while all inputs are still intact.
@@ -262,7 +468,7 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
   auto const allocator    = space.get_default_allocator();
   auto const start        = _next_column;
   auto const column_count = _layout.columns.size();
-  auto const source_count = _layout.source_rows.size();
+  auto const source_count = _layout.source_count;
   std::vector<columns> sources;
   sources.reserve(source_count);
   columns output;
@@ -301,11 +507,10 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
 
   for (; _next_column < column_count; ++_next_column) {
     auto const current = _next_column - start;
-    auto const spec    = _layout.columns[_next_column];
+    auto const& spec   = _layout.columns[_next_column];
     std::unique_ptr<cudf::column> column;
     try {
-      column = cudf::make_fixed_width_column(
-        spec.type, _layout.rows, cudf::mask_state::UNALLOCATED, stream, allocator);
+      column = concatenate_column(spec, _layout.rows, sources, current, stream, allocator);
     } catch (rmm::out_of_memory const&) {
       // A failed join must escape as a device failure, never queue an unsafe checkpoint.
       check_concat_cuda(cudaStreamSynchronize(stream.get()));
@@ -319,14 +524,6 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
         if (start == 0) { append_retry_batch(std::move(prefix_batch)); }
       }
       throw;
-    }
-    auto* destination = static_cast<std::byte*>(column->mutable_view().head<void>());
-    for (auto const& source : sources) {
-      auto const view  = source[current]->view();
-      auto const bytes = view.size() * spec.element_bytes;
-      check_concat_cuda(
-        cudaMemcpyAsync(destination, view.head(), bytes, cudaMemcpyDeviceToDevice, stream.get()));
-      destination += bytes;
     }
     output.push_back(std::move(column));
 

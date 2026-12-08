@@ -1,6 +1,7 @@
 target_sources(
   sirius_objects
   PRIVATE date_cast.cu
+          concat_column_ops.cu
           decimal_integer_cast.cu
           dense_count_join_impl.cu
           sorted_keys.cu

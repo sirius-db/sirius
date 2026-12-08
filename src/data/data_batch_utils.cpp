@@ -65,11 +65,15 @@ class partition_buffer_probe final : public cucascade::idata_batch_probe {
   }
 
   void created(std::uint64_t id, cucascade::idata_representation const& data) noexcept override
-  { _probe->created(id, data); }
+  {
+    _probe->created(id, data);
+  }
 
   void conversion_started(cucascade::idata_representation const& data,
                           cucascade::memory::memory_space const* target) noexcept override
-  { _probe->conversion_started(data, target); }
+  {
+    _probe->conversion_started(data, target);
+  }
 
   void conversion_completed(cucascade::idata_representation const& data,
                             bool success) noexcept override
@@ -120,8 +124,8 @@ std::shared_ptr<cucascade::data_batch> copy_partition_data_batch(
       manager::gpu_allocation_tracking_scope(space) !=
         manager::allocation_tracking_scope::PER_THREAD ||
       !std::all_of(view.begin(), view.end(), [](auto const& column) {
-        return cudf::is_fixed_width(column.type()) && !column.nullable() &&
-               column.num_children() == 0;
+        return (cudf::is_fixed_width(column.type()) && column.num_children() == 0) ||
+               column.type().id() == cudf::type_id::STRING;
       })) {
     return make_data_batch(std::move(table), space, stream, telemetry);
   }

@@ -662,16 +662,21 @@ without row-count metadata. Input preparation and allocation failures use the st
 partitioned task and executor OOM path.
 
 A group of multiple exclusively owned hash-PARTITION batches can concatenate one column
-at a time. The inputs must be resident in the same target GPU space, with matching unmasked
-fixed-width columns, recorded writers, and no port materialization directive. The partition
-producer's deep copy establishes buffer allocator ownership. This path requires per-thread
-reservation tracking and a CUDA async pool. Other groups use whole-table concatenation.
+at a time. The inputs must be resident in the same target GPU space, with matching fixed-width
+or string types, recorded writers, and no port materialization directive. The partition
+producer's deep copy establishes buffer allocator ownership and compact, zero-based string
+storage. This path requires per-thread reservation tracking and a CUDA async pool. Groups
+that include nested or dictionary columns use whole-table concatenation.
 
-Copies and source-buffer frees are ordered on the task stream. The additional processing
-reservation equals the largest remaining destination column rounded to GPU allocator
-alignment. After a destination allocation failure, the retry keeps the completed prefix
+cuCascade reports allocation sizes for the owned columns without transferring ownership
+or reading GPU data. CONCAT derives the string character bytes from the compact allocations
+and sizes the output character, offset, and validity buffers separately. The processing
+reservation is the highest aligned total of live destination allocations less earlier source
+frees. Copies, offset and mask writes, and source frees are ordered on the task stream.
+After a destination allocation failure, the retry keeps the completed prefix
 and each source's unconsumed suffix in ordinary batches. Those queued batches spill in raw
-HOST or DISK form. Reload adds the aligned GPU buffer sizes to the processing reservation.
+HOST or DISK form. The reservation covers aligned reload buffers and accounts for the temporary
+overlap if HOST reload widens a string offsets column.
 Only the complete output is published.
 
 ### `sirius_physical_passthrough_sink` — `PASSTHROUGH_SINK`

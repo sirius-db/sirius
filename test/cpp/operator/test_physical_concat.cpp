@@ -23,9 +23,12 @@
 #include "operator_type_traits.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
 #include "utils/convertible_task_test_utils.hpp"
+#include "utils/cudf_column_builders.hpp"
 #include "utils/sirius_test_env.hpp"
 #include "utils/telemetry_utils.hpp"
 #include "utils/test_physical_operator.hpp"
+
+#include <cudf/strings/strings_column_view.hpp>
 
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
@@ -44,11 +47,14 @@
 #include <op/sirius_physical_partition.hpp>
 #include <pipeline/sirius_pipeline.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <limits>
 #include <mutex>
 #include <numeric>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -387,7 +393,7 @@ std::shared_ptr<data_batch> make_host_metadata_batch(cudf::size_type rows)
 
 }  // namespace
 
-TEST_CASE("Owned fixed-width CONCAT fits a largest-column reservation across retries",
+TEST_CASE("Owned fixed-width CONCAT credits aligned source frees across retries",
           "[physical_concat][concat_memory]")
 {
   auto const skewed = GENERATE(false, true);
@@ -428,7 +434,8 @@ TEST_CASE("Owned fixed-width CONCAT fits a largest-column reservation across ret
   constexpr auto narrow_bytes = 256;
   constexpr auto middle_bytes = 768;
   constexpr auto wide_bytes   = 1280;
-  auto const processing_bytes = skewed ? wide_bytes : narrow_bytes;
+  // Earlier aligned source frees can make the peak smaller than the largest destination.
+  auto const processing_bytes = skewed ? middle_bytes : narrow_bytes;
   auto global                 = std::make_shared<sirius::pipeline::gpu_pipeline_task_global_state>(
     nullptr, sirius::test::make_test_telemetry_context());
   auto local = std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(std::move(input));
@@ -437,14 +444,14 @@ TEST_CASE("Owned fixed-width CONCAT fits a largest-column reservation across ret
     1, std::vector<shared_data_repository*>{}, std::move(local), std::move(global));
   auto* task = concat_task.get();
   std::unique_ptr<sirius::parallel::itask> task_owner(std::move(concat_task));
-  auto const check_estimate = [&](std::size_t materialization_bytes) {
+  auto const check_estimate = [&](std::size_t materialization_bytes, std::size_t processing) {
     auto const size = task->get_estimated_reservation_size_info(&space);
     CHECK(size.exact_processing_estimate);
     CHECK(size.bytes_to_materialize_input == materialization_bytes);
-    CHECK(size.peak_memory_estimate == processing_bytes);
-    CHECK(size.reservation_size == materialization_bytes + processing_bytes);
+    CHECK(size.peak_memory_estimate == processing);
+    CHECK(size.reservation_size == materialization_bytes + processing);
   };
-  check_estimate(0);
+  check_estimate(0, processing_bytes);
 
   auto run = [&](::cuda::stream_ref stream, std::size_t bytes) {
     auto reservation = space.make_reservation_or_null(bytes);
@@ -495,13 +502,13 @@ TEST_CASE("Owned fixed-width CONCAT fits a largest-column reservation across ret
     // The prefix and both source suffixes are restored into the same reservation, including
     // per-buffer rounding. These bytes differ from their packed host layout.
     constexpr auto materialization_bytes = narrow_bytes + 2 * (512 + 2 * 768);
-    check_estimate(materialization_bytes);
+    check_estimate(materialization_bytes, 1024);
     REQUIRE_THROWS_AS(run(second_stream, materialization_bytes + middle_bytes), rmm::out_of_memory);
     check_checkpoint(2);
-    check_estimate(0);
+    check_estimate(0, wide_bytes);
   }
 
-  auto output = run(final_stream, processing_bytes);
+  auto output = run(final_stream, skewed ? wide_bytes : narrow_bytes);
   CHECK(dynamic_cast<partitioned_operator_data const&>(*output).get_partition_idx() ==
         output_partition);
   auto const tables = dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
@@ -510,6 +517,148 @@ TEST_CASE("Owned fixed-width CONCAT fits a largest-column reservation across ret
   concat.sink(*output, final_stream);
   CHECK(downstream_repo.total_size() == 1);
   CHECK(downstream_repo.size(output_partition) == 1);
+}
+
+TEST_CASE("Nullable and string CONCAT budget exact buffers and resume after a raw HOST spill",
+          "[physical_concat][concat_memory]")
+{
+  auto manager    = initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto& space     = *manager->get_memory_space(Tier::GPU, 0);
+  auto* allocator = space.get_memory_resource_of<Tier::GPU>();
+  rmm::cuda_set_device_raii const device{rmm::cuda_device_id{space.get_device_id()}};
+  rmm::cuda_stream const first_stream;
+  rmm::cuda_stream const retry_stream;
+  auto const mr = space.get_default_allocator();
+
+  std::string const first_chars(300, 'a');
+  std::string const second_chars(500, 'b');
+  auto make_source = [&](std::vector<std::int32_t> const& numbers,
+                         std::vector<bool> const& number_validity,
+                         std::vector<std::string> const& strings,
+                         std::vector<bool> const& string_validity) {
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(sirius::test::make_bulk_column(
+      cudf::data_type{cudf::type_id::INT32}, numbers, number_validity, first_stream, mr));
+    cols.push_back(sirius::test::make_bulk_strings(strings, string_validity, first_stream, mr));
+    cudf::table table(std::move(cols));
+    auto result = sirius::copy_partition_data_batch(table.view(), space, first_stream, {});
+    first_stream.synchronize();
+    return result;
+  };
+
+  sirius_physical_concat concat(
+    sirius::from_duckdb_vec({LogicalType::INTEGER, LogicalType::VARCHAR}), 0, true);
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  shared_data_repository repo;
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  inputs.push_back(make_source(
+    {1, 2, 3}, {true, false, true}, {first_chars, "", "discarded"}, {true, true, false}));
+  inputs.push_back(make_source({4, 5}, {}, {second_chars, ""}, {}));
+  auto input = claim_concat_input(concat, repo, std::move(inputs), 0);
+
+  constexpr std::size_t number_output = 512;   // one aligned allocation each for values and mask
+  constexpr std::size_t string_output = 1536;  // 800 character bytes, six offsets and one mask
+  // The first column frees two value allocations and one mask (768 bytes), leaving 256 credit.
+  REQUIRE(input->processing_peak_memory_estimate(&space) == 1280);
+  auto run = [&](::cuda::stream_ref stream, std::size_t bytes) {
+    auto reservation = space.make_reservation_or_null(bytes);
+    REQUIRE(reservation);
+    REQUIRE(allocator->attach_reservation_to_tracker(
+      stream, std::move(reservation), std::make_unique<fail_reservation_limit_policy>()));
+    auto const reset = absl::Cleanup([&] { allocator->reset_stream_reservation(stream); });
+    input->prepare_for_processing(&space, stream);
+    return concat.execute(*input, stream);
+  };
+  REQUIRE_THROWS_AS(run(first_stream, number_output), rmm::out_of_memory);
+  auto const& batches = dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches();
+  REQUIRE(batches.size() == 3);
+  auto const* host = manager->get_memory_spaces_for_tier(Tier::HOST).front();
+  for (auto const& batch : batches) {
+    auto writer = batch->to_mutable();
+    writer.convert_to<cucascade::host_data_representation>(
+      sirius::converter_registry::get(), host, first_stream);
+  }
+
+  // The HOST converter widens both source offset columns. Both still fit in 256 bytes each.
+  constexpr std::size_t host_reload = 1024 + 768 + number_output;
+  REQUIRE(input->materialization_memory_estimate(&space) == host_reload);
+  REQUIRE(input->processing_peak_memory_estimate(&space) == string_output);
+  auto output       = run(retry_stream, host_reload + string_output);
+  auto const tables = dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
+  REQUIRE(tables.size() == 1);
+  auto const view = sirius::get_cudf_table_view(tables.front());
+  REQUIRE(view.num_rows() == 5);
+  REQUIRE(view.num_columns() == 2);
+  CHECK(copy_validity_to_host(view.column(0)) == std::vector<bool>{true, false, true, true, true});
+  CHECK(copy_validity_to_host(view.column(1)) == std::vector<bool>{true, true, false, true, true});
+  auto const numbers = copy_column_to_host<std::int32_t>(view.column(0));
+  CHECK(numbers[0] == 1);
+  CHECK(numbers[2] == 3);
+  CHECK(numbers[3] == 4);
+  CHECK(numbers[4] == 5);
+  cudf::strings_column_view strings(view.column(1));
+  REQUIRE(strings.offsets().type().id() == cudf::type_id::INT32);
+  CHECK(copy_column_to_host<std::int32_t>(strings.offsets()) ==
+        std::vector<std::int32_t>{0, 300, 300, 300, 800, 800});
+  std::string chars(800, '\0');
+  REQUIRE(cudaMemcpy(chars.data(), view.column(1).head(), chars.size(), cudaMemcpyDeviceToHost) ==
+          cudaSuccess);
+  CHECK(chars == first_chars + second_chars);
+}
+
+TEST_CASE("CONCAT carries output expansion into the next column's reservation",
+          "[physical_concat][concat_memory]")
+{
+  auto manager    = initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto& space     = *manager->get_memory_space(Tier::GPU, 0);
+  auto* allocator = space.get_memory_resource_of<Tier::GPU>();
+  rmm::cuda_set_device_raii const device{rmm::cuda_device_id{space.get_device_id()}};
+  rmm::cuda_stream const stream;
+  auto const mr = space.get_default_allocator();
+
+  auto make_source = [&](std::size_t rows, std::vector<bool> const& valids) {
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(sirius::test::make_bulk_column(
+      cudf::data_type{cudf::type_id::INT8}, std::vector<std::int8_t>(rows, 7), valids, stream, mr));
+    cols.push_back(sirius::test::make_bulk_column(
+      cudf::data_type{cudf::type_id::INT32}, std::vector<std::int32_t>(rows, 9), {}, stream, mr));
+    cudf::table source(std::move(cols));
+    auto batch = sirius::copy_partition_data_batch(source.view(), space, stream, {});
+    stream.synchronize();
+    return batch;
+  };
+  sirius_physical_concat concat(
+    sirius::from_duckdb_vec({LogicalType::TINYINT, LogicalType::INTEGER}), 0, true);
+  concat.set_placement(
+    std::make_shared<const partition_placement>(partition_placement::unpinned(1)));
+  shared_data_repository repo;
+  std::vector<std::shared_ptr<data_batch>> inputs;
+  std::vector<bool> valids(256, true);
+  valids.back() = false;
+  inputs.push_back(make_source(256, valids));
+  inputs.push_back(make_source(2304, {}));
+  auto input = claim_concat_input(concat, repo, std::move(inputs), 0);
+
+  // The first output keeps an extra 256 bytes. Its 320-byte mask rounds to 512 bytes,
+  // while the only source mask occupies 256 bytes and the value allocations are unchanged.
+  constexpr std::size_t expected_peak = 2560 * sizeof(std::int32_t) + 256;
+  REQUIRE(input->processing_peak_memory_estimate(&space) == expected_peak);
+  auto reservation = space.make_reservation_or_null(expected_peak);
+  REQUIRE(reservation);
+  REQUIRE(allocator->attach_reservation_to_tracker(
+    stream, std::move(reservation), std::make_unique<fail_reservation_limit_policy>()));
+  auto const reset = absl::Cleanup([&] { allocator->reset_stream_reservation(stream); });
+  input->prepare_for_processing(&space, stream);
+  auto output = concat.execute(*input, stream);
+  CHECK(allocator->get_peak_allocated_bytes(stream) == expected_peak);
+  auto const tables = dynamic_cast<pipelineable_operator_data&>(*output).get_read_only_batches();
+  REQUIRE(tables.size() == 1);
+  auto const view     = sirius::get_cudf_table_view(tables.front());
+  auto const validity = copy_validity_to_host(view.column(0));
+  REQUIRE(validity.size() == 2560);
+  CHECK_FALSE(validity[255]);
+  CHECK(std::count(validity.begin(), validity.end(), false) == 1);
 }
 
 TEST_CASE("CONCAT uses whole-table concatenation outside the supported allocation scope",
