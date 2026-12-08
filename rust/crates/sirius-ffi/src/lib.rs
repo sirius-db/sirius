@@ -316,6 +316,14 @@ impl Fragment {
     ///
     /// A source made from another context is refused with [`SiriusError::InvalidInput`]
     /// before the engine is entered.
+    ///
+    /// The engine checks the fragments and the streams before it moves a batch, but not whether
+    /// this fragment's input has already ended. An ended input refuses the batch after it has
+    /// left `source`: the call returns an error and that batch is not returned to the source.
+    ///
+    /// A relay is not rolled back on error. Batches already accepted by this input stay there,
+    /// and retrying does not rewind the source. The source has still run and this fragment is
+    /// still built; an error does not guarantee that the sender was closed.
     pub fn relay_from(
         &mut self,
         source: &mut Fragment,
