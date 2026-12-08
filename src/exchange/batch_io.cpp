@@ -153,8 +153,17 @@ std::optional<outgoing_batch> outgoing_batch::make(std::shared_ptr<cucascade::da
   auto* space = read_only.get_memory_space();
   outgoing_batch out{std::move(batch), std::move(read_only)};
   if (is_sliced(view)) {
-    out._unsliced = std::make_unique<cudf::table>(view, stream, space->get_default_allocator());
-    view          = out._unsliced->view();
+    // A sender can reject the batch immediately after make() returns. Finish reading the slice
+    // while this batch still holds its backing storage and read lock.
+    try {
+      out._unsliced = std::make_unique<cudf::table>(view, stream, space->get_default_allocator());
+      stream.sync();
+    } catch (...) {
+      // A later column can fail to allocate after earlier copies have been submitted.
+      if (cudaStreamSynchronize(stream.get()) != cudaSuccess) { (void)cudaGetLastError(); }
+      throw;
+    }
+    view = out._unsliced->view();
   }
   std::size_t stream_bytes = 0;
   out._header.columns      = plan_stream(view, stream, stream_bytes);

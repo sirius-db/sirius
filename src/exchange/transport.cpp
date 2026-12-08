@@ -660,8 +660,8 @@ void transport::send(stream_id stream,
     return;
   }
   // Not on send_stream: planning reads string sizes back, which there would wait behind every
-  // frame the engine has staged. send_stream waits for the planning instead (the producer's
-  // writes and any unslice copy) before the engine stages from the batch.
+  // frame the engine has staged. The event orders staging after the producer's writes even
+  // when planning an unsliced fixed-width batch returns without waiting.
   ::cuda::stream_ref const plan_stream{e.gpu.acquire_stream()};
   auto out = outgoing_batch::make(std::move(batch), plan_stream);
   if (!out) { return; }

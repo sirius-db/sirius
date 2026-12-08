@@ -24,6 +24,9 @@
 #include "exchange/messages.hpp"
 #include "exchange/transport_test_utils.hpp"
 #include "sirius/exception.hpp"
+#include "utils/stream_gate.hpp"
+
+#include <cudf/copying.hpp>
 
 #include <rmm/cuda_stream.hpp>
 
@@ -255,6 +258,54 @@ TEST_CASE("a sender's own batch numbers reach the receiver, and its end still co
   for (auto& t : transports) {
     t.reset();
   }
+}
+
+TEST_CASE("a rejected remote send retains a slice until its preparation copy completes",
+          "[exchange][transport]")
+{
+  cluster c(2, 4, 4);
+  auto& sender           = *c.workers[0].t;
+  stream_id const stream = 3;
+  sender.send(stream, 1, exchange_batch(0, 1, stream, 0, 100), true, 5);
+
+  // Fixed-width, nonnullable data lets preparation enqueue the copy without a host readback.
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(numeric_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, {1, 2, 3}));
+  // Capture the table when its last owner drops. On regression the assertion can report an
+  // early release without letting CUDA read freed storage.
+  std::unique_ptr<cudf::table> released;
+  std::shared_ptr<cudf::table> parent{new cudf::table(std::move(columns)),
+                                      [&](cudf::table* table) { released.reset(table); }};
+  std::weak_ptr<cudf::table> const owner = parent;
+  auto const slice                       = cudf::slice(parent->view(), {1, 3}).front();
+  utils::default_stream().sync();
+  rmm::cuda_stream writer{rmm::cuda_stream::flags::non_blocking};
+  sirius::test::stream_gate gate{writer};
+  auto batch = sirius::make_data_batch_from_view(
+    slice, std::move(parent), 0, *env().gpu, writer, sirius::telemetry::batch_telemetry_info{});
+
+  std::promise<void> started;
+  auto attempt = std::async(std::launch::async, [&, batch = std::move(batch)]() mutable {
+    started.set_value();
+    sender.send(stream, 1, std::move(batch), true, 5);
+  });
+  started.get_future().wait();
+  auto const status = attempt.wait_for(std::chrono::milliseconds{500});
+  bool const held   = !owner.expired();
+  gate.open();
+  CHECK_THROWS_WITH(attempt.get(),
+                    Catch::Matchers::ContainsSubstring("Duplicate batch position 5"));
+  REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+  CHECK_FALSE(gate.timed_out());
+  CHECK(status == std::future_status::timeout);
+  CHECK(held);
+  CHECK(owner.expired());
+  sender.close(stream, 1);
+  auto& got = *c.workers[1].got;
+  REQUIRE(got.wait_for([&] { return got.error || got.ended.contains({0, stream}); }));
+  std::lock_guard lock{got.mutex};
+  REQUIRE_FALSE(got.error);
+  CHECK(got.batches[{0, stream}].size() == 1);
 }
 
 TEST_CASE("one credit per peer and one send frame still deliver many-frame batches",

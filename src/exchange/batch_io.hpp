@@ -49,7 +49,8 @@ namespace sirius::exchange {
  */
 class outgoing_batch {
  public:
-  /// Describes @p batch, which must be on the GPU; a sliced table is copied first, on @p stream.
+  /// Describes the GPU batch. For a sliced table, waits for its copy on @p stream to finish
+  /// while the original backing storage is still held.
   /// Copies enqueued later on @p stream are ordered after the batch's writer.
   /// @return nullopt for a batch with no rows.
   /// @throws sirius::invalid_input_exception when the batch is not on the GPU, or has a column
