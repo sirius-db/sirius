@@ -4448,7 +4448,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "admission_bytes_per_gpu",
-    "Target projected scan bytes per GPU at admission; 0 disables the estimate and "
+    "Target projected input bytes per GPU at admission; 0 disables the estimate and "
     "leaves the allocation to topology.gpus_per_query",
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.admission_bytes_per_gpu),
@@ -4456,8 +4456,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "avg_variable_column_bytes",
-    "Per-row width assumed for variable-width columns (VARCHAR, LIST, STRUCT, ARRAY) when "
-    "estimating scan output at admission; must be greater than zero",
+    "Per-row width assumed for variable-width columns (VARCHAR, LIST, STRUCT) when "
+    "estimating input bytes; must be greater than zero",
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.avg_variable_column_bytes),
     SetAvgVariableColumnBytes);

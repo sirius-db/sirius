@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "cudf/bitmask_buffer.hpp"
 #include "exchange/wire.hpp"
 
 #include <cudf/column/column.hpp>
@@ -106,10 +107,9 @@ class incoming_batch {
   [[nodiscard]] std::shared_ptr<cucascade::data_batch> seal(::cuda::stream_ref stream);
 
  public:
-  using mask_buffer = typename decltype(cudf::column::contents::null_mask)::element_type;
   struct gpu_buffer {
     std::unique_ptr<rmm::device_buffer> data;
-    std::unique_ptr<mask_buffer> mask;
+    std::unique_ptr<bitmask_buffer> mask;
   };
 
  private:

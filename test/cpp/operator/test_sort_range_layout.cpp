@@ -178,7 +178,9 @@ TEST_CASE("Sort ranges keep a heavy key together with splitting off", "[sort_ran
   CHECK(*result.sample.repeated_boundaries > 0);
   auto empty = std::count_if(
     result.counted.begin(), result.counted.end(), [](auto const& r) { return r.rows == 0; });
-  CHECK(empty >= *result.sample.repeated_boundaries);
+  // The repeats are counted, then dropped: with splitting off they would only make empty ranges.
+  // Only the first range can still be empty.
+  CHECK(empty <= 1);
   auto ranges_with_key =
     std::count_if(result.keys.begin(), result.keys.end(), [](auto const& rows) {
       return std::any_of(rows.begin(), rows.end(), [](auto const& row) {

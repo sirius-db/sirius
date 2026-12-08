@@ -29,8 +29,11 @@ fi
 # Settings that do the work here:
 #   pin_table_compression=true -> Simpatico plans selected automatically per pinned table; GPU pins
 #     small next to GPU memory stay uncompressed (pin_table_compression_min_table_device_fraction).
-#   expression_evaluator_strategy=ast_jit -> cuDF's JIT expression evaluator instead of the
-#     interpreted AST walker. Worth -4.17% suite on its own. Default is ast_interpret.
+#   expression_evaluator_strategy=nvrtc_jit -> each projection list or filter predicate compiles
+#     with NVRTC into one fused CUDA kernel. Default is ast_interpret; cuDF's ast_jit was worth
+#     -4.17% suite over it, and nvrtc_jit is another -6% hot suite over ast_jit (GB300 nightly,
+#     SF100-SF1000). nvrtc_jit_fuse_multiply_add stays off: it makes DOUBLE results differ from
+#     DuckDB.
 #   parquet_metadata_cache=true -> DuckDB keeps the parsed Parquet footers instead of re-parsing
 #     them at every bind (2-4 ms per query on the short queries). Inputs that are not Parquet
 #     ignore it.
@@ -38,7 +41,7 @@ fi
 #     scan as keys plus codes, so grouped aggregates group on codes instead of decoded strings.
 #     Off by default.
 export SIRIUS_PRE_SQL="SET pin_table_compression = true; \
-SET expression_evaluator_strategy = 'ast_jit'; \
+SET expression_evaluator_strategy = 'nvrtc_jit'; \
 SET parquet_metadata_cache = true; \
 SET enable_dictionary_carrier = true"
 
@@ -48,9 +51,10 @@ for t in LINEITEM ORDERS PART CUSTOMER SUPPLIER NATION REGION PARTSUPP; do
   export "SIRIUS_PIN_TIER_$t=gpu"
 done
 
-# The first run compiles JIT kernels (~19 s across the suite) into $HOME/.cudf/$VERSION/$ARCH.
-# That cache persists across processes, so run twice if you want warm numbers; steady-state
-# per-iteration timings are unaffected either way because we report best-of-3.
+# The first run compiles the nvrtc_jit kernels into $SIMPATICO_JIT_CACHE_DIR (default
+# ${XDG_CACHE_HOME:-$HOME/.cache}/simpatico/jit). That cache persists across processes, so run
+# twice if you want warm numbers; steady-state per-iteration timings are unaffected either way
+# because we report best-of-3.
 echo "data      : $DATA"
 echo "libcudf   : ${CUDF_SO:-<pixi-provided>}"
 echo "config    : $CFG"

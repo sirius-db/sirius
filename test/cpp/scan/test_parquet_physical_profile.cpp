@@ -15,6 +15,7 @@
  */
 
 #include "../operator/operator_test_utils.hpp"
+#include "cudf/parquet_metadata_compat.hpp"
 
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
@@ -85,7 +86,7 @@ struct footer_fixture {
     auto options = cudf::io::parquet_reader_options::builder().build();
     pq::experimental::hybrid_scan_reader reader(
       cudf::host_span<uint8_t const>(bytes->data(), bytes->size()), options);
-    metadata    = reader.parquet_metadata();
+    metadata    = sirius::cudf_compat::parquet_metadata_value(reader.parquet_metadata());
     auto schema = sirius::io::parquet_helpers::extract_schema(metadata);
     projection.names.assign(schema.names.begin(), schema.names.end());
     projection.bound_types.assign(schema.types.begin(), schema.types.end());
