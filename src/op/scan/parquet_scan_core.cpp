@@ -1187,8 +1187,10 @@ parquet_scan_core::parquet_scan_core(std::unique_ptr<parquet_ingestible_table_in
   // Shared reader options — column projection only. set_filter is never applied
   // here: it is a per-split decision (FLBA files disable it) made in
   // materialize_table on a copy of these options.
+  // For a projected read, cuDF with pandas metadata enabled puts the columns that the file's
+  // pandas metadata lists as its index in front of the selected ones.
   _natural_reader_options = std::make_shared<cudf::io::parquet_reader_options>(
-    cudf::io::parquet_reader_options::builder().build());
+    cudf::io::parquet_reader_options::builder().use_pandas_metadata(false).build());
   _reader_options = std::make_shared<cudf::io::parquet_reader_options>(*_natural_reader_options);
   // Never hand cuDF an empty column list — a zero-column read over live row groups
   // hangs. is_projected() already excludes it; this pins the invariant here.

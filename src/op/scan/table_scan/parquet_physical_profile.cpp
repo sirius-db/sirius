@@ -32,6 +32,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -181,10 +182,9 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
     std::string key = "parquet-v1:";
     auto append     = [&](auto v) { key += std::to_string(v) + ":"; };
     append(o.is_enabled_convert_strings_to_categories());
-    append(o.is_enabled_use_pandas_metadata());
-    // Arrow-schema selection does not change the parsed Parquet footer used by the
-    // scan path; keep it out of the metadata identity so equivalent opens share
-    // the canonical artifact.
+    // Arrow-schema selection and pandas index selection do not change the parsed Parquet
+    // footer used by the scan path; keep them out of the metadata identity so equivalent
+    // opens share the canonical artifact.
     append(o.is_enabled_allow_mismatched_pq_schemas());
     append(o.is_enabled_ignore_missing_columns());
     append(o.is_enabled_case_sensitive_names());
@@ -203,10 +203,11 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
   // consumers continue to observe the shared footer. Option-specific profiles
   // carry their full profile in the cache key whenever they are enabled later.
   std::string const cache_namespace = canonical ? std::string{} : profile;
-  // Normal bind/pin/scan callers differ only in projection. Parse the complete
-  // footer with canonical options; the consumer applies its own projection to
-  // the resulting FileMetaData. This makes reuse independent of query columns
-  // without assuming that cuDF's projected parser is option-independent.
+  // Normal bind/pin/scan callers differ only in projection and in whether pandas
+  // metadata adds index columns to it. Parse the complete footer with canonical
+  // options; the consumer applies its own projection to the resulting
+  // FileMetaData. This makes reuse independent of query columns without assuming
+  // that cuDF's projected parser is option-independent.
   if (canonical) profile = "parquet-v1";
   auto append = [&](auto v) { profile += std::to_string(v) + ":"; };
   if (!canonical && options.get_column_names()) {
@@ -586,6 +587,58 @@ physical_profile_result check_parquet_split_profile(cudf::io::parquet::FileMetaD
   return result;
 }
 
+namespace {
+
+/// Checks that the Parquet physical type and annotation can store the declared scalar.
+/// Comparing decoded types alone is not sufficient.
+bool stores_declared_type(cudf::io::parquet::SchemaElement const& field,
+                          duckdb::LogicalType const& declared)
+{
+  namespace pq = cudf::io::parquet;
+  using T      = duckdb::LogicalTypeId;
+  // As the reader does, the converted type counts only where there is no logical type.
+  bool const has_logical = field.logical_type.has_value();
+  bool const plain       = !has_logical && !field.converted_type.has_value();
+  auto integer = [&](pq::Type physical, int bits, bool is_signed, pq::ConvertedType legacy) {
+    if (field.type != physical) return false;
+    if (has_logical) {
+      auto const& logical = *field.logical_type;
+      return logical.type == pq::LogicalType::INTEGER && logical.int_type.has_value() &&
+             logical.int_type->bitWidth == bits && logical.int_type->isSigned == is_signed;
+    }
+    if (field.converted_type.has_value()) return *field.converted_type == legacy;
+    return is_signed && bits == (physical == pq::Type::INT32 ? 32 : 64);
+  };
+  switch (declared.id()) {
+    case T::BOOLEAN: return field.type == pq::Type::BOOLEAN && plain;
+    case T::FLOAT: return field.type == pq::Type::FLOAT && plain;
+    case T::DOUBLE: return field.type == pq::Type::DOUBLE && plain;
+    case T::TINYINT: return integer(pq::Type::INT32, 8, true, pq::ConvertedType::INT_8);
+    case T::SMALLINT: return integer(pq::Type::INT32, 16, true, pq::ConvertedType::INT_16);
+    case T::INTEGER: return integer(pq::Type::INT32, 32, true, pq::ConvertedType::INT_32);
+    case T::BIGINT: return integer(pq::Type::INT64, 64, true, pq::ConvertedType::INT_64);
+    case T::UTINYINT: return integer(pq::Type::INT32, 8, false, pq::ConvertedType::UINT_8);
+    case T::USMALLINT: return integer(pq::Type::INT32, 16, false, pq::ConvertedType::UINT_16);
+    case T::UINTEGER: return integer(pq::Type::INT32, 32, false, pq::ConvertedType::UINT_32);
+    case T::UBIGINT: return integer(pq::Type::INT64, 64, false, pq::ConvertedType::UINT_64);
+    case T::VARCHAR: {
+      if (field.type != pq::Type::BYTE_ARRAY) return false;
+      if (has_logical) {
+        auto const type = field.logical_type->type;
+        return type == pq::LogicalType::STRING || type == pq::LogicalType::ENUM ||
+               type == pq::LogicalType::JSON;
+      }
+      if (!field.converted_type.has_value()) return false;
+      auto const type = *field.converted_type;
+      return type == pq::ConvertedType::UTF8 || type == pq::ConvertedType::ENUM ||
+             type == pq::ConvertedType::JSON;
+    }
+    default: return false;
+  }
+}
+
+}  // namespace
+
 physical_profile_result check_declared_parquet_schema(
   cudf::io::parquet::FileMetaData const& metadata,
   std::span<std::string const> declared_names,
@@ -603,12 +656,22 @@ physical_profile_result check_declared_parquet_schema(
   std::unordered_map<std::string, std::vector<std::size_t>> fields_by_name;
   for (auto const index : io::parquet_helpers::root_children(metadata))
     fields_by_name[metadata.schema[index].name].push_back(index);
+  // The reader selects by name and names a nested field by its dotted path, so it takes such a
+  // field for a declared column of that name when the field comes first in the file. Only a
+  // name with a dot can be a path; the nested fields are walked once for all of them.
+  std::unordered_set<std::string_view> dotted;
+  for (auto const& name : declared_names)
+    if (name.find('.') != std::string::npos) dotted.insert(name);
+  auto const nested = io::parquet_helpers::nested_field_paths_among(metadata, dotted);
   for (std::size_t d = 0; d < declared_names.size(); ++d) {
     auto const found = fields_by_name.find(declared_names[d]);
     if (found == fields_by_name.end())
       return refuse("Parquet file has no column '" + declared_names[d] + "'");
     if (found->second.size() != 1)
       return refuse("Parquet file has several columns named '" + declared_names[d] + "'");
+    if (nested.contains(declared_names[d]))
+      return refuse("Parquet column '" + declared_names[d] +
+                    "' has the name of a nested field's path");
     duckdb::LogicalType actual;
     try {
       actual = io::parquet_helpers::root_child_decoded_type(
@@ -622,6 +685,9 @@ physical_profile_result check_declared_parquet_schema(
     if (actual != declared_types[d])
       return refuse("Parquet column '" + declared_names[d] + "' is " + actual.ToString() +
                     ", declared " + declared_types[d].ToString());
+    if (!stores_declared_type(metadata.schema[found->second.front()], declared_types[d]))
+      return refuse("Parquet column '" + declared_names[d] +
+                    "' is not stored as the Parquet format stores " + declared_types[d].ToString());
   }
   result.approved   = true;
   result.validation = check_bit(later_check::schema_per_file);

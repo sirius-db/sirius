@@ -26,8 +26,12 @@
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
 #include "transparent/read_view_registry.hpp"
+#include "utils/bound_projection_fixture.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 #include "utils/sirius_test_env.hpp"
+#include "utils/transparent_execution_test_utils.hpp"
+
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <catch.hpp>
 #include <cucascade/data/data_repository.hpp>
@@ -35,6 +39,7 @@
 #include <duckdb/common/string_util.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
@@ -63,6 +68,19 @@ using sirius::test::sql_literal;
 using cells    = std::vector<std::optional<std::string>>;
 using rows     = std::vector<cells>;
 using leaf_ptr = duckdb::unique_ptr<sirius::op::sirius_physical_operator>;
+
+// Catch's default renderer for optional<string> does not print the cell value.
+std::vector<std::vector<std::string>> first_two_rows(rows const& values)
+{
+  std::vector<std::vector<std::string>> out;
+  for (auto const& row : values) {
+    if (out.size() == 2) break;
+    auto& line = out.emplace_back();
+    for (auto const& cell : row)
+      line.push_back(cell.value_or("<NULL>"));
+  }
+  return out;
+}
 
 rows cpu_rows(duckdb::QueryResult& result)
 {
@@ -234,7 +252,11 @@ struct bound_scan_fixture {
           REQUIRE(table.num_columns() == static_cast<cudf::size_type>(result.types.size()));
           std::vector<cells> columns;
           for (cudf::size_type c = 0; c < table.num_columns(); ++c) {
-            REQUIRE(table.column(c).type() == *sirius::get_cudf_type(result.types[c]));
+            auto expected = *sirius::get_cudf_type(result.types[c]);
+            INFO("published " << table.num_rows() << " rows; column " << c << " has type "
+                              << cudf::type_to_name(table.column(c).type()) << ", expected "
+                              << cudf::type_to_name(expected));
+            REQUIRE(table.column(c).type() == expected);
             columns.push_back(host_column(table.column(c), result.types[c].id()));
           }
           for (cudf::size_type r = 0; r < table.num_rows(); ++r) {
@@ -274,12 +296,19 @@ struct bound_scan_fixture {
     auto result = execute(std::move(description));
     if (result.error) { std::rethrow_exception(result.error); }
     REQUIRE(result.types == types);
+    CAPTURE(first_two_rows(result.values));
     REQUIRE(result.values == expected);
   }
 
   void schema_refused(planner::bound_parquet_scan description)
   {
     auto result = execute(std::move(description));
+    require_schema_refusal(result);
+  }
+
+  void require_schema_refusal(execution_result const& result)
+  {
+    CAPTURE(first_two_rows(result.values));
     REQUIRE(result.error);
     REQUIRE(result.values.empty());
     try {
@@ -388,6 +417,31 @@ scan::physical_profile_result check_id_and_flag(pq::FileMetaData const& footer)
   return scan::check_declared_parquet_schema(footer, names, types);
 }
 
+void check_storage(pq::Type physical,
+                   duckdb::LogicalType const& declared,
+                   bool approved,
+                   std::optional<pq::LogicalType> logical     = {},
+                   std::optional<pq::ConvertedType> converted = {})
+{
+  auto field = footer_field("v", physical);
+  if (physical == pq::Type::FIXED_LEN_BYTE_ARRAY) field.type_length = 8;
+  if (logical) field.logical_type = *logical;
+  if (converted) field.converted_type = *converted;
+  std::array<std::string, 1> names{"v"};
+  std::array<duckdb::LogicalType, 1> types{declared};
+  CAPTURE(physical,
+          declared.ToString(),
+          logical ? static_cast<int>(logical->type) : -1,
+          converted ? static_cast<int>(*converted) : -1);
+  auto result = scan::check_declared_parquet_schema(declared_footer(field), names, types);
+  INFO(result.text);
+  CHECK(result.approved == approved);
+  CHECK(result.reason ==
+        (approved ? scan::verdict_reason::none : scan::verdict_reason::parquet_type_unqualified));
+  CHECK(result.validation.test(static_cast<unsigned>(scan::later_check::schema_per_file)) ==
+        approved);
+}
+
 bool has_number(std::string const& message, std::uint64_t value)
 {
   auto number = std::to_string(value);
@@ -444,6 +498,74 @@ TEST_CASE("bound scan: declared names and types must match uniquely", "[bound_sc
   CHECK(result.reason == scan::verdict_reason::parquet_type_unqualified);
 }
 
+TEST_CASE("bound scan: scalar declarations require matching Parquet storage", "[bound_scan]")
+{
+  using D = duckdb::LogicalType;
+  using P = pq::Type;
+  using L = pq::LogicalType;
+  using C = pq::ConvertedType;
+  SECTION("unannotated native scalars")
+  {
+    check_storage(P::BOOLEAN, D::BOOLEAN, true);
+    check_storage(P::FLOAT, D::FLOAT, true);
+    check_storage(P::DOUBLE, D::DOUBLE, true);
+    check_storage(P::INT32, D::INTEGER, true);
+    check_storage(P::INT64, D::BIGINT, true);
+  }
+  SECTION("modern and legacy integer and text annotations")
+  {
+    struct integer_storage {
+      P physical;
+      D declared;
+      int8_t bits;
+      bool is_signed;
+      C legacy;
+    };
+    const integer_storage integers[] = {{P::INT32, D::TINYINT, 8, true, C::INT_8},
+                                        {P::INT32, D::SMALLINT, 16, true, C::INT_16},
+                                        {P::INT32, D::INTEGER, 32, true, C::INT_32},
+                                        {P::INT64, D::BIGINT, 64, true, C::INT_64},
+                                        {P::INT32, D::UTINYINT, 8, false, C::UINT_8},
+                                        {P::INT32, D::USMALLINT, 16, false, C::UINT_16},
+                                        {P::INT32, D::UINTEGER, 32, false, C::UINT_32},
+                                        {P::INT64, D::UBIGINT, 64, false, C::UINT_64}};
+    for (auto const& i : integers) {
+      check_storage(i.physical, i.declared, true, L{pq::IntType{i.bits, i.is_signed}});
+      check_storage(i.physical, i.declared, true, {}, i.legacy);
+    }
+    for (auto logical : {L::STRING, L::ENUM, L::JSON})
+      check_storage(P::BYTE_ARRAY, D::VARCHAR, true, L{logical});
+    for (auto legacy : {C::UTF8, C::ENUM, C::JSON})
+      check_storage(P::BYTE_ARRAY, D::VARCHAR, true, {}, legacy);
+  }
+  SECTION("invalid physical and logical pairings never certify a field")
+  {
+    check_storage(P::INT64, D::BIGINT, false, L{L::DATE});
+    check_storage(P::INT64, D::BIGINT, false, {}, C::DATE);
+    for (auto group : {L::LIST, L::MAP})
+      check_storage(P::INT32, D::INTEGER, false, L{group});
+    auto integer = L{pq::IntType{64, true}};
+    check_storage(P::BOOLEAN, D::BOOLEAN, false, integer);
+    check_storage(P::FLOAT, D::FLOAT, false, integer);
+    check_storage(P::DOUBLE, D::DOUBLE, false, integer);
+    check_storage(P::INT32, D::BIGINT, false, integer);
+    check_storage(P::FIXED_LEN_BYTE_ARRAY, D::VARCHAR, false, L{L::STRING});
+    check_storage(P::BYTE_ARRAY, D::VARCHAR, false);
+  }
+  SECTION("Null does not certify any physical carrier")
+  {
+    auto null = L{L::UNKNOWN};
+    check_storage(P::BOOLEAN, D::BOOLEAN, false, null);
+    check_storage(P::INT32, D::INTEGER, false, null);
+    check_storage(P::INT64, D::BIGINT, false, null);
+    check_storage(P::INT96, D::BIGINT, false, null);
+    check_storage(P::FLOAT, D::FLOAT, false, null);
+    check_storage(P::DOUBLE, D::DOUBLE, false, null);
+    check_storage(P::BYTE_ARRAY, D::VARCHAR, false, null);
+    check_storage(P::FIXED_LEN_BYTE_ARRAY, D::VARCHAR, false, null);
+  }
+}
+
 TEST_CASE_METHOD(bound_scan_fixture,
                  "bound scan: an undeclared decimal256 does not hide declared rows",
                  "[bound_scan]")
@@ -457,6 +579,102 @@ TEST_CASE_METHOD(bound_scan_fixture,
   auto command = "python3 -B " + quote(script.string()) + " " + quote(path);
   REQUIRE(std::system(command.c_str()) == 0);
   matches(description(path), {{"17", "false"}, {"31", "true"}});
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: pandas index metadata does not change projected columns",
+                 "[bound_scan]")
+{
+  std::string kind = GENERATE("pandas", "plain", "range");
+  CAPTURE(kind);
+  auto path = sirius::test::write_bound_projection(scratch, kind);
+  auto desc = ids(path);
+  planner::bound_parquet_column idx{kind == "range" ? "name" : "idx",
+                                    logical_type::make(type_id::BIGINT)};
+  SECTION("declare id then the other column; output both")
+  {
+    desc.columns.push_back(idx);
+    desc.output = {0, 1};
+    matches(desc, {{"17", "701"}, {"31", "903"}});
+  }
+  SECTION("declare and output only id") { matches(desc, {{"17"}, {"31"}}); }
+  SECTION("declare the other column then id; output only id")
+  {
+    desc.columns.insert(desc.columns.begin(), idx);
+    desc.output = {1};
+    matches(desc, {{"17"}, {"31"}});
+  }
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: transparent SQL projects columns with stored or range pandas indexes",
+                 "[bound_scan][integration]")
+{
+  std::string kind = GENERATE("pandas", "range");
+  auto path        = sirius::test::write_bound_projection(scratch, kind);
+  bool both        = GENERATE(false, true);
+  CAPTURE(kind, both);
+  ok("SET gpu_execution=true");
+  ok("SET enable_duckdb_fallback=false");
+  auto before            = runtime->get_transparent_execution_stats();
+  std::string projection = "id";
+  if (both) projection += kind == "range" ? ", name" : ", idx";
+  auto result =
+    con->Query("SELECT " + projection + " FROM read_parquet(" + sql_literal(path) + ")");
+  auto after = runtime->get_transparent_execution_stats();
+  if (result->HasError()) { UNSCOPED_INFO(result->GetError()); }
+  sirius::test::require_execution_path(before, after, sirius::test::execution_path::gpu);
+  REQUIRE_FALSE(result->HasError());
+  rows expected = both ? rows{{"17", "701"}, {"31", "903"}} : rows{{"17"}, {"31"}};
+  auto actual   = cpu_rows(*result);
+  CAPTURE(first_two_rows(actual));
+  REQUIRE(actual == expected);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a dotted root is not a struct child",
+                 "[bound_scan]")
+{
+  std::string kind = GENERATE("struct-first", "dot-first", "dotted");
+  CAPTURE(kind);
+  auto desc            = ids(sirius::test::write_bound_projection(scratch, kind));
+  desc.columns[0].name = "a.b";
+  if (kind == "dotted") {
+    matches(desc, {{"17"}, {"31"}});
+  } else {
+    schema_refused(desc);
+  }
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a Parquet Null column cannot be declared INTEGER",
+                 "[bound_scan]")
+{
+  std::string mode = GENERATE("undeclared", "declared but not output", "output");
+  CAPTURE(mode);
+  auto desc = ids(sirius::test::write_bound_projection(scratch, "null"));
+  if (mode == "undeclared") {
+    matches(desc, {{"17"}, {"31"}});
+    return;
+  }
+  desc.columns.push_back({"n", logical_type::make(type_id::INTEGER)});
+  if (mode == "output") desc.output = {1};
+  schema_refused(desc);
+}
+
+TEST_CASE_METHOD(bound_scan_fixture,
+                 "bound scan: a non-output UINT32 declaration checks the stored file type",
+                 "[bound_scan]")
+{
+  std::string kind = GENERATE("uint32-v1", "uint32-v2");
+  auto desc        = ids(sirius::test::write_bound_projection(scratch, kind));
+  matches(desc, {{"17"}, {"31"}});
+  desc.columns.push_back({"u", logical_type::make(type_id::UINTEGER)});
+  if (kind == "uint32-v1") {
+    schema_refused(desc);
+  } else {
+    matches(desc, {{"17"}, {"31"}});
+  }
 }
 
 TEST_CASE_METHOD(bound_scan_fixture,

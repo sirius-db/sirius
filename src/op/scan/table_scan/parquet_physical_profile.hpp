@@ -55,8 +55,10 @@ physical_profile_result check_parquet_split_profile(
   std::span<uint8_t const> original_logical_annotations = {});
 
 // Checks a declared schema against the footer's: each declared column must be one top-level
-// field of that name with that decoded type. Reads the schema tree, so it holds for a file
-// without row groups and for columns the scan does not read.
+// field of that name with that decoded type, stored with the physical type and the annotation
+// the Parquet format defines for that type. A declared name that is also the dotted path of a
+// nested field is refused, whichever of the two fields comes first. Reads the schema tree, so
+// it holds for a file without row groups and for columns the scan does not read.
 physical_profile_result check_declared_parquet_schema(
   cudf::io::parquet::FileMetaData const&,
   std::span<std::string const> declared_names,
