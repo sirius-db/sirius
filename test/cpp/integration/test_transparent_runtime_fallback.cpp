@@ -555,6 +555,7 @@ TEST_CASE_METHOD(RuntimeFallbackFixture,
     auto declined = run(csv);
     REQUIRE(declined);
     REQUIRE(declined->HasError());
+    CHECK(declined->GetErrorType() == duckdb::ExceptionType::EXECUTOR);
     CHECK(declined->GetError().find(
             "GPU plan generation failed: replan produced no logical plan") != std::string::npos);
 

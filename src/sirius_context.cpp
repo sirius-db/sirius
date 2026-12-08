@@ -2298,7 +2298,7 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       if (parser.statements.size() != 1) { return leave_to_duckdb(); }
       Planner planner(context);
       planner.CreatePlan(std::move(parser.statements[0]));
-      if (!planner.plan) { throw InternalException("replan produced no logical plan"); }
+      if (!planner.plan) { throw ExecutorException("replan produced no logical plan"); }
       Optimizer optimizer(*planner.binder, context);
       logical_plan = optimizer.Optimize(std::move(planner.plan));
     } catch (std::exception&) {
