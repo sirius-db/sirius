@@ -205,7 +205,10 @@ AND and OR (sirius_expression_logical()), arithmetic (sirius_expression_arithmet
 division for Float64 only), a LIKE pattern match (sirius_expression_like()), an IS NOT NULL
 test (sirius_expression_is_not_null()), an IS NULL test (sirius_expression_is_null()), the
 opposite of a Boolean (sirius_expression_not(), which over a LIKE is a NOT LIKE), the year of a Date32 as an Int64
-(sirius_expression_year()), an Int32 or an Int64 as a Float64 (sirius_expression_cast()), the characters of a String from a start for a length (sirius_expression_substring()) and a CASE between two expressions (sirius_expression_case()).
+(sirius_expression_year()), an Int32 or an Int64 as a Float64 (sirius_expression_cast()), the characters of a String from a start for a length (sirius_expression_substring()), a project
+node (sirius_plan_project()), a CASE between two expressions (sirius_expression_case()), a sort (sirius_plan_sort()), the first rows of an order (sirius_plan_top_n(), which takes the limit and then the keys) and one phase of an aggregation, or the
+whole of it in one phase (SIRIUS_AGGREGATE_SINGLE), with or without keys
+(sirius_plan_aggregate(): a count of rows or of the values of a column that are not NULL, sum, avg, min and max, or keys and no measure for the distinct keys).
 
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported

@@ -20,7 +20,8 @@ The public API therefore requires C++23 and standard-library support for
 - @ref sirius::ObjectStoreConfigBuilder "Object-store configuration builder" assembles the settings of one object store.
 - @ref sirius::ObjectStoreConfig "Object-store configuration" holds an immutable, validated set of those settings.
 - @ref sirius::ObjectStoreRegistry "Object-store registry" maps URI prefixes to object-store configurations.
-- @ref sirius::Plan "Physical plans" describe typed scans and filters without creating a context.
+- @ref sirius::Plan "Physical plans" describe typed scans, filters and aggregates without
+  creating a context.
 - @ref sirius::Error "Errors" describe failures returned by the API.
 
 The API is under active development. These pages describe the headers on the
@@ -64,6 +65,17 @@ byte-range fields (`start` and `length`) to zero for a whole-file scan.
 `Expression::cast()` gives an Int32 or an Int64 expression as a Float64, to compare it with one.
 `Expression::substring()` gives the characters of a String expression from a start, where the
 first character is 1, for a length: the first two of a phone number are its country code.
+
+An aggregate with keys and no measure gives the distinct keys, in any phase. A measure is a count of rows, a
+sum, an average, or with `AggregateFunction::min` and `AggregateFunction::max` the least and the
+greatest value of an Int64 or Float64 column. `AggregateFunction::count` counts the values of
+such a column that are not NULL: over a `case_()` whose other choice is
+`Expression::literal_null()`, the rows that meet a condition.
+
+`PlanNode::project()` computes one named column per expression for each row of a node.
+`PlanNode::sort()` orders the rows of a node by its keys, the first key most significant, and
+`PlanNode::top_n()` keeps the first rows of that order, up to a limit. Both keep the node's
+columns.
 
 ## More documentation
 

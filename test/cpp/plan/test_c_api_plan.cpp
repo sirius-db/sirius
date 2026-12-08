@@ -169,6 +169,21 @@ std::string refusal_message(const sirius_schema* fields, const char* data, size_
   }
   return message;
 }
+
+// The output columns of a node, as `name Type?`.
+std::string columns_of(const sirius_plan_node* node)
+{
+  constexpr std::array types{"Boolean", "Int64", "String", "Float64", "Date32", "Int32"};
+  auto* fields = sirius_plan_node_schema(node);
+  std::string text;
+  for (size_t i = 0; i < sirius_schema_field_count(fields); ++i) {
+    sirius_field field{};
+    REQUIRE(sirius_schema_field(fields, i, &field, nullptr) == SIRIUS_SUCCESS);
+    text += (i ? ", " : "") + std::string(field.name, field.name_size) + " " +
+            types[field.type - 1] + (field.nullable ? "?" : "");
+  }
+  return text;
+}
 }  // namespace
 
 TEST_CASE("C Parquet scans keep exact S3 source bytes but hide the whole URI", "[public_plan]")
@@ -985,4 +1000,247 @@ TEST_CASE("C shared handles can lose their final references on worker threads", 
     start.count_down();
   }
   CHECK(failures == 0);
+}
+
+TEST_CASE("C project nodes over a file scan name their columns and keep to their input",
+          "[public_plan][plan]")
+{
+  auto fields            = schema();
+  auto leaf              = scan(fields.get());
+  auto id                = column(leaf.get(), 0);
+  auto active            = column(leaf.get(), 1);
+  auto yes               = truth();
+  sirius_expression* raw = nullptr;
+  REQUIRE(sirius_expression_arithmetic(
+            id.get(), SIRIUS_ARITHMETIC_ADD, literal(1).get(), &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle next(raw, sirius_expression_release);
+  const sirius_named_expression columns[] = {
+    {next.get(), "next", 4}, {active.get(), "active", 6}, {yes.get(), "yes", 3}};
+  sirius_plan_node* out = nullptr;
+  REQUIRE(sirius_plan_project(leaf.get(), columns, 3, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle projected(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(projected.get()) == SIRIUS_NODE_PROJECT);
+  CHECK(sirius_plan_node_input(projected.get()) == leaf.get());
+  // A column has its expression's type and nullability, and a literal belongs to any input.
+  CHECK(columns_of(projected.get()) == "next Int64?, active Boolean, yes Boolean");
+  CHECK(std::string(sirius_plan_describe(plan(projected.get()).get())) ==
+        "e1 = $0\n"
+        "e2 = 1\n"
+        "e0 = e1 + e2\n"
+        "e3 = $1\n"
+        "e4 = true\n"
+        "Project [next := e0, active := e3, yes := e4]\n"
+        "└─ ParquetScan(path=\"missing.parquet\")\n");
+  // What is above the project reads the project's columns.
+  auto renamed                          = column(projected.get(), 0);
+  const sirius_named_expression again[] = {{renamed.get(), "id", 2}};
+  REQUIRE(sirius_plan_project(projected.get(), again, 1, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle outer(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_input(outer.get()) == projected.get());
+  CHECK(columns_of(outer.get()) == "id Int64?");
+
+  auto refusal =
+    [&](const sirius_plan_node* input, const sirius_named_expression* items, size_t count) {
+      sirius_error* error = nullptr;
+      CHECK(sirius_plan_project(input, items, count, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+      CHECK(out == nullptr);
+      REQUIRE(error != nullptr);
+      std::string message(sirius_error_message(error), sirius_error_message_size(error));
+      sirius_error_destroy(error);
+      return message;
+    };
+  const sirius_named_expression of_input[] = {{id.get(), "id", 2}};
+  const sirius_named_expression twice[]    = {{id.get(), "a", 1}, {active.get(), "a", 1}};
+  const sirius_named_expression unnamed[]  = {{id.get(), "", 0}};
+  const sirius_named_expression missing[]  = {{nullptr, "a", 1}};
+  const sirius_named_expression not_utf8[] = {{id.get(), "\xff", 1}};
+  CHECK(refusal(projected.get(), of_input, 1) ==
+        "Output expression belongs to another input scope");
+  CHECK(refusal(leaf.get(), twice, 2) == "Duplicate output column name");
+  CHECK(refusal(leaf.get(), unnamed, 1) == "Expected nonempty bytes");
+  CHECK(refusal(leaf.get(), missing, 1) == "Output expression is NULL");
+  CHECK(refusal(leaf.get(), not_utf8, 1) == "Output column name is not UTF-8");
+  CHECK(refusal(leaf.get(), columns, 0) == "Expected at least one output column");
+  CHECK(refusal(leaf.get(), nullptr, 1) == "Expected at least one output column");
+  CHECK(refusal(nullptr, columns, 3) == "Project input is NULL");
+  CHECK(sirius_plan_project(leaf.get(), columns, 3, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C aggregates over a file scan give each phase its output columns", "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"flag", 4, SIRIUS_TYPE_STRING, 1},
+                                 {"price", 5, SIRIUS_TYPE_FLOAT64, 0},
+                                 {"units", 5, SIRIUS_TYPE_INT64, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 3, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw_schema, sirius_schema_release);
+  auto leaf             = scan(columns.get());
+  sirius_plan_node* out = nullptr;
+  auto aggregate        = [&](const sirius_plan_node* input,
+                       sirius_aggregate_phase phase,
+                       std::vector<size_t> keys,
+                       std::vector<sirius_measure> measures) {
+    REQUIRE(
+      sirius_plan_aggregate(
+        input, phase, keys.data(), keys.size(), measures.data(), measures.size(), &out, nullptr) ==
+      SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  const sirius_measure average = {SIRIUS_AGGREGATE_AVG, 1, "avg", 3};
+  const sirius_measure rows    = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "rows", 4};
+  const sirius_measure sold    = {SIRIUS_AGGREGATE_COUNT, 2, "sold", 4};
+  const sirius_measure most    = {SIRIUS_AGGREGATE_MAX, 2, "most", 4};
+
+  // A partial average is its sum and its count. A count is never NULL; an average and a
+  // maximum of no value are, whatever their column declares.
+  auto partial = aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {average, rows, sold, most});
+  CHECK(sirius_plan_node_get_kind(partial.get()) == SIRIUS_NODE_AGGREGATE);
+  CHECK(sirius_plan_node_input(partial.get()) == leaf.get());
+  CHECK(columns_of(partial.get()) ==
+        "flag String?, avg Float64?, avg.count Int64, rows Int64, sold Int64, most Int64?");
+  // The final phase reads each state at its column, an average's count after its sum.
+  auto final = aggregate(partial.get(),
+                         SIRIUS_AGGREGATE_FINAL,
+                         {0},
+                         {{SIRIUS_AGGREGATE_AVG, 1, "avg", 3},
+                          {SIRIUS_AGGREGATE_COUNT_STAR, 3, "rows", 4},
+                          {SIRIUS_AGGREGATE_COUNT, 4, "sold", 4},
+                          {SIRIUS_AGGREGATE_MAX, 5, "most", 4}});
+  CHECK(columns_of(final.get()) ==
+        "flag String?, avg Float64?, rows Int64, sold Int64, most Int64?");
+  CHECK(std::string(sirius_plan_describe(plan(final.get()).get())) ==
+        "Aggregate final keys=[flag] measures=[avg(avg), count(*), count(sold), max(most)]\n"
+        "└─ Aggregate partial keys=[flag] measures=[avg(price), count(*), count(units), "
+        "max(units)]\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n");
+  // One phase gives the final columns from the raw rows.
+  auto single = aggregate(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0}, {average, rows, sold, most});
+  CHECK(columns_of(single.get()) == columns_of(final.get()));
+  // Measures without a key are one row, and keys without a measure are the distinct keys.
+  CHECK(columns_of(aggregate(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {rows}).get()) ==
+        "rows Int64");
+  CHECK(columns_of(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {2, 0}, {}).get()) ==
+        "units Int64?, flag String?");
+
+  auto refusal = [&](const sirius_plan_node* input,
+                     sirius_aggregate_phase phase,
+                     std::vector<size_t> keys,
+                     std::vector<sirius_measure> measures) {
+    sirius_error* error = nullptr;
+    CHECK(
+      sirius_plan_aggregate(
+        input, phase, keys.data(), keys.size(), measures.data(), measures.size(), &out, &error) ==
+      SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    std::string message(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return message;
+  };
+  CHECK(refusal(leaf.get(), 0, {0}, {rows}) == "Unknown aggregate phase");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {}) ==
+        "Expected at least one key or measure");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {3}, {rows}) == "Key column is out of range");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0, 0}, {rows}) == "Duplicate key column");
+  // A sum reads a number, an average a Float64, and the state of a count is an Int64.
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_SUM, 0, "s", 1}}) ==
+        "Measure column is not Int64 or Float64");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_AVG, 2, "a", 1}}) ==
+        "Average column is not Float64");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_FINAL, {}, {{SIRIUS_AGGREGATE_COUNT, 1, "c", 1}}) ==
+        "Measure column is not Int64");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{SIRIUS_AGGREGATE_MAX, 3, "m", 1}}) ==
+        "Measure column is out of range");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {{7, 1, "m", 1}}) ==
+        "Unknown aggregate function");
+  // A measure is not named like a key or like another measure.
+  CHECK(refusal(leaf.get(),
+                SIRIUS_AGGREGATE_SINGLE,
+                {0},
+                {{SIRIUS_AGGREGATE_COUNT_STAR, 0, "flag", 4}}) == "Duplicate output column name");
+  CHECK(refusal(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0}, {rows, rows}) ==
+        "Duplicate output column name");
+  CHECK(refusal(nullptr, SIRIUS_AGGREGATE_SINGLE, {0}, {rows}) == "Aggregate input is NULL");
+}
+
+TEST_CASE("C sort nodes over a file scan keep the schema and print their keys",
+          "[public_plan][plan]")
+{
+  auto fields                  = schema();
+  auto leaf                    = scan(fields.get());
+  const sirius_sort_key keys[] = {{1, 1, 1}, {0, 0, 0}};
+  sirius_plan_node* out        = nullptr;
+  REQUIRE(sirius_plan_sort(leaf.get(), keys, 2, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle sorted(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(sorted.get()) == SIRIUS_NODE_SORT);
+  CHECK(sirius_plan_node_input(sorted.get()) == leaf.get());
+  CHECK(sirius_plan_node_schema(sorted.get()) == fields.get());
+  CHECK(std::string(sirius_plan_describe(plan(sorted.get()).get())) ==
+        "Sort [active desc nulls first, id asc]\n"
+        "└─ ParquetScan(path=\"missing.parquet\")\n");
+  // A sort is an input as any other: a filter over it reads its columns.
+  auto kept = filter(sorted.get(), compare(column(sorted.get(), 0).get(), literal(10).get()).get());
+  CHECK(std::string(sirius_plan_describe(plan(kept.get()).get())) ==
+        "e1 = $0\n"
+        "e2 = 10\n"
+        "e0 = e1 = e2\n"
+        "Filter(e0)\n"
+        "└─ Sort [active desc nulls first, id asc]\n"
+        "   └─ ParquetScan(path=\"missing.parquet\")\n");
+
+  auto refusal = [&](const sirius_plan_node* input, const sirius_sort_key* items, size_t count) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_sort(input, items, count, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    std::string message(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return message;
+  };
+  const sirius_sort_key twice[]     = {{0, 0, 0}, {0, 1, 0}};
+  const sirius_sort_key outside[]   = {{2, 0, 0}};
+  const sirius_sort_key direction[] = {{0, 2, 0}};
+  const sirius_sort_key placement[] = {{0, 0, 2}};
+  CHECK(refusal(leaf.get(), keys, 0) == "Expected at least one sort key");
+  CHECK(refusal(leaf.get(), nullptr, 2) == "Expected at least one sort key");
+  CHECK(refusal(leaf.get(), twice, 2) == "Duplicate sort key column");
+  CHECK(refusal(leaf.get(), outside, 1) == "Sort key column is out of range");
+  CHECK(refusal(leaf.get(), direction, 1) ==
+        "Sort key direction and NULL placement must be 0 or 1");
+  CHECK(refusal(leaf.get(), placement, 1) ==
+        "Sort key direction and NULL placement must be 0 or 1");
+  CHECK(refusal(nullptr, keys, 2) == "Sort input is NULL");
+  CHECK(sirius_plan_sort(leaf.get(), keys, 2, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C top-N nodes print their limit and keys and refuse no rows or keys",
+          "[public_plan][plan]")
+{
+  auto fields                  = schema();
+  auto leaf                    = scan(fields.get());
+  const sirius_sort_key keys[] = {{0, 1, 0}, {1, 0, 1}};
+  sirius_plan_node* out        = nullptr;
+  REQUIRE(sirius_plan_top_n(leaf.get(), 100, keys, 2, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle first(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(first.get()) == SIRIUS_NODE_TOP_N);
+  CHECK(sirius_plan_node_input(first.get()) == leaf.get());
+  CHECK(sirius_plan_node_schema(first.get()) == fields.get());
+  CHECK(std::string(sirius_plan_describe(plan(first.get()).get())) ==
+        "TopN 100 [id desc, active asc nulls first]\n"
+        "└─ ParquetScan(path=\"missing.parquet\")\n");
+
+  // No row to keep, no key, a key twice, a key outside the schema, a direction that is not 0
+  // or 1, and no input.
+  const sirius_sort_key twice[]   = {{0, 0, 0}, {0, 1, 0}};
+  const sirius_sort_key outside[] = {{2, 0, 0}};
+  const sirius_sort_key unknown[] = {{0, 2, 0}};
+  CHECK(sirius_plan_top_n(leaf.get(), 0, keys, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_plan_top_n(leaf.get(), 100, keys, 0, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), 100, nullptr, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), 100, twice, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), 100, outside, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), 100, unknown, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(nullptr, 100, keys, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), 100, keys, 2, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }

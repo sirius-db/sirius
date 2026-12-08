@@ -105,6 +105,34 @@ struct filter {
   owner<sirius_plan_node> input;
   owner<sirius_expression> predicate;
 };
+struct project {
+  owner<sirius_plan_node> input;
+  std::vector<owner<sirius_expression>> columns;
+};
+struct sort_key {
+  size_t column;
+  bool descending;
+  bool nulls_first;
+};
+struct sort {
+  owner<sirius_plan_node> input;
+  std::vector<sort_key> keys;
+};
+struct top_n {
+  owner<sirius_plan_node> input;
+  std::vector<sort_key> keys;
+  uint64_t limit;
+};
+struct measure {
+  sirius_aggregate_function function;
+  size_t column;
+};
+struct aggregate {
+  owner<sirius_plan_node> input;
+  sirius_aggregate_phase phase;
+  std::vector<size_t> keys;
+  std::vector<measure> measures;
+};
 inline constexpr size_t max_depth = 256;
 }  // namespace sirius::c_api::plan
 
@@ -151,7 +179,12 @@ struct sirius_expression {
   }
 };
 struct sirius_plan_node {
-  using value_type = std::variant<sirius::c_api::plan::parquet_scan, sirius::c_api::plan::filter>;
+  using value_type = std::variant<sirius::c_api::plan::parquet_scan,
+                                  sirius::c_api::plan::filter,
+                                  sirius::c_api::plan::aggregate,
+                                  sirius::c_api::plan::project,
+                                  sirius::c_api::plan::sort,
+                                  sirius::c_api::plan::top_n>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;
