@@ -100,24 +100,28 @@ std::unique_ptr<cudf::column> rebuild(column_metadata const& c,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
-  auto const id       = static_cast<cudf::type_id>(c.type_id);
-  auto const rows     = static_cast<cudf::size_type>(c.num_rows);
-  bitmask_buffer mask = c.has_null_mask && c.null_mask_size > 0 ? std::move(*((next++)->mask))
-                                                                : make_mask(0, stream, mr);
-  rmm::device_buffer data =
-    c.has_data && c.data_size > 0 ? std::move(*((next++)->data)) : rmm::device_buffer{};
+  auto const id           = static_cast<cudf::type_id>(c.type_id);
+  auto const rows         = static_cast<cudf::size_type>(c.num_rows);
+  bitmask_buffer mask     = c.has_null_mask && c.null_mask_size > 0 ? std::move(*((next++)->mask))
+                                                                    : make_mask(0, stream, mr);
+  column_data_buffer data = c.has_data && c.data_size > 0 ? std::move(*((next++)->data))
+                                                          : make_column_data_buffer(0, stream, mr);
   if (id == cudf::type_id::STRING) {
-    auto const& o = c.children.front();
-    rmm::device_buffer offsets_data =
-      o.has_data && o.data_size > 0 ? std::move(*((next++)->data)) : rmm::device_buffer{};
+    auto const& o                   = c.children.front();
+    column_data_buffer offsets_data = o.has_data && o.data_size > 0
+                                        ? std::move(*((next++)->data))
+                                        : make_column_data_buffer(0, stream, mr);
     auto offsets =
       std::make_unique<cudf::column>(cudf::data_type{static_cast<cudf::type_id>(o.type_id)},
                                      rows + 1,
                                      std::move(offsets_data),
                                      make_mask(0, stream, mr),
                                      0);
-    return cudf::make_strings_column(
-      rows, std::move(offsets), std::move(data), c.null_count, std::move(mask));
+    return cudf::make_strings_column(rows,
+                                     std::move(offsets),
+                                     strings_data_buffer(std::move(data)),
+                                     c.null_count,
+                                     std::move(mask));
   }
   cudf::data_type const type =
     cudf::is_fixed_point(cudf::data_type{id}) ? cudf::data_type{id, c.scale} : cudf::data_type{id};
@@ -244,8 +248,8 @@ std::unique_ptr<incoming_batch> incoming_batch::land(batch_header header,
             buffer.mask = std::make_unique<bitmask_buffer>(
               make_mask(b.size, stream, gpu.get_default_allocator()));
           } else {
-            buffer.data =
-              std::make_unique<rmm::device_buffer>(b.size, stream, gpu.get_default_allocator());
+            buffer.data = std::make_unique<column_data_buffer>(
+              make_column_data_buffer(b.size, stream, gpu.get_default_allocator()));
           }
           out->_gpu_buffers.push_back(std::move(buffer));
         }

@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "data/spill_chunked_converters.hpp"
 #include "operator/operator_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
@@ -400,7 +401,8 @@ std::unique_ptr<cudf::column> make_ordering_strings(::cuda::stream_ref stream)
                           offsets.size() * sizeof(std::int32_t),
                           cudaMemcpyHostToDevice,
                           stream.get()) == cudaSuccess);
-  rmm::device_buffer data(chars.data(), chars.size(), stream);
+  auto data = sirius::copy_column_data_buffer(
+    chars.data(), chars.size(), stream, cudf::get_current_device_resource_ref());
   auto mask                      = cudf::create_null_mask(5, cudf::mask_state::ALL_VALID, stream);
   cudf::bitmask_type const valid = 0b11011;
   REQUIRE(
@@ -408,7 +410,7 @@ std::unique_ptr<cudf::column> make_ordering_strings(::cuda::stream_ref stream)
     cudaSuccess);
   stream.sync();
   return cudf::make_strings_column(
-    5, std::move(offset_column), std::move(data), 1, std::move(mask));
+    5, std::move(offset_column), sirius::strings_data_buffer(std::move(data)), 1, std::move(mask));
 }
 
 void require_column_bytes(cudf::column_view expected,

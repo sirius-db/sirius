@@ -17,6 +17,7 @@
 #pragma once
 
 #include "cudf/bitmask_buffer.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "exchange/wire.hpp"
 
 #include <cudf/column/column.hpp>
@@ -108,7 +109,7 @@ class incoming_batch {
 
  public:
   struct gpu_buffer {
-    std::unique_ptr<rmm::device_buffer> data;
+    std::unique_ptr<column_data_buffer> data;
     std::unique_ptr<bitmask_buffer> mask;
   };
 
