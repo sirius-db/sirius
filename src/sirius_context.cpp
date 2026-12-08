@@ -42,10 +42,10 @@
 #include "memory/resource_ref_utils.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/topology_index.hpp"
-#include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_sql_rewrite.hpp"
 #include "transparent/connection_provenance.hpp"
+#include "transparent/gpu_plan_validation.hpp"
 #include "transparent/physical_sirius_execution.hpp"
 #include "transparent/plan_source_policy.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -2306,79 +2306,18 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     // replanning and logical-plan copying must finish before entering this window.
     // Keep acquisition inside this try so runtime-unavailable errors use the fallback below.
     SlotGuard plan_window(*this, context, sirius::exec::query_admission::access::planning);
-    auto physical_original_views =
-      prepared.physical_plan
-        ? sirius::op::scan::capture_bound_read_views(prepared.physical_plan->Root(), context)
-        : std::vector<sirius::op::scan::bound_read_view>{};
-    // Validate that the captured logical plan is GPU-translatable before we
-    // install a reusable transparent execution operator for prepared statements.
-    //
-    // For plans whose LogicalGet does not implement Copy (bind_data has no
-    // serializer), validation runs against `logical_plan`
-    // directly and consumes it; we then re-plan from `unbound_statement` for
-    // the actual execution path. PhysicalSiriusExecution falls back to
-    // re-planning per execute when its `logical_plan_` is null.
-    auto planner = conn_state
-                     ? std::make_unique<sirius::planner::sirius_physical_plan_generator>(
-                         context,
-                         sirius::planner::scan_contract_provenance{
-                           std::nullopt, conn_state->planning_generation()})
-                     : std::make_unique<sirius::planner::sirius_physical_plan_generator>(context);
-
-    planner->cte_reader_proofs  = cte_reader_proofs;
-    planner->copy_statement_sql = current_query_sql;
-    // Hand the validated plan over instead of discarding it, so the first execution can skip
-    // an identical rebuild. Stamp the pinned-registry epoch the plan was built against: the
-    // execution window re-checks it and rebuilds if a pin or unpin landed in between.
-    auto const validated_plan_pin_epoch = get_scan_manager().pin_registry_epoch();
-    duckdb::unique_ptr<sirius::op::sirius_physical_operator> validated_sirius_plan;
-    if (plan_is_copyable) {
-      validated_sirius_plan = planner->create_plan(std::move(validation_plan));
-    } else {
-      // Validate by consuming the freshly re-planned logical_plan; the
-      // PhysicalSiriusExecution operator re-plans from the SQL string we
-      // cached above when the one-shot validated plan has been consumed.
-      validated_sirius_plan = planner->create_plan(std::move(logical_plan));
-      logical_plan.reset();  // signal PhysicalSiriusExecution to use the SQL replan path
-    }
-    // The plan's distributed query number, if it has one: a later statement that reuses the plan
-    // (EXECUTE of a prepared statement) ties it to its own execution window.
-    auto const validated_distributed_query = conn_state ? conn_state->planned_distributed_query : 0;
-
-    duckdb::Value read_view_injection;
-    if (context.TryGetCurrentSetting("sirius_test_inject_read_view_mismatch",
-                                     read_view_injection) &&
-        !read_view_injection.IsNull()) {
-      auto const stage = read_view_injection.ToString();
-      if (stage == "finalize" || stage == "swap") {
-        planner->read_views->inject_mismatch_for_testing(stage == "swap");
-      }
-    }
-
-    auto comparison = sirius::transparent::compare_read_views(
+    // If Copy is unsupported, consume the logical plan for the first execution. Once that
+    // validated plan is consumed, PhysicalSiriusExecution re-plans from SQL.
+    auto validated = sirius::transparent::validate_gpu_plan(
+      *this,
+      context,
+      prepared,
+      std::move(plan_is_copyable ? validation_plan : logical_plan),
       candidate_source,
       logical_original_views ? &*logical_original_views : nullptr,
-      physical_original_views,
-      *planner->read_views);
-    if (!comparison.equal) {
-      auto message = sirius::transparent::describe_read_view_mismatch(comparison);
-      record_transparent_read_view_mismatch();
-      SIRIUS_LOG_INFO(
-        "Transparent execution read-view comparison failed ({}): {}",
-        candidate_source == sirius::transparent::candidate_origin::copy ? "copy" : "replan",
-        message);
-      throw NotImplementedException(message);
-    }
-    sirius::transparent::share_equal_read_view_identities(
-      logical_original_views ? &*logical_original_views : nullptr,
-      physical_original_views,
-      *planner->read_views);
-    planner->read_views->publish_correspondence(
-      sirius::op::scan::certificate_evidence_scope::binding_correspondence,
-      comparison.correspondence,
-      physical_original_views);
-
-    SIRIUS_LOG_INFO("Transparent execution: Sirius physical plan generated successfully");
+      cte_reader_proofs,
+      current_query_sql,
+      conn_state.get());
 
     // Stash DuckDB's CPU plan before overwriting it, wrapped in a minimal
     // PreparedStatementData. On a runtime GPU failure PhysicalSiriusExecution runs
@@ -2396,18 +2335,18 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       std::move(logical_plan),
       candidate_source,
       std::move(logical_original_views),
-      std::move(physical_original_views),
+      std::move(validated.physical_original_views),
       current_query_sql,
       prepared.types,
       prepared.names,
       std::move(cpu_fallback),
       source_policy,
       0,
-      std::move(validated_sirius_plan),
-      validated_plan_pin_epoch,
+      std::move(validated.plan),
+      validated.pin_epoch,
       context.transaction.ActiveTransaction().global_transaction_id,
       std::move(cte_reader_proofs),
-      validated_distributed_query,
+      validated.distributed_query,
       conn_state && conn_state->plan_rewritten());
     new_physical_plan->SetRoot(sirius_op);
 
