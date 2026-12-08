@@ -15,6 +15,8 @@
  */
 
 #include "helper/type_conversions.hpp"
+#include "log/logging.hpp"
+#include "mgpu_test_utils.hpp"
 #include "operator_test_utils.hpp"
 #include "utils/test_physical_operator.hpp"
 
@@ -24,9 +26,14 @@
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <op/sirius_physical_hash_join.hpp>
 #include <sirius_config.hpp>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -36,12 +43,10 @@ using namespace sirius::test::operator_utils;
 
 namespace {
 
-constexpr int32_t num_keys       = 10;
-constexpr int32_t num_left_rows  = 200;
-constexpr int32_t num_right_rows = 50;
-constexpr uint64_t one_slice     = 1ULL << 40;
-constexpr uint64_t tiny_batch    = 4096;
-constexpr std::size_t inner_rows = num_left_rows * (num_right_rows / num_keys);
+constexpr uint64_t one_slice  = 1ULL << 40;
+constexpr uint64_t tiny_batch = 4096;
+
+using nullable_keys = std::vector<std::optional<int32_t>>;
 
 struct join_fixture {
   duckdb::unique_ptr<duckdb::LogicalComparisonJoin> logical_join;
@@ -49,13 +54,13 @@ struct join_fixture {
 };
 
 //! `left.key = right.key` with left {key INTEGER, payload VARCHAR} and right {key INTEGER, value
-//! INTEGER}. INNER outputs every left and right column; SEMI outputs the left columns.
+//! INTEGER}. INNER and LEFT output every left and right column; SEMI outputs the left columns.
 join_fixture make_join(duckdb::JoinType join_type, uint64_t hash_partition_bytes)
 {
   join_fixture f;
   f.logical_join        = duckdb::make_uniq<duckdb::LogicalComparisonJoin>(join_type);
   f.logical_join->types = {duckdb::LogicalType::INTEGER, duckdb::LogicalType::VARCHAR};
-  if (join_type == duckdb::JoinType::INNER) {
+  if (join_type != duckdb::JoinType::SEMI) {
     f.logical_join->types.push_back(duckdb::LogicalType::INTEGER);
     f.logical_join->types.push_back(duckdb::LogicalType::INTEGER);
   }
@@ -96,22 +101,26 @@ join_fixture make_join(duckdb::JoinType join_type, uint64_t hash_partition_bytes
   return f;
 }
 
+//! @p left_keys with payload "left row <i> ...", and @p right_keys with value 1000 + i.
 std::vector<std::shared_ptr<cucascade::data_batch>> make_inputs(
-  cucascade::memory::memory_space& space)
+  cucascade::memory::memory_space& space,
+  nullable_keys const& left_keys,
+  std::vector<int32_t> const& right_keys)
 {
-  std::vector<int32_t> left_keys;
+  std::vector<int32_t> key_values;
+  std::vector<bool> key_valids;
   std::vector<std::string> payloads;
-  for (int32_t i = 0; i < num_left_rows; ++i) {
-    left_keys.push_back(i % num_keys);
+  for (std::size_t i = 0; i < left_keys.size(); ++i) {
+    key_values.push_back(left_keys[i].value_or(0));
+    key_valids.push_back(left_keys[i].has_value());
     payloads.push_back("left row " + std::to_string(i) + " with a longer payload");
   }
-  std::vector<int32_t> right_keys, right_values;
-  for (int32_t i = 0; i < num_right_rows; ++i) {
-    right_keys.push_back(i % num_keys);
-    right_values.push_back(1000 + i);
+  std::vector<int32_t> right_values;
+  for (std::size_t i = 0; i < right_keys.size(); ++i) {
+    right_values.push_back(1000 + static_cast<int32_t>(i));
   }
   auto left = concatenate_batches_horizontal(
-    {make_numeric_batch<int32_t>(space, left_keys, cudf::type_id::INT32),
+    {make_numeric_batch_with_nulls<int32_t>(space, key_values, key_valids, cudf::type_id::INT32),
      make_string_batch(space, payloads)},
     space);
   auto right = make_two_column_batch<int32_t, int32_t>(
@@ -119,16 +128,39 @@ std::vector<std::shared_ptr<cucascade::data_batch>> make_inputs(
   return {left, right};
 }
 
-//! The number of output batches of @p join over the inputs, and its output rows, sorted because
-//! the order of a hash join's matches is unspecified.
+//! Keys 0..9, repeated: 20 left rows and 5 right rows per key.
+nullable_keys repeated_left_keys()
+{
+  nullable_keys keys;
+  for (int32_t i = 0; i < 200; ++i) {
+    keys.push_back(i % 10);
+  }
+  return keys;
+}
+
+std::vector<int32_t> repeated_right_keys()
+{
+  std::vector<int32_t> keys;
+  for (int32_t i = 0; i < 50; ++i) {
+    keys.push_back(i % 10);
+  }
+  return keys;
+}
+
+//! The number of output batches of a join and its output rows, sorted because the order of a hash
+//! join's matches is unspecified. A NULL cell renders as "NULL".
 struct join_output {
   std::size_t num_batches = 0;
   std::vector<std::string> rows;
 };
 
-join_output run(sirius_physical_hash_join& join, cucascade::memory::memory_space& space)
+join_output run(sirius_physical_hash_join& join,
+                cucascade::memory::memory_space& space,
+                nullable_keys const& left_keys,
+                std::vector<int32_t> const& right_keys)
 {
-  auto outputs = join.execute(pipelineable_operator_data(make_inputs(space)), default_stream());
+  auto outputs = join.execute(pipelineable_operator_data(make_inputs(space, left_keys, right_keys)),
+                              default_stream());
   auto const& batches =
     dynamic_cast<const pipelineable_operator_data&>(*outputs).get_data_batches();
   join_output result;
@@ -137,16 +169,17 @@ join_output run(sirius_physical_hash_join& join, cucascade::memory::memory_space
     auto const view = sirius::get_cudf_table_view(*batch);
     std::vector<std::string> rows(view.num_rows());
     for (cudf::size_type col = 0; col < view.num_columns(); ++col) {
+      auto const valids = copy_validity_to_host(view.column(col));
+      std::vector<std::string> cells;
       if (col == 1) {
-        auto const values = copy_column_to_host<std::string>(view.column(col));
-        for (std::size_t row = 0; row < rows.size(); ++row) {
-          rows[row] += values[row] + "|";
-        }
+        cells = copy_column_to_host<std::string>(view.column(col));
       } else {
-        auto const values = copy_column_to_host<int32_t>(view.column(col));
-        for (std::size_t row = 0; row < rows.size(); ++row) {
-          rows[row] += std::to_string(values[row]) + "|";
+        for (auto const value : copy_column_to_host<int32_t>(view.column(col))) {
+          cells.push_back(std::to_string(value));
         }
+      }
+      for (std::size_t row = 0; row < rows.size(); ++row) {
+        rows[row] += (valids[row] ? cells[row] : std::string{"NULL"}) + "|";
       }
     }
     result.rows.insert(result.rows.end(), rows.begin(), rows.end());
@@ -155,36 +188,162 @@ join_output run(sirius_physical_hash_join& join, cucascade::memory::memory_space
   return result;
 }
 
+//! Runs @p join_type over the inputs whole and in slices of @p batch_bytes, and checks that both
+//! give the same rows. Returns the whole output.
+join_output check_slices_match_whole(duckdb::JoinType join_type,
+                                     uint64_t batch_bytes,
+                                     nullable_keys const& left_keys,
+                                     std::vector<int32_t> const& right_keys)
+{
+  auto& space = *get_default_gpu_space();
+  auto whole  = make_join(join_type, one_slice);
+  auto sliced = make_join(join_type, batch_bytes);
+
+  auto expected = run(*whole.hash_join, space, left_keys, right_keys);
+  auto actual   = run(*sliced.hash_join, space, left_keys, right_keys);
+
+  REQUIRE(expected.num_batches == 1);
+  if (expected.rows.size() > 1) {
+    CHECK(actual.num_batches > 1);
+  } else {
+    CHECK(actual.num_batches == 1);
+  }
+  CHECK(actual.rows == expected.rows);
+  return expected;
+}
+
+bool log_dir_contains(std::filesystem::path const& log_dir, std::string const& needle)
+{
+  (void)sirius::log::get_sink()->flush();
+  std::error_code ec;
+  for (auto const& entry : std::filesystem::recursive_directory_iterator(log_dir, ec)) {
+    if (!entry.is_regular_file()) { continue; }
+    std::ifstream in(entry.path());
+    std::stringstream contents;
+    contents << in.rdbuf();
+    if (contents.str().find(needle) != std::string::npos) { return true; }
+  }
+  return false;
+}
+
 }  // namespace
 
 TEST_CASE("hash join splits an output above hash_partition_bytes into row slices",
           "[physical_hash_join][hash_join_output_slices]")
 {
-  auto& space = *get_default_gpu_space();
-  auto whole  = make_join(duckdb::JoinType::INNER, one_slice);
-  auto sliced = make_join(duckdb::JoinType::INNER, tiny_batch);
+  auto const output = check_slices_match_whole(
+    duckdb::JoinType::INNER, tiny_batch, repeated_left_keys(), repeated_right_keys());
+  CHECK(output.rows.size() == 200 * 5);
+}
 
-  auto const expected = run(*whole.hash_join, space);
-  auto const actual   = run(*sliced.hash_join, space);
+TEST_CASE("LEFT join output slices pad each unmatched row once",
+          "[physical_hash_join][hash_join_output_slices]")
+{
+  // Keys 10 and 11 have no right rows.
+  nullable_keys left_keys;
+  for (int32_t i = 0; i < 240; ++i) {
+    left_keys.push_back(i % 12);
+  }
+  auto const output =
+    check_slices_match_whole(duckdb::JoinType::LEFT, tiny_batch, left_keys, repeated_right_keys());
+  CHECK(output.rows.size() == 200 * 5 + 40);
+  CHECK(std::count_if(output.rows.begin(), output.rows.end(), [](std::string const& row) {
+          return row.ends_with("|NULL|NULL|");
+        }) == 40);
+}
 
-  REQUIRE(expected.num_batches == 1);
-  REQUIRE(expected.rows.size() == inner_rows);
-  CHECK(actual.num_batches > 1);
-  CHECK(actual.rows == expected.rows);
+TEST_CASE("hash join output slices drop NULL keys from INNER and keep them in LEFT",
+          "[physical_hash_join][hash_join_output_slices]")
+{
+  auto left_keys = repeated_left_keys();
+  for (std::size_t i = 0; i < left_keys.size(); i += 7) {
+    left_keys[i] = std::nullopt;
+  }
+  auto const null_keys =
+    static_cast<std::size_t>(std::count(left_keys.begin(), left_keys.end(), std::nullopt));
+
+  SECTION("INNER")
+  {
+    auto const output = check_slices_match_whole(
+      duckdb::JoinType::INNER, tiny_batch, left_keys, repeated_right_keys());
+    CHECK(output.rows.size() == (200 - null_keys) * 5);
+  }
+  SECTION("LEFT")
+  {
+    auto const output = check_slices_match_whole(
+      duckdb::JoinType::LEFT, tiny_batch, left_keys, repeated_right_keys());
+    CHECK(output.rows.size() == (200 - null_keys) * 5 + null_keys);
+  }
+}
+
+TEST_CASE("hash join output slices handle a join without matches",
+          "[physical_hash_join][hash_join_output_slices]")
+{
+  std::vector<int32_t> const unmatched_right_keys = {100, 101, 102};
+
+  SECTION("INNER emits one empty batch")
+  {
+    auto const output = check_slices_match_whole(
+      duckdb::JoinType::INNER, tiny_batch, repeated_left_keys(), unmatched_right_keys);
+    CHECK(output.rows.empty());
+  }
+  SECTION("LEFT pads every left row")
+  {
+    auto const output = check_slices_match_whole(
+      duckdb::JoinType::LEFT, tiny_batch, repeated_left_keys(), unmatched_right_keys);
+    CHECK(output.rows.size() == 200);
+  }
 }
 
 TEST_CASE("SEMI join output slices gather only the left side",
           "[physical_hash_join][hash_join_output_slices]")
 {
-  auto& space = *get_default_gpu_space();
-  auto whole  = make_join(duckdb::JoinType::SEMI, one_slice);
-  auto sliced = make_join(duckdb::JoinType::SEMI, 512);
+  auto const output = check_slices_match_whole(
+    duckdb::JoinType::SEMI, 512, repeated_left_keys(), repeated_right_keys());
+  CHECK(output.rows.size() == 200);
+}
 
-  auto const expected = run(*whole.hash_join, space);
-  auto const actual   = run(*sliced.hash_join, space);
+TEST_CASE("BUILD_PROBE join output slices match DuckDB", "[hash_join_output_slices][gpu_execution]")
+{
+  namespace fs   = std::filesystem;
+  namespace mgpu = sirius::test::mgpu;
 
-  REQUIRE(expected.num_batches == 1);
-  REQUIRE(expected.rows.size() == static_cast<std::size_t>(num_left_rows));
-  CHECK(actual.num_batches > 1);
-  CHECK(actual.rows == expected.rows);
+  auto const tmp =
+    fs::temp_directory_path() / ("sirius-join-output-slices-" + std::to_string(::getpid()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+
+  // A small build side with 10 rows per key, so BUILD_PROBE is chosen and each probe row matches
+  // 10 build rows. Probe keys 40..49 have no build rows, and every 13th probe key is NULL.
+  mgpu::generate_parquet_surface(
+    tmp / "build", "SELECT range % 40 AS k, range AS v FROM range(400)", /*num_files=*/1);
+  mgpu::generate_parquet_surface(
+    tmp / "probe",
+    "SELECT CASE WHEN range % 13 = 0 THEN NULL ELSE range % 50 END AS k, range AS v "
+    "FROM range(4000)",
+    /*num_files=*/1);
+
+  mgpu::mgpu_env_params params{};
+  params.num_gpus             = 1;
+  params.hash_partition_bytes = 64 * 1024;
+  write_mgpu_yaml(tmp / "sirius.yaml", params);
+
+  mgpu::scoped_log_dir const logs(tmp / "logs", "debug");
+  mgpu::scoped_mgpu_env env(tmp / "sirius.yaml");
+  auto con = env.make_connection();
+
+  auto const from = "FROM read_parquet('" + mgpu::parquet_glob(tmp / "probe") +
+                    "') AS probe {} JOIN read_parquet('" + mgpu::parquet_glob(tmp / "build") +
+                    "') AS build ON probe.k = build.k";
+  for (std::string const join : {"", "LEFT"}) {
+    INFO("join: " << (join.empty() ? "INNER" : join));
+    auto query = "SELECT probe.k, probe.v, build.v AS build_v " + from;
+    query.replace(query.find("{}"), 2, join);
+    mgpu::require_gpu_matches_cpu(con, query, /*force_cpu_reference=*/true);
+  }
+
+  CHECK(log_dir_contains(logs.path(), "Join Mode: BUILD_PROBE"));
+  CHECK(log_dir_contains(logs.path(), "HASH_JOIN: gathering"));
+  fs::remove_all(tmp, ec);
 }
