@@ -214,6 +214,17 @@ target_link_libraries(sirius_core
 target_link_libraries(
   sirius_core PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,sirius_engine-static>")
 
+# The embedded Rust bindings call back into the plan, error, configuration and
+# version objects in sirius_core. Select those members before a single-pass
+# linker reaches the Rust archive later on the link line.
+target_link_options(
+  sirius_core
+  INTERFACE
+  "LINKER:--undefined=sirius_plan_from_root"
+  "LINKER:--undefined=sirius_error_destroy"
+  "LINKER:--undefined=sirius_context_config_builder_create"
+  "LINKER:--undefined=sirius_abi_version")
+
 # A statically embedded Sirius cannot give NVTX a DSO path. Its private dlopen
 # interposer maps one sentinel path to the running executable instead. Carry
 # both symbols into the final executable's dynamic symbol table so dependency

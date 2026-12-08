@@ -17,6 +17,12 @@ fn main() {
         return;
     }
 
+    // The engine archive resolves C ABI calls in the enclosing native link.
+    println!("cargo:rerun-if-env-changed=SIRIUS_BUILDING_ENGINE");
+    if std::env::var("SIRIUS_BUILDING_ENGINE").as_deref() == Ok("1") {
+        return;
+    }
+
     let repo = manifest
         .join("../../..")
         .canonicalize()

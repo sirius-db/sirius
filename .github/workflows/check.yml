@@ -276,8 +276,15 @@ jobs:
           && matrix.build.cudf-channel == 'stable'
         run: |
           set -euo pipefail
-          pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --check
+          # Corrosion builds the engine alone. Keep the public importer out of its bindings.
+          engine_features=$(pixi run --locked cargo tree --locked --manifest-path rust/Cargo.toml -p sirius-engine -i sirius-sys -e normal --depth 0 --format '{f}')
+          if [[ ",$engine_features," == *,substrait-import,* ]]; then
+            echo "The embedded Rust engine depends on the public Substrait importer" >&2
+            exit 1
+          fi
+          pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --package sirius-engine --check
           pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --all-targets -- -D warnings
+          SIRIUS_BUILDING_ENGINE=1 pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius-engine --all-targets -- -D warnings
           RUSTFLAGS="--cfg miri" pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --test miri -- -D warnings
           pixi run --locked cargo test --locked --no-run --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
           pixi run --locked cmake --build build/release --target sirius_rust_plan_test_library
@@ -308,7 +315,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$PWD/sirius-duckdb/vcpkg/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_INSTALLED_DIR="$PWD/build/static-install" -DVCPKG_MANIFEST_INSTALL=OFF
           pixi run --locked -e vcpkg cmake --build build/static-consumer
-          for consumer in consumer c_consumer c_configuration_consumer c_object_store_consumer cpp_configuration_consumer cpp_object_store_consumer; do
+          for consumer in consumer c_consumer c_configuration_consumer c_substrait_consumer c_object_store_consumer cpp_configuration_consumer cpp_object_store_consumer; do
             readelf -d "build/static-consumer/$consumer" > "build/static-consumer/$consumer.dynamic.txt"
             while read -r library; do
               case "$library" in
