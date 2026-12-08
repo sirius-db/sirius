@@ -2049,6 +2049,59 @@ bool is_gpu_copy_candidate(PreparedStatementData const& prepared)
   err.Throw(prefix);
 }
 
+enum class plan_decline_stage { replan, validation };
+
+void apply_plan_decline_policy(std::exception_ptr error,
+                               plan_decline_stage stage,
+                               sirius::transparent::plan_source_policy const& source_policy,
+                               std::string const& sql,
+                               ClientContext& context,
+                               SiriusContext& sirius_context)
+{
+  try {
+    std::rethrow_exception(error);
+  } catch (InterruptException&) {
+    // Cancellation is never a fallback candidate — propagate as-is.
+    throw;
+  } catch (SiriusRuntimeUnavailableException& e) {
+    // Keep the typed error for Sirius-owned S3 reads; replay local queries only when permitted.
+    if (source_policy.reads_sirius_owned_s3() || sirius::references_sirius_owned_s3_parquet(sql)) {
+      throw;
+    }
+    if (!duckdb_fallback_enabled(context)) { throw; }
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
+    sirius_context.record_transparent_fallback();
+    SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
+                    sirius::sanitized_message(e));
+  } catch (NotImplementedException& e) {
+    auto const message = sirius::sanitized_message(e);
+    sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
+    if (!duckdb_fallback_enabled(context)) {
+      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
+    }
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, message);
+    sirius_context.record_transparent_fallback();
+    if (stage == plan_decline_stage::replan) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (replan unsupported): {}", message);
+    } else if (!message.starts_with("read-view mismatch:")) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
+    }
+  } catch (std::exception& e) {
+    auto const message = sirius::sanitized_message(e);
+    sirius::transparent::require_s3_cpu_replay(source_policy, sql, message);
+    if (!duckdb_fallback_enabled(context)) {
+      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
+    }
+    sirius::transparent::require_non_s3_cpu_replay(source_policy, message);
+    sirius_context.record_transparent_fallback();
+    if (stage == plan_decline_stage::replan) {
+      SIRIUS_LOG_INFO("Transparent execution fallback (replan failed): {}", message);
+    } else {
+      SIRIUS_LOG_INFO("Transparent execution fallback: {}", message);
+    }
+  }
+}
+
 }  // namespace
 
 bool duckdb_fallback_enabled(ClientContext& context)
@@ -2245,46 +2298,16 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
       if (parser.statements.size() != 1) { return leave_to_duckdb(); }
       Planner planner(context);
       planner.CreatePlan(std::move(parser.statements[0]));
+      if (!planner.plan) { throw ExecutorException("replan produced no logical plan"); }
       Optimizer optimizer(*planner.binder, context);
       logical_plan = optimizer.Optimize(std::move(planner.plan));
-    } catch (InterruptException&) {
-      // Cancellation is never a fallback candidate — propagate as-is.
-      throw;
-    } catch (SiriusRuntimeUnavailableException& e) {
-      // Stable typed unavailable error: S3 keeps it as-is (no rewrite); a
-      // LOCAL query falls back to the retained CPU plan when allowed.
-      if (source_policy.reads_sirius_owned_s3() ||
-          sirius::references_sirius_owned_s3_parquet(current_query_sql)) {
-        throw;
-      }
-      if (!duckdb_fallback_enabled(context)) { throw; }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
-                      sirius::sanitized_message(e));
-      return leave_to_duckdb();
-    } catch (NotImplementedException& e) {
-      // The retained physical plan also exposes sources hidden behind views.
-      sirius::transparent::require_s3_cpu_replay(
-        source_policy, current_query_sql, sirius::sanitized_message(e));
-      if (!duckdb_fallback_enabled(context)) {
-        rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-      }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (replan unsupported): {}",
-                      sirius::sanitized_message(e));
-      return leave_to_duckdb();
-    } catch (std::exception& e) {
-      sirius::transparent::require_s3_cpu_replay(
-        source_policy, current_query_sql, sirius::sanitized_message(e));
-      if (!duckdb_fallback_enabled(context)) {
-        rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-      }
-      sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-      record_transparent_fallback();
-      SIRIUS_LOG_INFO("Transparent execution fallback (replan failed): {}",
-                      sirius::sanitized_message(e));
+    } catch (std::exception&) {
+      apply_plan_decline_policy(std::current_exception(),
+                                plan_decline_stage::replan,
+                                source_policy,
+                                current_query_sql,
+                                context,
+                                *this);
       return leave_to_duckdb();
     }
     if (!logical_plan) { return leave_to_duckdb(); }
@@ -2356,42 +2379,13 @@ RebindQueryInfo SiriusContext::OnFinalizePrepare(ClientContext& context,
     record_transparent_rebind_success();
 
     SIRIUS_LOG_INFO("Transparent execution: physical plan replaced with GPU operator");
-  } catch (InterruptException&) {
-    // Cancellation is never a fallback candidate — propagate as-is.
-    throw;
-  } catch (SiriusRuntimeUnavailableException& e) {
-    // Stable typed unavailable error: S3 keeps it as-is; LOCAL falls back to
-    // the retained CPU plan when allowed.
-    if (source_policy.reads_sirius_owned_s3() ||
-        sirius::references_sirius_owned_s3_parquet(current_query_sql)) {
-      throw;
-    }
-    if (!duckdb_fallback_enabled(context)) { throw; }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    SIRIUS_LOG_INFO("Transparent execution fallback (runtime unavailable): {}",
-                    sirius::sanitized_message(e));
-  } catch (NotImplementedException& e) {
-    sirius::transparent::require_s3_cpu_replay(
-      source_policy, current_query_sql, sirius::sanitized_message(e));
-    if (!duckdb_fallback_enabled(context)) {
-      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-    }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    auto const message = sirius::sanitized_message(e);
-    if (!message.starts_with("read-view mismatch:")) {
-      SIRIUS_LOG_INFO("Transparent execution fallback (unsupported): {}", message);
-    }
-  } catch (std::exception& e) {
-    sirius::transparent::require_s3_cpu_replay(
-      source_policy, current_query_sql, sirius::sanitized_message(e));
-    if (!duckdb_fallback_enabled(context)) {
-      rethrow_gpu_error_no_fallback(e, "GPU plan generation failed: ");
-    }
-    sirius::transparent::require_non_s3_cpu_replay(source_policy, sirius::sanitized_message(e));
-    record_transparent_fallback();
-    SIRIUS_LOG_INFO("Transparent execution fallback: {}", sirius::sanitized_message(e));
+  } catch (std::exception&) {
+    apply_plan_decline_policy(std::current_exception(),
+                              plan_decline_stage::validation,
+                              source_policy,
+                              current_query_sql,
+                              context,
+                              *this);
   }
 
   return took_over ? RebindQueryInfo::DO_NOT_REBIND : leave_to_duckdb();
