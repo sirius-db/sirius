@@ -82,6 +82,7 @@
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
+#include "planner/gpu_scan_leaf.hpp"
 #include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
@@ -1007,23 +1008,47 @@ build_duckdb_native_table_info(sirius::op::sirius_physical_table_scan& scan_op,
   return info;
 }
 
+gpu_scan_leaf_spec leaf_spec_of(const sirius::op::sirius_physical_table_scan& scan)
+{
+  gpu_scan_leaf_spec spec;
+  spec.types                 = scan.types;
+  spec.duckdb_types          = scan.duckdb_types;
+  spec.estimated_cardinality = scan.estimated_cardinality;
+  spec.contract_id           = scan.contract_id;
+  spec.read_views            = scan.read_views;
+  spec.dynamic_filters       = scan.sirius_dynamic_filters;
+  if (scan.has_physical_overrides()) { spec.physical_types = scan.get_physical_types(); }
+  spec.host_export_available = scan.host_export_available;
+  return spec;
+}
+
+void add_admission_hint(gpu_scan_leaf_spec& spec,
+                        const sirius::op::sirius_physical_table_scan& scan,
+                        const sirius::operator_params& op_params,
+                        duckdb::ClientContext& context)
+{
+  // Admission runs after SQL lowering, so collect any needed row-count and string-width
+  // information while the table function and bind data are available.
+  if (sirius::planner::admission_estimate_needed(context)) {
+    spec.admission_hint = sirius::planner::derive_scan_admission_hint(
+      context, scan, op_params.avg_variable_column_bytes);
+  }
+}
+
 /**
  * @brief Builds a GPU scan, wrapping it when registered dynamic-filter producers exist
  *
  * @p mode selects membership-only or AST-plus-membership post-decode filtering. @p sirius_ctx,
  * when not null, observes compressed materialization and receives the dynamic-filter counters.
- * @p context is used to read the scan's GPU admission hint off its table function, where
- * admission sizes the query.
  */
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
   std::shared_ptr<sirius::op::scan::gpu_ingestible> ingestible,
-  const sirius::op::sirius_physical_table_scan& scan,
+  const gpu_scan_leaf_spec& spec,
   const sirius::operator_params& op_params,
   sirius::op::scan::dynamic_filter_apply_mode mode,
-  duckdb::SiriusContext* sirius_ctx,
-  duckdb::ClientContext& context)
+  duckdb::SiriusContext* sirius_ctx)
 {
-  auto dynamic_filters = scan.sirius_dynamic_filters;
+  auto dynamic_filters = spec.dynamic_filters;
   if (dynamic_filters && !dynamic_filters->has_producers()) dynamic_filters.reset();
   auto consumer =
     dynamic_filters
@@ -1031,40 +1056,84 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
           dynamic_filters,
           mode,
           op_params.dynamic_filter_keep_threshold,
-          ingestible ? sirius::op::scan::scan_decode_bindings(*ingestible, scan.types.size())
+          ingestible ? sirius::op::scan::scan_decode_bindings(*ingestible, spec.types.size())
                      : std::vector<sirius::op::scan::binding>{},
           sirius_ctx ? &sirius_ctx->get_dynamic_filter_stats() : nullptr)
       : nullptr;
   auto gpu_scan =
-    duckdb::make_uniq<sirius::op::scan::sirius_gpu_scan_operator>(scan.types,
-                                                                  scan.estimated_cardinality,
+    duckdb::make_uniq<sirius::op::scan::sirius_gpu_scan_operator>(spec.types,
+                                                                  spec.estimated_cardinality,
                                                                   std::move(ingestible),
-                                                                  scan.contract_id,
+                                                                  spec.contract_id,
                                                                   sirius_ctx,
-                                                                  scan.read_views,
+                                                                  spec.read_views,
                                                                   consumer);
-  // GPU admission runs on the converted plan, after the table function and bind data are gone;
-  // take the unfiltered row count and any known column widths from them now. Only for a query
-  // admission will size: the hint costs a cardinality callback and a statistics callback per
-  // string column.
-  if (sirius::planner::admission_estimate_needed(context)) {
-    gpu_scan->set_admission_hint(sirius::planner::derive_scan_admission_hint(
-      context, scan, op_params.avg_variable_column_bytes));
-  }
+  if (spec.admission_hint) { gpu_scan->set_admission_hint(*spec.admission_hint); }
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> leaf = std::move(gpu_scan);
   // Preserve propagated carriers; dynamic-filter targets are already native.
-  if (scan.has_physical_overrides()) { leaf->set_physical_types(scan.get_physical_types()); }
+  if (spec.physical_types) { leaf->set_physical_types(*spec.physical_types); }
 
   if (dynamic_filters) {
     auto dynamic_filter_op = duckdb::make_uniq<sirius::op::scan::sirius_physical_dynamic_filter>(
-      scan.types, scan.estimated_cardinality, std::move(consumer));
-    if (scan.has_physical_overrides()) {
-      dynamic_filter_op->set_physical_types(scan.get_physical_types());
-    }
+      spec.types, spec.estimated_cardinality, std::move(consumer));
+    if (spec.physical_types) { dynamic_filter_op->set_physical_types(*spec.physical_types); }
     dynamic_filter_op->children.push_back(std::move(leaf));
     leaf = std::move(dynamic_filter_op);
   }
   return leaf;
+}
+
+//! A scan source once its contract is bound: its ingestible, or the typed empty source that
+//! replaces a Parquet scan whose file selection is empty.
+struct prepared_scan_source {
+  std::shared_ptr<sirius::op::scan::gpu_ingestible> ingestible;
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> empty_source;
+};
+
+template <typename InfoT>
+prepared_scan_source prepare_scan_source(std::unique_ptr<InfoT> info,
+                                         const gpu_scan_leaf_spec& spec)
+{
+  auto dynamic_filters = spec.dynamic_filters;
+  if (dynamic_filters && !dynamic_filters->has_producers()) { dynamic_filters.reset(); }
+  // Parquet also prunes with its own snapshot of the channel.
+  if constexpr (requires { info->sirius_dynamic_filters; }) {
+    info->sirius_dynamic_filters = dynamic_filters;
+  }
+  info->contract_id = spec.contract_id;
+  info->profiles    = spec.read_views->profiles;
+  info->injections  = spec.read_views->injections;
+  if constexpr (std::is_base_of_v<op::scan::parquet_ingestible_table_info, InfoT>) {
+    info->physical_contract          = spec.read_views->entry(spec.contract_id).contract;
+    info->physical_contract.profiles = info->profiles;
+    info->physical_contract.host_export_available = spec.host_export_available;
+    info->bound_types      = info->physical_contract.view->identity->bound_types;
+    info->semantic_columns = spec.read_views->entry(spec.contract_id).eligibility.semantic_columns;
+  }
+
+  prepared_scan_source prepared;
+  auto ingestible = sirius::op::scan::make_ingestible(std::move(info));
+  if constexpr (std::is_same_v<InfoT, op::scan::parquet_ingestible_table_info>) {
+    if (ingestible->source_selection_empty()) {
+      // Reuse EMPTY_RESULT's typed empty input. A zero-split scan can complete,
+      // but does not run its in-pipeline ungrouped aggregate (COUNT must emit 0).
+      // No execution-time resolver, datasource or footer is needed, and no
+      // physical-input certificate is fabricated for an eliminated file.
+      // The exact DuckDB schema retains LIST/STRUCT child metadata that the
+      // flat Sirius types omit. An owned empty collection carries it without IO.
+      auto schema = duckdb::make_uniq<duckdb::ColumnDataCollection>(
+        duckdb::Allocator::DefaultAllocator(), spec.duckdb_types);
+      auto empty = duckdb::make_uniq<op::sirius_physical_gpu_values>(
+        spec.types,
+        0,
+        duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection>(std::move(schema)));
+      if (spec.physical_types) { empty->set_physical_types(*spec.physical_types); }
+      prepared.empty_source = std::move(empty);
+      return prepared;
+    }
+  }
+  prepared.ingestible = std::move(ingestible);
+  return prepared;
 }
 
 template <typename InfoT>
@@ -1076,43 +1145,11 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_gpu_scan_leaf(
   duckdb::SiriusContext* sirius_ctx,
   duckdb::ClientContext& context)
 {
-  auto dynamic_filters = scan.sirius_dynamic_filters;
-  if (dynamic_filters && !dynamic_filters->has_producers()) { dynamic_filters.reset(); }
-  // Parquet also prunes with its own snapshot of the channel.
-  if constexpr (requires { info->sirius_dynamic_filters; }) {
-    info->sirius_dynamic_filters = dynamic_filters;
-  }
-  info->contract_id = scan.contract_id;
-  info->profiles    = scan.read_views->profiles;
-  info->injections  = scan.read_views->injections;
-  if constexpr (std::is_base_of_v<op::scan::parquet_ingestible_table_info, InfoT>) {
-    info->physical_contract          = scan.read_views->entry(scan.contract_id).contract;
-    info->physical_contract.profiles = info->profiles;
-    info->physical_contract.host_export_available = scan.host_export_available;
-    info->bound_types      = info->physical_contract.view->identity->bound_types;
-    info->semantic_columns = scan.read_views->entry(scan.contract_id).eligibility.semantic_columns;
-  }
-
-  auto ingestible = sirius::op::scan::make_ingestible(std::move(info));
-  if constexpr (std::is_same_v<InfoT, op::scan::parquet_ingestible_table_info>) {
-    if (ingestible->source_selection_empty()) {
-      // Reuse EMPTY_RESULT's typed empty input. A zero-split scan can complete,
-      // but does not run its in-pipeline ungrouped aggregate (COUNT must emit 0).
-      // No execution-time resolver, datasource or footer is needed, and no
-      // physical-input certificate is fabricated for an eliminated file.
-      // The exact DuckDB schema retains LIST/STRUCT child metadata that the
-      // flat Sirius types omit. An owned empty collection carries it without IO.
-      auto schema = duckdb::make_uniq<duckdb::ColumnDataCollection>(
-        duckdb::Allocator::DefaultAllocator(), scan.duckdb_types);
-      auto empty = duckdb::make_uniq<op::sirius_physical_gpu_values>(
-        scan.types,
-        0,
-        duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection>(std::move(schema)));
-      if (scan.has_physical_overrides()) { empty->set_physical_types(scan.get_physical_types()); }
-      return empty;
-    }
-  }
-  return assemble_gpu_scan_leaf(std::move(ingestible), scan, op_params, mode, sirius_ctx, context);
+  auto spec     = leaf_spec_of(scan);
+  auto prepared = prepare_scan_source(std::move(info), spec);
+  if (prepared.empty_source) { return std::move(prepared.empty_source); }
+  add_admission_hint(spec, scan, op_params, context);
+  return assemble_gpu_scan_leaf(std::move(prepared.ingestible), spec, op_params, mode, sirius_ctx);
 }
 
 // A leaf reference uses reader input identity, never the post-projection output index.
@@ -2108,6 +2145,23 @@ bool physical_sidecars_enabled(duckdb::ClientContext& context)
 
 }  // namespace
 
+scan_contract_provenance standalone_scan_contract_provenance()
+{
+  return scan_contract_provenance{std::nullopt, reserve_standalone_plan_generation()};
+}
+
+duckdb::unique_ptr<op::sirius_physical_operator> assemble_parquet_scan_leaf(
+  std::unique_ptr<op::scan::parquet_ingestible_table_info> info,
+  gpu_scan_leaf_spec const& spec,
+  operator_params const& op_params,
+  op::scan::dynamic_filter_apply_mode mode,
+  duckdb::SiriusContext* sirius_ctx)
+{
+  auto prepared = prepare_scan_source(std::move(info), spec);
+  if (prepared.empty_source) { return std::move(prepared.empty_source); }
+  return assemble_gpu_scan_leaf(std::move(prepared.ingestible), spec, op_params, mode, sirius_ctx);
+}
+
 duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
   std::shared_ptr<op::scan::gpu_ingestible> ingestible,
   op::sirius_physical_table_scan const& scan,
@@ -2117,7 +2171,9 @@ duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
 {
   if (!ingestible) throw std::logic_error("prepared scan has no materializer");
   auto runtime = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  return assemble_gpu_scan_leaf(std::move(ingestible), scan, params, mode, runtime.get(), context);
+  auto spec    = leaf_spec_of(scan);
+  add_admission_hint(spec, scan, params, context);
+  return assemble_gpu_scan_leaf(std::move(ingestible), spec, params, mode, runtime.get());
 }
 
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_native_scan(
