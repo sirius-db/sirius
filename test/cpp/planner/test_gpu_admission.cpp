@@ -896,4 +896,7 @@ TEST_CASE("rows_in_value_range keeps the range's share of an evenly spread colum
   // A range outside the column, or an empty one, keeps nothing.
   CHECK(rows_in_value_range(1000, 1, 100, 101, 200) == 0);
   CHECK(rows_in_value_range(1000, 1, 100, 60, 40) == 0);
+  // Bounds past 2^53 stay exact: one of eight values keeps an eighth of the rows.
+  constexpr int64_t base = int64_t{1} << 53;
+  CHECK(rows_in_value_range(8000, base, base + 7, base, base) == 1000);
 }

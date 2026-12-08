@@ -516,9 +516,8 @@ duckdb::unique_ptr<duckdb::BaseStatistics> merged_column(
   return merged;
 }
 
-/// The integer a statistics bound holds, or nullopt for a type that is not stored as an integer
-/// of up to 64 bits. A DECIMAL gives its unscaled value and a DATE its day number, which count
-/// values as well as the values themselves do.
+}  // namespace
+
 std::optional<__int128> integer_of(duckdb::Value const& value)
 {
   if (value.IsNull()) { return std::nullopt; }
@@ -534,6 +533,8 @@ std::optional<__int128> integer_of(duckdb::Value const& value)
     default: return std::nullopt;
   }
 }
+
+namespace {
 
 /// How many values lie from the smallest to the largest \p merged holds, or nullopt when it gives
 /// no integer range.

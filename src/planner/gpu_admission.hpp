@@ -304,13 +304,15 @@ inline bool kept_side_fits(uint64_t kept_bytes, std::size_t ranks, uint64_t budg
  * included, where the column's values run from @p min to @p max and are spread evenly.
  */
 inline uint64_t rows_in_value_range(
-  uint64_t scan_rows, double min, double max, double low, double high)
+  uint64_t scan_rows, __int128 min, __int128 max, __int128 low, __int128 high)
 {
   low  = std::max(low, min);
   high = std::min(high, max);
   if (high < low) { return 0; }
+  // Both widths are exact; only their ratio is rounded.
   return static_cast<uint64_t>(
-    std::ceil(static_cast<double>(scan_rows) * (high - low + 1.0) / (max - min + 1.0)));
+    std::ceil(static_cast<double>(scan_rows) * static_cast<double>(high - low + 1) /
+              static_cast<double>(max - min + 1)));
 }
 
 /// Size of one input of the plan, a GPU scan or a streaming source: a row count and per-row

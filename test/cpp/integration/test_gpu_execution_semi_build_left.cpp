@@ -187,10 +187,9 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
          dir.file_literal("kept0.parquet") + " (FORMAT PARQUET);");
   run_ok("COPY (SELECT (2 * i)::INTEGER AS k, i::BIGINT AS id FROM range(1000, 2000) t(i)) TO " +
          dir.file_literal("kept1.parquet") + " (FORMAT PARQUET);");
-  auto const query = [&](std::string const& options) {
-    return "SELECT count(*), sum(id) FROM (SELECT * FROM read_parquet(" +
-           dir.file_literal("kept*.parquet") + options +
-           ") WHERE id >= 100 AND id < 102) s SEMI JOIN big ON s.k = big.k";
+  auto const query = [&](std::string const& options, std::string const& files = "kept*.parquet") {
+    return "SELECT count(*), sum(id) FROM (SELECT * FROM read_parquet(" + dir.file_literal(files) +
+           options + ") WHERE id >= 100 AND id < 102) s SEMI JOIN big ON s.k = big.k";
   };
   std::string const supplied = ", column_statistics := MAP {'id': MAP {'min': '0', 'max': '1999'}}";
   // Two rows fit this budget; DuckDB's estimate of the range does not.
@@ -199,10 +198,43 @@ TEST_CASE_METHOD(SemiBuildLeftFixture,
   REQUIRE(kept_build_joins(*con, query("")) == 1);
   REQUIRE(kept_build_joins(*con, query(supplied)) == 1);
   compare_gpu_vs_cpu(query(supplied));
+  // One file: its bounds are the ones DuckDB's reader holds, not column_statistics.
+  REQUIRE(kept_build_joins(*con, query("", "kept0.parquet")) == 1);
   // Without the footers only the supplied statistics give the range's share.
   run_ok("SET parquet_footer_statistics=false");
   REQUIRE(kept_build_joins(*con, query("")) == 0);
   REQUIRE(kept_build_joins(*con, query(supplied)) == 1);
+}
+
+TEST_CASE_METHOD(SemiBuildLeftFixture,
+                 "semi_build_left - a kept-side range is estimated only from exact integer bounds",
+                 "[integration][gpu_execution][join][semi_build_left]")
+{
+  // Two files of 4000 rows. id holds the eight values from 2^53, which a double cannot tell
+  // apart. name holds no NULL, so the footers give it a null count and no numeric bounds.
+  for (auto const* part : {"0", "1"}) {
+    run_ok(
+      "COPY (SELECT (2 * i)::INTEGER AS k, (9007199254740992 + i % 8)::BIGINT AS id, "
+      "'n' || (i % 8)::VARCHAR AS name FROM range(4000) t(i)) TO " +
+      dir.file_literal(std::string("wide") + part + ".parquet") + " (FORMAT PARQUET);");
+  }
+  auto const query = [&](std::string const& filter, std::string const& options = "") {
+    return "SELECT count(*), sum(k) FROM (SELECT * FROM read_parquet(" +
+           dir.file_literal("wide*.parquet") + options + ") WHERE " + filter +
+           ") s SEMI JOIN big ON s.k = big.k";
+  };
+  // No estimate below fits this budget.
+  sirius::test::scoped_setting const budget{*con, "max_build_probe_resident_bytes", 64};
+
+  // One of the eight values keeps an eighth of the rows, not the empty range a double gives.
+  REQUIRE(kept_build_joins(*con, query("id < 9007199254740993")) == 0);
+  // A string range keeps DuckDB's estimate, under the footers' statistics and under supplied ones.
+  std::string const by_name = "name >= 'n0' AND name < 'n1'";
+  REQUIRE(kept_build_joins(*con, query(by_name)) == 0);
+  REQUIRE(kept_build_joins(
+            *con, query(by_name, ", column_statistics := MAP {'name': MAP {'null_count': '0'}}")) ==
+          0);
+  compare_gpu_vs_cpu(query(by_name));
 }
 
 TEST_CASE_METHOD(SemiBuildLeftFixture,
