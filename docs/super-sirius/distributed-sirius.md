@@ -100,6 +100,11 @@ allocations, and a pool block could be reused while a peer's write into it is st
   A frame that arrives before its batch's header waits for it.
 - **Fail-stop.** A failed write, a malformed notification, a peer's error or a stall past the
   timeout calls `on_error` once and tells every peer.
+- **Stop.** A stopping transport still sends the ends and aborts already asked for and lets the
+  writes already posted end, for up to `stop_timeout` (10 s): a batch counts as sent once its
+  last frame is posted, so its worker may shut down while the write runs, and a host-staged
+  write reaches its peer only when the engine sees its copy done. Batches with frames not yet
+  posted are dropped.
 - **Threading.** One engine thread owns the fabric, the rings' free lists and every landing. It
   polls CUDA events instead of synchronizing. A batch sent to the worker itself is handed over
   without a copy.

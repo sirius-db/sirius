@@ -133,6 +133,10 @@ class transport {
     /// progress before it fails: a lost peer is fail-stop (#2373), so this bounds how long one
     /// hangs a query.
     std::chrono::milliseconds stall_timeout{std::chrono::minutes{10}};
+    /// How long stop() gives the writes already posted to end. wait_sent() counts a batch as sent
+    /// once its last frame is posted, so the query's worker may shut down while they run, and a
+    /// fabric may tell the peer of a write only when status() sees it done.
+    std::chrono::milliseconds stop_timeout{std::chrono::seconds{10}};
     /// Called on the engine thread, once per batch, when a batch of this many bytes finds no room
     /// on either tier. Must not block. Unset: the batch waits for room to appear.
     std::function<void(std::size_t bytes)> request_room;
@@ -168,14 +172,15 @@ class transport {
   {
   }
 
-  /// Sends the ends and aborts already asked for, then stops the engine; batches still in flight
-  /// are dropped.
+  /// Sends the ends and aborts already asked for and lets the writes already posted end (for up
+  /// to options::stop_timeout), then stops the engine; batches with frames not yet posted are
+  /// dropped.
   ~transport();
 
-  /// Stops the engine thread and wakes every sender and wait_sent() waiter; a send() that was
-  /// waiting for room, or that starts afterwards, drops its batch. For an owner that shuts down
-  /// while other threads may still be inside the transport, which they keep alive until they
-  /// return. The destructor calls it.
+  /// Stops the engine thread, as the destructor describes, and wakes every sender and wait_sent()
+  /// waiter; a send() that was waiting for room, or that starts afterwards, drops its batch. For
+  /// an owner that shuts down while other threads may still be inside the transport, which they
+  /// keep alive until they return. The destructor calls it.
   void stop();
 
   transport(transport const&)            = delete;

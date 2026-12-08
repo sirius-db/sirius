@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -57,6 +58,8 @@ class loopback_hub {
     std::optional<std::uint64_t> fail_after_writes;
     /// The most bytes one write may carry, as fabric::max_write_bytes() reports it.
     std::optional<std::size_t> max_write_bytes;
+    /// status() reports a write pending for this long after it was posted.
+    std::chrono::milliseconds write_delay{0};
   };
 
   loopback_hub(worker_t world, options opts) : _opts(opts), _inboxes(world), _recv(world, nullptr)
@@ -116,7 +119,7 @@ class loopback_hub {
           dst,
           peer);
       }
-      pending w{peer, std::move(notification), nullptr, false};
+      pending w{peer, std::move(notification), nullptr, false, std::chrono::steady_clock::now()};
       if (_hub._opts.fail_after_writes && _posted >= *_hub._opts.fail_after_writes) {
         w.failed = true;
       } else {
@@ -150,6 +153,9 @@ class loopback_hub {
         _writes.erase(it);
         return write_status::failed;
       }
+      if (std::chrono::steady_clock::now() - it->second.posted < _hub._opts.write_delay) {
+        return write_status::pending;
+      }
       if (cudaEventQuery(it->second.done) == cudaErrorNotReady) { return write_status::pending; }
       RMM_CUDA_TRY(cudaEventDestroy(it->second.done));
       _hub.deliver(it->second.peer, {_worker, std::move(it->second.notification)});
@@ -180,6 +186,7 @@ class loopback_hub {
       std::string notification;
       cudaEvent_t done;
       bool failed;
+      std::chrono::steady_clock::time_point posted;
     };
 
     loopback_hub& _hub;

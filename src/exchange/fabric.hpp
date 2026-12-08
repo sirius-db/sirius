@@ -131,7 +131,8 @@ class fabric {
   }
 
   /// Where write @p id stands; done or failed forgets it. The send-ring bytes may be reused
-  /// once it is done.
+  /// once it is done. A fabric may send the write's notification from here, so the peer hears of
+  /// a write only if its writer asks until it has ended.
   [[nodiscard]] virtual write_status status(std::uint64_t id) = 0;
 
   /// Sends @p peer a notification with no data. Notifications and writes may arrive in any order.

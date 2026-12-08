@@ -544,6 +544,16 @@ struct transport::engine {
       }
       it = f.message.frames == 0 ? staged.erase(it) : std::next(it);
     }
+    progress |= finish_writes();
+    return released;
+  }
+
+  /// Forgets the posted writes that have ended and frees their send frames.
+  /// @return whether one ended.
+  /// @throws sirius::internal_exception when one failed.
+  bool finish_writes()
+  {
+    bool progress = false;
     for (auto it = writes.begin(); it != writes.end();) {
       switch (fab.status(it->id)) {
         case fabric::write_status::pending: ++it; break;
@@ -559,7 +569,7 @@ struct transport::engine {
           throw sirius::internal_exception("exchange: a write to a peer failed");
       }
     }
-    return released;
+    return progress;
   }
 
   // ---- both ----------------------------------------------------------------------------------
@@ -921,6 +931,29 @@ void transport::run()
     } catch (...) {
       SIRIUS_LOG_WARN("exchange: could not send worker {} an end or abort at shutdown", peer);
     }
+  }
+  // Writes already posted end too: wait_sent() counted their batches as sent, so the worker may be
+  // shutting down because its query is over, and a host-staged write reaches its peer only when
+  // status() sees its copy done.
+  constexpr std::chrono::microseconds poll_interval{20};
+  auto const deadline = clock::now() + e.opts.stop_timeout;
+  try {
+    while (!e.writes.empty() && clock::now() < deadline) {
+      if (!e.finish_writes()) { std::this_thread::sleep_for(poll_interval); }
+    }
+  } catch (std::exception const& ex) {
+    SIRIUS_LOG_WARN("exchange: a write to a peer did not end at shutdown: {}", ex.what());
+    return;
+  } catch (...) {
+    SIRIUS_LOG_WARN("exchange: a write to a peer did not end at shutdown");
+    return;
+  }
+  if (!e.writes.empty()) {
+    SIRIUS_LOG_WARN(
+      "exchange: {} writes to peers had not ended {} ms after the stop; a peer may "
+      "wait for their batches until its stall timeout",
+      e.writes.size(),
+      e.opts.stop_timeout.count());
   }
 }
 
