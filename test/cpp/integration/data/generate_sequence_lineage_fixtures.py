@@ -128,8 +128,14 @@ fixture or on a path that ends in another keep local paths, and are not for that
       The same with a column that was promoted after the data file and its manifest were
       written and before the delete manifest was: `weight` 7 from int to long, 1.5 from float
       to double, 7.50 from decimal(9, 2) to decimal(12, 2). Tuples of one spec then hold the
-      value in two types. The two are one value: 4 rows. The decimals are not compared: the
-      scan does not read a data file whose decimal column was promoted.
+      value in two types. The two are one value: 4 rows. The last table's data file is one
+      the scan does not read, its decimal column having been promoted.
+
+  partition_decimal_rewritten (V2)
+      The decimal table once d.parquet was written again after the promotion, at data sequence
+      3: it stores decimal(12, 2), as its manifest does. The delete of its row 1 is still
+      listed, under the decimal(9, 2) its manifest wrote before the promotion. It is of the
+      file's partition and older than the file: 5 rows.
 
   partition_names (V2)
       The same with a second data manifest of the spec, holding e.parquet, whose tuple names
@@ -157,9 +163,21 @@ fixture or on a path that ends in another keep local paths, and are not for that
       its own and so has each of the two deletes, one writing dates and the other ints: DuckDB
       reads neither pair in one query.
 
+  equality_day (V2)
+      The data files of partition_day and an equality delete of (d, 2), (d, 4) and (e, 8),
+      stored under day 19723: its manifest writes the day as an int and the data manifest as
+      a date. It applies to d.parquet alone: 8 rows, and 7 when every day compares equal.
+
   equality_suffix (V2)
       The data file and equality delete of iceberg_v2_equality_delete, and a second data file
       (count 101..105) whose path ends in "/" plus the first's: 8 rows, 5 for `count > 100`.
+
+  equality_pattern (V2)
+      q.parquet (count 1..5) under fruit=q and an equality delete of counts 2 and 4 stored
+      under fruit=q, in manifests named m[1].avro and e[1].avro: 3 rows. As patterns the names
+      match m1.avro and e1.avro, which no manifest list names and which store the same two
+      files under fruit=x and fruit=y, each under a spec of its own in its header. With the
+      entries or the header of either, the delete is of another partition: 5 rows.
 
   partition_v1_manifest (V2)
       The same with tuples that compare, and a data manifest as format version 1 writes it:
@@ -759,9 +777,13 @@ def position_scope_tables(out):
         v1_data=False,
         under=None,
         renamed=False,
+        delete_kind=None,
     ):
         root = out / name
         was = data_kind or kind
+        # `delete_kind` is the type the column had when the delete manifest was written, where
+        # that was before d.parquet was written again, at data sequence 3.
+        at, deleted_as = (3, delete_kind) if delete_kind else (1, kind)
         by_weight = spec("weight", "identity", 3)
 
         def of_weight(file, fruit, counts, weight):
@@ -776,7 +798,7 @@ def position_scope_tables(out):
         deleted = delete_file(root / "data" / "pos-delete.parquet", named)
         tuples = partitioned(schema, [field("weight", kinds[was][1])])
         data_header = of_table(data_meta, column("weight", was), by_weight)
-        data_schema, data = tuples, [stored(data_entry, file, 1, {"weight": value})]
+        data_schema, data = tuples, [stored(data_entry, file, at, {"weight": value})]
         more = []
         if v1_data:
             for key in ("partition-spec-id", "format-version", "content"):
@@ -816,16 +838,16 @@ def position_scope_tables(out):
             root,
             V2,
             uuid,
-            2,
+            max(at, 2),
             [
-                ("data.avro", 0, 1, data_schema, data_header, data, None),
+                ("data.avro", 0, at, data_schema, data_header, data, None),
                 *more,
                 (
                     "deletes.avro",
                     1,
                     2,
-                    partitioned(schema, [field("weight", kinds[kind][1])]),
-                    of_table(delete_meta, column("weight", kind), by_weight),
+                    partitioned(schema, [field("weight", kinds[deleted_as][1])]),
+                    of_table(delete_meta, column("weight", deleted_as), by_weight),
                     [
                         stored(
                             delete_entry,
@@ -864,6 +886,13 @@ def position_scope_tables(out):
         "decimal(12, 2)",
         decimal.Decimal("7.50"),
         "decimal(9, 2)",
+    )
+    weighed(
+        "partition_decimal_rewritten",
+        "8d2f6a0c-4e1b-4c37-b5a9-3f7d1b5e9c68",
+        "decimal(12, 2)",
+        decimal.Decimal("7.50"),
+        delete_kind="decimal(9, 2)",
     )
     weighed(
         "partition_names",
@@ -936,7 +965,8 @@ def position_scope_tables(out):
         return stored(data_entry, path, 1, {"sold_day": day})
 
     def day_manifest(file, kind, *entries):
-        content = entries[0]["data_file"]["content"]
+        # A manifest of deletes has content 1, whatever its entries delete by.
+        content = min(entries[0]["data_file"]["content"], 1)
         header = of_table(delete_meta if content else data_meta, sold, by_day)
         tuples = partitioned(schema, [field("sold_day", kind)])
         return (file, content, content + 1, tuples, header, list(entries), None)
@@ -972,6 +1002,34 @@ def position_scope_tables(out):
         write_table(
             out / name, V2, uuid, 2, manifests, specs=by_day_alone, columns=[sold]
         )
+
+    # equality_day
+    data = out / "equality_day" / "data"
+    d, e = data / "d.parquet", data / "e.parquet"
+    of_19723 = sold_on(d, "d", [1, 2, 3, 4, 5], 19723)
+    of_19724 = sold_on(e, "e", [6, 7, 8, 9, 10], 19724)
+    keys = data / "eq-delete.parquet"
+    pq.write_table(
+        pa.table({"fruit": ["d", "d", "e"], "count": [2, 4, 8]}, schema=data_schema),
+        keys,
+    )
+    by_key = stored(delete_entry, keys, 2, {"sold_day": 19723}, ADDED)
+    # The source's bounds are those of a position delete.
+    by_key["data_file"].update(
+        content=2, equality_ids=[1, 2], lower_bounds=None, upper_bounds=None
+    )
+    write_table(
+        out / "equality_day",
+        V2,
+        "6c0e4a8d-2f5b-4d91-b7c3-1e5a9d3f7b26",
+        2,
+        [
+            day_manifest("data.avro", as_date, of_19723, of_19724),
+            day_manifest("deletes.avro", "int", by_key),
+        ],
+        specs=[{"spec-id": 0, "fields": by_day}],
+        columns=[sold],
+    )
 
 
 def vector_partition_tables(out):
@@ -1149,6 +1207,60 @@ def equality_suffix_table(out):
     )
 
 
+def equality_pattern_table(out):
+    root = out / "equality_pattern"
+    equality = DATA / "iceberg_v2_equality_delete"
+    data_schema, data_meta, (data_entry,) = template(equality, "-m0")
+    delete_schema, delete_meta, (delete_entry,) = template(equality, "-m1")
+    q = root / "data" / "q.parquet"
+    keys = root / "data" / "eq-delete.parquet"
+    q.parent.mkdir(parents=True)
+    for path, source, counts in (
+        (q, "0*.parquet", [1, 2, 3, 4, 5]),
+        (keys, "delete-eq-*.parquet", [2, 4]),
+    ):
+        like = pq.read_schema(next((equality / "data").glob(source)))
+        pq.write_table(
+            pa.table({"fruit": ["q"] * len(counts), "count": counts}, schema=like), path
+        )
+    by_fruit = [
+        {"name": "fruit", "transform": "identity", "source-id": 1, "field-id": 1000}
+    ]
+    fruit = [
+        {"name": "fruit", "type": ["null", "string"], "default": None, "field-id": 1000}
+    ]
+
+    def stored(base, path, sequence, under):
+        result = entry(base, path, sequence)
+        # The source's bounds are those of its own files.
+        result["data_file"].update(
+            partition={"fruit": under}, lower_bounds=None, upper_bounds=None
+        )
+        return result
+
+    manifests, unlisted = [], []
+    for content, letter, schema, header, base, path in (
+        (0, "m", data_schema, data_meta, data_entry, q),
+        (1, "e", delete_schema, delete_meta, delete_entry, keys),
+    ):
+        schema, listed = partitioned(schema, fruit), under_spec(header, 0, by_fruit)
+        entries = [stored(base, path, content + 1, "q")]
+        manifests.append(
+            (f"{letter}[1].avro", content, content + 1, schema, listed, entries, None)
+        )
+        # As a pattern that name matches this one, which stores the file elsewhere and names
+        # another spec in its header.
+        elsewhere = [stored(base, path, content + 1, "xy"[content])]
+        other = under_spec(header, content + 1, by_fruit)
+        unlisted.append((f"{letter}1.avro", schema, other, elsewhere))
+    uuid = "5a9c3e7b-1d4f-4b82-9e6a-0c2e4a6c8e15"
+    write_table(
+        root, equality, uuid, 2, manifests, specs=[{"spec-id": 0, "fields": by_fruit}]
+    )
+    for file, schema, header, entries in unlisted:
+        write_avro(root / "metadata" / file, schema, header, entries)
+
+
 def row_lineage_tables(out):
     root = out / "row_lineage"
     (root / "data").mkdir(parents=True)
@@ -1253,6 +1365,7 @@ def main():
     vector_partition_tables(out)
     vector_suffix_table(out)
     equality_suffix_table(out)
+    equality_pattern_table(out)
 
 
 if __name__ == "__main__":

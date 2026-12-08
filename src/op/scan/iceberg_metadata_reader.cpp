@@ -105,6 +105,40 @@ struct stored_at {
   }
 };
 
+/// @p tuple with @p changed applied to the value of each field.
+template <typename Change>
+duckdb::Value with_fields(duckdb::Value const& tuple, Change const& changed)
+{
+  if (tuple.IsNull() || tuple.type().id() != duckdb::LogicalTypeId::STRUCT) return tuple;
+  auto const& fields = duckdb::StructType::GetChildTypes(tuple.type());
+  auto const& values = duckdb::StructValue::GetChildren(tuple);
+  duckdb::child_list_t<duckdb::Value> result;
+  for (std::size_t i = 0; i < values.size(); ++i)
+    result.emplace_back(fields[i].first, changed(values[i]));
+  return duckdb::Value::STRUCT(std::move(result));
+}
+
+/// @p tuple with each field in the type its values compare in. A manifest keeps the type its
+/// column had, so a value is widened as a promotion that keeps it does. A date is its number
+/// of days since 1970-01-01, which a manifest also writes the value of a `day` transform as.
+duckdb::Value promoted(duckdb::Value const& tuple)
+{
+  return with_fields(tuple, [](duckdb::Value const& value) {
+    auto const& type = value.type();
+    switch (type.id()) {
+      case duckdb::LogicalTypeId::INTEGER: return value.DefaultCastAs(duckdb::LogicalType::BIGINT);
+      case duckdb::LogicalTypeId::FLOAT: return value.DefaultCastAs(duckdb::LogicalType::DOUBLE);
+      case duckdb::LogicalTypeId::DECIMAL:
+        return value.DefaultCastAs(duckdb::LogicalType::DECIMAL(
+          duckdb::DecimalType::MaxWidth(), duckdb::DecimalType::GetScale(type)));
+      case duckdb::LogicalTypeId::DATE:
+        return value.IsNull() ? duckdb::Value(duckdb::LogicalType::BIGINT)
+                              : duckdb::Value::BIGINT(duckdb::DateValue::Get(value).days);
+      default: return value;
+    }
+  });
+}
+
 /// Hands @p row each row of @p columns that `read_avro` reads from @p manifests where @p where
 /// holds, with its manifest's index. One query reads them all. When it fails, @p again is
 /// called and each manifest is read by a query of its own, which hands @p row once more the
@@ -807,13 +841,15 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
     auto const unreadable = [&fail, name = std::string(manifest)](std::string const& why) {
       return fail("manifest '" + name + "' could not be read: " + why);
     };
+    // read_avro is given the manifest as a file to open by its name: as a string it is a pattern.
     auto result = metadata_conn.get().Submit(
       "SELECT data_file.file_path, data_file.\"partition\", "
       "(SELECT value FROM avro_metadata(" +
       path +
       ") WHERE key = 'partition-spec-id'), "
       "(SELECT value FROM avro_metadata(" +
-      path + ") WHERE key = 'partition-spec')" + columns + " FROM read_avro(" + path + ") WHERE " +
+      path + ") WHERE key = 'partition-spec')" + columns + " FROM read_avro([{'filename': " + path +
+      "}]) WHERE " +
       (kind == 0 ? "" : "data_file.\"content\" = " + std::to_string(kind) + " AND ") +
       "status <> 2");
     if (!result || result->HasError())
@@ -975,7 +1011,8 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
         if (!partitions) {
           everywhere.push_back(scoped);
         } else {
-          auto tuple = chunk->GetValue(1, row);
+          // In the types its values compare in, as the tuple of a position delete is.
+          auto tuple = promoted(chunk->GetValue(1, row));
           if (tuple.IsNull() || tuple.type().id() != duckdb::LogicalTypeId::STRUCT)
             throw fail("equality delete '" + file.file_path + "' has no partition tuple");
           // DuckDB's Iceberg reader takes -0.0 and +0.0 for one partition, while the spec compares
@@ -1067,9 +1104,9 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext& context,
         }
         for (duckdb::idx_t row = 0; row < chunk->size(); ++row) {
           auto const path = claim(data, chunk->GetValue(0, row).ToString(), manifest).first;
-          placed.emplace(
-            path,
-            placement{spec_id_of(chunk->GetValue(2, row), manifest), chunk->GetValue(1, row)});
+          placed.emplace(path,
+                         placement{spec_id_of(chunk->GetValue(2, row), manifest),
+                                   promoted(chunk->GetValue(1, row))});
           if (!bounds || !pruning) continue;
           try {
             std::vector<key_bounds_view> keys;
@@ -1440,39 +1477,6 @@ class delete_partitions {
   }
 
  private:
-  /// @p tuple with @p changed applied to the value of each field.
-  template <typename Change>
-  static duckdb::Value with_fields(duckdb::Value const& tuple, Change const& changed)
-  {
-    if (tuple.IsNull() || tuple.type().id() != duckdb::LogicalTypeId::STRUCT) return tuple;
-    auto const& fields = duckdb::StructType::GetChildTypes(tuple.type());
-    auto const& values = duckdb::StructValue::GetChildren(tuple);
-    duckdb::child_list_t<duckdb::Value> result;
-    for (std::size_t i = 0; i < values.size(); ++i)
-      result.emplace_back(fields[i].first, changed(values[i]));
-    return duckdb::Value::STRUCT(std::move(result));
-  }
-
-  /// @p tuple with each field in the type its values compare in. A manifest keeps the type its
-  /// column had, so a value is widened as a promotion that keeps it does. A date is its number
-  /// of days since 1970-01-01, which a manifest also writes the value of a `day` transform as.
-  static duckdb::Value promoted(duckdb::Value const& tuple)
-  {
-    return with_fields(tuple, [](duckdb::Value const& value) {
-      switch (value.type().id()) {
-        case duckdb::LogicalTypeId::INTEGER:
-          return value.DefaultCastAs(duckdb::LogicalType::BIGINT);
-        case duckdb::LogicalTypeId::FLOAT: return value.DefaultCastAs(duckdb::LogicalType::DOUBLE);
-        // A decimal keeps its precision. The scan does not read a data file whose decimal column
-        // was promoted, so tuples that differ by it decline the scan here, while it is planned.
-        case duckdb::LogicalTypeId::DATE:
-          return value.IsNull() ? duckdb::Value(duckdb::LogicalType::BIGINT)
-                                : duckdb::Value::BIGINT(duckdb::DateValue::Get(value).days);
-        default: return value;
-      }
-    });
-  }
-
   /// @p tuple as the specification compares it: a floating-point field by its bits, so that the
   /// two zeros differ, with every NaN as one.
   static duckdb::Value compared(duckdb::Value const& tuple)

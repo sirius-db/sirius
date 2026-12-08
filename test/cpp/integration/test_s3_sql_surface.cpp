@@ -4870,6 +4870,14 @@ TEST_CASE("S3 Iceberg position deletes apply in their partition and row lineage 
   // m1.avro and d1.avro a listing matches those to, which store the files in other partitions.
   CHECK(rows("SELECT count FROM " + scan("position_pattern") + " ORDER BY count") ==
         rows_t{{"1"}, {"3"}, {"5"}});
+  // So are the manifests an equality delete is planned from: e[1].avro, which stores the delete
+  // in q.parquet's partition, and not e1.avro, which stores it in another.
+  CHECK(rows("SELECT count FROM " + scan("equality_pattern") + " ORDER BY count") ==
+        rows_t{{"1"}, {"3"}, {"5"}});
+  // A delete from before a decimal column was promoted is still listed after its data file was
+  // written again. Under fewer digits it is of the file's partition, and declines nothing.
+  CHECK(rows("SELECT count FROM " + scan("partition_decimal_rewritten") + " ORDER BY count") ==
+        rows_t{{"1"}, {"2"}, {"3"}, {"4"}, {"5"}});
   // Manifests of one spec that write a day as a date and as an int are each read alone, and
   // the day compares: the deletes apply to the file of their day and not to the next day's.
   CHECK(rows("SELECT count FROM " + scan("partition_day_mixed") + " ORDER BY count") ==

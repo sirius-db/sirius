@@ -3502,6 +3502,10 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   // partitions: read from either, the delete is of another partition and no row is removed.
   expect_iceberg_rows(
     counts(sequence_lineage_fixture("position_pattern")), gpu_route::gpu, {{"1"}, {"3"}, {"5"}});
+  // So are the manifests an equality delete is planned from, m[1].avro and e[1].avro: read from
+  // m1.avro or e1.avro, the delete of counts 2 and 4 is of another partition than q.parquet.
+  expect_iceberg_rows(
+    counts(sequence_lineage_fixture("equality_pattern")), gpu_route::gpu, {{"1"}, {"3"}, {"5"}});
 
   // A column is promoted without a change of value: an int to a long, a float to a double.
   // The data manifest wrote the weight before that and the delete manifest after, and the two
@@ -3509,14 +3513,25 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   for (auto const* promoted : {"partition_types", "partition_float"})
     expect_iceberg_rows(
       counts(sequence_lineage_fixture(promoted)), gpu_route::gpu, {{"1"}, {"3"}, {"4"}, {"5"}});
-  // A decimal promoted to more digits is not compared. The scan does not read a data file
-  // whose decimal column was promoted, so the tuples decline it while it is planned; compared,
-  // it would start on the GPU and fail there.
-  auto const undecided = declines(reason::iceberg_position_order);
-  expect_iceberg_rows(counts(sequence_lineage_fixture("partition_decimal")),
-                      gpu_route::plan_fallback,
-                      {{"1"}, {"3"}, {"4"}, {"5"}});
-  CHECK(declines(reason::iceberg_position_order) == undecided + 1);
+  // So is a decimal promoted to more digits. A delete written before that stays listed once
+  // its data file is written again: under fewer digits it is of the file's partition all the
+  // same, and it is older than the file, so no row is removed. Compared by their types the
+  // scan declines, which fails the statement where there is no CPU to fall back to.
+  auto const rewritten = sequence_lineage_fixture("partition_decimal_rewritten");
+  expect_iceberg_rows(counts(rewritten), gpu_route::gpu, {{"1"}, {"2"}, {"3"}, {"4"}, {"5"}});
+  auto const widened = discover(rewritten, [](entries&) {});
+  REQUIRE(widened.position_order);
+  CHECK(widened.position_order->delete_partitions == std::vector<uint32_t>{1});
+  REQUIRE(widened.position_order->data_files.size() == 1);
+  CHECK(widened.position_order->data_files.begin()->second == 1);
+  // Where the data file is the one from before the promotion, the scan does not read it. The
+  // tuples compare all the same and decline nothing: the file is refused where it is opened,
+  // which a query that reads no such file does not come to.
+  expect_iceberg_schema_refusal(
+    counts(sequence_lineage_fixture("partition_decimal")),
+    reason::iceberg_schema_promoted_type,
+    "stores weight#3 as DECIMAL(9,2) while the table declares DECIMAL(12,2)",
+    {{"1"}, {"3"}, {"4"}, {"5"}});
 
   // So is the manifest that is asked whether a data file has partition values. f.parquet has
   // no `count`, which is the 42 that m[1].avro stores it under; m1.avro lists it under a spec
@@ -3539,6 +3554,11 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   // DuckDB reads neither pair in one query, so each manifest is read by a query of its own.
   expect_iceberg_rows(
     counts(sequence_lineage_fixture("partition_day_mixed")), gpu_route::gpu, day_rows);
+  // An equality delete is planned from tuples compared the same way. The delete of counts 2, 4
+  // and 8 is stored under day 19723 as an int, and the data files under dates: it removes 2
+  // and 4 from the file of its day and leaves 8 in the next day's. Compared by their types
+  // the scan declines.
+  expect_iceberg_rows(counts(sequence_lineage_fixture("equality_day")), gpu_route::gpu, day_rows);
 
   // Where the extension this build loads departs from the specification, the GPU returns the
   // specification's rows and DuckDB its own.

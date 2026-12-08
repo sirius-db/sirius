@@ -169,9 +169,8 @@ names when that file is a data file of the snapshot, its data sequence number is
 delete's, and it is stored in the delete's partition: the same spec ID and the same partition
 tuple. Floating-point partition values compare by their bits, so `-0.0` and `0.0` are two
 partitions. A value compares across the types a promoted column leaves in older and newer
-manifests: an int as a long, a float as a double. A decimal promoted to more digits is not
-compared, and the scan declines at plan time: it does not read a data file whose decimal column
-was promoted. The value of a `day` transform compares as its number of days since 1970-01-01,
+manifests: an int as a long, a float as a double, a decimal as one of more digits and the same
+scale. The value of a `day` transform compares as its number of days since 1970-01-01,
 whether a manifest writes it as a date or as an int: the specification has readers accept both.
 An unpartitioned spec is one partition, so its deletes apply to its own data files only.
 A name that is no data file of the snapshot is ignored, whatever scanned path it fits by suffix,
@@ -204,7 +203,7 @@ execution      coalescer keeps data files with different applicable groups in se
                decode -> field mapping -> positional deletes -> equality deletes -> residual -> projection
 ```
 
-**Applicability.** A delete file applies to a data file with a strictly lower data sequence number in the same partition (spec and partition tuple); a delete stored under a spec that does not partition applies to every data file. The inventory supplies each file's inherited `data_sequence_number` and the manifest that lists it; `manifest_sequence_number` is not used, because rewriting a manifest changes it. `read_equality_plan` reads the delete manifests with `read_avro` for `equality_ids`, record counts, file sizes and partition tuples, and the data manifests only when a delete is partition-scoped or the key bounds need them (below). Data manifests written under format version 1, which have no `content` field, are read. A manifest whose live entries differ from the inventory's declines the scan. The table path is not resolved again (see the table identity note below). A partition-scoped delete stored under a floating-point partition value of zero declines the scan: DuckDB's Iceberg reader takes `-0.0` and `+0.0` for one partition, while the spec compares their bit patterns.
+**Applicability.** A delete file applies to a data file with a strictly lower data sequence number in the same partition (spec and partition tuple); a delete stored under a spec that does not partition applies to every data file. Tuples compare across the types a promoted column or a `day` transform leaves in manifests, as they do for position deletes. The inventory supplies each file's inherited `data_sequence_number` and the manifest that lists it; `manifest_sequence_number` is not used, because rewriting a manifest changes it. `read_equality_plan` reads the delete manifests with `read_avro` for `equality_ids`, record counts, file sizes and partition tuples, and the data manifests only when a delete is partition-scoped or the key bounds need them (below). Data manifests written under format version 1, which have no `content` field, are read. A manifest whose live entries differ from the inventory's declines the scan. The table path is not resolved again (see the table identity note below). A partition-scoped delete stored under a floating-point partition value of zero declines the scan: DuckDB's Iceberg reader takes `-0.0` and `+0.0` for one partition, while the spec compares their bit patterns.
 
 **Key bounds.** The planner can remove a delete file from a data file's list when their
 manifest ranges are disjoint for any equality key. NULL keys compare equal, so the null count
