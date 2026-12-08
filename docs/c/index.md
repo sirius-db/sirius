@@ -199,7 +199,8 @@ construction accepts: object-store prefix matching currently cannot serve a key 
 `sirius_plan_describe()` shows `s3://<redacted>` only for a location accepted as S3; it does
 not print that location's bucket or key.
 
-Beyond the filtered file scan, a plan can hold String fields, Float64, Date32 and Int32 fields, typed
+Beyond the filtered file scan, a plan can hold String fields, a scan over a list of
+byte-range splits (sirius_plan_scan_parquet_splits()), Float64, Date32 and Int32 fields, typed
 literals, a NULL of a stated type (sirius_expression_literal_null()),
 AND and OR (sirius_expression_logical()), arithmetic (sirius_expression_arithmetic(), with
 division for Float64 only), a LIKE pattern match (sirius_expression_like()), an IS NOT NULL
@@ -207,9 +208,17 @@ test (sirius_expression_is_not_null()), an IS NULL test (sirius_expression_is_nu
 opposite of a Boolean (sirius_expression_not(), which over a LIKE is a NOT LIKE), the year of a Date32 as an Int64
 (sirius_expression_year()), an Int32 or an Int64 as a Float64 (sirius_expression_cast()), the characters of a String from a start for a length (sirius_expression_substring()), a project
 node (sirius_plan_project()), a CASE between two expressions (sirius_expression_case()), an
-inner, left semi, left outer, right semi, right anti, null-aware left anti or right outer hash join with a stated build side (sirius_plan_hash_join(), SIRIUS_JOIN_INNER, SIRIUS_JOIN_LEFT_SEMI, SIRIUS_JOIN_LEFT, whose output has NULL build columns for a probe row without a match, SIRIUS_JOIN_RIGHT_SEMI, whose output is each build row that has a match in the probe input, one time, SIRIUS_JOIN_RIGHT_ANTI, whose output is each build row that has none, SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, SQL's NOT IN, whose output is each probe row without a match in the build input, or no row if a build key is NULL, and SIRIUS_JOIN_RIGHT, whose output has NULL probe columns for a build row without a match), runtime filters (sirius_runtime_filter: an inner or a left semi hash join builds a filter of one of its build keys, stated in the sirius_join_options of sirius_plan_hash_join(), which is NULL for a join without filters; the join's end states SIRIUS_FILTER_WAIT_NEVER), an inner nested-loop join, each pair of a probe row and a build row, whose condition is a filter over it (sirius_plan_nested_loop_join()), a sort (sirius_plan_sort()), the first rows of an order (sirius_plan_top_n(), which takes the limit and then the keys) and one phase of an aggregation, or the
+inner, left semi, left outer, right semi, right anti, null-aware left anti or right outer hash join with a stated build side (sirius_plan_hash_join(), SIRIUS_JOIN_INNER, SIRIUS_JOIN_LEFT_SEMI, SIRIUS_JOIN_LEFT, whose output has NULL build columns for a probe row without a match, SIRIUS_JOIN_RIGHT_SEMI, whose output is each build row that has a match in the probe input, one time, SIRIUS_JOIN_RIGHT_ANTI, whose output is each build row that has none, SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, SQL's NOT IN, whose output is each probe row without a match in the build input, or no row if a build key is NULL, and SIRIUS_JOIN_RIGHT, whose output has NULL probe columns for a build row without a match), runtime filters inside one instance plan (sirius_runtime_filter: an inner or a left semi hash join builds a filter of one of its build keys, stated in the sirius_join_options of sirius_plan_hash_join(), which is NULL for a join without filters, and a split scan of its probe input that names the same id keeps only the rows that can match; the scan's end states its wait, SIRIUS_FILTER_WAIT_BUILD to produce no row before the join has its build input complete or SIRIUS_FILTER_WAIT_NEVER to start at once and apply the filter to what it reads after the filter arrives, and the join's end states SIRIUS_FILTER_WAIT_NEVER), an inner nested-loop join, each pair of a probe row and a build row, whose condition is a filter over it (sirius_plan_nested_loop_join()), a sort (sirius_plan_sort()), the first rows of an order (sirius_plan_top_n(), which takes the limit and then the keys), one phase of an aggregation, or the
 whole of it in one phase (SIRIUS_AGGREGATE_SINGLE), with or without keys
-(sirius_plan_aggregate(): a count of rows or of the values of a column that are not NULL, sum, avg, min and max, or keys and no measure for the distinct keys).
+(sirius_plan_aggregate(): a count of rows or of the values of a column that are not NULL, sum, avg, min and max, or keys and no measure for the distinct keys), and the edges of one stage of a distributed query: a
+sirius_worker_set names the workers a stage runs on, sirius_plan_exchange_sink() and
+sirius_plan_exchange_source() are the two ends of an exchange, which share a number and state
+the same routing in a sirius_exchange: its mode, the key positions of a hash and the worker set
+whose workers receive, sirius_plan_output() returns rows to the caller, and
+sirius_plan_create_instance() makes the plan one worker of a stage runs. A stage states no
+name: sirius_plan_describe() names it after its terminal, `S<k>` for the exchange sink of
+exchange `k` and `S:<name>` for an output. Each plan is checked on its own; where the workers
+run and whether the two ends of an exchange agree belong to future preparation.
 
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported

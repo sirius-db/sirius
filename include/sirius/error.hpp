@@ -90,6 +90,7 @@ struct Error {
   }
   friend class ContextConfigBuilder;
   friend class Schema;
+  friend class WorkerSet;
   friend class Expression;
   friend class PlanNode;
   friend class Plan;

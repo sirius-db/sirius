@@ -20,8 +20,8 @@ The public API therefore requires C++23 and standard-library support for
 - @ref sirius::ObjectStoreConfigBuilder "Object-store configuration builder" assembles the settings of one object store.
 - @ref sirius::ObjectStoreConfig "Object-store configuration" holds an immutable, validated set of those settings.
 - @ref sirius::ObjectStoreRegistry "Object-store registry" maps URI prefixes to object-store configurations.
-- @ref sirius::Plan "Physical plans" describe typed scans, filters and aggregates without
-  creating a context.
+- @ref sirius::Plan "Physical plans" describe typed scans, filters, aggregates and the stages of a
+  distributed query without creating a context.
 - @ref sirius::Error "Errors" describe failures returned by the API.
 
 The API is under active development. These pages describe the headers on the
@@ -66,7 +66,52 @@ byte-range fields (`start` and `length`) to zero for a whole-file scan.
 `Expression::substring()` gives the characters of a String expression from a start, where the
 first character is 1, for a length: the first two of a phone number are its country code.
 
-An aggregate with keys and no measure gives the distinct keys, in any phase. A measure is a count of rows, a
+## Describe one stage of a distributed query {#cpp_plan_instance}
+
+A host that plans a query itself, such as a StarRocks compute node, gives each worker the
+stage it runs as an instance plan. A stage runs on a @ref sirius::WorkerSet "worker set" and
+ends in an exchange sink or an output; an exchange is named by a number its two ends share.
+Both ends state the exchange the same way: its mode, the key positions of a hash, and the worker
+set whose workers receive. A stage states no name: `describe()` names the stage that ends in
+exchange sink 4 `S4`, and the one that ends in an output `S:` and the output's name.
+This is the middle stage of a `GROUP BY` on 4, 2 and 1 workers:
+
+```cpp
+#include <sirius/plan/plan.hpp>
+
+std::expected<sirius::Plan, sirius::Error> merge_stage(const sirius::Schema& partial_state)
+{
+  using namespace sirius;
+  auto leaves = WorkerSet::create("frag2", 4);
+  auto merges = WorkerSet::create("frag1", 2);
+  auto root = WorkerSet::create("frag0", 1);
+  if (!leaves || !merges || !root) return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+  // Column 0 is the key and column 1 the count each leaf sends, hashed on the key.
+  std::size_t keys[] = {0};
+  auto states =
+    PlanNode::exchange_source(2, partial_state, Exchange::hash({0}, *merges), *leaves);
+  if (!states) return std::unexpected(states.error());
+  Measure measures[] = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto merged = states->aggregate(AggregatePhase::final, keys, measures);
+  if (!merged) return std::unexpected(merged.error());
+  auto sink = merged->exchange_sink(4, Exchange::gather(*root));
+  if (!sink) return std::unexpected(sink.error());
+  return Plan::create_instance(merges->at(0), *sink);
+}
+```
+
+`describe()` of that plan prints:
+
+```text
+Stage S4 instance frag1#0
+ExchangeSink x4 gather -> frag0[1]
+└─ Aggregate final keys=[RainToday] measures=[count(*)]
+   └─ ExchangeSource x2 hash(RainToday) <- S2 senders=frag2[4]
+```
+
+A stage that has every row of each group, as one whose input is hashed on the keys has, can
+state the aggregation in one phase from the raw rows: `AggregatePhase::single`. An aggregate
+with keys and no measure gives the distinct keys, in any phase. A measure is a count of rows, a
 sum, an average, or with `AggregateFunction::min` and `AggregateFunction::max` the least and the
 greatest value of an Int64 or Float64 column. `AggregateFunction::count` counts the values of
 such a column that are not NULL: over a `case_()` whose other choice is
@@ -100,13 +145,20 @@ both sides: a HAVING against a scalar subquery is the groups, each paired with t
 one row, under a filter. Each worker of its stage reads the whole build side, as a broadcast
 gives it, and the join builds no runtime filter.
 
-An inner or a left semi join can build runtime filters for the scans of its probe side;
-a left outer join, which keeps the probe rows without a match, builds none,
+An inner or a left semi join can build runtime filters for the scans of its probe side in the
+same instance plan; a left outer join, which keeps the probe rows without a match, builds none,
 and neither does a right semi, a right anti, a null-aware left anti or a right outer
 join. A
 `RuntimeFilter` is an id the host chooses and a column: in the `JoinOptions` of `hash_join()` a
-position in the key lists. The join's end
+position in the key lists, on `PlanNode::scan_parquet_splits()` a column of the scan. The
+scan keeps only the rows whose column can match a build key of the join that builds the filter
+of that id. The scan's end states a wait: with `FilterWait::build` the scan produces no row
+before that join has its build input complete, and with `FilterWait::never`, the default, it
+starts at once and applies the filter to what it reads after the filter arrives. The join's end
 states `FilterWait::never`. A filter can let extra rows through; the join still decides.
+
+Construction checks each plan on its own. Where the workers of a set run, and that the two
+ends of an exchange agree, belong to preparation, which has no public call yet.
 
 ## More documentation
 

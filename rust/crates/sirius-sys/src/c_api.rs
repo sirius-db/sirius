@@ -68,6 +68,14 @@ pub struct SiriusPlan {
 }
 pub use SiriusPlan as sirius_plan;
 
+/// Opaque immutable worker set handle.
+#[repr(C)]
+pub struct SiriusWorkerSet {
+    _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
+}
+pub use SiriusWorkerSet as sirius_worker_set;
+
 #[allow(non_camel_case_types)]
 mod generated {
     include!("generated.rs");
@@ -81,38 +89,45 @@ pub use generated::{
     SIRIUS_ARITHMETIC_SUBTRACT, SIRIUS_COMPARISON_EQUAL, SIRIUS_COMPARISON_GREATER,
     SIRIUS_COMPARISON_GREATER_EQUAL, SIRIUS_COMPARISON_LESS, SIRIUS_COMPARISON_LESS_EQUAL,
     SIRIUS_COMPARISON_NOT_EQUAL, SIRIUS_CONFIGURATION_IO, SIRIUS_CONTEXT_INITIALIZATION,
+    SIRIUS_EXCHANGE_BROADCAST, SIRIUS_EXCHANGE_GATHER, SIRIUS_EXCHANGE_HASH,
     SIRIUS_FILTER_WAIT_BUILD, SIRIUS_FILTER_WAIT_NEVER, SIRIUS_INTERNAL_ERROR,
     SIRIUS_INVALID_ARGUMENT, SIRIUS_INVALID_CONFIGURATION, SIRIUS_JOIN_INNER, SIRIUS_JOIN_LEFT,
     SIRIUS_JOIN_LEFT_SEMI, SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, SIRIUS_JOIN_RIGHT,
     SIRIUS_JOIN_RIGHT_ANTI, SIRIUS_JOIN_RIGHT_SEMI, SIRIUS_LOGICAL_AND, SIRIUS_LOGICAL_OR,
-    SIRIUS_MALFORMED_YAML, SIRIUS_NODE_AGGREGATE, SIRIUS_NODE_FILTER, SIRIUS_NODE_HASH_JOIN,
-    SIRIUS_NODE_NESTED_LOOP_JOIN, SIRIUS_NODE_PARQUET_SCAN, SIRIUS_NODE_PROJECT, SIRIUS_NODE_SORT,
-    SIRIUS_NODE_TOP_N, SIRIUS_SUCCESS, SIRIUS_TYPE_BOOLEAN, SIRIUS_TYPE_DATE32,
-    SIRIUS_TYPE_FLOAT64, SIRIUS_TYPE_INT32, SIRIUS_TYPE_INT64, SIRIUS_TYPE_STRING,
-    sirius_aggregate_function, sirius_aggregate_phase, sirius_arithmetic, sirius_comparison,
+    SIRIUS_MALFORMED_YAML, SIRIUS_NODE_AGGREGATE, SIRIUS_NODE_EXCHANGE_SINK,
+    SIRIUS_NODE_EXCHANGE_SOURCE, SIRIUS_NODE_FILTER, SIRIUS_NODE_HASH_JOIN,
+    SIRIUS_NODE_NESTED_LOOP_JOIN, SIRIUS_NODE_OUTPUT, SIRIUS_NODE_PARQUET_SCAN,
+    SIRIUS_NODE_PARQUET_SPLIT_SCAN, SIRIUS_NODE_PROJECT, SIRIUS_NODE_SORT, SIRIUS_NODE_TOP_N,
+    SIRIUS_SUCCESS, SIRIUS_TYPE_BOOLEAN, SIRIUS_TYPE_DATE32, SIRIUS_TYPE_FLOAT64,
+    SIRIUS_TYPE_INT32, SIRIUS_TYPE_INT64, SIRIUS_TYPE_STRING, sirius_aggregate_function,
+    sirius_aggregate_phase, sirius_arithmetic, sirius_comparison,
     sirius_context_config_builder_build, sirius_context_config_builder_create,
     sirius_context_config_builder_from_yaml, sirius_context_config_builder_release,
     sirius_context_config_builder_retain, sirius_context_config_release,
     sirius_context_config_retain, sirius_data_type, sirius_error_destroy, sirius_error_message,
-    sirius_error_message_size, sirius_expression_arithmetic, sirius_expression_case,
-    sirius_expression_cast, sirius_expression_column, sirius_expression_compare,
-    sirius_expression_is_not_null, sirius_expression_is_null, sirius_expression_like,
-    sirius_expression_literal_boolean, sirius_expression_literal_date32,
+    sirius_error_message_size, sirius_exchange, sirius_exchange_mode, sirius_expression_arithmetic,
+    sirius_expression_case, sirius_expression_cast, sirius_expression_column,
+    sirius_expression_compare, sirius_expression_is_not_null, sirius_expression_is_null,
+    sirius_expression_like, sirius_expression_literal_boolean, sirius_expression_literal_date32,
     sirius_expression_literal_float64, sirius_expression_literal_int32,
     sirius_expression_literal_int64, sirius_expression_literal_null,
     sirius_expression_literal_string, sirius_expression_logical, sirius_expression_not,
     sirius_expression_nullable, sirius_expression_release, sirius_expression_retain,
     sirius_expression_substring, sirius_expression_type, sirius_expression_year, sirius_field,
     sirius_filter_wait, sirius_join_options, sirius_join_type, sirius_logical, sirius_measure,
-    sirius_named_expression, sirius_plan_aggregate, sirius_plan_describe, sirius_plan_filter,
-    sirius_plan_from_root, sirius_plan_from_substrait, sirius_plan_hash_join,
-    sirius_plan_nested_loop_join, sirius_plan_node_build_input, sirius_plan_node_get_kind,
-    sirius_plan_node_input, sirius_plan_node_kind, sirius_plan_node_release,
-    sirius_plan_node_retain, sirius_plan_node_schema, sirius_plan_project, sirius_plan_release,
-    sirius_plan_retain, sirius_plan_root, sirius_plan_scan_parquet, sirius_plan_sort,
-    sirius_plan_top_n, sirius_runtime_filter, sirius_schema_create, sirius_schema_field,
-    sirius_schema_field_count, sirius_schema_release, sirius_schema_retain, sirius_sort_key,
-    sirius_status,
+    sirius_named_expression, sirius_plan_aggregate, sirius_plan_create_instance,
+    sirius_plan_describe, sirius_plan_exchange_sink, sirius_plan_exchange_source,
+    sirius_plan_filter, sirius_plan_from_root, sirius_plan_from_substrait, sirius_plan_hash_join,
+    sirius_plan_instance_worker, sirius_plan_is_instance, sirius_plan_nested_loop_join,
+    sirius_plan_node_build_input, sirius_plan_node_get_kind, sirius_plan_node_input,
+    sirius_plan_node_kind, sirius_plan_node_release, sirius_plan_node_retain,
+    sirius_plan_node_schema, sirius_plan_output, sirius_plan_project, sirius_plan_release,
+    sirius_plan_retain, sirius_plan_root, sirius_plan_scan_parquet,
+    sirius_plan_scan_parquet_splits, sirius_plan_sort, sirius_plan_top_n, sirius_runtime_filter,
+    sirius_scan_split, sirius_schema_create, sirius_schema_field, sirius_schema_field_count,
+    sirius_schema_release, sirius_schema_retain, sirius_sort_key, sirius_status,
+    sirius_worker_set_create, sirius_worker_set_release, sirius_worker_set_retain,
+    sirius_worker_set_size,
 };
 
 /// Return the linked library's C ABI revision.
