@@ -21,6 +21,7 @@
 #include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "op/pipeline_wake.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
@@ -45,10 +46,10 @@ struct sirius_physical_exchange_source::state {
   /// Unordered: the repository of the port from this worker's sink, once wired. Batches queued
   /// there can be spilled under memory pressure; a deque outside any repository cannot.
   cucascade::shared_data_repository* repo = nullptr;
-  /// The query's repositories are cleared at its end, while a peer may still be sending: an
-  /// arrival adds to `repo` only under a work lease, which the clearing waits for.
-  exec::query_lifecycle_registry* lifecycle = nullptr;
-  sirius::query_id_t query_id{};
+  /// The pipeline an arrival schedules, and its query's lifecycle. The query's repositories are
+  /// cleared at its end, while a peer may still be sending: an arrival adds to `repo` only under
+  /// a work lease of that lifecycle, which the clearing waits for.
+  pipeline_wake_target wake;
   /// Unordered: batches that arrived before the port was wired, in arrival order.
   std::deque<std::shared_ptr<cucascade::data_batch>> queue;
   /// Ordered: batches by (sender, batch number), released together.
@@ -57,7 +58,6 @@ struct sirius_physical_exchange_source::state {
     held;
   std::set<exchange::worker_t> ended;
   std::exception_ptr error;
-  std::weak_ptr<pipeline::sirius_pipeline> pipeline;
   /// Where the empty batch of a stream that brought nothing is made; none: no empty batch.
   cucascade::memory::memory_space* gpu = nullptr;
   /// Whether a task has taken any batch from this source.
@@ -89,26 +89,7 @@ struct sirius_physical_exchange_source::state {
 
   /// Nominates the pipeline's head for a task, as STREAMING_SOURCE does on data. Not under mutex:
   /// the task creator can call back into this source.
-  void schedule()
-  {
-    // Before `p`, so this callback lets go of the pipeline while it still holds the plan.
-    exec::query_lifecycle_registry::work_lease lease;
-    std::shared_ptr<pipeline::sirius_pipeline> p;
-    {
-      std::lock_guard lock{mutex};
-      p = pipeline.lock();
-      if (!p) { return; }
-      // The pipeline borrows its operators from the plan, which retirement destroys once no work
-      // lease is held: a callback that cannot take one must not touch the plan.
-      if (lifecycle != nullptr) {
-        lease = lifecycle->try_acquire_work(query_id);
-        if (!lease) { return; }
-      }
-    }
-    auto* creator = p->get_task_creator();
-    auto head     = p->get_source();
-    if (creator && head) { creator->schedule(head.get()); }
-  }
+  void schedule() { schedule_pipeline_head(mutex, wake); }
 };
 
 struct sirius_physical_exchange_source::receiver : exchange::inbound {
@@ -129,7 +110,7 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
         s->held.emplace(std::make_pair(from, batch), std::move(data));
         return;  // released once every sender has ended
       } else if (s->repo != nullptr) {
-        auto const lease = s->lifecycle->try_acquire_work(s->query_id);
+        auto const lease = s->wake.lifecycle->try_acquire_work(s->wake.query_id);
         if (!lease) { return; }  // the query is ending, and nothing will take this batch
         s->repo->add_data_batch(std::move(data));
       } else {
@@ -194,7 +175,7 @@ bool sirius_physical_exchange_source::ordered() const noexcept { return _state->
 void sirius_physical_exchange_source::set_query_lifecycle(exec::query_lifecycle_registry& lifecycle)
 {
   std::lock_guard lock{_state->mutex};
-  _state->lifecycle = &lifecycle;
+  _state->wake.lifecycle = &lifecycle;
 }
 
 void sirius_physical_exchange_source::set_memory_space(cucascade::memory::memory_space& gpu)
@@ -213,8 +194,8 @@ void sirius_physical_exchange_source::set_pipeline(
 {
   {
     std::lock_guard lock{_state->mutex};
-    _state->pipeline = pipeline;
-    _state->query_id = pipeline->get_query_id();
+    _state->wake.pipeline = pipeline;
+    _state->wake.query_id = pipeline->get_query_id();
   }
   sirius_physical_operator::set_pipeline(std::move(pipeline));
 }
@@ -243,8 +224,8 @@ void sirius_physical_exchange_source::bind_repository()
 {
   // Ports are wired after the plan is built, and a peer may send before then; the task creator
   // only asks once they are.
-  if (_state->repo != nullptr || _state->ordered || _state->lifecycle == nullptr) { return; }
-  auto pipeline = _state->pipeline.lock();
+  if (_state->repo != nullptr || _state->ordered || _state->wake.lifecycle == nullptr) { return; }
+  auto pipeline = _state->wake.pipeline.lock();
   if (!pipeline) { return; }
   for (auto const& p : get_ports()) {
     if (p->repo == nullptr) { continue; }

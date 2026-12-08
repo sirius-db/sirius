@@ -16,14 +16,13 @@
 
 #include "op/sirius_physical_sort_sample.hpp"
 
-#include "creator/task_creator.hpp"
 #include "data/data_batch_utils.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "exec/query_lifecycle_registry.hpp"
 #include "helper/cuda_launch_error.hpp"
 #include "log/logging.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "op/input_free_operator_data.hpp"
+#include "op/pipeline_wake.hpp"
 #include "op/sort_range_count.hpp"
 #include "pipeline/data_size_estimator.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
@@ -54,31 +53,10 @@ namespace op {
 
 struct sirius_physical_sort_sample::pipeline_wake {
   std::mutex mutex;
-  std::weak_ptr<pipeline::sirius_pipeline> pipeline;
-  exec::query_lifecycle_registry* lifecycle = nullptr;
-  sirius::query_id_t query_id{};
+  pipeline_wake_target target;
 
   //! Nominates the pipeline's head for a task, as EXCHANGE_SOURCE does on an arrival.
-  void schedule()
-  {
-    // Before `p`, so this callback lets go of the pipeline while it still holds the plan.
-    exec::query_lifecycle_registry::work_lease lease;
-    std::shared_ptr<pipeline::sirius_pipeline> p;
-    {
-      std::lock_guard lock{mutex};
-      p = pipeline.lock();
-      if (!p) { return; }
-      // The pipeline borrows its operators from the plan, which retirement destroys once no work
-      // lease is held: a callback that cannot take one must not touch the plan.
-      if (lifecycle != nullptr) {
-        lease = lifecycle->try_acquire_work(query_id);
-        if (!lease) { return; }
-      }
-    }
-    auto* creator = p->get_task_creator();
-    auto head     = p->get_source();
-    if (creator && head) { creator->schedule(head.get()); }
-  }
+  void schedule() { schedule_pipeline_head(mutex, target); }
 };
 
 namespace {
@@ -332,15 +310,15 @@ void sirius_physical_sort_sample::set_cross_worker_boundaries(
 void sirius_physical_sort_sample::set_query_lifecycle(exec::query_lifecycle_registry& lifecycle)
 {
   std::lock_guard lock{_wake->mutex};
-  _wake->lifecycle = &lifecycle;
+  _wake->target.lifecycle = &lifecycle;
 }
 
 void sirius_physical_sort_sample::set_pipeline(std::shared_ptr<pipeline::sirius_pipeline> pipeline)
 {
   {
     std::lock_guard lock{_wake->mutex};
-    _wake->pipeline = pipeline;
-    _wake->query_id = pipeline->get_query_id();
+    _wake->target.pipeline = pipeline;
+    _wake->target.query_id = pipeline->get_query_id();
   }
   sirius_physical_operator::set_pipeline(std::move(pipeline));
 }
