@@ -57,6 +57,9 @@ target_sources(
           scan/table_scan/bound_read_view.cpp
           scan/table_scan/field_mapper.cpp
           scan/table_scan/parquet_physical_profile.cpp
+          scan/lake/lake_scan_outcome.cpp
+          scan/lake/lake_scan_request.cpp
+          scan/lake/lake_scan_validation.cpp
           scan/iceberg_metadata_reader.cpp
           scan/parquet_delete_reader.cpp
           scan/puffin_reader.cpp

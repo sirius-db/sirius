@@ -1,0 +1,141 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "op/scan/lake/lake_scan_outcome.hpp"
+
+#include <array>
+#include <memory>
+#include <new>
+#include <string>
+
+namespace sirius::op::scan::lake {
+
+namespace {
+
+struct catalog_entry {
+  reason value;
+  outcome_class cls;
+  std::string_view name;
+};
+
+#define SIRIUS_LAKE_REASON(r, c) \
+  catalog_entry { reason::r, outcome_class::c, #r }
+constexpr std::array catalog{
+  SIRIUS_LAKE_REASON(lake_structural_limit, invalid),
+  SIRIUS_LAKE_REASON(lake_invalid_field, invalid),
+  SIRIUS_LAKE_REASON(lake_invalid_schema, invalid),
+  SIRIUS_LAKE_REASON(lake_invalid_range, invalid),
+  SIRIUS_LAKE_REASON(lake_duplicate_file, invalid),
+  SIRIUS_LAKE_REASON(lake_invalid_reference, invalid),
+  SIRIUS_LAKE_REASON(lake_invalid_visibility, invalid),
+  SIRIUS_LAKE_REASON(lake_request_version, unsupported),
+  SIRIUS_LAKE_REASON(lake_profile_version, unsupported),
+  SIRIUS_LAKE_REASON(lake_profile, unsupported),
+  SIRIUS_LAKE_REASON(lake_column_type, unsupported),
+  SIRIUS_LAKE_REASON(lake_missing_policy, unsupported),
+  SIRIUS_LAKE_REASON(lake_position_deletes, unsupported),
+  SIRIUS_LAKE_REASON(lake_range_with_positional_deletes, unsupported),
+  SIRIUS_LAKE_REASON(lake_equality_deletes, unsupported),
+  SIRIUS_LAKE_REASON(lake_deletion_vectors, unsupported),
+  SIRIUS_LAKE_REASON(lake_request_limit, unsupported),
+  SIRIUS_LAKE_REASON(lake_statement_limit, unsupported),
+  SIRIUS_LAKE_REASON(lake_allocation, failed),
+  SIRIUS_LAKE_REASON(lake_internal, failed),
+};
+#undef SIRIUS_LAKE_REASON
+
+constexpr auto reasons = [] {
+  std::array<reason, catalog.size()> values{};
+  for (std::size_t i = 0; i < catalog.size(); ++i)
+    values[i] = catalog[i].value;
+  return values;
+}();
+
+catalog_entry const* find(reason value) noexcept
+{
+  for (auto const& entry : catalog)
+    if (entry.value == value) return &entry;
+  return nullptr;
+}
+
+std::shared_ptr<std::string const> kept(char const* detail) noexcept
+{
+  if (!detail || !*detail) return nullptr;
+  try {
+    return std::make_shared<std::string const>(detail);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+}  // namespace
+
+outcome_class class_of(reason value) noexcept
+{
+  auto const* entry = find(value);
+  return entry ? entry->cls : outcome_class::failed;
+}
+
+std::string_view reason_name(reason value) noexcept
+{
+  auto const* entry = find(value);
+  return entry ? entry->name : std::string_view{"lake_internal"};
+}
+
+std::span<reason const> all_reasons() noexcept { return reasons; }
+
+lake_scan_error::lake_scan_error(lake::reason reason,
+                                 lake::phase phase,
+                                 std::string const& detail) noexcept
+  : _reason(reason), _phase(phase), _detail(kept(detail.c_str()))
+{
+}
+
+lake_scan_error::lake_scan_error(lake::reason reason,
+                                 lake::phase phase,
+                                 char const* detail) noexcept
+  : _reason(reason), _phase(phase), _detail(kept(detail))
+{
+}
+
+char const* lake_scan_error::what() const noexcept
+{
+  return _detail ? _detail->c_str() : reason_name(_reason).data();
+}
+
+outcome classify(std::exception_ptr error, phase observed) noexcept
+{
+  outcome result{outcome_class::failed, reason::lake_internal, observed, {}};
+  if (!error) return result;
+  try {
+    std::rethrow_exception(error);
+  } catch (lake_scan_error const& e) {
+    result.cls    = e.cls();
+    result.reason = e.reason();
+    result.phase  = e.phase();
+    try {
+      result.detail = e.what();
+    } catch (...) {
+      result.detail.clear();
+    }
+  } catch (std::bad_alloc const&) {
+    result.reason = reason::lake_allocation;
+  } catch (...) {
+  }
+  return result;
+}
+
+}  // namespace sirius::op::scan::lake
