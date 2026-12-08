@@ -28,8 +28,8 @@ use tracing::{info, warn};
 use crate::fragment_executor::{
     ExchangeEdges, ExchangeRouting, FragmentExecutor, FragmentResult, FragmentRun, QueryGroup,
 };
-use crate::result_store::FragmentInstanceId;
 use crate::purged_queries::PurgedQueries;
+use crate::result_store::FragmentInstanceId;
 
 /// One fragment execution handed to the engine thread.
 struct ExecuteRequest {

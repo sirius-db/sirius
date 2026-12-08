@@ -197,7 +197,9 @@ TEST_CASE_METHOD(group_fixture,
     two.fragment->start();
     REQUIRE(await([&] { return runtime->admission_counts().queued_queries == 1; }));
     runtime->query_groups().cancel(
-      group.id, std::make_exception_ptr(sirius::invalid_input_exception("the host gave up")), false);
+      group.id,
+      std::make_exception_ptr(sirius::invalid_input_exception("the host gave up")),
+      false);
     REQUIRE_THROWS_WITH(one.fragment->wait(), ContainsSubstring("the host gave up"));
     REQUIRE_THROWS_WITH(two.fragment->wait(), ContainsSubstring("the host gave up"));
     REQUIRE(runtime->admission_counts().queued_queries == 0);
