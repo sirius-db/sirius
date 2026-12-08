@@ -155,9 +155,11 @@ duckdb::unique_ptr<op::sirius_physical_operator> make_fragment_sink(
   return sink;
 }
 
-void settle_fragment_sends(exec::fragment_spec const& spec)
+void settle_fragment_sends(exec::fragment_spec const& spec, bool sinks_in_body)
 {
-  if (spec.exchange_output) { wait_sent(*spec.edges->service, spec.edges->query); }
+  if (spec.exchange_output || (sinks_in_body && spec.edges)) {
+    wait_sent(*spec.edges->service, spec.edges->query);
+  }
 }
 
 void abort_fragment_query(exec::fragment_spec const& spec, std::exception_ptr const& error) noexcept

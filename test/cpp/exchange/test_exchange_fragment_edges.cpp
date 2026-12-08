@@ -225,9 +225,10 @@ exchange_spec hash_to(std::vector<int> keys, std::vector<worker_t> targets)
 
 }  // namespace
 
-TEST_CASE_METHOD(fixture,
-                 "a fragment's exchange output reaches the fragment that reads it on another worker",
-                 "[exchange][fragment_edges]")
+TEST_CASE_METHOD(
+  fixture,
+  "a fragment's exchange output reaches the fragment that reads it on another worker",
+  "[exchange][fragment_edges]")
 {
   auto const expected = answer("SELECT * FROM " + lineitem);
   workers c(2, gpu());
@@ -254,7 +255,8 @@ TEST_CASE_METHOD(fixture,
   workers c(3, gpu());
   in_transaction([&] {
     // Worker 1 sends to itself between the other two, and its receiver is built last: were its
-    // sender's end to forget the query, worker 1 would drop what worker 0 sent and what worker 2 sends.
+    // sender's end to forget the query, worker 1 would drop what worker 0 sent and what worker 2
+    // sends.
     for (worker_t const r : {worker_t{0}, worker_t{1}, worker_t{2}}) {
       auto from =
         sender("SELECT * FROM " + lineitem + " WHERE l_orderkey % 3 = " + std::to_string(r),
@@ -369,7 +371,8 @@ TEST_CASE_METHOD(fixture,
     // A fragment of the query built after the abort fails the same way.
     auto late = receiver(c, 1, 6, /*exchange_id=*/2, 1);
     late->build();
-    CHECK_THROWS_WITH(run_receiver(*late, c, 1, 6), ContainsSubstring("query 6 failed on worker 0"));
+    CHECK_THROWS_WITH(run_receiver(*late, c, 1, 6),
+                      ContainsSubstring("query 6 failed on worker 0"));
   });
 }
 

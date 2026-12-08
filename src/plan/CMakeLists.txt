@@ -1,0 +1,1 @@
+target_sources(sirius_objects PRIVATE lower_instance_plan.cpp waiting_scan.cpp)

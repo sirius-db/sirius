@@ -66,6 +66,38 @@ if(VCPKG_BUILD)
 endif()
 target_sources(sirius_unittest PRIVATE $<TARGET_OBJECTS:sirius_public_api_test>)
 
+# Tests that build plans with the C++ plan wrapper, which is C++23, and run them
+# on the engine. Clang rejects the engine's headers in C++23: cuCascade's
+# data_batch.hpp and the expression AST make a unique_ptr of a type that is
+# still incomplete there, which a constexpr unique_ptr does not allow. GCC
+# accepts them, so these tests are built with GCC only.
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_library(
+    sirius_cpp23_plan_test OBJECT test/cpp/plan/test_lower_instance_plan.cpp
+                                  test/cpp/plan/test_tpch_plans.cpp)
+  target_compile_features(sirius_cpp23_plan_test PRIVATE cxx_std_23)
+  target_compile_definitions(
+    sirius_cpp23_plan_test
+    PRIVATE CCCL_IGNORE_DEPRECATED_STREAM_REF_HEADER
+            SIRIUS_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+  set_target_properties(sirius_cpp23_plan_test PROPERTIES CXX_SCAN_FOR_MODULES
+                                                          OFF)
+  target_include_directories(
+    sirius_cpp23_plan_test BEFORE
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(sirius_cpp23_plan_test PRIVATE sirius_core
+                                                       Catch2::Catch2)
+  if(VCPKG_BUILD)
+    set_target_properties(sirius_cpp23_plan_test
+                          PROPERTIES NO_SYSTEM_FROM_IMPORTED ON)
+    target_include_directories(sirius_cpp23_plan_test BEFORE
+                               PRIVATE ${_VCPKG_INC})
+  endif()
+  target_sources(sirius_unittest
+                 PRIVATE $<TARGET_OBJECTS:sirius_cpp23_plan_test>)
+endif()
+
 # Test variant of the connector registry: the same translation unit compiled
 # with the test-connector override seam. Linking the object ahead of sirius_core
 # keeps the archive's production object out of the test executable; production

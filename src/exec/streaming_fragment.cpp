@@ -42,6 +42,16 @@ namespace {
 
 constexpr const char* kFragmentQueryLabel = "sirius_streaming_fragment";
 
+// Whether a body the caller built sends on the exchange from inside: the stages of one worker
+// as one fragment have each stage's sink under the source that reads it, and the fragment's
+// spec states none of them as its output.
+bool holds_exchange_sink(const sirius::op::sirius_physical_operator& node)
+{
+  if (node.type == sirius::op::SiriusPhysicalOperatorType::EXCHANGE_SINK) { return true; }
+  return std::ranges::any_of(node.children,
+                             [](auto const& child) { return holds_exchange_sink(*child); });
+}
+
 // Per-key cuDF cast type so independently planned senders hash the same logical value.
 // Planners may bind a column to INT32 in one fragment and INT64 in another, and cuDF murmur3
 // hashes bytes, so matching keys would otherwise land in different partitions.
@@ -56,12 +66,15 @@ cudf::data_type derive_key_cast_type(const sirius::logical_type& t)
     case sirius::type_id::HUGEINT: return cudf::data_type{cudf::type_id::INT64};
     case sirius::type_id::BIGINT:
     case sirius::type_id::BOOLEAN:
-    case sirius::type_id::VARCHAR: return cudf::data_type{cudf::type_id::EMPTY};
+    case sirius::type_id::VARCHAR:
+    // A host states one type for a DATE or DOUBLE key on every sender, so they hash as they are.
+    case sirius::type_id::DATE:
+    case sirius::type_id::DOUBLE: return cudf::data_type{cudf::type_id::EMPTY};
     case sirius::type_id::DECIMAL: return cudf::data_type{cudf::type_id::FLOAT64};
     default:
       throw sirius::invalid_input_exception(
-        "streaming_fragment: unsupported partition key type — only integer, boolean, varchar, and "
-        "decimal columns may be used as hash partition keys");
+        "streaming_fragment: unsupported partition key type — only integer, boolean, varchar, "
+        "date, double, and decimal columns may be used as hash partition keys");
   }
 }
 
@@ -123,8 +136,9 @@ duckdb::SiriusContext& sirius_context_of(duckdb::ClientContext& context)
 streaming_fragment::streaming_fragment(duckdb::ClientContext& context, fragment_spec spec)
   : _context(context), _spec(std::move(spec))
 {
-  if (!_spec.plan_source) {
-    throw sirius::invalid_input_exception("streaming_fragment: a plan source is required");
+  if (static_cast<bool>(_spec.plan_source) == static_cast<bool>(_spec.operators)) {
+    throw sirius::invalid_input_exception(
+      "streaming_fragment: exactly one of a plan source and an operator source is required");
   }
   exchange::validate_fragment_edges(_spec);
   if (_spec.partitioning.has_value() && _spec.outputs.size() < 2) {
@@ -278,22 +292,34 @@ void streaming_fragment::build()
                                             exchange::bind_fragment_input(_spec, input)});
     }
 
-    auto bound = _spec.plan_source(_context);
-    if (!bound.plan) {
-      throw sirius::invalid_input_exception("streaming_fragment: plan source produced no plan");
+    bound_plan bound;
+    if (_spec.plan_source) {
+      bound = _spec.plan_source(_context);
+      if (!bound.plan) {
+        throw sirius::invalid_input_exception("streaming_fragment: plan source produced no plan");
+      }
     }
 
     duckdb::unique_ptr<op::sirius_physical_operator> subtree;
     {
-      // create_plan reads the pinned-table registry, which only the slot keeps stable. run()
-      // opens the window and compares this epoch to detect a stale plan.
+      // create_plan, and a scan the caller built, read the pinned-table registry, which only the
+      // slot keeps stable. run() opens the window and compares this epoch to detect a stale plan.
       duckdb::SiriusContext::SlotGuard plan_slot(
         sirius_ctx, _context, sirius::exec::query_admission::access::maintenance);
       _planned_pin_epoch = sirius_ctx.get_scan_manager().pin_registry_epoch();
-      sirius::planner::sirius_physical_plan_generator generator(_context);
-      // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
-      generator.contract_provenance.host_export_available = false;
-      subtree = generator.create_plan(std::move(bound.plan));
+      if (_spec.operators) {
+        subtree = _spec.operators(_context);
+        if (!subtree) {
+          throw sirius::invalid_input_exception(
+            "streaming_fragment: operator source produced no operator");
+        }
+        _sinks_in_body = holds_exchange_sink(*subtree);
+      } else {
+        sirius::planner::sirius_physical_plan_generator generator(_context);
+        // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
+        generator.contract_provenance.host_export_available = false;
+        subtree = generator.create_plan(std::move(bound.plan));
+      }
     }
 
     _plan_root = _spec.exchange_output ? make_exchange_sink(std::move(subtree))
@@ -351,7 +377,7 @@ void streaming_fragment::run()
       std::make_unique<sirius::sirius_engine>(_context, window->query_id(), kFragmentQueryLabel);
     _engine->initialize(std::move(_plan_root));
     _engine->execute();
-    exchange::settle_fragment_sends(_spec);
+    exchange::settle_fragment_sends(_spec, _sinks_in_body);
     if (is_result()) { _result = _engine->get_result(); }
     std::move(*window).finish();
   } catch (...) {

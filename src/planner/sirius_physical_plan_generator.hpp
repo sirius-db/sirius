@@ -43,6 +43,7 @@ class read_view_registry;
 }
 
 namespace duckdb {
+class SiriusContext;
 class ClientContext;
 class Expression;
 class FunctionData;
@@ -90,6 +91,22 @@ std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
 /// Attribution attached to every scan contract created by one plan build.
 /// Execution-time plans carry a window id; plans built before an execution
 /// window carry a non-zero planning/finalize generation instead.
+/// A finalize generation for the scan contracts of a plan that no execution window owns yet:
+/// one per plan, so a split certified for one plan never validates against another.
+[[nodiscard]] uint64_t reserve_standalone_plan_generation();
+
+/// @p order_by, an ORDER_BY over its input, under the operators that make its batches one
+/// total order (key sampling, range partitioning and a merge), as the planner wraps a sort.
+[[nodiscard]] duckdb::unique_ptr<op::sirius_physical_operator> make_total_sort(
+  duckdb::unique_ptr<op::sirius_physical_operator> order_by, const operator_params& op_params);
+
+/// @p join, a HASH_JOIN over its probe (children[0]) and build (children[1]) inputs, with the
+/// PARTITION and CONCAT the planner puts under each side, bound to the join.
+[[nodiscard]] duckdb::unique_ptr<op::sirius_physical_operator> make_partitioned_join(
+  duckdb::unique_ptr<op::sirius_physical_operator> join,
+  const operator_params& op_params,
+  duckdb::SiriusContext* compressed_materialization_observer);
+
 struct scan_contract_provenance {
   std::optional<uint64_t> window_id;
   uint64_t finalize_generation = 0;

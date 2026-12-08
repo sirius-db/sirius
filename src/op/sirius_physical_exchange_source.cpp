@@ -362,10 +362,11 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_in
   if (empty_on != nullptr) {
     rmm::cuda_set_device_raii const device{rmm::cuda_device_id{empty_on->get_device_id()}};
     // Shaped like what this worker's own sink on the stream was given, which can differ from the
-    // declared types; the types only when that sink saw nothing.
+    // declared types; the types only when that sink saw nothing. A child that sends on another
+    // stream is here only to run before this source ends, and says nothing about the shape.
     auto const* sink =
       children.empty() ? nullptr : dynamic_cast<sirius_physical_exchange_sink*>(children[0].get());
-    auto empty = sink != nullptr ? sink->empty_like_input() : nullptr;
+    auto empty = sink != nullptr && sink->stream() == _stream ? sink->empty_like_input() : nullptr;
     if (!empty) {
       empty = has_physical_overrides() ? make_empty_table(get_physical_types())
                                        : make_empty_table(get_types());
