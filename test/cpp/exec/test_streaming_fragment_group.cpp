@@ -196,14 +196,15 @@ TEST_CASE_METHOD(group_fixture,
     one.fragment->start();
     two.fragment->start();
     REQUIRE(await([&] { return runtime->admission_counts().queued_queries == 1; }));
-    one.fragment->cancel("the host gave up");
-    REQUIRE_THROWS_WITH(one.fragment->wait(), ContainsSubstring("cancelled: the host gave up"));
-    REQUIRE_THROWS_WITH(two.fragment->wait(), ContainsSubstring("cancelled: the host gave up"));
+    runtime->query_groups().cancel(
+      group.id, std::make_exception_ptr(sirius::invalid_input_exception("the host gave up")), false);
+    REQUIRE_THROWS_WITH(one.fragment->wait(), ContainsSubstring("the host gave up"));
+    REQUIRE_THROWS_WITH(two.fragment->wait(), ContainsSubstring("the host gave up"));
     REQUIRE(runtime->admission_counts().queued_queries == 0);
     REQUIRE(runtime->query_groups().live_groups() == 0);
     holder.finish();
   }
-  REQUIRE_THROWS_WITH(one.fragment->pull(0), ContainsSubstring("cancelled: the host gave up"));
+  REQUIRE_THROWS_WITH(one.fragment->pull(0), ContainsSubstring("the host gave up"));
   // The engine admits the next query.
   leaf next(kFirst);
   next.fragment->run();
@@ -243,21 +244,4 @@ TEST_CASE_METHOD(group_fixture,
   }
   REQUIRE(runtime->query_groups().live_groups() == 0);
   REQUIRE(runtime->admission_counts().active_queries == 0);
-}
-
-TEST_CASE_METHOD(group_fixture,
-                 "cancel() stops a fragment that is admitted alone",
-                 "[integration][streaming_fragment][query_group]")
-{
-  leaf one(kFirst);
-  {
-    query_window holder(*runtime, *con->context, "group_test_holder");
-    one.fragment->start();
-    REQUIRE(await([&] { return runtime->admission_counts().queued_queries == 1; }));
-    one.fragment->cancel("no longer needed");
-    REQUIRE_THROWS_WITH(one.fragment->wait(), ContainsSubstring("cancelled: no longer needed"));
-    REQUIRE(runtime->admission_counts().queued_queries == 0);
-    holder.finish();
-  }
-  REQUIRE_THROWS_WITH(one.fragment->run(), ContainsSubstring("a previous run() failed"));
 }

@@ -185,10 +185,6 @@ class streaming_fragment {
   ///         otherwise whatever the engine's execution raised.
   fragment_outcome wait();
 
-  /// Asks the run to stop, from any thread: a member of a group stops its whole group, with this
-  /// as the cause. wait() then throws that cause. Nothing to do before start() or after the run.
-  void cancel(const std::string& reason);
-
   /// start(), then wait().
   /// @throws as start() and wait(), and sirius::invalid_input_exception when the run was
   ///         cancelled at a normal end of its query.

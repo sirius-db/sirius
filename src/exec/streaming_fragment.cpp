@@ -400,7 +400,7 @@ void streaming_fragment::drive()
     }
     // A stop that came before this thread's first statement: that statement cleared the
     // connection's interrupt.
-    if (auto const stop = stop_requested()) {
+    if (stop_requested()) {
       throw sirius::invalid_input_exception("streaming_fragment: stopped before it ran");
     }
     window.emplace(sirius_ctx,
@@ -487,18 +487,6 @@ fragment_outcome streaming_fragment::wait()
   if (_driver.joinable()) { _driver.join(); }
   if (_run_error) { std::rethrow_exception(_run_error); }
   return _run_cancelled ? fragment_outcome::cancelled : fragment_outcome::completed;
-}
-
-void streaming_fragment::cancel(const std::string& reason)
-{
-  if (_phase.load() != phase::running) { return; }
-  auto cause = std::make_exception_ptr(
-    sirius::invalid_input_exception("streaming_fragment: cancelled: " + reason));
-  if (_spec.group) {
-    sirius_context_of(_context).query_groups().cancel(_spec.group->id, std::move(cause), false);
-  } else {
-    request_stop(query_group_stop{std::move(cause), false});
-  }
 }
 
 void streaming_fragment::run()

@@ -173,7 +173,7 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
   (as-is);
   `DECIMAL` → `FLOAT64`; any other type throws. An out-of-range key column throws first.
 
-**`start()`, `wait()`, `cancel()` and `run()`**
+**`start()`, `wait()` and `run()`**
 
 - `start()` requires every input closed; otherwise it throws and the fragment stays startable.
   Waiting inside the window would block every other query on the engine. It then starts the run
@@ -190,8 +190,6 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
 - `wait()` blocks until the run is over and reports how it ended: `completed`, or `cancelled`
   when the host ended the query normally. It throws the run's error, or the cause that stopped
   the run. It returns no rows: a result fragment's are read with `take_result()`.
-- `cancel(reason)` asks the run to stop from any thread: it interrupts the connection and aborts
-  the query of the fragment's exchange edges. A member of a group stops its whole group.
 - When the run fails it poisons every output, then closes the window; otherwise a peer in
   `wait()` on an output would block forever (the S2/S3 hazard in
   [Streaming Sessions](streaming-sessions.md#execbatch_stream)). A result whose `QueryResult`
@@ -402,7 +400,7 @@ built and run meanwhile.
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Exchange edges between fragments on the workers of one process: hash, gather, a receiver that runs while its sender is built and run on another connection, a `DECIMAL` hash key to two targets, a join of two exchange inputs, three senders run one after another, a failed sender, `end_query()`, spec errors |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait`, `interrupt()` while idle and during a run, exchange edges in a world of one with `end_exchange_query()` and `abort_exchange_query()`, fragments of one `Context` at the same time (a receiver that runs while its sender is built and run, two builds of one stream id, two runs, `interrupt()` of two runs, a sender that waits for a permit), a result stream that outlives its `Fragment` |
 | `test/cpp/exec/test_query_group.cpp` | `[query_group]` | The group alone, over an admission monitor: one permit for all members, a member that joins an admitted group, the permit kept until the group is sealed, refused members, the first failure, a stop that wakes a waiting member, a normal end, a cancel before the first member, the deadline, groups admitted in turn |
-| `test/cpp/exec/test_streaming_fragment_group.cpp` | `[integration][streaming_fragment][query_group]` | `start()`, `wait()` and `cancel()` of a fragment; two fragments of a group queued once behind another query; a cancel, a normal end and the deadline of a group; a fragment refused by an ended group |
+| `test/cpp/exec/test_streaming_fragment_group.cpp` | `[integration][streaming_fragment][query_group]` | `start()` and `wait()` of a fragment; two fragments of a group queued once behind another query; a cancel, a normal end and the deadline of a group; a fragment refused by an ended group |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
 `[isolated_context]` tests bring up their own `SiriusContext` and GPU pools; the listener in
@@ -410,9 +408,8 @@ built and run meanwhile.
 
 ## Not yet ported
 
-`Fragment::run()` blocks until `sirius_engine::execute()` finishes, so fragments joined by
-in-process streams run store-and-forward and every such input must be closed first. `relay_from()`
-only moves batches parked on a finished local source. An [exchange input](#exchange-edges) is
-the exception. Remote senders need `push_arrow`, `pull_arrow`, and `drained` on
-`sirius::ffi::Fragment`, plus non-blocking execution, tracked in
+`Fragment::start()` requires every in-process input closed, so fragments joined by in-process
+streams run store-and-forward. `relay_from()` only moves batches parked on a finished local
+source. An [exchange input](#exchange-edges) is the exception. Remote senders need `push_arrow`, `pull_arrow`, and `drained` on
+`sirius::ffi::Fragment`, tracked in
 [#1590](https://github.com/sirius-db/sirius/issues/1590).
