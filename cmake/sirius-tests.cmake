@@ -73,8 +73,9 @@ target_sources(sirius_unittest PRIVATE $<TARGET_OBJECTS:sirius_public_api_test>)
 # accepts them, so these tests are built with GCC only.
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_library(
-    sirius_cpp23_plan_test OBJECT test/cpp/plan/test_lower_instance_plan.cpp
-                                  test/cpp/plan/test_tpch_plans.cpp)
+    sirius_cpp23_plan_test OBJECT
+    test/cpp/plan/test_lower_instance_plan.cpp
+    test/cpp/plan/test_stage_files.cpp test/cpp/plan/test_tpch_plans.cpp)
   target_compile_features(sirius_cpp23_plan_test PRIVATE cxx_std_23)
   target_compile_definitions(
     sirius_cpp23_plan_test
