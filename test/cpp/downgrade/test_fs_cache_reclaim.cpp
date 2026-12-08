@@ -18,17 +18,24 @@
 #include "downgrade/downgrade_executor.hpp"
 #include "exec/multi_index_priority_queue.hpp"
 #include "memory/topology_index.hpp"
+#include "op/sirius_physical_operator.hpp"
 #include "parallel/task.hpp"
+#include "pipeline/task_scheduler.hpp"
 #include "scan/test_utils.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius_context.hpp"
 #include "utils/convertible_task_test_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
+
 #include <absl/cleanup/cleanup.h>
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/cudf/gpu_data_representation.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/io_context.hpp>
+#include <cucascade/io/rest/rest_reactor.hpp>
 #include <unistd.h>
 
 #include <algorithm>
@@ -36,8 +43,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -64,6 +74,18 @@ struct fs_cache_test_access {
 };
 
 }  // namespace cucascade::io::cache
+
+namespace sirius::pipeline {
+
+struct host_collection_test_access {
+  static void before_retry(task_scheduler& scheduler,
+                           std::function<void(gpu_pipeline_task_local_state&)> hook)
+  {
+    scheduler._gpu_executors.at(0)->_before_collection_retry_for_testing = std::move(hook);
+  }
+};
+
+}  // namespace sirius::pipeline
 
 namespace {
 
@@ -234,6 +256,35 @@ bool wait_until(Predicate predicate, std::chrono::milliseconds timeout = 5s)
   }
   return true;
 }
+
+template <typename T>
+auto cancel_query_on_exit(duckdb::Connection& connection, std::future<T>& future)
+{
+  return absl::Cleanup{[&] {
+    if (!future.valid() || future.wait_for(0s) == std::future_status::ready) { return; }
+    connection.Interrupt();
+    if (future.wait_for(5s) != std::future_status::ready) {
+      // Unwinding would block on the async future. The query still owns fixture references.
+      std::fputs("HOST collection test query did not stop after interruption\n", stderr);
+      std::abort();
+    }
+  }};
+}
+
+struct collection_retry_gate {
+  std::promise<void> entered;
+  std::promise<void> release;
+  std::shared_future<void> released = release.get_future().share();
+  std::atomic<bool> first{true};
+
+  void wait()
+  {
+    if (first.exchange(false)) {
+      entered.set_value();
+      released.wait();
+    }
+  }
+};
 
 /// Holds chunks in `loading`, as an in-flight read would: no reclaim mode may take them.
 class loading_hold {
@@ -575,6 +626,114 @@ TEST_CASE("HOST monitor stays quiet while paused and restarts on resume",
   pressure.reset();
 }
 
+TEST_CASE("A delayed HOST reclaim does not hold up ready requests and is canceled on pause",
+          "[downgrade_executor][fs_cache][downgrade_lifecycle]")
+{
+  reclaim_fixture fixture;
+  fixture.start();
+  std::promise<std::exception_ptr> done;
+  auto delayed = done.get_future();
+  fixture.executor->request_free_memory(
+    1,
+    [] { return false; },
+    [done = std::move(done)](std::size_t, std::exception_ptr error) mutable noexcept {
+      done.set_value(error);
+    },
+    1min);
+
+  auto ready = fixture.executor->request_free_memory(1);
+  REQUIRE(ready.wait_for(2s) == std::future_status::ready);
+  CHECK(ready.get() == 0);
+  CHECK(delayed.wait_for(0ms) == std::future_status::timeout);
+  fixture.executor->pause();
+  REQUIRE(delayed.wait_for(0ms) == std::future_status::ready);
+  CHECK(delayed.get() != nullptr);
+}
+
+TEST_CASE("The HOST retry timer enqueues due requests and restarts after pause",
+          "[downgrade_executor][fs_cache][downgrade_lifecycle]")
+{
+  reclaim_fixture fixture;
+  fixture.start();
+  auto submit = [&](std::chrono::milliseconds delay) {
+    std::promise<std::exception_ptr> done;
+    auto result = done.get_future();
+    fixture.executor->request_free_memory(
+      0,
+      [] { return true; },
+      [done = std::move(done)](std::size_t, std::exception_ptr error) mutable noexcept {
+        done.set_value(error);
+      },
+      delay);
+    return result;
+  };
+
+  auto later = submit(1min);
+  auto retry = submit(10ms);
+  REQUIRE(retry.wait_for(2s) == std::future_status::ready);
+  CHECK(retry.get() == nullptr);
+  CHECK(later.wait_for(0ms) == std::future_status::timeout);
+
+  fixture.executor->pause();
+  REQUIRE(later.wait_for(0ms) == std::future_status::ready);
+  CHECK(later.get() != nullptr);
+  fixture.executor->resume();
+  auto after_resume = submit(10ms);
+  REQUIRE(after_resume.wait_for(2s) == std::future_status::ready);
+  CHECK(after_resume.get() == nullptr);
+}
+
+TEST_CASE("HOST requests accepted by concurrent producers settle on pause",
+          "[downgrade_executor][fs_cache][downgrade_lifecycle]")
+{
+  reclaim_fixture fixture;
+  fixture.start();
+  constexpr std::size_t producer_count = 4;
+  std::atomic<std::size_t> entered{0};
+  auto completions = std::make_shared<std::atomic<std::size_t>>(0);
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  std::vector<std::future<std::size_t>> producers;
+  absl::Cleanup unblock = [&] { release.set_value(); };
+  for (std::size_t i = 0; i < producer_count; ++i) {
+    producers.push_back(std::async(std::launch::async, [&, completions, released] {
+      auto submit = [&](std::chrono::milliseconds delay) {
+        fixture.executor->request_free_memory(
+          0,
+          [] { return true; },
+          [completions](std::size_t, std::exception_ptr) noexcept {
+            completions->fetch_add(1, std::memory_order_relaxed);
+          },
+          delay);
+      };
+      submit(1min);
+      entered.fetch_add(1, std::memory_order_release);
+      std::size_t accepted = 1;
+      if (released.wait_for(5s) != std::future_status::ready) { return accepted; }
+      for (std::size_t attempt = 0; attempt < 32; ++attempt) {
+        try {
+          submit(attempt % 2 == 0 ? 0ms : 1min);
+          ++accepted;
+        } catch (const std::runtime_error&) {
+          break;
+        }
+      }
+      return accepted;
+    }));
+  }
+
+  REQUIRE(wait_until([&] { return entered.load(std::memory_order_acquire) == producer_count; }));
+  std::move(unblock).Invoke();
+  fixture.executor->pause();
+  std::size_t accepted = 0;
+  for (auto& producer : producers) {
+    REQUIRE(producer.wait_for(2s) == std::future_status::ready);
+    accepted += producer.get();
+  }
+  CHECK(accepted >= producer_count);
+  CHECK(completions->load(std::memory_order_relaxed) == accepted);
+}
+
 namespace {
 
 /// One SiriusContext whose HOST executor binds the default local cache, with no DISK tier and a
@@ -674,6 +833,482 @@ TEST_CASE("SiriusContext reset rebinds HOST reclaim to each rebuilt local cache"
     CAPTURE(round);
     env.context->reset_caches();
     env.check_bound_to_current_cache();
+  }
+}
+
+TEST_CASE("HOST result reclaim stalls accumulate only while awaiting reclaim",
+          "[downgrade_executor][fs_cache][host_reclaim_timing]")
+{
+  using retry_state  = sirius::pipeline::gpu_pipeline_task_local_state::result_collection_retry;
+  const auto started = retry_state::clock::time_point{} + 1h;
+  retry_state retry{};
+
+  CHECK(retry.reclaim_deadline == retry_state::clock::time_point::max());
+  retry.begin_reclaim(started);
+  retry.complete_reclaim(1s, false);
+  CHECK_FALSE(retry.reclaim_stalled());
+
+  // Time queued for GPU admission does not count toward the stall budget.
+  retry.begin_reclaim(started + 9s);
+  retry.complete_reclaim(3s, false);
+  CHECK_FALSE(retry.reclaim_stalled());
+  retry.begin_reclaim(started + 13s);
+  retry.complete_reclaim(1s, false);
+  CHECK(retry.reclaim_stalled());
+
+  retry.begin_reclaim(started + 14s);
+  retry.complete_reclaim(500ms, true);
+  CHECK_FALSE(retry.reclaim_stalled());
+  CHECK(retry.reclaim_deadline == started + 15s);
+}
+
+TEST_CASE("Materialized results acquire HOST staging through task admission",
+          "[operator][physical_result_collector][result_cache_pressure_repro][isolated_context]")
+{
+  bool const two_host_pools    = GENERATE(false, true);
+  bool const single_submission = GENERATE(false, true);
+  CAPTURE(two_host_pools, single_submission);
+  const bool excess_cache = !two_host_pools && !single_submission;
+  // Each variant owns its context. Allow it to initialize the registry with its own chunk size.
+  sirius::converter_registry::reset_for_testing();
+  absl::Cleanup reset_converters = [] { sirius::converter_registry::reset_for_testing(); };
+  // The portable pool has its own allocator and downgrade executor, even on single-NUMA CI.
+  std::string config_text = "sirius:\n";
+  if (!two_host_pools) { config_text += "  max_concurrent_queries: 2\n"; }
+  config_text += R"yaml(
+  operator_params:
+    max_sort_partition_bytes: 16KiB
+  topology:
+    num_gpus: 1
+  space:
+    gpu:
+      - device_id: 0
+        memory_capacity: 2GiB
+        reservation_limit_fraction: 0.5
+    host:
+      - numa_id: 0
+        memory_capacity: 512MiB
+        reservation_limit_fraction: )yaml";
+  config_text += excess_cache ? "0.875\n" : "1.0\n";
+  config_text += R"yaml(        initial_number_pools: 1
+        pool_size: 1
+        block_size: 1MiB
+)yaml";
+  if (two_host_pools) {
+    config_text += R"yaml(      - numa_id: -1
+        memory_capacity: 512MiB
+        reservation_limit_fraction: 1.0
+        initial_number_pools: 1
+        pool_size: 1
+        block_size: 1MiB
+)yaml";
+  }
+  config_text += R"yaml(
+  executor:
+    pipeline:
+      num_threads: 1
+    downgrade:
+      num_threads: 1
+      monitor_period: 0ms
+)yaml";
+  if (single_submission) { config_text += "      copy_chunk_bytes: 0\n"; }
+  config_text += R"yaml(    scan_manager:
+      num_threads: 1
+      uring_n_reactors: 1
+      cache:
+        mode: cucs
+        eviction: lru
+        min_prefetching_budget_fraction: 0.0
+        eviction_threshold_fraction: 1.0
+)yaml";
+  temporary_file config{config_text};
+  auto database = sirius::test::open_sirius_db(nullptr, config.path);
+  duckdb::Connection connection(*database);
+  auto context = connection.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(context != nullptr);
+  CHECK(context->get_config().get_downgrade_executor_config().copy_chunk_bytes ==
+        (single_submission ? 0 : 1ull << 30));
+  auto hosts = context->get_memory_manager().get_memory_spaces_for_tier(Tier::HOST);
+  REQUIRE(hosts.size() == (two_host_pools ? 2 : 1));
+  auto* host     = const_cast<cucascade::memory::memory_space*>(hosts.back());
+  auto* resource = host->get_memory_resource_of<Tier::HOST>();
+  auto block     = resource->get_block_size();
+  std::unique_ptr<cucascade::memory::reservation> first_pool_pressure;
+  if (two_host_pools) {
+    auto* first = const_cast<cucascade::memory::memory_space*>(hosts.front());
+    // Keep the first pool full of memory the reclaimer cannot free. Leave the cache to fill
+    // the second pool so the query has to try the other downgrade executor.
+    auto* first_resource = first->get_memory_resource_of<Tier::HOST>();
+    first_pool_pressure  = first->make_reservation_or_null(
+      first->get_max_memory() - first_resource->get_total_allocated_bytes());
+    REQUIRE(first_pool_pressure != nullptr);
+  }
+
+  REQUIRE_FALSE(connection.Query("SET enable_duckdb_fallback = false")->HasError());
+  // Avoid allocating sort scratch from the same HOST pool the test fills.
+  auto const query       = "SELECT i FROM (VALUES (20), (10), (40), (30)) t(i)";
+  auto check_result_rows = [](duckdb::QueryResult& result) {
+    INFO((result.HasError() ? result.GetError() : std::string{}));
+    REQUIRE_FALSE(result.HasError());
+    std::vector<int> rows;
+    while (auto chunk = result.FetchRaw()) {
+      for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
+        rows.push_back(chunk->GetValue(0, i).GetValue<int>());
+      }
+    }
+    std::ranges::sort(rows);
+    CHECK(rows == std::vector{10, 20, 30, 40});
+  };
+  auto check_rows = [&] {
+    const auto before = context->get_transparent_execution_stats();
+    auto result       = connection.Query(query);
+    check_result_rows(*result);
+    CHECK(context->get_transparent_execution_stats().executions == before.executions + 1);
+  };
+  check_rows();
+
+  SECTION("disposable cache blocks are reclaimed by admission")
+  {
+    std::string positioned_query;
+    if (excess_cache) {
+      REQUIRE_FALSE(connection.Query("SET disabled_optimizers = 'top_n'")->HasError());
+      positioned_query = "SELECT i FROM (VALUES (0)";
+      for (int i = 1; i < 20000; ++i) {
+        positioned_query += ", (" + std::to_string(i) + ")";
+      }
+      positioned_query += ") t(i) ORDER BY i DESC LIMIT 18000 OFFSET 1";
+      // Warm the pinned sort scratch before measuring live HOST allocation.
+      REQUIRE_FALSE(connection.Query(positioned_query)->HasError());
+    }
+    auto* fs_cache = context->get_scan_manager().io_ctx()->cache();
+    REQUIRE(fs_cache != nullptr);
+    const auto chunk           = fs_cache->chunk_size();
+    const auto non_cache_bytes = resource->get_total_allocated_bytes() - fs_cache->claimed_bytes();
+    // Cache allocations can pass the reservation limit and fill the physical pool. A small
+    // result then needs to reclaim the excess as well as its own staging block.
+    // Leave physical space for cuDF's pinned scratch while still exceeding the limit.
+    const auto cache_fill_target = excess_cache ? 480ull << 20 : host->get_max_memory();
+    const auto chunks = (cache_fill_target - resource->get_total_allocated_bytes()) / chunk;
+    REQUIRE(chunks > 1);
+    auto object = std::make_shared<cucascade::io::rest::rest_io_object>(
+      "result-staging-pressure", "unused", "unused", (chunks + 1) * chunk, "v1");
+    std::vector<cache::cache_handle> handles;
+    for (std::size_t i = 0; i < chunks; ++i) {
+      const cucascade::io::byte_range range{static_cast<std::int64_t>(i * chunk),
+                                            static_cast<std::int64_t>(chunk)};
+      handles.push_back(cache::fs_cache_test_access::prepared_reclaim_handle(
+        *fs_cache, *object, std::span{&range, 1}));
+    }
+    loading_hold protected_chunk(handles.front());
+    auto protected_chunks = handles.front().chunks();
+    handles.erase(handles.begin() + 1, handles.end());
+    const auto claimed = fs_cache->claimed_bytes();
+    if (excess_cache) {
+      REQUIRE(resource->get_total_allocated_bytes() > host->get_max_memory() + 20 * block);
+    }
+    REQUIRE_FALSE(host->make_reservation_or_null(block));
+
+    SECTION("the query succeeds and returns exactly its four rows")
+    {
+      if (excess_cache) {
+        std::size_t reclaim_attempts = 0;
+        sirius::pipeline::host_collection_test_access::before_retry(
+          context->get_task_scheduler(), [&](const auto& state) {
+            if (state.host_reservation) {
+              reclaim_attempts = state.collection_retry->reclaim_attempts;
+            }
+          });
+        check_rows();
+        CHECK(reclaim_attempts == 1);
+      } else {
+        check_rows();
+      }
+    }
+
+    SECTION("a rejected reclaim submission fails the query before retiring its result task")
+    {
+      auto& executor = context->get_downgrade_executor(hosts.front()->get_id());
+      executor.pause();
+      absl::Cleanup resume = [&] { executor.resume(); };
+      auto result          = connection.Query(query);
+      REQUIRE(result->HasError());
+      INFO(result->GetError());
+      CHECK(result->GetError().find("downgrade executor stopped accepting memory requests") !=
+            std::string::npos);
+      CHECK(context->get_query_lifecycle_registry().size() == 0);
+      CHECK(fs_cache->claimed_bytes() == claimed);
+      std::move(resume).Invoke();
+      check_rows();
+    }
+
+    SECTION("interrupting a query waiting for reclamation releases its task")
+    {
+      struct reclaim_gate {
+        std::promise<void> entered;
+        std::promise<void> release;
+        std::shared_future<void> released = release.get_future().share();
+        std::atomic<bool> first{true};
+      };
+      auto gate    = std::make_shared<reclaim_gate>();
+      auto entered = gate->entered.get_future();
+      fs_cache->set_before_reclaim_claim_for_testing([gate](cache::cached_chunk const&) {
+        if (gate->first.exchange(false)) {
+          gate->entered.set_value();
+          gate->released.wait();
+        }
+      });
+      auto query_result = std::async(std::launch::async, [&] { return connection.Query(query); });
+      absl::Cleanup unblock = [&] { gate->release.set_value(); };
+      REQUIRE(entered.wait_for(5s) == std::future_status::ready);
+      connection.Interrupt();
+      auto& lifecycle = context->get_query_lifecycle_registry();
+      REQUIRE(wait_until([&] {
+        return std::ranges::any_of(lifecycle.diagnostics(), [](auto const& status) {
+          return status.memory_waiters > 0 && !status.error.empty();
+        });
+      }));
+      std::move(unblock).Invoke();
+      REQUIRE(query_result.wait_for(5s) == std::future_status::ready);
+      REQUIRE(query_result.get()->HasError());
+      CHECK(lifecycle.size() == 0);
+      check_rows();
+    }
+
+    if (!two_host_pools) {
+      SECTION("interrupting after the HOST reservation handoff releases the reservation")
+      {
+        auto gate    = std::make_shared<collection_retry_gate>();
+        auto entered = gate->entered.get_future();
+        sirius::pipeline::host_collection_test_access::before_retry(context->get_task_scheduler(),
+                                                                    [gate](const auto& state) {
+                                                                      if (state.host_reservation) {
+                                                                        gate->wait();
+                                                                      }
+                                                                    });
+        auto query_result = std::async(std::launch::async, [&] { return connection.Query(query); });
+        absl::Cleanup unblock = [&] { gate->release.set_value(); };
+        REQUIRE(entered.wait_for(5s) == std::future_status::ready);
+        CHECK(resource->get_total_allocated_bytes() ==
+              non_cache_bytes + fs_cache->claimed_bytes() + block);
+        connection.Interrupt();
+        auto& lifecycle = context->get_query_lifecycle_registry();
+        REQUIRE(wait_until([&] {
+          return std::ranges::any_of(lifecycle.diagnostics(),
+                                     [](auto const& status) { return !status.error.empty(); });
+        }));
+        std::move(unblock).Invoke();
+        REQUIRE(query_result.wait_for(5s) == std::future_status::ready);
+        CHECK(query_result.get()->HasError());
+        CHECK(lifecycle.size() == 0);
+        check_rows();
+      }
+
+      SECTION("a granted reservation is released if retry admission misses the deadline")
+      {
+        bool expired_grant = false;
+        sirius::pipeline::host_collection_test_access::before_retry(
+          context->get_task_scheduler(), [&](auto& state) {
+            if (state.host_reservation && !expired_grant) {
+              state.collection_retry->reclaim_deadline =
+                decltype(state.collection_retry->reclaim_deadline)::min();
+              expired_grant = true;
+            }
+          });
+        auto result = connection.Query(query);
+        REQUIRE(result->HasError());
+        INFO(result->GetError());
+        CHECK(result->GetError().find("HOST reclaim deadline expired") != std::string::npos);
+        CHECK(expired_grant);
+        CHECK(context->get_query_lifecycle_registry().size() == 0);
+        CHECK(resource->get_total_allocated_bytes() == non_cache_bytes + fs_cache->claimed_bytes());
+        check_rows();
+      }
+
+      SECTION("collection can resume above the GPU reservation limit")
+      {
+        auto* gpu = context->get_memory_manager().get_memory_space(Tier::GPU, 0);
+        REQUIRE(gpu != nullptr);
+        rmm::cuda_stream stream;
+        auto gate    = std::make_shared<collection_retry_gate>();
+        auto entered = gate->entered.get_future();
+        sirius::pipeline::host_collection_test_access::before_retry(context->get_task_scheduler(),
+                                                                    [gate](const auto& state) {
+                                                                      if (state.host_reservation) {
+                                                                        gate->wait();
+                                                                      }
+                                                                    });
+        auto future = std::async(std::launch::async, [&] { return connection.Query(query); });
+        absl::Cleanup unblock = [&] { gate->release.set_value(); };
+        REQUIRE(entered.wait_for(5s) == std::future_status::ready);
+        rmm::device_buffer gpu_pressure(
+          gpu->get_max_memory() + 256, stream, gpu->get_default_allocator());
+        stream.synchronize();
+        REQUIRE_FALSE(gpu->make_reservation_or_null(0));
+        std::move(unblock).Invoke();
+        REQUIRE(future.wait_for(5s) == std::future_status::ready);
+        auto result = future.get();
+        check_result_rows(*result);
+      }
+    }
+    if (excess_cache) {
+      SECTION("projection output owns its GPU buffers before a HOST collection retry")
+      {
+        bool const mixed_projection = GENERATE(false, true);
+        bool const interrupt        = GENERATE(false, true);
+        CAPTURE(mixed_projection, interrupt);
+        // A repeated reference is a non-identity passthrough projection. The other form has
+        // both a passthrough column and an evaluated expression.
+        auto const projection_query =
+          mixed_projection ? "SELECT i, i + 1 FROM (VALUES (20), (10), (40), (30)) t(i)"
+                           : "SELECT i, i FROM (VALUES (20), (10), (40), (30)) t(i)";
+        auto gate       = std::make_shared<collection_retry_gate>();
+        auto entered    = gate->entered.get_future();
+        bool owns_table = false;
+        sirius::pipeline::host_collection_test_access::before_retry(
+          context->get_task_scheduler(), [&](const auto& state) {
+            if (!state.host_reservation) { return; }
+            auto const& input =
+              dynamic_cast<const sirius::op::pipelineable_operator_data&>(*state._input_data);
+            auto readers = input.get_read_only_batches();
+            if (readers.size() == 1) {
+              auto const* table = dynamic_cast<const cucascade::gpu_table_representation*>(
+                readers.front().get_data());
+              owns_table = table && table->owns_table();
+            }
+            gate->wait();
+          });
+
+        auto future =
+          std::async(std::launch::async, [&] { return connection.Query(projection_query); });
+        auto cancel_query     = cancel_query_on_exit(connection, future);
+        absl::Cleanup unblock = [&] { gate->release.set_value(); };
+        REQUIRE(entered.wait_for(5s) == std::future_status::ready);
+        CHECK(owns_table);
+        auto& lifecycle = context->get_query_lifecycle_registry();
+        if (interrupt) {
+          connection.Interrupt();
+          REQUIRE(wait_until([&] {
+            return std::ranges::any_of(lifecycle.diagnostics(),
+                                       [](auto const& status) { return !status.error.empty(); });
+          }));
+        }
+        std::move(unblock).Invoke();
+        REQUIRE(future.wait_for(5s) == std::future_status::ready);
+        auto result = future.get();
+        if (interrupt) {
+          CHECK(result->HasError());
+          CHECK(lifecycle.size() == 0);
+          check_rows();
+        } else {
+          INFO((result->HasError() ? result->GetError() : std::string{}));
+          REQUIRE_FALSE(result->HasError());
+          std::vector<int> rows;
+          while (auto chunk = result->FetchRaw()) {
+            for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
+              auto value = chunk->GetValue(0, i).GetValue<int>();
+              CHECK(chunk->GetValue(1, i).GetValue<int>() == value + (mixed_projection ? 1 : 0));
+              rows.push_back(value);
+            }
+          }
+          std::ranges::sort(rows);
+          CHECK(rows == std::vector{10, 20, 30, 40});
+        }
+      }
+
+      SECTION("positioned output retains its ORDER BY order through HOST retry")
+      {
+        std::vector<std::size_t> retried_positions;
+        sirius::pipeline::host_collection_test_access::before_retry(
+          context->get_task_scheduler(), [&](const auto& state) {
+            auto const& input =
+              dynamic_cast<const sirius::op::pipelineable_operator_data&>(*state._input_data);
+            if (auto position = input.get_position()) { retried_positions.push_back(*position); }
+          });
+        auto gate = std::make_shared<collection_retry_gate>();
+        fs_cache->set_before_reclaim_claim_for_testing(
+          [gate](cache::cached_chunk const&) { gate->wait(); });
+        auto future =
+          std::async(std::launch::async, [&] { return connection.Query(positioned_query); });
+        auto cancel_query     = cancel_query_on_exit(connection, future);
+        absl::Cleanup unblock = [&] { gate->release.set_value(); };
+        // Hold the first reclaim so several partitions have to wait for admission.
+        auto& lifecycle = context->get_query_lifecycle_registry();
+        REQUIRE(wait_until([&] {
+          return std::ranges::any_of(lifecycle.diagnostics(),
+                                     [](auto const& status) { return status.memory_waiters > 1; });
+        }));
+        std::move(unblock).Invoke();
+        REQUIRE(future.wait_for(5s) == std::future_status::ready);
+        auto result = future.get();
+        INFO((result->HasError() ? result->GetError() : std::string{}));
+        REQUIRE_FALSE(result->HasError());
+        std::ranges::sort(retried_positions);
+        auto distinct = std::ranges::unique(retried_positions);
+        REQUIRE(std::distance(retried_positions.begin(), distinct.begin()) > 1);
+        REQUIRE(result->RowCount() == 18000);
+        int64_t expected = 19998;
+        while (auto chunk = result->FetchRaw()) {
+          for (std::size_t i = 0; i < chunk->size(); ++i) {
+            REQUIRE(chunk->GetValue(0, i).GetValue<int64_t>() == expected--);
+          }
+        }
+        CHECK(expected == 1998);
+      }
+    }
+
+    CHECK(fs_cache->claimed_bytes() < claimed);
+    auto* protected_buffer = protected_chunks->front();
+    CHECK(protected_buffer->state.get_state() == cache::chunk_state::loading);
+    CHECK(resource->get_total_allocated_bytes() == non_cache_bytes + fs_cache->claimed_bytes());
+  }
+
+  if (!two_host_pools) {
+    SECTION("two collectors share the only staging block after a live reservation releases it")
+    {
+      const auto before = resource->get_total_allocated_bytes();
+      auto pressure     = host->make_reservation_or_null(host->get_max_memory() - before - block);
+      auto last_block   = host->make_reservation_or_null(block);
+      REQUIRE(pressure != nullptr);
+      REQUIRE(last_block != nullptr);
+      duckdb::Connection second(*database);
+      REQUIRE_FALSE(second.Query("SET enable_duckdb_fallback = false")->HasError());
+      auto first_result  = std::async(std::launch::async, [&] { return connection.Query(query); });
+      auto second_result = std::async(std::launch::async, [&] { return second.Query(query); });
+      absl::Cleanup release_block = [&] { last_block.reset(); };
+      auto& lifecycle             = context->get_query_lifecycle_registry();
+      REQUIRE(wait_until([&] {
+        return std::ranges::count_if(lifecycle.diagnostics(), [](auto const& status) {
+                 return status.memory_waiters > 0;
+               }) == 2;
+      }));
+      CHECK(first_result.wait_for(750ms) == std::future_status::timeout);
+      CHECK(second_result.wait_for(0ms) == std::future_status::timeout);
+      std::move(release_block).Invoke();
+      for (auto* pending : {&first_result, &second_result}) {
+        REQUIRE(pending->wait_for(5s) == std::future_status::ready);
+        auto result = pending->get();
+        check_result_rows(*result);
+      }
+      CHECK(resource->get_total_allocated_bytes() == host->get_max_memory() - block);
+      pressure.reset();
+      CHECK(resource->get_total_allocated_bytes() == before);
+      CHECK(lifecycle.size() == 0);
+    }
+  }
+
+  SECTION("genuine exhaustion retires the query and leaves the runtime reusable")
+  {
+    auto pressure = host->make_reservation_or_null(host->get_max_memory() -
+                                                   resource->get_total_allocated_bytes());
+    REQUIRE(pressure != nullptr);
+    const auto accounted = resource->get_total_allocated_bytes();
+    auto result          = connection.Query(query);
+    REQUIRE(result->HasError());
+    INFO(result->GetError());
+    CHECK(result->GetError().find("Result collection could not reserve") != std::string::npos);
+    CHECK(resource->get_total_allocated_bytes() == accounted);
+    pressure.reset();
+    check_rows();
   }
 }
 

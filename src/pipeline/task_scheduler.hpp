@@ -209,6 +209,7 @@ class task_scheduler {
   void validate_query_complete(sirius::query_id_t query_id);
 
  private:
+  friend struct host_collection_test_access;
   void management_eventloop();
 
   /// Pipeline-level task queue, ordered by task priority (highest dispatched first).
@@ -227,6 +228,8 @@ class task_scheduler {
   /// _task_request_channel and erases on dispatch), so no synchronization needed.
   std::vector<int> _ready_devices;
 
+  /// Built before the GPU executors borrow it and kept for their lifetime.
+  std::vector<host_pool_binding> _host_pools;
   /// Device ID to GPU executor.
   std::unordered_map<int, std::unique_ptr<gpu_pipeline_executor>> _gpu_executors;
   sirius::creator::task_creator* _task_creator{nullptr};

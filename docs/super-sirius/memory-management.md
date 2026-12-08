@@ -145,7 +145,7 @@ Metadata-only scans reserve synthesized columns and temporary buffers, but no co
 
 ## Memory Reservations
 
-Pipeline tasks acquire memory reservations before execution to prevent GPU OOM:
+Pipeline tasks acquire GPU memory reservations before execution.
 
 1. GPU executor's `manager_loop()` calls `memory_space.make_reservation(estimated_size)`
 2. The reservation is attached to the task's local state via `set_reservation()`
@@ -163,7 +163,30 @@ Wraps RMM device memory resource. On each allocation:
 
 ### Caller reservations for HOST conversions
 
-Conversions that land data on the HOST tier draw down a caller-owned reservation instead of double-committing host capacity: the caller obtains a reservation with `make_reservation_or_null(size)` and passes it to the reservation-taking `convert_to`/`clone_to` overloads, so the converter's allocation is charged against capacity the caller already holds. If the reservation cannot be made, the call falls back — with a warning — to the `memory_space*` overload (no reservation; the converter may OOM). Call sites: `lock_or_prepare_batch` in `src/pipeline/batch_lock_utils.hpp` and the materialized result collector (`src/op/sirius_physical_result_collector.cpp`). The `memory_space*` overloads remain the path for GPU/DISK targets and viability probes.
+The reservation-taking `convert_to` and `clone_to` overloads charge allocations against capacity
+the caller already holds. `lock_or_prepare_batch` attempts `make_reservation_or_null(size)` for
+HOST-targeted conversions and uses the `memory_space*` overload if admission fails. That overload
+allocates from the shared pool and can run out of memory.
+
+### HOST staging for materialized results
+
+A GPU pipeline task can also own a HOST reservation for result staging. The collector uses the
+Sirius GPU-to-HOST converter for both sizing and copying. Its layout planner accounts for
+variable-width data, child columns, null masks, and alignment. The collector stages one batch at
+a time and sizes the reservation for the largest copy, rounded to the chosen HOST pool's block
+size. Batches already in the readable HOST representation need no copy. The collector builds a
+task-local DuckDB collection and publishes it with its logical position after staging succeeds.
+
+On a reservation miss, the task retains the computed batches and yields. The executor tries all
+compatible HOST pools and submits a byte-targeted request to a HOST downgrade executor when more
+capacity is needed. The target covers the block-rounded staging allocation and any existing usage
+above the reservation limit. Reclaim uses the existing cache eviction rules, which protect
+reader-pinned and loading buffers. The request takes the reservation as soon as the pool can grant
+it, then hands it to the task. A timer spaces out sweeps of the eligible pools. Freeing memory or
+acquiring the reservation resets the five-second stall budget. Only time spent awaiting HOST
+reclaim counts toward it. The executor checks a separate 15-second wall-clock deadline at reclaim
+completion and retry admission.
+See [Pipeline execution](pipeline-execution.md#reschedule-handling).
 
 ## Downgrade Executor
 
@@ -173,7 +196,9 @@ One `downgrade_executor` per memory space monitors pressure and moves data to lo
 
 ### Thread Model
 
-- **Processing thread**: dequeues `downgrade_request` objects sequentially from an `interruptible_mpmc` queue
+- The **processing thread** dequeues eligible `downgrade_request` objects from a concurrent queue.
+- A separate **retry timer** starts on the first delayed request and submits delayed requests when
+  their backoff expires. Pause and stop close submissions before draining the queue and the timer.
 - **Monitor thread** (if `monitor_period > 0`): each cycle, if the memory space reports `should_downgrade_memory()`, it applies a **stateless viability gate** (`has_viable_downgrade_target()`) before enqueuing. A request is only fired when a lower tier could plausibly accept the data:
   - A configured DISK tier is always a viable target.
   - Without DISK, only a GPU source has a lower tier (HOST). Viability is confirmed by probing each HOST space with a chunk-sized `make_reservation_or_null` (released immediately) — the ground truth for whether downgraded data can actually land, since HOST capacity reflects both live reservations and already-stored downgraded data.
@@ -190,12 +215,12 @@ The monitor is not on the correctness-critical path: the pipeline executor drive
 
 The downgrade executor uses a request-based model with tiered candidate fetching:
 
-1. Caller invokes `request_downgrade(predicate)` which constructs a `downgrade_request` and pushes it onto the MPMC queue. Returns `std::future<size_t>`.
+1. The caller queues a predicate-driven `request_downgrade` or a byte-targeted `request_free_memory`. Callers can await a future or supply a completion callback for a byte-targeted request.
 2. The processing thread dequeues requests **sequentially** (to avoid contention between concurrent requests competing for the same batches).
 3. For each request, the processing loop fetches candidates lazily in tiered order:
    - **Tier 1 (data repositories):** Creates a `convertible_data_batch_provider` per repository, visiting repositories in the query's spill order (see [Candidate Selection Strategy](#candidate-selection-strategy)), and fetches idle batches resident in the executor's source space one at a time
    - **Tier 2 (task_scheduler queue):** Creates a `convertible_gpu_pipeline_task_provider` to extract tasks with convertible data batches from the pipeline-level task queue. Only the task's batches in the executor's source space are moved; inputs it holds in other spaces are left to that space's executor. A GPU executor skips this tier for monitor requests: a queued task runs next, so spilling its inputs to reach the monitor's stop threshold usually just brings them back a few milliseconds later. Demand requests, which a pipeline is blocked on, still use it
-4. Each candidate is dispatched to the `bounded_thread_pool` and converted via `convertible_data::convert()`. The `predicate` is evaluated both **before dispatching each candidate** (a request that is already satisfied — e.g. the caller's reservation landed, or the running query freed memory — spills nothing) and after each conversion. If it returns `true`, no new candidates are dispatched (in-flight conversions finish naturally). The promise resolves with total bytes freed.
+4. Each candidate is dispatched to the `bounded_thread_pool` and converted via `convertible_data::convert()`. The `predicate` is evaluated before dispatch and after each conversion. A satisfied request stops dispatching new candidates while in-flight work finishes. The future or completion callback receives the outcome after the workers settle.
 
 **Byte-targeted requests** (`downgrade_request::target_bytes`, set by monitor requests and `request_free_memory`) additionally stop dispatching once the *planned* bytes (freed + in-flight) cover the target, bounding overshoot to less than one batch regardless of pool width, and right-size the final pick per repository (`spill_policy.hpp`: smallest candidate that still covers the remaining deficit, ties in policy order). Together these keep a marginal overflow from evicting a whole extra multi-GB partition — the q9-class partition-spill cliff, where +0.1% of input rows doubled the spilled set and its host round-trips.
 
@@ -208,6 +233,9 @@ The downgrade executor uses a request-based model with tiered candidate fetching
 **Files:** `src/data/spill_chunked_converters.hpp`, `src/data/spill_chunked_converters.cpp`, `src/data/chunked_spill_copy.hpp`
 
 The builtin cucascade fast converter submits an entire batch's GPU→HOST copies as one monolithic batched call followed by one blocking synchronize (18–28 GB single submissions observed on q9-class partition spills). At context initialization Sirius replaces it with a chunked converter (`executor.downgrade.copy_chunk_bytes`, default 1 GiB; 0 keeps the builtin) that produces a byte-identical `host_data_representation` but flushes copies every ~chunk while the column tree is still being walked — overlapping each chunk's DMA with the next chunk's prep — and wraps each conversion in an NVTX range. The HOST→GPU restore direction deliberately stays on the builtin converter (it runs on instrumented pipeline threads and reconstructs from the self-describing `column_metadata`).
+
+The result collector uses the Sirius converter directly. With `copy_chunk_bytes: 0`, it submits
+all copies for each batch together, and spill conversions through the registry use the builtin.
 
 ### Spill Compression
 
