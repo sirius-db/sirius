@@ -221,7 +221,7 @@ graph LR
 ```
 
 1. `ORDER_BY` sorts each batch locally, and `SORT_KEY_SAMPLE`, the sink, keeps key rows of each sorted batch and passes the batch on.
-2. `SORT_SAMPLE` and `SORT_PARTITION` run back-to-back in one task. Sorted batches arrive through `PIPELINE` as they are produced; `SORT_SAMPLE`'s task hint waits for the whole input (or `sort_sample_bytes` of it) before computing range boundaries from the kept key rows, and `SORT_PARTITION` reads those boundaries from its `SORT_SAMPLE`.
+2. `SORT_SAMPLE` and `SORT_PARTITION` run back-to-back in one task. Sorted batches arrive through `PIPELINE` as they are produced. `SORT_SAMPLE`'s task hint waits for the whole input (or `sort_sample_bytes` of it) before computing range boundaries from the kept key rows. The planner gives both operators the same `sort_range_layout`, which `SORT_SAMPLE` writes and `SORT_PARTITION` reads.
 3. `MERGE_SORT` waits for every range through `FULL`.
 
 A framed `WINDOW` reads `MERGE_SORT` through `PIPELINE`, since each merged range holds complete window partitions.
