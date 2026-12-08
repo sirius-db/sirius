@@ -300,6 +300,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_cross_schedule.cpp
     test/cpp/operator/test_cross_join_slicing.cpp
     test/cpp/operator/test_join_gather_map.cpp
+    test/cpp/operator/test_hash_join_output_slices.cpp
     test/cpp/operator/window/test_cumulative.cpp
     test/cpp/operator/window/test_framed.cpp
     test/cpp/operator/window/test_ranking.cpp
