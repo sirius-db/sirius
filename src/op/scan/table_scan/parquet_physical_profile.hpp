@@ -22,8 +22,14 @@
 #include <cudf/io/parquet_schema.hpp>
 
 #include <span>
+#include <stdexcept>
 
 namespace sirius::op::scan {
+/// A Parquet footer whose bytes cannot be walked as file metadata.
+struct malformed_parquet_footer : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 struct parquet_encryption_evidence {
   bool footer_encrypted  = false;
   bool columns_encrypted = false;

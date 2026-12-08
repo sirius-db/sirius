@@ -23,6 +23,9 @@
 // standard library
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace sirius::op::scan::detail {
@@ -62,5 +65,14 @@ namespace sirius::op::scan::detail {
  */
 [[nodiscard]] std::vector<cudf::size_type> row_groups_in_byte_range(
   cudf::io::parquet::FileMetaData const& metadata, std::uint64_t start, std::uint64_t length);
+
+/// The row groups whose start offset lies in one of @p ranges, which are sorted by start and
+/// disjoint. Each row group is looked up by bisection, so the work is the number of row groups
+/// times the logarithm of the number of ranges. Adds the comparisons made to @p comparisons.
+/// Returns nullopt, without building a message, when a row group records no offset.
+[[nodiscard]] std::optional<std::vector<cudf::size_type>> row_groups_in_sorted_ranges(
+  cudf::io::parquet::FileMetaData const& metadata,
+  std::span<std::pair<std::uint64_t, std::uint64_t> const> ranges,
+  std::uint64_t& comparisons);
 
 }  // namespace sirius::op::scan::detail

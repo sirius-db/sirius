@@ -18,9 +18,12 @@
 
 #include "duckdb/common/optionally_owned_ptr.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
+#include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_operator.hpp"
 
 #include <atomic>
+#include <memory>
+#include <utility>
 
 namespace sirius::op {
 
@@ -58,6 +61,21 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
   sirius_physical_gpu_values(duckdb::vector<sirius::logical_type> types,
                              duckdb::idx_t estimated_cardinality,
                              bool produce_single_row);
+
+  /// Marks this source as the plan's occurrence of a scan that has no input to read.
+  void set_scan_occurrence(std::shared_ptr<sirius::transparent::read_view_registry> read_views,
+                           scan::scan_contract_id contract_id) noexcept
+  {
+    _read_views  = std::move(read_views);
+    _contract_id = contract_id;
+  }
+  /// The contract of the scan this source stands for; 0 when it is not a scan.
+  [[nodiscard]] scan::scan_contract_id contract_id() const noexcept { return _contract_id; }
+  [[nodiscard]] std::shared_ptr<sirius::transparent::read_view_registry> const& read_views()
+    const noexcept
+  {
+    return _read_views;
+  }
 
   // -----------------------------
   // Source interface
@@ -127,6 +145,8 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
   duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection> _collection;
   //! Whether to produce a single all-null row (DUMMY_SCAN behavior)
   bool _produce_single_row{false};
+  std::shared_ptr<sirius::transparent::read_view_registry> _read_views;
+  scan::scan_contract_id _contract_id = 0;
   //! Latched by the first successful get_next_task_hint. The source is
   //! single-shot: one task converts everything, so concurrent scheduling
   //! requests from the task creator must not both see READY.

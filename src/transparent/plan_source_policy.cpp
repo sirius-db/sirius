@@ -65,6 +65,8 @@ scan_source_policy classify(duckdb::BoundTableFunction const& function,
       result.reason = "stream source has no CPU body";
     else if (result.source == byte_source_class::sirius_owned_s3)
       result.reason = "S3 CPU fallback is not supported";
+    else if (result.source == byte_source_class::declared_scan)
+      result.reason = "a declared scan has no CPU body";
     else if (!result.permits_cpu_replay)
       result.reason = "connector policy forbids CPU replay";
   }

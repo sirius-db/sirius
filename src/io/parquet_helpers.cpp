@@ -17,6 +17,7 @@
 #include "io/parquet_helpers.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -438,7 +439,42 @@ void find_paths_below(pq::FileMetaData const& meta,
   }
 }
 
+/// The first field below @p parent, whose own path is @p path, whose dotted path is in
+/// @p names. Returns at that field without visiting another.
+bool find_first_path_below(pq::FileMetaData const& meta,
+                           std::size_t parent,
+                           std::string& path,
+                           std::unordered_set<std::string_view> const& names,
+                           std::string_view& first)
+{
+  auto const length = path.size();
+  for (auto const child : children(meta, parent)) {
+    path.push_back('.');
+    path.append(meta.schema[child].name);
+    if (auto const name = names.find(std::string_view(path)); name != names.end()) {
+      first = *name;
+      return true;
+    }
+    if (find_first_path_below(meta, child, path, names, first)) return true;
+    path.resize(length);
+  }
+  return false;
+}
+
 }  // namespace
+
+std::optional<std::string_view> first_nested_field_path_among(
+  pq::FileMetaData const& meta, std::unordered_set<std::string_view> const& names)
+{
+  if (names.empty()) return std::nullopt;
+  std::string path;
+  std::string_view first;
+  for (auto const root : root_children(meta)) {
+    path.assign(meta.schema[root].name);
+    if (find_first_path_below(meta, root, path, names, first)) return first;
+  }
+  return std::nullopt;
+}
 
 std::unordered_set<std::string_view> nested_field_paths_among(
   pq::FileMetaData const& meta, std::unordered_set<std::string_view> const& names)
@@ -455,7 +491,7 @@ std::unordered_set<std::string_view> nested_field_paths_among(
 
 bool names_nested_field(pq::FileMetaData const& meta, std::string_view name)
 {
-  return !nested_field_paths_among(meta, {name}).empty();
+  return first_nested_field_path_among(meta, {name}).has_value();
 }
 
 duckdb::LogicalType root_child_decoded_type(pq::FileMetaData const& meta,

@@ -17,6 +17,7 @@
 #include "transparent/physical_sirius_execution.hpp"
 
 #include "log/logging.hpp"
+#include "op/scan/lake/lake_scan_catalog.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius_context.hpp"
 #include "sirius_interface.hpp"
@@ -521,6 +522,10 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
             duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered &&
           state.sirius_context)
         state.sirius_context->record_late_failure(failure.cause);
+      if (failure.cause == sirius::transparent::late_failure_cause::certificate) {
+        sirius::op::scan::lake::note_statement_cause(
+          context.client, sirius::op::scan::lake::reason::lake_certificate_mismatch);
+      }
       const std::string gpu_msg = gpu_error.RawMessage();
       sirius::log::log_noexcept(
         [&] { SIRIUS_LOG_ERROR("Transparent GPU execution error: {}", gpu_msg); });

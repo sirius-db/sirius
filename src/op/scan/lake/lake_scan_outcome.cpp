@@ -54,6 +54,20 @@ constexpr std::array catalog{
   SIRIUS_LAKE_REASON(lake_statement_limit, unsupported),
   SIRIUS_LAKE_REASON(lake_allocation, failed),
   SIRIUS_LAKE_REASON(lake_internal, failed),
+  SIRIUS_LAKE_REASON(lake_scan_undeclared, invalid),
+  SIRIUS_LAKE_REASON(lake_duplicate_scan, invalid),
+  SIRIUS_LAKE_REASON(lake_store_unconfigured, unsupported),
+  SIRIUS_LAKE_REASON(lake_location_scheme, unsupported),
+  SIRIUS_LAKE_REASON(lake_version_local, unsupported),
+  SIRIUS_LAKE_REASON(lake_missing_evidence, unsupported),
+  SIRIUS_LAKE_REASON(lake_object_size, failed),
+  SIRIUS_LAKE_REASON(lake_file_schema, failed),
+  SIRIUS_LAKE_REASON(lake_data_corrupt, failed),
+  SIRIUS_LAKE_REASON(lake_physical_encoding, failed),
+  SIRIUS_LAKE_REASON(lake_certificate_mismatch, failed),
+  SIRIUS_LAKE_REASON(lake_opened_identity, failed),
+  SIRIUS_LAKE_REASON(lake_executor, failed),
+  SIRIUS_LAKE_REASON(lake_prepared_statement, unsupported),
 };
 #undef SIRIUS_LAKE_REASON
 

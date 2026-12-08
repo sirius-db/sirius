@@ -44,6 +44,7 @@
 #include "object_store_scope/settings.hpp"
 #include "object_store_scope/validation.hpp"
 #include "parquet_extension.hpp"              // duckdb::ParquetExtension
+#include "planner/lake_scan_source.hpp"       // sirius::planner::register_lake_scan_function
 #include "planner/substrait_scan_ranges.hpp"  // sirius::planner::scan_byte_ranges_state
 #include "planner/unsupported_optimizers.hpp"
 #include "sirius/ffi.hpp"
@@ -353,6 +354,7 @@ struct Context::Impl {
     client.registered_state->Insert(sirius::exec::stream_bind_catalog::kStateKey,
                                     duckdb::make_shared_ptr<sirius::exec::stream_bind_catalog>());
     sirius::exec::register_stream_source_function(*db->instance);
+    sirius::planner::register_lake_scan_function(*db->instance);
     duckdb::Settings::Set<duckdb::EnableOptimizerSetting>(
       client, duckdb::SetScope::LOCAL, duckdb::Value::BOOLEAN(true));
     auto& disabled = duckdb::DBConfig::GetConfig(client).options.disabled_optimizers;

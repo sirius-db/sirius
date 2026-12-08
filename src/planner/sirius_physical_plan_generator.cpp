@@ -83,6 +83,7 @@
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
 #include "planner/gpu_scan_leaf.hpp"
+#include "planner/lake_scan_source.hpp"
 #include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
@@ -1413,10 +1414,11 @@ void require_complete_native_scan_schema(const sirius::op::sirius_physical_table
   }
 }
 
-void finish_scan_certification(op::sirius_physical_table_scan& scan,
-                               op::scan::certification_result result,
-                               scan_contract_provenance& provenance,
-                               uint64_t elapsed_us)
+/// Charges the budget, records the scan's verdict and returns it as recorded.
+op::scan::eligibility_verdict finish_scan_certification(op::sirius_physical_table_scan& scan,
+                                                        op::scan::certification_result result,
+                                                        scan_contract_provenance& provenance,
+                                                        uint64_t elapsed_us)
 {
   using namespace op::scan;
   result.semantic_columns                = std::move(scan.semantic_columns);
@@ -1443,7 +1445,22 @@ void finish_scan_certification(op::sirius_physical_table_scan& scan,
                                                            : verdict_reason::budget_bytes;
     result.reason_text = "GPU scan certification test budget exceeded";
   }
+  auto const verdict = result.verdict;
   scan.read_views->record_verdict(scan.contract_id, result);
+  return verdict;
+}
+
+/// A declared scan that is not certified has no other way to run: its statement reports why.
+void note_declared_decline(connector const& source,
+                           op::scan::eligibility_verdict verdict,
+                           duckdb::ClientContext& context)
+{
+  namespace lake = op::scan::lake;
+  if (source.kind != op::scan::source_kind::lake_scan ||
+      verdict == op::scan::eligibility_verdict::supported)
+    return;
+  lake::statement_report_of(context)->note(lake::reason::lake_missing_evidence,
+                                           lake::phase::validation);
 }
 
 //! Rewrite a TABLE_SCAN for `seq_scan` / `parquet_scan` / `read_parquet` /
@@ -1487,7 +1504,8 @@ void certify_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
     result.verdict     = scan.pre_declined->verdict;
     result.reason      = scan.pre_declined->reason;
     result.reason_text = scan.pre_declined->text;
-    finish_scan_certification(scan, std::move(result), contract_provenance, 0);
+    note_declared_decline(
+      *entry, finish_scan_certification(scan, std::move(result), contract_provenance, 0), context);
     return;
   }
 
@@ -1567,7 +1585,10 @@ void certify_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>
   auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                    std::chrono::steady_clock::now() - started)
                    .count();
-  finish_scan_certification(scan, std::move(result), contract_provenance, elapsed);
+  note_declared_decline(
+    *entry,
+    finish_scan_certification(scan, std::move(result), contract_provenance, elapsed),
+    context);
 }
 
 void lower_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& slot,
@@ -2233,6 +2254,57 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_iceberg_scan(
   install_parquet_s3_configs(*table_info, context, sirius_ctx.get());
   return make_gpu_scan_leaf(
     std::move(table_info), scan, op_params, mode, sirius_ctx.get(), context);
+}
+
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
+  sirius::op::sirius_physical_table_scan& scan,
+  sirius::operator_params const& op_params,
+  duckdb::ClientContext& context,
+  sirius::op::scan::dynamic_filter_apply_mode mode)
+{
+  auto const* bind = dynamic_cast<lake_scan_bind_data const*>(scan.bind_data.get());
+  if (!bind || !bind->declaration) {
+    throw duckdb::InternalException("sirius_lake_scan is missing its bound declaration");
+  }
+  auto const& request = *bind->declaration->entry.value;
+  auto report         = sirius::op::scan::lake::statement_report_of(context);
+  // An assignment without files is a source of its own: the leaf's empty case only covers a
+  // file list that pruning emptied.
+  if (request.files().empty()) {
+    auto schema = duckdb::make_uniq<duckdb::ColumnDataCollection>(
+      duckdb::Allocator::DefaultAllocator(), scan.duckdb_types);
+    auto source = duckdb::make_uniq<sirius::op::sirius_physical_gpu_values>(
+      scan.types, 0, duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection>(std::move(schema)));
+    // The source reads nothing, and is still this scan's occurrence in the plan.
+    source->set_scan_occurrence(scan.read_views, scan.contract_id);
+    report->mark_lowered();
+    return source;
+  }
+  auto sirius_ctx = context.registered_state
+                      ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
+                      : nullptr;
+  auto info       = std::make_unique<sirius::op::scan::parquet_ingestible_table_info>();
+  populate_parquet_schema(*info, scan, context);
+  auto declared      = std::make_shared<sirius::op::scan::declared_read>();
+  declared->observer = bind->declaration->observer;
+  declared->report   = report;
+  for (auto const& file : request.files()) {
+    info->resolved_file_paths.push_back(sirius::op::scan::lake::local_path_of(file.location));
+    declared->file_bytes.push_back(file.size);
+    auto& ranges = info->resolved_file_ranges.emplace_back();
+    if (file.ranges) {
+      for (auto const& range : *file.ranges)
+        ranges.emplace_back(range.start, range.length);
+    }
+  }
+  info->declared                 = std::move(declared);
+  info->approximate_batch_size   = op_params.scan_task_batch_size;
+  info->read_views               = scan.read_views;
+  info->validate_declared_schema = true;
+  info->cached_rows_allowed      = false;
+  auto leaf = make_gpu_scan_leaf(std::move(info), scan, op_params, mode, sirius_ctx.get(), context);
+  report->mark_lowered();
+  return leaf;
 }
 
 void sirius_physical_plan_generator::reject_nested_column_operation(duckdb::Expression const& expr,

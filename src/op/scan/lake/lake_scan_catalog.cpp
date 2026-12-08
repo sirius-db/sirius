@@ -1,0 +1,343 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "op/scan/lake/lake_scan_catalog.hpp"
+
+#include "op/scan/lake/lake_scan_validation.hpp"
+
+#include <duckdb/common/error_data.hpp>
+#include <duckdb/main/client_context.hpp>
+#include <duckdb/main/client_context_state.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace sirius::op::scan::lake {
+
+namespace {
+
+[[noreturn]] void refuse(reason why, char const* what)
+{
+  throw lake_scan_error(why, phase::validation, what);
+}
+
+using refusal_report = std::function<void(outcome const&)>;
+
+/// The declarations of one connection and the report of its running statement.
+class scan_catalog : public duckdb::ClientContextState {
+ public:
+  static constexpr char const* state_key = "sirius_lake_scan_catalog";
+
+  std::mutex mutex;
+  std::uint64_t next_generation = 1;
+  std::unordered_map<std::int64_t, std::shared_ptr<bound_declaration const>> scans;
+  // Ids only grow, so an id names one declaration for the life of the connection. A statement
+  // that is created now and bound later cannot be given another declaration than its id named.
+  std::int64_t highest_declared = -1;
+  std::shared_ptr<refusal_report const> bind_refusal;
+  // Of the running statement. A scan task may outlive its statement, so each has its own report.
+  std::shared_ptr<statement_report> report;
+  std::vector<std::shared_ptr<scan_observer>> watching;
+  bool in_statement = false;
+
+  void StatementBegin(duckdb::ClientContext&) override
+  {
+    try {
+      std::lock_guard lock(mutex);
+      report.reset();
+      watching.clear();
+      in_statement = true;
+    } catch (...) {
+    }
+  }
+
+  // The statement's own end, not the query's: a query can run several statements, and its end
+  // can carry the error of a commit.
+  void StatementEnd(duckdb::ClientContext&, duckdb::optional_ptr<duckdb::ErrorData> error) override
+  {
+    try {
+      std::shared_ptr<statement_report> ended;
+      std::vector<std::shared_ptr<scan_observer>> observers;
+      {
+        std::lock_guard lock(mutex);
+        ended.swap(report);
+        observers.swap(watching);
+        in_statement = false;
+      }
+      if (!error || !error->HasError()) return;
+      auto const cause = ended ? ended->result() : statement_report{}.result();
+      for (auto const& observer : observers) {
+        try {
+          if (observer->on_failure) observer->on_failure(cause);
+        } catch (...) {
+        }
+      }
+    } catch (...) {
+    }
+  }
+};
+
+duckdb::shared_ptr<scan_catalog> existing_catalog(duckdb::ClientContext& context)
+{
+  return context.registered_state->Get<scan_catalog>(scan_catalog::state_key);
+}
+
+/// Whether @p location begins with @p scheme. A scheme's case does not matter.
+bool has_scheme(std::string const& location, std::string_view scheme) noexcept
+{
+  if (location.size() < scheme.size()) return false;
+  for (std::size_t i = 0; i < scheme.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(location[i])) !=
+        static_cast<unsigned char>(scheme[i]))
+      return false;
+  }
+  return true;
+}
+
+int hex_value(char digit) noexcept
+{
+  if (digit >= '0' && digit <= '9') return digit - '0';
+  if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+  if (digit >= 'A' && digit <= 'F') return digit - 'A' + 10;
+  return -1;
+}
+
+/// The file path a URI's path component names, escapes decoded; empty when it names none.
+std::string decoded_uri_path(std::string_view path)
+{
+  std::string decoded;
+  decoded.reserve(path.size());
+  for (std::size_t i = 0; i < path.size(); ++i) {
+    auto const c = path[i];
+    if (c == '?' || c == '#') return {};
+    if (c != '%') {
+      decoded.push_back(c);
+      continue;
+    }
+    if (path.size() - i < 3) return {};
+    auto const high = hex_value(path[i + 1]);
+    auto const low  = hex_value(path[i + 2]);
+    if (high < 0 || low < 0) return {};
+    auto const byte = static_cast<char>(high * 16 + low);
+    // Neither can be part of a file name, so the URI names no file.
+    if (byte == '\0' || byte == '/') return {};
+    decoded.push_back(byte);
+    i += 2;
+  }
+  return decoded;
+}
+
+/// The routes of this build: local files only, and no version, which a local file cannot prove.
+void check_route(request const& request)
+{
+  for (auto const& file : request.files()) {
+    if (has_scheme(file.location, "s3://"))
+      refuse(reason::lake_store_unconfigured, "no object store serves this location");
+    if (local_path_of(file.location).empty())
+      refuse(reason::lake_location_scheme, "a location is neither a local file nor s3://");
+    if (file.version) refuse(reason::lake_version_local, "a version on a local file");
+  }
+}
+
+}  // namespace
+
+void statement_report::note(reason why, phase when) noexcept
+{
+  std::uint32_t none = 0;
+  _first.compare_exchange_strong(
+    none, (static_cast<std::uint32_t>(why) << 8) | static_cast<std::uint32_t>(when));
+}
+
+outcome statement_report::result() const noexcept
+{
+  auto const first = _first.load();
+  if (first != 0) {
+    auto const why = static_cast<reason>(first >> 8);
+    return {class_of(why), why, static_cast<phase>(first & 0xff), {}};
+  }
+  if (_lowered.load(std::memory_order_relaxed))
+    return {outcome_class::failed, reason::lake_executor, phase::execution, {}};
+  return {outcome_class::failed, reason::lake_internal, phase::validation, {}};
+}
+
+lake_capabilities engine_capabilities() noexcept { return {}; }
+
+std::string local_path_of(std::string const& location)
+{
+  // A path is taken as it is: only in a URI does `%20` stand for a space.
+  if (!location.empty() && location.front() == '/') return location;
+  if (!has_scheme(location, "file:")) return {};
+  std::string_view rest(location);
+  rest.remove_prefix(5);
+  // An empty authority, `file:///a`, or none, `file:/a`. A host names another machine's file.
+  if (rest.starts_with("///")) {
+    rest.remove_prefix(2);
+  } else if (!rest.starts_with("/") || rest.starts_with("//")) {
+    return {};
+  }
+  return decoded_uri_path(rest);
+}
+
+std::uint64_t declare_scans(duckdb::ClientContext& context,
+                            std::span<declared_scan const> scans,
+                            lake_limits const& limits,
+                            declare_options const& options)
+{
+  std::vector<request const*> requests;
+  requests.reserve(scans.size());
+  for (auto const& scan : scans) {
+    if (scan.scan_id < 0 || !scan.value)
+      refuse(reason::lake_invalid_field, "a scan id below 0 or a declaration without a request");
+    requests.push_back(scan.value.get());
+  }
+  auto const serves = engine_capabilities();
+  for (auto const* request : requests)
+    validate(*request, limits, serves);
+  validate_statement(requests, limits);
+  for (auto const* request : requests)
+    check_route(*request);
+
+  auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
+  std::lock_guard lock(catalog->mutex);
+  std::unordered_set<std::int64_t> ids;
+  auto highest = catalog->highest_declared;
+  for (auto const& scan : scans) {
+    if (scan.scan_id <= catalog->highest_declared || !ids.insert(scan.scan_id).second)
+      refuse(reason::lake_duplicate_scan,
+             "a scan id is repeated, or not above every id declared on this connection");
+    highest = std::max(highest, scan.scan_id);
+  }
+  auto const generation = catalog->next_generation;
+  std::size_t installed = 0;
+  try {
+    for (auto const& scan : scans) {
+      catalog->scans.emplace(scan.scan_id,
+                             std::make_shared<bound_declaration const>(bound_declaration{
+                               {generation, scan.scan_id, scan.value}, options.observer}));
+      ++installed;
+    }
+  } catch (...) {
+    for (std::size_t i = 0; i < installed; ++i)
+      catalog->scans.erase(scans[i].scan_id);
+    throw;
+  }
+  catalog->highest_declared = highest;
+  ++catalog->next_generation;
+  return generation;
+}
+
+void retire_scans(duckdb::ClientContext& context, std::uint64_t generation) noexcept
+{
+  try {
+    auto catalog = existing_catalog(context);
+    if (!catalog) return;
+    std::lock_guard lock(catalog->mutex);
+    std::erase_if(catalog->scans,
+                  [&](auto const& scan) { return scan.second->entry.generation == generation; });
+  } catch (...) {
+  }
+}
+
+declared_entry find_declared_scan(duckdb::ClientContext& context,
+                                  std::optional<std::int64_t> scan_id)
+{
+  if (scan_id && *scan_id >= 0) {
+    if (auto catalog = existing_catalog(context)) {
+      std::lock_guard lock(catalog->mutex);
+      auto const found = catalog->scans.find(*scan_id);
+      if (found != catalog->scans.end()) return found->second->entry;
+    }
+  }
+  refuse(reason::lake_scan_undeclared, "no declared scan has this id");
+}
+
+std::shared_ptr<bound_declaration const> bind_declared_scan(duckdb::ClientContext& context,
+                                                            std::optional<std::int64_t> scan_id)
+{
+  if (scan_id && *scan_id >= 0) {
+    if (auto catalog = existing_catalog(context)) {
+      std::lock_guard lock(catalog->mutex);
+      auto const found = catalog->scans.find(*scan_id);
+      if (found != catalog->scans.end()) return found->second;
+    }
+  }
+  refuse_bind(context, reason::lake_scan_undeclared, "no declared scan has this id");
+}
+
+void refuse_bind(duckdb::ClientContext& context, reason why, char const* what)
+{
+  std::shared_ptr<refusal_report const> report;
+  if (auto catalog = existing_catalog(context)) {
+    std::lock_guard lock(catalog->mutex);
+    report = catalog->bind_refusal;
+  }
+  lake_scan_error const refusal(why, phase::validation, what);
+  if (report) {
+    try {
+      (*report)({refusal.cls(), refusal.reason(), refusal.phase(), {}});
+    } catch (...) {
+    }
+  }
+  throw refusal;
+}
+
+std::shared_ptr<statement_report> statement_report_of(duckdb::ClientContext& context)
+{
+  auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
+  std::lock_guard lock(catalog->mutex);
+  if (!catalog->report) catalog->report = std::make_shared<statement_report>();
+  return catalog->report;
+}
+
+void on_bind_refusal(duckdb::ClientContext& context, std::function<void(outcome const&)> report)
+{
+  // Kept as one object, so that a report with state sees every refusal.
+  auto installed = report ? std::make_shared<refusal_report const>(std::move(report)) : nullptr;
+  auto catalog   = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
+  std::lock_guard lock(catalog->mutex);
+  catalog->bind_refusal = std::move(installed);
+}
+
+void note_statement_cause(duckdb::ClientContext& context, reason why) noexcept
+{
+  try {
+    auto catalog = existing_catalog(context);
+    if (!catalog) return;
+    std::lock_guard lock(catalog->mutex);
+    if (catalog->report) catalog->report->note(why, phase::execution);
+  } catch (...) {
+  }
+}
+
+void observe_statement(duckdb::ClientContext& context,
+                       std::shared_ptr<scan_observer> const& observer)
+{
+  if (!observer) return;
+  auto catalog = context.registered_state->GetOrCreate<scan_catalog>(scan_catalog::state_key);
+  std::lock_guard lock(catalog->mutex);
+  if (!catalog->in_statement) return;
+  if (std::find(catalog->watching.begin(), catalog->watching.end(), observer) ==
+      catalog->watching.end())
+    catalog->watching.push_back(observer);
+}
+
+}  // namespace sirius::op::scan::lake

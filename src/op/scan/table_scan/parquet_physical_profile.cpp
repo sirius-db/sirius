@@ -62,7 +62,7 @@ class crypto_reader {
  private:
   uint8_t byte()
   {
-    if (offset_ == bytes_.size()) throw std::runtime_error("truncated compact footer");
+    if (offset_ == bytes_.size()) throw malformed_parquet_footer("truncated compact footer");
     return bytes_[offset_++];
   }
   uint64_t varint()
@@ -70,20 +70,20 @@ class crypto_reader {
     uint64_t value = 0;
     for (unsigned shift = 0; shift < 64; shift += 7) {
       auto b = byte();
-      if (shift == 63 && (b & 0xfe)) throw std::runtime_error("invalid compact varint");
+      if (shift == 63 && (b & 0xfe)) throw malformed_parquet_footer("invalid compact varint");
       value |= uint64_t(b & 127) << shift;
       if (!(b & 128)) return value;
     }
-    throw std::runtime_error("invalid compact varint");
+    throw malformed_parquet_footer("invalid compact varint");
   }
   void advance(uint64_t count)
   {
-    if (count > bytes_.size() - offset_) throw std::runtime_error("truncated compact value");
+    if (count > bytes_.size() - offset_) throw malformed_parquet_footer("truncated compact value");
     offset_ += count;
   }
   void structure(unsigned context, unsigned depth)
   {
-    if (depth > 128) throw std::runtime_error("compact footer nesting limit");
+    if (depth > 128) throw malformed_parquet_footer("compact footer nesting limit");
     int64_t field = 0;
     while (auto header = byte()) {
       auto delta = header >> 4;
@@ -112,7 +112,7 @@ class crypto_reader {
   }
   void skip(unsigned type, unsigned context, unsigned depth, bool field)
   {
-    if (depth > 128) throw std::runtime_error("compact footer nesting limit");
+    if (depth > 128) throw malformed_parquet_footer("compact footer nesting limit");
     switch (type) {
       case 1:
       case 2:
@@ -129,7 +129,7 @@ class crypto_reader {
         auto header    = byte();
         uint64_t count = header >> 4;
         if (count == 15) count = varint();
-        if (count > bytes_.size() - offset_) throw std::runtime_error("invalid compact list");
+        if (count > bytes_.size() - offset_) throw malformed_parquet_footer("invalid compact list");
         for (uint64_t i = 0; i < count; ++i) {
           if (context == 4) original_logical_annotations_.push_back(0);
           skip(header & 15, context, depth + 1, false);
@@ -140,7 +140,7 @@ class crypto_reader {
         auto count = varint();
         if (!count) return;
         auto types = byte();
-        if (count > bytes_.size() - offset_) throw std::runtime_error("invalid compact map");
+        if (count > bytes_.size() - offset_) throw malformed_parquet_footer("invalid compact map");
         for (uint64_t i = 0; i < count; ++i) {
           skip(types >> 4, 0, depth + 1, false);
           skip(types & 15, 0, depth + 1, false);
@@ -148,7 +148,7 @@ class crypto_reader {
         return;
       }
       case 12: structure(context, depth + 1); return;
-      default: throw std::runtime_error("invalid compact field type");
+      default: throw malformed_parquet_footer("invalid compact field type");
     }
   }
   std::span<uint8_t const> bytes_;
@@ -232,7 +232,7 @@ parquet_metadata_resolution resolve_parquet_metadata_with_identity(
     crypto_reader probe({footer->data(), footer->size()});
     auto encryption = probe.read();
     if (!encryption.complete || probe.original_schema().empty()) {
-      throw std::runtime_error("incomplete Parquet footer evidence: " + identity);
+      throw malformed_parquet_footer("incomplete Parquet footer evidence: " + identity);
     }
     cudf::io::parquet::experimental::hybrid_scan_reader reader(
       cudf::host_span<uint8_t const>(footer->data(), footer->size()),
@@ -646,10 +646,16 @@ physical_profile_result check_declared_parquet_schema(
   std::span<uint8_t const> original_annotations)
 {
   physical_profile_result result;
-  auto refuse = [&](std::string text) {
+  // The refusal is decided before its text is built: the text is dropped when it cannot be,
+  // and the result is moved out, so that nothing after the decision needs an allocation.
+  auto refuse = [&](auto const& describe) {
     result.reason = verdict_reason::parquet_type_unqualified;
-    result.text   = std::move(text);
-    return result;
+    try {
+      result.text = describe();
+    } catch (std::bad_alloc const&) {
+      result.text.clear();
+    }
+    return std::move(result);
   };
   if (declared_names.size() != declared_types.size())
     throw std::logic_error("declared Parquet schema has mismatched names and types");
@@ -658,20 +664,32 @@ physical_profile_result check_declared_parquet_schema(
     fields_by_name[metadata.schema[index].name].push_back(index);
   // The reader selects by name and names a nested field by its dotted path, so it takes such a
   // field for a declared column of that name when the field comes first in the file. Only a
-  // name with a dot can be a path; the nested fields are walked once for all of them.
+  // name with a dot can be a path; the nested fields are walked once for all of them, and the
+  // walk ends at the first collision. That one decides the refusal, before any other declared
+  // column is looked at: nothing that is done after it is found needs an allocation.
   std::unordered_set<std::string_view> dotted;
   for (auto const& name : declared_names)
     if (name.find('.') != std::string::npos) dotted.insert(name);
-  auto const nested = io::parquet_helpers::nested_field_paths_among(metadata, dotted);
+  if (auto const nested = io::parquet_helpers::first_nested_field_path_among(metadata, dotted)) {
+    // The view is of a declared name itself, which the lookup below takes without a copy.
+    auto const& name = *std::ranges::find_if(declared_names, [&](std::string const& declared) {
+      return declared.data() == nested->data();
+    });
+    auto const found = fields_by_name.find(name);
+    if (found == fields_by_name.end())
+      return refuse([&] { return "Parquet file has no column '" + name + "'"; });
+    if (found->second.size() != 1)
+      return refuse([&] { return "Parquet file has several columns named '" + name + "'"; });
+    return refuse(
+      [&] { return "Parquet column '" + name + "' has the name of a nested field's path"; });
+  }
   for (std::size_t d = 0; d < declared_names.size(); ++d) {
     auto const found = fields_by_name.find(declared_names[d]);
     if (found == fields_by_name.end())
-      return refuse("Parquet file has no column '" + declared_names[d] + "'");
+      return refuse([&] { return "Parquet file has no column '" + declared_names[d] + "'"; });
     if (found->second.size() != 1)
-      return refuse("Parquet file has several columns named '" + declared_names[d] + "'");
-    if (nested.contains(declared_names[d]))
-      return refuse("Parquet column '" + declared_names[d] +
-                    "' has the name of a nested field's path");
+      return refuse(
+        [&] { return "Parquet file has several columns named '" + declared_names[d] + "'"; });
     duckdb::LogicalType actual;
     try {
       actual = io::parquet_helpers::root_child_decoded_type(
@@ -679,15 +697,21 @@ physical_profile_result check_declared_parquet_schema(
     } catch (std::bad_alloc const&) {
       throw;
     } catch (std::exception const& e) {
-      return refuse("Parquet column '" + declared_names[d] +
-                    "' has a type this scan does not read: " + e.what());
+      return refuse([&] {
+        return "Parquet column '" + declared_names[d] +
+               "' has a type this scan does not read: " + e.what();
+      });
     }
     if (actual != declared_types[d])
-      return refuse("Parquet column '" + declared_names[d] + "' is " + actual.ToString() +
-                    ", declared " + declared_types[d].ToString());
+      return refuse([&] {
+        return "Parquet column '" + declared_names[d] + "' is " + actual.ToString() +
+               ", declared " + declared_types[d].ToString();
+      });
     if (!stores_declared_type(metadata.schema[found->second.front()], declared_types[d]))
-      return refuse("Parquet column '" + declared_names[d] +
-                    "' is not stored as the Parquet format stores " + declared_types[d].ToString());
+      return refuse([&] {
+        return "Parquet column '" + declared_names[d] +
+               "' is not stored as the Parquet format stores " + declared_types[d].ToString();
+      });
   }
   result.approved   = true;
   result.validation = check_bit(later_check::schema_per_file);

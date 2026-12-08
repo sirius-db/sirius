@@ -22,6 +22,7 @@
 #include <duckdb/common/vector.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,6 +83,12 @@ std::vector<std::size_t> root_children(cudf::io::parquet::FileMetaData const&);
 // selects columns by name, so it cannot tell such a field from a root child of that name.
 // Walks the nested fields once, however many names there are, and not at all for no name.
 std::unordered_set<std::string_view> nested_field_paths_among(
+  cudf::io::parquet::FileMetaData const&, std::unordered_set<std::string_view> const& names);
+// The first of @p names that the walk of the nested fields finds to be such a path, as the
+// view held in @p names; nullopt when none is. The walk ends at that field: nothing is collected
+// and no field is visited after it, so a caller that needs one collision needs no allocation
+// once it is found.
+std::optional<std::string_view> first_nested_field_path_among(
   cudf::io::parquet::FileMetaData const&, std::unordered_set<std::string_view> const& names);
 // Whether @p name is such a path.
 bool names_nested_field(cudf::io::parquet::FileMetaData const&, std::string_view name);

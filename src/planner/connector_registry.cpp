@@ -23,6 +23,7 @@
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_reference_cache.hpp"
 #include "planner/duckdb_host.hpp"
+#include "planner/lake_scan_source.hpp"
 #include "sirius_registration.hpp"
 
 #include <dlfcn.h>
@@ -382,12 +383,30 @@ connector make_sirius_stream_source_connector()
           .certify                    = nullptr};
 }
 
-std::array<connector, 6> const entries{make_seq_scan_connector(),
+connector make_sirius_lake_scan_connector()
+{
+  return {.function_name              = std::string(k_lake_scan_function),
+          .kind                       = kind::lake_scan,
+          .registry_profile           = "sirius.lake_scan.v1",
+          .bind_data_matches          = matches_bind<lake_scan_bind_data>,
+          .lower                      = lower_lake_scan,
+          .filter_mode                = mode::MEMBERSHIP_MASKS_ONLY,
+          .byte_source                = bytes::declared_scan,
+          .permits_cpu_replay         = false,
+          .selector_outside_bind_data = false,
+          .decline_reason             = nullptr,
+          .provider                   = std::nullopt,
+          .certify                    = certify_lake_scan,
+          .capture                    = capture_lake_scan};
+}
+
+std::array<connector, 7> const entries{make_seq_scan_connector(),
                                        make_parquet_scan_connector(),
                                        make_read_parquet_connector(),
                                        make_sirius_read_parquet_connector(),
                                        make_iceberg_scan_connector(),
-                                       make_sirius_stream_source_connector()};
+                                       make_sirius_stream_source_connector(),
+                                       make_sirius_lake_scan_connector()};
 
 duckdb::vector<duckdb::TableFunction> copy_functions(duckdb::TableFunctionSet const& functions)
 {
@@ -510,6 +529,7 @@ duckdb::vector<duckdb::TableFunction> reference_functions(std::string const& nam
   }
   if (name == "sirius_read_parquet") return {duckdb::GetSiriusReadParquetFunction()};
   if (name == "sirius_stream_source") return {exec::get_stream_source_function()};
+  if (name == k_lake_scan_function) return {make_lake_scan_function()};
   // Iceberg is initialized at extension load, never during a planning lookup.
   return {};
 }

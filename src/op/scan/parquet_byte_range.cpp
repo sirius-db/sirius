@@ -20,11 +20,15 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 
 namespace sirius::op::scan::detail {
 
-std::int64_t row_group_start_offset(cudf::io::parquet::FileMetaData const& metadata,
-                                    std::size_t index)
+namespace {
+
+/// The smallest positive offset the row group records, or nullopt when it records none.
+std::optional<std::int64_t> recorded_start_offset(cudf::io::parquet::FileMetaData const& metadata,
+                                                  std::size_t index)
 {
   auto const& row_group = metadata.row_groups.at(index);
   auto start            = std::numeric_limits<std::int64_t>::max();
@@ -39,13 +43,23 @@ std::int64_t row_group_start_offset(cudf::io::parquet::FileMetaData const& metad
       if (offset > 0) { start = std::min(start, offset); }
     }
   }
-  if (start == std::numeric_limits<std::int64_t>::max()) {
+  if (start == std::numeric_limits<std::int64_t>::max()) { return std::nullopt; }
+  return start;
+}
+
+}  // namespace
+
+std::int64_t row_group_start_offset(cudf::io::parquet::FileMetaData const& metadata,
+                                    std::size_t index)
+{
+  auto const start = recorded_start_offset(metadata, index);
+  if (!start) {
     throw sirius::invalid_input_exception(
       "parquet row group {} has no page or file offset; byte-range ownership would be "
       "undefined",
       index);
   }
-  return start;
+  return *start;
 }
 
 std::vector<cudf::size_type> row_groups_in_byte_range(
@@ -61,6 +75,37 @@ std::vector<cudf::size_type> row_groups_in_byte_range(
   for (std::size_t i = 0; i < metadata.row_groups.size(); ++i) {
     auto const rg_start = static_cast<std::uint64_t>(row_group_start_offset(metadata, i));
     if (start <= rg_start && rg_start < end) { owned.push_back(static_cast<cudf::size_type>(i)); }
+  }
+  return owned;
+}
+
+std::optional<std::vector<cudf::size_type>> row_groups_in_sorted_ranges(
+  cudf::io::parquet::FileMetaData const& metadata,
+  std::span<std::pair<std::uint64_t, std::uint64_t> const> ranges,
+  std::uint64_t& comparisons)
+{
+  std::vector<cudf::size_type> owned;
+  for (std::size_t i = 0; i < metadata.row_groups.size(); ++i) {
+    auto const recorded = recorded_start_offset(metadata, i);
+    if (!recorded) { return std::nullopt; }
+    auto const start = static_cast<std::uint64_t>(*recorded);
+    // The first range that begins after the row group's start; the one before it may own it.
+    std::size_t low  = 0;
+    std::size_t high = ranges.size();
+    while (low < high) {
+      auto const middle = low + (high - low) / 2;
+      ++comparisons;
+      if (ranges[middle].first <= start) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    if (low == 0) { continue; }
+    ++comparisons;
+    if (start - ranges[low - 1].first < ranges[low - 1].second) {
+      owned.push_back(static_cast<cudf::size_type>(i));
+    }
   }
   return owned;
 }

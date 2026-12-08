@@ -57,6 +57,20 @@ enum class reason : std::uint16_t {
   lake_statement_limit,
   lake_allocation,
   lake_internal,
+  lake_scan_undeclared,
+  lake_duplicate_scan,
+  lake_store_unconfigured,
+  lake_location_scheme,
+  lake_version_local,
+  lake_missing_evidence,
+  lake_object_size,
+  lake_file_schema,
+  lake_data_corrupt,
+  lake_physical_encoding,
+  lake_certificate_mismatch,
+  lake_opened_identity,
+  lake_executor,
+  lake_prepared_statement,
 };
 
 [[nodiscard]] outcome_class class_of(reason) noexcept;
