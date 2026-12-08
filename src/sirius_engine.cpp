@@ -97,7 +97,7 @@ sirius_engine::sirius_engine(duckdb::ClientContext& context,
       duckdb::Value gateway;
       std::optional<quent::Uuid> gateway_uuid;
       std::optional<uint64_t> distributed_query_id;
-      if (context.TryGetCurrentSetting("sirius_telemetry_gateway_uuid", gateway) &&
+      if (context.TryGetCurrentSetting(telemetry::gateway_uuid_setting, gateway) &&
           !gateway.IsNull()) {
         auto const id           = duckdb::UUID::ToUHugeint(duckdb::HugeIntValue::Get(gateway));
         gateway_uuid            = quent::Uuid{.high_bits = id.upper, .low_bits = id.lower};

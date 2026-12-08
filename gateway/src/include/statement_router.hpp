@@ -4,6 +4,9 @@
 
 namespace sirius_gateway {
 
+/// Worker setting through which the gateway shares its Quent telemetry UUID.
+inline constexpr char const* kSiriusTelemetryGatewayUuid = "sirius_telemetry_gateway_uuid";
+
 /// Rewrites a Quack client's SQL so each statement runs on every worker through
 /// `sirius_gateway_run`, except reads of the gateway itself (`sirius_gateway_status`,
 /// `sirius_gateway_log`), which run on the gateway.

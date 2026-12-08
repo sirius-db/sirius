@@ -63,3 +63,11 @@ Diagnostics:
     # The NVHPC version of _NVCXX_EXPAND_PACK macro triggers this clang error.
     # Temporarily suppressing it, but should probably fix
     - "template_param_shadow"
+
+---
+
+# Gateway is built separately from the GPU extension.
+If:
+  PathMatch: gateway/.*
+CompileFlags:
+  CompilationDatabase: ./gateway/build/release

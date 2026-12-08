@@ -4240,7 +4240,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetDistributedQueryId);
   add_sirius_option(config,
                     option_visibility::distributed,
-                    "sirius_telemetry_gateway_uuid",
+                    ::sirius::telemetry::gateway_uuid_setting,
                     "Quent gateway UUID for this worker session",
                     LogicalType::UUID);
 

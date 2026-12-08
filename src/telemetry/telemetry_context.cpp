@@ -26,7 +26,6 @@
 #include <unistd.h>
 
 #include <array>
-#include <climits>
 #include <cstdlib>
 #include <format>
 #include <memory>
@@ -146,10 +145,19 @@ telemetry_context::telemetry_context(quent::Context&& context,
 void telemetry_context::join_gateway(std::optional<quent::Uuid> gateway_uuid) const
 {
   const std::lock_guard lock(gateway_mutex_);
-  if (gateway_state_ == gateway_state::attached ||
-      (gateway_state_ == gateway_state::standalone && !gateway_uuid)) {
+
+  if (gateway_state_ == gateway_state::attached) {
+    if (gateway_uuid && *gateway_uuid != *gateway_uuid_) {
+      // A worker is only ever attached to one gateway process; subsequent gateway
+      // processes spawn their own workers. Warn for cases when this contract is
+      // not upheld.
+      SIRIUS_LOG_WARN("Telemetry stays attached to gateway {}; ignoring gateway {}",
+                      quent::to_string(*gateway_uuid_),
+                      quent::to_string(*gateway_uuid));
+    }
     return;
   }
+  if (gateway_state_ == gateway_state::standalone && !gateway_uuid) { return; }
 
   // A worker can run startup SQL before it joins its gateway.
   auto observer = context_.gateway_observer();
@@ -160,6 +168,7 @@ void telemetry_context::join_gateway(std::optional<quent::Uuid> gateway_uuid) co
   auto engine = context_.engine_observer()->handle(engine_handle_.id());
   engine.gateway_joined({.gateway_id = gateway.id()});
   gateway_state_ = gateway_uuid ? gateway_state::attached : gateway_state::standalone;
+  gateway_uuid_  = gateway_uuid;
 }
 
 const quent::query_group::QueryGroupId telemetry_context::query_group_id_for(

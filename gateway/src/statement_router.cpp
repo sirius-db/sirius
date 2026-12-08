@@ -17,7 +17,7 @@ namespace {
 
 /// Set on each worker by the gateway; a client changing one would desynchronize the workers.
 constexpr std::array<char const*, 12> worker_settings{"sirius_distributed_query_id",
-                                                      "sirius_telemetry_gateway_uuid",
+                                                      kSiriusTelemetryGatewayUuid,
                                                       "sirius_exchange_peers",
                                                       "sirius_exchange_worker",
                                                       "sirius_exchange_host_staging",

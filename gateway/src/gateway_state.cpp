@@ -11,6 +11,7 @@
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/set_statement.hpp"
 #include "statement_facts.hpp"
+#include "statement_router.hpp"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -915,7 +916,7 @@ void gateway_state::connect_worker(worker& r,
       attached->HasError() ? std::move(attached) : channel->Query("CONNECT " + r.catalog);
     if (!result->HasError() && join && !options.sirius_extension.empty()) {
       // Set the shared identity before any readiness query can emit telemetry.
-      result = channel->Query("SET sirius_telemetry_gateway_uuid = " +
+      result = channel->Query("SET " + std::string{kSiriusTelemetryGatewayUuid} + " = " +
                               duckdb::SQLString::ToString(telemetry_uuid_));
     }
     if (!result->HasError()) { result = channel->Query("SELECT 1"); }
@@ -1582,8 +1583,8 @@ std::vector<gateway_state::worker_status> gateway_state::status()
   std::lock_guard lock{state_mutex_};
   auto const reason     = join_waiters_ > 0 && workers_.empty()
                             ? "waiting for " + std::to_string(join_min_workers_) +
-                            " workers (sirius_gateway_min_workers); " +
-                            std::to_string(registered_.size()) + " are registered"
+                                " workers (sirius_gateway_min_workers); " +
+                                std::to_string(registered_.size()) + " are registered"
                             : reason_;
   auto const last_error = [&](std::string const& name) {
     auto const it = last_errors_.find(name);
