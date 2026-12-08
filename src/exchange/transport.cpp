@@ -947,13 +947,16 @@ void transport::run()
   std::string what    = "unknown error";
   try {
     while (!e.writes.empty()) {
-      if (clock::now() >= deadline) {
+      // Read before the poll, so a write that ended in time is never counted as late.
+      auto const late = clock::now() >= deadline;
+      if (e.finish_writes()) { continue; }
+      if (late) {
         throw sirius::internal_exception(
           "exchange: {} writes to peers had not ended {} ms after the stop",
           e.writes.size(),
           e.opts.stop_timeout.count());
       }
-      if (!e.finish_writes()) { std::this_thread::sleep_for(poll_interval); }
+      std::this_thread::sleep_for(poll_interval);
     }
     return;
   } catch (std::exception const& ex) {
