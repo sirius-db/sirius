@@ -440,7 +440,7 @@ std::exception_ptr streaming_fragment::fail_outputs(std::exception_ptr error) no
   auto const stop = stop_requested();
   if (stop && stop->cause) { error = stop->cause; }
   poison_outputs(error);
-  exchange::abort_fragment_query(_spec, error);
+  exchange::abort_fragment_query(_spec, error, stop && stop->normal_end);
   _result.reset();
   return error;
 }
@@ -466,7 +466,8 @@ void streaming_fragment::request_stop(const query_group_stop& stop) noexcept
       _spec,
       stop.cause
         ? stop.cause
-        : std::make_exception_ptr(sirius::invalid_input_exception("streaming_fragment: stopped")));
+        : std::make_exception_ptr(sirius::invalid_input_exception("streaming_fragment: stopped")),
+      stop.normal_end);
   } catch (...) {  // NOLINT(bugprone-empty-catch) best effort: the run ends at its next check
   }
 }

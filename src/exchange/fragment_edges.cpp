@@ -160,7 +160,9 @@ void settle_fragment_sends(exec::fragment_spec const& spec)
   if (spec.exchange_output) { wait_sent(*spec.edges->service, spec.edges->query); }
 }
 
-void abort_fragment_query(exec::fragment_spec const& spec, std::exception_ptr const& error) noexcept
+void abort_fragment_query(exec::fragment_spec const& spec,
+                          std::exception_ptr const& error,
+                          bool here_only) noexcept
 {
   if (!spec.edges) { return; }
   try {
@@ -170,6 +172,10 @@ void abort_fragment_query(exec::fragment_spec const& spec, std::exception_ptr co
     } catch (std::exception const& e) {
       what = e.what();
     } catch (...) {
+    }
+    if (here_only) {
+      spec.edges->service->stop(spec.edges->query, what);
+      return;
     }
     SIRIUS_LOG_WARN("A fragment of exchange query {} failed; aborting it on every worker: {}",
                     spec.edges->query,
