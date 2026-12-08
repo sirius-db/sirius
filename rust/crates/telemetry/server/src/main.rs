@@ -93,8 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
     };
 
-    // Index the exported contexts by engine instance: each engine's telemetry is
-    // the engine's own context plus its workers' contexts.
+    // Index the exported contexts by gateway, or by engine for older captures.
     let lister = move || {
         index_contexts(&lister_output_dir, |context_dir| {
             Ok(Viewer::context_inventory(context_dir)?)
@@ -103,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Reconstruct one context's umbrella event stream from its per-entity
     // subdirectories; the analyzer cache chains this across all the contexts that
-    // make up an engine instance.
+    // belong to the same gateway.
     let importer = move |context_id| {
         let events = Loader::<Sirius>::new(&importer_output_dir, ContextSet::one(context_id))
             .combined_events()

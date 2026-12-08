@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeSet, hash_map::Entry};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, hash_map::Entry},
+};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use sirius_telemetry_store::SiriusEvent;
@@ -12,7 +15,7 @@ use quent_analyzer::{
     ref_tree::RefTreeCollection,
     resource::{Resource, ResourceTypeDecl, Usage, Using, collection::ResourceCollection},
 };
-use quent_events::Event;
+use quent_events::{EntityRef as EventRef, Event};
 use quent_query_engine_analyzer::{OperatorEntity, PlanEntity};
 use quent_query_engine_analyzer::{
     OperatorEntityMut, QueryEngineModel, QueryEngineModelMut, plan_tree::PlanTree,
@@ -187,6 +190,10 @@ impl QueryEngineModel for SiriusModel {
 
     fn engine(&self) -> AnalyzerResult<&Engine> {
         Ok(&self.engine)
+    }
+
+    fn query_epoch(&self, query_id: Uuid) -> AnalyzerResult<quent_time::TimeUnixNanoSec> {
+        Ok(self.query(query_id)?.earliest_timestamp())
     }
 
     fn query(&self, query_id: Uuid) -> AnalyzerResult<&Query> {
@@ -547,6 +554,8 @@ impl ResourceCollection for SiriusModel {
 pub struct SiriusModelBuilder {
     engine_id: Uuid,
     engine: Option<Engine>,
+    gateway: Option<Engine>,
+    foreign_engine: Option<Uuid>,
     workers: HashMap<Uuid, Worker>,
     query_groups: HashMap<Uuid, QueryGroup>,
     queries: HashMap<Uuid, QueryBuilder>,
@@ -578,6 +587,8 @@ impl SiriusModelBuilder {
         Ok(Self {
             engine_id,
             engine: None,
+            gateway: None,
+            foreign_engine: None,
             workers: HashMap::default(),
             query_groups: HashMap::default(),
             queries: HashMap::default(),
@@ -629,12 +640,30 @@ impl SiriusModelBuilder {
         }
 
         match data {
+            SiriusEvent::Gateway(sirius_telemetry_store::GatewayEvent::Init { label }) => {
+                if id != self.engine_id {
+                    return Ok(());
+                }
+                // Quent's query UI exposes a single root through its Engine slot.
+                let event = Event::new(
+                    id,
+                    timestamp,
+                    sirius_telemetry_store::EngineEvent::Init { label: Some(label) },
+                );
+                if let Some(gateway) = &mut self.gateway {
+                    gateway.push(event)
+                } else {
+                    self.gateway = Some(Engine::try_from_event(event)?);
+                    Ok(())
+                }
+            }
+            SiriusEvent::Engine(sirius_telemetry_store::EngineEvent::GatewayJoined { .. }) => {
+                Ok(())
+            }
             SiriusEvent::Engine(event) => {
                 if id != self.engine_id {
-                    return Err(AnalyzerError::Validation(format!(
-                        "multiple engine instances in one model: expected {}, found {id}",
-                        self.engine_id
-                    )));
+                    self.foreign_engine = Some(id);
+                    return Ok(());
                 }
                 let event = Event::new(id, timestamp, event);
                 if let Some(engine) = &mut self.engine {
@@ -644,7 +673,11 @@ impl SiriusModelBuilder {
                     Ok(())
                 }
             }
-            SiriusEvent::Worker(event) => {
+            SiriusEvent::Worker(mut event) => {
+                let sirius_telemetry_store::WorkerEvent::Init {
+                    parent_engine_id, ..
+                } = &mut event;
+                parent_engine_id.target = self.engine_id;
                 let event = Event::new(id, timestamp, event);
                 if let Some(worker) = self.workers.get_mut(&id) {
                     worker.push(event)
@@ -653,7 +686,10 @@ impl SiriusModelBuilder {
                     Ok(())
                 }
             }
-            SiriusEvent::QueryGroup(event) => {
+            SiriusEvent::QueryGroup(mut event) => {
+                let sirius_telemetry_store::QueryGroupEvent::Declaration { engine_id, .. } =
+                    &mut event;
+                engine_id.target = self.engine_id;
                 let event = Event::new(id, timestamp, event);
                 if let Some(group) = self.query_groups.get_mut(&id) {
                     group.push(event)
@@ -793,7 +829,14 @@ impl SiriusModelBuilder {
     }
 
     pub(crate) fn try_build(self) -> AnalyzerResult<SiriusModel> {
-        let engine = self.engine.ok_or_else(|| {
+        let is_gateway = self.gateway.is_some();
+        if !is_gateway && let Some(id) = self.foreign_engine {
+            return Err(AnalyzerError::Validation(format!(
+                "multiple engine instances in one model: expected {}, found {id}",
+                self.engine_id
+            )));
+        }
+        let mut engine = self.gateway.or(self.engine).ok_or_else(|| {
             AnalyzerError::IncompleteEntity(format!("engine {} has no events", self.engine_id))
         })?;
         // Invalid FSMs (truncated traces, topology violations) are skipped with a warning rather
@@ -818,6 +861,13 @@ impl SiriusModelBuilder {
             }
         }
         let mut plans = self.plans;
+        if is_gateway {
+            merge_worker_queries(&mut queries, &mut plans)?;
+        }
+        // Quent sizes cached timeline windows from the root's time span.
+        for query in queries.values() {
+            engine.include_time_range(query.earliest_timestamp(), query.latest_timestamp());
+        }
         let mut operators = self.operators;
         let mut ports = self.ports;
         let dropped_plans = drop_orphans(&mut plans, &dropped_queries);
@@ -964,4 +1014,73 @@ impl SiriusModelBuilder {
         model.resource_group_types = derive_resource_scope_types(&model)?;
         Ok(model)
     }
+}
+
+fn merge_worker_queries(
+    queries: &mut HashMap<Uuid, Query>,
+    plans: &mut HashMap<Uuid, Plan>,
+) -> AnalyzerResult<()> {
+    let mut groups = HashMap::<u64, Vec<Uuid>>::default();
+    for (id, query) in queries.iter() {
+        if let Some(number) = query.distributed_id() {
+            groups.entry(number).or_default().push(*id);
+        }
+    }
+
+    // Keep one query FSM and preserve each worker's plan and resource IDs.
+    let mut aliases = HashMap::default();
+    for ids in groups.values_mut().filter(|ids| ids.len() > 1) {
+        ids.sort_unstable_by_key(|id| (Reverse(queries[id].transitions().len()), *id));
+        let canonical = ids[0];
+        let start = ids
+            .iter()
+            .map(|id| queries[id].earliest_timestamp())
+            .min()
+            .unwrap();
+        let end = ids
+            .iter()
+            .map(|id| queries[id].latest_timestamp())
+            .max()
+            .unwrap();
+        queries
+            .get_mut(&canonical)
+            .unwrap()
+            .set_worker_span(start, end);
+        aliases.insert(canonical, canonical);
+        for &id in &ids[1..] {
+            aliases.insert(id, canonical);
+            queries.remove(&id);
+        }
+    }
+
+    let mut worker_plans = HashMap::<Uuid, Vec<Uuid>>::default();
+    for (id, plan) in plans.iter() {
+        if let Some(query) = plan.parent_query_id().and_then(|id| aliases.get(&id)) {
+            worker_plans.entry(*query).or_default().push(*id);
+        }
+    }
+    for (query_id, ids) in worker_plans {
+        if let [id] = ids.as_slice() {
+            plans.get_mut(id).unwrap().set_query_id(query_id);
+            continue;
+        }
+
+        // Quent requires a single plan root, with worker plans as children.
+        let root_id = Uuid::new_v5(&query_id, b"sirius-worker-plans");
+        let root = Plan::try_from_event(Event::new(
+            root_id,
+            queries[&query_id].earliest_timestamp(),
+            sirius_telemetry_store::PlanEvent::Declaration {
+                query_id: EventRef::new(query_id, ()),
+                label: "Worker plans".into(),
+                edges: Vec::new(),
+                worker_id: None,
+            },
+        ))?;
+        plans.insert(root_id, root);
+        for id in ids {
+            plans.get_mut(&id).unwrap().set_parent_plan(root_id);
+        }
+    }
+    Ok(())
 }

@@ -386,6 +386,10 @@ The final `100` is the TPC-H scale factor. If no query numbers are provided,
 all 22 queries are run; append query numbers to limit the run, for example
 `100 1 6 9`.
 
+Add `--workers 2` to run through a local gateway with two GPU worker processes.
+Build the gateway with `pixi run build-distributed` first. The gateway disables
+CPU fallback, so select queries supported by distributed Sirius.
+
 The script uses `test/performance/tpch_telemetry_sirius.yaml` by default.
 That config only enables telemetry, so pass `--config <path>` when the workload
 also needs custom memory, executor, scan-cache, or operator settings:

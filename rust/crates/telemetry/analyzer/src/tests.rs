@@ -1,6 +1,6 @@
 //! Generated-schema ingestion and UI response tests.
 
-use quent_analyzer::{Entity, Model};
+use quent_analyzer::{Entity, Model, RefTreeEntity};
 use quent_events::{EntityRef, Event};
 use quent_query_engine_analyzer::ui::UiAnalyzer;
 use quent_query_engine_ui::{OperatorFilter, QueryFilter};
@@ -8,7 +8,7 @@ use quent_ui::timeline::{categorical::CategoricalTimelineRequest, request::Timel
 use sirius_telemetry_store::{self as s, SiriusEvent as E};
 use uuid::Uuid;
 
-use crate::{DataBatchExt, SiriusUiAnalyzer};
+use crate::{DataBatchExt, QueryEngineModel, SiriusUiAnalyzer};
 
 const SECOND: u64 = 1_000_000_000;
 const EPOCH: u64 = 1_000_000_000_000;
@@ -54,6 +54,7 @@ fn fixture() -> Vec<Event<E>> {
             E::Query(s::QueryEvent::Init {
                 seq: 0,
                 instance_name: "select".into(),
+                distributed_query_id: None,
                 query_group_id: EntityRef::new(id(3), ()),
             }),
         ),
@@ -631,6 +632,7 @@ fn invalid_query_is_skipped_with_its_plan_subtree() {
             E::Query(s::QueryEvent::Init {
                 seq: 0,
                 instance_name: "aborted".into(),
+                distributed_query_id: None,
                 query_group_id: EntityRef::new(id(3), ()),
             }),
         ),
@@ -741,6 +743,7 @@ fn consumer_view_resolves_foreign_producer_batch() {
             E::Query(s::QueryEvent::Init {
                 seq: 0,
                 instance_name: "other".into(),
+                distributed_query_id: None,
                 query_group_id: EntityRef::new(id(3), ()),
             }),
         ),
@@ -854,7 +857,7 @@ fn generated_ndjson_imports_into_analyzer() {
         let query = context
             .observer::<instrumentation::Query>()
             .handle()
-            .init("select".into(), group.as_entity_ref())
+            .init("select".into(), group.as_entity_ref(), None)
             .planning()
             .executing()
             .finished();
@@ -926,6 +929,118 @@ fn generated_ndjson_imports_into_analyzer() {
     let combined =
         SiriusUiAnalyzer::try_new(engine_id, engine_events.chain(worker_events)).unwrap();
     assert_eq!(combined.model.workers.len(), 2);
+}
+
+#[test]
+fn gateway_span_covers_queries() {
+    use quent_analyzer::Span;
+
+    let gateway_id = id(100);
+    let mut events = fixture();
+    events.push(ev(
+        100,
+        0,
+        E::Gateway(s::GatewayEvent::Init {
+            label: "gateway".into(),
+        }),
+    ));
+
+    let analyzer = SiriusUiAnalyzer::try_new(gateway_id, events.into_iter()).unwrap();
+    let cache_span = analyzer.model.engine().unwrap().span().unwrap();
+    let query_span = analyzer.model.query(id(4)).unwrap().span().unwrap();
+    assert_eq!(cache_span.end(), query_span.end());
+}
+
+#[test]
+fn gateway_combines_worker_captures() {
+    use quent_analyzer::context::index_contexts;
+    use quent_io::ExporterOptions;
+    use quent_io::filesystem::{self, Format};
+    use quent_query_engine_analyzer::ui::QuentViewer;
+    use sirius_telemetry_instrumentation as instrumentation;
+
+    let output = tempfile::tempdir().unwrap();
+    let gateway_id = id(100);
+    let standalone_id = id(101);
+    for (root, label, host, number) in [
+        (gateway_id, "gateway", "host-a", Some(1)),
+        (gateway_id, "gateway", "host-b", Some(1)),
+        (gateway_id, "gateway", "host-b", Some(2)),
+        (standalone_id, "standalone", "host-a", None),
+    ] {
+        let context = instrumentation::Context::<instrumentation::Sirius>::try_new(
+            ExporterOptions::FileSystem(filesystem::exporter::Options::new(
+                Format::Ndjson,
+                output.path().to_path_buf(),
+            )),
+        )
+        .unwrap();
+        let mut gateway = context
+            .observer::<instrumentation::Gateway>()
+            .handle_with_id(root);
+        gateway.init(label.into()).unwrap();
+        let mut engine = context.observer::<instrumentation::Engine>().handle();
+        engine.init(Some("Sirius".into())).unwrap();
+        engine.gateway_joined(gateway.as_entity_ref()).unwrap();
+        let mut worker = context.observer::<instrumentation::Worker>().handle();
+        worker
+            .init(engine.as_entity_ref(), "42".into(), host.into())
+            .unwrap();
+        let mut group = context.observer::<instrumentation::QueryGroup>().handle();
+        group
+            .declaration("group".into(), engine.as_entity_ref())
+            .unwrap();
+        let query = context
+            .observer::<instrumentation::Query>()
+            .handle()
+            .init("select".into(), group.as_entity_ref(), number)
+            .planning()
+            .executing()
+            .finished();
+        let mut plan = context.observer::<instrumentation::Plan>().handle();
+        plan.declaration(
+            query.as_entity_ref(),
+            "plan".into(),
+            vec![],
+            Some(worker.as_entity_ref()),
+        )
+        .unwrap();
+    }
+
+    let index = index_contexts(output.path(), crate::Viewer::context_inventory).unwrap();
+    let standalone = index.contexts_of_analysis_target(standalone_id);
+    assert_eq!(standalone.len(), 1);
+    let standalone_events =
+        crate::Viewer::import_events(&output.path().join(standalone[0].into_uuid().to_string()))
+            .unwrap();
+    let standalone_root =
+        SiriusUiAnalyzer::extract_engine(standalone_id, standalone_events).unwrap();
+    assert_eq!(standalone_root.instance_name.as_deref(), Some("standalone"));
+    let captures = index.contexts_of_analysis_target(gateway_id);
+    assert_eq!(captures.len(), 3);
+    let events = captures.into_iter().flat_map(|id| {
+        crate::Viewer::import_events(&output.path().join(id.into_uuid().to_string())).unwrap()
+    });
+    let analyzer = SiriusUiAnalyzer::try_new(gateway_id, events).unwrap();
+    assert_eq!(analyzer.model.queries.len(), 2);
+    let query = analyzer
+        .model
+        .queries
+        .values()
+        .find(|query| query.distributed_id() == Some(1))
+        .unwrap();
+    let bundle = analyzer.query_bundle(query.id()).unwrap();
+    assert_eq!(bundle.entities.engine.id, gateway_id);
+    assert_eq!(bundle.plan_tree.children.len(), 2);
+    assert_eq!(bundle.entities.plans.len(), 3);
+    assert_eq!(bundle.entities.workers.len(), 2);
+    assert!(
+        analyzer
+            .model
+            .query_workers(query.id())
+            .unwrap()
+            .all(|worker| worker.parent_id() == Some(gateway_id))
+    );
 }
 
 #[test]

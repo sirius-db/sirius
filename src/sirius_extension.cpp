@@ -4182,6 +4182,11 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     LogicalType::UBIGINT,
                     Value::UBIGINT(0),
                     SetDistributedQueryId);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    ::sirius::telemetry::gateway_uuid_setting,
+                    "Quent gateway UUID for this worker session",
+                    LogicalType::UUID);
 
   config.AddExtensionOption("hash_partition_bytes",
                             "Target size in bytes per hash partition",

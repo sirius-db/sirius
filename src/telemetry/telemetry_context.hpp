@@ -39,6 +39,9 @@ struct telemetry_config;
 
 namespace sirius::telemetry {
 
+/// Session setting through which a gateway gives each worker its shared Quent gateway UUID.
+inline constexpr char const* gateway_uuid_setting = "sirius_telemetry_gateway_uuid";
+
 /// Configures NVTX discovery and creates the Quent context described by `config`.
 /// Call it before topology discovery or anything else emits NVTX.
 [[nodiscard]] quent::Context make_quent_context(const sirius::telemetry_config& config);
@@ -75,6 +78,10 @@ class telemetry_context {
 
   [[nodiscard]] const quent::engine::EngineId engine_id() const { return engine_handle_.id(); }
   [[nodiscard]] const quent::worker::WorkerId worker_id() const { return worker_handle_.id(); }
+
+  /// Associate this engine with a shared gateway UUID, or a local standalone root.
+  /// An explicit gateway supersedes a standalone root emitted during startup.
+  void join_gateway(std::optional<quent::Uuid> gateway_uuid) const;
   /// The single, session-scoped query group that every query in this context is reported under.
   [[nodiscard]] const quent::query_group::QueryGroupId query_group_id() const
   {
@@ -136,6 +143,11 @@ class telemetry_context {
 
   std::string engine_name_;
   quent::Context context_;
+
+  enum class gateway_state { unassigned, standalone, attached };
+  mutable std::mutex gateway_mutex_;
+  mutable gateway_state gateway_state_ = gateway_state::unassigned;
+  mutable std::optional<quent::Uuid> gateway_uuid_;
 
   mutable std::mutex labeled_groups_mutex_;
   mutable std::map<std::string, quent::query_group::QueryGroupId> labeled_group_ids_;

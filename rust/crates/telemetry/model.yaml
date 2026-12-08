@@ -10,12 +10,23 @@ records:
       target: { ref: Port }
 
 entities:
+  Gateway:
+    doc: A gateway coordinating Sirius workers, or a standalone run.
+    events:
+      init:
+        attributes:
+          label: string
+
   Engine:
-    doc: A Sirius engine instance and the root of the resource tree
+    doc: A Sirius engine instance under a gateway.
     events:
       init:
         attributes:
           label: { option: string }
+      # Associates this engine's capture with its Gateway root.
+      gateway_joined:
+        attributes:
+          gateway_id: { scope-ref: Gateway }
 
   QueryGroup:
     doc: Group of queries submitted to an engine.
@@ -162,6 +173,8 @@ fsms:
         attributes:
           instance_name: string
           query_group_id: { scope-ref: QueryGroup }
+          # Shared by the workers for one query under this gateway.
+          distributed_query_id: { option: u64 }
         to: [ planning, finished ]
       planning:
         to: [ executing, finished ]

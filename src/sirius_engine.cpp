@@ -16,6 +16,7 @@
 
 #include "sirius_engine.hpp"
 
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
@@ -92,15 +93,28 @@ sirius_engine::sirius_engine(duckdb::ClientContext& context,
   : context(context),
     query_id_(query_id),
     telemetry_context_(get_telemetry_context_from_client_context(this->context)),
-    query_handle_(telemetry_context_->context()
-                    .query_observer()
-                    ->handle()
-                    .init({
-                      .instance_name  = query_label.value_or("unnamed_query"),
-                      .query_group_id = quent::query_group::QueryGroupId(
-                        telemetry_context_->query_group_id_for(session_label)),
-                    })
-                    .into_dynamic())
+    query_handle_([&] {
+      duckdb::Value gateway;
+      std::optional<quent::Uuid> gateway_uuid;
+      std::optional<uint64_t> distributed_query_id;
+      if (context.TryGetCurrentSetting(telemetry::gateway_uuid_setting, gateway) &&
+          !gateway.IsNull()) {
+        auto const id           = duckdb::UUID::ToUHugeint(duckdb::HugeIntValue::Get(gateway));
+        gateway_uuid            = quent::Uuid{.high_bits = id.upper, .low_bits = id.lower};
+        auto const query_number = duckdb::query_operator_options(context)->distributed_query_id;
+        if (query_number != 0) { distributed_query_id = query_number; }
+      }
+      telemetry_context_->join_gateway(gateway_uuid);
+
+      auto observer = telemetry_context_->context().query_observer();
+      return observer->handle()
+        .init({
+          .instance_name        = query_label.value_or("unnamed_query"),
+          .query_group_id       = telemetry_context_->query_group_id_for(session_label),
+          .distributed_query_id = distributed_query_id,
+        })
+        .into_dynamic();
+    }())
 {
 }
 

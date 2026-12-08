@@ -25,6 +25,8 @@
 
 #include <unistd.h>
 
+#include <array>
+#include <cstdlib>
 #include <format>
 #include <memory>
 #include <optional>
@@ -37,12 +39,15 @@ namespace sirius::telemetry {
 
 quent::Context make_quent_context(const sirius::telemetry_config& config)
 {
-  detail::configure_nvtx_injection(config.enable_quent && config.enable_nvtx,
-                                   config.nvtx_injection_lib);
+  auto const* collector    = std::getenv("SIRIUS_TELEMETRY_COLLECTOR");
+  auto const use_collector = collector && *collector;
+  auto const capture_nvtx  = config.enable_quent && config.enable_nvtx && !use_collector;
+  detail::configure_nvtx_injection(capture_nvtx, config.nvtx_injection_lib);
   if (not config.enable_quent) { return quent::Context::none(); }
 
-  const auto capture =
-    config.enable_nvtx ? quent::NvtxCapture::Enabled : quent::NvtxCapture::Disabled;
+  // The Sirius collector accepts schema events. NVTX capture uses the file exporter.
+  if (use_collector) { return quent::Context::collector(collector); }
+  const auto capture = capture_nvtx ? quent::NvtxCapture::Enabled : quent::NvtxCapture::Disabled;
   return quent::Context::ndjson(config.output_directory, capture);
 }
 
@@ -66,10 +71,12 @@ telemetry_context::telemetry_context(quent::Context&& context,
     shared_thread_group_handle_(context_.thread_group_observer()->handle())
 {
   engine_handle_.init({.label = config.engine_name});
+  std::array<char, HOST_NAME_MAX + 1> hostname{};
+  auto const has_hostname = gethostname(hostname.data(), hostname.size()) == 0;
   worker_handle_.init({
     .parent_engine_id = engine_handle_.id(),
     .process_id       = std::format("{}", getpid()),
-    .tag              = "worker",
+    .tag              = has_hostname ? std::string(hostname.data()) : "worker",
   });
 
   // One session-scoped query group under this engine; every query in this context is reported
@@ -133,6 +140,35 @@ telemetry_context::telemetry_context(quent::Context&& context,
   SIRIUS_LOG_INFO("Telemetry context initialized (engine={}, {} GPU device group(s))",
                   config.engine_name,
                   gpu_group_ids_.size());
+}
+
+void telemetry_context::join_gateway(std::optional<quent::Uuid> gateway_uuid) const
+{
+  const std::lock_guard lock(gateway_mutex_);
+
+  if (gateway_state_ == gateway_state::attached) {
+    if (gateway_uuid && *gateway_uuid != *gateway_uuid_) {
+      // A worker is only ever attached to one gateway process; subsequent gateway
+      // processes spawn their own workers. Warn for cases when this contract is
+      // not upheld.
+      SIRIUS_LOG_WARN("Telemetry stays attached to gateway {}; ignoring gateway {}",
+                      quent::to_string(*gateway_uuid_),
+                      quent::to_string(*gateway_uuid));
+    }
+    return;
+  }
+  if (gateway_state_ == gateway_state::standalone && !gateway_uuid) { return; }
+
+  // A worker can run startup SQL before it joins its gateway.
+  auto observer = context_.gateway_observer();
+  auto gateway =
+    gateway_uuid ? observer->handle(quent::gateway::GatewayId{*gateway_uuid}) : observer->handle();
+  gateway.init(
+    {.label = gateway_uuid ? "gateway " + quent::to_string(*gateway_uuid) : "standalone"});
+  auto engine = context_.engine_observer()->handle(engine_handle_.id());
+  engine.gateway_joined({.gateway_id = gateway.id()});
+  gateway_state_ = gateway_uuid ? gateway_state::attached : gateway_state::standalone;
+  gateway_uuid_  = gateway_uuid;
 }
 
 const quent::query_group::QueryGroupId telemetry_context::query_group_id_for(

@@ -115,7 +115,7 @@ struct log_entry {
 /// Every statement, and every start, stop and restart, takes the one turn in arrival order.
 class gateway_state {
  public:
-  explicit gateway_state(duckdb::DatabaseInstance& db) : db_(db) {}
+  explicit gateway_state(duckdb::DatabaseInstance& db);
 
   /// Starts the workers afresh. Without @p replay_saved, clears the DDL log and, once the workers
   /// run, deletes the saved one; with it, keeps the log and replays it as recover_locked does.
@@ -270,6 +270,7 @@ class gateway_state {
   /// sirius_gateway_start or sirius_gateway_stop clears it.
   bool auto_start_ = true;
   std::string reason_;
+  const std::string telemetry_uuid_;
   uint64_t query_id_         = 0;
   uint64_t running_query_id_ = 0;
   std::vector<log_entry> ddl_log_;

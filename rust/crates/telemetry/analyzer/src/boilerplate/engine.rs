@@ -14,42 +14,60 @@ impl EntityEventAccumulator for EngineAccumulator {
     fn push(&mut self, event: Self::Payload) {
         match event {
             schema::EngineEvent::Init { label } => self.instance_name = label,
+            schema::EngineEvent::GatewayJoined { .. } => {}
         }
     }
 }
 
 #[derive(Debug)]
-pub struct Engine(AnalyzedEntity<EngineAccumulator>);
+pub struct Engine {
+    entity: AnalyzedEntity<EngineAccumulator>,
+    capture_start: TimeUnixNanoSec,
+    capture_end: TimeUnixNanoSec,
+}
 
 impl Engine {
     pub(crate) fn try_from_event(event: Event<schema::EngineEvent>) -> AnalyzerResult<Self> {
-        Ok(Self(AnalyzedEntity::try_from_event(event)?))
+        let timestamp = event.timestamp;
+        Ok(Self {
+            entity: AnalyzedEntity::try_from_event(event)?,
+            capture_start: timestamp,
+            capture_end: timestamp,
+        })
     }
 
     pub(crate) fn push(&mut self, event: Event<schema::EngineEvent>) -> AnalyzerResult<()> {
-        self.0.push(event)
+        let timestamp = event.timestamp;
+        self.entity.push(event)?;
+        self.include_time_range(timestamp, timestamp);
+        Ok(())
+    }
+
+    pub(crate) fn include_time_range(&mut self, start: TimeUnixNanoSec, end: TimeUnixNanoSec) {
+        self.capture_start = self.capture_start.min(start);
+        self.capture_end = self.capture_end.max(end);
     }
 
     pub(crate) fn data(&self) -> &EngineAccumulator {
-        self.0.accumulator()
+        self.entity.accumulator()
     }
 }
 
 impl Entity for Engine {
     fn id(&self) -> Uuid {
-        self.0.id()
+        self.entity.id()
     }
 
     fn type_name(&self) -> &str {
-        self.0.type_name()
+        self.entity.type_name()
     }
 
     fn earliest_timestamp(&self) -> TimeUnixNanoSec {
-        self.0.earliest_timestamp()
+        self.capture_start
     }
 
     fn latest_timestamp(&self) -> TimeUnixNanoSec {
-        self.0.latest_timestamp()
+        self.capture_end
     }
 }
 
