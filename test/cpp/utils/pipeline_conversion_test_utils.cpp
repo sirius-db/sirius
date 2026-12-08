@@ -344,7 +344,7 @@ void with_initialized_streaming_fragment(
     // destroy the sink with the engine, leaving nothing to pull from afterwards.
     engine.initialize_internal(*sink);
     consume(engine, *sink);
-    window.finish();
+    std::move(window).finish();
 
     con.Rollback();
   } catch (...) {

@@ -370,7 +370,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     CHECK(injections->hold_footer_index == 2);
     CHECK(injections->hold_published_batch);
     CHECK(window.injections() == injections);
-    window.finish();
+    std::move(window).finish();
   }
   CHECK(state->get_transparent_execution_stats().setting_lookups_per_attempt ==
         before.setting_lookups_per_attempt + 10);
@@ -379,7 +379,7 @@ TEST_CASE_METHOD(sirius::test::GpuExecutionFixture,
     CHECK(window.injections()->gpu_task_retry_limit == 9);
     CHECK(window.injections()->gpu_task_retry_backoff_ms == 9);
     CHECK(window.injections()->hold_footer_index == 9);
-    window.finish();
+    std::move(window).finish();
   }
   CHECK(state->get_transparent_execution_stats().setting_lookups_per_attempt ==
         before.setting_lookups_per_attempt + 20);
@@ -572,7 +572,7 @@ TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
                       initial_error ? "original query failure" : "reader close failed");
     if (mode == outcome::error_then_unwind)
       throw classified_execution_error(late_failure_cause::gpu_error, "original query failure");
-    window.finish();
+    std::move(window).finish();
   } catch (classified_execution_error const& error) {
     failed = true;
     CHECK(initial_error);
@@ -595,6 +595,6 @@ TEST_CASE("Reader cleanup outcome controls window replay and runtime reuse",
       duckdb::SiriusRuntimeUnavailableException);
   } else {
     duckdb::SiriusContext::StandaloneQueryScope next(*state, *con->context, "after_read_error");
-    CHECK_NOTHROW(next.finish());
+    CHECK_NOTHROW(std::move(next).finish());
   }
 }

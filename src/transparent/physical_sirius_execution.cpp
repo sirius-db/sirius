@@ -288,7 +288,6 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
     late_failure_trace failure_trace;
     bool non_rollbackable_state = false;
     std::shared_ptr<op::scan::test_injections const> injections;
-    auto lease_release = duckdb::SiriusContext::StandaloneQueryScope::lease_release_result{};
     // The execution window: begin mutations and slot acquire in one scope on
     // this thread; finished (mandatory cleanup and release) below, before the
     // first Fetch exposes the result, so an abandoned result holds nothing.
@@ -504,23 +503,18 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
     // exception escaping the try above is handled by the window's destructor
     // backstop instead.
     if (window) {
-      injections = window->injections();
-      failure    = window->failure();
-      if (gpu_failed) failure_trace.cause = failure.cause;
+      injections             = window->injections();
       non_rollbackable_state = window->non_rollbackable_state();
       if (gpu_failed && state.sirius_context)
-        state.sirius_context->record_late_failure(failure.cause);
-      window->finish();
-      lease_release = window->lease_release();
+        state.sirius_context->record_late_failure(window->failure().cause);
+      failure = std::move(*window).finish().failure();
       window.reset();
+    } else if (gpu_failed && state.sirius_context) {
+      state.sirius_context->record_late_failure(failure.cause);
     }
 
     if (gpu_failed) {
-      failure_trace.cause = failure.cause;
-      if (lease_release.state ==
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered &&
-          state.sirius_context)
-        state.sirius_context->record_late_failure(failure.cause);
+      failure_trace.cause       = failure.cause;
       const std::string gpu_msg = gpu_error.RawMessage();
       sirius::log::log_noexcept(
         [&] { SIRIUS_LOG_ERROR("Transparent GPU execution error: {}", gpu_msg); });
@@ -573,17 +567,7 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         throw duckdb::ExecutorException(error.what());
       }
 
-      if (state.sirius_context) {
-        state.sirius_context->before_cpu_replay_for_testing(context.client);
-      }
-      if (lease_release.state !=
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::released &&
-          lease_release.state !=
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered) {
-        if (state.sirius_context) { state.sirius_context->record_lease_held_at_replay(); }
-        throw duckdb::ExecutorException(
-          "Sirius CPU replay refused because checkpoint-lease cleanup did not complete");
-      }
+      if (state.sirius_context) { state.sirius_context->before_cpu_replay(context.client); }
 
       D_ASSERT(!result && !state.finished);
       const bool read_only      = injections && injections->override_read_only

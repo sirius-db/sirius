@@ -380,7 +380,7 @@ TEST_CASE_METHOD(fragment_fixture,
         rows = result->RowCount();
       },
       window.query_id());
-    window.finish();
+    std::move(window).finish();
     return rows;
   };
 
@@ -416,7 +416,7 @@ TEST_CASE_METHOD(fragment_fixture,
       CHECK(registry.get_spill_order(window.query_id()) != nullptr);
     },
     window.query_id());
-  window.finish();
+  std::move(window).finish();
 }
 
 // ============================================================================
@@ -1490,7 +1490,7 @@ TEST_CASE_METHOD(fragment_fixture,
   // Engine destruction and the execution window can both retire the same query.
   REQUIRE_NOTHROW(runtime->retire_query_work(query_id, retirement::cancelled));
   CHECK_FALSE(retained.expired());
-  window.finish();
+  std::move(window).finish();
   CHECK(retained.expired());
   CHECK(runtime->get_data_repository_manager(query_id) == nullptr);
   REQUIRE_NOTHROW(runtime->retire_query_work(query_id, retirement::cancelled));

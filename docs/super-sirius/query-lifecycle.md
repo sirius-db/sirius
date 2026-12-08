@@ -8,12 +8,15 @@ work can be published or resources borrowed. Unknown IDs refuse both operations.
 An internal synchronous caller can open one query on an initialized runtime.
 
 ```cpp
-duckdb::SiriusContext::ExecutionWindow window(runtime, "fragment", interrupted);
-// Submit work using window.query_id().
-window.finish();
+auto permit = duckdb::SiriusContext::AdmittedQuery::acquire(runtime, interrupted);
+auto active = std::move(permit).open("fragment");
+// Submit work using active.query_id().
+auto retired = std::move(active).finish();
+auto keys_released = retired.lease_release().keys_released;
 ```
 
-Each window acquires one query admission permit. With a single slot, a downstream fragment
+Admission reserves a slot. The move-only permit can be handed to the execution owner or
+dropped unused. Opening consumes it and registers one independently admitted query. With a single slot, a downstream fragment
 waiting for an upstream fragment can hold the only permit the upstream fragment needs to
 start. Fragments that depend on each other need a group admission permit shared by all
 members. Use this standalone window for independent executions.
@@ -24,12 +27,14 @@ workers can poll it concurrently. Its captures must stay valid through retiremen
 must be thread-safe, nonblocking and nonthrowing. Internal cancellation currently raises
 `duckdb::InterruptException`.
 
-Opening creates the query's completion handler, enqueue
-gate, repositories and task-creator entry. A failed open rolls back the registrations for that
-ID. Explicit finish retires work, checks mandatory cleanup and releases the permit. Completion
-remains discoverable until window destruction. An unfinished window performs backstop cleanup
-during unwinding. DuckDB's `StandaloneQueryScope` supplies the connection association, options,
-checkpoint guard and interruption check to this same lifecycle.
+Opening creates the query's completion handler, enqueue gate, repositories and task-creator
+entry. A failed open rolls back the registrations for that
+ID. Finishing consumes the active query, retires work, removes the completion registration,
+and releases the permit. The retired value holds the failure classification and released-key
+count independently of the runtime. A cleanup exception produces no retired value and marks
+the runtime unavailable. Dropping an active query runs the mandatory cleanup backstop.
+DuckDB's `StandaloneQueryScope` supplies the connection association, options, checkpoint guard
+and interruption check to this same lifecycle.
 
 ## Ownership and handles
 

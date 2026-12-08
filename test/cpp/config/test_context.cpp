@@ -67,6 +67,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -2928,18 +2929,74 @@ TEST_CASE("failed initialization releases a newly installed converter registry",
   REQUIRE_NOTHROW(engine.initialize(sirius::parsed_sirius_config::from_node(root)));
 }
 
+namespace {
+template <typename T>
+concept HasQueryId = requires(T& value) { value.query_id(); };
+template <typename T>
+concept HasReleaseOutcome = requires(T& value) { value.lease_release(); };
+template <typename T>
+concept CanReportFailure =
+  requires(T& value, std::exception_ptr error) { value.report_failure(error); };
+template <typename T>
+concept CanFinish = requires(T&& value) { std::forward<T>(value).finish(); };
+template <typename T>
+concept CanOpen = requires(T&& value) { std::forward<T>(value).open("fragment"); };
+
+using runtime_type = duckdb::SiriusContext;
+static_assert(CanOpen<runtime_type::AdmittedQuery> && !CanOpen<runtime_type::AdmittedQuery&>);
+static_assert(!HasQueryId<runtime_type::AdmittedQuery>);
+static_assert(CanFinish<runtime_type::ActiveQuery> && !CanFinish<runtime_type::ActiveQuery&>);
+static_assert(HasQueryId<runtime_type::ActiveQuery> && CanReportFailure<runtime_type::ActiveQuery>);
+static_assert(!HasReleaseOutcome<runtime_type::ActiveQuery>);
+static_assert(HasReleaseOutcome<runtime_type::RetiredQuery> &&
+              !HasQueryId<runtime_type::RetiredQuery>);
+static_assert(!CanReportFailure<runtime_type::RetiredQuery> &&
+              !CanFinish<runtime_type::RetiredQuery>);
+}  // namespace
+
+TEST_CASE("Admission can be abandoned or handed to another execution owner",
+          "[sirius][query_lifecycle][native_window][isolated_context]")
+{
+  using admission = duckdb::SiriusContext::AdmittedQuery;
+  std::optional<duckdb::SiriusContext::RetiredQuery> retired;
+  {
+    duckdb::SiriusContext runtime;
+    runtime.initialize(sirius::parsed_sirius_config::from_file(config_fixture("minimal.yaml")));
+    {
+      auto unused = admission::acquire(runtime);
+      CHECK(runtime.admission_counts().active_queries == 1);
+      CHECK(runtime.get_query_lifecycle_registry().size() == 0);
+    }
+    CHECK(runtime.admission_counts().active_queries == 0);
+    std::atomic<bool> cancelled{false};
+    auto pending = admission::acquire(runtime, [&] { return cancelled.load(); });
+    cancelled    = true;
+    REQUIRE_THROWS_AS(std::move(pending).open("cancelled before open"), duckdb::InterruptException);
+    CHECK(runtime.admission_counts().active_queries == 0);
+    CHECK(runtime.get_query_lifecycle_registry().size() == 0);
+
+    auto active = std::async(std::launch::async, [permit = admission::acquire(runtime)]() mutable {
+                    return std::move(permit).open("transferred");
+                  }).get();
+    active.report_failure(std::make_exception_ptr(std::runtime_error("query failure")));
+    retired.emplace(std::move(active).finish());
+    CHECK(runtime.admission_counts().active_queries == 0);
+  }
+  CHECK(retired->lease_release().keys_released == 0);
+  CHECK(retired->failure().detail == "query failure");
+}
+
 TEST_CASE("Native execution windows retire and recover on one runtime without a connection",
           "[sirius][query_lifecycle][native_window][isolated_context]")
 {
-  using window = duckdb::SiriusContext::ExecutionWindow;
+  using admission = duckdb::SiriusContext::AdmittedQuery;
   duckdb::SiriusContext runtime;
   bool polled = false;
-  REQUIRE_THROWS_WITH(window(runtime,
-                             "uninitialized",
-                             [&] {
-                               polled = true;
-                               return true;
-                             }),
+  REQUIRE_THROWS_WITH(admission::acquire(runtime,
+                                         [&] {
+                                           polled = true;
+                                           return true;
+                                         }),
                       Catch::Matchers::ContainsSubstring("not initialized"));
   CHECK_FALSE(polled);
   CHECK(runtime.admission_counts().queued_queries == 0);
@@ -2953,7 +3010,7 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
     failed_id = id;
     throw std::runtime_error("partial native begin");
   };
-  REQUIRE_THROWS_WITH(window(runtime, "partial"),
+  REQUIRE_THROWS_WITH(admission::acquire(runtime).open("partial"),
                       Catch::Matchers::ContainsSubstring("partial native begin"));
   REQUIRE(failed_id.has_value());
   CHECK_FALSE(registry.accepts_work(*failed_id));
@@ -2962,30 +3019,32 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
   CHECK(runtime.admission_counts().active_queries == 0);
   runtime.window_repository_hook_for_testing = {};
 
-  REQUIRE_THROWS_AS(window(runtime, "cancelled", [] { return true; }), duckdb::InterruptException);
+  REQUIRE_THROWS_AS(admission::acquire(runtime, [] { return true; }), duckdb::InterruptException);
   std::optional<sirius::query_id_t> first_id;
   {
-    window first(runtime, "first");
-    first_id = first.query_id();
+    auto permit = admission::acquire(runtime);
+    CHECK(registry.size() == 0);
+    auto first = std::move(permit).open("first");
+    first_id   = first.query_id();
     CHECK(registry.accepts_work(*first_id));
     REQUIRE(runtime.get_data_repository_manager(*first_id));
     auto completion = runtime.window_completion(*first_id);
     REQUIRE(completion);
-    first.finish();
-    CHECK(first.lease_release().state == window::lease_release_state::released);
+    auto retired = std::move(first).finish();
+    CHECK(retired.lease_release().keys_released == 0);
     CHECK_FALSE(runtime.get_data_repository_manager(*first_id));
     CHECK_FALSE(registry.accepts_work(*first_id));
-    CHECK(runtime.window_completion(*first_id) == completion);
+    CHECK_FALSE(runtime.window_completion(*first_id));
     REQUIRE(runtime.admission_counts().active_queries == 0);
     std::optional<sirius::query_id_t> second_id;
     {
       std::atomic<unsigned> interrupt_polls{0};
-      window second(runtime, "second", [&] {
-        ++interrupt_polls;
-        return false;
-      });
-      second_id = second.query_id();
-      REQUIRE(second.query_id() != first.query_id());
+      auto second = admission::acquire(runtime, [&] {
+                      ++interrupt_polls;
+                      return false;
+                    }).open("second");
+      second_id   = second.query_id();
+      REQUIRE(second.query_id() != *first_id);
       CHECK(runtime.window_completion(second.query_id()) != completion);
       // Drive an already-closed input to EOS with no connection or DuckDB result collector.
       duckdb::vector<sirius::logical_type> schema{
@@ -3016,17 +3075,17 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
     CHECK_FALSE(runtime.window_completion(*second_id));
     CHECK_FALSE(registry.state(*second_id).has_value());
     CHECK(runtime.admission_counts().active_queries == 0);
-    first.finish();
+    CHECK_THROWS_AS(std::move(first).finish(), std::logic_error);
   }
   CHECK_FALSE(runtime.window_completion(*first_id));
 
   // Flip health after admission's health check, before the window registers any resources.
-  REQUIRE_THROWS_AS(window(runtime,
-                           "unavailable",
-                           [&] {
-                             runtime.mark_runtime_unavailable();
-                             return false;
-                           }),
+  REQUIRE_THROWS_AS(admission::acquire(runtime,
+                                       [&] {
+                                         runtime.mark_runtime_unavailable();
+                                         return false;
+                                       })
+                      .open("unavailable"),
                     duckdb::SiriusRuntimeUnavailableException);
   CHECK(runtime.admission_counts().active_queries == 0);
   CHECK(registry.size() == 0);
@@ -3035,15 +3094,16 @@ TEST_CASE("Native execution windows retire and recover on one runtime without a 
 TEST_CASE("Interrupt a queued native window while its predecessor still holds admission",
           "[sirius][query_lifecycle][native_window][isolated_context]")
 {
-  using window = duckdb::SiriusContext::ExecutionWindow;
+  using admission = duckdb::SiriusContext::AdmittedQuery;
   duckdb::SiriusContext runtime;
   runtime.initialize(sirius::parsed_sirius_config::from_file(config_fixture("minimal.yaml")));
-  window holder(runtime, "holder");
+  auto holder = admission::acquire(runtime).open("holder");
   // Hold the only permit until the waiter observes cancellation. Release it even on timeout.
   using namespace std::chrono_literals;
   std::atomic<bool> stop{false};
-  auto waiter   = std::async(std::launch::async,
-                           [&] { window queued(runtime, "queued", [&] { return stop.load(); }); });
+  auto waiter   = std::async(std::launch::async, [&] {
+    auto queued = admission::acquire(runtime, [&] { return stop.load(); });
+  });
   auto deadline = std::chrono::steady_clock::now() + 5s;
   while (runtime.admission_counts().queued_queries == 0 &&
          std::chrono::steady_clock::now() < deadline) {
@@ -3053,11 +3113,11 @@ TEST_CASE("Interrupt a queued native window while its predecessor still holds ad
   stop.store(true);
   CHECK(waiter.wait_for(5s) == std::future_status::ready);
   CHECK(runtime.admission_counts().active_queries == 1);
-  holder.finish();
+  std::move(holder).finish();
   CHECK_THROWS_AS(waiter.get(), duckdb::InterruptException);
   CHECK(runtime.admission_counts().queued_queries == 0);
-  window next(runtime, "next");
-  next.finish();
+  auto next = admission::acquire(runtime).open("next");
+  std::move(next).finish();
   CHECK(runtime.admission_counts().active_queries == 0);
 }
 

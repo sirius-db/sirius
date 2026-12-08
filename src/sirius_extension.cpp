@@ -596,7 +596,6 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
     sirius::transparent::late_failure_trace failure_trace;
     bool non_rollbackable_state = false;
     std::shared_ptr<sirius::op::scan::test_injections const> injections;
-    auto lease_release = duckdb::SiriusContext::StandaloneQueryScope::lease_release_result{};
 
     // The execution window: fresh plan extraction, Sirius physical plan
     // generation, execution and mandatory cleanup all happen inside one scope
@@ -657,23 +656,18 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
       // exit may skip it; a non-std exception is handled by the window's
       // destructor backstop.
       if (window) {
-        injections = window->injections();
-        failure    = window->failure();
-        if (gpu_failed) failure_trace.cause = failure.cause;
+        injections             = window->injections();
         non_rollbackable_state = window->non_rollbackable_state();
-        if (gpu_failed && sirius_ctx) sirius_ctx->record_late_failure(failure.cause);
-        window->finish();
-        lease_release = window->lease_release();
+        if (gpu_failed && sirius_ctx) sirius_ctx->record_late_failure(window->failure().cause);
+        failure = std::move(*window).finish().failure();
         window.reset();
+      } else if (gpu_failed && sirius_ctx) {
+        sirius_ctx->record_late_failure(failure.cause);
       }
     }
 
     if (gpu_failed) {
       failure_trace.cause = failure.cause;
-      if (lease_release.state ==
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered &&
-          sirius_ctx)
-        sirius_ctx->record_late_failure(failure.cause);
       // Cancellation is never a fallback candidate; a pre-existing-unavailable
       // error on an S3 query keeps its stable typed message (no CPU fallback
       // exists for S3, so the S3 rewrite inside the fallback helper must not
@@ -695,15 +689,7 @@ void SiriusRegistration::GPUExecutionFunction(ClientContext& context,
       // Check the bound sources before entering CPU replay. The helper below
       // retains its existing SQL-text check as an additional S3 signal.
       sirius::transparent::require_cpu_replay(data.source_policy, "", gpu_error.RawMessage());
-      if (sirius_ctx) { sirius_ctx->before_cpu_replay_for_testing(context); }
-      if (lease_release.state !=
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::released &&
-          lease_release.state !=
-            duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::not_entered) {
-        if (sirius_ctx) { sirius_ctx->record_lease_held_at_replay(); }
-        throw std::runtime_error(
-          "SiriusExecuteQuery error: checkpoint-lease cleanup did not complete before CPU replay");
-      }
+      if (sirius_ctx) { sirius_ctx->before_cpu_replay(context); }
       // The retained helper also vetoes S3 mentioned only in SQL text (for example
       // an unused CTE omitted from the bound plan). Count replay only after this
       // final source guard; keep its existing position after the lease check.
@@ -1213,6 +1199,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
   // windows.
   duckdb::SiriusContext::StandaloneQueryScope window(
     *sirius_ctx, context, "pin_table", sirius::exec::query_admission::access::maintenance);
+  auto const query_id = window.query_id();
   try {
     // The read is driven by sirius::materialize_all_batches (pin_table.cpp), which
     // round-robins the materialized batches across GPU memory spaces. Host pins continue
@@ -1306,7 +1293,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
         throw InvalidInputException("pin_table: DuckDB-native pins require a single-file database");
       }
       ingestible = sirius::op::scan::make_ingestible(std::move(info));
-      scan_mgr.acquire_checkpoint_key(window.query_id(), attached_database);
+      scan_mgr.acquire_checkpoint_key(query_id, attached_database);
       ingestible->ensure_metadata_prepared();
       sirius_ctx->observe_native_checkpoint_for_testing(
         context,
@@ -1355,7 +1342,7 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
       // through it.
       if (data.args.tier == "parquet") {
         scan_mgr.pin_parquet_ranges(data.args.name, file_paths, data.args.cols);
-        window.finish();
+        std::move(window).finish();
         output.data[0].Append(Value::BOOLEAN(true));
         output.CheckCardinality(1);
         data.finished = true;
@@ -1655,10 +1642,10 @@ void SiriusRegistration::PinTableFunction(ClientContext& context,
     output.data[0].Append(Value::BOOLEAN(true));
     output.CheckCardinality(1);
     data.finished = true;
-    window.finish();
+    std::move(window).finish();
   } catch (...) {
     auto error = std::current_exception();
-    sirius_ctx->get_query_lifecycle_registry().report_failure(error, window.query_id());
+    sirius_ctx->get_query_lifecycle_registry().report_failure(error, query_id);
     throw;
   }
 }

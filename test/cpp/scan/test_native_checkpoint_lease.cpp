@@ -330,11 +330,9 @@ TEST_CASE(kUnavailableChildCase, "[.][scan][native][checkpoint][integration]")
         context->get_scan_manager().acquire_checkpoint_key(window.query_id(),
                                                            table.GetStorage().GetAttached());
         CHECK_THROWS_WITH(
-          window.finish(),
+          std::move(window).finish(),
           Catch::Matchers::ContainsSubstring("injected checkpoint cleanup failure"));
-        CHECK(window.lease_release().state ==
-              duckdb::SiriusContext::StandaloneQueryScope::lease_release_state::cleanup_failed);
-        CHECK(window.lease_release().keys_released == 0);
+        CHECK(context->admission_counts().active_queries == 0);
       }
       CHECK(context->get_scan_manager().checkpoint_key_count() == 1);
     } else {
@@ -1104,7 +1102,7 @@ TEST_CASE("internal metadata queries cannot escape their read-only transaction",
     REQUIRE(selected);
     REQUIRE_FALSE(selected->HasError());
     CHECK(selected->Collection().GetValue(0, 0).ToString() == "300000");
-    window.finish();
+    std::move(window).finish();
   }
   query_ok(*con, "ROLLBACK");
 }
@@ -1237,7 +1235,7 @@ TEST_CASE("native and Iceberg planning completes under a waiting forced checkpoi
     CHECK(after.iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 1);
     CHECK(checkpoint.wait_for(0ms) == std::future_status::timeout);
     plan.reset();
-    window.finish();
+    std::move(window).finish();
   }
   REQUIRE(checkpoint.wait_for(5s) == std::future_status::ready);
   CHECK(checkpoint.get().empty());
@@ -1302,7 +1300,7 @@ TEST_CASE("Internal write start rejects the owning window checkpoint key",
     CHECK(diagnostic.find(std::to_string(sirius::value_of(window.query_id()))) !=
           std::string::npos);
   }
-  window.finish();
+  std::move(window).finish();
   CHECK(fixture.context->get_scan_manager().checkpoint_key_count() == 0);
   REQUIRE_NOTHROW(duckdb::SiriusContext::open_internal_connection(outer));
 }
@@ -1327,7 +1325,7 @@ TEST_CASE("Internal read-only helper works while its window holds a checkpoint k
       duckdb::InvalidInputException);
   }
   CHECK(fixture.context->get_scan_manager().checkpoint_key_count(window.query_id()) == 1);
-  window.finish();
+  CHECK(std::move(window).finish().lease_release().keys_released == 1);
   CHECK(fixture.context->get_scan_manager().checkpoint_key_count() == 0);
 }
 
@@ -1346,7 +1344,7 @@ TEST_CASE("Internal guard allows a database without this window checkpoint key",
   CHECK(internal.context->transaction.HasActiveTransaction());
   CHECK(duckdb::MetaTransaction::Get(*internal.context).TryGetTransaction(*unkeyed));
   query_ok(internal, "ROLLBACK");
-  window.finish();
+  std::move(window).finish();
   REQUIRE_NOTHROW(start_guarded_write_transaction(outer, internal, *fixture.database));
   query_ok(internal, "ROLLBACK");
 }
@@ -1366,7 +1364,7 @@ TEST_CASE("Internal guard does not borrow another connection window key",
   duckdb::SiriusContext::InternalQueryGuard guard(*internal.context);
   REQUIRE_NOTHROW(start_guarded_write_transaction(*other.context, internal, *fixture.database));
   query_ok(internal, "ROLLBACK");
-  window.finish();
+  std::move(window).finish();
 }
 
 TEST_CASE("Internal guard consults only the owning query key record",
@@ -1389,7 +1387,7 @@ TEST_CASE("Internal guard consults only the owning query key record",
   duckdb::SiriusContext::InternalQueryGuard guard(*internal.context);
   REQUIRE_NOTHROW(start_guarded_write_transaction(outer, internal, *fixture.database));
   query_ok(internal, "ROLLBACK");
-  window.finish();
+  std::move(window).finish();
   CHECK(manager.checkpoint_key_count(other_query) == 1);
 }
 
@@ -1424,6 +1422,6 @@ TEST_CASE("Component write probe without a key never exposes a writable helper",
   } catch (duckdb::InvalidInputException const& error) {
     CHECK(std::string(error.what()).find("read-write probe completed") != std::string::npos);
   }
-  window.finish();
+  std::move(window).finish();
   query_ok(*fixture.con, "SELECT * FROM internal_guard_t");
 }
