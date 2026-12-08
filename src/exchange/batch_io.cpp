@@ -136,7 +136,8 @@ outgoing_batch::outgoing_batch(std::shared_ptr<cucascade::data_batch> batch,
 }
 
 std::optional<outgoing_batch> outgoing_batch::make(std::shared_ptr<cucascade::data_batch> batch,
-                                                   ::cuda::stream_ref stream)
+                                                   ::cuda::stream_ref stream,
+                                                   absl::FunctionRef<bool()> should_prepare)
 {
   auto read_only = batch->to_read_only();
   if (read_only.get_current_tier() != Tier::GPU) {
@@ -147,6 +148,7 @@ std::optional<outgoing_batch> outgoing_batch::make(std::shared_ptr<cucascade::da
   if (view.num_columns() == 0) {
     throw sirius::invalid_input_exception("exchange cannot send a batch with no columns");
   }
+  if (!should_prepare()) { return std::nullopt; }
   // With a writer event @p stream waits for it. Without one the writer is unknown, and this
   // thread waits for the whole device.
   read_only.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);

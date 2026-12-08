@@ -25,6 +25,7 @@
 
 #include <cuda/stream_ref>
 
+#include <absl/functional/function_ref.h>
 #include <cucascade/data/data_batch.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
@@ -52,11 +53,14 @@ class outgoing_batch {
   /// Describes the GPU batch. For a sliced table, waits for its copy on @p stream to finish
   /// while the original backing storage is still held.
   /// Copies enqueued later on @p stream are ordered after the batch's writer.
-  /// @return nullopt for a batch with no rows.
+  /// Calls @p should_prepare for a nonempty batch before waiting for its writer or planning copies.
+  /// @return nullopt for a batch with no rows or when @p should_prepare returns false.
   /// @throws sirius::invalid_input_exception when the batch is not on the GPU, or has a column
   ///         neither fixed-width nor STRING.
   [[nodiscard]] static std::optional<outgoing_batch> make(
-    std::shared_ptr<cucascade::data_batch> batch, ::cuda::stream_ref stream);
+    std::shared_ptr<cucascade::data_batch> batch,
+    ::cuda::stream_ref stream,
+    absl::FunctionRef<bool()> should_prepare = [] { return true; });
 
   [[nodiscard]] batch_header const& header() const noexcept { return _header; }
   [[nodiscard]] std::uint64_t stream_bytes() const noexcept { return _header.stream_bytes; }

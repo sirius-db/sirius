@@ -36,16 +36,23 @@ class batch_positions {
     }
   }
 
-  /// Accepts a batch and returns its explicit position or its index in arrival order.
-  std::uint64_t record(std::optional<std::uint64_t> position)
+  /// Checks whether a batch could be accepted without consuming its position.
+  void check(std::optional<std::uint64_t> position) const
   {
     if ((position && _unpositioned != 0) || (!position && !_positions.empty())) {
       throw internal_exception("Cannot mix batches with and without a position");
     }
-    if (!position) { return _unpositioned++; }
-    if (!_positions.insert(*position).second) {
+    if (position && _positions.contains(*position)) {
       throw internal_exception("Duplicate batch position {}", *position);
     }
+  }
+
+  /// Accepts a batch and returns its explicit position or its index in arrival order.
+  std::uint64_t record(std::optional<std::uint64_t> position)
+  {
+    check(position);
+    if (!position) { return _unpositioned++; }
+    _positions.insert(*position);
     return *position;
   }
 

@@ -239,6 +239,10 @@ TEST_CASE("a sender's own batch numbers reach the receiver, and its end still co
     CHECK_THROWS_WITH(transports[1]->send(stream, to, extra),
                       Catch::Matchers::ContainsSubstring("with and without a position"));
   }
+  // Empty peer batches are dropped before numbering, even on an already numbered stream.
+  auto empty = gpu_batch(sample_table(0));
+  CHECK_NOTHROW(transports[1]->send(stream, 0, empty, true, numbers[1]));
+  CHECK_NOTHROW(transports[1]->send(stream, 0, empty));
   for (worker_t to = 0; to < 2; ++to) {
     transports[1]->close(stream, to);
     auto& g = *got[to];
@@ -260,13 +264,21 @@ TEST_CASE("a sender's own batch numbers reach the receiver, and its end still co
   }
 }
 
-TEST_CASE("a rejected remote send retains a slice until its preparation copy completes",
+TEST_CASE("a remote send checks the slice's position before preparation and again before enqueue",
           "[exchange][transport]")
 {
+  bool const already_sent = GENERATE(true, false);
+  CAPTURE(already_sent);
   cluster c(2, 4, 4);
   auto& sender           = *c.workers[0].t;
   stream_id const stream = 3;
-  sender.send(stream, 1, exchange_batch(0, 1, stream, 0, 100), true, 5);
+  // An unsliced fixed-width batch can claim the position while the slice's writer is gated.
+  std::vector<std::unique_ptr<cudf::column>> winning_columns;
+  winning_columns.push_back(
+    numeric_column<std::int32_t>(cudf::data_type{cudf::type_id::INT32}, {9}));
+  auto winner         = gpu_batch(std::make_unique<cudf::table>(std::move(winning_columns)));
+  auto const expected = digest(winner);
+  if (already_sent) { sender.send(stream, 1, winner, true, 5); }
 
   // Fixed-width, nonnullable data lets preparation enqueue the copy without a host readback.
   std::vector<std::unique_ptr<cudf::column>> columns;
@@ -290,22 +302,24 @@ TEST_CASE("a rejected remote send retains a slice until its preparation copy com
     sender.send(stream, 1, std::move(batch), true, 5);
   });
   started.get_future().wait();
-  auto const status = attempt.wait_for(std::chrono::milliseconds{500});
+  auto const status = already_sent ? attempt.wait_for(std::chrono::seconds{5})
+                                   : attempt.wait_for(std::chrono::milliseconds{500});
   bool const held   = !owner.expired();
+  if (!already_sent) { sender.send(stream, 1, winner, true, 5); }
   gate.open();
   CHECK_THROWS_WITH(attempt.get(),
                     Catch::Matchers::ContainsSubstring("Duplicate batch position 5"));
   REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
   CHECK_FALSE(gate.timed_out());
-  CHECK(status == std::future_status::timeout);
-  CHECK(held);
+  CHECK(status == (already_sent ? std::future_status::ready : std::future_status::timeout));
+  CHECK(held == !already_sent);
   CHECK(owner.expired());
   sender.close(stream, 1);
   auto& got = *c.workers[1].got;
   REQUIRE(got.wait_for([&] { return got.error || got.ended.contains({0, stream}); }));
   std::lock_guard lock{got.mutex};
   REQUIRE_FALSE(got.error);
-  CHECK(got.batches[{0, stream}].size() == 1);
+  CHECK(got.batches[{0, stream}] == std::vector<table_digest>{expected});
 }
 
 TEST_CASE("one credit per peer and one send frame still deliver many-frame batches",
@@ -463,7 +477,7 @@ TEST_CASE("a sender holds a batch of a query until its last frame is staged",
   REQUIRE(got.wait_for([&] { return got.ended.size() == 1; }));
 }
 
-TEST_CASE("send blocks while queued bytes exceed the cap, then delivers everything",
+TEST_CASE("valid sends wait for queue space while mixed numbering is rejected immediately",
           "[exchange][transport]")
 {
   // About 1.2 MB a batch against a 64 KiB cap: the first goes alone, the second waits for it.
@@ -473,12 +487,17 @@ TEST_CASE("send blocks while queued bytes exceed the cap, then delivers everythi
   auto first   = gpu_batch(sample_table(30'000));
   auto second  = gpu_batch(sample_table(30'001));
   std::future<void> blocked;
+  std::future<void> invalid;
   {
     auto const hold = hold_gpu();
-    sender.send(5, 1, std::move(first));
+    sender.send(5, 1, first);
     blocked = std::async(std::launch::async, [&] { sender.send(5, 1, std::move(second)); });
     CHECK(blocked.wait_for(std::chrono::milliseconds{500}) == std::future_status::timeout);
+    invalid = std::async(std::launch::async, [&] { sender.send(5, 1, first, true, 7); });
+    CHECK(invalid.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
   }
+  CHECK_THROWS_WITH(invalid.get(),
+                    Catch::Matchers::ContainsSubstring("with and without a position"));
   REQUIRE(blocked.wait_for(std::chrono::seconds{30}) == std::future_status::ready);
   blocked.get();
   sender.close(5, 1);

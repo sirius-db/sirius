@@ -113,9 +113,9 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
 
-  /// Sends each slice to its worker; an ordered gather's batch under its position, when it has
-  /// one.
-  /// @throws sirius::internal_exception on a position this sink has already sent, before sending.
+  /// Sends each slice to its worker. An ordered gather forwards each batch's optional position
+  /// to the transport, which rejects repeated positions or mixed numbering on that stream to
+  /// that worker.
   void sink(const operator_data& input_data, ::cuda::stream_ref stream) override;
 
   /// An empty table shaped like the batches this sink's input produced, or null before the first

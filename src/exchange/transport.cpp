@@ -663,7 +663,15 @@ void transport::send(stream_id stream,
   // frame the engine has staged. The event orders staging after the producer's writes even
   // when planning an unsliced fixed-width batch returns without waiting.
   ::cuda::stream_ref const plan_stream{e.gpu.acquire_stream()};
-  auto out = outgoing_batch::make(std::move(batch), plan_stream);
+  auto const query = query_of(stream);
+  auto out         = outgoing_batch::make(std::move(batch), plan_stream, [&] {
+    std::lock_guard lock{_mutex};
+    if (_error) { std::rethrow_exception(_error); }
+    if (_stop || _cancelled.contains(query)) { return false; }
+    auto const& streams = e.sent[to];
+    if (auto it = streams.find(stream); it != streams.end()) { it->second.check(number); }
+    return true;
+  });
   if (!out) { return; }
   cudaEvent_t planned{};
   RMM_CUDA_TRY(cudaEventCreateWithFlags(&planned, cudaEventDisableTiming));
@@ -673,7 +681,6 @@ void transport::send(stream_id stream,
   auto const bytes = out->stream_bytes();
   auto owned       = std::make_unique<outgoing_batch>(std::move(*out));
   // Counted before the deleter can run, on any path that drops the batch.
-  auto const query = query_of(stream);
   {
     std::lock_guard lock{_mutex};
     ++_held[query];
@@ -695,7 +702,8 @@ void transport::send(stream_id stream,
   if (_stop || _cancelled.contains(query)) { return; }
   auto& positions = e.sent[to][stream];
   auto& queue     = e.queues[to];
-  // Reserve the slot before consuming the number. The engine sees it only after we unlock.
+  // Another sender may have claimed the number during preparation or the wait for room.
+  // Recheck and consume it only after reserving the slot, while the queue is still locked.
   // Keep a copy of held until then, since its deleter also takes _mutex.
   auto& slot = queue.emplace_back(stream, 0, held);
   try {
