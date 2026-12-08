@@ -272,8 +272,17 @@ void with_initialized_engine(duckdb::Connection& con,
     }
 
     sirius::planner::sirius_physical_plan_generator physical_planner(context);
+    physical_planner.copy_statement_sql = query;
     auto sirius_plan = physical_planner.create_plan(std::move(extracted.logical_plan));
-    auto prepared    = duckdb::make_shared_ptr<sirius_prepared_statement_data>(
+    // Like `sirius_interface`, a COPY plan's sink is the engine root.
+    if (sirius_plan->type == op::SiriusPhysicalOperatorType::COPY_TO_FILE) {
+      sirius_engine engine(context, *query_id);
+      engine.initialize(std::move(sirius_plan));
+      consume(engine);
+      con.Rollback();
+      return;
+    }
+    auto prepared = duckdb::make_shared_ptr<sirius_prepared_statement_data>(
       std::move(extracted.prepared), std::move(sirius_plan));
     auto collector =
       duckdb::make_uniq_base<op::sirius_physical_result_collector,

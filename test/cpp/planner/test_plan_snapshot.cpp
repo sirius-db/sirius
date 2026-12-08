@@ -34,6 +34,7 @@
 
 #include <catch.hpp>
 #include <duckdb.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 #include <utils/pipeline_conversion_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 
@@ -459,6 +460,26 @@ TEST_CASE("plan_walk covers every scheduled operator of real plans",
       "WHERE l2.l_partkey = l.l_partkey))";
     REQUIRE(has_delim_cte(con, query));
     require_walk_invariants(con, query);
+  }
+
+  SECTION("multipart Parquet COPY keeps its export sink")
+  {
+    auto const target = fs::temp_directory_path() / "sirius_plan_snapshot_copy";
+    sirius::test::with_initialized_engine(
+      con,
+      "COPY (SELECT n_nationkey, n_name FROM nation) TO " +
+        sirius::test::sql_literal(target.string()) + " (FORMAT PARQUET, PER_THREAD_OUTPUT true)",
+      [&](sirius::sirius_engine& engine) {
+        REQUIRE(engine.sirius_physical_plan);
+        auto const& sink = *engine.sirius_physical_plan;
+        REQUIRE(sink.type == SiriusPhysicalOperatorType::COPY_TO_FILE);
+        REQUIRE(&plan_walk::plan_root(sink) == &sink);
+
+        auto const snapshot = plan_snapshot::capture(plan_walk::plan_root(sink));
+        require_mirrors_walk(snapshot, walk(sink));
+        CHECK(snapshot.root().type() == SiriusPhysicalOperatorType::COPY_TO_FILE);
+        CHECK(snapshot.root().operator_id().has_value());
+      });
   }
 
   SECTION("UNION ALL")
