@@ -872,7 +872,7 @@ TEST_CASE("kept_side_fits compares one process's share of the kept side with its
   CHECK(kept_side_fits(63 * gib, 1, 64 * gib));
   CHECK_FALSE(kept_side_fits(64 * gib, 1, 64 * gib));
   CHECK(kept_side_fits(63 * gib, 0, 64 * gib));
-  // Four ranks each keep a quarter of a hash-exchanged kept side.
+  // Four workers each keep a quarter of a hash-exchanged kept side.
   CHECK_FALSE(kept_side_fits(120 * gib, 1, 64 * gib));
   CHECK(kept_side_fits(120 * gib, 4, 64 * gib));
   CHECK_FALSE(kept_side_fits(256 * gib, 4, 64 * gib));

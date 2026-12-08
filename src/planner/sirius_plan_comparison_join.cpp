@@ -1090,11 +1090,11 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
       // Every partition keeps its build rows resident until the whole probe is read, and that
       // state cannot be spilled, so partitioning does not bound it. Build on the kept side only
       // when this process's part of it fits the per-GPU BUILD_PROBE residency budget across its
-      // GPUs. The estimate is of the whole kept side, also on a rank of a distributed plan. A
+      // GPUs. The estimate is of the whole kept side, also on a worker of a distributed plan. A
       // kept side that is a scan under a range uses the range's share of the column's values
       // where that is below DuckDB's estimate.
       auto const num_gpus   = std::max<std::size_t>(1, gpu_spaces.size());
-      auto const ranks      = std::max<std::size_t>(1, op_params.exchange_peers.size());
+      auto const workers    = std::max<std::size_t>(1, op_params.exchange_peers.size());
       auto const kept_rows  = std::min(rhs_cardinality, kept_scan_rows.value_or(rhs_cardinality));
       auto const kept_bytes = sirius::memory::saturating_mul(
         kept_rows,
@@ -1102,23 +1102,23 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
                                                 op_params.avg_variable_column_bytes));
       auto const budget =
         sirius::memory::saturating_mul(num_gpus, op_params.max_build_probe_resident_bytes);
-      if (sirius::planner::kept_side_fits(kept_bytes, ranks, budget)) {
+      if (sirius::planner::kept_side_fits(kept_bytes, workers, budget)) {
         hj.set_kept_build_streaming(true);
         SIRIUS_LOG_DEBUG(
           "[sirius_plan_comparison_join] {} builds on its kept side and streams the probe (probe "
-          "est {} rows, build est {} rows, {} bytes over {} rank(s)).",
+          "est {} rows, build est {} rows, {} bytes over {} worker(s)).",
           duckdb::JoinTypeToString(op.join_type),
           lhs_cardinality,
           kept_rows,
           kept_bytes,
-          ranks);
+          workers);
       } else {
         SIRIUS_LOG_DEBUG(
           "[sirius_plan_comparison_join] {} keeps the STANDARD build: its kept side, est {} "
-          "bytes over {} rank(s), exceeds the {} GPU(s)' residency budget of {} bytes.",
+          "bytes over {} worker(s), exceeds the {} GPU(s)' residency budget of {} bytes.",
           duckdb::JoinTypeToString(op.join_type),
           kept_bytes,
-          ranks,
+          workers,
           num_gpus,
           budget);
       }
