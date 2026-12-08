@@ -17,6 +17,8 @@ FILES_RE = re.compile(
     r'FILES\(\s*"path"\s*=\s*"file://[^"]+/([A-Za-z0-9_]+)/\*\.parquet"\s*,\s*"format"\s*=\s*"parquet"\s*\)'
 )
 
+ORDER_BY_RE = re.compile(r"\bORDER\s+BY\b(.*?)(?=\bLIMIT\b|;|\Z)", re.IGNORECASE | re.DOTALL)
+
 
 def to_duckdb(sql: str, data_root: Path) -> str:
     def repl(match: re.Match[str]) -> str:
@@ -56,6 +58,20 @@ def cell_equal(got: str, want) -> bool:
         # DuckDB's exact value has no digit beyond the FE's scale, so there is nothing to round.
         tolerance = Decimal(0)
     return abs(have - expected) <= tolerance
+
+
+def order_columns(sql: str, names: list[str]) -> list[int]:
+    """The result columns the query's own ORDER BY names. None when its last ORDER BY is a
+    subquery's, or names no result column."""
+    clauses = list(ORDER_BY_RE.finditer(sql))
+    if not clauses:
+        return []
+    rest = sql[clauses[-1].start() :]
+    if rest.count("(") != rest.count(")"):
+        return []
+    lowered = [name.lower() for name in names]
+    keys = (item.split()[0].lower() for item in clauses[-1].group(1).split(",") if item.split())
+    return [lowered.index(key) for key in keys if key in lowered]
 
 
 def duckdb_answer(sql: str, data_root: Path) -> tuple[list[str], list[tuple]]:
@@ -121,6 +137,15 @@ def main() -> None:
             if not cell_equal(have, expected):
                 raise SystemExit(
                     f"row {index} col {names[col]}: fe={have!r} duckdb={expected!r}"
+                )
+    # The pairing above shows the same rows; this shows the query's order. Rows that tie on
+    # every ORDER BY column may come in either order, and hold equal values in those columns.
+    ordered = order_columns(sql, names)
+    for index, (got, want) in enumerate(zip(got_rows, want_rows)):
+        for col in ordered:
+            if not cell_equal(got[col], want[col]):
+                raise SystemExit(
+                    f"row {index} is out of order on {names[col]}: fe={got[col]!r} duckdb={want[col]!r}"
                 )
     print(f"matches DuckDB: {len(typed)} rows {names}")
 
