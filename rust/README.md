@@ -23,8 +23,8 @@ The [plan example](crates/sirius/examples/plan.rs) builds a local Parquet scan w
 a caller-supplied schema, filters rows where `id > 10`, and prints the plan.
 Construction checks expression types and scopes without opening the file or initializing a GPU.
 The C++ wrapper and the Rust builder call the same C plan functions, implemented in
-`src/c_api/plan.cpp`. CMake compiles the plan and error implementations into an
-internal object target that both libsirius and the standalone builder tests use.
+`src/c_api/plan.cpp`. The same native object files supply the shared library,
+the static support archive, and the standalone builder tests.
 
 ## Substrait consumer
 
@@ -35,12 +35,19 @@ before a context exists or the source file is opened. Inspect the result with
 a decoded protobuf plan. To obtain the public plan type from a successful import,
 use `let plan: sirius::Plan = SubstraitConsumer::from_plan(&decoded)?.into();`.
 
-The consumer tests link against a host library containing only the native plan
-and error implementations. The public Rust and C++ import methods call the C
-importer in libsirius. The Rust facade enables the `sirius-sys/substrait-import`
-feature for that call. Direct users of `sirius-sys` who set `default-features = false`
-must enable `substrait-import` to call `handles::plan::Plan::try_from_substrait`.
-The embedded Rust engine builds with the builder bindings alone.
+The consumer tests link against a host library containing the native builder.
+The public Rust and C++ import methods call the C importer in libsirius. The
+Rust facade enables the `sirius-sys/substrait-import` feature for that call.
+Direct users of `sirius-sys` who set `default-features = false` must enable
+`substrait-import` to call `handles::plan::Plan::try_from_substrait`.
+
+Corrosion sets `SIRIUS_BUILDING_ENGINE=1` when compiling the embedded translator.
+In that build, `sirius-sys` leaves the native calls unresolved and omits the
+owning configuration wrappers. For shared builds, the native builder objects
+are part of `libsirius.so`. For static builds, the CMake target links the Rust
+engine archive followed by `libsirius_plan_native.a`, which provides the plan,
+error, and ABI version functions. An application can link the existing Sirius
+CMake target and call the importer without referencing any builder functions itself.
 
 The 16 MiB limit applies to the serialized protobuf. Decoding repeated fields
 can require more memory, and exhaustion during decoding can abort the process.
@@ -129,7 +136,8 @@ and `sirius-sys` references without native compilation or linking. The
 
 - By default, `libsirius.so` supplies its dependencies through `DT_NEEDED`.
 - The `static` feature requires an externally bundled `libsirius.a`. The current
-  CMake build does not produce this bundle; its raw archive is unsupported.
+  CMake build installs separate archives. The bundle must include the objects
+  from `libsirius_plan_native.a` along with the engine and its other dependencies.
   With a suitable bundle, the C++ standard library is linked separately. This
   feature alone does not produce a fully static executable. Applications must also supply any native
   dependencies not bundled in their archive (including the NVIDIA driver libraries).
