@@ -44,6 +44,12 @@ endif()
 # An import-only caller leaves native archive extraction to the installed
 # target.
 add_executable(c_substrait_consumer substrait.c)
+set_target_properties(
+  c_substrait_consumer
+  PROPERTIES C_STANDARD 99
+             C_STANDARD_REQUIRED ON
+             C_EXTENSIONS OFF)
+target_include_directories(c_substrait_consumer PRIVATE ../../cpp/plan)
 target_link_libraries(c_substrait_consumer PRIVATE ${SIRIUS_TARGET})
 if(SIRIUS_TARGET STREQUAL "sirius::sirius_static")
   set_target_properties(c_substrait_consumer PROPERTIES LINKER_LANGUAGE CXX

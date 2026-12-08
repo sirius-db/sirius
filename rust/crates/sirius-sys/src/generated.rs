@@ -353,8 +353,9 @@ unsafe extern "C" {
  malformed or unsupported plans return SIRIUS_INVALID_ARGUMENT.
 
  out must not be NULL and is cleared before work. data may be NULL only when size is zero.
- Input is limited to 16 MiB. On success, release *out with sirius_plan_release. On failure,
- *out is NULL; optional error diagnostics follow the common ownership contract.
+ Encoded input is limited to 16 MiB. Decoder allocations have no separate budget, and
+ exhaustion during decoding can abort the process. On success, release *out with
+ sirius_plan_release. On failure, *out is NULL and the common diagnostic rules apply.
  Native allocation failures preserve SIRIUS_ALLOCATION_FAILURE; unexpected failures,
  including caught Rust panics, return SIRIUS_INTERNAL_ERROR. No exceptions or panics cross
  the ABI. Thread safety and output-slot rules are those of sirius_plan_node.*/

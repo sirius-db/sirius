@@ -282,8 +282,9 @@ jobs:
             echo "The embedded Rust engine depends on the public Substrait importer" >&2
             exit 1
           fi
-          pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --check
+          pixi run --locked cargo fmt --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --package sirius-engine --check
           pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait --all-targets -- -D warnings
+          SIRIUS_BUILDING_ENGINE=1 pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius-engine --all-targets -- -D warnings
           RUSTFLAGS="--cfg miri" pixi run --locked cargo clippy --locked --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --test miri -- -D warnings
           pixi run --locked cargo test --locked --no-run --manifest-path rust/Cargo.toml --package sirius --package sirius-sys --package sirius-ffi --package sirius-plan-builder --package sirius-substrait
           pixi run --locked cmake --build build/release --target sirius_rust_plan_test_library

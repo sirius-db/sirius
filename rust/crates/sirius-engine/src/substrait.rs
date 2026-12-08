@@ -96,8 +96,10 @@ unsafe extern "C" fn sirius_substrait_plan_from_bytes(
         }
     });
     result.unwrap_or_else(|payload| {
-        // A panic payload's destructor can itself panic. Keep it from unwinding across C.
-        std::mem::forget(payload);
+        // String payloads are safe to drop. A panicking custom destructor could abort this C call.
+        if !payload.is::<String>() && !payload.is::<&'static str>() {
+            std::mem::forget(payload);
+        }
         let message = b"Substrait translation panicked";
         // SAFETY: the callback accepts a null diagnostic slot and the message is static.
         unsafe {

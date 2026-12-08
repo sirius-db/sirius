@@ -1,5 +1,18 @@
 find_package(Catch2 3 REQUIRED CONFIG)
 
+# BFD scans archives in link order, exposing missing plan-builder linker roots.
+add_executable(c_substrait_consumer EXCLUDE_FROM_ALL
+               test/cmake/installed_consumer/substrait.c)
+target_include_directories(c_substrait_consumer PRIVATE test/cpp/plan)
+target_link_libraries(c_substrait_consumer PRIVATE sirius_core)
+set_target_properties(
+  c_substrait_consumer
+  PROPERTIES C_STANDARD 99
+             C_STANDARD_REQUIRED ON
+             C_EXTENSIONS OFF
+             LINKER_LANGUAGE CXX
+             LINKER_TYPE BFD)
+
 add_executable(sirius_unittest ${TEST_SOURCES} src/sirius_extension_entry.cpp
                                test/cpp/utils/sirius_extension_loader.cpp)
 # Export DuckDB's host API for third-party extensions such as Iceberg.

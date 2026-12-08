@@ -42,6 +42,9 @@ feature for that call. Direct users of `sirius-sys` who set `default-features = 
 must enable `substrait-import` to call `handles::plan::Plan::try_from_substrait`.
 The embedded Rust engine builds with the builder bindings alone.
 
+The 16 MiB limit applies to the serialized protobuf. Decoding repeated fields
+can require more memory, and exhaustion during decoding can abort the process.
+
 The consumer accepts one root over a single local Parquet file with an explicit
 schema of nullable i64 columns. Both byte-range fields must be zero, the Sirius
 whole-file encoding. A read filter or a `FilterRel` can compare an input column
