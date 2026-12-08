@@ -269,6 +269,7 @@ class Agg(Expr):
     kind: str = "unknown"
     filter: Expr | None = None
     family: str | None = None
+    order_by: list["OrderItem"] = field(default_factory=list)
 
     def sql(self) -> str:
         if self.name == "count_star":
@@ -276,7 +277,10 @@ class Agg(Expr):
         else:
             assert self.arg is not None
             d = "DISTINCT " if self.distinct else ""
-            body = f"{self.name}({d}{self.arg.sql()})"
+            order = ""
+            if self.order_by:
+                order = " ORDER BY " + ", ".join(item.sql() for item in self.order_by)
+            body = f"{self.name}({d}{self.arg.sql()}{order})"
         if self.filter is not None:
             body += f" FILTER (WHERE {self.filter.sql()})"
         return body
@@ -304,6 +308,18 @@ class InSubquery(Expr):
 
     def sql(self) -> str:
         return f"({self.expr.sql()} {'NOT ' if self.negated else ''}IN ({self.select.sql()}))"
+
+
+@dataclass
+class QuantifiedComparison(Expr):
+    expr: Expr
+    op: str
+    quantifier: str
+    select: "Select"
+    kind: str = "bool"
+
+    def sql(self) -> str:
+        return f"({self.expr.sql()} {self.op} {self.quantifier} ({self.select.sql()}))"
 
 
 @dataclass
@@ -475,6 +491,8 @@ class Select(Node):
     distinct: bool = False
     grouping_sets: str | None = None  # "ROLLUP" / "CUBE" (features.grouping_sets)
 
+    distinct_on: list[Expr] = field(default_factory=list)
+
     def output_names(self) -> list[str]:
         return [i.alias for i in self.items]
 
@@ -499,7 +517,12 @@ class Select(Node):
         parts: list[str] = []
         if self.ctes:
             parts.append("WITH " + ", ".join(c.sql() for c in self.ctes))
-        parts.append("SELECT " + ("DISTINCT " if self.distinct else ""))
+        distinct = "DISTINCT " if self.distinct else ""
+        if self.distinct_on:
+            distinct = (
+                "DISTINCT ON (" + ", ".join(e.sql() for e in self.distinct_on) + ") "
+            )
+        parts.append("SELECT " + distinct)
         parts[-1] += ", ".join(i.sql() for i in self.items)
         if self.from_ is not None:
             parts.append("FROM " + self.from_.sql())

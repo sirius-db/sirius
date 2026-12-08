@@ -185,9 +185,25 @@ respawns marks the run `incomplete`.
 
 ## Configuration
 
+The shipped configuration draws 15% of queries from targeted templates
+(`features.targeted_query_share`). Two small fixture tables give them stable row
+IDs, tied scores, NULL-only groups and missing correlation groups. They are loaded
+alongside the random tables and excluded from random table selection. Set the share
+to 1 for a focused run or 0 to omit the queries and fixtures.
+
+The templates project `IN` and `NOT IN` with 16, 17 or 400 constants, compare
+partitioned `ROWS` and peer-aware `RANGE` frames, select ordered `DISTINCT ON`
+winners, and generate ordered `first` and `last` in separate grouped queries.
+The aggregate options `first_ordered`, `last_ordered` and `list` enable those
+ordered aggregates and scalar consumers of grouped, global or empty `list(v)`.
+Correlated `<> ANY` and `= ALL` expose three-valued marks in the result.
+Two `UNION ALL` templates repeat a join with identical or different input filters.
+Their verdicts check results. Sirius's `[equal_join_sharing]` C++ tests also
+check whether the physical join was shared.
+
 Join sampling uses `features.subqueries.correlated_in_share` (0.2 by default,
-1.0 in gaps mode) to retain correlated `IN` while limiting repeated mixed-key
-MARK declines. `features.joins.cartesian_max_rows` bounds cross and inequality-only
+1.0 in gaps mode) for correlated `IN`. A zero share also disables the targeted
+quantified comparisons. `features.joins.cartesian_max_rows` bounds cross and inequality-only
 joins by the product of their input row counts; derived inputs require a `LIMIT`.
 Negated subqueries are counted separately as `subquery:not_in` and
 `subquery:not_exists`.

@@ -19,7 +19,7 @@ import string
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import sqltypes as st
+from . import query_shapes, sqltypes as st
 from .config import FuzzConfig
 
 
@@ -77,19 +77,24 @@ class Table:
 class Dataset:
     tables: list[Table]
     seed: int
+    shape_tables: list[Table] = field(default_factory=list)
+
+    @property
+    def all_tables(self) -> list[Table]:
+        return self.tables + self.shape_tables
 
     @property
     def has_facts(self) -> bool:
         return any(t.name.startswith("f") for t in self.tables)
 
     def schema_sql(self) -> str:
-        return "\n".join(t.create_sql() for t in self.tables)
+        return "\n".join(t.create_sql() for t in self.all_tables)
 
     def data_sql(self, permutation_seed: int | None = None) -> str:
         """INSERT statements; with a seed, rows are inserted in a shuffled order."""
         out: list[str] = []
         rng = random.Random(permutation_seed) if permutation_seed is not None else None
-        for t in self.tables:
+        for t in self.all_tables:
             if t.insert_select is not None:
                 if rng is None or t.row_count < 2:
                     out.append(t.insert_select)
@@ -106,10 +111,50 @@ class Dataset:
         return "\n".join(out)
 
     def table(self, name: str) -> Table:
-        for t in self.tables:
+        for t in self.all_tables:
             if t.name == name:
                 return t
         raise KeyError(name)
+
+
+def _shape_tables(seed: int) -> list[Table]:
+    """Keep the edge groups stable while varying ties, payloads and partition sizes."""
+    rng = random.Random(seed)
+    rows = [
+        (0, 0, 1, 2),
+        (1, 0, 1, 3),
+        (2, 0, None, None),
+        (3, 1, 1, None),
+        (4, 1, 1, None),  # all-NULL list
+        (5, 2, 1, 4),
+        (6, 2, 1, None),  # empty correlated RHS
+        (7, 3, 1, 4),  # NULL-only RHS
+        (8, 4, 1, 7),
+        (9, 4, 1, 4),  # equal and unequal probes
+    ]
+    for i in range(10, rng.randint(16, 32)):
+        rows.append((i, 0, rng.choice((None, 0, 1, 2)), rng.randrange(-3, 30)))
+    lookup = [
+        (0, 0, 2),
+        (1, 0, None),
+        (2, 1, 3),
+        (3, 3, None),
+        (4, 4, 7),
+        (5, 4, 7),
+        (6, 0, 3),
+        (7, 0, 2),
+    ]
+    return [
+        Table(
+            "sample_rows",
+            [Column(n, st.INTEGER) for n in ("id", "grp", "score", "v")]
+            + [Column("word", st.VARCHAR)],
+            [(*row, None if row[3] is None else f"word{row[3]}") for row in rows],
+        ),
+        Table(
+            "sample_lookup", [Column(n, st.INTEGER) for n in ("id", "grp", "v")], lookup
+        ),
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -251,7 +296,10 @@ class DataGenerator:
             dims = list(tables)
             for fi in range(rng.randint(fact_lo, fact_hi)):
                 tables.append(self._fact_table(fi, dims))
-        return Dataset(tables, seed)
+        fixtures = (
+            _shape_tables(seed) if query_shapes.enabled(self.cfg.features) else []
+        )
+        return Dataset(tables, seed, fixtures)
 
     def _fact_table(self, index: int, dims: list[Table]) -> Table:
         rng = self.rng

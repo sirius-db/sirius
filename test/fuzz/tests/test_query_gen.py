@@ -965,7 +965,9 @@ class WindowAndSetOpShapes(unittest.TestCase):
         return [qg.generate() for _ in range(count)]
 
     def test_window_admission_and_consumers(self):
-        queries = self.generated(["features.window_functions=true"])
+        queries = self.generated(
+            ["features.window_functions=true", "features.targeted_query_share=0"]
+        )
         windows = [n for q in queries for n in walk(q) if isinstance(n, Window)]
         self.assertGreater(len(windows), 30)
         self.assertTrue(any(w.name == "row_number" for w in windows))

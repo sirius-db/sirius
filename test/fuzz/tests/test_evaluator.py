@@ -302,6 +302,28 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(rec.verdict, Verdict.CRASH.value)
         self.assertEqual(list(rec.variant), ["hash_partition_bytes"])
 
+    def test_nvrtc_strategy_on_older_extensions(self):
+        from siriusfuzz.session import SessionError
+
+        cfg = load_config(None)
+        session = FakeSession(gpu_ok)
+        session.setting_supported = lambda name: name == "expression_evaluator_strategy"
+        name = "expression_evaluator_strategy"
+        messages = []
+        evaluator = Evaluator(cfg, session, messages.append)
+        self.assertIn("nvrtc_jit", evaluator.variants[name])
+        self.assertEqual(session.settings, {})
+        with patch.object(
+            session,
+            "set",
+            side_effect=SessionError(
+                "Invalid expression_evaluator_strategy 'nvrtc_jit'"
+            ),
+        ):
+            evaluator = Evaluator(cfg, session, messages.append)
+        self.assertNotIn("nvrtc_jit", evaluator.variants[name])
+        self.assertIn("ast_jit", evaluator.variants[name])
+
     def test_variant_mismatch(self):
         rec, _ = evaluate(gpu_variant_wrong, **{"variants.per_query": "1"})
         self.assertEqual(rec.verdict, Verdict.VARIANT_MISMATCH.value)

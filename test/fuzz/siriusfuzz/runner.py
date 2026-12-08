@@ -41,7 +41,7 @@ from .query_gen import QueryGenerator
 from .reduce import reduce_query
 from .report import QueryRecord, Report, signature
 from .schema_gen import DataGenerator, Dataset
-from .session import TEARDOWN_SECONDS, RunResult, Session
+from .session import TEARDOWN_SECONDS, RunResult, Session, SessionError
 from .sqlast import Query, labels
 
 HANG_GRACE_SECONDS = 60.0  # beyond the budget the worker declares for its current step
@@ -120,10 +120,28 @@ class Evaluator:
         self.variants: dict[str, list[Any]] = {}
         if session.gpu_available:
             for name, values in cfg.variants.settings.items():
-                if session.setting_supported(name):
-                    self.variants[name] = list(values)
-                else:
+                if not session.setting_supported(name):
                     log(f"variant setting {name!r} not available; skipping")
+                    continue
+                supported = list(values)
+                if name == "expression_evaluator_strategy" and "nvrtc_jit" in supported:
+                    # Older extensions expose this setting with only three strategies.
+                    try:
+                        session.set(name, "nvrtc_jit")
+                    except SessionError as exc:
+                        if (
+                            "invalid expression_evaluator_strategy"
+                            not in str(exc).lower()
+                        ):
+                            raise
+                        supported.remove("nvrtc_jit")
+                        log(
+                            "nvrtc_jit unavailable on this engine; skipping this variant"
+                        )
+                    else:
+                        session.restore(name)
+                if supported:
+                    self.variants[name] = supported
         self.dataset: Dataset | None = None
         self.alias = ""
         self.perm_alias: str | None = None
@@ -592,13 +610,13 @@ def worker_main(args: WorkerArgs, cfg: FuzzConfig, out: Any, stop: Any) -> None:
                 }
             )
             log(
-                f"dataset loaded: {stem} rows={sum(t.row_count for t in ds.tables)} load_seconds={load_seconds:.3f}"
+                f"dataset loaded: {stem} rows={sum(t.row_count for t in ds.all_tables)} load_seconds={load_seconds:.3f}"
             )
             send(
                 {
                     "type": "dataset",
                     "stem": stem,
-                    "rows": sum(t.row_count for t in ds.tables),
+                    "rows": sum(t.row_count for t in ds.all_tables),
                 }
             )
             if dataset_idx == 0 and session.gpu_available:

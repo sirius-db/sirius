@@ -238,6 +238,7 @@ class Complexity:
 
 @dataclass
 class Features:
+    targeted_query_share: float = 0.0  # older saved configurations omit the templates
     window_functions: bool = True
     window_gaps: bool = gap_switch(False)
     # Cast unsigned and narrow DECIMAL columns into extra window order keys.
@@ -364,6 +365,7 @@ class Variants:
                 "materialize",
                 "ast_interpret",
                 "ast_jit",
+                "nvrtc_jit",
             ],
             "hash_partition_bytes": [1048576, 8388608, 104857600],
             "max_build_hash_table_bytes": [1048576, 90000000],
@@ -447,6 +449,8 @@ class FuzzConfig:
 
     def validate(self) -> None:
         f = self.features
+        if not 0 <= f.targeted_query_share <= 1:
+            raise ConfigError("features.targeted_query_share must be between 0 and 1")
         if not 0 <= f.subqueries.correlated_in_share <= 1:
             raise ConfigError(
                 "features.subqueries.correlated_in_share must be between 0 and 1"

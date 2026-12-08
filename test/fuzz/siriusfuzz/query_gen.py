@@ -17,7 +17,7 @@ import random
 from collections import Counter
 from dataclasses import dataclass, field
 
-from . import sqltypes as st
+from . import query_shapes, sqltypes as st
 from .config import FuzzConfig
 from .schema_gen import DataGenerator, Dataset
 from .sqlast import (
@@ -145,7 +145,12 @@ class QueryGenerator:
             self.f.scalar_functions.enabled + self.f.scalar_functions.gap_enabled
         )
         self.func_weights = dict(self.f.scalar_functions.weights)
-        self.aggs = list(self.f.aggregates.functions)
+        self.aggs = [
+            a
+            for a in self.f.aggregates.functions
+            if a not in query_shapes.TEMPLATE_AGGS
+        ]
+        self.targeted = query_shapes.enabled(self.f) if dataset.shape_tables else []
         self.cast_targets = st.types_from_names(self.f.casts.targets)
         self.int_cast_targets = [
             st.TINYINT,
@@ -241,7 +246,7 @@ class QueryGenerator:
                     ("group_by", node.group_by),
                     ("having", node.having is not None),
                     ("grouping_sets", node.grouping_sets),
-                    ("distinct", node.distinct),
+                    ("distinct", node.distinct or bool(node.distinct_on)),
                     ("offset", node.offset is not None),
                 ):
                     if present:
@@ -337,6 +342,10 @@ class QueryGenerator:
                     self._note("type:decimal_mixed_compare")
 
     def _generate_once(self) -> Query:
+        if self.targeted and self.rng.random() < self.f.targeted_query_share:
+            return query_shapes.generate(
+                self.rng.choice(self.targeted), self.f, self.rng
+            )
         if self.cfg.types.array and self.rng.random() < 0.03:
             # A full fact-table array projection returns hundreds of thousands of
             # large JSON values and consumes the campaign budget before new plans run.

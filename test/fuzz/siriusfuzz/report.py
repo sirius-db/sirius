@@ -19,6 +19,7 @@ from typing import Any
 
 from .classify import SEVERITY, Verdict, normalize_reason
 from .artifacts import write_json
+from . import query_shapes
 from .config import FuzzConfig, FUZZ_DIR
 
 
@@ -710,10 +711,14 @@ class Report:
 def _CLAIMED_FEATURES(cfg: FuzzConfig) -> list[str]:
     """Feature counters that must be non-zero for a run of any length, given the config."""
     f = cfg.features
-    claimed = ["where"]
-    if f.aggregates.functions:
+    targeted = query_shapes.enabled(f)
+    if f.targeted_query_share == 1 and targeted:
+        return targeted
+    claimed = ["where", *targeted]
+    ordinary_aggs = set(f.aggregates.functions) - query_shapes.TEMPLATE_AGGS
+    if ordinary_aggs:
         claimed += ["group_by", "ungrouped_aggregate"]
-    if f.aggregates.filter and set(f.aggregates.functions) - {"first"}:
+    if f.aggregates.filter and ordinary_aggs - {"first"}:
         claimed.append("agg:filter")
     joins = f.joins
     types = set(joins.types)

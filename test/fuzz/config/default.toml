@@ -27,6 +27,7 @@ list = false
 struct = false
 
 [features]
+targeted_query_share = 0.15  # bounded templates for recent GPU operators
 window_functions = true
 window_gaps = false
 window_cast_tiebreaks = true  # cast order keys for unsigned and narrow DECIMAL columns
@@ -78,7 +79,7 @@ max_depth = 2
 materialized = true
 
 [features.aggregates]
-functions = ["sum", "count", "count_star", "min", "max", "avg"]   # first: nondeterministic
+functions = ["sum", "count", "count_star", "min", "max", "avg", "first_ordered", "last_ordered", "list"]
 distinct = "on"  # off | grouped_only | on
 filter = true
 filter_subquery = false
@@ -199,7 +200,7 @@ reduce_sqlsmith = "auto"
 [variants]
 per_query = 2
 [variants.settings]
-expression_evaluator_strategy = ["materialize", "ast_interpret", "ast_jit"]
+expression_evaluator_strategy = ["materialize", "ast_interpret", "ast_jit", "nvrtc_jit"]
 hash_partition_bytes = [1048576, 8388608, 104857600]
 max_build_hash_table_bytes = [1048576, 90000000]
 max_sort_partition_bytes = [0, 1048576]
