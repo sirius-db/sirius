@@ -96,6 +96,7 @@ add_library(
 set_target_properties(
   onpair_train
   PROPERTIES POSITION_INDEPENDENT_CODE ON
+             CXX_SCAN_FOR_MODULES OFF
              CXX_STANDARD 20
              CXX_STANDARD_REQUIRED ON)
 # The patched copies come first so they shadow the originals.
