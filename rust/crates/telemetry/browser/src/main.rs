@@ -11,9 +11,13 @@ use sirius_telemetry_browser::{MODEL_NAME, generate::generate_bundle, quent_revi
 
 /// Convert a Sirius telemetry directory or Quent ZIP into a browser bundle.
 ///
-/// The input must contain exactly one Sirius engine. Upload the result with a
-/// `quent-browser` role; the printed model name, schema digest, format version,
-/// and Quent revision identify a compatible analyzer.
+/// The input must contain exactly one Sirius engine.
+///
+/// Host the matching analyzer's JavaScript and WASM on the Quent UI's origin.
+/// Open the viewer with the analyzer's JavaScript path as the module parameter
+/// and the hosted bundle URL as the data parameter:
+///
+/// ?module=/analyzers/sirius/sirius_telemetry_browser.js&data=https://traces.example/run.quent-browser#/
 #[derive(Parser)]
 #[command(version)]
 struct Args {

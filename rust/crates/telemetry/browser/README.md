@@ -13,9 +13,9 @@ name, schema digest, and a way to recognize the engine event. The loader rejects
 bundle unless:
 
 - `format_version` is supported and `model_name` is `sirius`;
-- `schema_digest` equals the digest of this build's
-  [`model.yaml`](../model.yaml) (`sha256:<hex>`, exported by
-  `sirius-telemetry-store` as `SCHEMA_DIGEST`);
+- `schema_digest` equals the SHA-256 digest of this build's parsed schema
+  (from [`model.yaml`](../model.yaml), serialized as JSON and exported by
+  `sirius-telemetry-store` as `SCHEMA_DIGEST` in `sha256:<hex>` form);
 - `quent_revision` exactly matches this analyzer's Quent revision;
 - `codec` is `postcard`;
 - the events contain an engine initialization whose ID equals the metadata's
@@ -23,8 +23,9 @@ bundle unless:
 
 Hosts should select the analyzer by
 `(model_name, schema_digest, format_version, quent_revision)`. A bundle only
-loads with an analyzer build that matches that key: changing `model.yaml`
-changes the digest, and even a schema-preserving Quent upgrade changes the key.
+loads with an analyzer build that matches that key. Schema changes affect the
+digest; YAML formatting and comments do not. Even a schema-preserving Quent
+upgrade changes the revision in the key.
 Keep the Quent ZIP as the durable trace artifact; the `.quent-browser` file is
 a derived artifact for the matching analyzer build.
 
@@ -62,9 +63,11 @@ together.
 
 ## Hosting Guidance
 
-The generated JavaScript exports Quent's standardized `BrowserServer`, so no
-Sirius-specific Web Worker is needed. Host both generated files on the same
-origin as the Quent UI and select them with the viewer URL:
+Build the Quent UI from a Quent checkout at the revision pinned in
+[`rust/Cargo.toml`](../../../Cargo.toml). The generated JavaScript exports
+Quent's standardized `BrowserServer`, so no Sirius-specific Web Worker is
+needed. Host the analyzer JavaScript and WASM on the same origin as that UI and
+open the bundle with the viewer URL:
 
 ```text
 ?module=/analyzers/sirius/sirius_telemetry_browser.js&data=https://traces.example/run.quent-browser#/

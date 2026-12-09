@@ -37,6 +37,7 @@ pub(crate) fn engine_id(event: &Event<SiriusEvent>) -> Option<Uuid> {
 }
 
 fn load_browser_service(bytes: &[u8]) -> Result<BrowserService<SiriusUiAnalyzer>, BrowserError> {
+    // The pinned Quent loader does not check the revision when it decodes the bundle.
     let bundle = quent_browser_bundle::decode(bytes)?;
     let expected_revision = quent_revision();
     if bundle.metadata.quent_revision != expected_revision {

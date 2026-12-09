@@ -307,7 +307,7 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 [feature.browser.dependencies]
 cxx-compiler = "*"
 rust = "1.95.*"
-rust-std-wasm32-unknown-unknown = "1.*"
+rust-std-wasm32-unknown-unknown = "1.95.*"
 # Must equal the `wasm-bindgen` crate version in rust/Cargo.lock; the build task checks.
 wasm-bindgen-cli = "=0.2.130"
 

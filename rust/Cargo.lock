@@ -3130,6 +3130,7 @@ dependencies = [
  "quent-analyzer",
  "quent-build-info",
  "quent-events",
+ "quent-schema",
  "quent-store",
  "quent-store-build",
  "quent-yaml",
