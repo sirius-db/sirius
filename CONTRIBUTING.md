@@ -157,6 +157,16 @@ must explain why the change is needed and meet the [PR reviewability](#pr-review
 An agent-based CI check to flag PRs that need an issue is planned as follow-up work. Until it is
 implemented and deployed, authors and reviewers are responsible for checking this policy.
 
+### Staleness
+
+Sirius uses a stale [workflow](.github/workflows/stale.yml) to mark and close stale issues and PRs.
+This check labels stale issues after 90 days and stale PRs after 45 days. Draft PRs are not checked
+for staleness. Once an issue or PR is labeled `stale`, a comment is added with next steps. Any
+activity on the issue or PR resets the staleness clock; however, if there is no activity
+for 30 days after being marked stale the issue or PR is closed. For issues and PRs that need more
+time, use the `stale ignore` label to exempt the item from the stale check. This is a new process
+so we are asking for feedback on it in our announcements discussion section.
+
 ### Reviewer assignment
 
 Sirius uses [CODEOWNERS](.github/CODEOWNERS) to automatically route PRs to the right reviewers based on the files changed. Reviewers are assigned from component teams (e.g. `sirius-core`, `sirius-io`) — one member per team via load balancing. You do not need to manually request reviewers.
