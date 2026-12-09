@@ -185,13 +185,17 @@ foreach col i8 i16 i32 i64
 # again (the session defaults of the C++ test: GPU on and fallback on). The error is the error of the
 # CPU run, with exactly one GPU execution and one runtime fallback. The counters are read with
 # gpu_execution off, so that the read itself is not a GPU statement.
+# The C++ test requires the error text of the replay to equal the error text of the CPU run. A
+# <REGEX>: line has to match the whole error text, so the two blocks below require the same text:
+# DuckDB's "Overflow on abs" error (AbsOperator, with the smallest value of the column type), with
+# nothing that Sirius adds around it.
 statement ok
 SET gpu_execution = false;
 
 statement error
 SELECT abs({col}) FROM abs_min;
 ----
-Overflow on abs
+<REGEX>:Out of Range Error: Overflow on abs\(-\d+\)\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -206,7 +210,7 @@ SET enable_duckdb_fallback = true;
 statement error
 SELECT abs({col}) FROM abs_min;
 ----
-Overflow on abs
+<REGEX>:Out of Range Error: Overflow on abs\(-\d+\)\s*
 
 statement ok
 SET gpu_execution = false;

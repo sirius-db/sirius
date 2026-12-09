@@ -193,14 +193,16 @@ foreach col i b
 
 # With the fallback on, the GPU fails while it runs the statement and DuckDB runs it again: the error
 # is the error of the CPU run, with exactly one GPU execution and one runtime fallback. The counters
-# are read with gpu_execution off, so that the read itself is not a GPU statement.
+# are read with gpu_execution off, so that the read itself is not a GPU statement. The C++ test requires
+# the error text of the replay to equal the error text of the CPU run: the two <REGEX>: lines below
+# have to match the whole text of DuckDB's error.
 statement ok
 SET gpu_execution = false;
 
 statement error
 SELECT id, -{col} FROM neg_min
 ----
-Overflow in negation
+<REGEX>:Out of Range Error: Overflow in negation of numeric value!\s*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE stats_before AS SELECT * FROM sirius_execution_stats();
@@ -215,7 +217,7 @@ SET enable_duckdb_fallback = true;
 statement error
 SELECT id, -{col} FROM neg_min
 ----
-Overflow in negation
+<REGEX>:Out of Range Error: Overflow in negation of numeric value!\s*
 
 statement ok
 SET gpu_execution = false;
