@@ -86,10 +86,8 @@ fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 source "$here/sirius_net.sh"
-# A gateway that starts no worker runs no UCX: on a host without rail NICs it takes only the rails'
-# host_staging.
+# A gateway that starts no worker can run on a host without rail NICs.
 if [ "$workers" -eq 0 ] && [[ ${SIRIUS_UCX_RAILS:-0} =~ ^(1|true)$ ]] && ! sirius_rail_devices > /dev/null; then
-  export SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING=${SIRIUS_GATEWAY_EXCHANGE_HOST_STAGING:-never}
   SIRIUS_UCX_RAILS=0
 fi
 source "$here/launcher_env.sh"

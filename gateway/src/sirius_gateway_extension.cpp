@@ -508,7 +508,8 @@ void LoadInternal(ExtensionLoader& loader)
          Value(""));
   option("sirius_gateway_exchange_host_staging",
          "sirius_exchange_host_staging for every worker: auto (the NVLink fabric where it "
-         "reaches, else TCP lanes to other hosts), always, never (the fabric, else NIXL "
+         "reaches, else direct NIXL to other hosts with RDMA configured in UCX_TLS, or TCP "
+         "lanes), always, never (the fabric, else NIXL "
          "to every peer) or remote",
          LogicalType::VARCHAR,
          Value("auto"),

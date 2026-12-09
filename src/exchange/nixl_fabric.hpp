@@ -65,8 +65,8 @@ namespace sirius::exchange {
  *
  * **TCP lanes.** UCX's TCP transport moves host memory directly but emulates a put of GPU
  * memory, about a hundred times slower, and one TCP connection is bound by the core that copies
- * its socket. Writes to a peer on another host (another kernel boot id, in the hello) that the
- * NVLink fabric does not reach therefore go host to host over lanes: extra NIXL agents, each with
+ * its socket. When neither NVLink fabric nor direct RDMA is selected, writes to a peer on
+ * another host (another kernel boot id in the hello) use lanes: extra NIXL agents, each with
  * its own UCX worker, connection and thread pinned to this GPU's CPUs, whose metadata travels in
  * notifications of the main agent. A lane initiates its own writes, into the peer's lane of the
  * same number, and not through the writer. Each lane owns pinned send slots of a frame each, so a
@@ -87,9 +87,9 @@ class nixl_fabric : public fabric {
     /// "host:port" of every worker's listener, indexed by worker; its size is the world size.
     std::vector<std::string> peers;
     std::chrono::milliseconds connect_timeout{std::chrono::minutes{2}};
-    /// automatic: TCP lanes to peers on other hosts; on this host, host-stage writes to peers
-    /// whose GPU lacks peer access to this one (NVML), and to peers with a mirror when the host
-    /// is crowded (choose_path()). always: host-stage on this host too.
+    /// automatic: direct NIXL with RDMA configured, otherwise TCP lanes to other hosts.
+    /// On this host, stage to peers lacking GPU peer access or when the host is crowded.
+    /// always: stage every same-host peer through its mirror and other peers over lanes.
     host_staging staging{host_staging::automatic};
     /// require: fail unless every peer is reached over the NVLink fabric.
     mnnvl_mode mnnvl{mnnvl_mode::automatic};
@@ -136,6 +136,11 @@ class nixl_fabric : public fabric {
   }
   /// How writes reach @p peer.
   [[nodiscard]] path path_to(worker_t peer) const { return _peers.at(peer).route; }
+  /// Whether @p peer shares this host.
+  [[nodiscard]] bool same_host(worker_t peer) const
+  {
+    return _peers.at(peer).boot_id == _peers[_worker].boot_id;
+  }
   /// The TCP lanes to @p peer (0 unless its path is tcp_lanes).
   [[nodiscard]] std::uint32_t lanes_to(worker_t peer) const { return _peers.at(peer).lanes; }
 
@@ -265,6 +270,7 @@ class nixl_fabric : public fabric {
 
   host_staging _staging{host_staging::automatic};
   mnnvl_mode _mnnvl{mnnvl_mode::automatic};
+  bool _rdma{false};
   /// CPUs near this GPU (empty when NVML cannot tell): lane threads and pinned memory use them.
   std::vector<int> _near_cpus;
   /// Workers whose address names this worker's host, and whether this GPU has NVLink.

@@ -45,6 +45,9 @@ enum class path { nixl, nvlink_fabric, shared_memory, tcp_lanes };
 
 [[nodiscard]] char const* describe(path p) noexcept;
 
+/// Whether the cluster-wide UCX_TLS explicitly enables RDMA without TCP.
+[[nodiscard]] bool ucx_tls_uses_rdma(std::string_view tls) noexcept;
+
 /// What a worker tells its peers about itself in its hello, as far as the path depends on it.
 struct endpoint {
   worker_t worker{0};
@@ -97,10 +100,11 @@ struct host_view {
  *
  * remote → tcp_lanes. always → shared_memory on this host, tcp_lanes to another. Otherwise a peer
  * whose GPU is in this GPU's NVLink domain, with both receive rings in fabric memory, gets
- * nvlink_fabric, on this host or another. Otherwise: never → nixl; another host → tcp_lanes; no
- * peer access (@p peer_access, from NVML, which knows this host's GPUs only) → shared_memory; a
- * crowded host (crowded_host() of @p host), this GPU without an active NVLink link, and a peer
- * with a mirror on another GPU → shared_memory; else nixl.
+ * nvlink_fabric, on this host or another. Otherwise, never uses nixl for every peer.
+ * Another host uses nixl when @p rdma is configured cluster-wide and tcp_lanes otherwise.
+ * On this host, use shared_memory when NVML reports no @p peer_access, or when the host is
+ * crowded, this GPU has no active NVLink link, and the peer keeps a mirror on another GPU.
+ * Other same-host peers use nixl.
  *
  * @throws sirius::invalid_input_exception when @p mnnvl is require and the peer cannot be
  *         reached over the NVLink fabric, or @p staging (always, remote) stages every peer.
@@ -110,6 +114,7 @@ struct host_view {
                                host_staging staging,
                                mnnvl_mode mnnvl,
                                bool peer_access,
-                               host_view host = {});
+                               host_view host = {},
+                               bool rdma      = false);
 
 }  // namespace sirius::exchange

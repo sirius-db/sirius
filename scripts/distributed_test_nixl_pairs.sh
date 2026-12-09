@@ -20,7 +20,8 @@
 #   WORKER_TIMEOUT     seconds before a worker is killed, default 900
 #   UCX_TLS, UCX_NET_DEVICES  default: scripts/launcher_env.sh's, as a gateway's workers: tcp for
 #                    notifications on the interface of the node's address (bond0 on GB200
-#                    nodes). SIRIUS_UCX_RAILS=1: UCX_TLS=all on the node's GPU rail NICs.
+#                    nodes). SIRIUS_UCX_RAILS=1: RC and local UCX transports on the node's GPU rail NICs.
+#                    With auto staging, that profile enables direct writes between hosts.
 # Never run it on nodes you use outside Slurm.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

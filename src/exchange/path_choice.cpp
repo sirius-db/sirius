@@ -18,6 +18,9 @@
 
 #include "sirius/exception.hpp"
 
+#include <algorithm>
+#include <array>
+
 namespace sirius::exchange {
 
 host_staging parse_host_staging(std::string_view value)
@@ -60,12 +63,36 @@ char const* describe(path p) noexcept
   return "?";
 }
 
+bool ucx_tls_uses_rdma(std::string_view tls) noexcept
+{
+  constexpr std::string_view whitespace = " \t\r\n";
+  tls.remove_prefix(std::min(tls.find_first_not_of(whitespace), tls.size()));
+  if (tls.starts_with('^')) { return false; }
+  constexpr std::array<std::string_view, 11> rdma_transports{
+    "srd", "ib", "rc", "rc_v", "rc_x", "rc_verbs", "rc_mlx5", "rc_gda", "dc", "dc_x", "dc_mlx5"};
+  bool rdma = false;
+  while (!tls.empty()) {
+    auto const comma = tls.find(',');
+    auto transport   = tls.substr(0, comma);
+    auto const first = transport.find_first_not_of(whitespace);
+    transport        = first == std::string_view::npos
+                         ? std::string_view{}
+                         : transport.substr(first, transport.find_last_not_of(whitespace) - first + 1);
+    if (transport == "tcp" || transport == "\\tcp" || transport == "all") { return false; }
+    rdma |= std::ranges::find(rdma_transports, transport) != rdma_transports.end();
+    if (comma == std::string_view::npos) { break; }
+    tls.remove_prefix(comma + 1);
+  }
+  return rdma;
+}
+
 path choose_path(endpoint const& me,
                  endpoint const& peer,
                  host_staging staging,
                  mnnvl_mode mnnvl,
                  bool peer_access,
-                 host_view host)
+                 host_view host,
+                 bool rdma)
 {
   bool const fabric = mnnvl != mnnvl_mode::off && me.fabric_ring && peer.fabric_ring &&
                       me.domain.same_as(peer.domain);
@@ -92,7 +119,7 @@ path choose_path(endpoint const& me,
   if (staging == host_staging::always) { return same_host ? path::shared_memory : path::tcp_lanes; }
   if (fabric) { return path::nvlink_fabric; }
   if (staging == host_staging::never) { return path::nixl; }
-  if (!same_host) { return path::tcp_lanes; }
+  if (!same_host) { return rdma ? path::nixl : path::tcp_lanes; }
   // NVLink, or one GPU, is no PCIe link to share. A peer with peer access and no mirror is
   // written directly.
   bool const stage_crowded =

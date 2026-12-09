@@ -92,6 +92,41 @@ TEST_CASE("off the NVLink fabric, the path is what it was", "[exchange][path]")
     path::nixl);
 }
 
+TEST_CASE("an explicit RDMA UCX profile selects direct writes between hosts", "[exchange][path]")
+{
+  for (auto const tls : {"srd,sm,self,cuda_copy,cuda_ipc",
+                         "rc,sm,self,cuda_copy,cuda_ipc",
+                         "cuda,rc_x",
+                         "dc_mlx5,cuda",
+                         " ib ,cuda"}) {
+    CHECK(ucx_tls_uses_rdma(tls));
+  }
+  for (auto const tls : {"",
+                         "all",
+                         "cuda_copy,cuda_ipc,tcp,self",
+                         "rc, tcp,cuda",
+                         "tcp,srd",
+                         "all,srd",
+                         " ^tcp,srd",
+                         "rc,\\tcp",
+                         "cuda_copy,self"}) {
+    CHECK_FALSE(ucx_tls_uses_rdma(tls));
+  }
+
+  auto const me          = endpoint{0, "0000:01:00.0", true, domain(7, 1), "boot-a", true};
+  auto const near        = endpoint{1, "0000:02:00.0", false, {}, "boot-a", true};
+  auto const far         = endpoint{1, "0000:02:00.0", false, {}, "boot-b", true};
+  auto const fabric_peer = endpoint{1, "0000:02:00.0", true, domain(7, 1), "boot-b", true};
+  auto const pick        = [&](endpoint const& peer, host_staging staging, bool peer_access) {
+    return choose_path(me, peer, staging, mnnvl_mode::automatic, peer_access, {}, true);
+  };
+  CHECK(pick(fabric_peer, host_staging::automatic, false) == path::nvlink_fabric);
+  CHECK(pick(far, host_staging::automatic, false) == path::nixl);
+  CHECK(pick(far, host_staging::always, false) == path::tcp_lanes);
+  CHECK(pick(near, host_staging::automatic, false) == path::shared_memory);
+  CHECK(pick(near, host_staging::automatic, true) == path::nixl);
+}
+
 TEST_CASE("a peer on another host gets TCP lanes unless the NVLink fabric reaches it",
           "[exchange][path]")
 {

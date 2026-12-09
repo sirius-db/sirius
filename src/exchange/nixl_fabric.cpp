@@ -640,6 +640,7 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
     throw sirius::invalid_input_exception(
       "exchange NIXL: {} TCP lanes of {} send slots each", cfg.lanes, cfg.slots_per_lane);
   }
+  if (auto const* tls = std::getenv("UCX_TLS")) { _rdma = ucx_tls_uses_rdma(tls); }
   RMM_CUDA_TRY(cudaGetDevice(&_device));
   _peers.resize(cfg.peers.size());
   for (worker_t r = 0; r < _peers.size(); ++r) {
@@ -734,7 +735,8 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
   // Fetch every peer's metadata from its listener and send it a hello. A peer that is not up
   // yet refuses the fetch, so fetches repeat until the deadline. The listener serves metadata
   // from the agent's start, before its rings are registered, so a peer is ready only once the
-  // metadata loaded here covers the receive ring its hello names; until then it is fetched again.
+  // metadata loaded here covers the receive ring its hello names. NIXL merges a refresh into
+  // the existing descriptors, preserving connections already in progress.
   auto const deadline = std::chrono::steady_clock::now() + cfg.connect_timeout;
   hello mine{_worker,
              static_cast<std::uint32_t>(_device),
@@ -809,7 +811,6 @@ nixl_fabric::nixl_fabric(config cfg, frame_ring& send, frame_ring& recv)
           ++waiting;
           continue;
         }
-        if (fetch) { static_cast<void>(_agent->invalidateRemoteMD(p.agent)); }
       }
       if (fetch && (!known || p.hello)) {
         nixl_opt_args_t at;
@@ -859,7 +860,7 @@ void nixl_fabric::choose_route(worker_t r)
     _staging != host_staging::automatic || !same_host || peer_access(self.pci_bus_id, p.pci_bus_id);
   auto me   = endpoint_of(self, _worker);
   me.mirror = !_mirror_name.empty();
-  p.route   = choose_path(me, endpoint_of(p, r), _staging, _mnnvl, direct, _host);
+  p.route   = choose_path(me, endpoint_of(p, r), _staging, _mnnvl, direct, _host, _rdma);
   if (p.route == path::shared_memory) {
     try {
       map_mirror(r);

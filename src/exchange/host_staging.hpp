@@ -18,11 +18,11 @@
 
 namespace sirius::exchange {
 
-/// Whether writes to a peer go through its pinned host mirror instead of NIXL. automatic: over TCP
-/// lanes to peers on other hosts, and through shared memory to peers on this host whose GPU lacks
-/// peer access to this one (NVML), or, when more than two workers share the host and this GPU has
-/// no active NVLink link, to peers with a mirror on other GPUs. always: also to every peer on
-/// this host.
+/// Whether writes to a peer go through its pinned host mirror instead of NIXL. automatic: use
+/// direct NIXL on a cluster configured for RDMA and TCP lanes on a TCP cluster. Use shared memory
+/// on this host when a GPU lacks peer access (NVML) or when more than two workers share the host,
+/// the peer has a mirror on another GPU, and this GPU has
+/// no active NVLink link. always: also to every peer on this host.
 /// never: NIXL to every peer. remote: TCP lanes to every peer, even on this host (for tests).
 enum class host_staging { automatic, always, never, remote };
 
