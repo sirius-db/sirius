@@ -61,6 +61,9 @@ namespace sirius::op {
  * whose boundaries are then one row several times over, still gives every worker an equal share,
  * and a worker whose range starts inside a row counts only its part of that row. A key the sample
  * holds once gets no fraction when the range has fine_rows_per_range sample rows for each part.
+ * An equal share of the sample is an equal share of the rows only when the workers read about the
+ * same amount: a summary is not sized by what its worker read, so a sample row of a worker that
+ * read more stands for more of the input.
  *
  * No thread waits for another worker: share() sends this worker's summary and returns, and the
  * summaries of the others are kept as they arrive. A query that fails on any worker fails the

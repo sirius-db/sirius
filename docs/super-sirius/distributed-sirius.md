@@ -337,6 +337,10 @@ It is used three ways:
   starts inside a row counts only its part of that row. A key the sample holds once is cut before
   its first row, with no fraction, when each part of the range has `fine_rows_per_range` sample
   rows: a batch is then not searched a second time for the rows equal to it.
+  An equal share of the sample is an equal share of the rows when the workers read about the same
+  amount. A summary is not sized by what its worker read: it has 1024 rows once the worker's
+  sample reached `sort_sample_bytes`, or 32 for each range the worker asked for if that is more.
+  So a sample row of a worker that read more stands for more of the input.
   Rows equal on every sort key can go to either side of a boundary, so the result is still
   sorted. The split follows `SORT_SAMPLE`'s switch, which the `ORDER BY` planner turns on.
 
