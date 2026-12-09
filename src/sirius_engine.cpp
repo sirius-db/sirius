@@ -285,8 +285,8 @@ void sirius_engine::execute()
                                        .query_id           = query_id_,
                                      },
                                      completion_handler_->interrupted);
-      // create_query stamped the scheduler priorities the spill order reads, and no task has
-      // been dispatched yet.
+      // create_query stamped the scheduler priorities the spill order reads; the scheduler starts
+      // after this.
       if (auto repo_manager = runtime_.get_data_repository_manager(query_id_)) {
         runtime_.get_data_repository_registry().set_spill_order(
           query_id_,
