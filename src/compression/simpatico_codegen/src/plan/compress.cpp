@@ -553,8 +553,16 @@ void CompressWalk::emit_generic_node(NodeId n, cudf::column_view col)
     // channel: the str_split rep stays alive until its chars, being compressed here, are,
     // and borrowed offsets are views of the walk's input.
     std::vector<compressible_output> parent_channels;
-    if (auto* onpair = dynamic_cast<onpair_compressor*>(compressor.get());
-        onpair && onpair->config.string_aligned) {
+    auto* onpair = dynamic_cast<onpair_compressor*>(compressor.get());
+    if (onpair && node.attrs.onpair_dictionary) {
+      onpair->config.dictionary = find_onpair_dictionary(*node.attrs.onpair_dictionary);
+      if (!onpair->config.dictionary) {
+        set_error("no OnPair dictionary is cached under token " +
+                  std::to_string(*node.attrs.onpair_dictionary));
+        return;
+      }
+    }
+    if (onpair && onpair->config.string_aligned) {
       PlanNode const& parent           = tree.nodes[input_val.node];
       auto const rep_it                = reprs_by_input.find(ValueId{input_val.node, 0});
       auto const borrowed_it           = borrowed_str_split_offsets.find(input_val.node);
