@@ -45,6 +45,7 @@
 #include <duckdb/planner/logical_operator.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/sirius_test_env.hpp>
+#include <utils/transparent_execution_test_utils.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -56,6 +57,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -121,8 +123,9 @@ class physical_planner : public sirius::planner::sirius_physical_plan_generator 
   }
 };
 
-/// Tables `big` and `big2` (100,000 rows each), `huge` (1,000,000) and `small` (10 rows), with
-/// columns k and v, as Parquet files behind views of one Sirius database.
+/// Parquet fixtures with columns k and v exposed as views in one Sirius database.
+/// `big` and `big2` have 100,000 rows each, `huge` has 1,000,000, `small` has 10, and
+/// `lines` has 100,000 rows over 20,000 keys.
 struct tables {
   sirius::test::scratch_dir scratch{"distribute_plan"};
   std::unique_ptr<sirius::test::shared_test_env> env;
@@ -142,10 +145,14 @@ struct tables {
                            std::to_string(rows) + ")) TO " + path(name) + " (FORMAT PARQUET)");
         REQUIRE_FALSE(r->HasError());
       }
+      // Five rows per key, for a TPC-H Q18 shape over `big` and `lines`.
+      auto r = gen.Query("COPY (SELECT range % 20000 AS k, range % 7 AS v FROM range(100000)) TO " +
+                         path("lines") + " (FORMAT PARQUET)");
+      REQUIRE_FALSE(r->HasError());
     }
     env      = std::make_unique<sirius::test::shared_test_env>(config);
     auto con = env->make_connection();
-    for (auto const* name : {"big", "big2", "huge", "small"}) {
+    for (auto const* name : {"big", "big2", "huge", "small", "lines"}) {
       REQUIRE_FALSE(con
                       .Query(std::string{"CREATE VIEW "} + name +
                              " AS SELECT * FROM read_parquet(" + path(name) + ")")
@@ -194,6 +201,26 @@ struct fixture {
     physical_planner planner(*con->context);
     auto p = planner.lowered(con->ExtractPlan(sql));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
+    return p;
+  }
+
+  /// The one-process plan of @p sql that GPU execution runs: the copy of DuckDB's plan that
+  /// `sirius_optimizer_hook` captures after Sirius's logical rewrites, such as the subquery
+  /// aggregate reuse.
+  plan lowered_after_rewrites(std::string const& sql)
+  {
+    REQUIRE_FALSE(con->Query("SET gpu_execution = true")->HasError());
+    REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
+    // Planning runs the hook, which keeps its copy in the connection's state.
+    std::ignore      = con->ExtractPlan(sql);
+    auto const state = duckdb::get_sirius_connection_state(*con->context);
+    REQUIRE(state);
+    auto captured = state->take_captured_plan_if_current();
+    REQUIRE(captured);
+    physical_planner planner(*con->context);
+    auto p = planner.lowered(std::move(captured));
+    REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
+    REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
     return p;
   }
 
@@ -277,6 +304,18 @@ sirius_physical_operator* find(sirius_physical_operator& node, T type)
     if (auto* found = find(*child, type)) { return found; }
   }
   return nullptr;
+}
+
+/// The operators of @p type in the tree under @p node.
+std::vector<sirius_physical_operator*> find_all(sirius_physical_operator& node, T type)
+{
+  std::vector<sirius_physical_operator*> found;
+  if (node.type == type) { found.push_back(&node); }
+  for (auto& child : node.children) {
+    auto below = find_all(*child, type);
+    found.insert(found.end(), below.begin(), below.end());
+  }
+  return found;
 }
 
 /// The exchange sink directly below @p partition, or null when its input is not exchanged.
@@ -773,5 +812,42 @@ TEST_CASE("distribute_plan fails on every worker when the workers planned differ
   auto const errors = distribute(plans, c, f);
   for (auto const& error : errors) {
     CHECK_THAT(error, Catch::Matchers::ContainsSubstring("planned this query differently"));
+  }
+}
+
+TEST_CASE("distribute_plan places a TPC-H Q18 shape whose IN-subquery sums are reused",
+          "[exchange][planner]")
+{
+  fixture f;
+  // The keys of `big` whose lines sum past 20, with the sum of their lines. The subquery aggregate
+  // reuse reads `lines` once and joins `big` to the subquery's per-key sums.
+  auto const sql = std::string(
+    "SELECT o.v, sum(l.v) FROM big o, lines l WHERE o.k IN (SELECT k FROM lines GROUP BY k "
+    "HAVING sum(v) > 20) AND o.k = l.k GROUP BY o.v");
+  CHECK(find_all(*f.lowered(sql), T::GPU_SCAN).size() == 3);
+
+  auto const reuses = [&] {
+    return sirius::test::get_transparent_execution_stats(*f.con).subquery_aggregate_reuses;
+  };
+  workers c(2, f.gpu());
+  auto const before = reuses();
+  std::vector<plan> plans;
+  for (worker_t r = 0; r < 2; ++r) {
+    plans.push_back(f.lowered_after_rewrites(sql));
+  }
+  CHECK(reuses() - before == 2);
+  REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+  for (auto& p : plans) {
+    CHECK(find_all(*p, T::GPU_SCAN).size() == 2);
+    auto const joins = find_all(*p, T::HASH_JOIN);
+    REQUIRE(joins.size() == 1);
+    CHECK(joins[0]->Cast<sirius::op::sirius_physical_hash_join>().join_type ==
+          duckdb::JoinType::INNER);
+    // The join is placed like any other: its build is broadcast or both sides are hashed.
+    auto [probe, build] = join_sides(*joins[0]);
+    REQUIRE(sink_below(*build));
+    if (sink_below(*build)->spec().routing == exchange_spec::mode::hash) {
+      CHECK(sink_below(*probe));
+    }
   }
 }
