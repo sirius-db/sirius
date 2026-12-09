@@ -20,8 +20,8 @@
  *
  * The SQL tests in test/sql/gpu compare printed values, so a SUM that came back BIGINT in place of
  * HUGEINT, or a DECIMAL of another width, would pass there. These cases keep the type comparison
- * for the type-sensitive queries of those files: sums, averages, casts, decimals, HUGEINT and
- * temporal extraction. Values are not compared here.
+ * for the type-sensitive queries of those files: sums, averages, casts, decimals, HUGEINT,
+ * temporal extraction, timestamp precision casts and date_trunc. Values are not compared here.
  */
 
 #include <catch.hpp>
@@ -29,6 +29,7 @@
 #include <utils/expression_evaluator_strategies.hpp>
 #include <utils/gpu_execution_fixture.hpp>
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -332,4 +333,65 @@ TEST_CASE_METHOD(ResultTypesFixture,
     auto const types = require_cpu_result_types(*this, query);
     REQUIRE(types == std::vector<std::string>(types.size(), "BIGINT"));
   }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - a timestamp cast returns the target precision",
+                 "[integration][gpu_execution][result_types]")
+{
+  // A widened timestamp prints the same text in every precision, so
+  // test/sql/gpu/timestamp_extraction.test cannot see a result of the wrong precision.
+  std::vector<std::string> const precisions = {
+    "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP", "TIMESTAMP_NS"};
+  auto const source   = static_cast<size_t>(GENERATE(0, 1, 2, 3));
+  auto const strategy = GENERATE("materialize", "ast_interpret", "ast_jit");
+  CAPTURE(precisions[source], strategy);
+  run_ok("CREATE TABLE timestamps (id BIGINT, t " + precisions[source] + ")");
+  run_ok(
+    "INSERT INTO timestamps VALUES (0, '1970-01-01 00:00:00'), (1, '2024-03-10 01:02:03.123456'), "
+    "(2, '1700-01-01 12:34:56.789'), (3, 'infinity'), (4, NULL)");
+  run_ok("CHECKPOINT");
+  run_ok(std::string("SET expression_evaluator_strategy = '") + strategy + "'");
+
+  // Every finer precision, and the rounding cast from nanoseconds to microseconds.
+  std::vector<std::string> targets(precisions.begin() + static_cast<std::ptrdiff_t>(source) + 1,
+                                   precisions.end());
+  if (targets.empty()) { targets.push_back("TIMESTAMP"); }
+  for (auto const& target : targets) {
+    for (std::string const cast : {"CAST", "TRY_CAST"}) {
+      auto const types = require_cpu_result_types(
+        *this, "SELECT id, " + cast + "(t AS " + target + ") FROM timestamps");
+      REQUIRE(types == std::vector<std::string>{"BIGINT", target});
+    }
+  }
+}
+
+TEST_CASE_METHOD(ResultTypesFixture,
+                 "result types - a parent of date_trunc on DATE has DuckDB's timestamp type",
+                 "[integration][gpu_execution][result_types]")
+{
+  // The CASE and COALESCE parents of test/sql/gpu/expression_fallback.test: date_trunc on a DATE
+  // is a TIMESTAMP, beside a TIMESTAMP or a TIMESTAMP_MS branch.
+  run_ok("CREATE TABLE trunc_t(k INTEGER, d DATE, ts TIMESTAMP, ts_ms TIMESTAMP_MS);");
+  run_ok(
+    "INSERT INTO trunc_t VALUES"
+    " (1, DATE '2024-06-15', TIMESTAMP '2024-06-15 12:34:56.123456',"
+    "  TIMESTAMP_MS '2024-06-16 01:02:03.456'),"
+    " (2, DATE '1969-12-31', NULL, TIMESTAMP_MS '1970-01-01 00:00:00.001'),"
+    " (3, NULL, TIMESTAMP '2020-01-01 12:30:45', NULL);");
+  run_ok("CHECKPOINT;");
+  for (auto const* unit : {"day", "hour", "minute", "second", "millisecond", "microsecond"}) {
+    auto const trunc = std::string("date_trunc('") + unit + "', d)";
+    for (auto const& query :
+         {"SELECT k, CASE WHEN k % 2 = 0 THEN " + trunc + " ELSE ts END FROM trunc_t;",
+          "SELECT k, CASE WHEN k > 2 THEN " + trunc + " ELSE ts_ms END FROM trunc_t;",
+          "SELECT k, coalesce(" + trunc + ", ts) FROM trunc_t;"}) {
+      require_cpu_result_types(*this, query);
+    }
+  }
+  // Fuzz finding 022-gpu_internal_error-e13f6ef8: a DATE THEN beside TIMESTAMP_MS branches.
+  require_cpu_result_types(
+    *this,
+    "SELECT k, CASE WHEN ts IS NULL THEN date_trunc('day', d) WHEN k = 1 THEN ts_ms"
+    " ELSE CAST(TIMESTAMP '1991-09-07 09:07:46.337000' AS TIMESTAMP_MS) END FROM trunc_t;");
 }
