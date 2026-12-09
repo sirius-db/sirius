@@ -33,6 +33,10 @@ class iceberg_ingestible_table_info;
 class gpu_ingestible;
 }  // namespace sirius::op::scan
 
+namespace sirius::planner {
+struct key_range_split;
+}
+
 namespace sirius {
 namespace transparent {
 class read_view_registry;
@@ -193,6 +197,8 @@ class sirius_physical_table_scan : public sirius_physical_operator {
   uint64_t contract_finalize_generation = 0;
   bool host_export_available            = true;
   std::optional<scan::pre_decline> pre_declined;
+  /// Distributed: this worker's share of the table by key range, which replaces its byte range.
+  std::shared_ptr<sirius::planner::key_range_split const> key_range;
   std::optional<scan::iceberg_delete_inventory> delete_inventory;
 
   std::unique_ptr<operator_data> get_next_task_input_data() override;

@@ -41,6 +41,9 @@ struct exchange_spec {
     range,      ///< By key_columns against range boundaries, set before the first batch. Each
                 ///< input batch must be sorted on key_columns, as ORDER_BY leaves it; each
                 ///< slice stays sorted.
+    key_range,  ///< By one integer key column against key_boundaries, in any order: worker i
+                ///< gets keys from boundary i - 1 (inclusive) to boundary i (exclusive), worker 0
+                ///< also NULL keys, as a key-range split scan (planner/key_range_split.hpp).
     broadcast,  ///< Every row to every worker.
     gather,     ///< Every row to worker `target`.
   };
@@ -60,6 +63,8 @@ struct exchange_spec {
   /// probe key is NULL and the build is not empty, on whichever worker. The extra copy of a keyed
   /// row never matches off its own worker: every probe row with its key hashes to that worker.
   bool null_keys_to_every_worker = false;
+  /// key_range: world size - 1 ascending keys.
+  std::vector<std::int64_t> key_boundaries;
   /// range: the order of each key column.
   std::vector<cudf::order> column_order;
   std::vector<cudf::null_order> null_precedence;

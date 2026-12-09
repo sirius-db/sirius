@@ -82,6 +82,7 @@
 #include "planner/connector_registry.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/gpu_admission.hpp"
+#include "planner/key_range_split.hpp"
 #include "planner/mark_join_conversion.hpp"
 #include "planner/sirius_plan_compressed_schema.hpp"
 #include "planner/sirius_plan_projection_utils.hpp"
@@ -384,10 +385,17 @@ void populate_parquet_table_info(sirius::op::scan::parquet_ingestible_table_info
       throw std::runtime_error(
         "[sirius_physical_plan_generator::build_parquet_table_info] No input files to scan");
     }
-    auto const listed_bytes = op_params.distributed()
-                                ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
-                                : std::vector<std::optional<std::uint64_t>>{};
-    assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    if (scan_op.key_range && op_params.distributed()) {
+      for (auto const& [file, ranges] : scan_op.key_range->share) {
+        info->resolved_file_paths.push_back(resolved_file_paths.at(file));
+        info->resolved_file_ranges.push_back(ranges);
+      }
+    } else {
+      auto const listed_bytes = op_params.distributed()
+                                  ? listed_file_bytes(scan_op.bind_data.get(), resolved_file_paths)
+                                  : std::vector<std::optional<std::uint64_t>>{};
+      assign_files_to_worker(*info, std::move(resolved_file_paths), op_params, listed_bytes);
+    }
   }
 
   info->approximate_batch_size = op_params.scan_task_batch_size;
@@ -1048,6 +1056,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> assemble_gpu_scan_leaf(
   // take the unfiltered row count and any known column widths from them now. Only for a query
   // admission will size: the hint costs a cardinality callback and a statistics callback per
   // string column.
+  gpu_scan->key_range = scan.key_range;
   if (sirius::planner::admission_estimate_needed(context)) {
     gpu_scan->set_admission_hint(sirius::planner::derive_scan_admission_hint(
       context, scan, op_params.avg_variable_column_bytes));
@@ -2432,6 +2441,15 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
     std::this_thread::sleep_for(
       std::chrono::milliseconds{contract_provenance.injections.pause_after_certify_ms});
   prepare_scan_statement(*plan, op_params, context);
+  bool const key_range_splits =
+    op_params.distributed() && op_params.distributed_key_range_splits && sirius_ctx;
+  if (key_range_splits) {
+    planner::plan_key_range_splits(
+      *plan,
+      op_params.exchange_worker,
+      op_params.exchange_peers.size(),
+      planner::parquet_key_range_sources(sirius_ctx->get_scan_manager()));
+  }
   insert_gpu_pipeline_operators_recursive(
     plan, op_params, context, sirius_ctx.get(), contract_provenance);
   if (sirius_ctx && sirius_ctx->physical_counters()->track_units &&
@@ -2451,7 +2469,8 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
       *gpu,
       sirius_ctx->next_distributed_query(context, op_params.distributed_query_id),
       sirius_ctx->get_query_lifecycle_registry(),
-      op_params.distributed_sort_sample_bytes());
+      op_params.distributed_sort_sample_bytes(),
+      key_range_splits);
   }
 }
 

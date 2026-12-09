@@ -94,7 +94,8 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
 {
   using mode = exchange_spec::mode;
   if (!_service) { throw sirius::invalid_input_exception("exchange sink: no exchange service"); }
-  bool const keyed = _spec.routing == mode::hash || _spec.routing == mode::range;
+  bool const keyed =
+    _spec.routing == mode::hash || _spec.routing == mode::range || _spec.routing == mode::key_range;
   if (keyed == _spec.key_columns.empty()) {
     throw sirius::invalid_input_exception(
       "exchange sink: hash and range routing need key columns; broadcast and gather take none");
@@ -113,6 +114,12 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
   if (_spec.routing == mode::range && (_spec.column_order.size() != _spec.key_columns.size() ||
                                        _spec.null_precedence.size() != _spec.key_columns.size())) {
     throw sirius::invalid_input_exception("exchange sink: range routing needs an order per key");
+  }
+  if (_spec.routing == mode::key_range &&
+      (_spec.key_columns.size() != 1 ||
+       _spec.key_boundaries.size() + 1 != _service->world_size())) {
+    throw sirius::invalid_input_exception(
+      "exchange sink: key-range routing needs one key column and world size - 1 boundaries");
   }
   if (_spec.null_keys_to_every_worker && _spec.routing != mode::hash) {
     throw sirius::invalid_input_exception(
@@ -260,6 +267,23 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
     return slices;
   }
 
+  if (_spec.routing == mode::key_range) {
+    std::vector<__int128_t> const boundaries(_spec.key_boundaries.begin(),
+                                             _spec.key_boundaries.end());
+    auto parts = gpu_partition_impl::range_partition(batch,
+                                                     _spec.key_columns.front(),
+                                                     boundaries,
+                                                     stream,
+                                                     *space,
+                                                     batch_telemetry(),
+                                                     {},
+                                                     /*nulls_first=*/true);
+    for (std::size_t r = 0; r < parts.size(); ++r) {
+      slices[r] = std::move(parts[r]);
+    }
+    return slices;
+  }
+
   // Range: the batch is sorted on the keys, so each worker's rows are one contiguous run. Worker i
   // starts at the first row not below boundary i - 1: a row equal to a boundary goes to the
   // higher worker, as SORT_PARTITION splits, and each run stays sorted.
@@ -325,8 +349,9 @@ std::size_t sirius_physical_exchange_sink::no_history_peak_memory_estimate(
 {
   // Hash and range hold a partitioned copy beside their input, and a NULL-key split one more
   // before it; broadcast and gather send the input itself.
-  using mode        = exchange_spec::mode;
-  bool const splits = _spec.routing == mode::hash || _spec.routing == mode::range;
+  using mode = exchange_spec::mode;
+  bool const splits =
+    _spec.routing == mode::hash || _spec.routing == mode::range || _spec.routing == mode::key_range;
   if (!splits) { return 0; }
   return stats.bytes * (_spec.null_keys_to_every_worker ? 3 : 2);
 }

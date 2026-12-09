@@ -1,0 +1,437 @@
+/*
+ * Copyright 2026, Sirius Contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "planner/key_range_split.hpp"
+
+#include "expression/ast/node.hpp"
+#include "expression/ast/reference.hpp"
+#include "log/logging.hpp"
+#include "op/scan/parquet_byte_range.hpp"
+#include "op/sirius_physical_filter.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
+#include "op/sirius_physical_hash_join.hpp"
+#include "op/sirius_physical_operator.hpp"
+#include "op/sirius_physical_projection.hpp"
+#include "op/sirius_physical_table_scan.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
+#include "scan_manager/sirius_scan_manager.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <numeric>
+
+namespace sirius::planner {
+
+namespace {
+
+using T = op::SiriusPhysicalOperatorType;
+
+std::optional<std::int64_t> decode(std::optional<std::vector<std::uint8_t>> const& bytes,
+                                   cudf::io::parquet::Type type)
+{
+  if (!bytes) { return std::nullopt; }
+  if (type == cudf::io::parquet::Type::INT32 && bytes->size() == 4) {
+    std::int32_t v;
+    std::memcpy(&v, bytes->data(), 4);
+    return v;
+  }
+  if (type == cudf::io::parquet::Type::INT64 && bytes->size() == 8) {
+    std::int64_t v;
+    std::memcpy(&v, bytes->data(), 8);
+    return v;
+  }
+  return std::nullopt;
+}
+
+/// A scan's output column.
+struct scan_column {
+  op::sirius_physical_table_scan* scan = nullptr;
+  std::size_t column                   = 0;
+  bool operator<(scan_column const& o) const
+  {
+    return std::tie(scan, column) < std::tie(o.scan, o.column);
+  }
+};
+
+/// The scan column that column @p col of @p node's output is, through operators that pass it on.
+std::optional<scan_column> trace(op::sirius_physical_operator& node, std::size_t col)
+{
+  switch (node.type) {
+    case T::TABLE_SCAN: return scan_column{&node.Cast<op::sirius_physical_table_scan>(), col};
+    case T::FILTER: {
+      auto const& mask = node.Cast<op::sirius_physical_filter>().output_columns;
+      if (auto const* indices = std::get_if<std::vector<cudf::size_type>>(&mask)) {
+        if (col >= indices->size()) { return std::nullopt; }
+        return trace(*node.children[0], static_cast<std::size_t>((*indices)[col]));
+      }
+      return trace(*node.children[0], col);
+    }
+    case T::PROJECTION: {
+      auto const& list = node.Cast<op::sirius_physical_projection>().select_list;
+      if (col >= list.size() || !list[col] || !list[col]->holds<ast::reference>()) {
+        return std::nullopt;
+      }
+      return trace(*node.children[0], list[col]->get<ast::reference>().column_index);
+    }
+    case T::HASH_JOIN: {
+      auto const& join = node.Cast<op::sirius_physical_hash_join>();
+      if (join.join_type == duckdb::JoinType::RIGHT_SEMI ||
+          join.join_type == duckdb::JoinType::RIGHT_ANTI) {
+        return std::nullopt;
+      }
+      auto const& lhs = join.lhs_output_columns.col_idxs;
+      auto const& rhs = join.rhs_output_columns.col_idxs;
+      if (col < lhs.size()) { return trace(*node.children[0], static_cast<std::size_t>(lhs[col])); }
+      if (col - lhs.size() < rhs.size()) {
+        return trace(*node.children[1], static_cast<std::size_t>(rhs[col - lhs.size()]));
+      }
+      return std::nullopt;
+    }
+    case T::HASH_GROUP_BY: {
+      auto const& grouped = node.Cast<op::sirius_physical_grouped_aggregate>();
+      if (grouped.has_grouping_sets() || col >= grouped.group_idx.size()) { return std::nullopt; }
+      return trace(*node.children[0], static_cast<std::size_t>(grouped.group_idx[col]));
+    }
+    default: return std::nullopt;
+  }
+}
+
+/// Scan columns joined or grouped on, as classes of columns equated by join conditions.
+struct key_classes {
+  std::vector<scan_column> columns;  ///< In the order first seen, so every worker numbers alike.
+  std::vector<std::size_t> parent;
+
+  std::size_t add(scan_column c)
+  {
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+      if (!(columns[i] < c) && !(c < columns[i])) { return i; }
+    }
+    columns.push_back(c);
+    parent.push_back(parent.size());
+    return columns.size() - 1;
+  }
+  std::size_t find(std::size_t i) { return parent[i] == i ? i : parent[i] = find(parent[i]); }
+  void join(std::size_t a, std::size_t b)
+  {
+    a = find(a);
+    b = find(b);
+    if (a != b) { parent[std::max(a, b)] = std::min(a, b); }
+  }
+};
+
+void collect(op::sirius_physical_operator& node, key_classes& keys)
+{
+  for (auto& child : node.children) {
+    if (child) { collect(*child, keys); }
+  }
+  if (node.type == T::HASH_JOIN) {
+    auto& join = node.Cast<op::sirius_physical_hash_join>();
+    for (auto const& condition : join.conditions) {
+      if (condition.comparison != comparison_type::equal || !condition.left || !condition.right ||
+          !condition.left->holds<ast::reference>() || !condition.right->holds<ast::reference>()) {
+        continue;
+      }
+      auto const l = trace(*node.children[0], condition.left->get<ast::reference>().column_index);
+      auto const r = trace(*node.children[1], condition.right->get<ast::reference>().column_index);
+      if (l && r) {
+        keys.join(keys.add(*l), keys.add(*r));
+      } else if (l) {
+        keys.add(*l);
+      } else if (r) {
+        keys.add(*r);
+      }
+    }
+  } else if (node.type == T::HASH_GROUP_BY) {
+    auto& grouped = node.Cast<op::sirius_physical_grouped_aggregate>();
+    if (grouped.has_grouping_sets()) { return; }
+    for (auto const g : grouped.group_idx) {
+      if (auto const c = trace(*node.children[0], static_cast<std::size_t>(g))) { keys.add(*c); }
+    }
+  }
+}
+
+/// The file column a scan's output column reads, when it is an INTEGER or BIGINT one.
+std::optional<std::string> file_column(scan_column const& c)
+{
+  auto const& scan = *c.scan;
+  auto const slot  = scan.projection_ids.empty() ? c.column : scan.projection_ids.at(c.column);
+  if (slot >= scan.column_ids.size()) { return std::nullopt; }
+  auto const& id = scan.column_ids[slot];
+  if (id.IsVirtualColumn() || !id.HasPrimaryIndex() || id.HasChildren()) { return std::nullopt; }
+  auto const primary = id.GetPrimaryIndex();
+  if (primary >= scan.names.size() || primary >= scan.returned_types.size()) {
+    return std::nullopt;
+  }
+  auto const type = scan.returned_types[primary].id();
+  if (type != type_id::INTEGER && type != type_id::BIGINT) { return std::nullopt; }
+  return scan.names[primary];
+}
+
+/// A key column of one scan: its row groups, file by file.
+struct member {
+  scan_column column;
+  std::string name;
+  std::vector<std::string> files;
+  std::vector<std::vector<key_row_group>> row_groups;
+  std::int64_t rows = 0;
+  bool clustered    = false;
+};
+
+/// @p row_groups by their first key: a table's row groups in key order, whatever its file order.
+std::vector<key_row_group> by_min_key(std::vector<key_row_group> row_groups)
+{
+  std::stable_sort(row_groups.begin(), row_groups.end(), [](auto const& a, auto const& b) {
+    return std::pair{a.min, a.max} < std::pair{b.min, b.max};
+  });
+  return row_groups;
+}
+
+std::optional<member> describe(scan_column const& c, key_range_sources const& sources)
+{
+  auto name = file_column(c);
+  if (!name) { return std::nullopt; }
+  member m{c, std::move(*name), sources.files(*c.scan)};
+  if (m.files.empty()) { return std::nullopt; }
+  std::vector<key_row_group> all;
+  for (auto const& file : m.files) {
+    auto const footer = sources.footer(file);
+    if (!footer) { return std::nullopt; }
+    auto groups = key_row_groups(*footer, m.name);
+    if (!groups) { return std::nullopt; }
+    for (auto const& g : *groups) {
+      m.rows += g.rows;
+    }
+    all.insert(all.end(), groups->begin(), groups->end());
+    m.row_groups.push_back(std::move(*groups));
+  }
+  // Clustered: no two row groups share more than a key, so a range's rows are in few row groups.
+  m.clustered = !all.empty() && ascending_row_groups(by_min_key(std::move(all)));
+  return m;
+}
+
+}  // namespace
+
+std::optional<std::vector<key_row_group>> key_row_groups(
+  cudf::io::parquet::FileMetaData const& metadata, std::string const& column)
+{
+  std::vector<key_row_group> out;
+  out.reserve(metadata.row_groups.size());
+  for (std::size_t i = 0; i < metadata.row_groups.size(); ++i) {
+    auto const& rg    = metadata.row_groups[i];
+    auto const* chunk = [&]() -> cudf::io::parquet::ColumnChunk const* {
+      for (auto const& c : rg.columns) {
+        if (c.meta_data.path_in_schema.size() == 1 && c.meta_data.path_in_schema[0] == column) {
+          return &c;
+        }
+      }
+      return nullptr;
+    }();
+    if (chunk == nullptr) { return std::nullopt; }
+    auto const& stats = chunk->meta_data.statistics;
+    auto const type   = chunk->meta_data.type;
+    if (stats.is_min_value_exact == false || stats.is_max_value_exact == false) {
+      return std::nullopt;
+    }
+    auto lo = decode(stats.min_value, type);
+    auto hi = decode(stats.max_value, type);
+    if (!lo) { lo = decode(stats.min, type); }
+    if (!hi) { hi = decode(stats.max, type); }
+    key_row_group g;
+    g.rows           = rg.num_rows;
+    g.may_have_nulls = !stats.null_count || *stats.null_count > 0;
+    g.start_offset   = op::scan::detail::row_group_start_offset(metadata, i);
+    if (!lo || !hi) {
+      // A row group of NULL keys alone has no min or max.
+      if (stats.null_count && *stats.null_count == rg.num_rows && rg.num_rows > 0) {
+        g.min = std::numeric_limits<std::int64_t>::max();
+        g.max = std::numeric_limits<std::int64_t>::min();
+        out.push_back(g);
+        continue;
+      }
+      return std::nullopt;
+    }
+    g.min = *lo;
+    g.max = *hi;
+    out.push_back(g);
+  }
+  return out;
+}
+
+bool ascending_row_groups(std::span<key_row_group const> row_groups)
+{
+  std::optional<std::int64_t> end;
+  for (auto const& g : row_groups) {
+    if (g.min > g.max) { continue; }  // NULL keys only
+    if (end && g.min < *end) { return false; }
+    end = g.max;
+  }
+  return true;
+}
+
+std::vector<std::int64_t> key_range_boundaries(std::span<key_row_group const> row_groups,
+                                               std::size_t world)
+{
+  std::int64_t total = 0;
+  for (auto const& g : row_groups) {
+    total += g.rows;
+  }
+  std::vector<std::int64_t> boundaries;
+  std::int64_t before = 0;
+  std::size_t next    = 1;
+  for (auto const& g : row_groups) {
+    if (next >= world) { break; }
+    // Range `next` starts at the first row group starting at or after its share of the rows.
+    if (g.min <= g.max &&
+        before * static_cast<std::int64_t>(world) >= total * static_cast<std::int64_t>(next)) {
+      if (boundaries.empty() || g.min > boundaries.back()) { boundaries.push_back(g.min); }
+      ++next;
+    }
+    before += g.rows;
+  }
+  // Too few row groups for a range each: the last ranges are empty.
+  while (boundaries.size() + 1 < world) {
+    auto const last =
+      boundaries.empty() ? std::numeric_limits<std::int64_t>::max() : boundaries.back();
+    boundaries.push_back(last == std::numeric_limits<std::int64_t>::max() ? last : last + 1);
+  }
+  return boundaries;
+}
+
+key_range worker_key_range(std::span<std::int64_t const> boundaries, std::size_t worker)
+{
+  key_range r;
+  if (worker > 0) { r.lo = boundaries[worker - 1]; }
+  if (worker < boundaries.size()) { r.hi = boundaries[worker]; }
+  r.nulls = worker == 0;
+  return r;
+}
+
+bool overlaps(key_row_group const& rg, key_range const& range)
+{
+  if (range.nulls && rg.may_have_nulls) { return true; }
+  if (rg.min > rg.max) { return false; }
+  if (range.lo && rg.max < *range.lo) { return false; }
+  if (range.hi && rg.min >= *range.hi) { return false; }
+  return true;
+}
+
+key_range_sources parquet_key_range_sources(scan_manager::sirius_scan_manager& scan_manager)
+{
+  return {.files = [](op::sirius_physical_table_scan& scan) -> std::vector<std::string> {
+            auto const name = scan.function.GetName().GetIdentifierName();
+            if (name != "parquet_scan" && name != "read_parquet") { return {}; }
+            // In the order populate_parquet_table_info lists them, which the share indexes.
+            auto files =
+              scan.contract_file_paths.empty()
+                ? resolve_parquet_scan_file_paths(name, scan.bind_data.get(), scan.parameters)
+                : scan.contract_file_paths;
+            for (auto const& f : files) {
+              if (f.find("://") != std::string::npos) { return {}; }
+            }
+            return files;
+          },
+          .footer =
+            [&scan_manager](std::string const& file) { return scan_manager.parquet_footer(file); }};
+}
+
+std::vector<std::shared_ptr<key_range_split const>> plan_key_range_splits(
+  op::sirius_physical_operator& root,
+  std::size_t worker,
+  std::size_t world,
+  key_range_sources const& sources)
+{
+  std::vector<std::shared_ptr<key_range_split const>> out;
+  if (world < 2) { return out; }
+  key_classes keys;
+  collect(root, keys);
+
+  // Each class's members that a split could serve.
+  struct key_class {
+    std::size_t first;  ///< Its first column's index, which orders classes alike on every worker.
+    std::vector<member> members;
+    std::int64_t largest_rows = 0;
+    std::optional<std::size_t> largest;
+  };
+  std::vector<key_class> classes;
+  std::map<std::size_t, std::size_t> class_of_root;
+  for (std::size_t i = 0; i < keys.columns.size(); ++i) {
+    auto const r     = keys.find(i);
+    auto [it, fresh] = class_of_root.try_emplace(r, classes.size());
+    if (fresh) { classes.push_back({i}); }
+    auto& k = classes[it->second];
+    auto m  = describe(keys.columns[i], sources);
+    if (!m) { continue; }
+    if (!k.largest || m->rows > k.largest_rows) {
+      k.largest      = k.members.size();
+      k.largest_rows = m->rows;
+    }
+    k.members.push_back(std::move(*m));
+  }
+  // Keys of the most rows first: a scan of several keys is split on the largest one.
+  std::vector<std::size_t> order(classes.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
+    return classes[a].largest_rows > classes[b].largest_rows;
+  });
+  std::uint32_t next_id = 1;
+  for (auto const c : order) {
+    auto& k = classes[c];
+    if (!k.largest || !k.members[*k.largest].clustered) { continue; }
+    std::vector<key_row_group> table;
+    for (auto const& file : k.members[*k.largest].row_groups) {
+      table.insert(table.end(), file.begin(), file.end());
+    }
+    auto const boundaries = key_range_boundaries(by_min_key(std::move(table)), world);
+    auto const mine       = worker_key_range(boundaries, worker);
+    auto const id         = next_id++;
+    for (auto const& m : k.members) {
+      if (!m.clustered || m.column.scan->key_range) { continue; }
+      auto split           = std::make_shared<key_range_split>();
+      split->id            = id;
+      split->column        = m.name;
+      split->output_column = m.column.column;
+      split->boundaries    = boundaries;
+      std::size_t read = 0, total = 0;
+      for (std::size_t f = 0; f < m.row_groups.size(); ++f) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        for (auto const& g : m.row_groups[f]) {
+          ++total;
+          if (overlaps(g, mine)) {
+            ranges.emplace_back(static_cast<std::uint64_t>(g.start_offset), 1);
+            ++read;
+          }
+        }
+        if (!ranges.empty()) { split->share.emplace_back(f, std::move(ranges)); }
+      }
+      // A worker with no row group reads the first file's magic bytes, which hold none.
+      if (split->share.empty()) { split->share.push_back({0, {{0, 1}}}); }
+      SIRIUS_LOG_INFO(
+        "distributed scan: {} split on key range {} of {} by {} ({} of {} row groups)",
+        m.files.front(),
+        worker,
+        world,
+        m.name,
+        read,
+        total);
+      m.column.scan->key_range = split;
+      out.push_back(std::move(split));
+    }
+  }
+  return out;
+}
+
+}  // namespace sirius::planner

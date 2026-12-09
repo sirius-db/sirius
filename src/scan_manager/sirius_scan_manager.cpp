@@ -1667,6 +1667,25 @@ sirius_scan_manager::~sirius_scan_manager()
   }
 }
 
+std::shared_ptr<cudf::io::parquet::FileMetaData const> sirius_scan_manager::parquet_footer(
+  std::string const& uri)
+{
+  auto const cache_key = normalize_path(uri);
+  auto const io_ctx    = ioctx_for_path(uri, nullptr);
+  if (!io_ctx) { return nullptr; }
+  bool const footer_cached = io_ctx->metadata_store().has_path(cache_key);
+  auto datasource =
+    sirius::io::open_datasource(io_ctx,
+                                cache_key,
+                                footer_cached ? cucascade::io::open_hint::generic
+                                              : cucascade::io::open_hint::parquet_footer_probe);
+  auto const reader_options = cudf::io::parquet_reader_options::builder().build();
+  auto const resolution =
+    op::scan::resolve_parquet_metadata_with_identity(*datasource, 0, uri, reader_options);
+  if (resolution.identity != datasource->get_io_object().identity_cache_key()) { return nullptr; }
+  return resolution.artifact->file_metadata();
+}
+
 parquet_bind_result sirius_scan_manager::describe_parquet(std::string const& uri,
                                                           s3_config_snapshot const* planned)
 {

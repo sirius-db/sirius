@@ -3526,6 +3526,17 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
       get_operator_params(context, scope)->batch_ordering_verify = BooleanValue::Get(value);
     });
   config.AddExtensionOption(
+    "distributed_key_range_splits",
+    "Split Parquet tables ascending on a join or grouping key across workers by key range",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.distributed_key_range_splits),
+    [](ClientContext& context, SetScope scope, Value& value) {
+      if (value.IsNull()) {
+        throw InvalidInputException("distributed_key_range_splits must not be NULL");
+      }
+      get_operator_params(context, scope)->distributed_key_range_splits = BooleanValue::Get(value);
+    });
+  config.AddExtensionOption(
     "late_materialization_min_boundaries",
     "Minimum port crossings saved by a late-materialization deferral",
     LogicalType::INTEGER,

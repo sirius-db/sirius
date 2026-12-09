@@ -12,6 +12,7 @@ target_sources(
           dynamic_filter/dynamic_filter_key_admission.cpp
           dynamic_filter/dynamic_filter_target_discovery.cpp
           distributed_plan.cpp
+          key_range_split.cpp
           gpu_admission.cpp
           join_implied_filters.cpp
           join_key_nullability.cpp

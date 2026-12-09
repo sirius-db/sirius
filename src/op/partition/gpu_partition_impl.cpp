@@ -369,7 +369,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
   ::cuda::stream_ref stream,
   cucascade::memory::memory_space& memory_space,
   const telemetry::batch_telemetry_info& telemetry_info,
-  data::batch_ordering_policy ordering_policy)
+  data::batch_ordering_policy ordering_policy,
+  bool nulls_first)
 {
   auto const num_partitions = static_cast<int>(boundaries.size()) + 1;
   if (num_partitions < 2) {
@@ -400,12 +401,13 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::range_pa
                                        stream,
                                        temp_mr);
   } else {
-    auto const ids       = cudf::upper_bound(cudf::table_view({bounds_col->view()}),
-                                       cudf::table_view({key}),
-                                             {cudf::order::ASCENDING},
-                                             {cudf::null_order::AFTER},
-                                       stream,
-                                       temp_mr);
+    auto const ids =
+      cudf::upper_bound(cudf::table_view({bounds_col->view()}),
+                        cudf::table_view({key}),
+                        {cudf::order::ASCENDING},
+                        {nulls_first ? cudf::null_order::BEFORE : cudf::null_order::AFTER},
+                        stream,
+                        temp_mr);
     auto const row_order = cudf::stable_sorted_order(
       cudf::table_view({ids->view()}), {cudf::order::ASCENDING}, {}, stream, temp_mr);
     reordered = cudf::gather(

@@ -21,24 +21,34 @@
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/wire.hpp"
+#include "expression/ast/comparison.hpp"
+#include "expression/ast/conjunction.hpp"
+#include "expression/ast/constant.hpp"
+#include "expression/ast/node.hpp"
+#include "expression/ast/reference.hpp"
+#include "expression/ast/unary_op.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "op/distributed/bloom_all_gather_merge.hpp"
 #include "op/distributed/sample_all_gather_boundaries.hpp"
 #include "op/dynamic_filter/bloom_sizing.hpp"
 #include "op/scan/parquet_scan_types.hpp"
 #include "op/scan/scan_plan.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
+#include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_gpu_values.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_partition.hpp"
+#include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "op/sirius_physical_table_scan.hpp"
 #include "planner/connector_registry.hpp"
 #include "planner/gpu_admission.hpp"
+#include "planner/key_range_split.hpp"
 #include "planner/substrait_scan_ranges.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_config.hpp"
@@ -70,10 +80,72 @@ using T = SiriusPhysicalOperatorType;
 
 /// Where a subtree's rows are.
 enum class placement {
-  spread,   ///< Across workers, each worker holding some.
-  ranged,   ///< Across workers, worker i holding the i-th range of a sort order.
-  worker0,  ///< On worker 0; what other workers hold is not part of the result.
+  spread,      ///< Across workers, each worker holding some.
+  ranged,      ///< Across workers, worker i holding the i-th range of a sort order.
+  worker0,     ///< On worker 0; what other workers hold is not part of the result.
+  key_ranged,  ///< Across workers, worker i holding the rows whose key is in the i-th range of a
+               ///< key-range split (planner/key_range_split.hpp), and worker 0 its NULL keys.
 };
+
+/// Where a subtree's rows are; when key_ranged, which column holds the key and on which split.
+struct located {
+  placement where;
+  int key             = -1;
+  std::uint32_t split = 0;
+
+  located(placement p) : where(p) {}  // NOLINT(google-explicit-constructor)
+  located(int key, std::uint32_t split) : where(placement::key_ranged), key(key), split(split) {}
+
+  bool operator==(placement p) const { return where == p; }
+};
+
+/// @p in after an operator whose output column j is its input column source[j] (-1: computed).
+located through(located const& in, std::span<cudf::size_type const> source)
+{
+  if (in.where != placement::key_ranged) { return in; }
+  for (std::size_t j = 0; j < source.size(); ++j) {
+    if (source[j] == in.key) { return {static_cast<int>(j), in.split}; }
+  }
+  return placement::spread;
+}
+
+/// The equality conditions of @p join as (probe column, build column).
+std::vector<std::pair<int, int>> equal_keys(op::sirius_physical_hash_join const& join)
+{
+  std::vector<std::pair<int, int>> out;
+  for (auto const& c : join.conditions) {
+    if (c.comparison == comparison_type::equal && c.left && c.right &&
+        c.left->holds<ast::reference>() && c.right->holds<ast::reference>()) {
+      out.emplace_back(static_cast<int>(c.left->get<ast::reference>().column_index),
+                       static_cast<int>(c.right->get<ast::reference>().column_index));
+    }
+  }
+  return out;
+}
+
+/// Where @p join's output rows are, its probe rows at @p probe and build rows at @p build. Its
+/// output is its probe's output columns, then its build's.
+located join_output(op::sirius_physical_hash_join const& join,
+                    located const& probe,
+                    located const& build)
+{
+  using duckdb::JoinType;
+  auto const type = join.join_type;
+  auto const& lhs = join.lhs_output_columns.col_idxs;
+  // A NULL-extended probe row holds no key.
+  if (type == JoinType::INNER || type == JoinType::LEFT || type == JoinType::SEMI ||
+      type == JoinType::ANTI || type == JoinType::MARK) {
+    auto const at = through(probe, lhs);
+    if (at.where == placement::key_ranged) { return at; }
+  }
+  if (type == JoinType::INNER && build.where == placement::key_ranged) {
+    auto const at = through(build, join.rhs_output_columns.col_idxs);
+    if (at.where == placement::key_ranged) {
+      return {static_cast<int>(lhs.size()) + at.key, at.split};
+    }
+  }
+  return placement::spread;
+}
 
 /// A join's Bloom filters are sized for its estimated build rows, within these bounds and
 /// merged_bloom_keys()'s budget: the same size on every worker, since every worker plans the same
@@ -128,7 +200,11 @@ struct rewriter {
   /// The plan's shape, compared across workers.
   std::string shape;
   /// Each CTE_SCAN's rows are where its CTE's materialization put them.
-  std::map<op::sirius_physical_operator const*, placement> cte_scans;
+  std::map<op::sirius_physical_operator const*, located> cte_scans;
+  /// Whether scans split by key range (`sirius_gpu_scan_operator::key_range`) stay where they are;
+  /// each split's boundaries.
+  bool split_scans = false;
+  std::map<std::uint32_t, std::vector<std::int64_t>> split_boundaries;
 
   exchange::stream_id stream() { return exchange::make_stream_id(query, next_stream++); }
 
@@ -197,14 +273,77 @@ struct rewriter {
   placement hash_below(op::sirius_physical_operator& partition_node,
                        bool null_keys_to_every_worker = false)
   {
+    visit(expect(partition_node, T::PARTITION).children[0]);
+    return hash_exchange(partition_node, null_keys_to_every_worker);
+  }
+
+  /// hash_below, on an input already visited.
+  placement hash_exchange(op::sirius_physical_operator& partition_node,
+                          bool null_keys_to_every_worker = false)
+  {
     auto& partition = expect(partition_node, T::PARTITION).Cast<op::sirius_physical_partition>();
-    visit(partition.children[0]);
     exchange_spec spec;
     spec.key_columns               = partition.partition_keys();
     spec.key_cast_types            = partition.specification().key_cast_types;
     spec.null_keys_to_every_worker = null_keys_to_every_worker;
     insert(partition.children[0], std::move(spec), false);
     return placement::spread;
+  }
+
+  /// A key-range exchange on column @p key of @p partition's input, between them, on @p split's
+  /// boundaries: its rows go where that split's scans hold their key. Returns where they are.
+  located range_exchange(op::sirius_physical_operator& partition_node, int key, std::uint32_t split)
+  {
+    auto& partition = expect(partition_node, T::PARTITION);
+    exchange_spec spec;
+    spec.routing        = exchange_spec::mode::key_range;
+    spec.key_columns    = {key};
+    spec.key_boundaries = split_boundaries.at(split);
+    insert(partition.children[0], std::move(spec), false);
+    return {key, split};
+  }
+
+  /// Puts a FILTER above the scan in @p slot keeping the keys of this worker's range of @p split:
+  /// the scan's row groups may hold other workers' keys too.
+  void keep_key_range(duckdb::unique_ptr<op::sirius_physical_operator>& slot,
+                      key_range_split const& split)
+  {
+    auto const key  = split.output_column;
+    auto const type = slot->types.at(key);
+    if (type.id() != type_id::INTEGER && type.id() != type_id::BIGINT) {
+      throw sirius::internal_exception(
+        "distributed plan: a key-range split on column {} of type {}", key, type.to_string());
+    }
+    auto const range = worker_key_range(split.boundaries, service->worker());
+    auto const ref   = [&] {
+      return std::make_unique<ast::node>(ast::reference{static_cast<std::uint32_t>(key), type});
+    };
+    auto const compare = [&](comparison_type op, std::int64_t bound) {
+      auto const payload = type.id() == type_id::INTEGER
+                             ? sirius::value{static_cast<std::int32_t>(bound)}
+                             : sirius::value{bound};
+      return std::make_unique<ast::node>(
+        ast::comparison{op, ref(), std::make_unique<ast::node>(ast::constant{payload, type})});
+    };
+    std::vector<std::unique_ptr<ast::node>> terms;
+    if (range.lo) { terms.push_back(compare(comparison_type::ge, *range.lo)); }
+    if (range.hi) { terms.push_back(compare(comparison_type::lt, *range.hi)); }
+    auto in_range = terms.size() == 1 ? std::move(terms.front())
+                                      : std::make_unique<ast::node>(ast::conjunction{
+                                          ast::conjunction::kind::op_and, std::move(terms)});
+    if (range.nulls) {
+      std::vector<std::unique_ptr<ast::node>> either;
+      either.push_back(std::move(in_range));
+      either.push_back(
+        std::make_unique<ast::node>(ast::unary_op{ast::unary_op::kind::op_is_null, ref()}));
+      in_range = std::make_unique<ast::node>(
+        ast::conjunction{ast::conjunction::kind::op_or, std::move(either)});
+    }
+    auto filter = duckdb::make_uniq<op::sirius_physical_filter>(
+      slot->types, std::move(in_range), slot->estimated_cardinality);
+    if (slot->has_physical_overrides()) { filter->set_physical_types(slot->get_physical_types()); }
+    filter->children.push_back(std::move(slot));
+    slot = std::move(filter);
   }
 
   /// After hash exchanges a worker's build holds only its share of the keys: a filter from it
@@ -242,22 +381,52 @@ struct rewriter {
     shape += "F";
   }
 
-  placement visit(duckdb::unique_ptr<op::sirius_physical_operator>& slot)
+  located visit(duckdb::unique_ptr<op::sirius_physical_operator>& slot)
   {
     auto& node = *slot;
     shape += op::SiriusPhysicalOperatorToString(node.type) + "(";
-    auto const done = [&](placement p) {
+    auto const done = [&](located p) {
       shape += ")";
       return p;
     };
     switch (node.type) {
-      case T::GPU_SCAN: return done(placement::spread);
-      case T::FILTER:
-      case T::PROJECTION:
+      case T::GPU_SCAN: {
+        auto const split_ptr = node.Cast<op::scan::sirius_gpu_scan_operator>().key_range;
+        if (!split_ptr || !split_scans) { return done(placement::spread); }
+        auto const& split = *split_ptr;
+        split_boundaries.emplace(split.id, split.boundaries);
+        shape += "K" + std::to_string(split.id);
+        keep_key_range(slot, split);
+        return done(located{static_cast<int>(split.output_column), split.id});
+      }
+      case T::FILTER: {
+        auto const in       = visit(node.children[0]);
+        auto const& mask    = node.Cast<op::sirius_physical_filter>().output_columns;
+        auto const* indices = std::get_if<std::vector<cudf::size_type>>(&mask);
+        return done(indices ? through(in, *indices) : in);
+      }
+      case T::PROJECTION: {
+        auto const in = visit(node.children[0]);
+        std::vector<cudf::size_type> source;
+        for (auto const& e : node.Cast<op::sirius_physical_projection>().select_list) {
+          source.push_back(e && e->holds<ast::reference>()
+                             ? static_cast<cudf::size_type>(e->get<ast::reference>().column_index)
+                             : -1);
+        }
+        return done(through(in, source));
+      }
       // A join-edge dynamic filter: its filter holds every worker's keys (see HASH_JOIN).
-      case T::DYNAMIC_FILTER:
-      // A partial aggregate keeps its input's placement; its merge above decides the exchange.
-      case T::HASH_GROUP_BY: return done(visit(node.children[0]));
+      case T::DYNAMIC_FILTER: return done(visit(node.children[0]));
+      // A partial aggregate keeps its input's placement; its merge above decides the exchange. Its
+      // output starts with its group columns.
+      case T::HASH_GROUP_BY: {
+        auto const in       = visit(node.children[0]);
+        auto const& grouped = node.Cast<op::sirius_physical_grouped_aggregate>();
+        if (in.where != placement::key_ranged) { return done(in); }
+        if (grouped.has_grouping_sets()) { return done(placement::spread); }
+        std::vector<cudf::size_type> source(grouped.group_idx.begin(), grouped.group_idx.end());
+        return done(through(in, source));
+      }
 
       case T::HASH_JOIN: {
         // Both sides are CONCAT → PARTITION → input.
@@ -272,25 +441,55 @@ struct rewriter {
           auto input        = std::move(build.children[0]->children[0]);
           build.children[0] = std::move(input);
         }
+        auto const probe_rows = visit(probe.children[0]);
+        auto const build_rows = visit(build.children[0]);
+        // A MARK join needs every NULL build key on every worker, which a key range does not give.
+        bool const rangeable = join.join_type != duckdb::JoinType::MARK;
+        auto const keys      = equal_keys(join);
+        // Both sides split on one key range, on a key they are joined on: each worker's rows meet
+        // all their matches on it, as on one GPU, Bloom filters included.
+        if (rangeable && probe_rows == placement::key_ranged &&
+            build_rows == placement::key_ranged && probe_rows.split == build_rows.split &&
+            std::find(keys.begin(), keys.end(), std::pair{probe_rows.key, build_rows.key}) !=
+              keys.end()) {
+          shape += "K";
+          return done(join_output(join, probe_rows, build_rows));
+        }
         if (emits_build_rows_only_with_probe(join.join_type) &&
             bbytes <= max_broadcast_build_bytes &&
             bbytes <= estimated_bytes(*probe.children[0]) / std::max<std::uint64_t>(world - 1, 1)) {
           // Every worker gets the whole build and keeps its probe rows. Its build being whole, its
           // Bloom filters hold every key, as on one GPU: nothing to merge.
           shape += "B";
-          auto const probe_rows = visit(probe.children[0]);
-          visit(build.children[0]);
           insert(
             build.children[0], exchange_spec{.routing = exchange_spec::mode::broadcast}, false);
-          return done(probe_rows == placement::worker0 ? placement::worker0 : placement::spread);
+          return done(probe_rows == placement::worker0
+                        ? located{placement::worker0}
+                        : join_output(join, probe_rows, placement::spread));
         }
         merge_filters_across_workers(join);
+        // One side split by key range on a join key: the other side's rows go to the worker
+        // holding their key, and the split side stays.
+        if (rangeable) {
+          for (auto const& [p, b] : keys) {
+            if (probe_rows == placement::key_ranged && probe_rows.key == p) {
+              shape += "Rb";
+              auto const moved = range_exchange(build, b, probe_rows.split);
+              return done(join_output(join, probe_rows, moved));
+            }
+            if (build_rows == placement::key_ranged && build_rows.key == b) {
+              shape += "Rp";
+              auto const moved = range_exchange(probe, p, build_rows.split);
+              return done(join_output(join, moved, build_rows));
+            }
+          }
+        }
         // Each side's rows meet their matches once both are exchanged on the join keys. A MARK
         // join's NULL build keys match nothing yet turn a missed probe row's mark NULL, so every
         // worker needs them; its sink also sends every worker one build row, so that a NULL probe
         // key's mark is NULL on any worker once the build has rows.
-        hash_below(probe);
-        hash_below(build, join.join_type == duckdb::JoinType::MARK);
+        hash_exchange(probe);
+        hash_exchange(build, join.join_type == duckdb::JoinType::MARK);
         return done(placement::spread);
       }
 
@@ -339,7 +538,7 @@ struct rewriter {
         // under the consumer read it where it is.
         auto const materialized = visit(node.children[0]);
         for (auto const& scan : node.Cast<op::sirius_physical_cte>().cte_scans) {
-          cte_scans[&scan.get()] = materialized;
+          cte_scans.insert_or_assign(&scan.get(), materialized);
         }
         return done(visit(node.children[1]));
       }
@@ -358,13 +557,25 @@ struct rewriter {
             throw sirius::not_implemented_exception(
               "distributed execution: COUNT(DISTINCT) with grouping sets");
           }
-          visit(grouped.children[0]);
+          auto const in = visit(grouped.children[0]);
+          std::vector<cudf::size_type> source(grouped.group_idx.begin(), grouped.group_idx.end());
+          // Rows split by key range on a group key: each worker holds whole groups already.
+          if (auto const at = through(in, source); at == placement::key_ranged) {
+            shape += "K";
+            return done(at);
+          }
           exchange_spec spec;
           spec.key_columns = grouped.group_idx;
           insert(grouped.children[0], std::move(spec), false);
           return done(placement::spread);
         }
-        return done(hash_below(partition));
+        // Partials of rows split by key range on a group key: each worker's are whole groups.
+        // The merge's output starts with the group columns, as the partials' does.
+        if (auto const in = visit(partition.children[0]); in == placement::key_ranged) {
+          shape += "K";
+          return done(in);
+        }
+        return done(hash_exchange(partition));
       }
 
       case T::MERGE_AGGREGATE: {
@@ -484,12 +695,14 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes)
+                     std::uint64_t sort_sample_bytes,
+                     bool key_range_splits)
 {
   rewriter r{service, &gpu, query, &lifecycle, sort_sample_bytes};
+  r.split_scans = key_range_splits;
   try {
     auto const where = r.visit(plan);
-    if (where != placement::worker0) {
+    if (!(where == placement::worker0)) {
       r.insert(plan,
                exchange_spec{.routing = exchange_spec::mode::gather},
                /*ordered=*/where == placement::ranged);

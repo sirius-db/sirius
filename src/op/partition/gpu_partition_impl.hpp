@@ -90,8 +90,10 @@ class gpu_partition_impl {
    * A batch whose ordering (data::batch_ordering) leads with the key is sliced without reordering,
    * and each slice carries the ordering with its bounds narrowed to its range.
    *
-   * @param key_idx The key: null-free, fixed-width and not floating-point.
+   * @param key_idx The key: fixed-width and not floating-point, and null-free when the batch is
+   *        sorted on it.
    * @param boundaries Ascending, as integers the key type stores (see data::key_bounds).
+   * @param nulls_first NULL keys go to partition 0, rather than to the last.
    */
   static std::vector<std::shared_ptr<cucascade::data_batch>> range_partition(
     const cucascade::read_only_data_batch& input,
@@ -100,7 +102,8 @@ class gpu_partition_impl {
     ::cuda::stream_ref stream,
     cucascade::memory::memory_space& memory_space,
     const telemetry::batch_telemetry_info& telemetry_info = {},
-    data::batch_ordering_policy ordering_policy           = {});
+    data::batch_ordering_policy ordering_policy           = {},
+    bool nulls_first                                      = false);
 
   /// Overload without cast types (all keys hashed as-is). Kept for backward compatibility.
   static std::vector<std::shared_ptr<cucascade::data_batch>> hash_partition(

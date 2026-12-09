@@ -40,6 +40,10 @@ namespace cudf {
 class column;
 class table;
 }  // namespace cudf
+namespace sirius::planner {
+struct key_range_split;
+}
+
 namespace sirius::scan_manager {
 class split_connector;
 class sirius_scan_manager;
@@ -251,6 +255,9 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   }
 
   [[nodiscard]] bound_table_scan const& scan_contract() const;
+  /// Distributed: the key-range split this scan reads its share of (planner/key_range_split.hpp).
+  std::shared_ptr<sirius::planner::key_range_split const> key_range;
+
   [[nodiscard]] scan_contract_id contract_id() const noexcept { return _contract_id; }
   [[nodiscard]] std::shared_ptr<transparent::read_view_registry> const& read_views() const noexcept
   {
