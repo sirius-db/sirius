@@ -40,7 +40,7 @@ command runs in the activated environment:
 pixi run make                              # library, C++ tests, and DuckDB extension (uses all cores)
 pixi run make clean                        # wipe the library and wrapper build dirs
 
-pixi run make test                         # build + run the C++ unit tests (scripts/run_unit_tests.py); make test_debug for debug
+pixi run make test                         # build + run the C++ unit tests (scripts/run_unit_tests.py), then the GPU SQL tests (scripts/run_sql_tests.py); with UNITTEST_ARGS, or make test_debug, C++ only
 
 pixi run pre-commit run -a                 # all formatting/lint hooks
 ```

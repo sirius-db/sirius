@@ -26,7 +26,9 @@ pixi run build/release/test/cpp/sirius_unittest "[path_utils]"
 pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, dot-dot and empty segments"
 ```
 
-`make test` builds the release build and runs `scripts/run_unit_tests.py`, which CI also runs.
+`make test` builds the release build and runs `scripts/run_unit_tests.py` and then
+`scripts/run_sql_tests.py` (the GPU SQL tests in `test/sql/gpu`), which CI also runs. With
+`UNITTEST_ARGS` it runs the C++ tests only.
 See [test/README.md](test/README.md) for its options.
 
 Test logs are written to `build/release/test/cpp/log/`, one subdirectory per
