@@ -729,6 +729,8 @@ Merges pre-sorted partitions using `gpu_merge_impl::merge_order_by()` (multi-way
 
 - Custom `get_next_task_input_data()`: drains all batches from the next nonempty range partition per call after the SORT_PARTITION producer finishes. Empty ranges are skipped.
 - Tracks `_current_partition_index` under a mutex and uses the range index as the merged output batch position.
+  In a distributed plan the position travels with the batch through the gather to worker 0
+  (see "Order through the final gather" in [distributed-sirius.md](distributed-sirius.md)).
 - Publishes each range as exactly one batch. A framed `WINDOW` above it evaluates one batch per task and depends on this.
 
 The chain `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` is built in one place, `build_sort_exchange` in `src/planner/sirius_plan_sort_exchange.hpp`, for both a query `ORDER BY` and the input of a framed window. Its `sort_exchange_options` cannot be constructed without an `split_equal_keys` policy: a query `ORDER BY` enables splitting and a framed window disables it.

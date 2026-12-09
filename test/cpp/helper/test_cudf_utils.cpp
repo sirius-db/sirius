@@ -23,6 +23,7 @@
 // sentinel pointers. The make_empty_table tests build real zero-row cuDF columns.
 
 #include "catch.hpp"
+#include "cudf/column_data_buffer.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "helper/logical_type.hpp"
 #include "op/sirius_physical_gpu_values.hpp"
@@ -371,7 +372,8 @@ TEST_CASE("shared column comparison ignores unused storage and checks row validi
   SECTION("string values are checked and sliced views compare against compact storage")
   {
     auto const make_strings = [stream, &make_column](std::string const& text) {
-      rmm::device_buffer chars(text.size(), stream);
+      auto chars = sirius::make_column_data_buffer(
+        text.size(), stream, cudf::get_current_device_resource_ref());
       REQUIRE(cudaMemcpyAsync(
                 chars.data(), text.data(), text.size(), cudaMemcpyHostToDevice, stream.get()) ==
               cudaSuccess);
@@ -379,7 +381,7 @@ TEST_CASE("shared column comparison ignores unused storage and checks row validi
       return cudf::make_strings_column(
         3,
         make_column({0, 1, 2, 3}),
-        std::move(chars),
+        sirius::strings_data_buffer(std::move(chars)),
         0,
         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
     };

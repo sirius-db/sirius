@@ -1,5 +1,6 @@
 #pragma once
 
+#include "codegen/device_buffer.hpp"
 #include "codegen/plan/bit_spec.hpp"
 #include "codegen/plan/leaf_desc.hpp"
 #include "codegen/util/dictionary_view_helper.hpp"
@@ -76,7 +77,7 @@ namespace simpatico {
 
 class decode_frame;
 
-// cuDF 26.12 changed null masks to CUDA buffers, but column data still uses RMM.
+// Copy the validity sidecar into byte-addressed RMM storage.
 inline rmm::device_buffer copy_bitmask_as_data(cudf::column_view const& source,
                                                ::cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
@@ -427,17 +428,19 @@ struct nvcomp_payload_rep : standalone_compressed_representation {
   // cudf allows that).
   nvcomp_payload_rep(cudf::data_type t,
                      cudf::size_type n,
-                     std::unique_ptr<rmm::device_buffer> data,
+                     std::unique_ptr<column_data_buffer> data,
                      size_t comp_sz,
                      size_t uncomp_sz)
     : standalone_compressed_representation(t, n), uncompressed_size(uncomp_sz)
   {
-    channels_.push_back(
-      std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::UINT8},
-                                     static_cast<cudf::size_type>(comp_sz),
-                                     data ? std::move(*data) : rmm::device_buffer{},
-                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-                                     0));
+    channels_.push_back(std::make_unique<cudf::column>(
+      cudf::data_type{cudf::type_id::UINT8},
+      static_cast<cudf::size_type>(comp_sz),
+      data ? std::move(*data)
+           : make_column_data_buffer(
+               0, cudf::get_default_stream(), cudf::get_current_device_resource_ref()),
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+      0));
   }
 
   // Raw access for decompress() impls (avoids a device_buffer round-trip).
@@ -504,7 +507,7 @@ struct bitcomp_compressed_representation : nvcomp_payload_rep {
 
   bitcomp_compressed_representation(cudf::data_type t,
                                     cudf::size_type n,
-                                    std::unique_ptr<rmm::device_buffer> data,
+                                    std::unique_ptr<column_data_buffer> data,
                                     size_t comp_size,
                                     size_t uncomp_size,
                                     int algorithm = 0)
@@ -563,7 +566,7 @@ struct cascaded_compressed_representation : nvcomp_payload_rep {
 
   cascaded_compressed_representation(cudf::data_type t,
                                      cudf::size_type n,
-                                     std::unique_ptr<rmm::device_buffer> data,
+                                     std::unique_ptr<column_data_buffer> data,
                                      size_t comp_size,
                                      size_t uncomp_size,
                                      int num_deltas,
