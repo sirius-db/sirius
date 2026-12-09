@@ -240,9 +240,19 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 | `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each worker's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
 | `broadcast` | every row to every worker | |
 | `gather` | every row to one worker | With `ordered`, each batch travels under the position of the task output it came from |
+| `ghost` | to each other worker, the rows that its `RANGE BETWEEN p PRECEDING AND f FOLLOWING` frames reach; none to this worker | Input batches sorted on one ascending `BIGINT` key, inside this worker's range of a distributed sort; cut at `lower_bound` against that sort's boundaries, each moved by an offset |
 
 Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
+
+`ghost` sends the rows a window needs from other workers when its partitions span them (#2953):
+after a distributed sort worker j owns the keys from boundary j − 1 to boundary j, so a lower
+worker sends it its rows with a key of at least boundary j − 1 less `preceding`, and a higher
+worker its rows with a key below boundary j plus `following`. No plan uses it yet
+(`distribute_plan()` has no `WINDOW` case), and it covers one ascending `BIGINT` key without NULLs
+with literal `RANGE` offsets. `ROWS` offsets need each worker's row count, which the boundaries do
+not give: the test "senders work out the ghost rows of a ROWS frame from all-gathered row counts"
+all-gathers the counts and sends with `exchange_service::send()`, without a sink mode.
 
 `EXCHANGE_SOURCE` starts a pipeline with what every expected sender sent:
 
@@ -549,7 +559,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
 | `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; batch numbers given by the sender; no room; failed writes |
-| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
+| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0; ghost rows of `RANGE` and `ROWS` frames |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
