@@ -41,14 +41,14 @@ jobs:
         with:
           debug-only: ${{ github.event_name == 'pull_request' }} # Dry run on PRs for testing
 
-          stale-issue-message: ':bot: This issue is stale because it has been open ${{ env.STALE_ISSUE_DAYS }} days with no activity. Remove `stale` label or comment to keep this issue open, or this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
+          stale-issue-message: ':bot: This issue is stale because it has been open ${{ env.STALE_ISSUE_DAYS }} days with no activity. Remove `stale` label or comment to keep this issue open. Add the `stale ignore` label to exempt this issue from further checks. If there is no further activity this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
           close-issue-message: ':bot: This issue was closed because it has been stale for ${{ env.STALE_CLOSE_DAYS }} days with no activity.'
           exempt-issue-labels: 'stale ignore'
           days-before-issue-stale: ${{ env.STALE_ISSUE_DAYS }}
           days-before-issue-close: ${{ env.STALE_CLOSE_DAYS }}
           stale-issue-label: 'stale'
 
-          stale-pr-message: ':bot: This pull request is stale because it has been open ${{ env.STALE_PR_DAYS }} days with no activity. Remove `stale` label or comment to keep this PR open, or this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
+          stale-pr-message: ':bot: This pull request is stale because it has been open ${{ env.STALE_PR_DAYS }} days with no activity. Remove `stale` label or comment to keep this PR open. Add the `stale ignore` label to exempt this PR from further checks. If there is no further activity this will be closed in ${{ env.STALE_CLOSE_DAYS }} days.'
           close-pr-message: ':bot: This pull request was closed because it has been stale for ${{ env.STALE_CLOSE_DAYS }} days with no activity.'
           exempt-pr-labels: 'stale ignore'
           exempt-draft-pr: true # Do not review draft PRs
