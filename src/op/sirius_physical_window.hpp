@@ -23,6 +23,7 @@
 #include "op/window/ranking.hpp"
 #include "op/window/whole_partition.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -31,6 +32,25 @@
 #include <vector>
 
 namespace sirius::op {
+
+/**
+ * @brief Progress state of one primary window cursor across subdivisions and transient retries.
+ */
+struct window_cursor_progress {
+  struct sub_cursor {
+    cudf::size_type begin_row = 0;
+    cudf::size_type end_row   = 0;
+    window_key_tuple first_key;
+    window_key_tuple last_key;
+
+    [[nodiscard]] cudf::size_type rows() const noexcept { return end_row - begin_row; }
+  };
+
+  bool initialized                   = false;
+  std::size_t completed_result_bytes = 0;
+  std::vector<sub_cursor> pending_cursors;
+  std::vector<std::shared_ptr<cucascade::data_batch>> completed_outputs;
+};
 
 /**
  * @brief Task input for one primary cursor of a full-key framed window.
@@ -44,15 +64,25 @@ class window_cursor_task_data final : public pipelineable_operator_data {
   window_cursor_task_data(
     std::size_t primary_index,
     std::shared_ptr<cucascade::data_batch> primary_batch,
-    std::vector<std::pair<std::size_t, std::shared_ptr<cucascade::data_batch>>> neighbours)
+    std::vector<std::pair<std::size_t, std::shared_ptr<cucascade::data_batch>>> neighbours,
+    std::size_t admission_bytes = 0,
+    std::shared_ptr<window_cursor_progress> progress_ptr =
+      std::make_shared<window_cursor_progress>())
     : pipelineable_operator_data(
         std::vector<std::shared_ptr<cucascade::data_batch>>{std::move(primary_batch)}),
       _primary_index(primary_index),
-      _neighbours(std::move(neighbours))
+      _neighbours(std::move(neighbours)),
+      _admission_bytes(admission_bytes),
+      _progress(std::move(progress_ptr))
   {
   }
 
   [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
+
+  [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override
+  {
+    return std::max(pipelineable_operator_data::get_estimated_size_in_bytes(), _admission_bytes);
+  }
 
   [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
     std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
@@ -61,7 +91,7 @@ class window_cursor_task_data final : public pipelineable_operator_data {
       throw std::invalid_argument("window_cursor_task_data expects one primary batch");
     }
     auto replacement = std::make_unique<window_cursor_task_data>(
-      _primary_index, std::move(batches.front()), _neighbours);
+      _primary_index, std::move(batches.front()), _neighbours, _admission_bytes, _progress);
     replacement->adopt_row_identity(*this);
     return replacement;
   }
@@ -72,10 +102,13 @@ class window_cursor_task_data final : public pipelineable_operator_data {
   {
     return _neighbours;
   }
+  [[nodiscard]] window_cursor_progress& progress() const noexcept { return *_progress; }
 
  private:
   std::size_t _primary_index;
   std::vector<std::pair<std::size_t, std::shared_ptr<cucascade::data_batch>>> _neighbours;
+  std::size_t _admission_bytes;
+  std::shared_ptr<window_cursor_progress> _progress;
 };
 
 /// The input a window needs, and so the exchange the planner puts under it.
@@ -201,7 +234,25 @@ class sirius_physical_window : public sirius_physical_operator {
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 
+  /// Number of cursor subdivisions performed across tasks of this operator.
+  [[nodiscard]] std::size_t subdivision_count() const noexcept
+  {
+    return _subdivision_count.load(std::memory_order_relaxed);
+  }
+
+  /// Test hooks for bounding per-cursor memory or concatenated row capacity.
+  void set_max_cursor_bytes_for_testing(std::optional<std::size_t> bytes) noexcept
+  {
+    _max_cursor_bytes_override = bytes;
+  }
+  void set_max_concatenated_rows_for_testing(std::optional<std::size_t> rows) noexcept
+  {
+    _max_cursor_rows_override = rows;
+  }
+
  private:
+  std::unique_ptr<operator_data> execute_framed_cursor(window_cursor_task_data const& task_data,
+                                                       ::cuda::stream_ref stream);
   struct ranking_mode {
     window_order order;
     std::vector<ranking_function> functions;
@@ -226,6 +277,9 @@ class sirius_physical_window : public sirius_physical_operator {
   std::size_t _input_width;
   std::vector<cudf::size_type> _partition_columns;
   std::variant<whole_partition_plan, ranking_mode, cumulative_mode, framed_mode> _mode;
+  std::atomic<std::size_t> _subdivision_count{0};
+  std::optional<std::size_t> _max_cursor_bytes_override;
+  std::optional<std::size_t> _max_cursor_rows_override;
 };
 
 }  // namespace sirius::op

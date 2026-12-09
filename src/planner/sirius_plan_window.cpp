@@ -644,9 +644,14 @@ window_plan plan_window_stage(duckdb::LogicalWindow const& window,
     plan.aggregate_plan = plan_aggregate_evaluation(plan);
   }
   if (!plan.framed.empty()) {
-    plan.framed_plan = plan_framed_evaluation(plan);
-    plan.cut_mode =
-      allow_full_key_cuts ? op::framed_cut_mode::full_key : op::framed_cut_mode::partition_keys;
+    plan.framed_plan                = plan_framed_evaluation(plan);
+    bool const supports_cross_batch = std::ranges::none_of(
+      plan.framed_plan->frames, [](op::framed_window_plan::frame const& frame) {
+        return std::holds_alternative<op::framed_window_plan::offset_range_frame>(frame.strategy);
+      });
+    plan.cut_mode = (allow_full_key_cuts && supports_cross_batch)
+                      ? op::framed_cut_mode::full_key
+                      : op::framed_cut_mode::partition_keys;
   }
   return plan;
 }

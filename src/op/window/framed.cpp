@@ -19,6 +19,7 @@
 #include <cudf/aggregation.hpp>
 #include <cudf/binaryop.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/rolling.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -493,12 +494,17 @@ std::vector<cudf::size_type> logical_type_columns(framed_window_plan const& plan
 
 std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& plan,
                                                     cudf::table_view sorted_input,
+                                                    cudf::size_type cursor_offset,
+                                                    cudf::size_type cursor_rows,
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr)
 {
   check_input(plan, sorted_input);
   auto const num_rows = sorted_input.num_rows();
-  if (num_rows == 0) {
+  if (cursor_offset < 0 || cursor_rows < 0 || cursor_offset + cursor_rows > num_rows) {
+    throw std::invalid_argument("Window cursor slice is outside sorted_input");
+  }
+  if (num_rows == 0 || cursor_rows == 0) {
     std::vector<std::unique_ptr<cudf::column>> empty;
     for (auto const& output : plan.outputs) {
       empty.push_back(cudf::make_empty_column(output.type));
@@ -517,9 +523,27 @@ std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& pl
   }
   values = {};
 
+  // Compact raw request results to the cursor slice before computing final outputs.
+  if (cursor_offset != 0 || cursor_rows != num_rows) {
+    for (auto& col : results) {
+      if (!col) { continue; }
+      auto const view =
+        cudf::slice(col->view(), {cursor_offset, cursor_offset + cursor_rows}, stream).front();
+      col = std::make_unique<cudf::column>(view, stream, mr);
+    }
+  }
+
   // 3. Make each output from the request results.
   return std::make_unique<cudf::table>(
     detail::make_window_outputs(plan, std::move(results), stream, mr));
+}
+
+std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& plan,
+                                                    cudf::table_view sorted_input,
+                                                    ::cuda::stream_ref stream,
+                                                    rmm::device_async_resource_ref mr)
+{
+  return evaluate_framed_window(plan, sorted_input, 0, sorted_input.num_rows(), stream, mr);
 }
 
 std::unique_ptr<cudf::table> evaluate_framed_window(

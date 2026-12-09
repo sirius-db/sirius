@@ -173,7 +173,6 @@ TEST_CASE("whole-partition window planning rejects unsupported bound semantics",
 {
   window_fixture fixture;
   auto const expression = GENERATE(
-    "sum(v) OVER (ORDER BY p)",
     "sum(v) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
     "sum(v) OVER (ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING)",
     "sum(v) OVER (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
@@ -253,10 +252,9 @@ TEST_CASE("whole-partition window planner activates only admitted windows",
           "[planner][window_plan]")
 {
   window_fixture fixture;
-  auto logical = fixture.bind("SELECT sum(v) OVER (ORDER BY p) FROM w");
+  auto logical = fixture.bind("SELECT lag(v) OVER (ORDER BY p) FROM w");
   sirius::planner::sirius_physical_plan_generator generator(*fixture.con.context);
-  REQUIRE_THROWS_WITH(generator.create_plan(std::move(logical)),
-                      Catch::Matchers::ContainsSubstring("framed window without PARTITION BY"));
+  REQUIRE_THROWS_AS(generator.create_plan(std::move(logical)), duckdb::NotImplementedException);
   logical       = fixture.bind("SELECT sum(v) OVER () FROM (VALUES (1),(2)) t(v)");
   auto physical = generator.create_plan(std::move(logical));
   auto find     = [](auto&& self, sirius::op::sirius_physical_operator& op) -> bool {
@@ -470,12 +468,6 @@ TEST_CASE("running aggregate planning rejects unsupported shapes", "[planner][wi
   window_fixture fixture;
   std::string const frame = " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
   auto const expression   = GENERATE_COPY(
-    // Without PARTITION BY, a frame or function the running evaluator does not take has no other
-    // GPU evaluator.
-    std::string("sum(v) OVER (ORDER BY q)"),
-    std::string("sum(v) OVER (ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
-    "avg(v) OVER (ORDER BY q" + frame + ")",
-    "max(s) OVER (ORDER BY q" + frame + ")",
     "sum(v::UBIGINT) OVER (PARTITION BY p ORDER BY q" + frame + ")",
     "sum(DISTINCT v) OVER (PARTITION BY p ORDER BY q" + frame + ")",
     "sum(v) FILTER (WHERE v > 0) OVER (PARTITION BY p ORDER BY q" + frame + ")",
@@ -502,6 +494,8 @@ TEST_CASE("ordered aggregates the running evaluator does not take are framed",
   auto const expression   = GENERATE_COPY(
     // The default frame is a RANGE frame, where peers share a result.
     std::string("sum(v) OVER (PARTITION BY p ORDER BY q)"),
+    std::string("sum(v) OVER (ORDER BY q)"),
+    std::string("sum(v) OVER (ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
     std::string("sum(v) OVER (PARTITION BY p ORDER BY q RANGE BETWEEN UNBOUNDED PRECEDING AND "
                   "CURRENT ROW)"),
     std::string("sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
@@ -509,9 +503,12 @@ TEST_CASE("ordered aggregates the running evaluator does not take are framed",
                   "FOLLOWING)"),
     std::string("sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
                   "FOLLOWING)"),
-    // The running evaluator takes neither AVG nor a string MIN or MAX.
+    // The running evaluator takes neither AVG nor a string MIN or MAX, with or without PARTITION
+    // BY.
     "avg(v) OVER (PARTITION BY p ORDER BY q" + frame + ")",
-    "max(s) OVER (PARTITION BY p ORDER BY q" + frame + ")");
+    "avg(v) OVER (ORDER BY q" + frame + ")",
+    "max(s) OVER (PARTITION BY p ORDER BY q" + frame + ")",
+    "max(s) OVER (ORDER BY q" + frame + ")");
   INFO(expression);
   auto logical = fixture.bind("SELECT " + expression + " FROM w", true);
   auto plan    = plan_window(find_window(*logical));
@@ -938,9 +935,7 @@ TEST_CASE("framed window planning rejects unsupported frames", "[planner][window
 {
   window_fixture fixture;
   auto const expression =
-    GENERATE("sum(v) OVER (ORDER BY q ROWS 1 PRECEDING)",
-             "sum(v) OVER (ORDER BY q)",
-             "sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN v PRECEDING AND CURRENT ROW)",
+    GENERATE("sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN v PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN -1 PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)",
              "sum(v) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN 1 PRECEDING AND CURRENT ROW "
@@ -1191,21 +1186,21 @@ TEST_CASE("full-key framed window exchange covers unpartitioned and partitioned 
 
   auto logical = fixture.bind(sql, true);
   if (!partitioned) {
-    CHECK_THROWS_WITH(plan_window(find_window(*logical)),
+    CHECK_THROWS_WITH(plan_window(find_window(*logical), /*allow_full_key_cuts=*/false),
                       Catch::Matchers::ContainsSubstring("framed window without PARTITION BY"));
   } else {
-    CHECK(plan_window(find_window(*logical)).cut_mode == framed_cut_mode::partition_keys);
+    CHECK(plan_window(find_window(*logical), /*allow_full_key_cuts=*/false).cut_mode ==
+          framed_cut_mode::partition_keys);
   }
 
-  auto const bound = plan_window(find_window(*logical), /*allow_full_key_cuts=*/true);
+  auto const bound = plan_window(find_window(*logical));
   CHECK(bound.kind == window_kind::framed);
   CHECK(bound.cut_mode == framed_cut_mode::full_key);
   CHECK(bound.partition_slots.size() == (partitioned ? 1U : 0U));
   REQUIRE(bound.order.columns.size() == 1);
 
   sirius::planner::sirius_physical_plan_generator generator(*fixture.con.context);
-  generator.allow_full_key_window_cuts = true;
-  auto physical                        = generator.create_plan(std::move(logical));
+  auto physical = generator.create_plan(std::move(logical));
   auto root = duckdb::make_uniq<sirius_physical_passthrough_sink>(physical->types, 1, "default");
   root->children.push_back(std::move(physical));
   sirius::planner::sirius_physical_plan_generator::set_parent_ops(*root, nullptr);

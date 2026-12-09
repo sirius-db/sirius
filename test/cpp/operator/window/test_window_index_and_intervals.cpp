@@ -620,3 +620,139 @@ TEST_CASE("planned concatenation preserves exact frame-member row IDs across cut
     }
   }
 }
+
+TEST_CASE(
+  "full-key framed window subdivides oversized cursors and fails irreducible one-row cursors",
+  "[window][window_index][gpu]")
+{
+  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto& space  = *manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
+  auto mr      = sirius::test::operator_utils::get_resource_ref(space);
+  auto stream  = space.acquire_stream();
+
+  // Schema: [row_id (payload), group, order_key, arg (hidden)].
+  std::vector<test_row> const rows{
+    {10, 1, 1},
+    {20, 1, 2},
+    {30, 1, 2},
+    {40, 1, 2},
+    {50, 1, 3},
+    {60, 1, 4},
+    {70, 2, 1},
+    {80, 2, 2},
+    {90, 2, 2},
+    {100, 2, 5},
+  };
+  auto const i32 = cudf::data_type{cudf::type_id::INT32};
+  window_order const order{{2}, {cudf::order::ASCENDING}, {cudf::null_order::AFTER}};
+  std::vector<framed_aggregate> const aggs{
+    {aggregate_id::sum,
+     0,
+     {frame_unit::rows, frame_row_offset{2, true}, frame_row_offset{1, false}}},
+    {aggregate_id::count_star, 0, {frame_unit::range, frame_unbounded{}, frame_current_row{}}},
+    {aggregate_id::max,
+     0,
+     {frame_unit::rows, frame_row_offset{2, true}, frame_row_offset{1, true}}},
+  };
+  auto const plan = plan_framed_window({i32, i32, i32}, {1}, order, aggs);
+
+  auto uncut_table = make_test_table(rows, /*partitioned=*/true, stream, mr);
+  auto expected    = evaluate_framed_window(plan, uncut_table->view(), stream, mr);
+
+  duckdb::vector<sirius::logical_type> const prepared{
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::INTEGER)};
+  duckdb::vector<sirius::logical_type> const outputs{
+    sirius::logical_type::make(sirius::type_id::INTEGER),
+    sirius::logical_type::make(sirius::type_id::HUGEINT),
+    sirius::logical_type::make(sirius::type_id::BIGINT),
+    sirius::logical_type::make(sirius::type_id::INTEGER)};
+
+  auto run_split_window = [&](std::optional<std::size_t> max_concat_rows,
+                              std::optional<std::size_t> max_cursor_bytes,
+                              std::size_t& out_subdivisions) {
+    sirius_physical_window window(
+      outputs, prepared, /*input_width=*/1, plan, rows.size(), framed_cut_mode::full_key);
+    window.set_max_concatenated_rows_for_testing(max_concat_rows);
+    window.set_max_cursor_bytes_for_testing(max_cursor_bytes);
+
+    window_key_spec const key_spec{{1}, order};
+    sirius_physical_window_index index_op(
+      prepared, rows.size(), key_spec, {}, window.range_index());
+    cucascade::shared_data_repository ordered_repo;
+    auto port  = std::make_unique<sirius_physical_operator::port>();
+    port->repo = &ordered_repo;
+    port->type = MemoryBarrierType::FULL;
+    window.add_port("default", std::move(port));
+    index_op.add_next_port_after_sink({&window, "default", {}});
+
+    // Cut inside both group 1's peer run of key=2 and group 2's peer run of key=2: [0..3), [3..8),
+    // [8..10).
+    std::vector<cudf::size_type> const cuts{0, 3, 8, 10};
+    for (std::size_t b = 0; b + 1 < cuts.size(); ++b) {
+      auto slice_view = cudf::slice(uncut_table->view(), {cuts[b], cuts[b + 1]}, stream).front();
+      auto batch = sirius::make_data_batch(std::make_unique<cudf::table>(slice_view, stream, mr),
+                                           space,
+                                           stream,
+                                           sirius::telemetry::batch_telemetry_info{});
+      pipelineable_operator_data in({batch}, b * 2);
+      in.prepare_for_processing(&space, stream);
+      auto indexed = index_op.execute(in, stream);
+      index_op.sink(*indexed, stream);
+    }
+
+    std::vector<cudf::table_view> emitted_views;
+    std::vector<cucascade::read_only_data_batch> keep_alive;
+    while (auto task_in = window.get_next_task_input_data()) {
+      dynamic_cast<pipelineable_operator_data&>(*task_in).prepare_for_processing(&space, stream);
+      auto task_out = window.execute(*task_in, stream);
+      auto ro_list  = dynamic_cast<pipelineable_operator_data&>(*task_out).get_read_only_batches();
+      for (auto& ro : ro_list) {
+        emitted_views.push_back(sirius::get_cudf_table_view(ro));
+        keep_alive.push_back(std::move(ro));
+      }
+    }
+    REQUIRE(ordered_repo.all_empty());
+    out_subdivisions = window.subdivision_count();
+    return cudf::concatenate(emitted_views, stream, mr);
+  };
+
+  SECTION("row-limit cap subdivides multi-row cursors and matches uncut output in order")
+  {
+    // Middle batch [3..8) has 5 cursor rows plus ghosts from both [0..3) and [8..10), exceeding a
+    // 7-row concatenated cap until subdivided; every 1-row/2-row sub-cursor fits within 7 rows!
+    std::size_t subdivisions = 0;
+    auto combined            = run_split_window(/*max_concat_rows=*/7, std::nullopt, subdivisions);
+    CHECK(subdivisions > 0);
+    REQUIRE(combined->num_rows() == static_cast<cudf::size_type>(rows.size()));
+    CHECK(sirius::test::operator_utils::copy_column_to_host<std::int32_t>(
+            combined->view().column(0), stream) ==
+          std::vector<std::int32_t>{10, 20, 30, 40, 50, 60, 70, 80, 90, 100});
+    CHECK(sirius::test::operator_utils::copy_column_to_host<__int128_t>(combined->view().column(1),
+                                                                        stream) ==
+          sirius::test::operator_utils::copy_column_to_host<__int128_t>(expected->view().column(0),
+                                                                        stream));
+    CHECK(sirius::test::operator_utils::copy_column_to_host<std::int64_t>(
+            combined->view().column(2), stream) ==
+          sirius::test::operator_utils::copy_column_to_host<std::int64_t>(
+            expected->view().column(1), stream));
+  }
+
+  SECTION("irreducible one-row cursor exceeding row limit fails with capacity error")
+  {
+    // Group 1 has 6 rows total and the RANGE UNBOUNDED PRECEDING frame at row 5 reads all 6 rows,
+    // so a concatenated row cap of 3 cannot even evaluate a 1-row cursor.
+    std::size_t subdivisions = 0;
+    CHECK_THROWS_WITH(run_split_window(/*max_concat_rows=*/3, std::nullopt, subdivisions),
+                      Catch::Matchers::ContainsSubstring("one-row cursor exceeds cuDF row limit"));
+  }
+
+  SECTION("irreducible one-row cursor exceeding memory budget fails with capacity error")
+  {
+    std::size_t subdivisions = 0;
+    CHECK_THROWS_WITH(
+      run_split_window(std::nullopt, /*max_cursor_bytes=*/16, subdivisions),
+      Catch::Matchers::ContainsSubstring("one-row cursor exceeds GPU memory capacity"));
+  }
+}

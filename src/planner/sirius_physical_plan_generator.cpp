@@ -2021,19 +2021,25 @@ void insert_gpu_pipeline_operators_recursive(
     case sirius::op::SiriusPhysicalOperatorType::STREAMING_LIMIT: {
       // Children are fully expanded: global ORDER BY/TOP N now end in their merge operators.
       // An unresolved INSERTION_ORDER leaf is not proof of unordered input.
-      auto const has_inline_replicate = [](sirius::op::sirius_physical_operator const& input) {
+      auto const has_inline_multi_batch = [](sirius::op::sirius_physical_operator const& input) {
         auto const* current = &input;
-        while (!current->is_source()) {
+        while (true) {
           if (current->type == sirius::op::SiriusPhysicalOperatorType::REPLICATE) { return true; }
-          if (current->children.size() != 1) { break; }
+          if (current->type == sirius::op::SiriusPhysicalOperatorType::WINDOW &&
+              current->Cast<sirius::op::sirius_physical_window>().input_exchange() ==
+                sirius::op::window_exchange::sorted_full_key) {
+            return true;
+          }
+          if (current->is_source() || current->children.size() != 1) { break; }
           current = current->children.front().get();
         }
         return false;
       };
-      // REPLICATE can return several batches in one task, including through projection/filter.
-      // The barrier publishes them separately so LIMIT's one-batch claims remain valid.
+      // REPLICATE or a subdivided full-key WINDOW can return several batches in one task,
+      // including through projection/filter. The barrier publishes them separately so LIMIT's
+      // one-batch claims remain valid.
       if (slot->children.at(0)->output_order() == sirius::OrderPreservationType::NO_ORDER &&
-          !has_inline_replicate(*slot->children.at(0))) {
+          !has_inline_multi_batch(*slot->children.at(0))) {
         auto& limit      = slot->Cast<sirius::op::sirius_physical_streaming_limit>();
         auto replacement = duckdb::make_uniq<sirius::op::sirius_physical_unordered_streaming_limit>(
           limit.types,

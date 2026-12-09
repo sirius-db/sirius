@@ -19,15 +19,27 @@
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "op/key_preparation.hpp"
+#include "pipeline/batch_lock_utils.hpp"
 #include "pipeline/sirius_pipeline.hpp"  // IWYU pragma: keep
+#include "sirius/exception.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <rmm/error.hpp>
+
+#include <cucascade/memory/error.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
+#include <cucascade/utils/overloaded.hpp>
+
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 
 namespace sirius::op {
 
@@ -241,8 +253,19 @@ std::unique_ptr<operator_data> sirius_physical_window::get_next_task_input_data(
     }
     auto claimed = framed->claims->claim_next(*port->repo);
     if (!claimed) { return nullptr; }
-    return std::make_unique<window_cursor_task_data>(
-      claimed->primary_index, std::move(claimed->primary_batch), std::move(claimed->neighbours));
+    auto const descs      = framed->range_index->descriptors();
+    std::size_t max_neigh = 0;
+    std::size_t ghost_sum = 0;
+    for (auto const& [idx, _] : claimed->neighbours) {
+      max_neigh = std::max(max_neigh, descs[idx].bytes);
+      ghost_sum = memory::saturating_add(ghost_sum, descs[idx].bytes / 2);
+    }
+    auto const admission = memory::saturating_add(descs[claimed->primary_index].bytes,
+                                                  memory::saturating_add(max_neigh, ghost_sum));
+    return std::make_unique<window_cursor_task_data>(claimed->primary_index,
+                                                     std::move(claimed->primary_batch),
+                                                     std::move(claimed->neighbours),
+                                                     admission);
   }
   // CONCAT preserves bucket indices in its ordinary publication. The base acquisition only
   // pops repository partition 0. Drain all buckets here, including gaps, one assembled batch
@@ -299,11 +322,471 @@ std::size_t sirius_physical_window::no_history_peak_memory_estimate(input_stats 
   return workspace_bytes(rows, stats.bytes);
 }
 
+namespace {
+
+struct window_row_limit_exceeded : std::exception {};
+
+struct active_framed_layout {
+  std::vector<cudf::size_type> active_slots;
+  std::vector<std::optional<cudf::data_type>> restore_active;
+  framed_window_plan active_plan;
+};
+
+active_framed_layout make_active_framed_layout(framed_window_plan const& plan,
+                                               duckdb::vector<logical_type> const& prepared_types)
+{
+  std::vector<cudf::size_type> slots;
+  auto const add = [&](cudf::size_type slot) {
+    if (std::find(slots.begin(), slots.end(), slot) == slots.end()) { slots.push_back(slot); }
+  };
+  for (auto const s : plan.group_columns) {
+    add(s);
+  }
+  for (auto const s : plan.order.columns) {
+    add(s);
+  }
+  for (auto const s : plan.argument_columns) {
+    add(s);
+  }
+  for (auto const& val : plan.values) {
+    add(val.input_column);
+  }
+  std::sort(slots.begin(), slots.end());
+
+  auto const remap = [&](cudf::size_type slot) {
+    auto const it = std::lower_bound(slots.begin(), slots.end(), slot);
+    return static_cast<cudf::size_type>(it - slots.begin());
+  };
+
+  auto remapped = plan;
+  for (auto& s : remapped.group_columns) {
+    s = remap(s);
+  }
+  for (auto& s : remapped.order.columns) {
+    s = remap(s);
+  }
+  for (auto& s : remapped.argument_columns) {
+    s = remap(s);
+  }
+  for (auto& val : remapped.values) {
+    val.input_column = remap(val.input_column);
+  }
+
+  auto const logical_cols = logical_type_columns(plan);
+  std::vector<std::optional<cudf::data_type>> restore_active;
+  restore_active.reserve(slots.size());
+  for (auto const slot : slots) {
+    if (std::find(logical_cols.begin(), logical_cols.end(), slot) != logical_cols.end()) {
+      restore_active.push_back(require_cudf_type(prepared_types[static_cast<std::size_t>(slot)]));
+    } else {
+      restore_active.push_back(std::nullopt);
+    }
+  }
+  return {std::move(slots), std::move(restore_active), std::move(remapped)};
+}
+
+std::size_t fixed_width_lower_bound(std::vector<cudf::data_type> const& types)
+{
+  std::size_t total = 0;
+  for (auto const& type : types) {
+    auto const width = cudf::is_fixed_width(type) ? cudf::size_of(type) : sizeof(cudf::size_type);
+    total            = memory::saturating_add(total, width);
+  }
+  return total;
+}
+
+}  // namespace
+
+std::unique_ptr<operator_data> sirius_physical_window::execute_framed_cursor(
+  window_cursor_task_data const& task_data, ::cuda::stream_ref stream)
+{
+  auto const& framed = std::get<framed_mode>(_mode);
+  if (!framed.range_index || !framed.range_index->is_finalized()) {
+    throw internal_exception("Full-key framed window executed before its range index finalized");
+  }
+  auto const descs   = framed.range_index->descriptors();
+  auto const primary = task_data.primary_index();
+  if (primary >= descs.size()) {
+    throw internal_exception(
+      "Primary cursor index {} exceeds finalized descriptor count {}", primary, descs.size());
+  }
+
+  auto primary_batches = task_data.get_read_only_batches();
+  if (primary_batches.size() != 1) {
+    throw internal_exception("Full-key framed window task expects one primary batch");
+  }
+  auto& primary_ro = primary_batches.front();
+  // INVARIANT: all input batches arrive on target_space via
+  // gpu_pipeline_task::execute -> pipelineable_operator_data::prepare_for_processing
+  // -> lock_or_prepare_batch.
+  // See docs/super-sirius/pipeline-execution.md "Per-task-device contract under SCHED-RR".
+  auto& space = *primary_ro.get_memory_space();
+  auto mr     = space.get_default_allocator();
+  primary_ro.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
+
+  auto const primary_table = get_cudf_table_view(primary_ro);
+  if (static_cast<std::size_t>(primary_table.num_columns()) != _prepared_types.size()) {
+    throw std::invalid_argument("Window prepared input width mismatch");
+  }
+  auto const n_primary = primary_table.num_rows();
+  if (n_primary == 0) {
+    return std::make_unique<pipelineable_operator_data>(
+      std::vector<std::shared_ptr<cucascade::data_batch>>{});
+  }
+
+  std::vector<cudf::data_type> result_cudf_types;
+  for (std::size_t i = _input_width; i < types.size(); ++i) {
+    result_cudf_types.push_back(require_cudf_type(types[i]));
+  }
+  auto const result_row_width = fixed_width_lower_bound(result_cudf_types);
+  auto const primary_bytes    = primary_ro.get_data()->get_size_in_bytes();
+  auto const max_memory       = _max_cursor_bytes_override.value_or(space.get_max_memory());
+  auto const max_rows         = _max_cursor_rows_override.value_or(
+    static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max()));
+
+  // Build active-column plan and restore active columns on primary once.
+  auto const active_layout = make_active_framed_layout(framed.plan, _prepared_types);
+  std::vector<std::unique_ptr<cudf::column>> primary_restored_owners;
+  std::vector<cudf::column_view> primary_full_cols(primary_table.begin(), primary_table.end());
+  for (std::size_t i = 0; i < active_layout.active_slots.size(); ++i) {
+    if (!active_layout.restore_active[i]) { continue; }
+    auto const slot = active_layout.active_slots[i];
+    if (auto col = restore_prepared_key(
+          primary_full_cols[slot], *active_layout.restore_active[i], stream, mr)) {
+      primary_full_cols[slot] = col->view();
+      primary_restored_owners.push_back(std::move(col));
+    }
+  }
+  cudf::table_view const primary_restored_table(primary_full_cols);
+  auto const primary_active_view = primary_restored_table.select(active_layout.active_slots);
+
+  std::vector<cudf::data_type> active_cudf_types;
+  active_cudf_types.reserve(active_layout.active_slots.size());
+  for (cudf::size_type c = 0; c < primary_active_view.num_columns(); ++c) {
+    active_cudf_types.push_back(primary_active_view.column(c).type());
+  }
+  auto const active_row_width = fixed_width_lower_bound(active_cudf_types);
+  auto const rolling_per_row =
+    memory::saturating_add(16, memory::saturating_mul(framed.plan.outputs.size(), 48));
+
+  window_key_spec const key_spec{framed.plan.group_columns, framed.plan.order};
+  auto const full_key_cols = key_spec.columns();
+
+  std::unordered_map<std::size_t, std::shared_ptr<cucascade::data_batch>> neighbour_map;
+  neighbour_map.reserve(task_data.neighbours().size());
+  for (auto const& [idx, handle] : task_data.neighbours()) {
+    neighbour_map.emplace(idx, handle);
+  }
+
+  auto& progress = task_data.progress();
+  if (!progress.initialized) {
+    progress.initialized = true;
+    progress.pending_cursors.push_back(
+      {0, n_primary, descs[primary].first_key, descs[primary].last_key});
+  }
+
+  auto const scale_bytes = [](std::size_t bytes, cudf::size_type part, cudf::size_type whole) {
+    if (whole <= 0 || part <= 0) { return std::size_t{0}; }
+    return static_cast<std::size_t>(
+      (static_cast<unsigned __int128>(bytes) * static_cast<unsigned __int128>(part) +
+       static_cast<unsigned __int128>(whole) - 1) /
+      static_cast<unsigned __int128>(whole));
+  };
+
+  auto const split_top_cursor = [&] {
+    auto cur = std::move(progress.pending_cursors.back());
+    progress.pending_cursors.pop_back();
+    _subdivision_count.fetch_add(1, std::memory_order_relaxed);
+    auto const mid = cur.begin_row + (cur.end_row - cur.begin_row) / 2;
+    auto [left_last, right_first] =
+      extract_endpoint_keys(primary_restored_table, full_key_cols, mid - 1, mid + 1, stream, mr);
+    progress.pending_cursors.push_back(
+      {mid, cur.end_row, std::move(right_first), std::move(cur.last_key)});
+    progress.pending_cursors.push_back(
+      {cur.begin_row, mid, std::move(cur.first_key), std::move(left_last)});
+  };
+
+  std::vector<cudf::size_type> payload_slots(_input_width);
+  std::iota(payload_slots.begin(), payload_slots.end(), 0);
+  auto const primary_payload_view = primary_table.select(payload_slots);
+
+  struct window_owner {
+    std::shared_ptr<cudf::table> results;
+    cucascade::read_only_data_batch input;
+    void record_reader_event(::cuda::stream_ref s) const { input.record_reader_event(s); }
+  };
+
+  while (!progress.pending_cursors.empty()) {
+    auto const& cur = progress.pending_cursors.back();
+
+    // Build ordered segment list around `cur`.
+    std::vector<window_cursor_segment> segments;
+    segments.reserve(descs.size() + 2);
+    for (std::size_t b = 0; b < primary; ++b) {
+      segments.push_back(
+        {b, 0, descs[b].rows, descs[b].bytes, descs[b].first_key, descs[b].last_key});
+    }
+    if (cur.begin_row > 0) {
+      auto [prefix_last, _] = extract_endpoint_keys(
+        primary_restored_table, full_key_cols, cur.begin_row - 1, cur.begin_row, stream, mr);
+      segments.push_back({primary,
+                          0,
+                          cur.begin_row,
+                          scale_bytes(primary_bytes, cur.begin_row, n_primary),
+                          descs[primary].first_key,
+                          std::move(prefix_last)});
+    }
+    auto const cursor_seg_idx = segments.size();
+    segments.push_back({primary,
+                        cur.begin_row,
+                        cur.end_row,
+                        scale_bytes(primary_bytes, cur.rows(), n_primary),
+                        cur.first_key,
+                        cur.last_key});
+    if (cur.end_row < n_primary) {
+      auto [suffix_first, _] = extract_endpoint_keys(
+        primary_restored_table, full_key_cols, cur.end_row, cur.end_row + 1, stream, mr);
+      segments.push_back({primary,
+                          cur.end_row,
+                          n_primary,
+                          scale_bytes(primary_bytes, n_primary - cur.end_row, n_primary),
+                          std::move(suffix_first),
+                          descs[primary].last_key});
+    }
+    for (std::size_t b = primary + 1; b < descs.size(); ++b) {
+      segments.push_back(
+        {b, 0, descs[b].rows, descs[b].bytes, descs[b].first_key, descs[b].last_key});
+    }
+
+    auto const planned = plan_window_interval(
+      std::move(segments), cursor_seg_idx, framed.plan, framed.allow_detached_rows);
+
+    // Budget check before accumulating ghost slices.
+    std::size_t const base_live =
+      memory::saturating_add(primary_bytes, progress.completed_result_bytes);
+    std::size_t const min_cur_required = memory::saturating_add(
+      base_live, memory::saturating_mul(static_cast<std::size_t>(cur.rows()), result_row_width));
+    if (cur.rows() == 1 && min_cur_required > max_memory) {
+      throw std::runtime_error("Window one-row cursor exceeds GPU memory capacity");
+    }
+
+    std::size_t max_neighbour_bytes = 0;
+    for (auto const b : planned.claimed_batches) {
+      if (b != primary) { max_neighbour_bytes = std::max(max_neighbour_bytes, descs[b].bytes); }
+    }
+    std::size_t const ghost_rows =
+      planned.conservative_total_rows > static_cast<std::size_t>(cur.rows())
+        ? planned.conservative_total_rows - static_cast<std::size_t>(cur.rows())
+        : 0;
+    std::size_t const retained_ghost_bytes = memory::saturating_mul(ghost_rows, active_row_width);
+    std::size_t const concat_bytes =
+      planned.requests.empty()
+        ? 0
+        : memory::saturating_mul(planned.conservative_total_rows, active_row_width);
+    std::size_t const eval_workspace = memory::saturating_add(
+      memory::saturating_mul(planned.conservative_total_rows, rolling_per_row),
+      memory::saturating_mul(static_cast<std::size_t>(cur.rows()), result_row_width));
+    std::size_t const estimated_peak = memory::saturating_add(
+      memory::saturating_add(base_live, retained_ghost_bytes),
+      std::max(max_neighbour_bytes, memory::saturating_add(concat_bytes, eval_workspace)));
+
+    if (cur.rows() > 1 &&
+        (planned.conservative_total_rows > max_rows || estimated_peak > max_memory)) {
+      split_top_cursor();
+      continue;
+    }
+
+    try {
+      std::vector<window_resolved_slice> all_slices;
+      std::vector<std::unique_ptr<cudf::table>> owned_slices;
+      std::vector<cudf::table_view> slice_views;
+      std::size_t running_rows = 0;
+
+      for (auto const b : planned.claimed_batches) {
+        if (b == primary) {
+          auto b_slices = resolve_batch_slices_on_device(
+            planned, framed.plan, primary, primary_restored_table, stream, mr);
+          for (auto const& s : b_slices) {
+            running_rows = memory::saturating_add(running_rows, static_cast<std::size_t>(s.rows()));
+            if (running_rows > max_rows) { throw window_row_limit_exceeded{}; }
+            auto const sub_view =
+              cudf::slice(primary_active_view, {s.begin_row, s.end_row}, stream).front();
+            if (planned.claimed_batches.size() == 1 && b_slices.size() == 1) {
+              slice_views.push_back(sub_view);
+            } else {
+              owned_slices.push_back(std::make_unique<cudf::table>(sub_view, stream, mr));
+              slice_views.push_back(owned_slices.back()->view());
+            }
+            all_slices.push_back(s);
+          }
+          continue;
+        }
+
+        auto const neigh_it = neighbour_map.find(b);
+        if (neigh_it == neighbour_map.end() || !neigh_it->second) {
+          throw internal_exception("Window task is missing claimed neighbour batch {}", b);
+        }
+        auto locked = pipeline::lock_and_prepare_batch(neigh_it->second, &space, stream);
+        if (!locked) {
+          throw internal_exception("Window task failed to prepare neighbour batch {}", b);
+        }
+        std::shared_ptr<cucascade::data_batch> clone_keepalive;
+        cucascade::read_only_data_batch neigh_ro = std::visit(
+          cucascade::utils::overloaded{
+            [](pipeline::lock_to_existing_batch& existing) { return std::move(existing.ro_lock); },
+            [&clone_keepalive](pipeline::lock_to_new_batch& cloned) {
+              clone_keepalive = std::move(cloned.new_batch);
+              return std::move(cloned.ro_lock);
+            }},
+          *locked);
+
+        neigh_ro.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
+        auto const neigh_raw = get_cudf_table_view(neigh_ro);
+        if (static_cast<std::size_t>(neigh_raw.num_columns()) != _prepared_types.size()) {
+          throw std::invalid_argument("Window neighbour prepared input width mismatch");
+        }
+        std::vector<std::unique_ptr<cudf::column>> neigh_key_restored;
+        std::vector<cudf::column_view> neigh_cols(neigh_raw.begin(), neigh_raw.end());
+        for (std::size_t i = 0; i < active_layout.active_slots.size(); ++i) {
+          if (!active_layout.restore_active[i]) { continue; }
+          auto const slot = active_layout.active_slots[i];
+          // Restore order keys needed before boundary search; argument columns are restored only on
+          // the trimmed slice below.
+          if (std::find(full_key_cols.begin(), full_key_cols.end(), slot) != full_key_cols.end()) {
+            if (auto col = restore_prepared_key(
+                  neigh_cols[slot], *active_layout.restore_active[i], stream, mr)) {
+              neigh_cols[slot] = col->view();
+              neigh_key_restored.push_back(std::move(col));
+            }
+          }
+        }
+        cudf::table_view const neigh_table(neigh_cols);
+        auto b_slices =
+          resolve_batch_slices_on_device(planned, framed.plan, b, neigh_table, stream, mr);
+
+        for (auto const& s : b_slices) {
+          running_rows = memory::saturating_add(running_rows, static_cast<std::size_t>(s.rows()));
+          if (running_rows > max_rows) { throw window_row_limit_exceeded{}; }
+          auto const sub_view =
+            cudf::slice(
+              neigh_table.select(active_layout.active_slots), {s.begin_row, s.end_row}, stream)
+              .front();
+          std::vector<std::unique_ptr<cudf::column>> slice_cols;
+          slice_cols.reserve(static_cast<std::size_t>(sub_view.num_columns()));
+          for (std::size_t i = 0; i < active_layout.active_slots.size(); ++i) {
+            auto const col_view = sub_view.column(static_cast<cudf::size_type>(i));
+            if (active_layout.restore_active[i]) {
+              if (auto widened =
+                    restore_prepared_key(col_view, *active_layout.restore_active[i], stream, mr)) {
+                slice_cols.push_back(std::move(widened));
+                continue;
+              }
+            }
+            slice_cols.push_back(std::make_unique<cudf::column>(col_view, stream, mr));
+          }
+          owned_slices.push_back(std::make_unique<cudf::table>(std::move(slice_cols)));
+          slice_views.push_back(owned_slices.back()->view());
+          all_slices.push_back(s);
+        }
+
+        neigh_ro.record_reader_event(stream);
+        stream.sync();
+        // `neigh_ro` and any temporary cross-GPU `clone_keepalive` release here, before the next
+        // neighbour is rehydrated.
+      }
+
+      auto const resolved =
+        finalize_resolved_window_slices(planned, descs, framed.plan, std::move(all_slices));
+      if (static_cast<std::size_t>(resolved.total_rows) > max_rows) {
+        throw window_row_limit_exceeded{};
+      }
+
+      std::unique_ptr<cudf::table> concat_table;
+      cudf::table_view eval_view;
+      if (slice_views.size() == 1) {
+        eval_view = slice_views.front();
+      } else {
+        concat_table = cudf::concatenate(slice_views, stream, mr);
+        slice_views.clear();
+        owned_slices.clear();
+        eval_view = concat_table->view();
+      }
+
+      auto const adjusted_plan =
+        apply_detached_row_shifts(active_layout.active_plan, resolved.detached_row_shifts);
+      std::shared_ptr<cudf::table> compacted_results = evaluate_framed_window(
+        adjusted_plan, eval_view, resolved.cursor_offset, resolved.cursor_rows, stream, mr);
+      concat_table.reset();
+      owned_slices.clear();
+
+      auto const payload_slice =
+        (cur.begin_row == 0 && cur.end_row == n_primary)
+          ? primary_payload_view
+          : cudf::slice(primary_payload_view, {cur.begin_row, cur.end_row}, stream).front();
+      cudf::table_view const visible{{payload_slice, compacted_results->view()}};
+      auto const result_alloc = compacted_results->alloc_size();
+      auto const batch_bytes =
+        memory::saturating_add(scale_bytes(primary_bytes, cur.rows(), n_primary), result_alloc);
+      window_owner owner{std::move(compacted_results), primary_ro};
+      auto out_batch = make_data_batch_from_view(
+        visible, std::move(owner), batch_bytes, space, stream, batch_telemetry());
+      stream.sync();
+
+      progress.completed_outputs.push_back(std::move(out_batch));
+      progress.completed_result_bytes =
+        memory::saturating_add(progress.completed_result_bytes, result_alloc);
+      progress.pending_cursors.pop_back();
+    } catch (window_row_limit_exceeded const&) {
+      stream.sync();
+      if (cur.rows() <= 1) {
+        throw std::runtime_error("Window one-row cursor exceeds cuDF row limit");
+      }
+      split_top_cursor();
+    } catch (std::overflow_error const& err) {
+      // Distinguish slice row-count overflow from DECIMAL(38) SQL sum overflow.
+      if (std::string_view(err.what()).find("row limit") == std::string_view::npos) { throw; }
+      stream.sync();
+      if (cur.rows() <= 1) {
+        throw std::runtime_error("Window one-row cursor exceeds cuDF row limit");
+      }
+      split_top_cursor();
+    } catch (rmm::out_of_memory const& oom) {
+      (void)cudaStreamSynchronize(stream.get());
+      (void)cudaGetLastError();
+      if (cur.rows() > 1) {
+        split_top_cursor();
+        continue;
+      }
+      auto* adaptor             = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
+      bool const tracked_stream = adaptor && adaptor->is_stream_tracked(stream);
+      if (auto const* cc_oom =
+            dynamic_cast<cucascade::memory::cucascade_out_of_memory const*>(&oom);
+          cc_oom && adaptor) {
+        auto const own_needed = memory::saturating_add(
+          base_live,
+          memory::saturating_add(adaptor->get_allocated_bytes(stream), cc_oom->requested_bytes));
+        if (own_needed > max_memory) {
+          throw std::runtime_error("Window one-row cursor exceeds GPU memory capacity");
+        }
+      }
+      if (!tracked_stream || _max_cursor_bytes_override.has_value()) {
+        throw std::runtime_error("Window one-row cursor exceeds GPU memory capacity");
+      }
+      throw;
+    }
+  }
+
+  return std::make_unique<pipelineable_operator_data>(std::move(progress.completed_outputs));
+}
+
 // Evaluates each input bucket and publishes its columns followed by the window results.
 std::unique_ptr<operator_data> sirius_physical_window::execute(operator_data const& input,
                                                                ::cuda::stream_ref stream)
 {
   nvtx_scoped_range range{"sirius_physical_window::execute"};
+  if (auto const* cursor_data = dynamic_cast<window_cursor_task_data const*>(&input)) {
+    return execute_framed_cursor(*cursor_data, stream);
+  }
   auto const& data = dynamic_cast<pipelineable_operator_data const&>(input);
   auto batches     = data.get_read_only_batches();
   std::vector<std::shared_ptr<cucascade::data_batch>> output;

@@ -196,6 +196,17 @@ std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& pl
                                                     rmm::device_async_resource_ref mr);
 
 /**
+ * @brief Evaluate @p plan over @p sorted_input and materialize only `[cursor_offset,
+ * cursor_offset + cursor_rows)` into the returned output columns.
+ */
+std::unique_ptr<cudf::table> evaluate_framed_window(framed_window_plan const& plan,
+                                                    cudf::table_view sorted_input,
+                                                    cudf::size_type cursor_offset,
+                                                    cudf::size_type cursor_rows,
+                                                    ::cuda::stream_ref stream,
+                                                    rmm::device_async_resource_ref mr);
+
+/**
  * @brief Plan and evaluate framed window aggregates over @p sorted_input in one call.
  *
  * Equivalent to evaluate_framed_window(plan_framed_window(types of @p sorted_input, ...), ...).

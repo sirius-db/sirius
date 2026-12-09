@@ -4222,25 +4222,26 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
   auto* window_op = find_first(plan.get(), SiriusPhysicalOperatorType::WINDOW);
   REQUIRE(window_op != nullptr);
   auto& window = window_op->Cast<sirius::op::sirius_physical_window>();
-  CHECK(window.input_exchange() == sirius::op::window_exchange::sorted);
+  CHECK(window.input_exchange() == sirius::op::window_exchange::sorted_full_key);
   REQUIRE(window.partition_columns().size() == 1);
   auto const partition_slot = static_cast<duckdb::idx_t>(window.partition_columns()[0]);
   REQUIRE(window.order().columns.size() == 1);
   auto const order_slot = static_cast<duckdb::idx_t>(window.order().columns[0]);
 
   REQUIRE(window.children.size() == 1);
-  auto* merge = window.children[0].get();
-  REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
-  // MERGE_SORT ends the merge pipeline, so WINDOW sources its own and streams merged ranges.
-  CHECK(merge->is_sink());
+  auto* index_op = window.children[0].get();
+  REQUIRE(index_op->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
+  CHECK(index_op->is_sink());
   CHECK_FALSE(window.is_sink());
-  CHECK(window.input_barrier_for(*merge) == sirius::op::MemoryBarrierType::PIPELINE);
+  CHECK(window.input_barrier_for(*index_op) == sirius::op::MemoryBarrierType::FULL);
+  auto* merge = index_op->children[0].get();
+  REQUIRE(merge->type == SiriusPhysicalOperatorType::MERGE_SORT);
+  CHECK_FALSE(merge->is_sink());
   auto* partition = merge->children[0].get();
   REQUIRE(partition->type == SiriusPhysicalOperatorType::SORT_PARTITION);
   auto& sample = partition->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
-  CHECK(sample.boundary_key_count() == 1);
-  // A partition must stay whole in one range.
-  CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::no);
+  CHECK(sample.boundary_key_count() == 2);
+  CHECK(sample.split_equal_keys() == sirius::op::split_equal_keys::yes);
   REQUIRE(sample.children[0]->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
   auto& local_sort = sample.children[0]->children[0]->Cast<sirius::op::sirius_physical_order>();
   REQUIRE(local_sort.orders.size() == 2);
@@ -4277,18 +4278,23 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     return partition->children[0]->Cast<sirius::op::sirius_physical_sort_sample>();
   };
 
-  // The outer ORDER BY may split rows equal on its full key and cuts on every key.
+  // The outer ORDER BY ends its own merge pipeline without WINDOW_INDEX.
   auto* outer_merge = find_first(plan.get(), SiriusPhysicalOperatorType::MERGE_SORT);
-  auto& outer       = sample_of(outer_merge);
+  REQUIRE(outer_merge != nullptr);
+  CHECK(outer_merge->is_sink());
+  auto& outer = sample_of(outer_merge);
   CHECK(outer.split_equal_keys() == sirius::op::split_equal_keys::yes);
   CHECK(outer.boundary_key_count() == outer.orders.size());
 
-  // The sort under the window keeps each partition whole and cuts on the partition key.
+  // The sort under the window fuses WINDOW_INDEX onto MERGE_SORT and cuts on the full window key.
   auto* window_op = find_first(plan.get(), SiriusPhysicalOperatorType::WINDOW);
   REQUIRE(window_op != nullptr);
   REQUIRE(window_op->children.size() == 1);
-  auto& inner = sample_of(window_op->children[0].get());
+  REQUIRE(window_op->children[0]->type == SiriusPhysicalOperatorType::WINDOW_INDEX);
+  auto* inner_merge = window_op->children[0]->children[0].get();
+  CHECK_FALSE(inner_merge->is_sink());
+  auto& inner = sample_of(inner_merge);
   CHECK(&inner != &outer);
-  CHECK(inner.split_equal_keys() == sirius::op::split_equal_keys::no);
-  CHECK(inner.boundary_key_count() == 1);
+  CHECK(inner.split_equal_keys() == sirius::op::split_equal_keys::yes);
+  CHECK(inner.boundary_key_count() == 2);
 }

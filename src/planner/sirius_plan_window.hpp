@@ -136,7 +136,7 @@ struct window_plan {
  * @throws duckdb::NotImplementedException if the window is refused. The query then falls back to
  * the CPU.
  */
-window_plan plan_window(duckdb::LogicalWindow const& window, bool allow_full_key_cuts = false);
+window_plan plan_window(duckdb::LogicalWindow const& window, bool allow_full_key_cuts = true);
 
 /**
  * @brief Build the input side of a window: prepare, PARTITION, then CONCAT.
