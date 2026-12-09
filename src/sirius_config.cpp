@@ -676,6 +676,8 @@ try {
   ops.enable_late_materialization         = op.enable_late_materialization.get();
   ops.enable_fused_scan_filter            = op.enable_fused_scan_filter.get();
   ops.enable_low_cardinality_groupby      = op.enable_low_cardinality_groupby.get();
+  ops.enable_batch_ordering               = op.enable_batch_ordering.get();
+  ops.batch_ordering_verify               = op.batch_ordering_verify.get();
   ops.late_materialization_min_boundaries = op.late_materialization_min_boundaries.get();
   ops.late_materialization_min_value_x_boundaries =
     op.late_materialization_min_value_x_boundaries.get();

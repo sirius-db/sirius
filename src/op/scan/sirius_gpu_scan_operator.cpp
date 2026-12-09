@@ -19,6 +19,7 @@
 #include "sirius_config.hpp"
 
 #include <cucascade/io/cache/types.hpp>
+#include <data/batch_ordering.hpp>
 #include <data/data_batch_utils.hpp>
 #include <helper/numeric_narrowing.hpp>
 #include <log/logging.hpp>
@@ -58,6 +59,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -893,6 +895,23 @@ scan_manager::split_connector& sirius_gpu_scan_operator::get_split_connector()
   return *_split_connector;
 }
 
+data::batch_ordering_ptr sirius_gpu_scan_operator::output_ordering(
+  scan_operator_input const& input) const
+{
+  // Filters, decode compaction and keep-masks drop rows without moving them, and carrier casts
+  // keep values, so the pin-time order holds for the output when served slot i is output i.
+  if (!input.ordering || !operator_options().enable_batch_ordering ||
+      !_ingestible->output_assembly_is_leading_identity()) {
+    return nullptr;
+  }
+  std::vector<cudf::size_type> source(types.size());
+  std::iota(source.begin(), source.end(), 0);
+  for (auto const pos : deferred_output().output_positions) {
+    if (pos < source.size()) { source[pos] = -1; }
+  }
+  return data::remap_ordering(*input.ordering, source);
+}
+
 //===----------------------------------------------------------------------===//
 // execute()
 //===----------------------------------------------------------------------===//
@@ -947,8 +966,13 @@ std::unique_ptr<op::operator_data> sirius_gpu_scan_operator::execute(
   auto const emitted_rows  = static_cast<std::size_t>(output_table->num_rows());
   auto const emitted_bytes = output_table->alloc_size();
   auto* const mem_space    = scan_input->gpu_memory_space;
+  auto ordering            = output_ordering(*scan_input);
+  if (ordering && operator_options().batch_ordering_verify) {
+    data::verify_ordering(output_table->view(), *ordering, "scan output", stream);
+  }
   auto batch =
     sirius::make_data_batch(std::move(output_table), *mem_space, stream, batch_telemetry());
+  data::attach_ordering(batch, std::move(ordering));
   detail::check_read_checkpoint(detail::read_checkpoint::BATCH);
   auto const batch_id = batch->get_batch_id();
   std::unique_ptr<operator_data> output;

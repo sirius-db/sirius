@@ -16,6 +16,7 @@
 
 #include "op/aggregate/gpu_aggregate_impl.hpp"
 
+#include "data/batch_ordering.hpp"
 #include "data/data_batch_utils.hpp"
 #include "helper/numeric_narrowing.hpp"
 #include "log/logging.hpp"
@@ -180,8 +181,11 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
   const std::vector<bool>& aggregate_is_wide_integer_sum                   = {},
   bool split_wide_integer_sums                                             = false,
   bool enable_low_cardinality_groupby                                      = true,
-  std::vector<std::unique_ptr<cudf::column>>* encoded_keys                 = nullptr)
+  std::vector<std::unique_ptr<cudf::column>>* encoded_keys                 = nullptr,
+  bool keys_grouped                                                        = false,
+  bool* sorted_output                                                      = nullptr)
 {
+  if (sorted_output != nullptr) { *sorted_output = false; }
   // Sanity check
   if (aggregates.size() != aggregate_idx.size()) {
     throw std::runtime_error(
@@ -413,9 +417,14 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
   // lineitem grouped by l_orderkey from a table pinned in key order, let cuDF use its sorted-keys
   // path. That replaces hashing and global atomics with run detection and segmented reductions.
   // The order is verified per batch, so unsorted batches keep the hash path.
+  // A batch whose ordering (enable_batch_ordering) puts equal keys next to each other needs no
+  // check: cuDF's sorted path finds groups by comparing neighbouring rows for equality, which
+  // dictionary codes and labels preserve.
   bool keys_sorted = false;
-  if (!has_collect_set && group_cols.size() == 1 && key_is_radix_sortable(group_cols[0]) &&
-      !cudf::is_dictionary(group_cols[0].type()) && !encoded_key_strings[0]) {
+  if (keys_grouped && !has_collect_set && !use_label_keys) {
+    keys_sorted = true;
+  } else if (!has_collect_set && group_cols.size() == 1 && key_is_radix_sortable(group_cols[0]) &&
+             !cudf::is_dictionary(group_cols[0].type()) && !encoded_key_strings[0]) {
     keys_sorted = keys_ascending(group_cols[0], stream);
     SIRIUS_LOG_DEBUG(
       "local_grouped_agg: sorted-key check rows={} sorted={}", input_table.num_rows(), keys_sorted);
@@ -647,6 +656,8 @@ std::unique_ptr<cudf::table> grouped_aggregate_table(
 
   // Call cudf groupby and populate output columns
   auto groupby_result = grpby_obj.aggregate(requests, stream, mr);
+  // The sorted path emits groups in input order.
+  if (sorted_output != nullptr) { *sorted_output = keys_sorted && !use_label_keys; }
   // Nothing reads the temporary input buffers after the groupby, so release them before the
   // allocations below. The result loop only reads type metadata from `requests[i].values`.
   temp_struct_cols.clear();
@@ -999,6 +1010,42 @@ std::unique_ptr<cudf::table> expand_grouping_sets(
   return cudf::concatenate(set_views, stream, mr);
 }
 
+/// The ordering of a sorted-path group-by's output (`[keys..., aggregates..., carried...]`),
+/// whose groups come out in input order. With @p keys_grouped the input's ordering carries over to
+/// the key columns; otherwise the single key was checked ascending, which says nothing of bounds.
+data::batch_ordering_ptr grouped_output_ordering(data::batch_ordering const* input,
+                                                 bool keys_grouped,
+                                                 std::vector<cudf::size_type> const& group,
+                                                 cudf::table const& output)
+{
+  if (keys_grouped && input != nullptr) {
+    std::vector<cudf::size_type> source(static_cast<std::size_t>(output.num_columns()), -1);
+    std::copy(group.begin(), group.end(), source.begin());
+    auto remapped = data::remap_ordering(*input, source);
+    if (!remapped) { return nullptr; }
+    auto out = std::make_shared<data::batch_ordering>(*remapped);
+    // One row per group; the leading key alone identifies a group when every other key is a
+    // function of it.
+    auto const leading  = out->keys.front();
+    out->leading_unique = true;
+    for (cudf::size_type k = 0; k < static_cast<cudf::size_type>(group.size()); ++k) {
+      if (k != leading && std::ranges::find(out->determined, k) == out->determined.end()) {
+        out->leading_unique = false;
+      }
+    }
+    return out;
+  }
+  if (group.size() != 1 || output.num_columns() < 1) { return nullptr; }
+  auto const key = output.get_column(0).view();
+  if (key.has_nulls() || !cudf::is_fixed_width(key.type()) || cudf::is_floating_point(key.type())) {
+    return nullptr;
+  }
+  auto out            = std::make_shared<data::batch_ordering>();
+  out->keys           = {0};
+  out->leading_unique = true;
+  return out;
+}
+
 }  // namespace
 
 std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggregate(
@@ -1016,9 +1063,18 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
   const std::vector<bool>& aggregate_is_wide_integer_sum,
   bool split_wide_integer_sums,
   cudf::size_type* num_groups,
-  bool enable_low_cardinality_groupby)
+  bool enable_low_cardinality_groupby,
+  data::batch_ordering_policy ordering_policy)
 {
-  auto output_table = grouped_aggregate_table(get_cudf_table_view(input),
+  auto const input_view = get_cudf_table_view(input);
+  std::vector<cudf::size_type> const group(group_idx.begin(), group_idx.end());
+  auto const input_ordering = ordering_policy.enabled ? data::ordering_of(input) : nullptr;
+  bool const keys_grouped   = input_ordering && data::ordering_groups(*input_ordering, group);
+  if (keys_grouped && ordering_policy.verify) {
+    data::verify_ordering(input_view, *input_ordering, "grouped aggregate input", stream);
+  }
+  bool sorted_output = false;
+  auto output_table  = grouped_aggregate_table(input_view,
                                               group_idx,
                                               aggregates,
                                               aggregate_idx,
@@ -1030,7 +1086,10 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
                                               aggregate_input_max_abs,
                                               aggregate_is_wide_integer_sum,
                                               split_wide_integer_sums,
-                                              enable_low_cardinality_groupby);
+                                              enable_low_cardinality_groupby,
+                                              nullptr,
+                                              keys_grouped,
+                                              &sorted_output);
   if (num_groups != nullptr) { *num_groups = output_table->num_rows(); }
   // The low-cardinality path gathers a dictionary carrier key as-is; the carrier ends here.
   std::vector<std::size_t> decode_keys;
@@ -1048,7 +1107,17 @@ std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouped_aggrega
     }
     output_table = std::make_unique<cudf::table>(std::move(columns));
   }
-  return make_data_batch(std::move(output_table), memory_space, stream, telemetry_info);
+  auto output_ordering =
+    ordering_policy.enabled && sorted_output
+      ? grouped_output_ordering(input_ordering.get(), keys_grouped, group, *output_table)
+      : nullptr;
+  if (output_ordering && ordering_policy.verify) {
+    data::verify_ordering(
+      output_table->view(), *output_ordering, "grouped aggregate output", stream);
+  }
+  auto batch = make_data_batch(std::move(output_table), memory_space, stream, telemetry_info);
+  data::attach_ordering(batch, std::move(output_ordering));
+  return batch;
 }
 
 std::shared_ptr<cucascade::data_batch> gpu_aggregate_impl::local_grouping_sets_aggregate(

@@ -308,7 +308,9 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate_merge::execute(
                                               stream,
                                               *input_batches[0].get_memory_space(),
                                               batch_telemetry(),
-                                              cudf_aggregate_is_wide_integer_sum);
+                                              cudf_aggregate_is_wide_integer_sum,
+                                              {.enabled = operator_options().enable_batch_ordering,
+                                               .verify = operator_options().batch_ordering_verify});
   }
 
   // If no post-processing needed, return merged result directly

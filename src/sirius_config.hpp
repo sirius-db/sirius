@@ -189,6 +189,11 @@ struct operator_params {
   bool enable_late_materialization    = true;
   bool enable_fused_scan_filter       = true;
   bool enable_low_cardinality_groupby = true;
+  /// Carry each batch's sort order and key range (data/batch_ordering.hpp), proven at pin time,
+  /// so operators skip their per-batch order checks and use range partitions and boundary merges.
+  bool enable_batch_ordering = false;
+  /// Check every ordering claim an operator relies on, failing the query when one is wrong.
+  bool batch_ordering_verify = false;
 
   /// Connection-local deferral thresholds, copied into each query's planning policy.
   int late_materialization_min_boundaries                  = 4;

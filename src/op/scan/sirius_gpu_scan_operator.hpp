@@ -17,6 +17,7 @@
 #pragma once
 
 // sirius
+#include <data/batch_ordering.hpp>
 #include <op/scan/dynamic_filter_merge.hpp>
 #include <op/scan/gpu_ingestible.hpp>
 #include <op/scan/scan_admission_hint.hpp>
@@ -166,6 +167,10 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
    * `scan_operator_input::cached_view_possible`.
    */
   [[nodiscard]] bool cached_view_possible() const noexcept;
+
+  /// The order of @p input's rows at this scan's output, from the pin-time order the provider
+  /// served (enable_batch_ordering); null when it does not map onto the output columns.
+  [[nodiscard]] data::batch_ordering_ptr output_ordering(scan_operator_input const& input) const;
 
   // -----------------------------
   // Source interface

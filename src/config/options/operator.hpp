@@ -46,6 +46,16 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_low_cardinality_groupby)
       .describe("dedicated kernel for small string-key group-bys")
       .build();
+  config_option<bool> enable_batch_ordering =
+    option<bool>("enable_batch_ordering")
+      .fallback(defaults().enable_batch_ordering)
+      .describe("carry pin-time sort order and key ranges on batches")
+      .build();
+  config_option<bool> batch_ordering_verify =
+    option<bool>("batch_ordering_verify")
+      .fallback(defaults().batch_ordering_verify)
+      .describe("check every batch ordering claim and fail when one is wrong")
+      .build();
   config_option<int> late_materialization_min_boundaries =
     option<int>("late_materialization_min_boundaries")
       .validate(non_negative<int>{})
@@ -345,6 +355,8 @@ struct operator_options : block_base<operator_options> {
       enable_late_materialization,
       enable_fused_scan_filter,
       enable_low_cardinality_groupby,
+      enable_batch_ordering,
+      batch_ordering_verify,
       late_materialization_min_boundaries,
       late_materialization_min_value_x_boundaries,
       late_materialization_count_defer,

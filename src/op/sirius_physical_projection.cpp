@@ -16,10 +16,12 @@
 
 #include "op/sirius_physical_projection.hpp"
 
+#include "data/batch_ordering.hpp"
 #include "data/data_batch_utils.hpp"
 #include "expression/ast/reference.hpp"
 #include "expression_evaluator/expression_evaluator.hpp"
 #include "sirius/exception.hpp"
+#include "sirius_config.hpp"
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/cudf_utils.hpp>
@@ -109,7 +111,18 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   output_batches.reserve(input_batches.size());
 
+  // Output column j is input column source[j] when it is a passthrough; row order is unchanged.
+  std::vector<cudf::size_type> source;
+  for (auto const& p : column_plan) {
+    source.push_back(
+      p.kind == projection_source::passthrough ? static_cast<cudf::size_type>(p.index) : -1);
+  }
+  bool const carry_ordering = operator_options().enable_batch_ordering;
+
   for (auto& input_ro : input_batches) {
+    auto const input_ordering = carry_ordering ? data::ordering_of(input_ro) : nullptr;
+    auto const ordering =
+      input_ordering ? data::remap_ordering(*input_ordering, source) : data::batch_ordering_ptr{};
     auto input_view = sirius::get_cudf_table_view(input_ro);
     auto& mem = *input_ro.get_memory_space();  // owned by the memory manager (outlives input_ro)
 
@@ -118,6 +131,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
       auto projected_table = evaluator->evaluate(input_view);
       output_batches.push_back(
         sirius::make_data_batch(std::move(projected_table), mem, stream, batch_telemetry()));
+      data::attach_ordering(output_batches.back(), ordering);
       continue;
     }
 
@@ -138,6 +152,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
       // the output batch's lifetime, so the view can never be freed/downgraded out from under us.
       output_batches.push_back(sirius::make_data_batch_from_view(
         out_view, std::move(input_ro), referenced_bytes, mem, stream, batch_telemetry()));
+      data::attach_ordering(output_batches.back(), ordering);
       continue;
     }
 
@@ -179,6 +194,7 @@ std::unique_ptr<operator_data> sirius_physical_projection::execute(const operato
     projection_owner owner{std::move(evaluated), std::move(input_ro)};
     output_batches.push_back(sirius::make_data_batch_from_view(
       out_view, std::move(owner), referenced_bytes, mem, stream, batch_telemetry()));
+    data::attach_ordering(output_batches.back(), ordering);
   }
   return std::make_unique<pipelineable_operator_data>(output_batches, input.get_position());
 }

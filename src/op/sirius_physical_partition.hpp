@@ -21,7 +21,9 @@
 #include "pipeline/data_size_estimator.hpp"
 
 #include <atomic>
+#include <mutex>
 #include <optional>
+#include <vector>
 
 namespace duckdb {
 class SiriusContext;
@@ -114,6 +116,13 @@ class sirius_physical_partition : public sirius_physical_operator {
   sizing_basis _sizing_basis{sizing_basis::measured};
   uint64_t _sizing_bytes{0};
   std::atomic<uint64_t> _actual_bytes{0};
+  /// The range boundaries every batch of this operator is routed by, or nullopt for hash routing.
+  /// Decided once, from the first batch (see range_routing), so equal keys share a partition.
+  [[nodiscard]] std::optional<std::vector<__int128_t>> const& range_routing(
+    cucascade::read_only_data_batch const& first, int count);
+  std::mutex _range_mutex;
+  bool _range_decided{false};
+  std::optional<std::vector<__int128_t>> _range_boundaries;
 };
 
 }  // namespace sirius::op

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "data/batch_ordering.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
 #include <cudf/cudf_utils.hpp>
@@ -74,7 +75,32 @@ class gpu_partition_impl {
     cucascade::memory::memory_space& memory_space,
     const telemetry::batch_telemetry_info& telemetry_info = {},
     uint32_t seed                                         = cudf::DEFAULT_HASH_SEED,
-    bool preserve_input_order                             = false);
+    bool preserve_input_order                             = false,
+    data::batch_ordering_policy ordering_policy           = {});
+
+  /// The @p num_partitions - 1 boundaries that split @p stream_bounds into equally wide ranges.
+  static std::vector<__int128_t> range_boundaries(data::key_bounds stream_bounds,
+                                                  int num_partitions);
+
+  /**
+   * @brief Partition by ranges of one key: keys below `boundaries[0]` go to partition 0, and keys
+   * in `[boundaries[p - 1], boundaries[p])` to partition p. Rows keep their input order within a
+   * partition.
+   *
+   * A batch whose ordering (data::batch_ordering) leads with the key is sliced without reordering,
+   * and each slice carries the ordering with its bounds narrowed to its range.
+   *
+   * @param key_idx The key: null-free, fixed-width and not floating-point.
+   * @param boundaries Ascending, as integers the key type stores (see data::key_bounds).
+   */
+  static std::vector<std::shared_ptr<cucascade::data_batch>> range_partition(
+    const cucascade::read_only_data_batch& input,
+    int key_idx,
+    const std::vector<__int128_t>& boundaries,
+    ::cuda::stream_ref stream,
+    cucascade::memory::memory_space& memory_space,
+    const telemetry::batch_telemetry_info& telemetry_info = {},
+    data::batch_ordering_policy ordering_policy           = {});
 
   /// Overload without cast types (all keys hashed as-is). Kept for backward compatibility.
   static std::vector<std::shared_ptr<cucascade::data_batch>> hash_partition(

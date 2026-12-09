@@ -18,6 +18,7 @@
 
 #include "compression/decompression_pushdown_policy.hpp"
 #include "cudf/cudf_utils.hpp"
+#include "data/batch_ordering.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exec/thread_pool.hpp"
 #include "exec/thread_util.hpp"
@@ -75,6 +76,7 @@
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/storage/data_table.hpp>
 #include <duckdb/storage/single_file_block_manager.hpp>
+#include <duckdb/storage/statistics/numeric_stats.hpp>
 #include <duckdb/storage/storage_manager.hpp>
 #include <duckdb/transaction/duck_transaction.hpp>
 #include <duckdb/transaction/duck_transaction_manager.hpp>
@@ -207,6 +209,37 @@ std::int64_t pinned_chunk_rows(pinned_entry const& entry, std::size_t index)
   return it->second[index] ? it->second[index]->size() : 0;
 }
 
+/// A zone-map bound as the integer its cuDF column stores, for the types the pin-time stats
+/// capture; nullopt otherwise.
+std::optional<__int128_t> zone_map_integer(duckdb::Value const& v)
+{
+  if (v.IsNull()) { return std::nullopt; }
+  switch (v.type().id()) {
+    case duckdb::LogicalTypeId::TINYINT:
+    case duckdb::LogicalTypeId::SMALLINT:
+    case duckdb::LogicalTypeId::INTEGER:
+    case duckdb::LogicalTypeId::BIGINT:
+    case duckdb::LogicalTypeId::UTINYINT:
+    case duckdb::LogicalTypeId::USMALLINT:
+    case duckdb::LogicalTypeId::UINTEGER: return v.GetValue<int64_t>();
+    case duckdb::LogicalTypeId::UBIGINT: return v.GetValue<uint64_t>();
+    case duckdb::LogicalTypeId::DATE: return v.GetValue<duckdb::date_t>().days;
+    default: return std::nullopt;
+  }
+}
+
+std::optional<data::key_bounds> zone_map_bounds(pinned_entry const& entry,
+                                                std::size_t pos,
+                                                std::size_t chunk)
+{
+  auto const* stats = entry.zone_maps.cell(pos, chunk);
+  if (stats == nullptr || !duckdb::NumericStats::HasMinMax(*stats)) { return std::nullopt; }
+  auto const lo = zone_map_integer(duckdb::NumericStats::Min(*stats));
+  auto const hi = zone_map_integer(duckdb::NumericStats::Max(*stats));
+  if (!lo || !hi) { return std::nullopt; }
+  return data::key_bounds{*lo, *hi};
+}
+
 }  // namespace
 
 struct cached_databatch_provider : public databatch_provider {
@@ -247,6 +280,50 @@ struct cached_databatch_provider : public databatch_provider {
       _column_indices.push_back(idx);
     });
     prepare_origin_annotation();
+    prepare_ordering();
+  }
+
+  /// Pick the first served column the pin proved ascending in every chunk, and its bounds over
+  /// the whole entry. Insert-delta rows come from outside the pinned chunks, so a scan carrying
+  /// them claims nothing.
+  void prepare_ordering()
+  {
+    auto const& matrix = _entry.column_storage;
+    if (matrix.empty() || !_delta_splits.empty()) { return; }
+    for (std::size_t sel = 0; sel < _column_indices.size(); ++sel) {
+      auto const pos = _column_indices[sel];
+      bool const ascending =
+        std::ranges::all_of(matrix, [pos](std::vector<pinned_column_storage_meta> const& row) {
+          return pos < row.size() && row[pos].ascending;
+        });
+      if (!ascending) { continue; }
+      _ordered_slot = static_cast<cudf::size_type>(sel);
+      std::optional<data::key_bounds> stream;
+      for (std::size_t c = 0; c < matrix.size(); ++c) {
+        auto const b = zone_map_bounds(_entry, pos, c);
+        if (!b) {
+          stream.reset();
+          break;
+        }
+        stream = stream
+                   ? data::key_bounds{std::min(stream->min, b->min), std::max(stream->max, b->max)}
+                   : *b;
+      }
+      _ordered_stream_bounds = stream;
+      return;
+    }
+  }
+
+  /// The ordering of chunk @p index as served, in served-slot positions; null when none is known.
+  [[nodiscard]] data::batch_ordering_ptr ordering_for(std::size_t index) const
+  {
+    if (_ordered_slot < 0) { return nullptr; }
+    auto ordering  = std::make_shared<data::batch_ordering>();
+    ordering->keys = {_ordered_slot};
+    ordering->bounds =
+      zone_map_bounds(_entry, _column_indices[static_cast<std::size_t>(_ordered_slot)], index);
+    ordering->stream_bounds = _ordered_stream_bounds;
+    return ordering;
   }
 
   /// Precompute what every served batch's origin annotation shares: the column
@@ -347,10 +424,14 @@ struct cached_databatch_provider : public databatch_provider {
     databatch_provider::batch out{std::move(data), std::move(mask), converts, dest_bytes};
     out.origin          = origin_for(index);
     out.decode_attached = std::move(decode_attached);
+    out.ordering        = ordering_for(index);
     return out;
   }
 
  private:
+  /// The served slot of the column every chunk holds in ascending order, or -1.
+  cudf::size_type _ordered_slot{-1};
+  std::optional<data::key_bounds> _ordered_stream_bounds;
   /// Shared by every batch this provider serves — the content is identical, and
   /// output column j is (*_origin_columns)[j]. Null when the scan is not
   /// stamped, which is what every consumer checks.
