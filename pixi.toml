@@ -314,7 +314,7 @@ wasm-bindgen-cli = "=0.2.130"
 [feature.browser.tasks.quent-browser-bundle]
 description = "Convert Sirius telemetry (a directory or Quent ZIP) into a .quent-browser file."
 cmd = [
-  "cargo", "run", "--release",
+  "cargo", "run", "--locked", "--release",
   "--manifest-path", "rust/Cargo.toml",
   "-p", "sirius-telemetry-browser",
   "--features", "generate",
