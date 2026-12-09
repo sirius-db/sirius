@@ -25,6 +25,9 @@
 
 namespace sirius::test {
 
+// SIRIUS_TEST_PROJECT_ROOT locates test inputs when running a relocated test binary.
+std::filesystem::path test_project_root();
+
 // SIRIUS_TEST_INTEGRATION_CONFIG selects the config for shared and child-process fixtures.
 std::filesystem::path integration_config_path();
 // Return unused CUDA async-pool blocks to the driver between test cases.
