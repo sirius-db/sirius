@@ -1,5 +1,5 @@
 # name: test/sql/gpu/window.test
-# description: SQL window functions on the GPU equal DuckDB on the CPU (whole-partition and running aggregates, ranking, several stages, the original TPC-DS window queries), and unsupported window forms fall back at plan time
+# description: SQL window functions on the GPU equal DuckDB on the CPU (whole-partition, running and framed aggregates, ranking, several stages, the original TPC-DS window queries), and unsupported window forms fall back at plan time
 # group: [gpu]
 
 require-env SIRIUS_TEST_GPU
@@ -1133,6 +1133,319 @@ SELECT p,q,max(a) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDI
 
 endloop
 
+# ---- case: framed SQL windows execute on GPU
+
+# ROWS frames order by id, which is unique, so every frame is determined. RANGE frames are determined by
+# their peers, so they may order by keys with ties. ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW is a
+# running aggregate and is tested with those.
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,p,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),count(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),min(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),max(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),count(*) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 7 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q),sum(d) OVER (PARTITION BY p ORDER BY q),count(*) OVER (PARTITION BY p ORDER BY q),min(v) OVER (PARTITION BY p ORDER BY q),max(s) OVER (PARTITION BY p ORDER BY q) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,count(v) OVER (PARTITION BY p ORDER BY q,v RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,round(avg(v) OVER (PARTITION BY p ORDER BY id ROWS 4 PRECEDING), 6) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,round(avg(d) OVER (PARTITION BY p ORDER BY q), 6),round(avg(f) OVER (PARTITION BY p ORDER BY q), 6) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort frame_1
+SELECT id,p,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+
+query IIIII rowsort frame_2
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),count(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),min(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING),max(d) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING) FROM w
+----
+
+query III rowsort frame_3
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),count(*) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 7 FOLLOWING) FROM w
+----
+
+query IIIIII rowsort frame_4
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY q),sum(d) OVER (PARTITION BY p ORDER BY q),count(*) OVER (PARTITION BY p ORDER BY q),min(v) OVER (PARTITION BY p ORDER BY q),max(s) OVER (PARTITION BY p ORDER BY q) FROM w
+----
+
+query II rowsort frame_5
+SELECT id,count(v) OVER (PARTITION BY p ORDER BY q,v RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w
+----
+
+# C++ tolerance 1e-6: avg(v) OVER (.. ROWS 4 PRECEDING), rounded to 6 decimals
+query II rowsort frame_6
+SELECT id,round(avg(v) OVER (PARTITION BY p ORDER BY id ROWS 4 PRECEDING), 6) FROM w
+----
+
+# C++ tolerance 1e-6: avg(d) and avg(f) OVER (PARTITION BY p ORDER BY q), rounded to 6 decimals
+query III rowsort frame_7
+SELECT id,round(avg(d) OVER (PARTITION BY p ORDER BY q), 6),round(avg(f) OVER (PARTITION BY p ORDER BY q), 6) FROM w
+----
+
+endloop
+
+# ---- case: framed SQL windows order NULLs and descending keys like DuckDB
+
+# The first query has NULL partition keys, which form one partition. The C++ case loops over the four
+# ORDER BY forms; here each one is written out.
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY q ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST),count(*) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST),count(*) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY q,s ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query II rowsort frord_1
+SELECT id,sum(v) OVER (PARTITION BY q ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort frord_2
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST) FROM w
+----
+
+query II rowsort frord_3
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v ASC NULLS FIRST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort frord_4
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST),count(*) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST) FROM w
+----
+
+query II rowsort frord_5
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v ASC NULLS LAST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort frord_6
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST),count(*) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST) FROM w
+----
+
+query II rowsort frord_7
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v DESC NULLS FIRST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query III rowsort frord_8
+SELECT id,sum(d) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST),count(*) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST) FROM w
+----
+
+query II rowsort frord_9
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY v DESC NULLS LAST,id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w
+----
+
+query II rowsort frord_10
+SELECT id,sum(v) OVER (PARTITION BY q,s ORDER BY id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+
+endloop
+
+# ---- case: framed SQL windows stack with other window stages
+
+# Expression keys and arguments, several frames over one ORDER BY, framed with whole-partition, ranking and
+# running stages, a frame over a framed result (the shape of TPC-DS Q51; its DOUBLE values are multiples of
+# 0.5, so the sums are exact in any order), and a frame over the whole partition.
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v+1) OVER (PARTITION BY p+1 ORDER BY id*2 ROWS 2 PRECEDING),max(v+1) OVER (PARTITION BY p+1 ORDER BY id*2) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),min(v) OVER (PARTITION BY p ORDER BY id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,rank() OVER (PARTITION BY p ORDER BY v),sum(v) OVER (PARTITION BY p ORDER BY id ROWS 3 PRECEDING),sum(v) OVER (PARTITION BY p),max(v) OVER (PARTITION BY q ORDER BY id ROWS UNBOUNDED PRECEDING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT p,q,c,max(c) OVER (PARTITION BY p ORDER BY q ROWS 2 PRECEDING) FROM (SELECT p,q,sum(sum(f)) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) c FROM w GROUP BY p,q) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort frstk_1
+SELECT id,sum(v+1) OVER (PARTITION BY p+1 ORDER BY id*2 ROWS 2 PRECEDING),max(v+1) OVER (PARTITION BY p+1 ORDER BY id*2) FROM w
+----
+
+query IIII rowsort frstk_2
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING),sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),min(v) OVER (PARTITION BY p ORDER BY id) FROM w
+----
+
+query IIIII rowsort frstk_3
+SELECT id,rank() OVER (PARTITION BY p ORDER BY v),sum(v) OVER (PARTITION BY p ORDER BY id ROWS 3 PRECEDING),sum(v) OVER (PARTITION BY p),max(v) OVER (PARTITION BY q ORDER BY id ROWS UNBOUNDED PRECEDING) FROM w
+----
+
+query IIII rowsort frstk_4
+SELECT p,q,c,max(c) OVER (PARTITION BY p ORDER BY q ROWS 2 PRECEDING) FROM (SELECT p,q,sum(sum(f)) OVER (PARTITION BY p ORDER BY q ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) c FROM w GROUP BY p,q) t
+----
+
+query II rowsort frstk_5
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w
+----
+
+endloop
+
+# ---- case: framed SQL windows never split a partition between sort ranges
+
+# Tiny ranges cut the input into many, so a partition split between two would give wrong running totals.
+
+statement ok
+SET max_sort_partition_bytes=1024
+
+statement ok
+SET sort_sample_bytes=1024
+
+# DuckDB's plan of each query has a window operator.
+statement ok
+SET gpu_execution = false;
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY id%101 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING),count(*) OVER (PARTITION BY id%101 ORDER BY id) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM (SELECT * FROM w UNION ALL SELECT id+3000,p,q,v,d,f,s FROM w) t
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+query II
+EXPLAIN SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id<10,id
+----
+physical_plan	<REGEX>:.*(WINDOW|Window).*
+
+foreach gpu false true
+
+statement ok
+SET gpu_execution = {gpu};
+
+query III rowsort frsplit_1
+SELECT id,sum(v) OVER (PARTITION BY id%101 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING),count(*) OVER (PARTITION BY id%101 ORDER BY id) FROM w
+----
+
+query II rowsort frsplit_2
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM (SELECT * FROM w UNION ALL SELECT id+3000,p,q,v,d,f,s FROM w) t
+----
+
+query II rowsort frsplit_3
+SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w
+----
+
+query II rowsort frsplit_4
+SELECT id,sum(v) OVER (PARTITION BY id<10 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id<10,id
+----
+
+endloop
+
+statement ok
+RESET max_sort_partition_bytes
+
+statement ok
+RESET sort_sample_bytes
+
 # ---- case: unsupported SQL window semantics retain CPU fallback
 
 # Window forms that Sirius leaves to DuckDB at plan time. With fallback off the statement fails, with fallback
@@ -1277,6 +1590,74 @@ statement ok
 SET gpu_execution = true;
 
 statement error
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_range
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+GPU plan generation failed
+
+statement ok
+SET enable_duckdb_fallback = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE stats_before_path AS SELECT * FROM sirius_execution_stats();
+
+query II rowsort fb_groups
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET gpu_execution = false;
+
+# Sirius left this statement to DuckDB at plan time: one fallback, no GPU execution.
+query IIII
+SELECT s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.executions - b.executions, s.runtime_fallbacks - b.runtime_fallbacks FROM sirius_execution_stats() s, stats_before_path b;
+----
+0	1	0	0
+
+query II rowsort fb_groups
+SELECT id,sum(v) OVER (PARTITION BY p ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w
+----
+
+statement ok
+SET enable_duckdb_fallback = false;
+
+statement ok
+SET gpu_execution = true;
+
+statement error
 SELECT id,percent_rank() OVER (PARTITION BY p ORDER BY v) FROM w
 ----
 GPU plan generation failed
@@ -1381,8 +1762,8 @@ SET gpu_execution = true;
 # ---- case: original TPC-DS window query probes
 
 # The original TPC-DS queries 12, 20, 36, 47, 51, 53, 57, 63, 67, 70, 86, 89 and 98 on the checked-in database
-# at scale factor 0.01. The C++ test reads their text from test/cpp/integration/data/tpcds_queries/<n>.sql;
-# here each text is written out on one line.
+# at scale factor 0.01. Each text is written out on one line, copied from DuckDB's
+# extension/tpcds/dsdgen/queries/<n>.sql.
 # Q47 and Q57 keep the first 100 rows of an order by the difference of two aggregates. As in the C++ test they
 # run without their LIMIT 100 and all of their rows are compared, so that the cutoff does not depend on a
 # rounding difference.
@@ -1636,8 +2017,8 @@ SET disabled_optimizers = getvariable('original_optimizers');
 statement ok
 RESET hash_partition_bytes;
 
-# What this file must do to the execution counters, counted from its statements: 118
-# GPU executions with 118 rebinds, 7 plan-time fallbacks and 1 replays on the CPU. A statement
+# What this file must do to the execution counters, counted from its statements: 144
+# GPU executions with 144 rebinds, 9 plan-time fallbacks and 1 replays on the CPU. A statement
 # that Sirius leaves to DuckDB without an error changes these numbers. No statement skips Sirius,
 # and the mismatch counters do not move.
 statement ok
@@ -1646,4 +2027,4 @@ SET gpu_execution = false;
 query IIIIIIIIIII
 SELECT s.executions - b.executions, s.successful_rebinds - b.successful_rebinds, s.fallbacks - b.fallbacks, s.runtime_fallbacks - b.runtime_fallbacks, s.provider_internal_skips - b.provider_internal_skips, s.hidden_catalog_skips - b.hidden_catalog_skips, s.read_view_mismatches - b.read_view_mismatches, s.certificate_mismatches - b.certificate_mismatches, s.certificate_incompletes - b.certificate_incompletes, s.checkpoint_revalidation_failures - b.checkpoint_revalidation_failures, s.lease_held_at_replay - b.lease_held_at_replay FROM sirius_execution_stats() s, stats_at_start b;
 ----
-118	118	7	1	0	0	0	0	0	0	0
+144	144	9	1	0	0	0	0	0	0	0
