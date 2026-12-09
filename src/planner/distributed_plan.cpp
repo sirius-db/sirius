@@ -325,9 +325,30 @@ struct rewriter {
       return std::make_unique<ast::node>(
         ast::comparison{op, ref(), std::make_unique<ast::node>(ast::constant{payload, type})});
     };
+    // A bound outside the key's type holds every key, or none.
+    std::int64_t const least    = type.id() == type_id::INTEGER
+                                    ? std::numeric_limits<std::int32_t>::min()
+                                    : std::numeric_limits<std::int64_t>::min();
+    std::int64_t const greatest = type.id() == type_id::INTEGER
+                                    ? std::numeric_limits<std::int32_t>::max()
+                                    : std::numeric_limits<std::int64_t>::max();
     std::vector<std::unique_ptr<ast::node>> terms;
-    if (range.lo) { terms.push_back(compare(comparison_type::ge, *range.lo)); }
-    if (range.hi) { terms.push_back(compare(comparison_type::lt, *range.hi)); }
+    if ((range.lo && *range.lo > greatest) || (range.hi && *range.hi <= least)) {
+      terms.push_back(compare(comparison_type::lt, least));
+    } else {
+      if (range.lo && *range.lo > least) {
+        terms.push_back(compare(comparison_type::ge, *range.lo));
+      }
+      if (range.hi && *range.hi <= greatest) {
+        terms.push_back(compare(comparison_type::lt, *range.hi));
+      }
+    }
+    // Every key and, on worker 0, NULL: the scan keeps all its rows.
+    if (terms.empty() && range.nulls) { return; }
+    if (terms.empty()) {
+      terms.push_back(
+        std::make_unique<ast::node>(ast::unary_op{ast::unary_op::kind::op_is_not_null, ref()}));
+    }
     auto in_range = terms.size() == 1 ? std::move(terms.front())
                                       : std::make_unique<ast::node>(ast::conjunction{
                                           ast::conjunction::kind::op_and, std::move(terms)});
@@ -706,6 +727,10 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
       r.insert(plan,
                exchange_spec{.routing = exchange_spec::mode::gather},
                /*ordered=*/where == placement::ranged);
+    }
+    if (key_range_splits) {
+      SIRIUS_LOG_INFO(
+        "distributed plan: query {} on worker {}: {}", query, service->worker(), r.shape);
     }
     require_same_shape(r);
   } catch (...) {
