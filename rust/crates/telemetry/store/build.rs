@@ -12,7 +12,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `sha256:<hex>` digest of the schema. Parsing the YAML and serializing
     // to JSON so innocuous changes (whitespace, comments, etc.) don't affect
-    // the computed digest.
+    // the computed digest. Any fields that are part of the model, including
+    // `doc` fields, are included in the digest.
     let parsed = quent_yaml::parse_from_file(&model)?;
     let canonical = serde_json::to_vec(&parsed.schema)?;
     let digest = Sha256::digest(canonical);
