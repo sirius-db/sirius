@@ -301,6 +301,37 @@ TEST_CASE_METHOD(ResultTypesFixture,
     "SELECT sum(-i), sum(-b), sum(-d18), min(-d), max(-s), count(-t) FROM neg_t WHERE id >= 100");
 }
 
+TEST_CASE_METHOD(
+  ResultTypesFixture,
+  "result types - millisecond and microsecond extraction is BIGINT in every precision",
+  "[integration][gpu_execution][result_types]")
+{
+  auto const type     = GENERATE("TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP", "TIMESTAMP_NS");
+  auto const strategy = GENERATE(sirius::test::each_expression_evaluator_strategy());
+  CAPTURE(type, strategy);
+  run_ok(std::string("CREATE TABLE timestamps (id BIGINT, t ") + type + ")");
+  run_ok(
+    "INSERT INTO timestamps VALUES (0, '1970-01-01 00:00:23.040000'), "
+    "(1, '1969-12-31 23:59:59.999999'), (2, '2000-02-29 12:34:59.999999'), (3, 'infinity'), "
+    "(4, NULL)");
+  run_ok("CHECKPOINT");
+  sirius::test::scoped_expression_evaluator_strategy strategy_guard{*con, strategy};
+
+  // A wrong integer width prints the same values, so test/sql/gpu/timestamp_extraction.test
+  // cannot see it in any of the four precisions.
+  for (auto const* query : {
+         "SELECT id, millisecond(t), microsecond(t) FROM timestamps",
+         "SELECT id, millisecond(CASE WHEN id % 2 = 0 THEN t ELSE NULL END), "
+         "microsecond(CASE WHEN id % 2 = 1 THEN t ELSE NULL END) FROM timestamps",
+         "SELECT id, millisecond(t) * 1000 + microsecond(t), microsecond(t) + 1 FROM timestamps",
+         "SELECT id, millisecond(t), microsecond(t) FROM timestamps "
+         "WHERE millisecond(t) >= 23000 AND microsecond(t) < 59999999",
+       }) {
+    auto const types = require_cpu_result_types(*this, query);
+    REQUIRE(types == std::vector<std::string>(types.size(), "BIGINT"));
+  }
+}
+
 TEST_CASE_METHOD(ResultTypesFixture,
                  "result types - date and timestamp extraction is BIGINT",
                  "[integration][gpu_execution][result_types]")
@@ -321,8 +352,6 @@ TEST_CASE_METHOD(ResultTypesFixture,
   // Issue #2292: the extracted column must be BIGINT before it reaches the BETWEEN comparisons or
   // the CASE branch, not just at the result boundary.
   for (auto const* query : {
-         "SELECT id, millisecond(t), microsecond(t) FROM timestamps",
-         "SELECT id, millisecond(t) * 1000 + microsecond(t), microsecond(t) + 1 FROM timestamps",
          "SELECT id, CASE WHEN extract(year FROM d) BETWEEN 1995 AND 1996 "
          "THEN extract(year FROM d) ELSE NULL END FROM timestamps",
          "SELECT id, CASE WHEN id BETWEEN 1 AND 2 THEN extract(year FROM d) ELSE NULL END "
