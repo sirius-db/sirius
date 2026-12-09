@@ -15,7 +15,7 @@
  */
 
 // EXCHANGE_SINK and EXCHANGE_SOURCE on every worker of one process, over a loopback fabric:
-// hash, range, broadcast and gather routing, ordered gather, early arrivals, and failure.
+// hash, range, broadcast, gather and ghost routing, ordered gather, early arrivals, and failure.
 
 #include "catch.hpp"
 #include "exchange/all_gather.hpp"
@@ -36,8 +36,12 @@
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 
+#include <cudf/aggregation.hpp>
+#include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/rolling.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 
@@ -49,6 +53,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -57,6 +63,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -241,6 +248,136 @@ struct stub_operator : sirius::op::sirius_physical_operator {
   }
 };
 
+/// What a stream brought one worker: each sender's batches by their number, which is their send
+/// order whatever order they arrive in, and the senders that have ended.
+struct received : sirius::exchange::inbound {
+  std::mutex mutex;
+  std::map<worker_t, std::map<std::uint64_t, std::shared_ptr<cucascade::data_batch>>> batches;
+  std::set<worker_t> ended;
+
+  void on_batch(worker_t from,
+                std::uint64_t number,
+                std::shared_ptr<cucascade::data_batch> data) override
+  {
+    std::lock_guard lock{mutex};
+    batches[from].emplace(number, std::move(data));
+  }
+  void on_end(worker_t from) override
+  {
+    std::lock_guard lock{mutex};
+    ended.insert(from);
+  }
+  void on_error(std::exception_ptr) override {}
+};
+
+std::vector<std::shared_ptr<received>> receive_on_every_worker(workers& c, stream_id stream)
+{
+  std::vector<std::shared_ptr<received>> all;
+  for (auto& worker : c.all) {
+    all.push_back(std::make_shared<received>());
+    worker.service->attach(stream, all.back());
+  }
+  return all;
+}
+
+/// Returns once every worker has ended its stream to @p here; nothing arrives after that.
+void wait_for_every_end(received& here, worker_t world)
+{
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+  for (;;) {
+    {
+      std::lock_guard lock{here.mutex};
+      if (here.ended.size() == world) { return; }
+    }
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+}
+
+cudf::table_view view_of(cucascade::data_batch& batch)
+{
+  auto ro = batch.to_read_only();
+  REQUIRE(ro.get_current_tier() == Tier::GPU);
+  if (cudaEvent_t writer = ro.get_writer_event()) { cudaEventSynchronize(writer); }
+  return sirius::get_cudf_table_view(ro);
+}
+
+/// Rows of (key BIGINT, value INTEGER).
+std::unique_ptr<cudf::table> key_value_table(std::vector<std::int64_t> const& keys,
+                                             std::vector<std::int32_t> const& values)
+{
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys));
+  columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT32}, values));
+  return std::make_unique<cudf::table>(std::move(columns));
+}
+
+std::shared_ptr<cudf::table const> boundary_table(std::vector<std::int64_t> const& keys)
+{
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys));
+  return std::make_shared<cudf::table const>(std::move(columns));
+}
+
+struct rows_with_ghosts {
+  std::unique_ptr<cudf::table> rows;
+  cudf::size_type first_own;  ///< Where the worker's own rows start in `rows`.
+};
+
+/// pre_ghost ++ own ++ post_ghost for worker @p r: the ghost rows lower workers sent it, in worker
+/// order, then its own rows, then the ghost rows higher workers sent it.
+rows_with_ghosts add_ghosts(received& ghosts, worker_t r, worker_t world, cudf::table_view own)
+{
+  std::vector<cudf::table_view> parts;
+  cudf::size_type first_own = 0;
+  for (worker_t from = 0; from < world; ++from) {
+    if (from == r) {
+      parts.push_back(own);
+      continue;
+    }
+    for (auto const& [number, batch] : ghosts.batches[from]) {
+      parts.push_back(view_of(*batch));
+      if (from < r) { first_own += parts.back().num_rows(); }
+    }
+  }
+  return {cudf::concatenate(parts), first_own};
+}
+
+/// cuDF's `SUM(value) OVER (ORDER BY key RANGE BETWEEN preceding PRECEDING AND following
+/// FOLLOWING)` over @p rows of (key, value), sorted on key.
+std::vector<std::int64_t> range_frame_sums(cudf::table_view rows,
+                                           std::int64_t preceding,
+                                           std::int64_t following)
+{
+  cudf::numeric_scalar<std::int64_t> const before{preceding};
+  cudf::numeric_scalar<std::int64_t> const after{following};
+  std::vector<cudf::rolling_request> requests;
+  requests.push_back({rows.column(1), 1, cudf::make_sum_aggregation<cudf::rolling_aggregation>()});
+  auto const sums = cudf::grouped_range_rolling_window(cudf::table_view{},
+                                                       rows.column(0),
+                                                       cudf::order::ASCENDING,
+                                                       cudf::null_order::BEFORE,
+                                                       cudf::bounded_closed{before},
+                                                       cudf::bounded_closed{after},
+                                                       requests);
+  return utils::copy_column_to_host<std::int64_t>(sums->view().column(0));
+}
+
+/// cuDF's `SUM(value) OVER (ROWS BETWEEN preceding PRECEDING AND following FOLLOWING)` over
+/// @p rows of (key, value).
+std::vector<std::int64_t> rows_frame_sums(cudf::table_view rows,
+                                          cudf::size_type preceding,
+                                          cudf::size_type following)
+{
+  // cuDF counts the current row in its preceding window.
+  auto const sums = cudf::rolling_window(rows.column(1),
+                                         preceding + 1,
+                                         following,
+                                         1,
+                                         *cudf::make_sum_aggregation<cudf::rolling_aggregation>());
+  return utils::copy_column_to_host<std::int64_t>(sums->view());
+}
+
 }  // namespace
 
 TEST_CASE("hash exchange sends each row to the worker its hash names", "[exchange][operators]")
@@ -299,6 +436,256 @@ TEST_CASE("range exchange sends each row to the worker whose range holds it",
   }
   std::sort(all.begin(), all.end());
   CHECK(all == all_keys(3, 2));
+}
+
+TEST_CASE("ghost exchange sends each worker the rows its RANGE frames reach, and no others",
+          "[exchange][operators]")
+{
+  // Worker r holds the keys r * 1e6 + [0, 4000) in two batches, between the boundaries 1e6, 2e6
+  // and 3e6. The narrow frame reaches the nearest rows of a neighbour. The wide one reaches every
+  // row below a worker, and above it past its neighbour's whole range.
+  auto const [preceding, following] =
+    GENERATE(table<std::int64_t, std::int64_t>({{998'500, 300}, {3'000'000, 1'001'000}}));
+  workers c(4);
+  int const batches = 2;
+  std::vector<std::int64_t> const boundaries{1'000'000, 2'000'000, 3'000'000};
+  exchange_spec spec{.routing         = mode::ghost,
+                     .key_columns     = {0},
+                     .column_order    = {cudf::order::ASCENDING},
+                     .null_precedence = {cudf::null_order::BEFORE},
+                     .preceding       = preceding,
+                     .following       = following};
+  auto const ghosts = receive_on_every_worker(c, 40);
+  for (worker_t r = 0; r < c.world(); ++r) {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, 40, spec);
+    sink.set_range_boundaries(boundary_table(boundaries));
+    for (int i = 0; i < batches; ++i) {
+      sink_batch(sink, key_value_batch(r, i));
+    }
+    sink.finalize_operator();
+  }
+
+  for (worker_t to = 0; to < c.world(); ++to) {
+    // The end of every worker's stream arrives, its own included.
+    wait_for_every_end(*ghosts[to], c.world());
+    for (worker_t from = 0; from < c.world(); ++from) {
+      // Worker `to` owns the keys from boundary to - 1 to boundary to. Its frames start
+      // `preceding` below the first and end `following` above the last.
+      std::vector<std::int64_t> want;
+      std::size_t want_batches = 0;
+      for (int i = 0; i < batches && from != to; ++i) {
+        auto const before = want.size();
+        for (auto const k : keys_of(*key_value_batch(from, i))) {
+          if (from < to ? k >= boundaries[to - 1] - preceding : k < boundaries[to] + following) {
+            want.push_back(k);
+          }
+        }
+        if (want.size() > before) { ++want_batches; }
+      }
+      std::vector<std::int64_t> got;
+      for (auto const& [number, batch] : ghosts[to]->batches[from]) {
+        auto k = keys_of(*batch);
+        got.insert(got.end(), k.begin(), k.end());
+      }
+      CHECK(got == want);
+      // A batch with no row in reach sends nothing, and neither does a worker to itself.
+      CHECK(ghosts[to]->batches[from].size() == want_batches);
+    }
+  }
+  if (preceding < 1'000'000) {
+    // Worker 1 gets worker 0's keys from 1500 on, and worker 0 the first 300 of worker 1.
+    CHECK(ghosts[1]->batches[0].size() == 2);
+    CHECK(ghosts[0]->batches[1].size() == 1);
+    // Out of reach: workers 2 and 3 get nothing from worker 0, and worker 0 nothing from them.
+    for (worker_t far : {worker_t{2}, worker_t{3}}) {
+      CHECK(ghosts[far]->batches[0].empty());
+      CHECK(ghosts[0]->batches[far].empty());
+    }
+  } else {
+    // Worker 3 gets every row of the three workers below it.
+    CHECK(ghosts[3]->batches[0].size() == 2);
+    // Worker 0 gets all of worker 1 and, past it, worker 2's first 1000 keys.
+    CHECK(ghosts[0]->batches[1].size() == 2);
+    CHECK(ghosts[0]->batches[2].size() == 1);
+  }
+}
+
+TEST_CASE("workers evaluate a RANGE frame over their own rows and their ghost rows",
+          "[exchange][operators]")
+{
+  struct frame {
+    std::vector<std::int64_t> boundaries;
+    std::int64_t preceding;
+    std::int64_t following;
+  };
+  auto const f = GENERATE(
+    // Equal keys at each boundary, and the keys 7 and 12 at a boundary moved by an offset.
+    frame{{10, 20, 40}, 3, 2},
+    // Worker 1's range, from 20 to 20, is empty: workers 0 and 2 reach each other past it.
+    frame{{20, 20, 40}, 3, 2},
+    // Wider than worker 1's whole range, from 10 to 20.
+    frame{{10, 20, 40}, 15, 12});
+  std::vector<std::int64_t> const keys{1,  3,  3,  7,  9,  10, 10, 10, 12, 15, 18, 19, 20, 20, 20,
+                                       21, 22, 22, 25, 26, 30, 30, 31, 35, 38, 40, 40, 41, 47, 50};
+  std::vector<std::int32_t> values(keys.size());
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<std::int32_t>((i + 1) * (i + 1));
+  }
+  auto const whole = key_value_table(keys, values);
+  // Each worker's range of the sorted rows, cut as the range exchange cuts them: a key equal to a
+  // boundary goes to the higher worker.
+  std::vector<cudf::size_type> cut{0};
+  for (auto const boundary : f.boundaries) {
+    cut.push_back(static_cast<cudf::size_type>(
+      std::lower_bound(keys.begin(), keys.end(), boundary) - keys.begin()));
+  }
+  cut.push_back(whole->num_rows());
+
+  workers c(4);
+  exchange_spec spec{.routing         = mode::ghost,
+                     .key_columns     = {0},
+                     .column_order    = {cudf::order::ASCENDING},
+                     .null_precedence = {cudf::null_order::BEFORE},
+                     .preceding       = f.preceding,
+                     .following       = f.following};
+  auto const ghosts = receive_on_every_worker(c, 41);
+  std::vector<std::shared_ptr<cucascade::data_batch>> own;
+  for (worker_t r = 0; r < c.world(); ++r) {
+    auto const range = cudf::slice(whole->view(), {cut[r], cut[r + 1]}).front();
+    own.push_back(gpu_batch(std::make_unique<cudf::table>(range)));
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, 41, spec);
+    sink.set_range_boundaries(boundary_table(f.boundaries));
+    sink_batch(sink, own[r]);
+    sink.finalize_operator();
+  }
+
+  std::vector<std::int64_t> got;
+  for (worker_t r = 0; r < c.world(); ++r) {
+    wait_for_every_end(*ghosts[r], c.world());
+    auto const mine              = view_of(*own[r]);
+    auto const [rows, first_own] = add_ghosts(*ghosts[r], r, c.world(), mine);
+    auto const sums              = range_frame_sums(rows->view(), f.preceding, f.following);
+    // Only its own rows' results are complete, and only they are kept.
+    got.insert(got.end(), sums.begin() + first_own, sums.begin() + first_own + mine.num_rows());
+  }
+  CHECK(got == range_frame_sums(whole->view(), f.preceding, f.following));
+  // The first row with key 10, under 3 PRECEDING and 2 FOLLOWING: the six rows with keys 7 to 12.
+  if (f.preceding == 3) { CHECK(got[5] == 16 + 25 + 36 + 49 + 64 + 81); }
+}
+
+TEST_CASE("a ghost exchange in a world of one sends nothing", "[exchange][operators]")
+{
+  workers c(1);
+  auto const ghosts = receive_on_every_worker(c, 42);
+  sirius_physical_exchange_sink sink(key_value_types(),
+                                     0,
+                                     c.all[0].service,
+                                     42,
+                                     exchange_spec{.routing         = mode::ghost,
+                                                   .key_columns     = {0},
+                                                   .column_order    = {cudf::order::ASCENDING},
+                                                   .null_precedence = {cudf::null_order::BEFORE},
+                                                   .preceding       = 3,
+                                                   .following       = 2});
+  // As after a sort on one worker, which sets no boundaries.
+  sink_batch(sink, key_value_batch(0, 0));
+  sink.finalize_operator();
+  wait_for_every_end(*ghosts[0], 1);
+  CHECK(ghosts[0]->batches[0].empty());
+}
+
+TEST_CASE("senders work out the ghost rows of a ROWS frame from all-gathered row counts",
+          "[exchange][operators]")
+{
+  // ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING over 12 sorted rows, of which the workers hold 6, 1,
+  // 0 and 5. A sort's boundaries do not say how many rows a worker holds, so the workers
+  // all-gather their row counts first. Each sender then knows what the others need of it:
+  // worker 3's three preceding rows are worker 1's one row and the last two of worker 0.
+  constexpr cudf::size_type preceding = 3;
+  constexpr cudf::size_type following = 2;
+  std::vector<cudf::size_type> const cut{0, 6, 7, 7, 12};
+  std::vector<std::int64_t> keys(cut.back());
+  std::iota(keys.begin(), keys.end(), 0);
+  std::vector<std::int32_t> values(keys.size());
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<std::int32_t>((i + 1) * (i + 1));
+  }
+  auto const whole = key_value_table(keys, values);
+
+  workers c(4);
+  auto const ghosts = receive_on_every_worker(c, 44);
+  std::vector<cudf::table_view> own;
+  for (worker_t r = 0; r < c.world(); ++r) {
+    own.push_back(cudf::slice(whole->view(), {cut[r], cut[r + 1]}).front());
+  }
+  std::vector<std::future<void>> senders;
+  for (worker_t self = 0; self < c.world(); ++self) {
+    senders.push_back(std::async(std::launch::async, [&, self] {
+      auto& service   = *c.all[self].service;
+      auto const mine = own[self];
+      std::vector<std::unique_ptr<cudf::column>> count;
+      count.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64},
+                                     std::vector<std::int64_t>{mine.num_rows()}));
+      auto const gathered =
+        sirius::exchange::all_gather(service,
+                                     43,
+                                     gpu_batch(std::make_unique<cudf::table>(std::move(count))),
+                                     *env().gpu,
+                                     utils::default_stream(),
+                                     std::chrono::seconds{30});
+      std::vector<cudf::size_type> held;
+      for (auto const& one : gathered) {
+        auto const column = sirius::get_cudf_table_view(one->to_read_only()).column(0);
+        held.push_back(static_cast<cudf::size_type>(
+          utils::copy_column_to_host<std::int64_t>(column, utils::default_stream()).front()));
+      }
+      for (worker_t to = 0; to < c.world(); ++to) {
+        if (to != self && held[to] > 0) {
+          // The rows of the workers between the two are nearer to `to` and fill its frames
+          // first; this worker sends what is still missing, from its end that faces `to`.
+          auto const between = std::accumulate(
+            held.begin() + std::min(self, to) + 1, held.begin() + std::max(self, to), 0);
+          auto const reach =
+            std::min(mine.num_rows(), (self < to ? preceding : following) - between);
+          if (reach > 0) {
+            auto const end   = self < to ? mine.num_rows() : reach;
+            auto const slice = cudf::slice(mine, {end - reach, end}).front();
+            service.send(44, to, gpu_batch(std::make_unique<cudf::table>(slice)));
+          }
+        }
+        service.close(44, to);
+      }
+    }));
+  }
+  for (auto& sender : senders) {
+    sender.get();
+  }
+
+  std::vector<std::int64_t> got;
+  for (worker_t r = 0; r < c.world(); ++r) {
+    wait_for_every_end(*ghosts[r], c.world());
+    auto const [rows, first_own] = add_ghosts(*ghosts[r], r, c.world(), own[r]);
+    auto const sums              = rows_frame_sums(rows->view(), preceding, following);
+    got.insert(got.end(), sums.begin() + first_own, sums.begin() + first_own + own[r].num_rows());
+  }
+  CHECK(got == rows_frame_sums(whole->view(), preceding, following));
+  // No worker is sent more than its frames need. Worker 3's three preceding rows are worker 1's
+  // one and two of worker 0; worker 0's two following rows are worker 1's one and one of
+  // worker 3. The empty worker 2 is sent nothing.
+  auto const sent = [&](worker_t from, worker_t to) {
+    cudf::size_type rows = 0;
+    for (auto const& [number, batch] : ghosts[to]->batches[from]) {
+      rows += view_of(*batch).num_rows();
+    }
+    return rows;
+  };
+  CHECK(sent(0, 3) == 2);
+  CHECK(sent(1, 3) == 1);
+  CHECK(sent(1, 0) == 1);
+  CHECK(sent(3, 0) == 1);
+  for (worker_t from = 0; from < c.world(); ++from) {
+    CHECK(sent(from, 2) == 0);
+  }
 }
 
 TEST_CASE("broadcast exchange sends every row to every worker, sources attached before or after",
@@ -1297,6 +1684,56 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
   sirius_physical_exchange_sink unbounded(key_value_types(), 0, c.all[0].service, 13, range);
   CHECK_THROWS_WITH(sink_batch(unbounded, key_value_batch(0, 0)),
                     Catch::Matchers::ContainsSubstring("before its boundaries are set"));
+
+  // Ghost routing takes one ascending BIGINT key and offsets of 0 or more.
+  exchange_spec const ghost{.routing         = mode::ghost,
+                            .key_columns     = {0},
+                            .column_order    = {cudf::order::ASCENDING},
+                            .null_precedence = {cudf::null_order::BEFORE},
+                            .preceding       = 3,
+                            .following       = 2};
+  reject({.routing = mode::ghost});
+  reject({.routing = mode::ghost, .key_columns = {0}});
+  reject({.routing         = mode::ghost,
+          .key_columns     = {0, 0},
+          .column_order    = {cudf::order::ASCENDING, cudf::order::ASCENDING},
+          .null_precedence = {cudf::null_order::BEFORE, cudf::null_order::BEFORE}});
+  auto bad        = ghost;
+  bad.key_columns = {1};  // an INTEGER column
+  reject(bad);
+  bad              = ghost;
+  bad.column_order = {cudf::order::DESCENDING};
+  reject(bad);
+  bad           = ghost;
+  bad.preceding = -1;
+  reject(bad);
+  bad           = ghost;
+  bad.following = -1;
+  reject(bad);
+
+  // Worker 0 sends up from the boundary less `preceding`, worker 1 down to the boundary plus
+  // `following`: neither may pass the limits of the key's type.
+  for (worker_t r = 0; r < c.world(); ++r) {
+    sirius_physical_exchange_sink ghost_sink(key_value_types(), 0, c.all[r].service, 14, ghost);
+    CHECK_NOTHROW(ghost_sink.set_range_boundaries(boundary_table({100})));
+    auto const limit = r == 0 ? std::numeric_limits<std::int64_t>::min() + 2
+                              : std::numeric_limits<std::int64_t>::max() - 1;
+    CHECK_THROWS_WITH(ghost_sink.set_range_boundaries(boundary_table({limit})),
+                      Catch::Matchers::ContainsSubstring("past the limits of BIGINT"));
+  }
+  sirius_physical_exchange_sink ghost_sink(key_value_types(), 0, c.all[0].service, 14, ghost);
+  std::vector<std::unique_ptr<cudf::column>> null_key;
+  null_key.push_back(
+    numeric_column(cudf::data_type{cudf::type_id::INT64}, std::vector<std::int64_t>{100}));
+  null_every_seventh(*null_key.back(), utils::default_stream());
+  CHECK_THROWS_WITH(
+    ghost_sink.set_range_boundaries(std::make_shared<cudf::table const>(std::move(null_key))),
+    Catch::Matchers::ContainsSubstring("without NULLs"));
+  ghost_sink.set_range_boundaries(boundary_table({100}));
+  auto null_keys = key_value_table({1, 2, 3}, {1, 2, 3});
+  null_every_seventh(null_keys->get_column(0), utils::default_stream());
+  CHECK_THROWS_WITH(sink_batch(ghost_sink, gpu_batch(std::move(null_keys))),
+                    Catch::Matchers::ContainsSubstring("no NULL keys"));
 }
 
 TEST_CASE("a waiting exchange source walks on to this worker's unfinished producer",
