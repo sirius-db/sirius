@@ -36,11 +36,13 @@
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
+#include <duckdb/planner/expression/bound_case_expression.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
 #include <duckdb/planner/operator/logical_aggregate.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
+#include <duckdb/planner/operator/logical_projection.hpp>
 #include <duckdb/planner/planner.hpp>
 
 #include <algorithm>
@@ -532,6 +534,64 @@ TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
   require_reused(rewrite(query("z"), written), "nullable_lineitem");
   // The NULL row reaches ABS before the outer join can discard it.
   require_unchanged(rewrite(query("case when o_orderkey is null then abs(z) else z end"), written));
+}
+
+TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
+                 "subquery aggregate reuse preserves errors in projections above the outer join",
+                 "[planner][subquery_aggregate_reuse]")
+{
+  parquet_view("lineitem_overflow",
+               "SELECT * FROM (VALUES (1::BIGINT, true, 7::INTEGER), "
+               "(1, false, '-2147483648'::INTEGER), (2, false, 3)) t(k, take_v, v)");
+  auto const* sql = R"SQL(
+    SELECT sum(CASE WHEN l.take_v THEN abs(l.v) ELSE 0 END)
+    FROM (SELECT o_orderkey FROM orders WHERE o_orderkey IN (
+      SELECT k FROM lineitem_overflow GROUP BY k
+      HAVING sum(CASE WHEN take_v THEN abs(v) ELSE 0 END) > 5
+    )) o JOIN lineitem_overflow l ON o.o_orderkey = l.k
+  )SQL";
+  with_copied_plan(
+    sql,
+    [](ClientContext& ctx, Binder& binder, unique_ptr<LogicalOperator>& plan) {
+      // With ABS still inside CASE, both aggregates skip the overflowing row and reuse fires.
+      auto control = sirius::transparent::copy_logical_plan(*plan, ctx);
+      REQUIRE(sirius::planner::reuse_subquery_aggregates(ctx, binder, control) == 1);
+
+      auto* outer = outer_aggregate(*plan);
+      REQUIRE(outer);
+      auto& input = outer->children.at(0);
+      REQUIRE(input->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+      auto& join = input->Cast<LogicalComparisonJoin>();
+      REQUIRE(join.join_type == JoinType::INNER);
+      REQUIRE(join.children.at(1)->type == LogicalOperatorType::LOGICAL_GET);
+      CHECK(table_of(join.children[1]->Cast<LogicalGet>()) == "lineitem_overflow");
+
+      // Hoist ABS out of CASE but keep it above the join, leaving L a bare scan.
+      auto& sum = outer->expressions.at(0)->Cast<BoundAggregateExpression>();
+      auto& check =
+        sum.GetChildrenMutable().at(0)->Cast<BoundCaseExpression>().CaseChecksMutable().at(0);
+      REQUIRE(check.then_expr->CanThrow());
+      auto const table_index = binder.GenerateTableIndex();
+      duckdb::vector<unique_ptr<Expression>> expressions;
+      expressions.push_back(std::move(check.when_expr));
+      expressions.push_back(std::move(check.then_expr));
+      check.when_expr = make_uniq<BoundColumnRefExpression>(
+        LogicalType::BOOLEAN, ColumnBinding(table_index, ProjectionIndex(0)));
+      check.then_expr = make_uniq<BoundColumnRefExpression>(
+        expressions[1]->GetReturnType(), ColumnBinding(table_index, ProjectionIndex(1)));
+      auto projection = make_uniq<LogicalProjection>(table_index, std::move(expressions));
+      projection->children.push_back(std::move(input));
+      input = std::move(projection);
+
+      plan->ResolveOperatorTypes();
+      ColumnBindingResolver verifier(true);
+      verifier.VisitOperator(*plan);
+      auto const before = plan->ToString();
+      INFO(before);
+      CHECK(sirius::planner::reuse_subquery_aggregates(ctx, binder, plan) == 0);
+      CHECK(plan->ToString() == before);
+    },
+    {.order = join_order::AS_WRITTEN});
 }
 
 TEST_CASE_METHOD(subquery_aggregate_reuse_fixture,
