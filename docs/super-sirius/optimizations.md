@@ -8,15 +8,11 @@ This document catalogs Super Sirius performance optimizations by category. Each 
 
 **Motivation:** Fixed partition counts waste resources on small datasets and under-partition large ones.
 
-**Mechanism:** `determine_num_partitions()` computes partition count from actual input data size:
-```
-total_bytes = sum of all batch sizes from input repository
-num_partitions = max(1, ceil(total_bytes / hash_partition_bytes))
-```
+**Mechanism:** The partition count is computed from the actual input size, `ceil(total_bytes / hash_partition_bytes)` (at least 1). On multiple GPUs, an input at or above the small-table threshold gets at least one partition per GPU.
 
-**Code path:** `src/op/sirius_physical_partition.cpp` — `determine_num_partitions()`
+**Code path:** `src/op/partition/partition_sizing.hpp` — `natural_num_partitions()`
 
-**Config:** `hash_partition_bytes` (default: 512 MB)
+**Config:** `hash_partition_bytes` (default derived from GPU memory; see [Operator Parameters](configuration.md#operator-parameters))
 
 ### Drain and Restart Task Creator (PR #479)
 
@@ -434,13 +430,9 @@ Composite keys are not covered, because the proof is per column.
 
 **Motivation:** Eagerly depleting all scan sources at query startup wastes GPU memory on multi-scan plans (e.g., joins with two scanned tables).
 
-**Mechanism:** Two changes:
-1. At query startup, at most 2 scans are scheduled initially
-2. In `task_creator::manager_loop`, scan exhaustion (continuous creation) only runs when `_num_scans_in_plan == 1`. For 2+ scans, the `get_next_task_hint()` topology-driven mechanism controls task creation instead.
+**Mechanism:** At query startup only the plan's first scan is scheduled. The other scans wait in the task creator's per-query `lookahead_queue` and are activated by the `get_next_task_hint()` hint chain, or by [look-ahead](#task-creator-look-ahead-pr-1174) when that strategy is selected. See [task-creator.md](task-creator.md).
 
-**Code path:** `src/creator/task_creator.cpp` — `manager_loop()`, `src/pipeline/task_scheduler.cpp` — `schedule_next_scan_tasks()`
-
-**Config:** `max_build_hash_table_bytes` (estimated hash-table bytes; default: 8× the startup-resolved `hash_partition_bytes`) — independent from `concat_batch_bytes`, enabling larger build sides in BUILD_PROBE mode without affecting other joins.
+**Code path:** `src/pipeline/task_scheduler.cpp` — `start_query()`; `src/creator/task_creator.cpp` — `prepare_for_query()`
 
 ### Zero-Copy Projection Passthrough (PR #991)
 
@@ -515,14 +507,11 @@ per-batch measurement.
 
 **Motivation:** GPU memory can be exhausted during complex queries with many concurrent pipelines.
 
-**Mechanism:** Downgrade executor monitors GPU memory space every ~10ms. When `downgrade_trigger_fraction` is exceeded, `run_downgrade_pass()` selects candidates:
-1. Partitioned repositories first, sorted by data size descending
-2. Non-active partitions before active ones
-3. Last-to-first partition iteration
+**Mechanism:** The downgrade executor's monitor thread watches the memory space. When `downgrade_trigger_fraction` is exceeded, it requests a downgrade sized to reach `downgrade_stop_fraction`. Repositories are visited in the query's spill order (those whose consumer runs latest first, `pipeline::make_spill_order`), and the last pick of a byte-targeted request is best-fit (`select_next_spill_candidate`). See [Candidate Selection Strategy](memory-management.md#candidate-selection-strategy).
 
 Data is moved from GPU to HOST tier via converter registry.
 
-**Code path:** `src/downgrade/downgrade_executor.cpp` — `monitor_loop()`, `run_downgrade_pass()`
+**Code path:** `src/downgrade/downgrade_executor.cpp` — `monitor_loop()`, `processing_loop()`; `src/downgrade/spill_policy.hpp`
 
 **Config:** `downgrade_trigger_fraction` (default: 0.8 for GPU, 0.9 for host), `downgrade_stop_fraction` (default: 0.6 for GPU, 0.8 for host). Configuration requires `0 < stop < trigger <= 1`.
 
@@ -533,11 +522,11 @@ Data is moved from GPU to HOST tier via converter registry.
 **Mechanism:** Operators throw `oom_reschedule_exception` carrying intermediate results and resume index. The GPU executor catches this and:
 1. Preserves intermediate operator data
 2. Creates a rescheduled task starting from the failure point
-3. Retries up to 10 times with 5ms backoff
+3. Sleeps a fixed backoff before resubmitting; past a retry cap the query fails
 
 **Code path:**
 - `src/pipeline/oom_reschedule_exception.hpp` — exception class
-- `src/pipeline/gpu_pipeline_executor.cpp` — retry logic in `manager_loop()`
+- `src/pipeline/gpu_pipeline_executor.cpp` — retry cap and backoff in `process_task()`
 
 ### Memory Pool Defragmentation (PR #378, #452)
 
@@ -727,11 +716,11 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 
 **Motivation:** Many small Parquet files each produce a tiny GPU batch, causing high per-task scheduling and kernel launch overhead.
 
-**Mechanism:** `sirius_physical_table_scan::get_next_task_input_data()` accumulates batches until `accumulated_bytes >= scan_task_batch_size` OR `batch_count >= 32`. When multiple batches are present, `execute()` calls `cudf::concatenate()` to produce a single fused table before filtering/projecting.
+**Mechanism:** `sirius_physical_table_scan::get_next_task_input_data()` accumulates batches until `accumulated_bytes >= config::DEFAULT_SCAN_TASK_BATCH_SIZE` (the compile-time fallback, not the configured `scan_task_batch_size`) OR `batch_count >= 32`. When multiple batches are present, `execute()` calls `cudf::concatenate()` to produce a single fused table before filtering/projecting.
 
 **Code path:** `src/op/sirius_physical_table_scan.cpp` — `get_next_task_input_data()`, `execute()`
 
-**Config:** `scan_task_batch_size` (default: 512 MB)
+**Config:** none
 
 ### Asynchronous Parquet Metadata via Scan Manager (PRs #571, #620, #731)
 
@@ -752,7 +741,7 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 
 **Code path:** `src/op/scan/parquet_gpu_ingestible.cpp` — `parquet_batch_coalescer`
 
-**Config:** `scan_task_batch_size` (default: 512 MB) is forwarded as `approximate_batch_size` to the coalescer.
+**Config:** `scan_task_batch_size` (default derived from GPU memory; see [Operator Parameters](configuration.md#operator-parameters)) is forwarded as `approximate_batch_size` to the coalescer.
 
 ### Sirius IO + Prefetching Cache (PR #675)
 
@@ -847,7 +836,7 @@ If translation fails, filtering falls back to `expression_evaluator` on the deco
 - `src/scan_manager/balancing_strategy.hpp`, `src/scan_manager/round_robin_strategy.cpp` — device-distribution interface and default
 - `src/scan_manager/split_connector.hpp` — blocking queue between the coalescer and the scan operator
 
-**Config:** `scan_task_batch_size` (default: 512 MB) is the requested coalesced batch size; `executor.scan_manager` sets the thread pool and the io reactor counts (`uring_n_reactors` / `rest_n_reactors`)
+**Config:** `scan_task_batch_size` is the requested coalesced batch size; `executor.scan_manager` sets the thread pool and the io reactor counts (`uring_n_reactors` / `rest_n_reactors`)
 
 ### Zone-Map Pruning on Pinned Chunks (PR #1154)
 
