@@ -26,7 +26,7 @@ on:
     - cron: "0 0 * * *" # Run every 24 hours
 
 jobs:
-  stale_check:
+  stale-check:
     permissions:
       issues: write
       pull-requests: write
