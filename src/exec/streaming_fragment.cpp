@@ -275,6 +275,7 @@ void streaming_fragment::build()
       generator.contract_provenance.host_export_available = false;
       subtree = generator.create_plan(std::move(bound.plan));
     }
+    if (_spec.finished_plan) { _spec.finished_plan(subtree); }
 
     _plan_root = is_result() ? make_result_collector(std::move(subtree), std::move(bound.prepared))
                              : make_streaming_sink(std::move(subtree));
@@ -347,10 +348,25 @@ void streaming_fragment::run()
   _phase = phase::ran;
 }
 
-std::size_t streaming_fragment::relay_from(streaming_fragment& source,
-                                           stream_id_t source_stream_id,
-                                           stream_id_t input_stream_id,
-                                           sender_id_t sender_id)
+void streaming_fragment::fail_after_run(std::exception_ptr cause) noexcept
+{
+  auto expected = phase::ran;
+  if (!_phase.compare_exchange_strong(expected, phase::run_failed)) { return; }
+  // The batches go first: a poisoned output keeps what is parked on it.
+  for (auto id : _spec.outputs) {
+    try {
+      while (_session.pull(id)) {}
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+  }
+  poison_outputs(std::move(cause));
+  _result.reset();
+}
+
+void streaming_fragment::check_relay(const streaming_fragment& source,
+                                     stream_id_t source_stream_id,
+                                     stream_id_t input_stream_id,
+                                     sender_id_t sender_id) const
 {
   require_built("relay_from()");
   auto const source_phase = source._phase.load();
@@ -413,7 +429,16 @@ std::size_t streaming_fragment::relay_from(streaming_fragment& source,
       }
     }
   }
+  // An output the source does not have is refused here as the first pull would refuse it.
+  (void)source._session.drained(source_stream_id);
+}
 
+std::size_t streaming_fragment::relay_from(streaming_fragment& source,
+                                           stream_id_t source_stream_id,
+                                           stream_id_t input_stream_id,
+                                           sender_id_t sender_id)
+{
+  check_relay(source, source_stream_id, input_stream_id, sender_id);
   std::size_t moved = 0;
   while (auto batch = source._session.pull(source_stream_id)) {
     if (!_session.push(input_stream_id, *batch)) {

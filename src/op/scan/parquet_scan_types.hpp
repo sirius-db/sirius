@@ -59,6 +59,7 @@
 #include <vector>
 
 namespace sirius::op::scan::lake {
+struct bound_declaration;
 struct scan_observer;
 class statement_report;
 }  // namespace sirius::op::scan::lake
@@ -129,6 +130,8 @@ struct declared_read {
   std::stop_token stop;  ///< The caller's; the default never stops.
   /// What the scan manager selected for the scan's paths; null when nothing observes the scan.
   std::shared_ptr<selected_backends> selected;
+  /// The declaration the scan was lowered from; null for a scan that no declaration names.
+  std::shared_ptr<lake::bound_declaration const> declaration;
 
   [[nodiscard]] std::string_view strong_tag_of(std::size_t file) const noexcept
   {

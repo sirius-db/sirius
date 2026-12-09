@@ -6,6 +6,7 @@
 #include "config/option.hpp"
 #include "config/options/compression.hpp"
 #include "config/options/executor.hpp"
+#include "config/options/lake_scan.hpp"
 #include "config/options/memory.hpp"
 #include "config/options/operator.hpp"
 #include "config/options/output.hpp"
@@ -43,6 +44,7 @@ struct user_config : block_base<user_config> {
   space_options space;
   operator_options operator_params;
   output_options output;
+  lake_scan_options lake_scan;
   /// The launch scripts read sirius.distributed (scripts/sirius_distributed_config.py); Sirius
   /// keeps it as written.
   config_option<node> distributed = option<node>("distributed")
@@ -66,6 +68,7 @@ struct user_config : block_base<user_config> {
                       sub("space", space),
                       sub("operator_params", operator_params),
                       sub("output", output),
+                      sub("lake_scan", lake_scan),
                       distributed);
   }
 

@@ -2,7 +2,24 @@
 // unit tests include this header directly to make otherwise racy interleavings deterministic.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <memory>
+#include <string>
+
+namespace duckdb {
+class Connection;
+}  // namespace duckdb
+
+namespace sirius::op::scan::lake {
+struct scan_observer;
+}  // namespace sirius::op::scan::lake
+
+namespace sirius::ffi {
+class Context;
+class Fragment;
+}  // namespace sirius::ffi
 
 namespace sirius::ffi::testing {
 
@@ -19,5 +36,43 @@ void set_capture_pause_hook(std::function<void()> hook);
 /// existing capture. The same installation and callback restrictions as the capture-pause hook
 /// apply. An empty hook clears the installed slot.
 void set_transaction_entry_hook(std::function<void()> hook);
+
+/// Runs `body` with the Context's connection, serialized with the Context's calls. No
+/// transaction is open.
+void with_connection(Context& context, std::function<void(duckdb::Connection&)> body);
+
+/// The provider key the plan of a built fragment registered for its scan `scan_id`.
+/// @throws std::out_of_range when the fragment is not built or does not declare the scan
+[[nodiscard]] std::string lake_provider_key(const Fragment& fragment, std::uint64_t scan_id);
+
+/// The commit of the next build() on `context` fails.
+void fail_next_build_commit(Context& context);
+// The four hooks below are reached by the tests of the Rust wrapper as well, which link the
+// library: they are exported from it.
+/// The next run() of `fragment` executes, and its commit fails.
+__attribute__((visibility("default"))) void fail_next_run_commit(Fragment& fragment);
+/// The next export of `fragment` fails, after a successful run and commit.
+__attribute__((visibility("default"))) void fail_next_export(Fragment& fragment);
+/// The next lake outcome `fragment` fails with has no detail, as when the detail cannot be
+/// allocated.
+__attribute__((visibility("default"))) void fail_next_detail_allocation(Fragment& fragment);
+/// A declaring call of `fragment` fails to allocate at the buffer of its own that it would
+/// grow after `allocations` others: an injected std::bad_alloc at the bridge's own copies.
+__attribute__((visibility("default"))) void fail_declaring_allocation_after(
+  Fragment& fragment, std::size_t allocations);
+/// The next build() of `fragment` replaces the source of its scan `scan_id` by a source of the
+/// same types without rows, before the finished plan is checked.
+void substitute_lake_source_once(Fragment& fragment, std::uint64_t scan_id);
+
+/// The observer of the scans `fragment` declares. Set before build().
+void set_lake_observer(Fragment& fragment, std::shared_ptr<op::scan::lake::scan_observer> observer);
+/// Counts, in `factory_requests` of the observer, every request for an I/O context that a scan
+/// of `context` makes which is not a declared scan: the reads of Context::execute_substrait()
+/// and of a fragment's ordinary inputs. Null removes it.
+void set_context_lake_observer(Context& context,
+                               std::shared_ptr<op::scan::lake::scan_observer> observer);
+
+/// The bytes the declaring calls of `fragment` copied into buffers of their own.
+[[nodiscard]] std::uint64_t declared_bytes_copied(const Fragment& fragment);
 
 }  // namespace sirius::ffi::testing

@@ -86,6 +86,38 @@ class scan_byte_ranges_state : public duckdb::ClientContextState {
 [[nodiscard]] std::map<std::string, std::vector<scan_byte_range>> extract_scan_byte_ranges(
   const std::string& plan_bytes);
 
+/// The type a named-table read states for a column of its base schema, as far as a declared
+/// scan can have it. A type with a variation, and every other type, is `other`.
+enum class named_column_type : std::uint8_t {
+  other,
+  boolean,
+  i8,
+  i16,
+  i32,
+  i64,
+  fp32,
+  fp64,
+  string
+};
+
+/// One named-table read of a plan.
+struct named_table_read {
+  /// The parts of the table's name.
+  std::vector<std::string> names;
+  /// Whether the read has a base schema, and the names and the types that schema lists, each in
+  /// its order. The schema of a nested column lists more names than types.
+  bool has_schema = false;
+  std::vector<std::string> columns;
+  std::vector<named_column_type> types;
+  /// Whether the read carries an output mapping (`common.emit`). The plan's consumer applies
+  /// one to a projection only: on a read it is dropped, and the read gives its columns in the
+  /// order of its schema.
+  bool has_emit = false;
+  /// Whether the read, its common part or its named table carries an enhancement: an extension that
+  /// alters what the read means, which the plan's consumer does not know.
+  bool has_enhancement = false;
+};
+
 /// LocalFiles and Iceberg inputs needed by an embedding context before DuckDB binding,
 /// gathered in one parse.
 struct scan_plan_inputs {
@@ -97,6 +129,9 @@ struct scan_plan_inputs {
   /// are left to the consumer's validation. A nonempty inventory must be refused before
   /// binding or using byte_ranges; the direct extractor retains its range-validation policy.
   std::vector<std::string> remote_paths;
+  /// Every named-table read, in plan order: a table that is read twice is here twice. Gathered
+  /// before anything else, so a plan that is refused for its remote reads has them too.
+  std::vector<named_table_read> named_tables;
 };
 
 /// Parse LocalFiles and Iceberg inputs once for the embedding pre-pass. A nonempty remote_paths

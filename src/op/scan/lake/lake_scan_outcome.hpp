@@ -81,6 +81,16 @@ enum class reason : std::uint16_t {
   lake_credentials,
   lake_io,
   lake_cancelled,
+  lake_disabled,
+  lake_reserved_read,
+  lake_occurrence,
+  lake_call_order,
+  lake_namespace_collision,
+  lake_commit,
+  lake_export,
+  lake_arrow_import,
+  lake_arrow_drain,
+  lake_runtime_unavailable,
 };
 
 [[nodiscard]] outcome_class class_of(reason) noexcept;
@@ -88,6 +98,9 @@ enum class reason : std::uint16_t {
 [[nodiscard]] std::string_view reason_name(reason) noexcept;
 /// Every reason once.
 [[nodiscard]] std::span<reason const> all_reasons() noexcept;
+/// How many reasons there are: they are numbered from 1 without a gap.
+inline constexpr std::size_t reason_count =
+  static_cast<std::size_t>(reason::lake_runtime_unavailable);
 
 struct outcome {
   outcome_class cls;

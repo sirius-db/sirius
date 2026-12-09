@@ -6,7 +6,8 @@ delete files that apply to each data file. It tells Sirius exactly what to read,
 does not have to resolve the table again.
 
 The request is defined in `src/op/scan/lake/`. This page describes the value, how it is checked,
-what its checks report and how a declared scan of local Parquet files is read.
+what its checks report, how a declared scan is read, and how a host declares scans on a
+`Fragment`.
 
 ## The request
 
@@ -192,3 +193,138 @@ export. A stop that is requested by then fails the statement with `lake_cancelle
 stop is requested the scan issues no further open, and a task that waits for another task's
 footer resolution is released. An open, a footer read and a data read that have been issued are
 not interrupted: the stop takes effect when they return.
+
+## Declaring scans on a Fragment
+
+A host that embeds Sirius declares its scans on a `sirius::ffi::Fragment`
+(`include/sirius/ffi.hpp`), and from Rust on `sirius_ffi::Fragment`. The engine setting
+`lake_scan.enabled` turns this on; it is off by default, and while it is off every declaring
+call is refused as `lake_disabled`.
+
+**Declaring.** A fragment declares each scan under an id of its own choice, from 0 to
+INT64_MAX, with `scan_begin`, `scan_add_column`, `scan_add_delete_file`, `scan_add_file` and
+`scan_end`, before `build`. The calls build a request of version 1 for Parquet files. Numbers
+cross as the values of the engine's enumerations. An optional value carries a flag that says
+whether it is present: a file is whole or has byte ranges, given as two slices of equal length;
+a version has a kind; a field id that is present is positive. The value of a version that is
+absent is empty; the kind of an absent version and the value of an absent field id or row count
+are not read.
+
+A call checks on the caller's memory what can be checked there, before it copies any of it: the
+pairing of the slices, the tags, the sizes, the counts — those of the scan's columns, files and
+delete files too — the texts, and for every byte range that it has bytes and ends within the
+file. Ranges that are given in order are also checked against each other there. The request's
+builder checks the copies again and is what decides; ranges that are not given in order are
+compared by it, on its sorted copy. The Rust wrapper has to copy a file's ranges into the two
+slices `scan_add_file` takes; it has the engine check the file and each range first, on its own
+memory, and does not copy the ranges of a file that these checks refuse. After a call for a scan
+failed, every later call for that scan fails and so does `build`: no part of a declaration that
+failed is built. A scan whose declaration is complete stays declared when a `build` fails, and
+can be built again.
+
+**Stores.** `make_object_store_set` checks the configurations of the stores once and returns
+an immutable set; `bind_object_stores` designates it for the next `build`. A build attempt
+takes the set, and an attempt that fails keeps nothing of it. A fragment's declared scans read
+their `s3://` locations through that set only: the object stores published on the `Context`
+serve the plan's other reads, as before, and never a declared scan.
+
+**The plan.** The plan reads scan `id` as the named table `lake_scan_name(id)`. A name is
+reserved when it is the marker function's name itself, or that name followed by an underscore,
+in any letter case. A plan reads a reserved name only as `lake_scan_name` spells it and as a
+name of that one part: any other form is refused as `lake_reserved_read`, and so is a name of
+several parts of which any is reserved, because the plan's consumer resolves a table by the
+first part of its name alone. A fragment's plan reads each scan it declares exactly once, and
+no other: anything else is refused as `lake_occurrence`.
+
+The read states the scan's columns. Its base schema lists the declared names, in the declared
+order, each with the Substrait type of its declared type: `bool`, `i8`, `i16`, `i32`, `i64`,
+`fp32`, `fp64`, and `string` or `varchar`. A read without a base schema, or with one that lists
+other columns, another order or another type, is refused as `lake_occurrence`: a plan addresses
+the columns of a read by position, and the consumer lines a named table up with the read's
+schema by name only when that schema is narrower than the table. Nullability is not compared.
+Substrait has no unsigned integer type, so a scan that declares an unsigned column cannot be
+read by a plan.
+
+A read of a declared scan carries no output mapping (`common.emit`) and no enhancement: the
+plan's consumer applies an output mapping to a projection only and knows no enhancement, so on
+a read either would be dropped without a word. Such a read is refused as `lake_occurrence`. A
+plan reorders the columns of a declared scan with a projection above the read. What the
+consumer does with the other relations of a plan is not checked here.
+
+`Context::execute_substrait` declares no scan and refuses every reserved read.
+
+**Build.** `build` runs these steps in one transaction, one build at a time per `Context`:
+
+1. It inspects the raw plan for its reserved reads and for what they state, before anything is
+   declared or bound.
+2. It declares the fragment's scans as one generation of the connection (`lake::declare_scans`):
+   every request, the limits of the statement and the routes of every location are validated,
+   and nothing is opened. A scan id of the host is a name within its fragment; the generation
+   uses the connection's next free ids, so two fragments can use the same id. The ids of a
+   connection only grow and are not used again.
+3. It creates a view for each scan under its reserved name. The view calls the marker function
+   by its full name in the system catalog, so that no macro and no function of that name in a
+   schema of the connection can stand in for it. An object of the connection that has the
+   view's name is never replaced: the build fails as `lake_namespace_collision`.
+4. It binds, optimizes and lowers the plan. A refusal of the marker's bind — of a view over a
+   declaration that is no longer live, for example — fails the build with that refusal's
+   outcome. The refusal does not pass through the binder's error handling on its way, so its
+   outcome does not depend on memory being available there. No other failure of the build is
+   looked at: it stays what it is. That holds for a refusal raised while the plan is bound.
+   The statements that create and drop the build's views are statements of the host: a
+   refusal that another participant of the connection raises inside one of them, for
+   something it binds itself, is that statement's error, and the build fails with it as with
+   any error of the host, without a lake outcome. The build's transaction is not one of these
+   statements: a failed commit is `lake_commit`, a failure of the rollback does not replace
+   the error that caused it, and what a participant does to the build by binding the marker
+   inside a callback of that transaction is not specified.
+5. It checks the finished plan: one surviving source for each declared scan, and none for a
+   scan that is not the fragment's. The source is bound to the request that was declared, has
+   its identity and is bound to its columns; every column it reads is a declared column, every
+   column it gives has the declared type of the column it reads, and it carries no predicate:
+   the marker takes none, so every predicate of the plan is evaluated above the source. A
+   source that was eliminated, duplicated or exchanged, and a surviving source of a declared
+   scan that the plan reaches under another name, fail the build as `lake_occurrence`. A read
+   that the optimizer removed leaves no source to check.
+6. It drops the views and takes the generation off the connection: the plan keeps what it
+   bound.
+
+A build that fails, a failed commit included, leaves no protected view and no live declaration
+on the connection, and the fragment unbuilt. The generation leaves the connection before the
+build releases it to another call; taking it off looks nothing up and allocates nothing.
+
+**Outcomes.** The calls that take a `LakeStatus` report a failure that is a lake outcome as
+three numbers: the class, the reason and the phase. A call clears the status on entry and
+leaves it clear on success and on a failure that is not a lake outcome. Filling it allocates
+nothing, so the numbers survive a failure to allocate the detail. A call whose precondition is
+unmet fails as `lake_call_order` in the phase of the call and has started nothing. A failed
+commit is `lake_commit`: in phase validation for `build`, in phase execution for `run`.
+
+`relay_from` checks what it can before a batch moves, and only such a check is a precondition.
+An input that has already ended refuses a batch that has left the source: that failure is not
+`lake_call_order`, the batch is not returned, and the call fails as it does without a status.
+
+A fragment that declares scans gives nothing out of a run before the commit of that run has
+succeeded. Until then `result_to_arrow` and `relay_from` from it refuse, as before a run, and
+`output_batch_count` and `output_row_count` are 0 — also for a call that another thread, or a
+callback of the commit, makes while the run or its commit is under way. Such a call does not
+wait.
+
+A failed `run` of such a fragment is a lake outcome: the first cause its scans recorded, and
+`lake_executor` when none was recorded. That failure, and a failed commit of a run that
+succeeded, end the fragment: `relay_from` with it as either side, `result_to_arrow`,
+`output_batch_count` and `output_row_count` then fail with the same cause. After a failed
+commit the output streams are emptied and the result is dropped; after a failed run the engine
+has poisoned the outputs. Whether a call of `run` entered a run is decided under the lock that
+serializes the runs of a `Context`: a call that finds the fragment already run — also one that
+waited while another call ran it — enters nothing and changes nothing, and a result that was
+committed stays exportable. A failed export is `lake_export` and is not the fragment's
+cause. On a fragment that declared a scan, the Rust wrapper reports its own failures to import
+or to drain the Arrow stream as `lake_arrow_import` and `lake_arrow_drain`.
+
+`prepare` is the call for what declared scans need before they run. Nothing of this version
+needs it: a built fragment runs without it, and the call starts nothing.
+
+`lake_reason_catalog` lists every reason the library was compiled with, and
+`sirius_lake_abi_version_v1` returns the version of this interface, 1. A loader can look that
+symbol up before it binds any other of these symbols.

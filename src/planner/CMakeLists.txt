@@ -2,6 +2,7 @@ target_sources(
   sirius_objects
   PRIVATE aggregate_binding.cpp
           bound_parquet_scan.cpp
+          lake_scan_occurrences.cpp
           lake_scan_source.cpp
           connector_registry.cpp
           decimal_sum_input_bounds.cpp

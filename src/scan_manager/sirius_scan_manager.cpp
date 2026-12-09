@@ -2491,10 +2491,28 @@ std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_path(
   return ioctx_for_type(*type, file_path, planned, retired);
 }
 
+void sirius_scan_manager::observe_io_context_requests_for_testing(
+  std::function<void(std::string_view path)> observer)
+{
+  auto installed =
+    observer ? std::make_shared<std::function<void(std::string_view)> const>(std::move(observer))
+             : nullptr;
+  std::lock_guard lk{_io_context_request_observer_mtx};
+  _io_context_request_observer = std::move(installed);
+}
+
 std::shared_ptr<cucascade::io::ioctx> sirius_scan_manager::ioctx_for_scan(
   ingestible_table_info const& info, std::string_view path, planned_s3_io_ctxs& planned)
 {
   if (info.bound_routes_only) { return ioctx_for_bound_scan(info, path, planned); }
+  {
+    std::shared_ptr<std::function<void(std::string_view)> const> observer;
+    {
+      std::lock_guard lk{_io_context_request_observer_mtx};
+      observer = _io_context_request_observer;
+    }
+    if (observer) { (*observer)(path); }
+  }
   auto const config = info.s3_configs.find(std::string(path));
   if (config == info.s3_configs.end()) { return ioctx_for_path(path); }
   // Building the context may drop idle ones of other configurations. Declared before the

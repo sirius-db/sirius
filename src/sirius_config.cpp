@@ -734,12 +734,13 @@ try {
   }
 
   // -- telemetry and compression
-  auto& telemetry              = settings._telemetry_config;
-  telemetry.enable_quent       = user.telemetry.enable_quent.get();
-  telemetry.enable_nvtx        = user.telemetry.enable_nvtx.get();
-  telemetry.output_directory   = user.telemetry.output_directory.get();
-  telemetry.engine_name        = user.telemetry.engine_name.get();
-  telemetry.nvtx_injection_lib = user.telemetry.nvtx_injection_lib.get();
+  settings._lake_scan_config.enabled = user.lake_scan.enabled.get();
+  auto& telemetry                    = settings._telemetry_config;
+  telemetry.enable_quent             = user.telemetry.enable_quent.get();
+  telemetry.enable_nvtx              = user.telemetry.enable_nvtx.get();
+  telemetry.output_directory         = user.telemetry.output_directory.get();
+  telemetry.engine_name              = user.telemetry.engine_name.get();
+  telemetry.nvtx_injection_lib       = user.telemetry.nvtx_injection_lib.get();
 
   auto const& c                             = user.compression;
   auto& compression                         = settings._compression_config;

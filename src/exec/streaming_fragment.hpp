@@ -73,6 +73,9 @@ struct fragment_spec {
   std::vector<stream_id_t> outputs;
   /// Absent = gather (single destination, no partitioning). Illegal when outputs.size() < 2.
   std::optional<op::partition_spec> partitioning;
+  /// Called by build() with the finished physical plan, before it gets its terminal operator.
+  /// It may replace nodes of the plan, and fails the build by throwing.
+  std::function<void(duckdb::unique_ptr<op::sirius_physical_operator>& plan)> finished_plan;
 };
 
 /// Owns repositories, plan, engine, and session for one fragment. The query window exists only
@@ -120,6 +123,14 @@ class streaming_fragment {
                          stream_id_t input_stream_id,
                          sender_id_t sender_id);
 
+  /// What relay_from() checks before any data moves, and nothing else: a call that throws
+  /// here has moved nothing and closed nothing.
+  /// @throws sirius::invalid_input_exception as relay_from() does for these checks.
+  void check_relay(const streaming_fragment& source,
+                   stream_id_t source_stream_id,
+                   stream_id_t input_stream_id,
+                   sender_id_t sender_id) const;
+
   /// @throws sirius::invalid_input_exception before build(), or on an unknown id or sender.
   void close_input(stream_id_t id, sender_id_t sender);
 
@@ -152,7 +163,19 @@ class streaming_fragment {
   ///         batch that is not GPU-resident.
   [[nodiscard]] std::uint64_t output_row_count(stream_id_t id) const;
 
+  /// Ends a fragment whose run() returned as failed with @p cause: for a caller whose own step
+  /// after the run, its commit for example, failed. Every output is emptied and poisoned and
+  /// the result is dropped, so that nothing the run produced can be pulled, relayed, taken or
+  /// counted; the fragment is then as after a failed run(). Does nothing unless run() has
+  /// returned without an error: after a run that failed, the outputs are poisoned already and
+  /// keep what was parked on them, out of reach.
+  void fail_after_run(std::exception_ptr cause) noexcept;
+
   [[nodiscard]] bool is_result() const { return _spec.outputs.empty(); }
+
+  /// Whether the fragment is built and no run() of it was entered: a run() that throws while
+  /// this stays true started nothing.
+  [[nodiscard]] bool runnable() const noexcept { return _phase.load() == phase::built; }
 
  private:
   enum class phase : std::uint8_t { declared, build_failed, built, running, ran, run_failed };

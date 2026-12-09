@@ -479,6 +479,11 @@ struct distributed_config {
   static bool const default_register_options;
 };
 
+/// Scans a host declares on a Fragment (`sirius.lake_scan`).
+struct lake_scan_config {
+  bool enabled{false};
+};
+
 struct telemetry_config {
   /// Off in released extensions (SIRIUS_DISTRIBUTION_DEFAULTS), on otherwise.
   static bool const default_enable_quent;
@@ -697,6 +702,11 @@ struct sirius_config {
 
   [[nodiscard]] operator_params& get_operator_params() noexcept { return _operator_params; }
 
+  [[nodiscard]] const lake_scan_config& get_lake_scan_config() const noexcept
+  {
+    return _lake_scan_config;
+  }
+
   [[nodiscard]] const telemetry_config& get_telemetry_config() const noexcept
   {
     return _telemetry_config;
@@ -764,6 +774,7 @@ struct sirius_config {
   exec::downgrade_executor_config _downgrade_executor_config;
   operator_params _operator_params;
   telemetry_config _telemetry_config;
+  lake_scan_config _lake_scan_config;
   compression_config _compression_config;
   /// CPUs the REST reactors will pin to, reserved from the thread pools (empty: none).
   std::vector<int> _rest_reactor_cpus;

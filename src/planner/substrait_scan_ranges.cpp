@@ -198,6 +198,68 @@ void visit_remote_items(const pb::Message& message,
   }
 }
 
+/// The type a base schema states for a column.
+named_column_type stated_type(const substrait::Type& type)
+{
+  auto const plain = [](auto const& kind, named_column_type stated) {
+    return kind.type_variation_reference() == 0 ? stated : named_column_type::other;
+  };
+  switch (type.kind_case()) {
+    case substrait::Type::kBool: return plain(type.bool_(), named_column_type::boolean);
+    case substrait::Type::kI8: return plain(type.i8(), named_column_type::i8);
+    case substrait::Type::kI16: return plain(type.i16(), named_column_type::i16);
+    case substrait::Type::kI32: return plain(type.i32(), named_column_type::i32);
+    case substrait::Type::kI64: return plain(type.i64(), named_column_type::i64);
+    case substrait::Type::kFp32: return plain(type.fp32(), named_column_type::fp32);
+    case substrait::Type::kFp64: return plain(type.fp64(), named_column_type::fp64);
+    case substrait::Type::kString: return plain(type.string(), named_column_type::string);
+    case substrait::Type::kVarchar: return plain(type.varchar(), named_column_type::string);
+    default: return named_column_type::other;
+  }
+}
+
+/// Every named-table read, in plan order, with what its base schema states.
+void visit_named_tables(const pb::Message& message, std::vector<named_table_read>& out)
+{
+  if (auto const* read = dynamic_cast<const substrait::ReadRel*>(&message);
+      read != nullptr && read->has_named_table()) {
+    named_table_read found;
+    auto const& names = read->named_table().names();
+    found.names.assign(names.begin(), names.end());
+    found.has_emit = read->has_common() && read->common().has_emit();
+    // An enhancement can sit on the read, on its common part and on the named table itself.
+    found.has_enhancement =
+      (read->has_advanced_extension() && read->advanced_extension().has_enhancement()) ||
+      (read->has_common() && read->common().has_advanced_extension() &&
+       read->common().advanced_extension().has_enhancement()) ||
+      (read->named_table().has_advanced_extension() &&
+       read->named_table().advanced_extension().has_enhancement());
+    if (read->has_base_schema()) {
+      auto const& schema = read->base_schema();
+      found.has_schema   = true;
+      found.columns.assign(schema.names().begin(), schema.names().end());
+      found.types.reserve(static_cast<std::size_t>(schema.struct_().types_size()));
+      for (auto const& type : schema.struct_().types()) {
+        found.types.push_back(stated_type(type));
+      }
+    }
+    out.push_back(std::move(found));
+  }
+  auto const* reflection = message.GetReflection();
+  std::vector<const pb::FieldDescriptor*> fields;
+  reflection->ListFields(message, &fields);
+  for (auto const* field : fields) {
+    if (field->cpp_type() != pb::FieldDescriptor::CPPTYPE_MESSAGE) { continue; }
+    if (field->is_repeated()) {
+      for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
+        visit_named_tables(reflection->GetRepeatedMessage(message, field, i), out);
+      }
+    } else {
+      visit_named_tables(reflection->GetMessage(message, field), out);
+    }
+  }
+}
+
 /// Shared body of the two public entry points. `refuse_remote_ranges` keeps the historical
 /// "ranges only on local files" refusal for direct callers; the FFI pre-pass passes false so its
 /// snapshot-dependent refusal classifies every remote item first (remote ranges are dropped from
@@ -211,6 +273,7 @@ scan_plan_inputs inspect(const std::string& plan_bytes, bool refuse_remote_range
   }
   scan_plan_inputs out;
   if (!refuse_remote_ranges) {
+    visit_named_tables(plan, out.named_tables);
     // Embedding pre-pass: the caller must refuse a non-empty remote inventory before binding or
     // using any range, so no range-only validation (and no range error text) may run first.
     std::set<std::string> seen;

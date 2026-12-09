@@ -21,6 +21,10 @@
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "op/sirius_physical_operator.hpp"
 
+namespace sirius::op::scan::lake {
+struct bound_declaration;
+}  // namespace sirius::op::scan::lake
+
 #include <atomic>
 #include <memory>
 #include <utility>
@@ -63,11 +67,20 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
                              bool produce_single_row);
 
   /// Marks this source as the plan's occurrence of a scan that has no input to read.
-  void set_scan_occurrence(std::shared_ptr<sirius::transparent::read_view_registry> read_views,
-                           scan::scan_contract_id contract_id) noexcept
+  void set_scan_occurrence(
+    std::shared_ptr<sirius::transparent::read_view_registry> read_views,
+    scan::scan_contract_id contract_id,
+    std::shared_ptr<scan::lake::bound_declaration const> declaration = nullptr) noexcept
   {
-    _read_views  = std::move(read_views);
-    _contract_id = contract_id;
+    _read_views       = std::move(read_views);
+    _contract_id      = contract_id;
+    _lake_declaration = std::move(declaration);
+  }
+  /// The declaration this source stands for; null when it is not a declared scan.
+  [[nodiscard]] std::shared_ptr<scan::lake::bound_declaration const> const& lake_declaration()
+    const noexcept
+  {
+    return _lake_declaration;
   }
   /// The contract of the scan this source stands for; 0 when it is not a scan.
   [[nodiscard]] scan::scan_contract_id contract_id() const noexcept { return _contract_id; }
@@ -147,6 +160,7 @@ class sirius_physical_gpu_values : public sirius_physical_operator {
   bool _produce_single_row{false};
   std::shared_ptr<sirius::transparent::read_view_registry> _read_views;
   scan::scan_contract_id _contract_id = 0;
+  std::shared_ptr<scan::lake::bound_declaration const> _lake_declaration;
   //! Latched by the first successful get_next_task_hint. The source is
   //! single-shot: one task converts everything, so concurrent scheduling
   //! requests from the task creator must not both see READY.

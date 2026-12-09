@@ -80,6 +80,15 @@ between fragments and an Arrow result. A fragment keeps its engine alive and can
 another thread. Calls into one engine currently run one at a time; that is a limitation of this
 version of the binding, not a guarantee of its API.
 
+A fragment can declare the scans its plan reads: `Fragment::declare_scan` takes a `LakeScan`,
+`Fragment::bind_object_stores` an `ObjectStoreSet`, and the plan reads scan `id` as the named
+table `lake_scan_name(id)`. The calls `build_typed`, `prepare`, `run_typed`, `relay_from_typed`
+and `result_to_arrow_typed` return a `LakeCallError`: a `LakeOutcome` with the class, the
+reason and the phase of a failure the engine classified, or the `SiriusError` the call without
+a status returns. Declared scans need the engine setting `lake_scan.enabled`. See
+[`docs/super-sirius/lake-scan.md`](../docs/super-sirius/lake-scan.md). The feature `testing`
+adds test hooks and is not for production builds.
+
 The raw C++ bridge is available through
 `sirius_ffi::bridge` and re-exported from the `sirius-ffi` crate root, including
 `ObjectStoreConfigArgs` and its factories. StarRocks and Doris use this crate.

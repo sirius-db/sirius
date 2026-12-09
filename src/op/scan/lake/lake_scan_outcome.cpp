@@ -78,8 +78,20 @@ constexpr std::array catalog{
   SIRIUS_LAKE_REASON(lake_credentials, failed),
   SIRIUS_LAKE_REASON(lake_io, failed),
   SIRIUS_LAKE_REASON(lake_cancelled, cancelled),
+  SIRIUS_LAKE_REASON(lake_disabled, unsupported),
+  SIRIUS_LAKE_REASON(lake_reserved_read, invalid),
+  SIRIUS_LAKE_REASON(lake_occurrence, invalid),
+  SIRIUS_LAKE_REASON(lake_call_order, invalid),
+  SIRIUS_LAKE_REASON(lake_namespace_collision, failed),
+  SIRIUS_LAKE_REASON(lake_commit, failed),
+  SIRIUS_LAKE_REASON(lake_export, failed),
+  SIRIUS_LAKE_REASON(lake_arrow_import, failed),
+  SIRIUS_LAKE_REASON(lake_arrow_drain, failed),
+  SIRIUS_LAKE_REASON(lake_runtime_unavailable, failed),
 };
 #undef SIRIUS_LAKE_REASON
+// The catalog lists every reason, and reason_count is its last number.
+static_assert(catalog.size() == reason_count);
 
 constexpr auto reasons = [] {
   std::array<reason, catalog.size()> values{};

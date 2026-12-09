@@ -2280,7 +2280,7 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
     auto source = duckdb::make_uniq<sirius::op::sirius_physical_gpu_values>(
       scan.types, 0, duckdb::optionally_owned_ptr<duckdb::ColumnDataCollection>(std::move(schema)));
     // The source reads nothing, and is still this scan's occurrence in the plan.
-    source->set_scan_occurrence(scan.read_views, scan.contract_id);
+    source->set_scan_occurrence(scan.read_views, scan.contract_id, bind->declaration);
     report->mark_lowered();
     return source;
   }
@@ -2289,11 +2289,12 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_lake_scan(
                       : nullptr;
   auto info       = std::make_unique<sirius::op::scan::parquet_ingestible_table_info>();
   populate_parquet_schema(*info, scan, context);
-  auto declared      = std::make_shared<sirius::op::scan::declared_read>();
-  declared->observer = bind->declaration->observer;
-  declared->report   = report;
-  declared->stop     = bind->declaration->stop;
-  auto const& routes = bind->declaration->routes;
+  auto declared         = std::make_shared<sirius::op::scan::declared_read>();
+  declared->observer    = bind->declaration->observer;
+  declared->report      = report;
+  declared->stop        = bind->declaration->stop;
+  declared->declaration = bind->declaration;
+  auto const& routes    = bind->declaration->routes;
   if (!routes) throw duckdb::InternalException("sirius_lake_scan is missing its routes");
   for (auto const& file : request.files()) {
     // Each file is read through the route it was bound to when it was declared. A local file is

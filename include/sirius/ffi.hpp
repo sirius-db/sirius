@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,6 +43,30 @@
 namespace sirius::ffi {
 
 class Fragment;
+
+/// What a call that takes one reports about a lake scan: the class, the reason and the phase of
+/// its failure, as the numbers of the engine's enumerations. One per call, owned by the caller.
+/// A call clears it on entry, leaves it clear on success, and fills it when it fails with a lake
+/// outcome; a failure that is not one leaves it clear. The call throws either way. Filling it
+/// allocates nothing.
+struct LakeStatus {
+  bool present         = false;
+  std::uint8_t cls     = 0;  ///< outcome class
+  std::uint16_t reason = 0;  ///< reason
+  std::uint8_t phase   = 0;  ///< phase
+};
+
+/// One compiled reason: its number, its name and the number of its class.
+struct LakeReasonInfo {
+  std::uint16_t number;
+  std::string_view name;
+  std::uint8_t cls;
+};
+
+/// The object stores a host authorizes for the declared scans of a fragment: checked once by
+/// make_object_store_set(), immutable, shared. Opaque.
+class ObjectStoreSet;
+struct testing_access;
 
 /// Wire transport of an object-store snapshot. `kRdma` requires a build that registers an
 /// S3-over-RDMA backend and is refused otherwise.
@@ -169,6 +194,7 @@ class SIRIUS_FFI_EXPORT Context {
   std::unique_ptr<Impl> impl_;
 
   friend class Fragment;
+  friend struct testing_access;
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_from_config(
     const std::string& config_path, std::shared_ptr<ObjectStoreConfig> cfg);
@@ -241,6 +267,105 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// failure.
   void build(const std::string& substrait_plan);
 
+  /// @name Declared scans
+  /// A fragment declares the scans its plan reads, each under an id of its own choice, and
+  /// reads scan `id` as the named table `lake_scan_name(id)`: exactly once, as a name of that
+  /// one part, without an output mapping, and only the scans it declares. The read states the
+  /// scan's columns: its base schema lists the declared names, in the declared order, each with
+  /// the Substrait type of
+  /// its declared type (bool, i8, i16, i32, i64, fp32, fp64, string or varchar); a scan that
+  /// declares an unsigned column cannot be read by a plan. A scan is declared with
+  /// scan_begin(), its columns, delete files and files in that order of dependency, and
+  /// scan_end(), once per fragment and before build(). Numbers are those of the engine's
+  /// enumerations. A present optional says so with its flag. The value of a version that is
+  /// absent is empty; the kind of an absent version and the value of an absent field id or row
+  /// count are not read.
+  ///
+  /// A call checks what it can on the caller's memory — tags, sizes, counts, texts and the end
+  /// of each byte range — before it copies any of it.
+  ///
+  /// Every call takes a LakeStatus (see there). While `lake_scan.enabled` is off, each of these
+  /// calls fails as (unsupported, lake_disabled, construction). After a call for a scan failed,
+  /// every later call for that scan fails, and so does build(): no part of a declaration that
+  /// failed is built.
+  /// @{
+
+  /// Begins scan `scan_id`: a request of version 1 for Parquet files.
+  void scan_begin(std::uint64_t scan_id,
+                  std::uint8_t profile,
+                  std::uint32_t profile_version,
+                  std::string_view selector,
+                  std::string_view label,
+                  LakeStatus& status);
+  /// Adds a column, in declared order. `type` is the number of a scalar sirius::type_id.
+  void scan_add_column(std::uint64_t scan_id,
+                       std::string_view name,
+                       std::uint8_t type,
+                       bool nullable,
+                       bool has_field_id,
+                       std::int32_t field_id,
+                       std::uint8_t missing,
+                       LakeStatus& status);
+  /// Adds a delete file. @return the index a file's `delete_refs` name it by.
+  [[nodiscard]] std::uint32_t scan_add_delete_file(std::uint64_t scan_id,
+                                                   std::uint8_t kind,
+                                                   std::string_view location,
+                                                   std::uint64_t size,
+                                                   bool has_version,
+                                                   std::uint8_t version_kind,
+                                                   std::string_view version,
+                                                   LakeStatus& status);
+  /// Adds a data file: whole (`ranged` false, both slices empty) or by byte ranges (`ranged`
+  /// true, both slices non-empty and of equal length; range i is `range_lengths[i]` bytes from
+  /// `range_starts[i]`).
+  void scan_add_file(std::uint64_t scan_id,
+                     std::string_view location,
+                     std::uint64_t size,
+                     bool has_version,
+                     std::uint8_t version_kind,
+                     std::string_view version,
+                     bool ranged,
+                     std::span<const std::uint64_t> range_starts,
+                     std::span<const std::uint64_t> range_lengths,
+                     bool has_row_count,
+                     std::uint64_t row_count,
+                     std::string_view delete_key,
+                     std::uint8_t visibility,
+                     std::span<const std::uint32_t> delete_refs,
+                     LakeStatus& status);
+  /// Ends scan `scan_id`: checks the declaration as a whole.
+  void scan_end(std::uint64_t scan_id, LakeStatus& status);
+  /// Designates the stores of the declared scans' `s3://` locations for the next build(). At
+  /// most once per build attempt: an attempt takes the set, and a failed one keeps nothing of
+  /// it. Without a set, a declared `s3://` location is refused; the object stores published on
+  /// the Context never serve a declared scan.
+  void bind_object_stores(std::shared_ptr<const ObjectStoreSet> set, LakeStatus& status);
+  /// @}
+
+  /// @name Calls that report a lake outcome
+  /// As the calls of the same name, with a LakeStatus. A call whose precondition is unmet fails
+  /// as (invalid, lake_call_order, the call's phase) and has started nothing. relay_from()
+  /// checks what it can before a batch moves, and only such a check is a precondition: an
+  /// input that already ended refuses a batch that has left the source, which fails as the
+  /// call without a status does. A fragment that declares scans gives nothing out of a run
+  /// before the commit of that run has succeeded: until then result_to_arrow() and relay_from()
+  /// from it refuse, and the counts are 0. When its run() or the commit failed it is finished:
+  /// each later call that would give out its rows or count them fails with the cause of that
+  /// failure.
+  /// @{
+  void build(const std::string& substrait_plan, LakeStatus& status);
+  /// Prepares what the declared scans need before they run. Nothing of this build needs it: a
+  /// built fragment may run without it, and the call starts nothing.
+  void prepare(LakeStatus& status);
+  void run(LakeStatus& status);
+  std::size_t relay_from(Fragment& source,
+                         std::uint64_t source_stream_id,
+                         std::uint64_t input_stream_id,
+                         std::uint32_t sender_id,
+                         LakeStatus& status);
+  void result_to_arrow(std::uintptr_t out_stream_addr, LakeStatus& status);
+  /// @}
+
   /// Move every batch on `source`'s output stream `source_stream_id` into this fragment's
   /// input stream `input_stream_id`, then close `sender_id` on it. Must be called after
   /// source.run() and before this->run(). Every check below runs before any data moves, except
@@ -274,13 +399,15 @@ class SIRIUS_FFI_EXPORT Fragment {
   void result_to_arrow(std::uintptr_t out_stream_addr);
 
   /// Batches currently parked on output stream `stream_id`. For diagnostics. 0 before build().
-  /// @throws after build() on an unknown id, including any id on a result fragment.
+  /// @throws after build() on an unknown id, including any id on a result fragment; the cause
+  /// of a fragment that declares scans and failed for good.
   [[nodiscard]] std::size_t output_batch_count(std::uint64_t stream_id) const;
 
   /// Total rows parked on output stream `stream_id`, without draining it. A throw means the
   /// count is unknown: callers feeding declare_input_cardinality() leave the stream undeclared.
   /// @throws before build(), on an unknown id, or on a parked batch that is not GPU-resident
-  ///         (a spilled batch's row count is not readable without materializing it).
+  ///         (a spilled batch's row count is not readable without materializing it); the cause
+  ///         of a fragment that declares scans and failed for good.
   [[nodiscard]] std::uint64_t output_row_count(std::uint64_t stream_id) const;
 
   /// DuckDB type-name strings for each output column. Matches what declare_input_column accepts.
@@ -292,8 +419,32 @@ class SIRIUS_FFI_EXPORT Fragment {
   explicit Fragment(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 
+  friend struct testing_access;
+
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
 };
+
+/// Every reason this library was compiled with, once.
+[[nodiscard]] SIRIUS_FFI_EXPORT std::span<const LakeReasonInfo> lake_reason_catalog() noexcept;
+
+/// The name of the table a plan reads to consume declared scan `scan_id`. An id above INT64_MAX
+/// is refused as (invalid, lake_invalid_field, construction): a plan cannot name it.
+[[nodiscard]] SIRIUS_FFI_EXPORT std::unique_ptr<std::string> lake_scan_name(std::uint64_t scan_id,
+                                                                            LakeStatus& status);
+
+/// Checks every configuration as Context::put_object_store() does, without network access, and
+/// returns the set. Equal configurations of one prefix collapse; conflicting ones are refused.
+/// @throws std::invalid_argument that names the refused field, never its value
+[[nodiscard]] SIRIUS_FFI_EXPORT std::shared_ptr<const ObjectStoreSet> make_object_store_set(
+  std::span<const std::shared_ptr<ObjectStoreConfig>> configs);
+
+/// Whether two sets authorize the same stores with the same settings.
+[[nodiscard]] SIRIUS_FFI_EXPORT bool object_store_sets_equal(const ObjectStoreSet& a,
+                                                             const ObjectStoreSet& b) noexcept;
+
+/// The version of the lake-scan ABI of this library: 1. A loader may look the symbol up before
+/// it binds any other lake symbol; a library without it has no lake-scan entry.
+extern "C" SIRIUS_FFI_EXPORT std::uint32_t sirius_lake_abi_version_v1() noexcept;
 
 /// Create a [`Context`] configured from built-in defaults.
 SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context();

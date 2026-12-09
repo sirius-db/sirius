@@ -8,6 +8,8 @@ publish = false
 
 [features]
 static = ["sirius-sys/static"]
+# Test hooks of the wrapper and of the engine library. Not for production builds.
+testing = []
 
 [dependencies]
 sirius-sys.workspace = true

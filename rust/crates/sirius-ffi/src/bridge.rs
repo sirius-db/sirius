@@ -3,7 +3,7 @@
 // The `# Safety` docs on the unsafe bridge fns live on the declarations below;
 // cxx's macro expansion hides them from clippy's `missing_safety_doc`, so allow
 // it for the generated module.
-#[allow(clippy::missing_safety_doc)]
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "sirius::ffi")]
 mod ffi {
     /// Wire transport of an object-store snapshot (mirrors `sirius::ffi::Transport`).
@@ -38,6 +38,25 @@ mod ffi {
         signing_mode: SigningMode,
         ca_bundle_path: String,
         uri_prefix: String,
+    }
+
+    /// What a call reports about a declared scan (mirrors `sirius::ffi::LakeStatus`): the
+    /// class, the reason and the phase of its failure, as the engine's numbers. `present` is
+    /// false after a success and after a failure that is not a lake outcome.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct RawLakeStatus {
+        present: bool,
+        cls: u8,
+        reason: u16,
+        phase: u8,
+    }
+
+    /// One reason the linked library was compiled with.
+    #[derive(Clone, Debug)]
+    struct LakeReasonRow {
+        number: u16,
+        name: String,
+        cls: u8,
     }
 
     unsafe extern "C++" {
@@ -211,6 +230,225 @@ mod ffi {
 
         /// DuckDB type names of the output columns of an intermediate fragment.
         fn output_types(self: &Fragment) -> Result<UniquePtr<CxxVector<CxxString>>>;
+
+        // --- Declared scans. Each call that takes a status fills it when it fails with a lake
+        // outcome and leaves it clear otherwise; the contract of every call is documented on
+        // the C++ members of the same names.
+
+        /// `sirius_lake_abi_version_v1()` of the linked library.
+        fn lake_abi_version() -> u32;
+
+        /// Every reason the linked library was compiled with, once.
+        fn lake_compiled_reasons() -> Vec<LakeReasonRow>;
+
+        fn lake_scan_name_raw(
+            scan_id: u64,
+            status: &mut RawLakeStatus,
+        ) -> Result<UniquePtr<CxxString>>;
+
+        /// A checked, immutable set of object stores, shared by pointer.
+        type ObjectStoreSetHandle;
+
+        /// Checks every configuration, without network access, and returns the set.
+        fn make_object_store_set_handle(
+            configs: &[ObjectStoreConfigArgs],
+        ) -> Result<UniquePtr<ObjectStoreSetHandle>>;
+
+        fn object_store_set_handles_equal(
+            a: &ObjectStoreSetHandle,
+            b: &ObjectStoreSetHandle,
+        ) -> bool;
+
+        /// One declaration that is built and never declared. Of the binding, not of the API.
+        #[namespace = "sirius::ffi::detail"]
+        type LakeScanDraft;
+
+        #[namespace = "sirius::ffi::detail"]
+        fn make_lake_scan_draft() -> Result<UniquePtr<LakeScanDraft>>;
+
+        /// What the engine checks of a file on the caller's memory, but for the values of its
+        /// byte ranges: before the wrapper copies the lists the engine takes.
+        fn lake_check_file(
+            files: usize,
+            location: &str,
+            size: u64,
+            has_version: bool,
+            version_kind: u8,
+            version: &str,
+            ranged: bool,
+            ranges: usize,
+            delete_key: &str,
+            visibility: u8,
+            delete_refs: usize,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        /// What the engine checks of one byte range, with the range given before it.
+        fn lake_check_file_range(
+            size: u64,
+            start: u64,
+            length: u64,
+            has_previous: bool,
+            previous_start: u64,
+            previous_end: u64,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn draft_begin(
+            draft: Pin<&mut LakeScanDraft>,
+            profile: u8,
+            profile_version: u32,
+            selector: &str,
+            label: &str,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn draft_add_column(
+            draft: Pin<&mut LakeScanDraft>,
+            name: &str,
+            ty: u8,
+            nullable: bool,
+            has_field_id: bool,
+            field_id: i32,
+            missing: u8,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn draft_add_delete_file(
+            draft: Pin<&mut LakeScanDraft>,
+            kind: u8,
+            location: &str,
+            size: u64,
+            has_version: bool,
+            version_kind: u8,
+            version: &str,
+            status: &mut RawLakeStatus,
+        ) -> Result<u32>;
+
+        fn draft_add_file(
+            draft: Pin<&mut LakeScanDraft>,
+            location: &str,
+            size: u64,
+            has_version: bool,
+            version_kind: u8,
+            version: &str,
+            ranged: bool,
+            range_starts: &[u64],
+            range_lengths: &[u64],
+            has_row_count: bool,
+            row_count: u64,
+            delete_key: &str,
+            visibility: u8,
+            delete_refs: &[u32],
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn draft_end(draft: Pin<&mut LakeScanDraft>, status: &mut RawLakeStatus) -> Result<()>;
+
+        fn file_count(self: &LakeScanDraft) -> Result<usize>;
+        fn file_ranged(self: &LakeScanDraft, file: usize) -> Result<bool>;
+        fn file_range_count(self: &LakeScanDraft, file: usize) -> Result<usize>;
+        fn file_range_start(self: &LakeScanDraft, file: usize, range: usize) -> Result<u64>;
+        fn file_range_length(self: &LakeScanDraft, file: usize, range: usize) -> Result<u64>;
+        fn draft_file_delete_refs(draft: &LakeScanDraft, file: usize) -> Result<Vec<u32>>;
+        fn identity_bytes(self: &LakeScanDraft) -> Result<u64>;
+
+        fn fragment_scan_begin(
+            fragment: Pin<&mut Fragment>,
+            scan_id: u64,
+            profile: u8,
+            profile_version: u32,
+            selector: &str,
+            label: &str,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn fragment_scan_add_column(
+            fragment: Pin<&mut Fragment>,
+            scan_id: u64,
+            name: &str,
+            ty: u8,
+            nullable: bool,
+            has_field_id: bool,
+            field_id: i32,
+            missing: u8,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn fragment_scan_add_delete_file(
+            fragment: Pin<&mut Fragment>,
+            scan_id: u64,
+            kind: u8,
+            location: &str,
+            size: u64,
+            has_version: bool,
+            version_kind: u8,
+            version: &str,
+            status: &mut RawLakeStatus,
+        ) -> Result<u32>;
+
+        fn fragment_scan_add_file(
+            fragment: Pin<&mut Fragment>,
+            scan_id: u64,
+            location: &str,
+            size: u64,
+            has_version: bool,
+            version_kind: u8,
+            version: &str,
+            ranged: bool,
+            range_starts: &[u64],
+            range_lengths: &[u64],
+            has_row_count: bool,
+            row_count: u64,
+            delete_key: &str,
+            visibility: u8,
+            delete_refs: &[u32],
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn fragment_scan_end(
+            fragment: Pin<&mut Fragment>,
+            scan_id: u64,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn fragment_bind_object_stores(
+            fragment: Pin<&mut Fragment>,
+            set: &ObjectStoreSetHandle,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn fragment_build_typed(
+            fragment: Pin<&mut Fragment>,
+            substrait_plan: &CxxString,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn fragment_prepare(fragment: Pin<&mut Fragment>, status: &mut RawLakeStatus)
+        -> Result<()>;
+
+        fn fragment_run_typed(
+            fragment: Pin<&mut Fragment>,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
+
+        fn fragment_relay_from_typed(
+            fragment: Pin<&mut Fragment>,
+            source: Pin<&mut Fragment>,
+            source_stream_id: u64,
+            input_stream_id: u64,
+            sender_id: u32,
+            status: &mut RawLakeStatus,
+        ) -> Result<usize>;
+
+        /// # Safety
+        /// As [`Fragment::result_to_arrow`]: `out_stream_addr` is the address of a valid,
+        /// writable `ArrowArrayStream` that outlives the call.
+        unsafe fn fragment_result_to_arrow_typed(
+            fragment: Pin<&mut Fragment>,
+            out_stream_addr: usize,
+            status: &mut RawLakeStatus,
+        ) -> Result<()>;
     }
 }
 
@@ -241,3 +479,14 @@ pub use ffi::{
 // A raw fragment keeps a reference to its context, so its constructor is not public: the safe
 // `crate::Fragment` is the only way to make one.
 pub(crate) use ffi::{Fragment, make_fragment};
+// The raw declared-scan calls: `crate::lake` is their safe surface.
+pub(crate) use ffi::{
+    LakeScanDraft, ObjectStoreSetHandle, RawLakeStatus, draft_add_column, draft_add_delete_file,
+    draft_add_file, draft_begin, draft_end, draft_file_delete_refs, fragment_bind_object_stores,
+    fragment_build_typed, fragment_prepare, fragment_relay_from_typed,
+    fragment_result_to_arrow_typed, fragment_run_typed, fragment_scan_add_column,
+    fragment_scan_add_delete_file, fragment_scan_add_file, fragment_scan_begin, fragment_scan_end,
+    lake_abi_version, lake_check_file, lake_check_file_range, lake_compiled_reasons,
+    lake_scan_name_raw, make_lake_scan_draft, make_object_store_set_handle,
+    object_store_set_handles_equal,
+};
