@@ -31,10 +31,11 @@ if [[ "$check_versions_only" == true ]]; then
   exit 0
 fi
 
+target_dir="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-rust/target}}"
 cargo build --locked --release --manifest-path "$manifest" \
-  -p sirius-telemetry-browser --target wasm32-unknown-unknown
+  -p sirius-telemetry-browser --target wasm32-unknown-unknown --target-dir "$target_dir"
 
-wasm-bindgen "${CARGO_TARGET_DIR:-rust/target}/wasm32-unknown-unknown/release/${artifact}.wasm" \
+wasm-bindgen "$target_dir/wasm32-unknown-unknown/release/${artifact}.wasm" \
   --target web --out-dir "$out_dir"
 
 test -s "$out_dir/${artifact}.js"
