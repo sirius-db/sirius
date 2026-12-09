@@ -18,6 +18,7 @@
 #include "cudf/column_data_buffer.hpp"
 #include "data/spill_chunked_converters.hpp"
 #include "operator/operator_test_utils.hpp"
+#include "pipeline/batch_lock_utils.hpp"
 #include "utils/sirius_test_env.hpp"
 
 #include <cudf/column/column.hpp>
@@ -45,6 +46,8 @@
 #include <data/convertible_data_batch.hpp>
 #include <data/data_batch_utils.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -258,6 +261,136 @@ void warm_conversion_path()
 }
 
 }  // namespace
+
+TEST_CASE("same-GPU batch preparation orders reads and reuse after the producer",
+          "[batch_lock_utils][batch_writer_ordering]")
+{
+  if (!sirius::test::has_gpus(1)) { return; }
+
+  constexpr cudf::size_type rows = 640;
+  using values_type              = std::array<std::int64_t, rows>;
+  values_type produced, sentinel;
+  produced.fill(42);
+  sentinel.fill(7);
+  bool explicit_wait  = false;
+  bool pending_reader = false;
+  SECTION("same-space preparation") {}
+  SECTION("same-space preparation with a pending reader event") { pending_reader = true; }
+  SECTION("explicit writer wait") { explicit_wait = true; }
+
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  rmm::cuda_stream producer{rmm::cuda_stream::flags::non_blocking};
+  rmm::cuda_stream consumer{rmm::cuda_stream::flags::non_blocking};
+  cucascade::memory::memory_space space(cucascade::memory::gpu_memory_space_config{
+    .device_id = 0, .memory_capacity = 64 * 1024 * 1024, .per_stream_reservation = false});
+  auto const pool  = space.get_default_allocator();
+  auto make_column = [&](::cuda::stream_ref stream, rmm::device_async_resource_ref resource) {
+    return cudf::make_numeric_column(
+      cudf::data_type{cudf::type_id::INT64}, rows, cudf::mask_state::UNALLOCATED, stream, resource);
+  };
+  auto const default_resource  = cudf::get_current_device_resource_ref();
+  auto source                  = make_column(producer, default_resource);
+  auto clean                   = make_column(consumer, default_resource);
+  auto readback                = make_column(consumer, default_resource);
+  auto original                = make_column(producer, pool);
+  auto* const original_address = original->mutable_view().head<void>();
+  REQUIRE(cudaMemcpyAsync(source->mutable_view().head<void>(),
+                          produced.data(),
+                          sizeof(produced),
+                          cudaMemcpyHostToDevice,
+                          producer.value()) == cudaSuccess);
+  REQUIRE(cudaMemcpyAsync(original_address,
+                          sentinel.data(),
+                          sizeof(sentinel),
+                          cudaMemcpyHostToDevice,
+                          producer.value()) == cudaSuccess);
+  REQUIRE(cudaMemcpyAsync(clean->mutable_view().head<void>(),
+                          sentinel.data(),
+                          sizeof(sentinel),
+                          cudaMemcpyHostToDevice,
+                          consumer.value()) == cudaSuccess);
+  producer.synchronize();
+  consumer.synchronize();
+
+  delay_state gate;
+  absl::Cleanup release = [&] {
+    gate.release.store(true, std::memory_order_release);
+    producer.synchronize_no_throw();
+  };
+  REQUIRE(cudaLaunchHostFunc(producer.value(), block_until_released, &gate) == cudaSuccess);
+  REQUIRE(cudaMemcpyAsync(original_address,
+                          source->view().head<void>(),
+                          sizeof(produced),
+                          cudaMemcpyDeviceToDevice,
+                          producer.value()) == cudaSuccess);
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(std::move(original));
+  auto batch = cucascade::data_batch::make(
+    1,
+    cucascade::gpu_table_representation::make_written_on(
+      std::make_unique<cudf::table>(std::move(columns)), space, producer));
+  // A pending reader event makes try_to_mutable() skip the deallocation-stream rebind.
+  if (pending_reader) { batch->to_read_only().record_reader_event(producer); }
+  auto prepared = sirius::pipeline::lock_and_prepare_batch(batch, &space, consumer);
+  REQUIRE(prepared.has_value());
+  REQUIRE(std::holds_alternative<sirius::pipeline::lock_to_existing_batch>(*prepared));
+  auto const& lock = std::get<sirius::pipeline::lock_to_existing_batch>(*prepared).ro_lock;
+  auto const& gpu  = lock.get_data()->cast<cucascade::gpu_table_representation>();
+  REQUIRE(cudaEventQuery(gpu.get_writer_event()) == cudaErrorNotReady);
+  if (explicit_wait) { gpu.wait_for_writer(consumer); }
+  REQUIRE(cudaMemcpyAsync(readback->mutable_view().head<void>(),
+                          gpu.get_table_view().column(0).head<void>(),
+                          sizeof(produced),
+                          cudaMemcpyDeviceToDevice,
+                          consumer.value()) == cudaSuccess);
+  prepared.reset();
+  // Keep the batch alive through consumer completion when the free still belongs to the producer.
+  if (!pending_reader) { batch.reset(); }
+
+  // Keep allocations alive so the pool has multiple chances to return the original address.
+  std::vector<std::unique_ptr<cudf::column>> candidates;
+  bool reused = false;
+  for (int attempt = 0; attempt < 8 && !reused; ++attempt) {
+    candidates.push_back(make_column(consumer, pool));
+    reused = candidates.back()->view().head<void>() == original_address;
+  }
+  auto* const replacement = candidates.back()->mutable_view().head<void>();
+  REQUIRE(cudaMemcpyAsync(replacement,
+                          clean->view().head<void>(),
+                          sizeof(sentinel),
+                          cudaMemcpyDeviceToDevice,
+                          consumer.value()) == cudaSuccess);
+
+  // The unfixed consumer can finish before the gate opens. Bound the wait so a correctly
+  // ordered consumer can make progress once the producer is released.
+  if (!explicit_wait) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    auto status         = cudaStreamQuery(consumer.value());
+    while (status == cudaErrorNotReady && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      status = cudaStreamQuery(consumer.value());
+    }
+    REQUIRE((status == cudaSuccess || status == cudaErrorNotReady));
+  }
+  std::move(release).Invoke();
+  REQUIRE_FALSE(gate.timed_out.load());
+
+  values_type read_values{}, replacement_values{};
+  REQUIRE(cudaMemcpyAsync(read_values.data(),
+                          readback->view().head<void>(),
+                          sizeof(read_values),
+                          cudaMemcpyDeviceToHost,
+                          consumer.value()) == cudaSuccess);
+  REQUIRE(cudaMemcpyAsync(replacement_values.data(),
+                          replacement,
+                          sizeof(replacement_values),
+                          cudaMemcpyDeviceToHost,
+                          consumer.value()) == cudaSuccess);
+  consumer.synchronize();
+  CAPTURE(reused, read_values.front(), replacement_values.front());
+  CHECK(std::count(read_values.begin(), read_values.end(), produced.front()) == rows);
+  CHECK(std::count(replacement_values.begin(), replacement_values.end(), sentinel.front()) == rows);
+}
 
 TEST_CASE("downgrade conversion orders after the producer's writer event",
           "[spill_converter_ordering]")
