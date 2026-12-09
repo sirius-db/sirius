@@ -41,8 +41,13 @@ fn prints_the_quent_revision_from_the_bundle() {
     );
     let bytes = fs::read(output).unwrap();
     let bundle = quent_browser_bundle::decode(&bytes).unwrap();
-    let expected = format!("quent_revision: {}", bundle.metadata.quent_revision);
-    assert!(String::from_utf8_lossy(&result.stdout).lines().any(|line| line == expected));
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert_eq!(
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("quent_revision: ")),
+        Some(bundle.metadata.quent_revision.as_str())
+    );
 }
 
 fn assert_rejects_same_path(dir: &Path, output: &Path) {
