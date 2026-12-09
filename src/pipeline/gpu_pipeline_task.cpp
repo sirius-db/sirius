@@ -29,6 +29,7 @@
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
 #include "telemetry/nvtx.hpp"
+#include "telemetry/sim_trace.hpp"
 #include "telemetry/telemetry_context.hpp"
 
 #include <thrust/system/system_error.h>
@@ -733,6 +734,7 @@ void gpu_pipeline_task::execute(::cuda::stream_ref stream)
   auto nvtx_label =
     std::format("Pipeline {} Task {} [{}]", pipeline->get_pipeline_id(), get_task_id(), op_chain);
   nvtx_scoped_range nvtx_range{nvtx_label.c_str()};
+  SIM_SCOPE_TASK_EXEC(get_task_id(), pipeline->get_pipeline_id(), op_chain);
 
   auto const prepare_start = std::chrono::high_resolution_clock::now();
   auto reservation         = local_state.release_reservation();

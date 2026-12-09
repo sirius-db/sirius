@@ -25,6 +25,7 @@
 #include "exec/thread_util.hpp"
 #include "log/logging.hpp"
 #include "memory/size_arithmetic.hpp"
+#include "memory/trace_memory_resource.hpp"
 
 #include <cuda_runtime_api.h>
 
@@ -1089,6 +1090,12 @@ try {
       host->initial_number_pools = std::min(node->memory_capacity / 10, host->memory_capacity) /
                                    (aligned_block_size * host->pool_size);
     }
+  }
+
+  if (memory::sim_trace_rmm_enabled()) {
+    SIRIUS_LOG_WARN(
+      "SIRIUS_SIM_TRACE_RMM: tracing GPU allocations; CUDA pool peer access is unavailable");
+    memory::wrap_gpu_spaces_with_trace_memory_resource(settings._memory_space_configs);
   }
 
   const auto defaults =
