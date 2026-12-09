@@ -94,10 +94,12 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
 {
   using mode = exchange_spec::mode;
   if (!_service) { throw sirius::invalid_input_exception("exchange sink: no exchange service"); }
-  bool const keyed = _spec.routing == mode::hash || _spec.routing == mode::range;
+  bool const sorted = _spec.routing == mode::range || _spec.routing == mode::ghost;
+  bool const keyed  = _spec.routing == mode::hash || sorted;
   if (keyed == _spec.key_columns.empty()) {
     throw sirius::invalid_input_exception(
-      "exchange sink: hash and range routing need key columns; broadcast and gather take none");
+      "exchange sink: hash, range and ghost routing need key columns; broadcast and gather "
+      "take none");
   }
   for (auto const key : _spec.key_columns) {
     if (key < 0 || static_cast<std::size_t>(key) >= this->types.size()) {
@@ -110,9 +112,24 @@ sirius_physical_exchange_sink::sirius_physical_exchange_sink(
                                           _spec.key_cast_types.size(),
                                           _spec.key_columns.size());
   }
-  if (_spec.routing == mode::range && (_spec.column_order.size() != _spec.key_columns.size() ||
-                                       _spec.null_precedence.size() != _spec.key_columns.size())) {
-    throw sirius::invalid_input_exception("exchange sink: range routing needs an order per key");
+  if (sorted && (_spec.column_order.size() != _spec.key_columns.size() ||
+                 _spec.null_precedence.size() != _spec.key_columns.size())) {
+    throw sirius::invalid_input_exception(
+      "exchange sink: range and ghost routing need an order per key");
+  }
+  if (_spec.routing == mode::ghost) {
+    if (_spec.key_columns.size() != 1 || _spec.column_order[0] != cudf::order::ASCENDING ||
+        this->types[_spec.key_columns[0]].id() != sirius::type_id::BIGINT) {
+      throw sirius::invalid_input_exception(
+        "exchange sink: ghost routing takes one ascending BIGINT key");
+    }
+    if (_spec.preceding < 0 || _spec.following < 0) {
+      throw sirius::invalid_input_exception(
+        "exchange sink: ghost routing takes offsets of 0 or more, not {} PRECEDING and {} "
+        "FOLLOWING",
+        _spec.preceding,
+        _spec.following);
+    }
   }
   if (_spec.null_keys_to_every_worker && _spec.routing != mode::hash) {
     throw sirius::invalid_input_exception(
@@ -137,6 +154,35 @@ void sirius_physical_exchange_sink::set_range_boundaries(
       "exchange sink: range boundaries must be {} rows of the {} key columns",
       workers - 1,
       _spec.key_columns.size());
+  }
+  if (_spec.routing == exchange_spec::mode::ghost && workers > 1) {
+    auto const keys = boundaries->view().column(0);
+    if (keys.type().id() != cudf::type_id::INT64 || keys.has_nulls()) {
+      throw sirius::invalid_input_exception(
+        "exchange sink: ghost boundaries must be BIGINT keys without NULLs");
+    }
+    // Boundary i ends worker i's range and starts worker i + 1's. The frames of a worker below
+    // this one reach `following` past the end of its range, those of a worker above it from
+    // `preceding` before the start of its range: route() cuts at the boundaries moved that far.
+    std::vector<std::int64_t> reach(workers - 1);
+    auto const bytes = reach.size() * sizeof(std::int64_t);
+    CUDF_CUDA_TRY(
+      cudaMemcpy(reach.data(), keys.data<std::int64_t>(), bytes, cudaMemcpyDeviceToHost));
+    for (std::size_t i = 0; i < reach.size(); ++i) {
+      bool const past_limit = i < _service->worker()
+                                ? __builtin_add_overflow(reach[i], _spec.following, &reach[i])
+                                : __builtin_sub_overflow(reach[i], _spec.preceding, &reach[i]);
+      if (past_limit) {
+        throw sirius::invalid_input_exception(
+          "exchange sink: a ghost offset carries boundary {} past the limits of BIGINT", i);
+      }
+    }
+    auto moved = std::make_unique<cudf::table>(boundaries->view());
+    CUDF_CUDA_TRY(cudaMemcpy(moved->mutable_view().column(0).data<std::int64_t>(),
+                             reach.data(),
+                             bytes,
+                             cudaMemcpyHostToDevice));
+    boundaries = std::move(moved);
   }
   std::lock_guard lock{_boundaries_mutex};
   _boundaries = std::move(boundaries);
@@ -236,6 +282,8 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
     slices[_spec.target] = _spec.target == _service->worker() ? handle : whole();
     return slices;
   }
+  // A world of one has no other worker to send a ghost row to.
+  if (_spec.routing == mode::ghost && workers == 1) { return slices; }
   if (_spec.routing == mode::broadcast || workers == 1) {
     // Each worker's transport copies what it sends; this worker keeps the batch itself.
     std::fill(slices.begin(), slices.end(), workers == 1 ? handle : whole());
@@ -285,12 +333,27 @@ std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sin
                                 cudaMemcpyDeviceToHost,
                                 stream.get()));
   CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
-  std::vector<cudf::size_type> bounds{0};
-  for (auto const at : split) {
-    bounds.push_back(at);
-    bounds.push_back(at);
+  std::vector<cudf::size_type> bounds;
+  if (_spec.routing == mode::ghost) {
+    if (table.column(_spec.key_columns[0]).has_nulls()) {
+      throw sirius::invalid_input_exception("exchange sink: ghost routing takes no NULL keys");
+    }
+    // Ghost: the boundaries were moved by the frame's offsets when they were set. A lower worker's
+    // frames reach the rows before its cut and a higher worker's the rows from its cut on, so a
+    // row can go to several workers. None goes to this one.
+    auto const self = _service->worker();
+    for (std::size_t r = 0; r < workers; ++r) {
+      bounds.push_back(r <= self ? 0 : split[r - 1]);
+      bounds.push_back(r < self ? split[r] : r == self ? 0 : table.num_rows());
+    }
+  } else {
+    bounds.push_back(0);
+    for (auto const at : split) {
+      bounds.push_back(at);
+      bounds.push_back(at);
+    }
+    bounds.push_back(table.num_rows());
   }
-  bounds.push_back(table.num_rows());
   auto const pieces = cudf::slice(table, bounds, stream);
   for (std::size_t r = 0; r < workers; ++r) {
     if (pieces[r].num_rows() == 0) { continue; }
@@ -327,6 +390,8 @@ std::size_t sirius_physical_exchange_sink::no_history_peak_memory_estimate(
   // before it; broadcast and gather send the input itself.
   using mode        = exchange_spec::mode;
   bool const splits = _spec.routing == mode::hash || _spec.routing == mode::range;
+  // A ghost slice is small under a narrow frame; a wide one copies the batch for every peer.
+  if (_spec.routing == mode::ghost) { return stats.bytes * _service->world_size(); }
   if (!splits) { return 0; }
   return stats.bytes * (_spec.null_keys_to_every_worker ? 3 : 2);
 }

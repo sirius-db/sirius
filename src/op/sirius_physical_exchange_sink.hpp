@@ -43,13 +43,18 @@ struct exchange_spec {
                 ///< slice stays sorted.
     broadcast,  ///< Every row to every worker.
     gather,     ///< Every row to worker `target`.
+    ghost,      ///< Ghost rows of a window: each other worker gets the rows of this worker that
+                ///< its `RANGE BETWEEN preceding PRECEDING AND following FOLLOWING` frames reach,
+                ///< and this worker gets none. The input is this worker's range of a distributed
+                ///< sort on key_columns, one ascending BIGINT key without NULLs, and the
+                ///< boundaries are that sort's. Each slice stays sorted.
   };
 
   /// Distinct from PARTITION's seed, which partitions each worker's share afterwards.
   static constexpr std::uint32_t default_hash_seed = 0x9e3779b9u;
 
   mode routing = mode::hash;
-  /// hash and range: the columns routed on.
+  /// hash, range and ghost: the columns routed on.
   std::vector<int> key_columns;
   /// hash: per-key cast before hashing, as PARTITION's; empty = hash as-is.
   std::vector<cudf::data_type> key_cast_types;
@@ -60,9 +65,12 @@ struct exchange_spec {
   /// probe key is NULL and the build is not empty, on whichever worker. The extra copy of a keyed
   /// row never matches off its own worker: every probe row with its key hashes to that worker.
   bool null_keys_to_every_worker = false;
-  /// range: the order of each key column.
+  /// range and ghost: the order of each key column.
   std::vector<cudf::order> column_order;
   std::vector<cudf::null_order> null_precedence;
+  /// ghost: the frame's offsets, in the key's units; neither is negative.
+  std::int64_t preceding = 0;
+  std::int64_t following = 0;
   /// gather: the receiving worker.
   exchange::worker_t target = 0;
   /// gather: the target's EXCHANGE_SOURCE is ordered, so this worker's batches must reach it in
@@ -105,6 +113,12 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
 
   /// range: the world size - 1 boundary rows, over key_columns only, ascending in the spec's
   /// order; worker i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
+  /// ghost: the same boundaries, which say that worker i owns the keys from boundary i - 1
+  /// (inclusive) to boundary i (exclusive). A row's frame spans its key - preceding to its key +
+  /// following, so a higher worker i gets the rows with a key of at least boundary i - 1 -
+  /// preceding, and a lower worker i those with a key below boundary i + following. The table is
+  /// read here, so it must be complete; a NULL boundary, or one that an offset carries past the
+  /// limits of BIGINT, is refused.
   void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
 
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
@@ -142,6 +156,7 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   exchange::stream_id _stream;
   exchange_spec _spec;
   std::mutex _boundaries_mutex;
+  /// ghost: boundary i + following below this worker, boundary i - preceding from it on.
   std::shared_ptr<cudf::table const> _boundaries;
   mutable std::mutex _input_schema_mutex;
   /// Empty, with the columns of the first input batch.
