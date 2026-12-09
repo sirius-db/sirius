@@ -26,7 +26,13 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    if args.input == args.output {
+    // A new output won't canonicalize; compare resolved paths only if both exist.
+    if args.input == args.output
+        || matches!(
+            (args.input.canonicalize(), args.output.canonicalize()),
+            (Ok(input), Ok(output)) if input == output
+        )
+    {
         eprintln!("input and output cannot be the same");
         return ExitCode::FAILURE;
     }
