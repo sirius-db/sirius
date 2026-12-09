@@ -38,9 +38,9 @@ For each classified change:
 - **Pipeline splitting changes**: Update `physical-plan-generation.md` Part 3
 - **Config changes**: Update `configuration.md`
 
-CRITICAL: Read the actual source code for any changed files before updating documentation. Do not guess based on PR titles alone.
+Read the source of each changed file before updating its documentation; PR titles and descriptions don't say enough about the actual behavior.
 
-IMPORTANT: Present proposed changes one file at a time for user review. Do not apply all changes at once. Show the user what will change in each file and wait for approval before proceeding to the next file.
+Apply the updates, then show each file's diff for review; revert any file the user rejects.
 
 STYLE: Do not use changelog language ("replaced X with Y", "extracted from", "previously X, now Y"). Describe the current design as-is. These are reference docs, not a changelog. Only include PR numbers in `optimizations.md` entries.
 

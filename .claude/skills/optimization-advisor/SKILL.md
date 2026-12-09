@@ -11,16 +11,13 @@ description: >
 
 # Sirius Code Optimization Advisor
 
-You are identifying optimization targets in Sirius, a GPU-accelerated SQL query engine built on DuckDB. You analyze nsys profile data and map hotspots back to specific source code functions so developers know exactly where to focus.
+You are identifying optimization targets in Sirius, a GPU-accelerated SQL query engine built on
+DuckDB. You analyze nsys profile data and map hotspots back to specific source code functions so
+developers know exactly where to focus.
 
-## Profiling Overhead Warning
-
-**nsys profiling adds measurable overhead to query execution times.** When the user wants to validate that an optimization actually improved performance, always recommend running queries both WITH and WITHOUT profiling:
-
-1. **Profiled run** (`nsys_report.sh`, which delegates to `performance_test.py --precmd nsys`) → Provides GPU analysis data (kernels, operators, occupancy, memory) to understand *why* performance changed
-2. **Non-profiled run** (`performance_test.py`) → Provides accurate cold/hot timings to confirm the optimization actually helped
-
-Never claim an optimization improved or regressed performance based solely on profiled timings. The profiled data tells you what changed internally; the non-profiled timings tell you whether it actually got faster.
+Profiled timings include nsys overhead, so they never show whether a change made a query faster.
+See the [profile-analyzer skill](../profile-analyzer/SKILL.md#profiling-overhead-warning) for the
+profiled/non-profiled split.
 
 ## STEP 1: Select Profiles
 
@@ -30,142 +27,93 @@ queries in the selected input. If the input is unclear, inspect available report
 ask only when the intended profiles remain ambiguous. Generate new profiles when requested or
 needed for the task; resolve missing inputs and potentially costly generation before doing so.
 
+To generate profiles, follow Workflow A step 1 in the
+[profile-analyzer skill](../profile-analyzer/SKILL.md#workflow-a-full-performance-analysis-recommended)
+(`nsys_report.sh`, documented in
+[test/performance/README.md](../../../test/performance/README.md#full-report-generation)), then
+analyze `reports/<label>_<timestamp>/profiles/`.
+
 ## STEP 2: Run the Analysis
 
-Run `nsys_hotspots.sh` on the selected input:
+Run `test/performance/nsys_hotspots.sh` on a `.sqlite` file or a profile directory, optionally
+followed by query numbers; `bash test/performance/nsys_hotspots.sh --help` shows the usage. It
+writes a markdown report to stdout; redirect it to a file to keep it. Most report sections start
+with a one-line note on what it answers.
 
-```bash
-# Analyze all queries in a profile directory
-bash test/performance/nsys_hotspots.sh <path_to_profiles>
+## STEP 3: Validate an Optimization
 
-# Analyze specific queries
-bash test/performance/nsys_hotspots.sh <path_to_profiles> 1 3 10
-
-# Analyze a single query
-bash test/performance/nsys_hotspots.sh <path_to_q1.sqlite>
-
-# If the user gave a report directory, use its profiles/ subdirectory
-bash test/performance/nsys_hotspots.sh reports/<label>/profiles/
-
-# Save the report
-bash test/performance/nsys_hotspots.sh <path_to_profiles> > optimization_guide.md
-```
-
-### Generating New Profiles (if requested)
-
-If the user wants fresh profiles instead of existing ones:
-
-```bash
-# Step 1: Profile (requires SIRIUS_CONFIG_FILE)
-bash test/performance/nsys_report.sh --sf <scale_factor>
-
-# Step 2: Analyze the generated profiles
-bash test/performance/nsys_hotspots.sh reports/<generated_dir>/profiles/
-```
-
-### Validating Optimizations (non-profiled timing run)
-
-After identifying and implementing an optimization, run queries WITHOUT profiling to get accurate timings — use the same `performance_test.py` runner the `benchmark` skill uses:
-
-```bash
-export SIRIUS_CONFIG_FILE=<path_to_config>
-
-# Sirius-only timing (accurate cold/hot without nsys overhead)
-pixi run python test/performance/performance_test.py \
-    --input <parquet_dir> --scale-factor <SF> --engine gpu --iterations <N> [--queries 1,3,6-10]
-
-# Full DuckDB vs Sirius benchmark + result validation
-pixi run python test/performance/performance_test.py \
-    --input <parquet_dir> --scale-factor <SF> --engine both --iterations <N> --validation
-```
-
-Compare the resulting `<bench>/csv/runtimes.csv` against a previous non-profiled baseline to confirm the optimization actually improved wall-clock performance. Then run a new profiled analysis (`nsys_report.sh`) to understand what changed internally.
-
-**Data source (parquet or duckdb).** `--input` is a parquet directory (`--data-source parquet`, the default) or a single `.duckdb` file (`--data-source duckdb`); `--pin gpu|host` works for both. When a scan is the hotspot, note which path is exercised: parquet `read_parquet` → the parquet GPU scan, vs duckdb `seq_scan` → the GPU-native scan (`src/op/scan/duckdb_native_gpu_ingestible.cpp`). They are different source files, so the optimization target differs by source.
-
-## Analysis Sections
-
-The report contains these sections per query:
-
-| Section | What It Answers |
-|---------|-----------------|
-| **Source File Mapping** | Maps every NVTX operator name to its source file path |
-| **Hottest Operators (wall time)** | Which functions consume the most elapsed time? |
-| **Hottest Operators (GPU time)** | Which functions consume the most GPU kernel time? |
-| **Operator Efficiency** | Wall time vs GPU time — identifies CPU-bound vs GPU-bound bottlenecks |
-| **Top Kernels per Operator** | Which GPU kernels dominate each operator? |
-| **Occupancy Bottlenecks** | Kernels with <50% occupancy, grouped by operator with limiter info |
-| **Sync & Wait Overhead** | Synchronization time attributed to operators |
-| **Memory Transfer Hotspots** | Data movement volume and bandwidth per operator |
-| **Sequential Execution Chains** | Back-to-back operators on the same thread — parallelism opportunities |
-| **Stream Utilization** | Stream count, per-stream busy%, GPU utilization during query |
-| **Operator Concurrency** | Thread-level parallelism — how many threads execute operators |
-
-For multi-query analysis, the report includes:
-- **Cross-Query Optimization Priority Matrix** — operators ranked by total wall time with source files and efficiency
-- **Per-Query Performance Summary** — exec time, GPU time, utilization, streams, sync
-- **Top Optimization Targets** — top 5 operators with actionable recommendations
+After implementing a change, measure it with a non-profiled `performance_test.py` run matching the
+baseline's queries, dataset, config, and cache/pin settings (the
+[benchmark skill](../benchmark/SKILL.md#workflow-h-b-regular-per-query-runner)
+has the invocation), and compare `<bench>/csv/runtimes.csv` against the baseline's. Profile again
+only to explain what changed internally.
 
 ## Architecture Context
 
 ### Operator-to-Source Mapping
 
-All Sirius physical operators follow a deterministic naming pattern:
-- NVTX event name: `sirius_physical_<name>::execute` or `sirius_physical_<name>::sink`
-- Source file: `src/op/sirius_physical_<name>.cpp`
-- Header file: `src/include/op/sirius_physical_<name>.hpp`
+`nsys_hotspots.sh` maps NVTX range `sirius_physical_<name>::execute` or `::sink` to
+`src/op/sirius_physical_<name>.cpp` (header `.hpp` beside it), with two special cases:
+`materialized_collector` → `sirius_physical_result_collector.cpp` and `streaming_limit` →
+`sirius_physical_limit.cpp`. The mapping is a filename guess. When the listed file does not exist,
+grep `src/` for the NVTX string; known misses:
 
-Special cases:
-- `sirius_physical_materialized_collector` -> `src/op/sirius_physical_result_collector.cpp`
-- `sirius_physical_streaming_limit` -> `src/op/sirius_physical_limit.cpp`
+- `top_n_merge` → `src/op/sirius_physical_top_n.cpp`
+- `ungrouped_aggregate_merge` → `src/op/sirius_physical_ungrouped_aggregate.cpp`
+- `unordered_streaming_limit` → `src/op/sirius_physical_limit.cpp`
+- `build_filter` → `src/op/dynamic_filter/sirius_physical_build_filter.cpp`
+- `dynamic_filter` → `src/op/scan/sirius_physical_dynamic_filter.cpp`
+
+Rows named `Pipeline <N>: <NAME> (id=<K>)` are the per-operator wrapper ranges from
+`run_one_operator` in `src/pipeline/gpu_pipeline_task.cpp`; the script maps them to `unknown`. Use
+the operator's inner `sirius_physical_*` range, where it has one, to find the code.
+
+A scan hotspot points at different code depending on the data source: parquet scans run through
+`src/op/scan/parquet_gpu_ingestible.cpp`, `.duckdb` tables through
+`src/op/scan/duckdb_native_gpu_ingestible.cpp` (see `sirius_gpu_scan_operator` in
+[docs/super-sirius/operators.md](../../../docs/super-sirius/operators.md#sirius_gpu_scan_operator--gpu_scan)).
 
 ### Execution Model
 
-Sirius executes query plans as pipelines:
-1. **Pipeline executor** has a thread pool and stream pool (`src/pipeline/gpu_pipeline_executor.cpp`)
-2. **Within each task**, operators execute sequentially with `stream.synchronize()` after each operator (`src/pipeline/gpu_pipeline_task.cpp:218`)
-3. **Multiple tasks** run concurrently across threads, each with its own CUDA stream
-4. **Within each operator**, cuDF may use multiple streams internally
+1. The pipeline executor owns a thread pool and a stream pool
+   (`src/pipeline/gpu_pipeline_executor.cpp`).
+2. Each task runs its operators in order on one CUDA stream (`src/pipeline/gpu_pipeline_task.cpp`).
+   `run_one_operator` synchronizes the stream after each operator's `execute`, and the task also
+   synchronizes after preparing its input and after its sink.
+3. Tasks run concurrently across threads, each on its own stream.
+4. Inside an operator, cuDF may use more streams.
 
-This means:
-- **Inter-task parallelism**: Multiple pipeline tasks run on different threads/streams
-- **Intra-operator parallelism**: cuDF operations may launch many kernels across streams
-- **Inter-operator serialization**: `stream.synchronize()` between operators within a task
+So operators within a task are serialized by that per-operator synchronize; sync time on an
+operator includes waiting for its own GPU work to finish, not only syncs in its own code.
 
 ### Optimization Dimensions
 
-| Dimension | What to Look For | Threshold |
-|-----------|-----------------|-----------|
-| **Wall time** | Operators consuming >20% of query time | Top 3 operators |
-| **GPU efficiency** | Wall time vs GPU time ratio | <20% = CPU-bound |
-| **Occupancy** | Theoretical SM occupancy | <50% with significant GPU time |
-| **Sync overhead** | cudaStreamSynchronize / cudaDeviceSynchronize time | >30% of operator wall time |
-| **Memory** | Pageable transfers, high D2D volume | Pageable = major issue |
-| **Parallelism** | Sequential chains, low stream count | Gap <1ms = serialized |
+The script classifies operators by GPU efficiency (GPU kernel time / wall time): CPU-BOUND below
+20%, MIXED 20-50%, GPU-BOUND from 50%, and prints a matching recommendation under Top Optimization
+Targets. It also flags kernels below 50% occupancy and back-to-back operators with gaps under 1 ms.
+On top of that, prioritize:
 
-## Interpretation Guide
+- the top 3 operators, and any taking more than 20% of query time;
+- operators whose `cudaStreamSynchronize` / `cudaDeviceSynchronize` time exceeds about 30% of
+  their wall time;
+- pageable transfers (always a major issue) and high D2D volume;
+- low stream counts.
 
-### Bottleneck Classification
+## What to Do After Identifying Targets
 
-- **GPU-BOUND** (efficiency >= 50%): The operator spends most time in GPU kernels. Optimize kernel occupancy, memory access patterns, or algorithmic efficiency.
-- **MIXED** (efficiency 20-50%): Both GPU compute and CPU/sync overhead are significant. Check for unnecessary synchronization, small kernel launches, or memory allocation during execution.
-- **CPU-BOUND** (efficiency < 20%): The operator spends most time on CPU orchestration, sync waits, or memory operations. Look for `cudaStreamSynchronize`, `cudaHostAlloc`, or host-side data preparation.
-
-### What to Do After Identifying Targets
-
-1. **Read the source file** listed in the Source File Mapping
-2. **Look at the `execute()` method** — find NVTX-instrumented code section
-3. **Check Top Kernels** — identify which cuDF/CCCL calls generate the dominant kernels
-4. **For CPU-bound operators** — search for sync calls, memory allocation, or complex host-side logic
-5. **For GPU-bound operators** — check occupancy limiters and consider kernel fusion or algorithmic changes
-6. **For sequential chains** — consider whether adjacent operators could share streams or be fused
+1. Read the operator's source file and its `execute()`, starting from the NVTX-instrumented section.
+2. Use Top Kernels per Operator to find the cuDF/CCCL calls that generate the dominant kernels.
+3. CPU-bound: look for sync calls, allocation (`cudaHostAlloc`, raw `cudaMalloc`), or heavy
+   host-side logic.
+4. GPU-bound: check occupancy limiters (see the
+   [profile-analyzer occupancy notes](../profile-analyzer/references/interpretation.md#occupancy))
+   and consider kernel fusion or algorithmic changes.
+5. Sequential chains: consider whether adjacent operators could share streams or be fused.
 
 ## Output Format
 
-Always present findings in a structured way:
-- Start with the Cross-Query Priority Matrix (the most actionable view)
-- Focus on the top 3-5 optimization targets
-- For each target, explain what makes it slow and what to investigate
-- Link operators to source files so the developer can navigate directly
-- When comparing across queries, highlight operators that consistently dominate
-- When presenting optimization recommendations, remind the user to validate improvements with a non-profiled `performance_test.py` run — profiled timings include nsys overhead and do not reflect actual query performance
+- Start with the Cross-Query Optimization Priority Matrix when several queries were analyzed.
+- Focus on the top 3-5 targets; for each, say what makes it slow, what to investigate, and link the
+  source file.
+- Across queries, highlight operators that consistently dominate.
+- Remind the user to validate any improvement with a non-profiled run (STEP 3).
