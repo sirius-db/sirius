@@ -1593,3 +1593,71 @@ TEST_CASE("range exchange cuts the rows equal to a boundary by its fraction",
   CHECK(count(high, equal) == 1'500);
   CHECK(count(high, above) == 1'000);
 }
+
+TEST_CASE("range exchange cuts the NULLs equal to a NULL boundary by its fraction",
+          "[exchange][operators]")
+{
+  workers c(2);
+  stream_id const stream = 15;
+  // DESC NULLS LAST: cuDF's NULL order is relative to the column's, so BEFORE on a descending key.
+  exchange_spec spec;
+  spec.routing         = mode::range;
+  spec.key_columns     = {0};
+  spec.column_order    = {cudf::order::DESCENDING};
+  spec.null_precedence = {cudf::null_order::BEFORE};
+  std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
+  for (worker_t r = 0; r < c.world(); ++r) {
+    sources.push_back(std::make_unique<sirius_physical_exchange_source>(
+      key_value_types(), 0, c.all[r].service, stream, std::set<worker_t>{0, 1}, false));
+  }
+  // Each worker's sorted batch: 500 descending keys, then 1,000 NULLs.
+  static constexpr cudf::size_type valid_rows = 500;
+  static constexpr cudf::size_type null_keys  = 1'000;
+  auto const batch_of                         = [](worker_t worker) {
+    std::vector<std::int64_t> keys(valid_rows + null_keys, 0);
+    for (cudf::size_type k = 0; k < valid_rows; ++k) {
+      keys[k] = valid_rows - k;
+    }
+    std::vector<std::int32_t> values(keys.size(), static_cast<std::int32_t>(worker));
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys));
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT32}, values));
+    null_rows(*columns[0], [](cudf::size_type i) { return i >= valid_rows; });
+    return gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+  };
+  for (worker_t r = c.world(); r-- > 0;) {
+    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, stream, spec);
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    cols.push_back(
+      numeric_column(cudf::data_type{cudf::type_id::INT64}, std::vector<std::int64_t>{0}));
+    null_rows(*cols[0], [](cudf::size_type) { return true; });
+    // A quarter of the NULLs go to worker 0, after every key, and the rest to worker 1.
+    sink.set_range_boundaries(std::make_shared<cudf::table>(std::move(cols)), {0.25});
+    sink_batch(sink, batch_of(r));
+    sink.finalize_operator();
+  }
+
+  for (worker_t r = 0; r < c.world(); ++r) {
+    CAPTURE(r);
+    cudf::size_type keyed = 0;
+    cudf::size_type nulls = 0;
+    auto const deadline   = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    while (!sources[r]->all_ports_empty()) {
+      REQUIRE(std::chrono::steady_clock::now() < deadline);
+      auto data = sources[r]->get_next_task_input_data();
+      if (!data) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        continue;
+      }
+      for (auto const& batch :
+           dynamic_cast<pipelineable_operator_data&>(*data).get_data_batches()) {
+        auto const keys = sirius::get_cudf_table_view(batch->to_read_only()).column(0);
+        nulls += keys.null_count();
+        keyed += keys.size() - keys.null_count();
+      }
+    }
+    // 250 of each batch's 1,000 NULLs go below the cut, whatever the batch's rounding offset.
+    CHECK(keyed == (r == 0 ? 2 * valid_rows : 0));
+    CHECK(nulls == (r == 0 ? 2 * null_keys / 4 : 2 * null_keys * 3 / 4));
+  }
+}

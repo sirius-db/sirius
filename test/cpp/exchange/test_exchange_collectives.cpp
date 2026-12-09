@@ -2072,6 +2072,99 @@ TEST_CASE("a range exchange cuts a key evenly when the sample has fewer rows tha
   }
 }
 
+TEST_CASE("a retried boundary task gives the range exchange the same boundary and fraction",
+          "[exchange][collectives]")
+{
+  worker_t const world = 2;
+  workers c(world);
+  constexpr int rows         = 20'000;
+  constexpr std::int64_t key = 7;
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_source>> sources;
+  for (worker_t r = 0; r < world; ++r) {
+    sources.push_back(std::make_unique<sirius::op::sirius_physical_exchange_source>(
+      key_types(), 0, c.all[r].service, 45, std::set<worker_t>{0, 1}, false));
+  }
+  exchange_spec spec;
+  spec.routing         = exchange_spec::mode::range;
+  spec.key_columns     = {0};
+  spec.column_order    = {cudf::order::ASCENDING};
+  spec.null_precedence = {cudf::null_order::BEFORE};
+
+  // The sinks and what each call hands them before the hooks, which call into them.
+  struct handed {
+    std::vector<std::int64_t> boundaries;
+    std::vector<double> fractions;
+  };
+  std::vector<std::vector<handed>> calls(world);
+  bool failed_once = false;
+  std::vector<std::unique_ptr<sirius::op::sirius_physical_exchange_sink>> sinks;
+  for (worker_t r = 0; r < world; ++r) {
+    sinks.push_back(std::make_unique<sirius::op::sirius_physical_exchange_sink>(
+      key_types(), 0, c.all[r].service, 45, spec));
+  }
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      46,
+      *env().gpu,
+      spec.column_order,
+      spec.null_precedence,
+      [&, r](std::shared_ptr<cudf::table const> made, std::vector<double> cut) {
+        calls[r].push_back({keys_of(*made), cut});
+        sinks[r]->set_range_boundaries(std::move(made), std::move(cut));
+        // Worker 0's task fails once, with its sink already set.
+        if (r == 0 && !std::exchange(failed_once, true)) {
+          throw rmm::out_of_memory("injected after the exchange's boundaries");
+        }
+      }));
+  }
+
+  // Worker 0's whole sample is one key row, which stands for its 20,000 rows of that key. Worker 1
+  // has no input and still takes part.
+  auto const sample = keys_table(key, 1, 1);
+  hooks[0]->share({sample->view(), sizeof(std::int64_t), 1 << 20, 1, {}, true},
+                  utils::default_stream());
+  hooks[1]->share({{}, 0, 1 << 20, 1, {}, true}, utils::default_stream());
+  wait_until([&] { return hooks[0]->ready() && hooks[1]->ready(); });
+
+  // The summaries stay held when the first attempt fails, and the retry sets the sink again.
+  CHECK_THROWS_AS(hooks[0]->make(utils::default_stream()), rmm::out_of_memory);
+  CHECK(hooks[0]->holds_gathered_samples());
+  static_cast<void>(hooks[0]->make(utils::default_stream()));
+  CHECK_FALSE(hooks[0]->holds_gathered_samples());
+  static_cast<void>(hooks[1]->make(utils::default_stream()));
+  REQUIRE(calls[0].size() == 2);
+  REQUIRE(calls[1].size() == 1);
+  // Each call hands over the one sample row, cut halfway through the rows equal to it.
+  for (auto const& call : {calls[0][0], calls[0][1], calls[1][0]}) {
+    CHECK(call.boundaries == std::vector<std::int64_t>{key});
+    CHECK(call.fractions == std::vector<double>{0.5});
+  }
+
+  // Worker 0 routes its batch, and both workers end their streams.
+  {
+    std::vector<std::shared_ptr<cucascade::data_batch>> const input{
+      batch_of(std::vector<std::int64_t>(rows, key))};
+    pipelineable_operator_data data{input};
+    auto routed = sinks[0]->execute(data, utils::default_stream());
+    sinks[0]->sink(*routed, utils::default_stream());
+  }
+  for (auto& sink : sinks) {
+    sink->finalize_operator();
+  }
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    std::size_t received = 0;
+    drain(*sources[r], r, [&](auto& data) {
+      for (auto const& batch : dynamic_cast<pipelineable_operator_data&>(data).get_data_batches()) {
+        received += keys_of(*batch).size();
+      }
+    });
+    CHECK(received == static_cast<std::size_t>(rows) / world);
+  }
+}
+
 TEST_CASE("a worker whose range starts inside a sample row cuts its ranges from its part of it",
           "[exchange][collectives]")
 {
@@ -2243,6 +2336,74 @@ TEST_CASE("a worker's range of the global sample ends at the exact rank of its c
     if (r != 1) { continue; }
     // Worker 1's rows 8 to 15 are all the heavy key, so its boundaries are an eighth apart.
     CHECK(keys_of(*made.table) == std::vector<std::int64_t>(parts - 1, heavy));
+    CHECK(made.equal_key_fractions ==
+          std::vector<double>{0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875});
+  }
+}
+
+TEST_CASE("a DESC NULLS LAST sort cuts its NULLs across workers and their partitions",
+          "[exchange][collectives]")
+{
+  worker_t const world = 3;
+  workers c(world);
+  // What the hooks' callbacks fill before the hooks, which call them.
+  std::vector<std::shared_ptr<cudf::table const>> boundaries(world);
+  std::vector<std::vector<double>> fractions(world);
+  std::vector<std::unique_ptr<sirius::op::sample_all_gather_boundaries>> hooks;
+  for (worker_t r = 0; r < world; ++r) {
+    hooks.push_back(std::make_unique<sirius::op::sample_all_gather_boundaries>(
+      c.all[r].service,
+      47,
+      *env().gpu,
+      std::vector<cudf::order>{cudf::order::DESCENDING},
+      std::vector<cudf::null_order>{sirius::op::to_cudf_null_order(
+        duckdb::OrderType::DESCENDING, duckdb::OrderByNullType::NULLS_LAST)},
+      [&boundaries, &fractions, r](std::shared_ptr<cudf::table const> made,
+                                   std::vector<double> cut) {
+        boundaries[r] = std::move(made);
+        fractions[r]  = std::move(cut);
+      }));
+  }
+  // The global sample is worker 0's 24 rows: keys 9 and 8, then 22 NULLs. A worker's range is
+  // eight of the rows, and every worker asks for eight partitions.
+  constexpr std::size_t parts = 8;
+  {
+    std::vector<std::int64_t> keys(24, 0);
+    keys[0]     = 9;
+    keys[1]     = 8;
+    auto column = numeric_column(cudf::data_type{cudf::type_id::INT64}, keys);
+    null_rows(*column, [](cudf::size_type i) { return i >= 2; });
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::move(column));
+    cudf::table const sample{std::move(columns)};
+    hooks[0]->share({sample.view(), 1 << 20, 1 << 20, parts, {}, true}, utils::default_stream());
+  }
+  for (worker_t r = 1; r < world; ++r) {
+    hooks[r]->share({{}, 0, 1 << 20, parts, {}, true}, utils::default_stream());
+  }
+  wait_until([&] {
+    return std::all_of(hooks.begin(), hooks.end(), [](auto const& hook) { return hook->ready(); });
+  });
+  for (worker_t r = 0; r < world; ++r) {
+    CAPTURE(r);
+    auto const made = hooks[r]->make(utils::default_stream());
+    // The exchange cuts at ranks 8 and 16, both inside the NULLs on rows 2 to 23.
+    REQUIRE(boundaries[r] != nullptr);
+    CHECK(boundaries[r]->view().column(0).null_count() == 2);
+    CHECK(fractions[r] == std::vector<double>{6.0 / 22.0, 14.0 / 22.0});
+    REQUIRE(made.num_partitions == parts);
+    REQUIRE(made.table != nullptr);
+    auto const null_boundaries = made.table->view().column(0).null_count();
+    if (r == 0) {
+      // Rows 0 to 7: its first boundary is key 8, at the start of that key's one row. The others
+      // are NULL, a sixth of its six NULL rows apart.
+      CHECK(null_boundaries == static_cast<cudf::size_type>(parts - 2));
+      CHECK(made.equal_key_fractions ==
+            std::vector<double>{0.0, 0.0, 1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0});
+      continue;
+    }
+    // Eight rows, all NULL: every boundary is NULL, an eighth apart.
+    CHECK(null_boundaries == static_cast<cudf::size_type>(parts - 1));
     CHECK(made.equal_key_fractions ==
           std::vector<double>{0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875});
   }
