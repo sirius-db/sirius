@@ -16,6 +16,7 @@
 
 #include "helper/cuda_launch_error.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/input_free_operator_data.hpp"
 #include "operator_test_utils.hpp"
 #include "sort_range_test_utils.hpp"
 #include "utils/scan_resource_test_utils.hpp"
@@ -42,6 +43,8 @@
 #include <sirius_config.hpp>
 
 #include <algorithm>
+#include <exception>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -134,19 +137,44 @@ void attach_port(sirius_physical_sort_sample& sample_op,
   sample_op.add_port("input", std::move(port));
 }
 
-/// Records each request and returns one partition.
+/// Records each shared sample and returns one partition.
 class recording_boundaries final : public cross_worker_sort_boundaries {
  public:
-  sort_boundaries make(request const& request, ::cuda::stream_ref) override
+  void share(request const& request, ::cuda::stream_ref) override
   {
     key_columns.push_back(request.sample_keys.num_columns());
     num_parts.push_back(request.num_parts);
+  }
+  [[nodiscard]] bool ready() const override { return !key_columns.empty() && others_shared; }
+  void on_ready(std::function<void()> wake_up) override { wake = std::move(wake_up); }
+  void throw_if_failed() const override
+  {
+    if (failure) { std::rethrow_exception(failure); }
+  }
+  [[nodiscard]] std::size_t make_peak_bytes() const override { return peak_bytes; }
+  sort_boundaries make(::cuda::stream_ref) override
+  {
+    ++made;
     return {};
   }
 
   std::vector<cudf::size_type> key_columns;
   std::vector<std::size_t> num_parts;
+  //! Whether the other processes' samples are in.
+  bool others_shared = true;
+  //! What the sharing failed with, if it did.
+  std::exception_ptr failure;
+  //! What make() is said to hold.
+  std::size_t peak_bytes = 0;
+  std::size_t made       = 0;
+  std::function<void()> wake;
 };
+
+/// As a task does before it runs: a boundary task that takes no batch learns its GPU space.
+void prepare(operator_data& input, memory_space& space)
+{
+  input.prepare_for_processing(&space, cudf::get_default_stream());
+}
 
 std::size_t batch_count(const operator_data& data)
 {
@@ -313,29 +341,36 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
 
     // No batches to pull; execute() should still be able to mark boundaries done.
     REQUIRE(sample_op.get_next_task_input_data() == nullptr);
-    CHECK_FALSE(sample_op.runs_without_input());
   }
 
-  SECTION("with a cross-worker hook: a boundary task with no input, which asks the hook")
+  SECTION("with a cross-worker hook: two tasks with no input, the second once every process shared")
   {
-    auto hook = std::make_shared<recording_boundaries>();
+    auto* space = get_default_gpu_space();
+    REQUIRE(space != nullptr);
+    auto hook           = std::make_shared<recording_boundaries>();
+    hook->others_shared = false;
     sample_op.set_cross_worker_boundaries(hook);
     CHECK(sample_op.cross_worker_boundaries() == hook.get());
+    CHECK(static_cast<bool>(hook->wake));
 
-    // The boundary task is owed before upstream finishes, but cannot run yet.
+    // The boundary tasks are owed before upstream finishes, but the first cannot run yet.
     CHECK_FALSE(sample_op.all_ports_empty());
     CHECK(sample_op.get_next_task_input_data() == nullptr);
 
+    input_free_operator_data unclaimed{0};
+    CHECK_THROWS_WITH(sample_op.execute(unclaimed, cudf::get_default_stream()),
+                      Catch::Matchers::ContainsSubstring("NOT_DONE without a task claim"));
     src_pipeline->set_finished(true);
     auto hint = sample_op.get_next_task_hint();
     REQUIRE(hint.has_value());
     CHECK(hint->hint == TaskCreationHint::READY);
 
-    auto input = sample_op.get_next_task_input_data();
-    REQUIRE(input != nullptr);
-    CHECK(batch_count(*input) == 0);
-    CHECK(sample_op.runs_without_input());
+    // The first task takes no batch, and no other task is created beside it.
+    auto share = sample_op.get_next_task_input_data();
+    REQUIRE(share != nullptr);
+    CHECK(share->get_type() == operator_data_type::INPUT_FREE);
     CHECK(sample_op.get_next_task_input_data() == nullptr);
+    CHECK_FALSE(sample_op.get_next_task_hint().has_value());
 
     // The boundary task is claimed: the hook can no longer change.
     CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>()),
@@ -343,17 +378,48 @@ TEST_CASE("sirius_physical_sort_sample is ready when upstream finished with empt
     CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(nullptr), std::logic_error);
     CHECK(sample_op.cross_worker_boundaries() == hook.get());
 
-    (void)sample_op.execute(*input, cudf::get_default_stream());
-    CHECK(sample_op.boundaries_computed());
-    CHECK(sample_op.get_num_partitions() == 1);
-    CHECK_FALSE(sample_op.runs_without_input());
-    CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(nullptr), std::logic_error);
-    CHECK(sample_op.cross_worker_boundaries() == hook.get());
+    prepare(*share, *space);
+    auto shared = sample_op.execute(*share, cudf::get_default_stream());
+    CHECK(batch_count(*shared) == 0);
     REQUIRE(hook->key_columns.size() == 1);
     CHECK(hook->key_columns[0] == 0);
     CHECK(hook->num_parts[0] == 1);
     CHECK(sample_op.get_range_sample_stats().complete_input);
     CHECK(sample_op.get_range_sample_stats().est_source == "measured");
+
+    // This process has shared its sample. The task has ended, and nothing waits for the other
+    // processes but the pipeline, which stays open.
+    CHECK_FALSE(sample_op.boundaries_computed());
+    CHECK_FALSE(sample_op.all_ports_empty());
+    CHECK_FALSE(sample_op.get_next_task_hint().has_value());
+    CHECK(sample_op.get_next_task_input_data() == nullptr);
+    CHECK(hook->made == 0);
+
+    // Every process has shared: the task that makes the boundaries.
+    hook->others_shared = true;
+    hint                = sample_op.get_next_task_hint();
+    REQUIRE(hint.has_value());
+    CHECK(hint->hint == TaskCreationHint::READY);
+    CHECK(hint->producer == &sample_op);
+    CHECK_THROWS_WITH(sample_op.execute(*share, cudf::get_default_stream()),
+                      Catch::Matchers::ContainsSubstring("SHARED without a task claim"));
+    CHECK(hook->made == 0);
+    auto boundaries = sample_op.get_next_task_input_data();
+    REQUIRE(boundaries != nullptr);
+    CHECK(boundaries->get_type() == operator_data_type::INPUT_FREE);
+    CHECK(sample_op.get_next_task_input_data() == nullptr);
+    CHECK_FALSE(sample_op.get_next_task_hint().has_value());
+
+    prepare(*boundaries, *space);
+    auto made = sample_op.execute(*boundaries, cudf::get_default_stream());
+    CHECK(batch_count(*made) == 0);
+    CHECK(hook->made == 1);
+    CHECK(hook->key_columns.size() == 1);
+    CHECK(sample_op.boundaries_computed());
+    CHECK(sample_op.get_num_partitions() == 1);
+    CHECK(sample_op.all_ports_empty());
+    CHECK_THROWS_AS(sample_op.set_cross_worker_boundaries(nullptr), std::logic_error);
+    CHECK(sample_op.cross_worker_boundaries() == hook.get());
   }
 }
 
@@ -388,6 +454,110 @@ TEST_CASE("sirius_physical_sort_sample keeps its input statistics when no key ro
   CHECK(stats.sample_key_rows == 0);
   CHECK(stats.target_range_bytes == max_partition_bytes);
   CHECK(stats.num_ranges == 1);
+}
+
+TEST_CASE(
+  "sirius_physical_sort_sample with a cross-worker hook keeps its batches until the "
+  "boundaries are made",
+  "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto sample_op = make_sort_sample(0);
+  auto repo      = std::make_unique<cucascade::shared_data_repository>();
+  auto hook      = std::make_shared<recording_boundaries>();
+  sample_op.set_cross_worker_boundaries(hook);
+
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  attach_port(sample_op, *repo, src_pipeline);
+  add_int_batches(sample_op, *repo, *space, 2, 1000);
+  src_pipeline->set_finished(true);
+
+  // Neither boundary task takes a batch: both stay in the port, where they can be spilled.
+  auto share = sample_op.get_next_task_input_data();
+  REQUIRE(share != nullptr);
+  CHECK(share->get_type() == operator_data_type::INPUT_FREE);
+  prepare(*share, *space);
+  CHECK(batch_count(*sample_op.execute(*share, cudf::get_default_stream())) == 0);
+  REQUIRE(hook->key_columns.size() == 1);
+  CHECK(hook->key_columns[0] == 1);
+  CHECK(repo->total_size() == 2);
+
+  auto boundaries = sample_op.get_next_task_input_data();
+  REQUIRE(boundaries != nullptr);
+  CHECK(boundaries->get_type() == operator_data_type::INPUT_FREE);
+  prepare(*boundaries, *space);
+  CHECK(batch_count(*sample_op.execute(*boundaries, cudf::get_default_stream())) == 0);
+  REQUIRE(sample_op.boundaries_computed());
+  CHECK(repo->total_size() == 2);
+  CHECK(sample_op.get_input_batch_count() == 0);
+
+  // Then one batch at a time, passed through.
+  for (int i = 0; i < 2; ++i) {
+    auto input = sample_op.get_next_task_input_data();
+    REQUIRE(input != nullptr);
+    CHECK(batch_count(*input) == 1);
+    CHECK(batch_count(*sample_op.execute(*input, cudf::get_default_stream())) == 1);
+  }
+  CHECK(sample_op.get_input_batch_count() == 2);
+  CHECK(sample_op.get_next_task_input_data() == nullptr);
+  CHECK(sample_op.all_ports_empty());
+  CHECK(hook->made == 1);
+
+  // A batch never reaches the operator before the boundaries are made.
+  auto early = make_sort_sample(0);
+  early.set_cross_worker_boundaries(std::make_shared<recording_boundaries>());
+  std::vector<std::shared_ptr<cucascade::data_batch>> const one{
+    make_numeric_batch<int32_t>(*space, {1, 2, 3}, cudf::type_id::INT32)};
+  pipelineable_operator_data const batch{one};
+  CHECK_THROWS_AS(early.execute(batch, cudf::get_default_stream()), sirius::internal_exception);
+}
+
+TEST_CASE(
+  "sirius_physical_sort_partition fails on a batch that arrives before a cross-worker sample has "
+  "its boundaries",
+  "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+  auto sample_op = make_sort_sample(100000);
+  auto repo      = std::make_unique<cucascade::shared_data_repository>();
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  src_pipeline->set_finished(true);
+  attach_port(sample_op, *repo, src_pipeline);
+
+  duckdb::vector<duckdb::BoundOrderByNode> orders;
+  orders.push_back(make_order(0, duckdb::LogicalType::INTEGER));
+  sirius_physical_sort_partition partition_op(
+    sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER}),
+    std::move(orders),
+    {},
+    1000);
+  partition_op.set_sample_op(&sample_op);
+  std::vector<std::shared_ptr<cucascade::data_batch>> const one{
+    make_numeric_batch<int32_t>(*space, {1, 2, 3}, cudf::type_id::INT32)};
+  pipelineable_operator_data const batch{one};
+  pipelineable_operator_data const none{std::vector<std::shared_ptr<cucascade::data_batch>>{}};
+
+  // A sample that stands alone: the batch passes through as one range.
+  CHECK(batch_count(*partition_op.execute(batch, cudf::get_default_stream())) == 1);
+
+  sample_op.set_cross_worker_boundaries(std::make_shared<recording_boundaries>());
+  CHECK_THROWS_AS(partition_op.execute(batch, cudf::get_default_stream()),
+                  sirius::internal_exception);
+  CHECK(batch_count(*partition_op.execute(none, cudf::get_default_stream())) == 0);
+
+  // The two boundary tasks: this worker shares its sample, then makes the boundaries.
+  for (int task = 0; task < 2; ++task) {
+    auto boundary = sample_op.get_next_task_input_data();
+    REQUIRE(boundary != nullptr);
+    prepare(*boundary, *space);
+    (void)sample_op.execute(*boundary, cudf::get_default_stream());
+  }
+  REQUIRE(sample_op.boundaries_computed());
+  CHECK(batch_count(*partition_op.execute(batch, cudf::get_default_stream())) == 1);
 }
 
 TEST_CASE("sirius_physical_sort_sample with no input ends with one partition, whatever its keys",
@@ -514,6 +684,75 @@ TEST_CASE("sirius_physical_sort_sample sizes the boundary task for the kept key 
   REQUIRE(next != nullptr);
   CHECK_FALSE(next->exclude_from_memory_history());
   CHECK(sample_op.no_history_peak_memory_estimate(one_batch) == 2 * one_batch.bytes);
+}
+
+TEST_CASE("sirius_physical_sort_sample sizes the task that makes shared boundaries from the hook",
+          "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  auto sample_op = make_sort_sample(0);
+  auto repo      = std::make_unique<cucascade::shared_data_repository>();
+  add_int_batches(sample_op, *repo, *space, 3, 1000);
+
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  src_pipeline->set_finished(true);
+  attach_port(sample_op, *repo, src_pipeline);
+  auto hook = std::make_shared<recording_boundaries>();
+  sample_op.set_cross_worker_boundaries(hook);
+
+  input_stats const no_batch{.type = operator_data_type::INPUT_FREE};
+
+  // The first task: the kept key rows on the GPU twice.
+  auto share = sample_op.get_next_task_input_data();
+  REQUIRE(share != nullptr);
+  auto const key_bytes = sample_op.key_sample()->host_key_bytes();
+  REQUIRE(key_bytes > 0);
+  auto const first = sample_op.no_history_peak_memory_estimate(no_batch);
+  prepare(*share, *space);
+  (void)sample_op.execute(*share, cudf::get_default_stream());
+
+  // The second: the key rows are gone, and it holds what the hook makes of every sample.
+  auto boundaries = sample_op.get_next_task_input_data();
+  REQUIRE(boundaries != nullptr);
+  auto const without_samples = sample_op.no_history_peak_memory_estimate(no_batch);
+  CHECK(first == without_samples + 2 * key_bytes);
+  hook->peak_bytes = std::size_t{48} << 20;
+  CHECK(sample_op.no_history_peak_memory_estimate(no_batch) == without_samples + hook->peak_bytes);
+}
+
+TEST_CASE("sirius_physical_sort_sample fails in place of the boundary task when the sharing failed",
+          "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  auto sample_op = make_sort_sample(0);
+  auto repo      = std::make_unique<cucascade::shared_data_repository>();
+  add_int_batches(sample_op, *repo, *space, 1, 1000);
+
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  src_pipeline->set_finished(true);
+  attach_port(sample_op, *repo, src_pipeline);
+  auto hook = std::make_shared<recording_boundaries>();
+  sample_op.set_cross_worker_boundaries(hook);
+
+  auto share = sample_op.get_next_task_input_data();
+  REQUIRE(share != nullptr);
+  prepare(*share, *space);
+  (void)sample_op.execute(*share, cudf::get_default_stream());
+
+  // The sharing failed, as when a worker misses the time limit: no task is made to say so, so the
+  // error waits for no GPU memory.
+  hook->failure = std::make_exception_ptr(std::runtime_error("injected sharing failure"));
+  CHECK_THROWS_WITH(sample_op.get_next_task_input_data(),
+                    Catch::Matchers::ContainsSubstring("injected sharing failure"));
+  CHECK(hook->made == 0);
+  CHECK_FALSE(sample_op.boundaries_computed());
+  CHECK_FALSE(sample_op.all_ports_empty());
 }
 
 TEST_CASE("sirius_physical_sort_sample waits for all its input when sort_sample_bytes is 0",
@@ -859,13 +1098,19 @@ TEST_CASE("Sort boundary diagnostic failure preserves completed distributed boun
       : boundaries_(std::move(boundaries)), counters_(std::move(counters))
     {
     }
-    sort_boundaries make(request const&, ::cuda::stream_ref) override
+    void share(request const&, ::cuda::stream_ref) override { ++shares; }
+    [[nodiscard]] bool ready() const override { return shares != 0; }
+    void on_ready(std::function<void()>) override {}
+    void throw_if_failed() const override {}
+    [[nodiscard]] std::size_t make_peak_bytes() const override { return 0; }
+    sort_boundaries make(::cuda::stream_ref) override
     {
       if (++calls != 1) { throw std::logic_error("boundary collective repeated"); }
       counters_->fail_at = counters_->attempts;
       return {3, std::move(boundaries_)};
     }
-    std::size_t calls = 0;
+    std::size_t shares = 0;
+    std::size_t calls  = 0;
 
    private:
     std::unique_ptr<cudf::table> boundaries_;
@@ -885,8 +1130,15 @@ TEST_CASE("Sort boundary diagnostic failure preserves completed distributed boun
     std::make_shared<mock_gpu_pipeline>(sirius::pipeline::pipeline_build_context{nullptr});
   source->set_finished(true);
   attach_port(sample, repo, source);
+  // The task that shares this process's sample, then the one that makes the boundaries.
+  auto share = sample.get_next_task_input_data();
+  REQUIRE(share != nullptr);
+  prepare(*share, *space);
+  REQUIRE_NOTHROW(sample.execute(*share, stream));
+  REQUIRE(hook->shares == 1);
   auto input = sample.get_next_task_input_data();
   REQUIRE(input != nullptr);
+  prepare(*input, *space);
 
   // Restore the process-wide resource even if a REQUIRE fails.
   struct resource_guard {
@@ -912,11 +1164,14 @@ TEST_CASE("Sort boundary diagnostic failure preserves completed distributed boun
   REQUIRE(sample.get_partition_boundaries().num_rows() == 2);
   CHECK(read_int32_column(sample.get_partition_boundaries().view().column(0), 0) == 10);
   CHECK(read_int32_column(sample.get_partition_boundaries().view().column(0), 1) == 20);
-  CHECK(batch_count(*output) == (empty_input ? 0 : 1));
+  // The boundary tasks take no batch: the input waits in the port.
+  CHECK(batch_count(*output) == 0);
+  CHECK(repo.total_size() == (empty_input ? 0 : 1));
 
   // Completed operators pass through on subsequent execution without invoking the hook again.
   REQUIRE_NOTHROW(sample.execute(*input, stream));
   CHECK(hook->calls == 1);
+  CHECK(hook->shares == 1);
 }
 
 // ---------------------------------------------------------------------------

@@ -4,7 +4,8 @@ GPU-accelerated columnar compression library and CLI for the `.hpln` file format
 
 Compresses tabular data column-by-column using composable GPU codecs — delta, RLE, bitpack,
 Frame-of-Reference (FOR), zigzag, dictionary, ALP, ALP_RD, Snappy, LZ4, Deflate,
-nvcomp-Cascaded, bitcomp, ANS, bitextract/bitjoin — specified via a human-readable plan DSL.
+nvcomp-Cascaded, bitcomp, ANS, OnPair (`onpair`, `onpair_strings`), bitextract/bitjoin —
+specified via a human-readable plan DSL.
 
 ## Requirements
 

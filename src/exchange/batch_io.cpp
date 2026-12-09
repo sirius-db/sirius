@@ -68,21 +68,20 @@ void add_block_copies(
   }
 }
 
-using gpu_buffer  = incoming_batch::gpu_buffer;
-using mask_buffer = incoming_batch::mask_buffer;
+using gpu_buffer = incoming_batch::gpu_buffer;
 
-mask_buffer make_mask(std::size_t bytes,
-                      ::cuda::stream_ref stream,
-                      rmm::device_async_resource_ref mr)
+bitmask_buffer make_mask(std::size_t bytes,
+                         ::cuda::stream_ref stream,
+                         rmm::device_async_resource_ref mr)
 {
 #if CUDF_VERSION_MAJOR > 26 || (CUDF_VERSION_MAJOR == 26 && CUDF_VERSION_MINOR >= 12)
-  return mask_buffer{
-    stream,
-    mr,
-    (bytes / sizeof(mask_buffer::value_type)) + (bytes % sizeof(mask_buffer::value_type) != 0),
-    ::cuda::no_init};
+  return bitmask_buffer{stream,
+                        mr,
+                        (bytes / sizeof(bitmask_buffer::value_type)) +
+                          (bytes % sizeof(bitmask_buffer::value_type) != 0),
+                        ::cuda::no_init};
 #else
-  return mask_buffer{bytes, stream, mr};
+  return bitmask_buffer{bytes, stream, mr};
 #endif
 }
 
@@ -101,24 +100,28 @@ std::unique_ptr<cudf::column> rebuild(column_metadata const& c,
                                       ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
-  auto const id    = static_cast<cudf::type_id>(c.type_id);
-  auto const rows  = static_cast<cudf::size_type>(c.num_rows);
-  mask_buffer mask = c.has_null_mask && c.null_mask_size > 0 ? std::move(*((next++)->mask))
-                                                             : make_mask(0, stream, mr);
-  rmm::device_buffer data =
-    c.has_data && c.data_size > 0 ? std::move(*((next++)->data)) : rmm::device_buffer{};
+  auto const id           = static_cast<cudf::type_id>(c.type_id);
+  auto const rows         = static_cast<cudf::size_type>(c.num_rows);
+  bitmask_buffer mask     = c.has_null_mask && c.null_mask_size > 0 ? std::move(*((next++)->mask))
+                                                                    : make_mask(0, stream, mr);
+  column_data_buffer data = c.has_data && c.data_size > 0 ? std::move(*((next++)->data))
+                                                          : make_column_data_buffer(0, stream, mr);
   if (id == cudf::type_id::STRING) {
-    auto const& o = c.children.front();
-    rmm::device_buffer offsets_data =
-      o.has_data && o.data_size > 0 ? std::move(*((next++)->data)) : rmm::device_buffer{};
+    auto const& o                   = c.children.front();
+    column_data_buffer offsets_data = o.has_data && o.data_size > 0
+                                        ? std::move(*((next++)->data))
+                                        : make_column_data_buffer(0, stream, mr);
     auto offsets =
       std::make_unique<cudf::column>(cudf::data_type{static_cast<cudf::type_id>(o.type_id)},
                                      rows + 1,
                                      std::move(offsets_data),
                                      make_mask(0, stream, mr),
                                      0);
-    return cudf::make_strings_column(
-      rows, std::move(offsets), std::move(data), c.null_count, std::move(mask));
+    return cudf::make_strings_column(rows,
+                                     std::move(offsets),
+                                     strings_data_buffer(std::move(data)),
+                                     c.null_count,
+                                     std::move(mask));
   }
   cudf::data_type const type =
     cudf::is_fixed_point(cudf::data_type{id}) ? cudf::data_type{id, c.scale} : cudf::data_type{id};
@@ -136,7 +139,8 @@ outgoing_batch::outgoing_batch(std::shared_ptr<cucascade::data_batch> batch,
 }
 
 std::optional<outgoing_batch> outgoing_batch::make(std::shared_ptr<cucascade::data_batch> batch,
-                                                   ::cuda::stream_ref stream)
+                                                   ::cuda::stream_ref stream,
+                                                   absl::FunctionRef<bool()> should_prepare)
 {
   auto read_only = batch->to_read_only();
   if (read_only.get_current_tier() != Tier::GPU) {
@@ -147,14 +151,24 @@ std::optional<outgoing_batch> outgoing_batch::make(std::shared_ptr<cucascade::da
   if (view.num_columns() == 0) {
     throw sirius::invalid_input_exception("exchange cannot send a batch with no columns");
   }
+  if (!should_prepare()) { return std::nullopt; }
   // With a writer event @p stream waits for it. Without one the writer is unknown, and this
   // thread waits for the whole device.
   read_only.get_data()->cast<cucascade::gpu_table_representation>().wait_for_writer(stream);
   auto* space = read_only.get_memory_space();
   outgoing_batch out{std::move(batch), std::move(read_only)};
   if (is_sliced(view)) {
-    out._unsliced = std::make_unique<cudf::table>(view, stream, space->get_default_allocator());
-    view          = out._unsliced->view();
+    // A sender can reject the batch immediately after make() returns. Finish reading the slice
+    // while this batch still holds its backing storage and read lock.
+    try {
+      out._unsliced = std::make_unique<cudf::table>(view, stream, space->get_default_allocator());
+      stream.sync();
+    } catch (...) {
+      // A later column can fail to allocate after earlier copies have been submitted.
+      if (cudaStreamSynchronize(stream.get()) != cudaSuccess) { (void)cudaGetLastError(); }
+      throw;
+    }
+    view = out._unsliced->view();
   }
   std::size_t stream_bytes = 0;
   out._header.columns      = plan_stream(view, stream, stream_bytes);
@@ -242,11 +256,11 @@ std::unique_ptr<incoming_batch> incoming_batch::land(batch_header header,
           auto const& b = out->_buffers[i];
           gpu_buffer buffer;
           if (masks[i]) {
-            buffer.mask =
-              std::make_unique<mask_buffer>(make_mask(b.size, stream, gpu.get_default_allocator()));
+            buffer.mask = std::make_unique<bitmask_buffer>(
+              make_mask(b.size, stream, gpu.get_default_allocator()));
           } else {
-            buffer.data =
-              std::make_unique<rmm::device_buffer>(b.size, stream, gpu.get_default_allocator());
+            buffer.data = std::make_unique<column_data_buffer>(
+              make_column_data_buffer(b.size, stream, gpu.get_default_allocator()));
           }
           out->_gpu_buffers.push_back(std::move(buffer));
         }

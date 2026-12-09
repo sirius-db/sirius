@@ -14,7 +14,7 @@ static = ["sirius-sys/static"]
 
 [dependencies]
 sirius-plan-builder.workspace = true
-sirius-sys.workspace = true
+sirius-sys = { workspace = true, features = ["substrait-import"] }
 
 [lints.rust]
 unsafe_code = "forbid"

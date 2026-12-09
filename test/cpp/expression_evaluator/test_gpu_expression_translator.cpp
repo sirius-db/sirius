@@ -16,6 +16,7 @@
 
 // test
 #include "ast_test_support.hpp"
+#include "cudf/column_data_buffer.hpp"
 
 #include <catch.hpp>
 
@@ -221,7 +222,8 @@ std::unique_ptr<cudf::table> make_string_table(std::vector<std::string> const& v
              offsets.size() * sizeof(cudf::size_type),
              cudaMemcpyHostToDevice);
 
-  rmm::device_buffer chars_buf(static_cast<std::size_t>(total_chars), stream, mr);
+  auto chars_buf =
+    sirius::make_column_data_buffer(static_cast<std::size_t>(total_chars), stream, mr);
   if (total_chars > 0) {
     cudaMemcpy(chars_buf.data(),
                chars.data(),
@@ -232,7 +234,7 @@ std::unique_ptr<cudf::table> make_string_table(std::vector<std::string> const& v
   auto col =
     cudf::make_strings_column(n,
                               std::move(offsets_col),
-                              std::move(chars_buf),
+                              sirius::strings_data_buffer(std::move(chars_buf)),
                               0,
                               cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
   std::vector<std::unique_ptr<cudf::column>> cols;

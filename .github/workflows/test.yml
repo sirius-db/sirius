@@ -115,6 +115,9 @@ jobs:
           pixi run -e ${{ matrix.cuda.pixi-environment }} \
             build/release/test/cpp/sirius_nvrtc_device_runtime_test
 
+      - name: Build the static C Substrait smoke test
+        run: cmake --build build/release --target c_substrait_consumer
+
       - name: Test CUDA extension loader without a GPU
         run: |
           # The unittest links the prebuilt library's capabilities when they sit next to it.
@@ -175,10 +178,10 @@ jobs:
           grep -E '(FAILED:|: error:|: fatal error:)' /tmp/build.log | head -60 >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build Simpatico cache GPU regression workers
+      - name: Build Simpatico cache GPU regression workers and codec tests
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} cmake --build build/release \
-            --target simpatico_cache_gpu_tests
+            --target simpatico_cache_gpu_tests test_compressed_table_io test_masked_decode_variants
 
       - name: Package build artifacts
         run: tar -cf build.tar build/release/ sirius-duckdb/build/release/
@@ -236,6 +239,11 @@ jobs:
         # Downloaded binaries may contain paths from a different build runner.
         run: echo "LD_LIBRARY_PATH=$PWD/build/release/install/lib:$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
+      - name: Import a Substrait plan from C through the static library
+        run: |
+          export LD_LIBRARY_PATH="$CONDA_PREFIX/targets/x86_64-linux/lib:$LD_LIBRARY_PATH"
+          ./build/release/c_substrait_consumer
+
       - name: Check shared DuckDB scan host detection
         run: |
           export LD_LIBRARY_PATH="$PWD/build/release/duckdb/src${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -277,6 +285,13 @@ jobs:
             --project-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_project \
             --cccl-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_cccl \
             --version-worker build/release/simpatico_codegen/tests/cache/test_cache_worker_version
+
+      - name: Test Simpatico serialization and selected decode
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_compressed_table_io
+          pixi run -e ${{ matrix.cuda.pixi-environment }} \
+            build/release/simpatico_codegen/test_masked_decode_variants
 
       - name: Run C++ unit tests
         env:
