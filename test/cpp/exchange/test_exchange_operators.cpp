@@ -19,6 +19,8 @@
 
 #include "catch.hpp"
 #include "creator/task_creator.hpp"
+#include "data/data_repository_manager_registry.hpp"
+#include "downgrade/downgrade_executor.hpp"
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/exchange_test_utils.hpp"
@@ -39,18 +41,23 @@
 
 #include <cudf/copying.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table.hpp>
 
 #include <rmm/device_buffer.hpp>
 
 #include <cucascade/data/data_repository.hpp>
+#include <duckdb.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -59,6 +66,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -233,6 +241,74 @@ std::vector<std::int64_t> all_keys(worker_t world, int batches)
     }
   }
   return keys;
+}
+
+using key_value_rows = std::vector<std::pair<std::int64_t, std::int32_t>>;
+
+/// DuckDB's rows for @p sql, which selects a BIGINT and an INTEGER.
+key_value_rows duckdb_rows(duckdb::Connection& con, std::string const& sql)
+{
+  auto result = con.Query(sql);
+  INFO(sql);
+  REQUIRE_FALSE(result->HasError());
+  key_value_rows rows;
+  while (auto chunk = result->Fetch()) {
+    if (chunk->size() == 0) { break; }
+    for (duckdb::idx_t i = 0; i < chunk->size(); ++i) {
+      rows.emplace_back(chunk->GetValue(0, i).GetValue<std::int64_t>(),
+                        chunk->GetValue(1, i).GetValue<std::int32_t>());
+    }
+  }
+  return rows;
+}
+
+/// @p rows on the GPU, sorted by key there, as a worker's sort leaves one of its partitions.
+std::shared_ptr<cucascade::data_batch> sorted_batch(key_value_rows const& rows)
+{
+  std::vector<std::int64_t> keys;
+  std::vector<std::int32_t> values;
+  keys.reserve(rows.size());
+  values.reserve(rows.size());
+  for (auto const& [key, value] : rows) {
+    keys.push_back(key);
+    values.push_back(value);
+  }
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, keys));
+  columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT32}, values));
+  cudf::table const unsorted(std::move(columns));
+  auto stream = utils::default_stream();
+  auto sorted = cudf::sort_by_key(unsorted.view(),
+                                  cudf::table_view({unsorted.view().column(0)}),
+                                  {cudf::order::ASCENDING},
+                                  {cudf::null_order::AFTER},
+                                  stream,
+                                  utils::get_resource_ref(*env().gpu));
+  stream.sync();
+  return gpu_batch(std::move(sorted));
+}
+
+/// The rows of @p batch, brought back to the GPU first, as a task brings back a spilled input.
+key_value_rows rows_of(std::shared_ptr<cucascade::data_batch> const& batch)
+{
+  if (batch->to_read_only().get_current_tier() != Tier::GPU) {
+    rmm::cuda_stream stream;
+    sirius::convertible_data_batch convertible(batch);
+    REQUIRE(convertible.convert({env().gpu}, ::cuda::stream_ref{stream.value()}, *env().mgr, true)
+              .has_value());
+    stream.synchronize();
+  }
+  auto ro = batch->to_read_only();
+  if (cudaEvent_t writer = ro.get_writer_event()) { cudaEventSynchronize(writer); }
+  auto const view   = sirius::get_cudf_table_view(ro);
+  auto const keys   = utils::copy_column_to_host<std::int64_t>(view.column(0));
+  auto const values = utils::copy_column_to_host<std::int32_t>(view.column(1));
+  key_value_rows rows;
+  rows.reserve(keys.size());
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    rows.emplace_back(keys[i], values[i]);
+  }
+  return rows;
 }
 
 struct stub_operator : sirius::op::sirius_physical_operator {
@@ -742,6 +818,186 @@ TEST_CASE("an exchange source queues arrivals where they can be spilled, while i
   REQUIRE(source.get_next_task_input_data() != nullptr);
   sink.finalize_operator();
   CHECK(source.all_ports_empty());
+}
+
+TEST_CASE("an ordered gather's batches spill while they wait, and come out in DuckDB's order",
+          "[exchange][operators]")
+{
+  constexpr worker_t world = 3;
+  constexpr int partitions = 4;
+  // 24,000 distinct keys in [0, 30011), far from table order.
+  constexpr std::int64_t key_domain = 30'011;
+  key_value_rows table;
+  key_value_rows want;
+  {
+    sirius::test::scoped_sirius_disable disable_sirius;
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    REQUIRE_FALSE(con
+                    .Query("CREATE TABLE t AS SELECT (range * 7919) % 30011 AS k, "
+                           "range::INTEGER AS v FROM range(24000)")
+                    ->HasError());
+    table = duckdb_rows(con, "SELECT k, v FROM t");
+    want  = duckdb_rows(con, "SELECT k, v FROM t ORDER BY k");
+  }
+  REQUIRE(want.size() == 24'000);
+
+  // What the range exchange and each worker's sort leave: worker i holds the i-th range of the
+  // keys, cut into partitions that are each sorted.
+  auto const worker_width    = (key_domain + world - 1) / world;
+  auto const partition_width = (worker_width + partitions - 1) / partitions;
+  std::vector<std::vector<key_value_rows>> ranges(world, std::vector<key_value_rows>(partitions));
+  for (auto const& row : table) {
+    auto const worker    = static_cast<std::size_t>(row.first / worker_width);
+    auto const partition = static_cast<std::size_t>((row.first % worker_width) / partition_width);
+    ranges[worker][partition].push_back(row);
+  }
+
+  auto const query = sirius::make_query_id(43);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  lifecycle.open_query(query);
+  // The query's repositories, which a downgrade executor spills from.
+  sirius::data::data_repository_manager_registry repositories;
+  auto const manager = repositories.create_for_query(query);
+  manager->add_new_repository(0, "default", std::make_unique<cucascade::shared_data_repository>());
+  auto* const repo = manager->get_repository(0, "default").get();
+
+  workers c(world);
+  stream_id const stream = sirius::exchange::make_stream_id(29, 1);
+  sirius_physical_exchange_source source(
+    key_value_types(), 0, c.all[0].service, stream, {0, 1, 2}, /*ordered=*/true);
+  source.set_query_lifecycle(lifecycle);
+  auto pipeline = std::make_shared<sirius::pipeline::sirius_pipeline>(
+    sirius::pipeline::pipeline_build_context{nullptr, true});
+  pipeline->set_query_id(query);
+  source.set_pipeline(pipeline);
+
+  exchange_spec spec;
+  spec.routing = mode::gather;
+  spec.target  = 0;
+  spec.ordered = true;
+  std::vector<std::unique_ptr<sirius_physical_exchange_sink>> sinks;
+  for (worker_t r = 0; r < world; ++r) {
+    sinks.push_back(std::make_unique<sirius_physical_exchange_sink>(
+      key_value_types(), 0, c.all[r].service, stream, spec));
+  }
+  // A round sends one partition of every worker, highest worker first, and each worker goes
+  // through its partitions in an order of its own: neither arrival nor send order is the sort
+  // order. Positions have gaps, as empty ranges leave them.
+  std::array<int, partitions> const send_order{2, 0, 3, 1};
+  auto const partition_sent = [&](int round, worker_t r) {
+    return send_order[(static_cast<std::size_t>(round) + r) % partitions];
+  };
+  auto const position_of = [](int partition) {
+    return static_cast<std::size_t>(3 * partition + 1);
+  };
+  auto const send_round = [&](int round) {
+    for (worker_t r = world; r-- > 0;) {
+      auto const partition = partition_sent(round, r);
+      sink_batch(*sinks[r],
+                 sorted_batch(ranges[r][static_cast<std::size_t>(partition)]),
+                 position_of(partition));
+    }
+  };
+  auto const wait_for = [](auto const& done) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+    while (!done()) {
+      REQUIRE(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+  };
+
+  // Worker 0's own batch arrives before the port is wired; wiring moves it to the repository.
+  send_round(0);
+  auto port  = std::make_unique<sirius::op::sirius_physical_operator::port>();
+  port->type = sirius::op::MemoryBarrierType::PIPELINE;
+  port->repo = repo;
+  source.add_port("default", std::move(port));
+  REQUIRE(source.get_next_task_hint().has_value());
+  send_round(1);
+  send_round(2);
+  wait_for([&] { return repo->total_size() == 3 * world; });
+
+  // Each batch waits under its sender and its position, on the GPU.
+  std::map<std::pair<worker_t, std::size_t>, std::uint64_t> waiting;
+  for (worker_t r = 0; r < world; ++r) {
+    std::vector<std::size_t> positions;
+    for (int round = 0; round < 3; ++round) {
+      positions.push_back(position_of(partition_sent(round, r)));
+    }
+    std::sort(positions.begin(), positions.end());
+    REQUIRE(repo->get_positions(r) == positions);
+    for (auto const position : positions) {
+      auto const batch = repo->get_data_batch_by_position(position, r);
+      REQUIRE(batch->to_read_only().get_current_tier() == Tier::GPU);
+      waiting[{r, position}] = batch->get_batch_id();
+    }
+  }
+
+  // Memory pressure. A batch another thread holds for a moment is skipped, so ask until all moved.
+  auto const on_host = [&] {
+    return std::count_if(waiting.begin(), waiting.end(), [&](auto const& entry) {
+      auto const batch = repo->get_data_batch_by_position(entry.first.second, entry.first.first);
+      return batch && batch->to_read_only().get_current_tier() == Tier::HOST;
+    });
+  };
+  sirius::parallel::downgrade_executor executor(
+    lifecycle,
+    sirius::exec::downgrade_executor_config{
+      .thread_pool    = {.num_threads = 1, .thread_name_prefix = "downgrade"},
+      .monitor_period = std::chrono::milliseconds{0}},
+    repositories,
+    cucascade::memory::memory_space_id(Tier::GPU, 0),
+    env().gpu,
+    *env().mgr);
+  executor.start();
+  std::size_t freed = 0;
+  wait_for([&] {
+    freed += executor.request_free_memory_and_wait(std::size_t{1} << 30);
+    return on_host() == static_cast<std::ptrdiff_t>(waiting.size());
+  });
+  executor.stop();
+  CHECK(freed > 0);
+  // The spill moved each batch in place: the same batch is at the same sender and position.
+  for (auto const& [key, id] : waiting) {
+    auto const batch = repo->get_data_batch_by_position(key.second, key.first);
+    REQUIRE(batch != nullptr);
+    CHECK(batch->get_batch_id() == id);
+  }
+  // Senders are still open, so nothing is released, spilled or not.
+  CHECK(source.get_next_task_input_data() == nullptr);
+
+  // The last round joins the spilled batches from the GPU.
+  send_round(3);
+  wait_for([&] { return repo->total_size() == partitions * world; });
+  for (auto& sink : sinks) {
+    sink->finalize_operator();
+  }
+  wait_for([&] {
+    auto const hint = source.get_next_task_hint();
+    return hint && hint->hint == sirius::op::TaskCreationHint::READY;
+  });
+
+  auto data = source.get_next_task_input_data();
+  REQUIRE(data != nullptr);
+  auto const& batches = dynamic_cast<pipelineable_operator_data&>(*data).get_data_batches();
+  REQUIRE(batches.size() == partitions * world);
+  CHECK(repo->total_size() == 0);
+  CHECK(source.all_ports_empty());
+  std::size_t reloaded = 0;
+  key_value_rows got;
+  for (auto const& batch : batches) {
+    if (batch->to_read_only().get_current_tier() == Tier::HOST) { ++reloaded; }
+    auto const rows = rows_of(batch);
+    got.insert(got.end(), rows.begin(), rows.end());
+  }
+  CHECK(reloaded == waiting.size());
+
+  // Row for row what DuckDB returns, so every row came out once and in the global order.
+  REQUIRE(got.size() == want.size());
+  auto const first_difference =
+    std::mismatch(got.begin(), got.end(), want.begin()).first - got.begin();
+  CHECK(first_difference == static_cast<std::ptrdiff_t>(want.size()));
 }
 
 TEST_CASE("an aborted query fails its streams on every worker, and only its streams",

@@ -253,6 +253,11 @@ neither routed nor sent, so a range exchange needs no boundaries when no worker 
 - **Ordered,** nothing is released until every sender has ended. Then everything goes out as one
   task, by worker and then batch number. Worker i holds the i-th range of the sort order, so this
   is the global order once each worker's batches are numbered in that worker's order (below).
+- **Waiting batches can spill.** Arrivals wait in the repository of that port, where the downgrade
+  executor moves them to host or disk like any port's batches. An ordered gather keeps each batch
+  there at partition = sender worker, position = batch number. A spill moves a batch in place, so
+  both survive it, and the release reads them back from the repository in that order. The one
+  task of an ordered gather brings every spilled batch back to the GPU at once.
 - **Under `MERGE_AGGREGATE` or `MERGE_TOP_N`** the source ends its own pipeline, as a partial
   aggregate would, so the merge runs once over every worker's partials.
 - **A stream that brings nothing** still hands on one empty batch, shaped like the stream's
@@ -280,9 +285,9 @@ sink sorts by. The ordered gather keeps it the same way:
   (`transport::send(..., number)`), in place of the transport's count of sends. The number rides
   in the frame notifications that already name the batch, so the wire format is unchanged, and
   the end of stream still carries how many batches were sent.
-- Only worker 0 buffers batches for reordering. Its source holds them by (worker, number) until
-  every sender has ended. A remote sender still holds an outgoing batch while waiting for queue
-  space and while the transport stages its frames.
+- Only worker 0 buffers batches for reordering. Its source holds them by (worker, number) in its
+  port's repository until every sender has ended. A remote sender still holds an outgoing batch
+  while waiting for queue space and while the transport stages its frames.
 
 A position names one batch: two batches at one position, a position sent twice, or a stream that
 mixes batches with and without positions fails the query rather than guess an order. Output
@@ -566,12 +571,11 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   numbers the exchanges' streams. So one connection per process runs distributed queries; another
   connection's distributed query is refused until that one closes. With `max_concurrent_queries`
   above 1, other connections can run local queries alongside it (#2378).
-- **Unspillable buffers:** an unordered `EXCHANGE_SOURCE` queues arrivals in its port's
-  repository, where they spill like any port's batches. Arrivals before the port is wired, an
-  ordered gather's batches, and batches held for a stream not yet attached stay outside any
-  repository and cannot spill. Exchange sinks' sends block once a worker's queued sends exceed
-  1 GiB (`transport::options::max_queued_bytes`; #2376); an all-gather's tables are queued over
-  it.
+- **Unspillable buffers:** an `EXCHANGE_SOURCE` keeps arrivals in its port's repository, where
+  they spill like any port's batches. Arrivals before the port is wired and batches held for a
+  stream not yet attached stay outside any repository and cannot spill. Exchange sinks' sends
+  block once a worker's queued sends exceed 1 GiB (`transport::options::max_queued_bytes`;
+  #2376); an all-gather's tables are queued over it.
 - **Blocking collectives:** a Bloom merge blocks a GPU worker thread until every worker's
   contribution arrives (#2375). `SORT_SAMPLE` no longer does.
 - **Failures:** a query that fails on one worker (an error, an exhausted retry) is aborted on every
@@ -620,7 +624,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
 | `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; batch numbers given by the sender; no room; failed writes |
-| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
+| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order; spilled while it waits, against DuckDB's order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0 |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather with and without a wait; distributed `SORT_SAMPLE` on skewed and empty inputs and on a key with many rows, and with a worker that has not shared yet; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
