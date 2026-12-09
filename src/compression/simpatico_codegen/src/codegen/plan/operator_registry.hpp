@@ -89,6 +89,20 @@ struct dictionary_name {
 // The Dictionary that @p name spells, or nullopt if it spells none.
 std::optional<dictionary_name> parse_dictionary_name(std::string_view name);
 
+// The DSL name of an OnPair that parses each string on its own, under str_split.
+inline constexpr std::string_view kOnPairStringsName = "onpair_strings";
+
+// An OnPair's DSL name: `onpair` or `onpair_strings`, optionally followed by `(dict=<token>)`,
+// which names the dictionary cached under the token (cache_onpair_dictionary) that the
+// encoder uses as is. Encode-only, like a Dictionary's keys.
+struct onpair_name {
+  bool strings = false;
+  std::optional<std::uint64_t> dictionary;
+};
+
+// The OnPair that @p name spells, or nullopt if it spells none.
+std::optional<onpair_name> parse_onpair_name(std::string_view name);
+
 // Resolve a DSL compressor name (including parameterised suffix forms) to its
 // OpId, or nullopt if unrecognised.
 std::optional<OpId> op_id_from_name(std::string const& name);

@@ -64,6 +64,9 @@ std::optional<PlanTree> plan_tree_from_steps(std::vector<plan_step> const& steps
       node.op                       = "dictionary";
       node.attrs.dictionary_lowcard = dictionary->lowcard;
       node.attrs.dictionary_keys    = dictionary->keys;
+    } else if (auto const onpair = parse_onpair_name(step.compressor)) {
+      node.op                      = onpair->strings ? kOnPairStringsName : "onpair";
+      node.attrs.onpair_dictionary = onpair->dictionary;
     }
 
     if (is_bitextract_compressor(step.compressor)) {
