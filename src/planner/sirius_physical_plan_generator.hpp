@@ -42,8 +42,13 @@ namespace sirius::transparent {
 class read_view_registry;
 }
 
+namespace sirius::op::scan {
+class parquet_ingestible_table_info;
+}  // namespace sirius::op::scan
+
 namespace duckdb {
 class ClientContext;
+class SiriusContext;
 class Expression;
 class FunctionData;
 class LogicalType;
@@ -114,6 +119,12 @@ struct scan_contract_provenance {
   std::string_view function_name,
   duckdb::FunctionData const* bind_data,
   duckdb::vector<duckdb::Value> const& parameters);
+
+/// Resolve and record the calling statement's S3 configuration for one Parquet input.
+void plan_s3_config(sirius::op::scan::parquet_ingestible_table_info& info,
+                    std::string const& path,
+                    duckdb::ClientContext& context,
+                    duckdb::SiriusContext& sirius_ctx);
 
 //! Bind unpushed filters to output positions; the scan projection must include their columns.
 duckdb::vector<duckdb::unique_ptr<duckdb::Expression>> extract_unpushed_scan_filters(

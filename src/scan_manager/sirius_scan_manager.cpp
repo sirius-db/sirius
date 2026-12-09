@@ -3182,6 +3182,7 @@ cache_entry_info cache_entry_info::from(const op::scan::ingestible_table_info& i
     // resolved) path.
     ci.resolved_file_paths = p->resolved_file_paths;
     op::scan::canonicalize_scan_file_paths(ci.resolved_file_paths);
+    if (p->has_byte_ranges()) { ci.resolved_file_ranges = p->resolved_file_ranges; }
     ci.column_ids = p->column_ids;
     ci.names      = aligned_column_names(p->names, p->column_ids);
   } else if (auto const* d =
@@ -3209,7 +3210,15 @@ std::vector<std::size_t> cache_entry_info::can_serve_with_columns(
   if (auto const* p = dynamic_cast<op::scan::parquet_ingestible_table_info const*>(&other)) {
     // Cached parquet batches have no per-row file provenance.
     if (p->has_requested_user_virtual_columns()) { return {}; }
-    if (!matches_parquet_files(p->resolved_file_paths)) { return {}; }
+    if (p->has_byte_ranges()) {
+      if (resolved_file_ranges != p->resolved_file_ranges) { return {}; }
+      // Ranges correspond to positions in the ordered file list.
+      auto paths = p->resolved_file_paths;
+      op::scan::canonicalize_scan_file_paths(paths);
+      if (resolved_file_paths != paths) { return {}; }
+    } else if (!matches_parquet_files(p->resolved_file_paths)) {
+      return {};
+    }
     return column_projection_for(p->column_ids, p->names);
   }
   if (auto const* d = dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&other)) {
@@ -3250,19 +3259,20 @@ bool cache_entry_info::same_source_as(const cache_entry_info& other) const
     return matches_duckdb_table(
       other.catalog_name, other.schema_name, other.table_name, other.table_identity);
   }
-  // Reuse the canonical parquet identity matcher. Empty file sets do not match.
-  return matches_parquet_files(other.resolved_file_paths);
+  return !resolved_file_paths.empty() && resolved_file_paths == other.resolved_file_paths &&
+         resolved_file_ranges == other.resolved_file_ranges;
 }
 
 bool cache_entry_info::matches_parquet_files(std::span<std::string const> files) const
 {
-  if (files.empty() || resolved_file_paths.empty()) { return false; }
+  if (files.empty() || resolved_file_paths.empty() || !resolved_file_ranges.empty()) {
+    return false;
+  }
   if (files.size() != resolved_file_paths.size()) { return false; }
   // `this` is a stored entry (already canonical via cache_entry_info::from);
   // `files` arrives from a fresh bind whose paths are still as-bound, so
-  // canonicalize the comparison copy to match. Every parquet identity check —
-  // the serve-time cache-hit match and the plan-time residency-gate probe —
-  // routes through here, so both see the same identity.
+  // canonicalize the comparison copy to match. Whole-file scans may visit the
+  // files in any order.
   auto these_files = resolved_file_paths;
   std::vector<std::string> those_files{files.begin(), files.end()};
   op::scan::canonicalize_scan_file_paths(those_files);

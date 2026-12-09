@@ -16,6 +16,7 @@
 
 #pragma once
 #include "expression_evaluator/query_policy.hpp"
+#include "io/ioctx_resolver.hpp"
 #include "late_mat/pin_uniqueness.hpp"
 
 #include <cudf/types.hpp>
@@ -50,10 +51,6 @@ class compressed_device_representation;
 namespace cucascade::memory {
 class memory_space;
 }  // namespace cucascade::memory
-
-namespace cucascade::io {
-class ioctx;
-}  // namespace cucascade::io
 
 namespace sirius {
 
@@ -155,7 +152,7 @@ struct pin_materialization_options {
   std::uint64_t unique_exact_max_bytes = 0;
 };
 
-/// Drive @p ingestible 's metadata walk + batch coalescer to completion on @p io_ctx,
+/// Drive @p ingestible 's metadata walk + batch coalescer to completion with @p resolve_ioctx,
 /// materializing every emitted batch into a GPU-resident cudf::table and round-robining
 /// placement across @p gpu_spaces. Single-threaded with deterministic placement, so
 /// re-pinning the same source yields identical @c chunk_memory_spaces (required by
@@ -164,7 +161,7 @@ struct pin_materialization_options {
 /// \param ingestible          Source ingestible (parquet or duckdb-native). Consumed by repeated
 ///                            next_split_provider / materialize calls.
 /// \param gpu_spaces          Non-empty set of GPU memory spaces to round-robin across.
-/// \param io_ctx              IO context the metadata reads run on (owned by the scan manager).
+/// \param resolve_ioctx       Resolves the I/O context for each input path.
 /// \param pinned_column_types Pin-time DuckDB type of each batch column, in batch-column
 ///                            (column_ids) order. When carrier narrowing is enabled, this vector
 ///                            must contain one type per materialized column. Otherwise, an empty
@@ -174,7 +171,7 @@ struct pin_materialization_options {
 materialized_pin materialize_all_batches(
   op::scan::gpu_ingestible& ingestible,
   std::span<cucascade::memory::memory_space* const> gpu_spaces,
-  cucascade::io::ioctx& io_ctx,
+  io::ioctx_resolver const& resolve_ioctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   pin_materialization_options options = {});
 
@@ -309,7 +306,7 @@ host_pin_result materialize_pin_to_host(
   std::span<cucascade::memory::memory_space* const> gpu_spaces,
   const std::unordered_map<int, cucascade::memory::memory_space*>& host_space_by_gpu,
   scan_manager::host_pin_placement& placement,
-  cucascade::io::ioctx& io_ctx,
+  io::ioctx_resolver const& resolve_ioctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   compression_pin_config const& compression,
   pin_materialization_options options = {});
@@ -332,7 +329,7 @@ host_pin_result materialize_pin_to_host(
 device_pin_result materialize_all_batches_compressed(
   op::scan::gpu_ingestible& ingestible,
   std::span<cucascade::memory::memory_space* const> gpu_spaces,
-  cucascade::io::ioctx& io_ctx,
+  io::ioctx_resolver const& resolve_ioctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   compression_pin_config const& compression,
   pin_materialization_options options = {});

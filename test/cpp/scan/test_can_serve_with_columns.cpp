@@ -471,3 +471,35 @@ TEST_CASE("duckdb table identity: expired storage cannot match", "[scan][can_ser
   REQUIRE_FALSE(identity.matches(identity));
   REQUIRE_FALSE(sirius::duckdb_table_identity{}.matches({}));
 }
+
+TEST_CASE("Parquet pins match their byte-range shard and merge only in materialization order",
+          "[scan][can_serve]")
+{
+  parquet_ingestible_table_info info;
+  fill(info, {"/test/part-1.parquet", "/test/part-10.parquet"}, {0});
+  info.resolved_file_ranges = {{{100, 200}}, {{0, 500}}};
+  auto const shard          = cache_entry_info::from(info);
+  CHECK(shard.can_serve_with_columns(info) == std::vector<std::size_t>{0});
+  CHECK(shard.same_source_as(cache_entry_info::from(info)));
+  CHECK_FALSE(shard.matches_parquet_files(info.file_paths()));
+
+  // Both ranks can have the same path list. Their ranges still differ.
+  info.resolved_file_ranges[0] = {{0, 100}};
+  CHECK(shard.can_serve_with_columns(info).empty());
+  CHECK_FALSE(shard.same_source_as(cache_entry_info::from(info)));
+
+  // A pin taken before connecting the ranks must not serve a partial scan.
+  auto const other_shard = cache_entry_info::from(info);
+  info.resolved_file_ranges.clear();
+  auto const whole = cache_entry_info::from(info);
+  CHECK(shard.can_serve_with_columns(info).empty());
+  info.resolved_file_ranges = other_shard.resolved_file_ranges;
+  CHECK(whole.can_serve_with_columns(info).empty());
+
+  // Whole-file scans match regardless of order. Merging separately pinned
+  // columns requires the same row order to keep their values paired.
+  info.resolved_file_ranges.clear();
+  std::swap(info.resolved_file_paths[0], info.resolved_file_paths[1]);
+  CHECK(whole.can_serve_with_columns(info) == std::vector<std::size_t>{0});
+  CHECK_FALSE(whole.same_source_as(cache_entry_info::from(info)));
+}

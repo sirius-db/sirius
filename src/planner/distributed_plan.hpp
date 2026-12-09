@@ -42,7 +42,8 @@ class query_lifecycle_registry;
 
 namespace duckdb {
 class ClientContext;
-}
+struct OpenFileInfo;
+}  // namespace duckdb
 
 namespace sirius::op {
 class sirius_physical_exchange_sink;
@@ -114,6 +115,10 @@ struct file_byte_range {
  */
 [[nodiscard]] std::vector<file_byte_range> byte_ranges_for_worker(
   std::span<std::uint64_t const> file_bytes, std::size_t worker, std::size_t world);
+
+/// File sizes from DuckDB's listing, if it describes the same ordered files as @p paths.
+[[nodiscard]] std::vector<std::optional<std::uint64_t>> listed_parquet_file_bytes(
+  std::span<std::string const> paths, std::span<duckdb::OpenFileInfo const> listing);
 
 /**
  * @brief Sets @p info's files to this worker's share of @p files, or to all of them when

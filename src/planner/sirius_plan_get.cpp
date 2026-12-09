@@ -957,7 +957,10 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       }
     }
   } else if (!marked_decline && sirius_state &&
+             !duckdb::query_operator_options(context)->distributed() &&
              (compressed_materialization_on || dictionary_carrier_on)) {
+    // Distributed Parquet scans keep the native schema across ranks. The cache
+    // can still serve a shard, restoring narrowed values to those common types.
     auto const files = resolve_parquet_scan_file_paths(
       op.function.GetName().GetIdentifierName(), op.bind_data.get(), op.parameters);
     if (!files.empty()) {

@@ -191,7 +191,7 @@ narrowed_pin_chunk narrow_pin_chunk(std::unique_ptr<cudf::table> table,
 std::vector<late_mat::unique_verdict> materialize_pin_batches(
   op::scan::gpu_ingestible& ingestible,
   std::span<cucascade::memory::memory_space* const> gpu_spaces,
-  cucascade::io::ioctx& io_ctx,
+  io::ioctx_resolver const& resolve_ioctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   pin_materialization_options options,
   const pin_batch_sink& on_batch,
@@ -212,11 +212,6 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
     space_by_device.emplace(sp->get_device_id(), sp);
   }
   scan_manager::round_robin_strategy placement(std::move(device_ids));
-
-  // next_split_provider takes the io_ctx by shared_ptr; ioctx derives
-  // std::enable_shared_from_this and the scan manager owns it via a shared_ptr, so
-  // this hands the metadata reads a valid owning reference for the read's duration.
-  auto io_ctx_sp = io_ctx.shared_from_this();
 
   auto coalescer = ingestible.create_batch_coalescer();
 
@@ -501,8 +496,7 @@ std::vector<late_mat::unique_verdict> materialize_pin_batches(
   };
 
   while (!ingestible.has_processed_all_metadata()) {
-    // A pin reads its fixed ingestible on the one ioctx it was given; route every file to it.
-    auto task = ingestible.next_split_provider([io_ctx_sp](std::string_view) { return io_ctx_sp; });
+    auto task = ingestible.next_split_provider(resolve_ioctx);
     if (!task) { continue; }
     auto info = task({});
     if (!info) { continue; }
@@ -764,7 +758,7 @@ bool compress_and_stage_batch(cudf::table const& tbl,
 materialized_pin materialize_all_batches(
   op::scan::gpu_ingestible& ingestible,
   std::span<cucascade::memory::memory_space* const> gpu_spaces,
-  cucascade::io::ioctx& io_ctx,
+  io::ioctx_resolver const& resolve_ioctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   pin_materialization_options options)
 {
@@ -772,7 +766,7 @@ materialized_pin materialize_all_batches(
   out.unique_verdicts = materialize_pin_batches(
     ingestible,
     gpu_spaces,
-    io_ctx,
+    resolve_ioctx,
     pinned_column_types,
     options,
     [&](std::unique_ptr<cudf::table> tbl,
@@ -797,7 +791,7 @@ host_pin_result materialize_pin_to_host(
   std::span<cucascade::memory::memory_space* const> gpu_spaces,
   const std::unordered_map<int, cucascade::memory::memory_space*>& host_space_by_gpu,
   scan_manager::host_pin_placement& placement,
-  cucascade::io::ioctx& io_ctx,
+  io::ioctx_resolver const& resolve_ioctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   compression_pin_config const& compression,
   pin_materialization_options options)
@@ -820,7 +814,7 @@ host_pin_result materialize_pin_to_host(
   out.unique_verdicts = materialize_pin_batches(
     ingestible,
     gpu_spaces,
-    io_ctx,
+    resolve_ioctx,
     pinned_column_types,
     options,
     [&](std::unique_ptr<cudf::table> tbl,
@@ -937,7 +931,7 @@ host_pin_result materialize_pin_to_host(
 device_pin_result materialize_all_batches_compressed(
   op::scan::gpu_ingestible& ingestible,
   std::span<cucascade::memory::memory_space* const> gpu_spaces,
-  cucascade::io::ioctx& io_ctx,
+  io::ioctx_resolver const& resolve_ioctx,
   duckdb::vector<duckdb::LogicalType> const& pinned_column_types,
   compression_pin_config const& compression,
   pin_materialization_options options)
@@ -949,7 +943,7 @@ device_pin_result materialize_all_batches_compressed(
   out.unique_verdicts = materialize_pin_batches(
     ingestible,
     gpu_spaces,
-    io_ctx,
+    resolve_ioctx,
     pinned_column_types,
     options,
     [&](std::unique_ptr<cudf::table> tbl,
