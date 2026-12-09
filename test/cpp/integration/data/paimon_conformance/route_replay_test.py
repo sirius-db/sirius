@@ -14,6 +14,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[4]
+DRIVER_DETACH = "Native Arrow driver ledger detach"
 
 
 class RouteReplay(unittest.TestCase):
@@ -68,8 +69,25 @@ class RouteReplay(unittest.TestCase):
         self.assertEqual(result.returncode, exit_code, result.stderr)
         self.assertIn(diagnostic, result.stderr)
 
-    def test_complete_gpu_evidence(self):
+    def test_same_scan_driver_detach_completes_gpu_evidence(self):
         self.replay(self.fixtures["gpu"], 0)
+
+    def test_eof_without_joined_imports_and_detach_is_rejected(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        gpu["log"] = [
+            line
+            for line in gpu["log"]
+            if not line.startswith(("Native Arrow import joined", DRIVER_DETACH))
+        ]
+        self.replay(gpu, 1, "wrong-owner native evidence")
+
+    def test_obsolete_retirement_label_cannot_substitute_for_driver_detach(self):
+        gpu = copy.deepcopy(self.fixtures["gpu"])
+        gpu["log"] = [
+            line.replace(DRIVER_DETACH, "Native Arrow ledger retirement")
+            for line in gpu["log"]
+        ]
+        self.replay(gpu, 1, "Incomplete measured GPU window")
 
     def test_imports_and_eof_share_one_nonzero_attempt(self):
         gpu = copy.deepcopy(self.fixtures["gpu"])
@@ -173,24 +191,24 @@ class RouteReplay(unittest.TestCase):
                 "wrong-owner native evidence",
             ),
             (
-                "Native Arrow ledger retirement",
+                DRIVER_DETACH,
                 "contract=1",
                 "contract=2",
                 "native evidence",
             ),
             (
-                "Native Arrow ledger retirement",
+                DRIVER_DETACH,
                 "generation=6",
                 "generation=7",
                 "native evidence",
             ),
             (
-                "Native Arrow ledger retirement",
+                DRIVER_DETACH,
                 "permits=0",
                 "permits=1",
                 "native evidence",
             ),
-            ("Native Arrow ledger retirement", "units=0", "units=1", "native evidence"),
+            (DRIVER_DETACH, "units=0", "units=1", "native evidence"),
             (
                 "[window] end",
                 "outcome=ok",
@@ -206,7 +224,7 @@ class RouteReplay(unittest.TestCase):
             ("[window] begin", "query=6", "query=7", "window owner mismatch"),
             ("Paimon reader EOF", None, "", "native evidence"),
             (
-                "Native Arrow ledger retirement",
+                DRIVER_DETACH,
                 None,
                 "",
                 "Incomplete measured GPU window",
@@ -242,8 +260,8 @@ class RouteReplay(unittest.TestCase):
         ]
         self.replay(gpu, 1, "Paimon backing")
 
-    def test_native_eof_cannot_precede_import_or_follow_retirement(self):
-        for prefix in ("Native Arrow import joined", "Native Arrow ledger retirement"):
+    def test_native_eof_cannot_precede_import_or_follow_detach(self):
+        for prefix in ("Native Arrow import joined", DRIVER_DETACH):
             with self.subTest(record=prefix):
                 gpu = copy.deepcopy(self.fixtures["gpu"])
                 log = gpu["log"]
@@ -260,7 +278,7 @@ class RouteReplay(unittest.TestCase):
         for prefix, diagnostic in (
             ("Native Arrow import joined", "Arrow import owner or unit"),
             ("Paimon reader EOF", "out-of-order"),
-            ("Native Arrow ledger retirement", "out-of-order"),
+            (DRIVER_DETACH, "out-of-order"),
         ):
             with self.subTest(record=prefix):
                 gpu = copy.deepcopy(self.fixtures["gpu"])

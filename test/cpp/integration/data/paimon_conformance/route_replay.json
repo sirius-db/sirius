@@ -28,7 +28,7 @@
       "Native Arrow import joined contract=1 generation=6 unit=0 rows=3 device=0 attempt=1",
       "Native Arrow import joined contract=1 generation=6 unit=1 rows=1 device=0 attempt=1",
       "Paimon reader EOF contract=1 generation=6 attempt=1 snapshot=2",
-      "Native Arrow ledger retirement contract=1 generation=6 permits=0 units=0",
+      "Native Arrow driver ledger detach contract=1 generation=6 permits=0 units=0",
       "[gpu_pool] GPU:0 QueryEnd instance=fixture connection=2 window=2 query=6 allocated=0 bytes peak=1600 bytes reserved=0 bytes",
       "[window] end instance=fixture connection=2 window=2 query=6 outcome=ok"
     ],

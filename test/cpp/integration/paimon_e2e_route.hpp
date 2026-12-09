@@ -347,8 +347,8 @@ void require_gpu(std::string const& log,
     R"(^Native Arrow import joined contract=([0-9]+) generation=([0-9]+) unit=([0-9]+) rows=([0-9]+) device=([0-9]+) attempt=([0-9]+)$)"};
   static const std::regex eof{
     R"(^Paimon reader EOF contract=([0-9]+) generation=([0-9]+) attempt=([0-9]+) snapshot=([0-9]+)$)"};
-  static const std::regex retired{
-    R"(^Native Arrow ledger retirement contract=([0-9]+) generation=([0-9]+) permits=0 units=0$)"};
+  static const std::regex driver_detach{
+    R"(^Native Arrow driver ledger detach contract=([0-9]+) generation=([0-9]+) permits=0 units=0$)"};
   std::string contract, generation, attempt;
   std::set<std::uint64_t> import_devices;
   // This binding uses the Arrow driver's serial, zero-based claim sequence.
@@ -379,7 +379,7 @@ void require_gpu(std::string const& log,
       (line.starts_with("query ") && line.find(" telemetry_query=") != std::string::npos);
     const bool reader_record = line.starts_with("Native Arrow import joined") ||
                                line.starts_with("Paimon reader EOF") ||
-                               line.starts_with("Native Arrow ledger retirement");
+                               line.starts_with("Native Arrow driver ledger detach");
     const bool native_record = reader_record || line.starts_with("Paimon reader backing");
     if (ordinal.empty() || ended) {
       if (window_record) throw std::runtime_error("GPU window outside measured SQL execution");
@@ -457,7 +457,7 @@ void require_gpu(std::string const& log,
                  match[1] == contract && match[2] == generation && match[3] == attempt &&
                  match[4] == std::to_string(expected.id)) {
         native_stage = 1;
-      } else if (std::regex_match(line, match, retired) && native_stage == 1 &&
+      } else if (std::regex_match(line, match, driver_detach) && native_stage == 1 &&
                  match[1] == contract && match[2] == generation) {
         native_stage = 2;
       } else {
