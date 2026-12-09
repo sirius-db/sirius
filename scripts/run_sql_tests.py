@@ -88,7 +88,6 @@ def main() -> int:
         "SIRIUS_EXTENSION_PATH": build_dir / "extension/sirius/sirius.duckdb_extension",
         # One GPU and a tenth of its memory, so several runs fit on one device.
         "SIRIUS_CONFIG_FILE": REPO_ROOT / "sirius-duckdb/test/config.yaml",
-        "SIRIUS_TEST_DATA": REPO_ROOT / "test/cpp/integration/data",
         "SIRIUS_TPCDS_TEST_DB_PATH": REPO_ROOT
         / "test/cpp/integration/data/duckdb/tpcds.duckdb",
         # The runner gives every run a new HOME, where the JIT kernel caches would
