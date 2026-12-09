@@ -116,9 +116,12 @@ A hosted Quent viewer can open a trace without a server by loading a `.quent-bro
 a completed telemetry directory (or a Quent ZIP) with:
 
 ```bash
-pixi run -e browser quent-browser-bundle                                  # telemetry_data -> trace.quent-browser
+pixi run -e browser quent-browser-bundle
 pixi run -e browser quent-browser-bundle /path/to/telemetry_data out.quent-browser
 ```
+
+The input directory should have data from exactly one engine. If you have telemetry from
+multiple runs, move each into its own directory before converting.
 
 See the [browser crate README](../../rust/crates/telemetry/browser/README.md)
 for the analyzer build and hosting contract.
